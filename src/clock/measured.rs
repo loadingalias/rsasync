@@ -1,0 +1,383 @@
+//! Measured physical time: a [`Publisher`] samples a reference and publishes its model in a model
+//! file, and a [`MeasuredClock`] reads the model files with no system call.
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(all(test, loom))
+))]
+mod file;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(all(test, loom))
+))]
+mod map;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(all(test, loom))
+))]
+mod model;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(all(test, loom))
+))]
+mod ptp;
+#[cfg(any(
+    all(test, loom),
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+mod sequence;
+// Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).
+#[cfg(test)]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"), not(loom)))]
+mod tests;
+
+use core::fmt;
+use core::time::Duration;
+use std::io;
+use std::path::Path;
+
+use crate::time::Reading;
+
+/// The settings of a [`Publisher`]. The caller supplies the rate bound, the error of the
+/// reference, and its time scale, because only a qualification of the host and of the reference
+/// knows them. The source never invents them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublisherSettings {
+    rate_floor_ppb: u32,
+    reference_error: Option<Duration>,
+    reference_ahead_of_utc: Duration,
+    reads_per_call: u8,
+    reads_per_second: u32,
+    age_limit: Duration,
+}
+
+impl PublisherSettings {
+    /// The settings with the floor of the rate bound ρ, in parts per 10^9: the largest change of
+    /// the rate of the raw clock against the reference that a qualification of the host type
+    /// permits. The model raises ρ above the floor when its checks measure a larger change.
+    ///
+    /// The other settings start at their defaults: an unknown reference error, a reference on
+    /// UTC, 5 reads in each call, 40 reads each second, and an age limit of 1 s.
+    #[must_use]
+    pub const fn new(rate_floor_ppb: u32) -> Self {
+        Self {
+            rate_floor_ppb,
+            reference_error: None,
+            reference_ahead_of_utc: Duration::ZERO,
+            reads_per_call: 5,
+            reads_per_second: 40,
+            age_limit: Duration::from_secs(1),
+        }
+    }
+
+    /// The error of the reference against UTC. Without it, a reading has only its bound relative
+    /// to the reference.
+    #[must_use]
+    pub const fn reference_error(self, error: Duration) -> Self {
+        Self {
+            reference_error: Some(error),
+            ..self
+        }
+    }
+
+    /// The time that the reference is ahead of UTC, for example 37 s for a clock on TAI.
+    #[must_use]
+    pub const fn reference_ahead_of_utc(self, ahead: Duration) -> Self {
+        Self {
+            reference_ahead_of_utc: ahead,
+            ..self
+        }
+    }
+
+    /// The read budget: the reads of the device in each sample, from 1 to 25, and the reads in
+    /// each second, which includes the samples of each call. Set it below the limit of the
+    /// device, with the reads of the time daemon of the host included.
+    #[must_use]
+    pub const fn reads(self, per_call: u8, per_second: u32) -> Self {
+        Self {
+            reads_per_call: per_call,
+            reads_per_second: per_second,
+            ..self
+        }
+    }
+
+    /// The age of the newest sample beyond which a reading is unknown. It limits the time for
+    /// which the rate bound goes unchecked, for example after the publisher stops.
+    #[must_use]
+    pub const fn age_limit(self, limit: Duration) -> Self {
+        Self {
+            age_limit: limit,
+            ..self
+        }
+    }
+}
+
+/// The result of one sample for the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// The sample met the prediction of the sample before it, so readings have a bound.
+    Passed,
+    /// The sample missed the prediction: the raw clock or the reference left the model, for
+    /// example after a suspend or a step of the reference. Readings are unknown until a check
+    /// passes again. Report it as an alert.
+    Missed,
+    /// The model has no prediction yet: the first samples after a start, a miss, or a gap
+    /// beyond the age limit.
+    Started,
+}
+
+/// The rate terms of the model of a [`Publisher`], for a qualification of the rate bound and for an
+/// alert. Each value is in parts per 10^9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PublisherState {
+    /// The rate bound ρ in use: the floor, or a margin above the largest measured change.
+    pub rate_bound_ppb: u64,
+    /// The largest change of the rate in the window of the kept samples: the rate of its newer half
+    /// against its older half, less the uncertainty of both. It is a lower bound of the true change,
+    /// so 0 means no change larger than `rate_change_uncertainty_ppb`. ρ rises above the floor when
+    /// this value passes a quarter of ρ.
+    pub rate_change_ppb: u64,
+    /// The uncertainty of the newest measured change: the smallest change that the window can show.
+    pub rate_change_uncertainty_ppb: u64,
+    /// The uncertainty of the newest measured rate: the half brackets of its two samples, over the
+    /// time between them.
+    pub rate_uncertainty_ppb: u64,
+}
+
+/// A raw instant of a reading, from which [`MeasuredClock::confirm`] gives a confirmed reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Mark(u64);
+
+/// The result of [`MeasuredClock::confirm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirmation {
+    /// The sample after the mark passed its check: the reading has the bound of the intersection
+    /// of the predictions from the samples before and after the mark.
+    Confirmed(Reading),
+    /// No sample after the mark yet. Ask again after this time, the interval of the samples.
+    Pending(Duration),
+    /// The sample after the mark missed its check, or no model reached the mark: the time at the
+    /// mark is unknown.
+    Unknown,
+    /// The models no longer keep the samples of the mark. Confirm a mark within the kept window,
+    /// 128 samples.
+    Expired,
+}
+
+/// Why a publisher or a measured clock does not open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpenError {
+    /// The target, or the kernel and the driver of the device, has no measured physical time.
+    /// Use [`PhysicalClock`](super::PhysicalClock).
+    Unsupported,
+    /// Another process publishes this model file. Read it with a [`MeasuredClock`], or try again:
+    /// the file becomes free when that process ends.
+    Published,
+    /// A setting is out of its range, or the number of model files is not from 1 to 4.
+    Settings,
+    /// The device does not open, or its first read fails, with this error of the system.
+    Device(io::ErrorKind),
+    /// The model file does not open, grow, or map, with this error of the system.
+    File(io::ErrorKind),
+    /// The model file is shorter than its layout: no publisher wrote it yet.
+    Layout,
+    /// The model file is not a file of the trusted writer: another user owns it, or its group or
+    /// other users can write it. A writer of that file could forge each bound.
+    Untrusted,
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("measured physical time is not supported here"),
+            Self::Published => f.write_str("another process publishes the model file"),
+            Self::Settings => f.write_str("a setting is out of its range"),
+            Self::Device(kind) => write!(f, "the device does not open or read: {kind}"),
+            Self::File(kind) => write!(f, "the model file does not open, grow, or map: {kind}"),
+            Self::Layout => f.write_str("the model file is shorter than its layout"),
+            Self::Untrusted => f.write_str("the model file is not a file of the trusted writer"),
+        }
+    }
+}
+
+impl core::error::Error for OpenError {}
+
+/// Why a publisher took no sample. The model ages, and readings become unknown at the age limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SampleError {
+    /// The read budget permits the next sample after this time. The publisher read nothing.
+    Early(Duration),
+    /// The device refused the read, with this error of the system, for example `EBUSY` above its
+    /// read limit. Sample again at the next time.
+    Refused(io::ErrorKind),
+    /// The device gave a time before the Unix epoch, or a bracket that runs back.
+    Invalid,
+}
+
+impl fmt::Display for SampleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Early(wait) => write!(f, "the read budget permits the next sample in {wait:?}"),
+            Self::Refused(kind) => write!(f, "the device refused the read: {kind}"),
+            Self::Invalid => f.write_str("the device gave an invalid time"),
+        }
+    }
+}
+
+impl core::error::Error for SampleError {}
+
+/// The one writer of a model file: it samples a reference, checks each prediction of its model,
+/// and publishes the model.
+///
+/// The publisher starts no thread. The caller calls [`Publisher::sample`] each
+/// [`Publisher::next_sample`], from a thread or a task. One process for each host holds the
+/// publisher of a model file, through a lock of the file. The lock ends with the process, so
+/// another process can then take it.
+///
+/// | Target | Reference |
+/// | --- | --- |
+/// | Linux, x86_64 and aarch64, kernel 6.12 or later | A PTP hardware clock that `PTP_SYS_OFFSET_EXTENDED` reads in `CLOCK_MONOTONIC_RAW` |
+/// | Each other target | None: [`OpenError::Unsupported`] |
+#[derive(Debug)]
+pub struct Publisher(sys::Publisher);
+
+impl Publisher {
+    /// Takes the publisher of the model file at `model` for the PTP hardware clock at `device`,
+    /// for example `/dev/ptp0`. It creates the file, with the mode `0o644`, when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError::Published`] when another process publishes the file, and the other variants
+    /// of [`OpenError`] when the publisher cannot work.
+    pub fn ptp(device: &Path, model: &Path, settings: PublisherSettings) -> Result<Self, OpenError> {
+        sys::Publisher::ptp(device, model, settings).map(Self)
+    }
+
+    /// Takes one sample, checks the prediction of the model, and publishes the model.
+    ///
+    /// # Errors
+    ///
+    /// [`SampleError`] when the publisher took no sample. The model then ages: its readings keep a
+    /// sound bound, which grows with the age of the newest sample, until the age limit. Report a
+    /// refused read as an alert.
+    pub fn sample(&mut self) -> Result<Check, SampleError> {
+        self.0.sample()
+    }
+
+    /// The time until the read budget permits the next sample.
+    #[must_use]
+    pub fn next_sample(&self) -> Duration {
+        self.0.next_sample()
+    }
+
+    /// The rate terms of the model now.
+    #[must_use]
+    pub fn state(&self) -> PublisherState {
+        self.0.state()
+    }
+}
+
+/// A physical-time source that reads the model files of publishers, with no system call, and
+/// falls back to [`PhysicalClock`](super::PhysicalClock).
+///
+/// [`MeasuredClock::read`] takes the model files in their order and gives the first reading with
+/// a bound relative to its reference. Without one, it gives the reading of the kernel. Each
+/// reading names its source. A reading also gives a [`Mark`], from which
+/// [`MeasuredClock::confirm`] later gives a confirmed reading.
+#[derive(Debug)]
+pub struct MeasuredClock(sys::Clock);
+
+impl MeasuredClock {
+    /// Opens the model files at `models`, from 1 to 4, in their order. `writer` is the user ID of
+    /// the trusted writer: each file must have that owner, and only that owner may write it.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError`] when a file does not open, is not a file of `writer`, or has no layout yet.
+    pub fn open(models: &[&Path], writer: u32) -> Result<Self, OpenError> {
+        sys::Clock::open(models, writer).map(Self)
+    }
+
+    /// Reads the physical time now, and gives its mark.
+    #[must_use]
+    pub fn read(&self) -> (Reading, Mark) {
+        self.0.read()
+    }
+
+    /// The confirmed reading at `mark`.
+    #[must_use]
+    pub fn confirm(&self, mark: Mark) -> Confirmation {
+        self.0.confirm(mark)
+    }
+}
+
+cfg_select! {
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(all(test, loom))
+    ) => {
+        mod sys;
+    }
+    _ => {
+        /// No measured physical time on this target.
+        mod sys {
+            use core::time::Duration;
+            use std::path::Path;
+
+            use super::{Check, Confirmation, Mark, OpenError, PublisherSettings, PublisherState, SampleError};
+            use crate::time::Reading;
+
+            /// No value of this type exists.
+            #[derive(Debug)]
+            pub(super) struct Publisher(!);
+
+            impl Publisher {
+                pub(super) fn ptp(
+                    _device: &Path,
+                    _model: &Path,
+                    _settings: PublisherSettings,
+                ) -> Result<Self, OpenError> {
+                    Err(OpenError::Unsupported)
+                }
+
+                pub(super) fn sample(&mut self) -> Result<Check, SampleError> {
+                    self.0
+                }
+
+                pub(super) fn next_sample(&self) -> Duration {
+                    self.0
+                }
+
+                pub(super) fn state(&self) -> PublisherState {
+                    self.0
+                }
+            }
+
+            /// No value of this type exists.
+            #[derive(Debug)]
+            pub(super) struct Clock(!);
+
+            impl Clock {
+                pub(super) fn open(_models: &[&Path], _writer: u32) -> Result<Self, OpenError> {
+                    Err(OpenError::Unsupported)
+                }
+
+                pub(super) fn read(&self) -> (Reading, Mark) {
+                    self.0
+                }
+
+                pub(super) fn confirm(&self, _mark: Mark) -> Confirmation {
+                    self.0
+                }
+            }
+        }
+    }
+}

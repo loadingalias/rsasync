@@ -22,6 +22,8 @@
 //! turns, waits, and voluntary context switches of all of the operations, and the CPU time of the
 //! process. `probe/run-file.sh` compares it with fio at queue depth 1 on one host, and
 //! `probe/run-roofline.sh` compares its reads with fio and `t/io_uring` at each queue depth.
+//!
+//! `probe time` checks measured physical time against a PTP hardware clock (`probe/run-time.sh`).
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod client;
@@ -31,6 +33,8 @@ mod file;
 mod histogram;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod server;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod time;
 
 /// The bytes of each request, and of its response.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -44,12 +48,13 @@ fn main() -> Result<(), String> {
         Some((command, rest)) if command == "server" => server::run(&server::Plan::parse(rest)?),
         Some((command, rest)) if command == "client" => client::run(client::Plan::parse(rest)?),
         Some((command, rest)) if command == "file" => file::run(&file::Plan::parse(rest)?),
+        Some((command, rest)) if command == "time" => time::run(rest),
         _ => Err(
             "usage: probe server --workers N --port P --completions N [--movable N --bursts \
                   none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND \
                   --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] | \
                   probe file --path FILE --op read|write --block BYTES --size BYTES \
-                  --count N --seed N --drive turn|spin [--depth N]"
+                  --count N --seed N --drive turn|spin [--depth N] | probe time publish|read|check"
                 .to_owned(),
         ),
     }

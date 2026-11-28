@@ -45,6 +45,12 @@ name = "poll_budget"
 harness = false
 required-features = ["local"]
 
+# The cost of a read of measured physical time against one raw-clock read, with no other crate.
+[[bench]]
+name = "measured_read"
+harness = false
+required-features = ["std"]
+
 [lints]
 workspace = true
 

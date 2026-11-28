@@ -73,6 +73,34 @@ impl NativeClock {
     }
 }
 
+/// `CLOCK_MONOTONIC_RAW` of Linux: the oscillator of the system, which no time daemon slews or
+/// steps. Measured physical time reads it, so it has the cfg of that code. It does not advance
+/// while the system is suspended.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(all(test, loom))
+))]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RawClock(sys::Source);
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(all(test, loom))
+))]
+impl RawClock {
+    /// The raw clock, or `None` when the kernel does not know it.
+    pub(super) fn new() -> Option<Self> {
+        sys::Source::raw().map(|(source, _)| Self(source))
+    }
+
+    /// The nanoseconds since the origin of the clock.
+    pub(super) fn now(self) -> u64 {
+        self.0.now()
+    }
+}
+
 cfg_select! {
     any(
         all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -95,7 +123,8 @@ cfg_select! {
             const CLOCK_BOOTTIME: c_int = 7;
             #[cfg(target_os = "macos")]
             const CLOCKS: [c_int; 2] = [CLOCK_MONOTONIC_RAW, CLOCK_UPTIME_RAW];
-            #[cfg(target_os = "macos")]
+            /// The same value on Linux and macOS.
+            #[cfg(any(target_os = "macos", not(all(test, loom))))]
             const CLOCK_MONOTONIC_RAW: c_int = 4;
             #[cfg(target_os = "macos")]
             const CLOCK_UPTIME_RAW: c_int = 8;
@@ -128,12 +157,22 @@ cfg_select! {
             impl Source {
                 /// The clock of the domain with `suspend`, and its resolution. `None` when the system
                 /// does not know the clock, for example a kernel without it.
-                #[expect(unsafe_code, reason = "the call writes only the `timespec` that it gets")]
                 pub(super) fn new(suspend: Suspend) -> Option<(Self, Duration)> {
-                    let clock = match suspend {
+                    Self::checked(match suspend {
                         Suspend::Advances => CLOCKS[0],
                         Suspend::Pauses => CLOCKS[1],
-                    };
+                    })
+                }
+
+                /// `CLOCK_MONOTONIC_RAW` of Linux, and its resolution.
+                #[cfg(all(target_os = "linux", not(all(test, loom))))]
+                pub(super) fn raw() -> Option<(Self, Duration)> {
+                    Self::checked(CLOCK_MONOTONIC_RAW)
+                }
+
+                /// `clock` and its resolution, when the system knows the clock.
+                #[expect(unsafe_code, reason = "the call writes only the `timespec` that it gets")]
+                fn checked(clock: c_int) -> Option<(Self, Duration)> {
                     let mut res = Timespec { tv_sec: 0, tv_nsec: 0 };
                     // SAFETY: `res` is a valid `timespec` for the call to write.
                     if unsafe { clock_getres(clock, &raw mut res) } != 0 {

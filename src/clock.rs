@@ -30,6 +30,8 @@
 //! ```
 
 #[cfg(feature = "std")]
+mod measured;
+#[cfg(feature = "std")]
 mod native;
 #[cfg(feature = "std")]
 mod physical;
@@ -43,6 +45,10 @@ use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::time::{ClockDomain, Instant, TimeError};
 
+#[cfg(feature = "std")]
+pub use measured::{
+    Check, Confirmation, Mark, MeasuredClock, OpenError, Publisher, PublisherSettings, PublisherState, SampleError,
+};
 #[cfg(feature = "std")]
 pub use native::NativeClock;
 #[cfg(feature = "std")]

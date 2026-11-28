@@ -186,6 +186,9 @@ pub enum ReadingSource {
     SystemClock,
     /// The caller supplied the bound.
     Caller,
+    /// A PTP hardware clock is the reference. The source measured the bound relative to the clock,
+    /// and the caller supplied the error of the clock against UTC.
+    PtpClock,
 }
 
 /// A physical-time reading: an estimate, an uncertainty bound or "unknown", and its source.
@@ -193,6 +196,10 @@ pub enum ReadingSource {
 /// The estimate is the time since the Unix epoch, 1970-01-01 00:00:00 UTC, with no leap seconds.
 /// The true time is between the estimate minus the bound and the estimate plus the bound. A
 /// reading gives no distributed order, database visibility, or authorization.
+///
+/// A source that reads a reference, such as a PTP hardware clock, also gives the bound relative
+/// to that reference: [`Reading::relative_bound`]. The bound against UTC adds the error of the
+/// reference, so it is unknown when that error is unknown.
 ///
 /// ```
 /// # extern crate rstypes as rsasync;
@@ -214,15 +221,57 @@ pub enum ReadingSource {
 pub struct Reading {
     estimate: Duration,
     bound: Option<Duration>,
+    relative: Option<Duration>,
     source: ReadingSource,
 }
 
 impl Reading {
-    /// Returns a reading. A `bound` of `None` is an unknown bound.
+    /// Returns a reading. A `bound` of `None` is an unknown bound. The bound relative to a
+    /// reference is unknown.
     pub const fn new(estimate: Duration, bound: Option<Duration>, source: ReadingSource) -> Self {
         Self {
             estimate,
             bound,
+            relative: None,
+            source,
+        }
+    }
+
+    /// Returns a reading with the bound `relative` against its reference, and the error of the
+    /// reference against UTC. The bound against UTC is their sum. It is unknown when
+    /// `reference_error` is `None`, or when a [`Duration`] cannot hold the sum.
+    ///
+    /// ```
+    /// # extern crate rstypes as rsasync;
+    /// use core::time::Duration;
+    /// use rsasync::time::{Reading, ReadingSource, TimeError};
+    ///
+    /// let estimate = Duration::from_secs(1_800_000_000);
+    /// let relative = Duration::from_micros(2);
+    /// let reading = Reading::measured(estimate, relative, None, ReadingSource::PtpClock);
+    /// // Two readings of one reference compare with the relative bound.
+    /// assert_eq!(reading.relative_bound(), Some(relative));
+    /// // A check against UTC refuses: the error of the reference is unknown.
+    /// assert_eq!(reading.latest(), Err(TimeError::UnknownBound));
+    ///
+    /// let error = Some(Duration::from_micros(40));
+    /// let reading = Reading::measured(estimate, relative, error, ReadingSource::PtpClock);
+    /// assert_eq!(reading.bound(), Some(Duration::from_micros(42)));
+    /// ```
+    pub const fn measured(
+        estimate: Duration,
+        relative: Duration,
+        reference_error: Option<Duration>,
+        source: ReadingSource,
+    ) -> Self {
+        let bound = match reference_error {
+            Some(error) => relative.checked_add(error),
+            None => None,
+        };
+        Self {
+            estimate,
+            bound,
+            relative: Some(relative),
             source,
         }
     }
@@ -232,9 +281,16 @@ impl Reading {
         self.estimate
     }
 
-    /// Returns the uncertainty bound, or `None` when the bound is unknown.
+    /// Returns the uncertainty bound against UTC, or `None` when the bound is unknown.
     pub const fn bound(self) -> Option<Duration> {
         self.bound
+    }
+
+    /// Returns the uncertainty bound relative to the reference of the source, with no error of the
+    /// reference itself, or `None` when the source has no such bound. Compare it only with the
+    /// readings of sources that have the same reference.
+    pub const fn relative_bound(self) -> Option<Duration> {
+        self.relative
     }
 
     /// Returns the source of the reading.

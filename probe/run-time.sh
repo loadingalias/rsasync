@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# The evidence of measured physical time (R113) on an EC2 host with the ENA PTP hardware clock:
+# the targets aws-linux-x64-h1 (i7i.xlarge) and aws-linux-arm64-h2 (i8g.xlarge), on Ubuntu 26.04.
+# From the root of the checkout:
+#
+#   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh
+#
+# 1. Turn on the PTP clock of the ENA device, and make it the preferred source of chrony, as the
+#    EC2 guide for the clock gives.
+# 2. For 1800 s, run one publisher, 8 readers, and the checker. At 600 s, step CLOCK_REALTIME by
+#    +60 s for 5 s. At 900 s, stop the publisher for 120 s. At 1200 s, start a second publisher,
+#    and at 1210 s, kill the first one.
+# 3. Print the read counters of the device, the state of each publisher each minute, the readings
+#    around each event, the summaries, chrony's terms, and the cost
+#    of a read against one read of CLOCK_MONOTONIC_RAW, with the system calls of that run.
+#
+# The gate tests run as their own command on the same target: `bash -c 'cargo xtask test'`.
+set -euo pipefail
+
+seconds=1800
+out="$(mktemp -d)"
+model=/run/rsasync/ptp0
+uname -rv
+cat /sys/devices/virtual/dmi/id/product_name 2>/dev/null || true
+
+# 1. The clock. The ENA driver of Linux turns it off by default.
+interface="$(for path in /sys/class/net/*; do
+    [ "$(basename "$(readlink -f "$path/device/driver" 2>/dev/null)")" = ena ] && basename "$path" && break
+done)"
+pci="pci/$(basename "$(readlink -f "/sys/class/net/$interface/device")")"
+if [ ! -e /dev/ptp0 ]; then
+    sudo devlink dev param set "$pci" name enable_phc value true cmode driverinit
+    sudo devlink dev reload "$pci"
+    for _ in $(seq 30); do [ -e /dev/ptp0 ] && break; sleep 1; done
+fi
+cat /sys/class/ptp/ptp0/clock_name
+# The counters of the device reads: debugfs of the ENA device, as root.
+counters="/sys/kernel/debug/$(basename "$(readlink -f "/sys/class/net/$interface/device")")/phc_stats"
+echo 'refclock PHC /dev/ptp0 poll 0 delay 0.000010 prefer' | sudo tee /etc/chrony/conf.d/ptp.conf >/dev/null
+sudo systemctl restart chrony
+sleep 30
+chronyc -n sources
+
+# 2. The run. With the setup, it ends within the 60 min lease of an evidence host.
+echo "device counters before: $(sudo cat "$counters" 2>&1 | tr '\n' ' ' || true)"
+cargo build --release --locked -p probe
+probe="$PWD/target/release/probe"
+# Cargo prints the path of the benchmark binary as "Executable benches/measured_read.rs (<path>)".
+bench="$(cargo bench --locked --bench measured_read --no-run 2>&1 | sed -n 's/^ *Executable benches\/measured_read.rs (\(.*\))$/\1/p')"
+[ -x "$bench" ] || { echo "no benchmark binary: '$bench'"; exit 1; }
+sudo mkdir -p /run/rsasync
+sudo "$probe" time publish --device /dev/ptp0 --model "$model" --floor-ppb 1000 --seconds "$seconds" >"$out/a.json" &
+sleep 5
+first="$(pgrep -f "^$probe time publish")"
+for reader in $(seq 8); do
+    "$probe" time read --model "$model" --writer 0 --rate 1000 --seconds "$((seconds - 10))" >"$out/read-$reader.json" &
+done
+sudo "$probe" time check --model "$model" --writer 0 --device /dev/ptp0 --rate 2 --seconds "$((seconds - 10))" >"$out/check.json" &
+check=$!
+(for _ in $(seq "$seconds"); do chronyc -c tracking; sleep 1; done) >"$out/tracking.csv" &
+tracking=$!
+
+sleep 595
+echo "step: +60 s at $(date -u +%T)"
+sudo date -s "@$(($(date +%s) + 60))" >/dev/null
+sleep 5
+sudo date -s "@$(($(date +%s) - 60))" >/dev/null
+sleep 295
+echo "stop: publisher $first for 120 s at $(date -u +%T)"
+sudo kill -STOP "$first"
+sleep 120
+# A stop of its command also stops sudo, which then cannot reap the command at its end and keeps
+# the session open. Continue both.
+sudo kill -CONT "$first" "$(ps -o ppid= -p "$first" | tr -d ' ')"
+sleep 180
+echo "second publisher at $(date -u +%T)"
+sudo "$probe" time publish --device /dev/ptp0 --model "$model" --floor-ppb 1000 --seconds 1200 >"$out/b.json" &
+sleep 10
+echo "kill: publisher $first at $(date -u +%T)"
+sudo kill -KILL "$first"
+wait "$check" || echo "the checker ended with status $?"
+kill "$tracking" || true
+sleep 15
+
+# 3. The results.
+echo "device counters after: $(sudo cat "$counters" 2>&1 | tr '\n' ' ' || true)"
+echo "publisher a, each minute:"
+cat "$out/a.json"
+echo "publisher b, each minute:"
+cat "$out/b.json"
+cat "$out"/read-*.json
+grep -E '"miss"' "$out/check.json" | head -20 || true
+# The readings of the checker, which started 5 s after publisher a: the step at 595 s, the stop at
+# 895 s, the resume at 1015 s, and the takeover at 1205 s of the checker.
+echo "the readings around each event:"
+awk -F'[:,]' '/"ms"/ { ms = $2 + 0
+    if ((ms >= 593000 && ms <= 606000) || (ms >= 893000 && ms <= 898500) ||
+        (ms >= 1013000 && ms <= 1020000) || (ms >= 1203000 && ms <= 1212000)) print }' "$out/check.json"
+tail -1 "$out/check.json"
+# chrony's terms: |offset| + root dispersion + root delay / 2, in nanoseconds.
+awk -F, '{ offset = $5 < 0 ? -$5 : $5; print int((offset + $12 + $11 / 2) * 1e9) }' "$out/tracking.csv" |
+    sort -n | awk '{ value[NR] = $1 } END { print "chrony terms: p50 " value[int(NR / 2)] " ns, max " value[NR] " ns, " NR " lines" }'
+
+# The cost of a read, with only publisher b on the host, and the system calls of one more run.
+"$bench" "$model" 0
+if command -v strace >/dev/null; then
+    strace -c -f -o "$out/strace.txt" "$bench" "$model" 0 >/dev/null
+    tail -3 "$out/strace.txt"
+fi
+sudo pkill -f "^$probe time publish" || true
+rm -rf "$out"

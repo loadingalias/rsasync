@@ -5,6 +5,10 @@ uncertainty bound or "unknown", and the source of the bound. Use it where a deci
 of the world, for example the expiry of a certificate or a token, and needs to know how wrong the
 time can be. rsasync is in development, and its alpha releases are on crates.io.
 
+On a Linux host with a PTP hardware clock, `rsasync::clock::MeasuredClock` gives a bound that it
+measures, which is much smaller than the bound of the kernel. See
+[Measured physical time](#measured-physical-time).
+
 A reading gives no distributed order, database visibility, or authorization. A deadline uses a
 monotonic clock of [Clocks](clocks.md), not a reading.
 
@@ -77,10 +81,162 @@ assert_eq!(reading.bound(), Some(Duration::from_millis(20)));
 assert_eq!(reading.source(), ReadingSource::Caller);
 ```
 
+## Measured physical time
+
+The bound of the kernel grows by 500 µs each second between two updates of the time daemon,
+because the kernel assumes the worst oscillator. A measured reading uses only measured terms and
+the values that you give. A `Publisher` reads a PTP hardware clock and publishes a model of it in a
+model file. Each `MeasuredClock` maps that file and reads it with no system call. This is not in a
+published release yet.
+
+| Target | Measured physical time |
+| --- | --- |
+| Linux, x86_64 and aarch64, kernel 6.12 or later, with a PTP clock whose driver reads it between two reads of the raw clock | Yes. The ENA PTP clock of EC2 is the qualified device |
+| Each other target or kernel | `OpenError::Unsupported`. Use `PhysicalClock` |
+
+### How the bound is measured
+
+1. The publisher reads the PTP clock between two reads of `CLOCK_MONOTONIC_RAW`, the oscillator of
+   the host, which no time daemon slews or steps. The clock took its time inside that bracket, so
+   half the bracket bounds the error of the read. It keeps the narrowest bracket of each call.
+2. The samples measure the rate of the oscillator against the PTP clock. The estimate is the last
+   sample, advanced by the raw time since then at that rate.
+3. The bound relative to the PTP clock is half the bracket, plus the age of the sample times two
+   rates: the rate bound ρ, and the uncertainty of the measured rate. ρ bounds the change of the
+   rate of the oscillator within the kept samples, 16 s with the default budget. You give its
+   floor. The publisher compares the rate of the older half of its samples with the newer half,
+   and it raises ρ when that change passes a quarter of ρ.
+4. Each sample checks the prediction of the sample before it. A miss makes the readings unknown
+   until a check passes again. The publisher reports it as `Check::Missed`. A refused read of the
+   device gives no sample, so the model ages: its bound grows with the age of the newest sample,
+   and the readings become unknown at the age limit.
+5. The bound against UTC adds the error of the PTP clock against UTC, which you give. Without it,
+   `Reading::bound()` is `None`, and `Reading::relative_bound()` keeps the measured bound.
+
+### Publish the model
+
+Prerequisites:
+
+- The ENA driver turns its PTP clock off by default. Turn it on one time, as root, with the PCI
+  address of the ENA device: `devlink dev param set pci/<address> name enable_phc value true cmode
+  driverinit`, then `devlink dev reload pci/<address>`. The clock then is `/dev/ptp0`.
+- The publisher needs read permission of the device. By default, only root has it.
+- Put the model file on a local file system, such as `/run`. Its file lock works only there.
+
+```rust
+use core::time::Duration;
+use std::path::Path;
+use std::thread;
+
+use rsasync::clock::{Check, OpenError, Publisher, PublisherSettings};
+
+// The floor of ρ, in parts per 10^9, from a qualification of the host type: 1_000 on
+// i7i.xlarge, and 3_000 on i8g.xlarge (see Evidence).
+let settings = PublisherSettings::new(1_000);
+let mut publisher = loop {
+    match Publisher::ptp(Path::new("/dev/ptp0"), Path::new("/run/rsasync/ptp0"), settings) {
+        Ok(publisher) => break publisher,
+        // Another process publishes this file. Its lock ends with that process.
+        Err(OpenError::Published) => thread::sleep(Duration::from_millis(100)),
+        Err(error) => return Err(error.into()),
+    }
+};
+loop {
+    thread::sleep(publisher.next_sample());
+    match publisher.sample() {
+        Ok(Check::Missed) => { /* alert: the readings are unknown until a check passes */ }
+        Ok(_) => {}
+        Err(_) => { /* no sample: the model ages, so sample again at the next time */ }
+    }
+}
+```
+
+The publisher starts no thread. Drive it from a thread or a task. One process for each host
+publishes a model file. A second process that tries gets `OpenError::Published`, and it can take the
+file when the first process ends.
+
+`Publisher::state()` gives the rate terms of the model, in parts per 10^9: `rate_bound_ppb`, ρ in
+use; `rate_change_ppb`, the largest change of the rate that the samples show, less its
+uncertainty; `rate_change_uncertainty_ppb`, the smallest change that they can show; and
+`rate_uncertainty_ppb`, the uncertainty of the measured rate. Send an alert when `rate_bound_ppb`
+is above your floor: the oscillator of the host changes its rate more than your qualification
+permits.
+
+| `PublisherSettings` | Default | Meaning |
+| --- | --- | --- |
+| `new(rate_floor_ppb)` | No default | The floor of ρ, in parts per 10^9 |
+| `reference_error(error)` | Unknown | The error of the PTP clock against UTC |
+| `reference_ahead_of_utc(ahead)` | 0 | The time that the clock is ahead of UTC, for example 37 s on TAI |
+| `reads(per_call, per_second)` | 5, 40 | The reads of the device in each sample, from 1 to 25, and in each second. Keep the reads of the time daemon and of each other reader of the device below the limit of the device. The ENA clock refuses reads above 125 each second |
+| `age_limit(limit)` | 1 s | The age of the newest sample beyond which a reading is unknown |
+
+### Read and confirm
+
+```rust
+use std::path::Path;
+
+use rsasync::clock::{Confirmation, MeasuredClock};
+
+// The model files in their order, and the user ID of their trusted writer: root.
+let clock = MeasuredClock::open(&[Path::new("/run/rsasync/ptp0")], 0)?;
+let (reading, mark) = clock.read();
+// Later, after the next sample of the publisher:
+match clock.confirm(mark) {
+    Confirmation::Confirmed(confirmed) => { /* store `confirmed` as evidence */ }
+    Confirmation::Pending(wait) => { /* ask again after `wait` */ }
+    Confirmation::Unknown | Confirmation::Expired => { /* the time at the mark is not confirmed */ }
+}
+```
+
+`MeasuredClock::read` gives the first reading of its model files that has a bound, with
+`ReadingSource::PtpClock`. Without one, for example when the publisher stopped for longer than its
+age limit, it gives the reading of `PhysicalClock`. Use the immediate reading for a decision that
+needs the time now.
+
+A confirmed reading waits for the next sample, about 125 ms with the default budget. Its bound is
+the intersection of the prediction forward from the sample before the mark and the prediction back
+from the sample after it, so it is never wider than the immediate bound. It exists only when the
+sample after the mark passed its check, so a fault that the check finds makes it unknown, not
+wrong. Use it for a time that you store as evidence. A mark is valid on its host until the kept
+samples move past it, 128 samples. After that, it gives `Confirmation::Expired`.
+
+### Errors
+
+| Error | Cause | Recovery |
+| --- | --- | --- |
+| `OpenError::Unsupported` | The target, the kernel, or the driver cannot read the clock in the raw clock | Use `PhysicalClock` |
+| `OpenError::Published` | Another process publishes the model file | Read it with a `MeasuredClock`, or try again later |
+| `OpenError::Settings` | A setting is out of its range, or the number of model files is not from 1 to 4 | Correct the setting |
+| `OpenError::Device(kind)` | The device does not open or read, for example with no permission | Grant the permission, or correct the path |
+| `OpenError::File(kind)` | The model file does not open, grow, or map | Correct the path or its permission |
+| `OpenError::Layout` | The model file is shorter than its layout: no publisher wrote it yet | Start the publisher, then open again |
+| `OpenError::Untrusted` | Another user owns the model file, or its group or other users can write it | Give the file to its writer with the mode `0644`, and give that writer's user ID |
+| `SampleError::Early(wait)` | The read budget does not permit a sample yet | Sample after `wait`, the value of `next_sample()` |
+| `SampleError::Refused(kind)` | The device refused the read, for example above its read limit | Report an alert, and sample again at the next time. The readings keep a sound bound until the age limit |
+| `SampleError::Invalid` | The device gave a time before the Unix epoch, or a bracket that runs back | Sample again, and check the device |
+
+### Limits
+
+- A system suspend stops the raw clock, so an immediate reading can be wrong until the next
+  sample. The check of that sample misses, so a confirmed reading cannot be wrong for this reason.
+  The check finds a stop that is larger than its allowance: the two half brackets, plus the rate
+  bound and the uncertainty of the rate over the interval, about 2 µs on EC2. A smaller step of the
+  raw clock is outside the bound of both readings.
+- The model file names the boot of the kernel. A reader takes no bound from the model of another
+  boot, because the raw clock restarts at each boot.
+- The in-tree ENA driver does not publish the error of its clock against UTC. Without your value,
+  each bound is relative to the PTP clock.
+- A step of the PTP clock, for example at a leap second, misses a check. A clock that smears a leap
+  second differs from UTC by up to 0.5 s near the leap second, and that difference is not in the
+  bound.
+- Each process that can write the model file can forge each bound. Keep the file writable only by
+  its writer.
+
 ## Steps of the civil clock
 
 A correction or a step of the civil clock changes the next reading. It never changes an instant of a
-`NativeClock`, so it never moves a deadline or a timer. A set of the civil clock on Linux also
+`NativeClock` or of a measured reading, so it never moves a deadline, a timer, or a measured
+estimate. A set of the civil clock on Linux also
 clears the synchronized state of the kernel, so the readings have an unknown bound until the time
 daemon synchronizes the clock again.
 
@@ -99,3 +255,35 @@ On EC2 c8g.4xlarge, Ubuntu 26.04, Linux 7.0.0-1016-aws, aarch64, with chrony syn
 same service, a reading had a bound of 1.111 ms and `ReadingSource::SystemClock`.
 
 On macOS, a reading has an unknown bound. No Windows run has occurred yet.
+
+### Measured physical time
+
+On EC2 i7i.xlarge (x86_64) and i8g.xlarge (aarch64, Graviton4), Ubuntu 26.04, Linux
+7.0.0-1018-aws, the ENA PTP clock was on, and chrony used it as its preferred source. In 30
+minutes on each host, one publisher at the default budget served 8 reader processes. A separate
+checker read the PTP clock with its own code twice each second and compared each reading with it.
+
+| Measure | i7i.xlarge | i8g.xlarge |
+| --- | --- | --- |
+| Readings that missed the PTP clock: immediate, confirmed | 0 of 3,340, 0 of 3,330 | 0 of 3,340, 0 of 3,330 |
+| Bound relative to the PTP clock, p50 and p99 | 864 ns, 925 ns | 693 ns, 1,317 ns |
+| Confirmed bound, p50 and p99 | 805 ns, 847 ns | 599 ns, 690 ns |
+| chrony's terms (offset, root dispersion, half the root delay), p50 | 6.3 µs | 6.4 µs |
+| The bound of the kernel, p50 | 6 µs | 506 µs |
+| `MeasuredClock::read`, and one read of `CLOCK_MONOTONIC_RAW` | 42.1 ns, 21.5 ns | 59.2 ns, 31.7 ns |
+| Largest ρ in use, with a floor of 1 ppm | 1 ppm | 2.6 ppm |
+| Largest measured change of the rate in 16 s | Below 0.4 ppm, the smallest that it can show | At least 0.65 ppm |
+
+- The bound of the kernel is chrony's value plus 0 or 500 µs, by the time of the read in its
+  second, so its p50 depends on that time.
+- The device counters showed about 131,000 reads of the PTP clock by all of its readers, chrony
+  too, with none expired, skipped, or failed. `strace` counted 74 system calls on i7i.xlarge, and
+  76 on i8g.xlarge, in a run of about 1.4 × 10^8 reads, so a read makes no system call.
+- A step of `CLOCK_REALTIME` by +60 s changed no reading. A stop of the publisher grew the bound by
+  ρ plus the uncertainty of the rate each second, and the readings came from `PhysicalClock` after
+  the age limit of 1 s. A second process took the model file when the first one ended, and its
+  readings had a bound again 0.5 s later.
+- The oscillator of i8g.xlarge changed its rate by more than a quarter of the 1 ppm floor, so the
+  publisher raised ρ. Its qualified floor is 3 ppm. On i7i.xlarge, 1 ppm held at the floor.
+- The relative bound has no error of the PTP clock against UTC, because the in-tree ENA driver does
+  not publish it.

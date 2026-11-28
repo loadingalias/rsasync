@@ -1,0 +1,425 @@
+//! Tests of measured physical time through the production model and model file. A known
+//! reference path gives each sample and each expected time.
+
+use alloc::format;
+use alloc::vec::Vec;
+use core::time::Duration;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
+
+use super::file::{self, Header, Source, WORDS};
+use super::map::{Access, Mapping};
+use super::model::{self, Entry, Model, Sample};
+use super::{Check, Confirmation, MeasuredClock, OpenError, sys};
+use crate::clock::native::RawClock;
+use crate::time::ReadingSource;
+
+/// The interval of the samples: 5 reads at 40 reads each second.
+const INTERVAL: u64 = 125_000_000;
+const AGE_LIMIT: u64 = 1_000_000_000;
+/// A rate floor of 1 ppm.
+const RATE_FLOOR_PPT: u64 = 1_000_000;
+
+/// A small generator, so each run sees the same path.
+struct Generator(u64);
+
+impl Generator {
+    /// A value from 0 to `below`, exclusive.
+    fn below(&mut self, below: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % below
+    }
+}
+
+/// A reference that runs 6.7 ppm faster than the raw clock, as on a Graviton4 host, with a slow
+/// change of the rate of up to 0.1 ppm, and an offset that a step of the raw clock changes.
+struct Reference {
+    origin: u64,
+    step: u64,
+    step_at: u64,
+}
+
+impl Reference {
+    fn new(origin: u64) -> Self {
+        Self {
+            origin,
+            step: 0,
+            step_at: u64::MAX,
+        }
+    }
+
+    /// The true reference time at the raw instant `raw`.
+    fn at(&self, raw: u64) -> u64 {
+        let raw_i = i128::from(raw);
+        // 6.7 ppm, and a change that rises to 0.1 ppm over 100 s.
+        let rate_ppt = 6_700_000 + i128::from(raw.min(100_000_000_000) / 1_000_000);
+        let gained = raw_i * rate_ppt / 1_000_000_000_000;
+        let step = if raw >= self.step_at { self.step } else { 0 };
+        u64::try_from(i128::from(self.origin) + raw_i + gained).unwrap() + step
+    }
+
+    /// A sample at the raw instant `start`: a bracket of 1.1 to 1.6 us, with the time of the
+    /// reference at a random point inside it.
+    fn sample(&self, start: u64, generator: &mut Generator) -> Sample {
+        let width = 1_100 + generator.below(500);
+        let latch = start + generator.below(width + 1);
+        Sample::bracket(start, self.at(latch), start + width).unwrap()
+    }
+}
+
+/// Whether `estimate` with `bound` contains `truth`.
+fn contains((estimate, bound): (u64, u64), truth: u64) -> bool {
+    estimate.abs_diff(truth) <= bound
+}
+
+#[test]
+fn each_bound_of_a_model_contains_the_time_of_its_reference() {
+    let path = Reference::new(1_800_000_000_000_000_000);
+    let mut generator = Generator(0x9e37_79b9_7f4a_7c15);
+    let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
+    let mut before: Option<Entry> = None;
+    let mut bounded = 0;
+    for number in 1..=2_000 {
+        let (after, check) = model.add(path.sample(number * INTERVAL, &mut generator));
+        if number > 2 {
+            assert_eq!(check, Check::Passed, "sample {number}");
+        }
+        if let Some(before) = before.filter(|before| before.checked) {
+            // At the sample, and at random instants up to the next sample.
+            let offsets = [0, generator.below(INTERVAL), generator.below(INTERVAL)];
+            for raw in offsets.map(|offset| before.sample.raw + offset) {
+                let truth = path.at(raw);
+                let immediate = model::read(&before, raw, AGE_LIMIT).unwrap();
+                assert!(contains(immediate, truth), "{immediate:?} at {raw}, truth {truth}");
+                let confirmed = model::confirm(&before, &after, raw, AGE_LIMIT).unwrap();
+                assert!(contains(confirmed, truth), "{confirmed:?} at {raw}, truth {truth}");
+                assert!(confirmed.1 <= immediate.1, "{confirmed:?} wider than {immediate:?}");
+                bounded += 1;
+            }
+        }
+        before = Some(after);
+    }
+    assert!(bounded > 5_900);
+    // The measured terms: about 0.8 us of half bracket and less than 0.2 us of rate bound.
+    let last = model::read(&before.unwrap(), before.unwrap().sample.raw + INTERVAL, AGE_LIMIT).unwrap();
+    assert!(last.1 < 1_200, "{last:?}");
+}
+
+/// The length of a segment of constant rate of a random path.
+const SEGMENT: u64 = 1_000_000_000;
+
+/// A random reference path: a rate of -30 to +30 ppm against the raw clock, which changes by up to
+/// 0.02 ppm at each 1 s segment, so by at most 0.34 ppm in the 17 s of a window and its age limit.
+/// At most one stop of the raw clock, of 0.2 to 5 ms, makes the reference that much further at
+/// each later raw instant.
+struct RandomPath {
+    origin: u64,
+    /// The offset from the raw clock at the start of each segment, and the rate of the segment.
+    segments: Vec<(i128, i128)>,
+    /// The raw instant and the length of the stop.
+    stop: Option<(u64, u64)>,
+}
+
+impl RandomPath {
+    fn new(generator: &mut Generator, length: u64) -> Self {
+        let mut rate = i128::from(generator.below(60_000_001)) - 30_000_000;
+        let mut offset = 0;
+        let segments = (0..=length / SEGMENT)
+            .map(|_| {
+                let segment = (offset, rate);
+                offset += i128::from(SEGMENT) * rate / 1_000_000_000_000;
+                rate += i128::from(generator.below(40_001)) - 20_000;
+                segment
+            })
+            .collect();
+        let stop = (generator.below(2) == 0).then(|| {
+            (
+                length / 4 + generator.below(length / 2),
+                200_000 + generator.below(4_800_000),
+            )
+        });
+        Self {
+            origin: 1_800_000_000_000_000_000,
+            segments,
+            stop,
+        }
+    }
+
+    fn at(&self, raw: u64) -> u64 {
+        let (offset, rate) = self.segments[usize::try_from(raw / SEGMENT).unwrap()];
+        let within = i128::from(raw % SEGMENT);
+        let stop = self.stop.filter(|&(at, _)| raw >= at).map_or(0, |(_, length)| length);
+        u64::try_from(i128::from(self.origin + raw + stop) + offset + within * rate / 1_000_000_000_000).unwrap()
+    }
+
+    /// Whether the stop is after `start` and at or before `end`.
+    fn stops_in(&self, start: u64, end: u64) -> bool {
+        self.stop.is_some_and(|(at, _)| start < at && at <= end)
+    }
+}
+
+#[test]
+fn each_bound_contains_the_time_of_random_paths_and_a_found_stop_confirms_nothing() {
+    let (mut immediates, mut confirms, mut stops) = (0, 0, 0);
+    for seed in 1..=64_u64 {
+        let mut generator = Generator(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let length = 60 * SEGMENT;
+        let path = RandomPath::new(&mut generator, length);
+        let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
+        let mut before: Option<Entry> = None;
+        let mut raw = INTERVAL;
+        while raw < length {
+            // A bracket of 0.5 to 5 us, with the time of the reference at a random point inside it.
+            let width = 500 + generator.below(4_501);
+            let latch = raw + generator.below(width + 1);
+            let (after, check) = model.add(Sample::bracket(raw, path.at(latch), raw + width).unwrap());
+            if let Some(before) = before {
+                if path.stops_in(before.sample.raw, after.sample.raw) {
+                    // The stop is far above the allowance of the check.
+                    assert_eq!(check, Check::Missed, "seed {seed}");
+                    stops += 1;
+                }
+                for _ in 0..3 {
+                    let at = before.sample.raw + generator.below(after.sample.raw - before.sample.raw + 1);
+                    let truth = path.at(at);
+                    let immediate = model::read(&before, at, AGE_LIMIT);
+                    // An immediate reading after a stop and before the next check can be wrong.
+                    if let Some(immediate) = immediate.filter(|_| !path.stops_in(before.sample.raw, at)) {
+                        assert!(
+                            contains(immediate, truth),
+                            "seed {seed}: {immediate:?} at {at}, truth {truth}"
+                        );
+                        immediates += 1;
+                    }
+                    if let Some(confirmed) = model::confirm(&before, &after, at, AGE_LIMIT) {
+                        assert!(
+                            contains(confirmed, truth),
+                            "seed {seed}: {confirmed:?} at {at}, truth {truth}"
+                        );
+                        // The sample before can have no bound of its own: the second sample of a
+                        // model has a rate, but no check.
+                        if let Some(immediate) = immediate {
+                            assert!(confirmed.1 <= immediate.1, "seed {seed}: {confirmed:?}, {immediate:?}");
+                        }
+                        confirms += 1;
+                    }
+                }
+            }
+            before = Some(after);
+            // An interval of 100 to 150 ms. One read in 20 is refused, so the next sample comes one
+            // interval later.
+            let skipped = if generator.below(20) == 0 { 2 } else { 1 };
+            raw += skipped * (INTERVAL * 4 / 5 + generator.below(INTERVAL * 2 / 5));
+        }
+    }
+    assert!(
+        immediates > 50_000 && confirms > 50_000 && stops > 20,
+        "{immediates} {confirms} {stops}"
+    );
+}
+
+#[test]
+fn a_rate_change_beyond_a_quarter_of_the_floor_raises_the_rate_bound() {
+    let mut generator = Generator(0x0123_4567_89ab_cdef);
+    let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
+    // A rate that rises by 0.1 ppm each second, from +3 ppm.
+    let truth = |raw: u64| {
+        let raw = i128::from(raw);
+        // 3 ppm, and half of 1e-16 for each nanosecond squared: 0.1 ppm more each second.
+        let gained = raw * 3_000_000 / 1_000_000_000_000 + raw * raw / 20_000_000_000_000_000;
+        u64::try_from(1_800_000_000_000_000_000 + raw + gained).unwrap()
+    };
+    for number in 1..=32 {
+        let raw = number * INTERVAL;
+        let width = 1_100 + generator.below(500);
+        model.add(Sample::bracket(raw, truth(raw + width / 2), raw + width).unwrap());
+    }
+    // A quiet start: no change that the short window can show.
+    assert_eq!(model.state()[0], RATE_FLOOR_PPT);
+    for number in 33..=200 {
+        let raw = number * INTERVAL;
+        let width = 1_100 + generator.below(500);
+        model.add(Sample::bracket(raw, truth(raw + width / 2), raw + width).unwrap());
+    }
+    // The halves of the window differ by about 0.8 ppm, and their uncertainty is about 0.4 ppm.
+    let [rate_bound, change, _, _] = model.state();
+    assert!(change > RATE_FLOOR_PPT / 4, "{change}");
+    assert!(rate_bound > RATE_FLOOR_PPT, "{rate_bound}");
+}
+
+#[test]
+fn a_step_of_the_raw_clock_makes_readings_unknown_until_a_check_passes() {
+    let mut path = Reference::new(1_800_000_000_000_000_000);
+    let mut generator = Generator(0x2545_f491_4f6c_dd1d);
+    let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
+    let mut entries = Vec::new();
+    for number in 1..=40 {
+        entries.push(model.add(path.sample(number * INTERVAL, &mut generator)).0);
+    }
+    // A suspend of 5 ms: the raw clock stopped, so the reference is 5 ms further at each later
+    // raw instant.
+    path.step = 5_000_000;
+    path.step_at = 40 * INTERVAL + 1;
+    let mut checks = Vec::new();
+    for number in 41..=44 {
+        let (entry, check) = model.add(path.sample(number * INTERVAL, &mut generator));
+        entries.push(entry);
+        checks.push(check);
+    }
+    assert_eq!(checks, [Check::Missed, Check::Started, Check::Passed, Check::Passed]);
+    // No reading from the samples of the miss and of the new start has a bound.
+    for entry in &entries[40..42] {
+        assert_eq!(model::read(entry, entry.sample.raw, AGE_LIMIT), None);
+    }
+    // No mark from the last sample before the step to the first passed check has a confirmed
+    // reading: the first pair missed its check, and the second has no prediction.
+    for pair in entries[39..42].windows(2) {
+        let raw = pair[0].sample.raw + INTERVAL / 2;
+        assert_eq!(model::confirm(&pair[0], &pair[1], raw, AGE_LIMIT), None);
+    }
+    let raw = entries[42].sample.raw + INTERVAL / 2;
+    let confirmed = model::confirm(&entries[42], &entries[43], raw, AGE_LIMIT).unwrap();
+    assert!(contains(confirmed, path.at(raw)));
+}
+
+#[test]
+fn a_model_older_than_its_age_limit_has_no_bound() {
+    let path = Reference::new(1_800_000_000_000_000_000);
+    let mut generator = Generator(0x1234_5678_9abc_def1);
+    let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
+    let mut newest = Entry::default();
+    for number in 1..=10 {
+        newest = model.add(path.sample(number * INTERVAL, &mut generator)).0;
+    }
+    let raw = newest.sample.raw;
+    assert!(model::read(&newest, raw + AGE_LIMIT, AGE_LIMIT).is_some());
+    assert_eq!(model::read(&newest, raw + AGE_LIMIT + 1, AGE_LIMIT), None);
+    // A sample after a gap beyond the age limit starts a new model.
+    let (_, check) = model.add(path.sample(raw + AGE_LIMIT + 1 + INTERVAL / 2, &mut generator));
+    assert_eq!(check, Check::Started);
+}
+
+/// A model file in the directory of temporary files, which the drop removes.
+struct ModelFile(PathBuf);
+
+impl ModelFile {
+    fn new(name: &str, boot: [u64; 2]) -> (Self, Mapping) {
+        let path = std::env::temp_dir().join(format!("rsasync-{name}-{}", std::process::id()));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&path)
+            .unwrap();
+        file.set_len((WORDS * 8) as u64).unwrap();
+        let mapping = Mapping::new(&file, Access::Write).unwrap();
+        file::reset(
+            mapping.words(),
+            Header {
+                source: Source::PtpClock,
+                reference_error: Some(40_000),
+                age_limit: AGE_LIMIT,
+                interval: INTERVAL,
+                boot,
+            },
+        );
+        (Self(path), mapping)
+    }
+
+    fn open(&self) -> Result<MeasuredClock, OpenError> {
+        let writer = fs::metadata(&self.0).unwrap().uid();
+        MeasuredClock::open(&[self.0.as_path()], writer)
+    }
+}
+
+impl Drop for ModelFile {
+    fn drop(&mut self) {
+        fs::remove_file(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn a_measured_clock_reads_the_model_that_a_publisher_wrote_in_its_file() {
+    let (model_file, mapping) = ModelFile::new("model", sys::boot().unwrap());
+    let clock = model_file.open().unwrap();
+    // With no sample, a reading falls back to the kernel.
+    assert_eq!(clock.read().0.source(), ReadingSource::SystemClock);
+
+    // Samples up to now on the raw clock of this host, from a known path.
+    let raw = RawClock::new().unwrap();
+    let path = Reference::new(1_800_000_000_000_000_000);
+    let mut generator = Generator(0x0bad_cafe_f00d_d00d);
+    let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
+    let start = raw.now();
+    for number in 0..4 {
+        let entry = model
+            .add(path.sample(start - (4 - number) * INTERVAL, &mut generator))
+            .0;
+        file::publish(mapping.words(), &entry);
+    }
+    let (reading, mark) = clock.read();
+    let truth = Duration::from_nanos(path.at(mark.0));
+    assert_eq!(reading.source(), ReadingSource::PtpClock);
+    assert!(reading.relative_bound().unwrap() < Duration::from_millis(1));
+    // The bound against UTC adds the error of the reference.
+    assert_eq!(
+        reading.bound(),
+        Some(reading.relative_bound().unwrap() + Duration::from_micros(40))
+    );
+    assert!(reading.estimate().abs_diff(truth) <= reading.relative_bound().unwrap());
+
+    // A mark after the newest sample waits for the next one, which confirms it.
+    assert_eq!(
+        clock.confirm(mark),
+        Confirmation::Pending(Duration::from_nanos(INTERVAL))
+    );
+    let entry = model.add(path.sample(mark.0 + INTERVAL / 2, &mut generator)).0;
+    file::publish(mapping.words(), &entry);
+    let Confirmation::Confirmed(confirmed) = clock.confirm(mark) else {
+        panic!("{:?}", clock.confirm(mark));
+    };
+    assert!(confirmed.estimate().abs_diff(truth) <= confirmed.relative_bound().unwrap());
+    assert!(confirmed.relative_bound() <= reading.relative_bound());
+    // A mark before the kept samples has expired.
+    assert_eq!(clock.confirm(super::Mark(start - 10 * INTERVAL)), Confirmation::Expired);
+}
+
+#[test]
+fn a_model_file_that_another_user_can_write_is_refused() {
+    let (model_file, _mapping) = ModelFile::new("untrusted", sys::boot().unwrap());
+    let writer = fs::metadata(&model_file.0).unwrap().uid();
+    assert_eq!(
+        MeasuredClock::open(&[model_file.0.as_path()], writer + 1).unwrap_err(),
+        OpenError::Untrusted
+    );
+    for mode in [0o664, 0o646] {
+        fs::set_permissions(&model_file.0, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(model_file.open().unwrap_err(), OpenError::Untrusted, "{mode:o}");
+    }
+}
+
+#[test]
+fn a_model_file_of_an_earlier_boot_gives_no_bound() {
+    let [low, high] = sys::boot().unwrap();
+    let (model_file, mapping) = ModelFile::new("boot", [low, high ^ 1]);
+    let raw = RawClock::new().unwrap();
+    let path = Reference::new(1_800_000_000_000_000_000);
+    let mut generator = Generator(0x5eed_5eed_5eed_5eed);
+    let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
+    let start = raw.now();
+    for number in 0..4 {
+        let entry = model
+            .add(path.sample(start - (4 - number) * INTERVAL, &mut generator))
+            .0;
+        file::publish(mapping.words(), &entry);
+    }
+    let clock = model_file.open().unwrap();
+    let (reading, mark) = clock.read();
+    // The raw instants of the samples are of another boot, so the kernel gives the reading.
+    assert_eq!(reading.source(), ReadingSource::SystemClock);
+    assert_eq!(clock.confirm(mark), Confirmation::Unknown);
+}
