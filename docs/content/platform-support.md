@@ -191,7 +191,8 @@ cargo test --locked --workspace --no-run --target x86_64-apple-darwin
 
 The driver runs TCP, UDP, IPC streams, [pipes](pipes.md), [child processes](processes.md),
 [signal streams](signals.md), and files on macOS on aarch64 (`aarch64-apple-darwin`), on
-[kqueue](kqueue.md), in driver-only use. The files run on your blocking service, with the macOS
+[kqueue](kqueue.md), in driver-only use and from the tasks of the [runtime](runtime.md), whose
+local and movable workers run there too. The files run on your blocking service, with the macOS
 calls of [Files](kqueue.md#files). The datagram calls of `rsnetwork-udp` also support macOS on aarch64:
 see [Datagram I/O on any socket](datagram-io.md). CI does not run on macOS.
 
@@ -220,6 +221,23 @@ On 2026-11-17, these runs passed on an aarch64 Mac (MacBookPro18,3, Apple M1 Pro
 On 2026-11-26, on the same Mac with the same macOS build, the
 [file-system tests](files.md#file-systems) of revision `48dc2e7` passed on kqueue, on APFS, HFS+,
 and exFAT disk images (`hdiutil`, with no root).
+
+On 2026-11-29, on the same Mac with the same macOS build, the runtime ran on kqueue at revision
+`344a097`:
+
+- `cargo xtask check` and `cargo xtask test` passed. The tests passed 493 tests and the 40, 2, 2,
+  and 14 doctests, and 9 tests were skipped. The kqueue cases are 94 cases of the driver suites, the
+  30 local and the 19 movable cases (`local::tests::kqueue::*` and `movable::tests::kqueue::*`), and
+  4 cases of the runtime (`runtime::tests::*_on_kqueue`). The movable cases include a task that
+  another worker takes during its receive. The runtime cases include a start that fails at the
+  descriptor limit, the [placement on macOS](runtime.md#placement-on-macos), and a child that runs
+  on after the shutdown.
+- Each example of [Run the examples](runtime.md#run-the-examples) printed its documented output.
+- Both native clock domains of `rsasync::clock` were monotonic across threads, each with a
+  resolution of 42 ns.
+- In the same tree, a C build of the macOS 27.2 SDK headers showed that the 9 checked values and
+  layouts and the 2 checked signatures of the new macOS declarations of the runtime and its tests
+  match them.
 
 On the same Mac, the tests of `rsnetwork-udp` pass with each of these commands:
 
