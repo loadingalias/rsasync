@@ -2584,7 +2584,12 @@ pub(in crate::driver) fn the_send_queue_sends_each_admitted_region_once_in_order
     });
     turn_a_while(&mut driver);
     let paused = accepted(&mut driver, &stream);
+    // The loopback buffers of Windows take each of the 16 MiB, so only the other backends show a
+    // short send here; R512 measures the prefix on IOCP.
+    #[cfg(unix)]
     assert!(paused > 0 && paused < end, "the kernel took {paused} of {end} bytes");
+    #[cfg(target_os = "windows")]
+    assert!(paused > 0, "the kernel took no byte");
 
     let reader = thread::spawn(move || {
         let mut bytes = alloc::vec![0; total];
