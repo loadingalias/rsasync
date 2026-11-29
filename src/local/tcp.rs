@@ -344,7 +344,7 @@ impl TcpStream {
     ///
     /// let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     /// let runtime = Runtime::builder().build()?;
-    /// runtime.block_on(async {
+    /// runtime.block_on(async move {
     ///     let mut stream = TcpStream::connect(listener.local_addr()?, TcpOptions::default())?.await??;
     ///     let limits = SendLimits {
     ///         regions: NonZeroU16::new(64).unwrap(),
