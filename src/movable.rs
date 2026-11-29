@@ -28,9 +28,9 @@
 //!   events. A drop of the resource cancels them too, with no future, and the socket closes when
 //!   they ended.
 //!
-//! The types run on io_uring and on epoll. An operation that waits on epoll waits at its home, in
-//! a one-shot registration of the socket in the poller of that worker, and the home runs its call
-//! when the socket is ready.
+//! The types run on io_uring and epoll on Linux, and on kqueue on macOS. An operation that waits
+//! on epoll or kqueue waits at its home, in a one-shot registration of the socket in the poller of
+//! that worker, and the home runs its call when the socket is ready.
 //!
 //! ```no_run
 //! use rsasync::buffer::{Backing, Buffer as _, Lease};

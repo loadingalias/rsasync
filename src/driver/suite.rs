@@ -38,9 +38,9 @@
 //! of a send that waits in the driver at close and at teardown run only on Linux: the wait queue
 //! is in the driver core, and a waiting operation reaches no backend.
 //!
-//! The suites use only the driver-only surface, because no other surface has I/O types yet. The
-//! local I/O types (R307) and the movable I/O types (R403) each add a surface parameter and run both
-//! suites on it.
+//! The suites run on the driver-only surface. The local and the movable I/O types have their own
+//! cases on each backend (`local::tests` and `movable::tests`), and R413 runs both suites through
+//! the movable surface.
 //!
 //! # Forms of a case
 //!
