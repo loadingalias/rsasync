@@ -406,9 +406,10 @@ it. On two EC2 c8g.4xlarge with Linux 7.0 (2026-11-25), an echo server with four
 used 6.6% less CPU than with one submission for each receive, and it had one submission in place
 of two. The p99 was 275 µs against 14 ms, because no worker was at its CPU limit.
 
-`Driver::close` closes a stream, and `Driver::close_listener` closes a listener. Each one cancels the
-operations that run on the socket, and its future is ready after the kernel ends each one: see
-[Close](tcp.md#close).
+`Driver::close` and `Driver::close_listener` each return an operation. On io_uring, a multishot
+receive can stay active after you take the last buffer. The stream close cancels that receive.
+Drive the close to completion before joining a peer that waits for the end of the stream.
+See [Close](tcp.md#close).
 
 ## Limits that you set
 

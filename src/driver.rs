@@ -822,8 +822,8 @@ impl fmt::Display for Ended {
 impl core::error::Error for Ended {}
 
 /// The future of one operation. It can move to another thread while the driver stays driven, and
-/// it wakes the waker of its latest poll. A drop ends the interest, not the operation: the driver
-/// keeps the buffer until the kernel releases it.
+/// it wakes the waker of its latest poll. Dropping the future gives up its result. Keep turning
+/// the driver until the kernel releases the resources of the operation.
 ///
 /// The future borrows the direction of its stream, or its listener, for `'a`, so no other
 /// operation can start in that direction while it exists. A poll makes the output on the thread
@@ -859,6 +859,7 @@ impl core::error::Error for Ended {}
 /// # Panics
 ///
 /// A poll after the future gave `Ready` panics, as for the futures of the standard library.
+#[must_use = "drive the operation to completion or explicitly drop it and keep turning the driver"]
 pub struct Operation<'a, T> {
     completion: Completion,
     output: Output<T>,

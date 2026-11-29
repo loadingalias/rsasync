@@ -675,7 +675,7 @@ pub(in crate::driver) fn a_request_into_an_owned_buffer_and_a_response_from_a_le
 /// gives the slot as a writable backing, so the decryption needs no copy, and the decrypted bytes
 /// become a lease at the same address. When the last view of that buffer drops on another thread,
 /// the buffer comes back to the kernel ring through the home, so the next selecting receive gets it
-/// again.
+/// again. The peer keeps the connection open until the driver closes it.
 pub(in crate::driver) fn a_selected_buffer_is_decrypted_in_place_and_returns_to_its_ring_when_its_last_view_drops_elsewhere(
     backend: Backend,
 ) {
@@ -696,8 +696,12 @@ pub(in crate::driver) fn a_selected_buffer_is_decrypted_in_place_and_returns_to_
     let client = thread::spawn(move || {
         let mut stream = std::net::TcpStream::connect(address).unwrap();
         stream.write_all(&b"first".map(|byte| byte ^ KEY)).unwrap();
-        wait.recv().unwrap();
+        wait.recv_timeout(WAIT_MAX)
+            .expect("the driver requests the second record");
         stream.write_all(b"second").unwrap();
+        stream.set_read_timeout(Some(WAIT_MAX)).unwrap();
+        let count = stream.read(&mut [0]).expect("the driven close gives the peer EOF");
+        assert_eq!(count, 0, "the server sent unexpected data");
     });
     let accept = driver.accept(&mut listener).unwrap();
     let (mut stream, _) = drive(&mut driver, accept).unwrap().unwrap();
@@ -718,6 +722,8 @@ pub(in crate::driver) fn a_selected_buffer_is_decrypted_in_place_and_returns_to_
     let receive = driver.recv_selected(&mut stream).unwrap();
     let second = drive(&mut driver, receive).unwrap().unwrap();
     assert_eq!((second.bytes(), second.as_ptr()), (&b"second"[..], slot));
+    let close = driver.close(stream).unwrap();
+    drive(&mut driver, close).unwrap();
     client.join().unwrap();
 }
 
