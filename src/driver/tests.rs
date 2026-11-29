@@ -2655,15 +2655,15 @@ pub(in crate::driver) fn a_full_send_queue_refuses_with_the_region_and_keeps_the
 /// A close of a stream whose send queue holds regions that the peer never reads ends with no
 /// wait for the peer, and each region goes back once, before the close returns.
 pub(in crate::driver) fn a_close_with_queued_regions_ends_and_gives_back_each_region_once(backend: Backend) {
+    const AHEAD: usize = 16 << 20;
     let log = Log::default();
     let mut driver = suite::driver(Config::new(), backend);
-    let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
-    let filled = fill(&mut driver, &mut stream);
-    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-    driver.set_send_limits(&mut stream, QUEUE, &budget).unwrap();
+    let (mut stream, _peer) = queued(&mut driver, QUEUE);
+    // A region that the peer never reads in full keeps the recorded regions behind it.
+    driver.admit(&mut stream, Lease::from(numbered(0, AHEAD))).unwrap();
     for region in 0..3 {
         let mut loan = WriteLoan::new(recorded(&log, 4096));
-        assert_eq!(loan.fill_from(&numbered(filled + region * 4096, 4096)), 4096);
+        assert_eq!(loan.fill_from(&numbered(AHEAD + region * 4096, 4096)), 4096);
         driver.admit(&mut stream, Lease::from(loan.into_inner())).unwrap();
     }
     turn_a_while(&mut driver);
