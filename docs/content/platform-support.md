@@ -137,7 +137,7 @@ The discovery of the CPUs of the network interrupts (`Host::network_interrupts`)
 host: the Linux VM of Docker Desktop on macOS (aarch64, musl), with the host network, where the
 virtio network device has one line interrupt on CPU 0. `Dedicated` then gave two workers CPUs 1
 and 2. The MSI and MSI-X interrupts of a PCI network device have only the test of the plan on given
-facts.
+facts. The order of `Dedicated` on an SMT host with interrupt CPUs also has only that test.
 
 The movable workers and the [movable TCP types](tcp.md#use-tcp-from-a-movable-task),
 `rsasync::movable`, ran on io_uring in the runs of 2026-11-25. Those runs passed their tests on

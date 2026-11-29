@@ -378,11 +378,11 @@ fn two_node_host() -> Host {
     }
 }
 
-/// [`two_node_host`] with the interrupts of a network device on CPUs 0, 4, and 5, and on CPU 20,
-/// which is not in the CPU set of the process.
+/// [`two_node_host`] with the interrupts of a network device on each CPU of core 0 (CPUs 0 and 8),
+/// on one CPU of core 5 (CPU 5), and on CPU 20, which is not in the CPU set of the process.
 fn network_host() -> Host {
     let mut network = CpuSet::new();
-    for cpu in [0, 4, 5, 20] {
+    for cpu in [0, 5, 8, 20] {
         network.insert(cpu);
     }
     Host {
@@ -395,23 +395,19 @@ fn cpus(set: &CpuSet) -> Vec<u32> {
     set.iter().collect()
 }
 
-/// `Dedicated` gives a worker a CPU where an interrupt of a network device fires only when the
-/// other CPUs of the process do not hold each worker, and never a CPU outside that set.
+/// `Dedicated` gives each worker its own physical core while a core has no worker, also when a
+/// network interrupt fires on each CPU of a core. In each round of siblings, the cores with no
+/// interrupt CPU come first, then the other CPUs without an interrupt, then the interrupt CPUs.
 #[test]
-fn dedicated_placement_takes_the_cpus_of_network_interrupts_last() {
-    let host = network_host();
-    let order = |workers| -> Vec<u32> {
-        placement::resolve(&Placement::Dedicated, Selection::Strict, workers, &host)
-            .unwrap()
-            .iter()
-            .map(|plan| plan.resolved().unwrap().iter().next().unwrap())
-            .collect()
-    };
-    let network = [0, 4, 5];
-    assert!(order(13).iter().all(|cpu| !network.contains(cpu)));
-    let mut last = order(16).split_off(13);
-    last.sort_unstable();
-    assert_eq!(last, network);
+fn dedicated_placement_gives_each_worker_its_own_core_before_it_avoids_network_interrupts() {
+    let order: Vec<u32> = placement::resolve(&Placement::Dedicated, Selection::Strict, 16, &network_host())
+        .unwrap()
+        .iter()
+        .map(|plan| plan.resolved().unwrap().iter().next().unwrap())
+        .collect();
+    // Round 1: the six cores with no interrupt CPU in turn over the nodes and the domains, then CPU
+    // 13 of core 5, then CPU 0 of core 0. Round 2: their siblings, then the interrupt CPUs 5 and 8.
+    assert_eq!(order, [1, 4, 2, 6, 3, 7, 13, 0, 9, 12, 10, 14, 11, 15, 5, 8]);
 }
 
 /// `Dedicated` takes one CPU of each physical core first, in turn over the nodes and then over the

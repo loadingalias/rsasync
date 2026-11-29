@@ -140,11 +140,13 @@ pub enum Placement {
     /// domain, so a worker can leave a busy core. On a host with one domain, it binds nothing. With
     /// no cache facts, the NUMA nodes are the domains.
     Domain,
-    /// Pins each worker to one CPU: one CPU of each physical core first, and the SMT siblings
-    /// last, spread over the NUMA nodes and then over the cache domains of each node. The CPUs
-    /// where an interrupt of a network device fires ([`Host::network_interrupts`]) come after each
-    /// other CPU, so a worker gets one only when the other CPUs do not hold each worker. Use it for
-    /// a host, or a CPU set, that the process owns: a pinned worker cannot leave a busy core.
+    /// Pins each worker to one CPU, in rounds: one CPU of each physical core, then the next SMT
+    /// sibling of each core, and so on. So two workers share a core only when each core has a
+    /// worker. In each round, the cores where no interrupt of a network device fires
+    /// ([`Host::network_interrupts`]) come first, then the other CPUs where none fires, and then
+    /// the CPUs where one fires. Each of these parts spreads over the NUMA nodes and then over the
+    /// cache domains of each node. Use it for a host, or a CPU set, that the process owns: a pinned
+    /// worker cannot leave a busy core.
     Dedicated,
     /// Pins worker `i` to CPU `cpus[i]`.
     Exact(Box<[u32]>),
@@ -494,10 +496,13 @@ fn domain(host: &Host, count: usize, plans: &mut Vec<Placed>) -> Result<(), Allo
     Ok(())
 }
 
-/// The CPUs of `Dedicated` in the order of the workers: the CPUs of the process where no interrupt
-/// of a network device fires, and then the CPUs where one fires, each part in the order of
-/// [`spread`]. On a network CPU, the interrupts and the network work that they start take time
-/// from the worker.
+/// The CPUs of `Dedicated` in the order of the workers, in rounds: one CPU of each physical core,
+/// then the next sibling of each core, and so on. A network CPU is a CPU where an interrupt of a
+/// network device fires, and a core gives its other CPUs first. Each round gives the CPUs of the
+/// cores with no network CPU, then its other CPUs that are not network CPUs, and then its network
+/// CPUs, each part in the order of [`spread`]. Two workers on one core take the execution units of
+/// the core from each other. On a network CPU, the interrupts and the network work that they start
+/// take time from the worker, and on a sibling they take the execution units of the core.
 fn dedicated(host: &Host) -> Result<Vec<u32>, AllocError> {
     let Some(allowed) = &host.allowed else {
         return Ok(Vec::new());
@@ -506,18 +511,8 @@ fn dedicated(host: &Host) -> Result<Vec<u32>, AllocError> {
         .network_interrupts
         .as_ref()
         .map_or_else(CpuSet::new, |cpus| cpus.and(allowed));
-    let mut order = spread(host, &allowed.without(&network))?;
-    let last = spread(host, &network)?;
-    order.try_reserve_exact(last.len()).map_err(|_| AllocError)?;
-    order.extend(last);
-    Ok(order)
-}
-
-/// The CPUs of `allowed` in the order of the workers: one CPU of each physical core, spread over
-/// the nodes and then over the domains of each node, and then the next sibling of each core in the
-/// same order.
-fn spread(host: &Host, allowed: &CpuSet) -> Result<Vec<u32>, AllocError> {
-    let mut nodes: Vec<Node> = Vec::new();
+    // The three parts of each round, in order.
+    let mut rounds: Vec<[CpuSet; 3]> = Vec::new();
     let mut seen = CpuSet::new();
     for cpu in allowed.iter() {
         if seen.contains(cpu) {
@@ -531,11 +526,35 @@ fn spread(host: &Host, allowed: &CpuSet) -> Result<Vec<u32>, AllocError> {
             },
             |core| core.and(allowed),
         );
-        let mut siblings = room(core.len() as usize)?;
-        siblings.extend(core.iter());
-        for sibling in &siblings {
-            seen.insert(*sibling);
+        let loud = core.and(&network);
+        let calm = core.without(&network);
+        // A CPU that is not a network CPU is in part 1 if its core has a network CPU, else in part 0.
+        let quiet = usize::from(!loud.is_empty());
+        let siblings = calm
+            .iter()
+            .map(|sibling| (sibling, quiet))
+            .chain(loud.iter().map(|sibling| (sibling, 2)));
+        for (round, (sibling, part)) in siblings.enumerate() {
+            seen.insert(sibling);
+            // An earlier sibling, of this core or of an earlier one, made each round before this one.
+            if rounds.len() == round {
+                push(&mut rounds, [const { CpuSet::new() }; 3])?;
+            }
+            rounds[round][part].insert(sibling);
         }
+    }
+    // Each CPU of the process is in one part, so the order does not grow.
+    let mut order = room(allowed.len() as usize)?;
+    for part in rounds.iter().flatten() {
+        order.extend(spread(host, part)?);
+    }
+    Ok(order)
+}
+
+/// The CPUs of `cpus` in turn over the nodes, and then over the domains of each node.
+fn spread(host: &Host, cpus: &CpuSet) -> Result<Vec<u32>, AllocError> {
+    let mut nodes: Vec<Node> = Vec::new();
+    for cpu in cpus.iter() {
         let node = host.node.get(cpu as usize).copied().flatten();
         let domain = host.domain.get(cpu as usize).copied().flatten();
         let at = match nodes.iter().position(|(id, _)| *id == node) {
@@ -547,31 +566,25 @@ fn spread(host: &Host, allowed: &CpuSet) -> Result<Vec<u32>, AllocError> {
         };
         let domains = &mut nodes[at].1;
         match domains.iter_mut().find(|(id, _)| *id == domain) {
-            Some((_, cores)) => push(cores, siblings)?,
+            Some((_, members)) => push(members, cpu)?,
             None => {
-                let mut cores = room(1)?;
-                cores.push(siblings);
-                push(domains, (domain, cores))?;
+                let mut members = room(1)?;
+                members.push(cpu);
+                push(domains, (domain, members))?;
             }
         }
     }
     let mut spread = room(nodes.len())?;
     for (_, domains) in nodes {
-        let mut cores = room(domains.len())?;
-        cores.extend(domains.into_iter().map(|(_, cores)| cores));
-        spread.push(interleave(cores)?);
+        let mut members = room(domains.len())?;
+        members.extend(domains.into_iter().map(|(_, members)| members));
+        spread.push(interleave(members)?);
     }
-    let cores = interleave(spread)?;
-    let rounds = cores.iter().map(Vec::len).max().unwrap_or(0);
-    let mut order = room(cores.iter().map(Vec::len).sum())?;
-    order.extend((0..rounds).flat_map(|round| cores.iter().filter_map(move |core| core.get(round).copied())));
-    Ok(order)
+    interleave(spread)
 }
 
-/// The CPUs of one physical core, in ascending order.
-type Core = Vec<u32>;
-/// The cores of one cache domain, with the label of the domain.
-type Domain = (Option<u32>, Vec<Core>);
+/// The CPUs of one cache domain, with the label of the domain.
+type Domain = (Option<u32>, Vec<u32>);
 /// The domains of one NUMA node, with the node.
 type Node = (Option<u32>, Vec<Domain>);
 
