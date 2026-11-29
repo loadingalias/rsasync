@@ -502,10 +502,12 @@ impl Default for Held {
 }
 
 // Each of the `Config::operations` slots holds one `Held`, so a kind with large inline resources
-// goes into its own variant of `Payload`, and a larger bound needs a reviewed change. The bound is
-// the size on a 64-bit target, where the largest variant is `Payload::SendTo`.
+// goes into its own variant of `Payload`, and a larger bound needs a reviewed change. With the 48
+// other bytes of its `completion::Entry`, a `Held` of the bound fills 9 cache lines. On a 64-bit
+// target, the largest variants are `Payload::Receive` and `Payload::SendTo`, and `Held` has 488
+// bytes on Linux.
 const _: () = assert!(
-    size_of::<Held>() <= 576,
+    size_of::<Held>() <= 528,
     "the resources of an operation grew: put the new resources into the payload of their kind"
 );
 

@@ -10,7 +10,7 @@
 use alloc::vec::Vec;
 #[cfg(target_os = "windows")]
 use core::ffi::c_int;
-use core::net::{IpAddr, SocketAddr};
+use core::net::SocketAddr;
 use core::ptr;
 use std::io;
 
@@ -20,7 +20,7 @@ use std::io;
 use rsnetwork_udp::sys::{IoVec as Region, MsgHdr as Header};
 #[cfg(target_os = "windows")]
 use rsnetwork_udp::sys::{WsaBuf as Region, WsaMsg as Header};
-use rsnetwork_udp::{Control, Ecn, Received, SockAddrStorage, Transmit};
+use rsnetwork_udp::{Control, Ecn, Received, ScopedIp, SockAddrInet, SockAddrStorage, Transmit};
 
 use super::tcp::{ReadHalf, TcpOptions, WriteHalf};
 use super::{Borrowed, Completion, Driver, Held, Kind, Operation, Payload, Reason, Refused, Resource};
@@ -202,8 +202,9 @@ pub struct Datagram {
     pub segment_size: Option<u16>,
     /// The ECN codepoint of each datagram.
     pub ecn: Option<Ecn>,
-    /// The local source address, or `None` for the address that the route selects.
-    pub source: Option<IpAddr>,
+    /// The local source address, or `None` for the address that the route selects. The zone of a
+    /// link-local address selects the interface of the send.
+    pub source: Option<ScopedIp>,
 }
 
 impl Datagram {
@@ -243,7 +244,7 @@ impl Datagram {
 pub(crate) struct Message {
     header: Header,
     region: Region,
-    name: SockAddrStorage,
+    name: SockAddrInet,
     control: Control,
 }
 
@@ -261,7 +262,7 @@ impl Default for Message {
         Self {
             header: EMPTY_HEADER,
             region: EMPTY_REGION,
-            name: SockAddrStorage::EMPTY,
+            name: SockAddrInet::EMPTY,
             control: Control::new(),
         }
     }
@@ -306,9 +307,7 @@ const EMPTY_HEADER: Header = Header {
 impl Message {
     /// The header of a send of `datagram`.
     pub(super) fn send(&mut self, datagram: &Datagram) -> *const Header {
-        let (name, name_len) = datagram
-            .destination
-            .map_or((SockAddrStorage::EMPTY, 0), SockAddrStorage::new);
+        let (name, name_len) = datagram.destination.map_or((SockAddrInet::EMPTY, 0), SockAddrInet::new);
         self.name = name;
         let contents = datagram.contents.bytes();
         // A `WSABUF` holds at most `u32::MAX` bytes, more than a datagram can have.
@@ -342,7 +341,7 @@ impl Message {
     /// The header of a receive of at most `len` bytes at `region`, or into a buffer that the port
     /// selects, of at most `len` bytes, for a null `region`.
     pub(super) fn receive(&mut self, region: *mut u8, len: usize) -> *mut Header {
-        self.name = SockAddrStorage::EMPTY;
+        self.name = SockAddrInet::EMPTY;
         self.control = Control::new();
         self.region = Region {
             len: u32::try_from(len).unwrap_or(u32::MAX),
@@ -350,7 +349,7 @@ impl Message {
         };
         self.header = Header {
             name: (&raw mut self.name).cast(),
-            namelen: c_int::try_from(SockAddrStorage::LEN).unwrap_or(0),
+            namelen: c_int::try_from(SockAddrInet::LEN).unwrap_or(0),
             buffers: &raw mut self.region,
             buffer_count: 1,
             control: Region {
@@ -379,9 +378,7 @@ impl Message {
 impl Message {
     /// The header of a send of `datagram`.
     pub(super) fn send(&mut self, datagram: &Datagram) -> *const Header {
-        let (name, name_len) = datagram
-            .destination
-            .map_or((SockAddrStorage::EMPTY, 0), SockAddrStorage::new);
+        let (name, name_len) = datagram.destination.map_or((SockAddrInet::EMPTY, 0), SockAddrInet::new);
         self.name = name;
         let contents = datagram.contents.bytes();
         self.region = Region {
@@ -415,7 +412,7 @@ impl Message {
     /// The header of a receive of at most `len` bytes at `region`, or into a buffer that the
     /// kernel selects, of at most `len` bytes, for a null `region`.
     pub(super) fn receive(&mut self, region: *mut u8, len: usize) -> *mut Header {
-        self.name = SockAddrStorage::EMPTY;
+        self.name = SockAddrInet::EMPTY;
         self.control = Control::new();
         self.region = Region {
             iov_base: region.cast(),
@@ -423,7 +420,7 @@ impl Message {
         };
         self.header = Header {
             msg_name: (&raw mut self.name).cast(),
-            msg_namelen: SockAddrStorage::LEN,
+            msg_namelen: SockAddrInet::LEN,
             msg_iov: &raw mut self.region,
             msg_iovlen: 1,
             msg_control: self.control.as_mut_ptr().cast(),

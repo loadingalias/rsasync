@@ -13,7 +13,7 @@ use super::sys::{
     IPV6_PKTINFO, IPV6_V6ONLY, MSG_TRUNC, SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKET_ERROR, Socket,
     UDP_RECV_MAX_COALESCED_SIZE, WSAEINVAL, WSAEMSGSIZE, WSAEOPNOTSUPP, WSAID_WSARECVMSG, WsaBuf, WsaMsg, WsaRecvMsg,
 };
-use crate::addr::{AF_INET, AF_INET6, SaFamily, SockAddrStorage};
+use crate::addr::{AF_INET, AF_INET6, SaFamily, SockAddrInet, SockAddrStorage};
 use crate::datagram::{BATCH, Received, Refused, Transmit};
 
 /// The most bytes of a coalesced receive that [`set_uro`] asks for.
@@ -87,9 +87,7 @@ pub fn send(socket: BorrowedSocket<'_>, transmit: &Transmit<'_>) -> io::Result<u
     };
     let len = u32::try_from(transmit.contents.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the datagram is larger than 4 GiB"))?;
-    let (mut name, name_len) = transmit
-        .destination
-        .map_or((SockAddrStorage::EMPTY, 0), SockAddrStorage::new);
+    let (mut name, name_len) = transmit.destination.map_or((SockAddrInet::EMPTY, 0), SockAddrInet::new);
     let mut region = WsaBuf {
         len,
         buf: transmit.contents.as_ptr().cast_mut().cast(),
@@ -125,13 +123,13 @@ pub fn send(socket: BorrowedSocket<'_>, transmit: &Transmit<'_>) -> io::Result<u
 #[expect(unsafe_code, reason = "the message names memory that lives during the call")]
 pub fn recv(socket: BorrowedSocket<'_>, buffer: &mut [u8]) -> io::Result<Received> {
     let receive = wsa_recv_msg(socket.as_raw_socket())?;
-    let mut name = SockAddrStorage::EMPTY;
+    let mut name = SockAddrInet::EMPTY;
     let mut region = WsaBuf {
         len: u32::try_from(buffer.len()).unwrap_or(u32::MAX),
         buf: buffer.as_mut_ptr().cast(),
     };
     let mut control = Control::new();
-    let mut message = message(&mut name, SockAddrStorage::LEN, &mut region, &mut control, Control::LEN);
+    let mut message = message(&mut name, SockAddrInet::LEN, &mut region, &mut control, Control::LEN);
     let mut received = 0;
     // SAFETY: the message names the address storage, `buffer`, and the control storage, which live
     // during the call, and the stack writes at most their lengths. The call is not overlapped, so it
@@ -213,7 +211,7 @@ pub fn recv_batch(
 /// A message that names one address of `name_len` bytes, or none for a length of 0, one region, and
 /// `control_len` bytes of control messages.
 fn message(
-    name: &mut SockAddrStorage,
+    name: &mut SockAddrInet,
     name_len: u32,
     region: &mut WsaBuf,
     control: &mut Control,
@@ -282,7 +280,7 @@ impl Received {
     ///
     /// `InvalidData` when the peer address is not an IP address.
     pub fn from_message(
-        name: &SockAddrStorage,
+        name: &SockAddrInet,
         name_len: u32,
         flags: u32,
         control: &Control,

@@ -66,7 +66,7 @@ mod private {
 
     use crate::sys::{self, EINTR, IoVec, MSG_DONTWAIT, MSG_TRUNC, MsgHdr, MsgHdrX};
     use crate::unix::io::{c_uint_len, header, name, region};
-    use crate::{BATCH, Control, Received, Refused, SockAddrStorage, Transmit};
+    use crate::{BATCH, Control, Received, Refused, SockAddrInet, Transmit};
 
     /// Sends up to [`BATCH`] datagrams in one call (`sendmsg_x`), each with its own metadata, with
     /// no wait. Gives the number of `transmits` that the kernel sent, from the first. The kernel
@@ -90,7 +90,7 @@ mod private {
                 Err(io::Error::new(io::ErrorKind::Unsupported, Refused::NoSegmentation))
             };
         }
-        let mut names = [SockAddrStorage::EMPTY; BATCH];
+        let mut names = [SockAddrInet::EMPTY; BATCH];
         let mut regions = [region(&[]); BATCH];
         let mut controls = [Control::new(); BATCH];
         let mut headers = [EMPTY; BATCH];
@@ -142,7 +142,7 @@ mod private {
         if count == 0 {
             return Ok(0);
         }
-        let mut names = [SockAddrStorage::EMPTY; BATCH];
+        let mut names = [SockAddrInet::EMPTY; BATCH];
         let mut regions = [region(&[]); BATCH];
         let mut controls = [Control::new(); BATCH];
         let mut headers = [EMPTY; BATCH];
@@ -153,7 +153,7 @@ mod private {
             };
             headers[index] = extended(header(
                 &mut names[index],
-                SockAddrStorage::LEN,
+                SockAddrInet::LEN,
                 &mut regions[index],
                 &mut controls[index],
                 Control::LEN,

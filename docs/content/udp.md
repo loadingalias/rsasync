@@ -26,9 +26,10 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 one time. Each direction runs one operation at a time, as on a TCP stream.
 
 `rsasync::datagram` is the `rsnetwork-udp` crate, whose types the UDP operations use: `Ecn`,
-`Received`, `Metadata`, and `Refused`. `Received` gives `len`, the peer address `source`,
-`truncated`, and `metadata` with the ECN codepoint, the local destination address, and the
-segment size of a coalesced receive.
+`Received`, `Metadata`, `ScopedIp`, and `Refused`. `Received` gives `len`, the peer address
+`source`, `truncated`, and `metadata` with the ECN codepoint, the local destination address, and
+the segment size of a coalesced receive. The local destination address of a link-local datagram
+keeps the index of its interface ([local addresses and their zones](datagram-io.md#local-addresses-and-their-zones)).
 
 A datagram with its ECN codepoint, from one socket to another, with the `run` helper of
 [Accept, receive, and send on TCP](driver-only.md#accept-receive-and-send-on-tcp):
@@ -77,7 +78,9 @@ the kernel has the bind operation (Linux 6.11 and later), and as a system call e
 ## Send a datagram
 
 A `Datagram` owns its bytes (`contents`, a `Lease`) and its metadata: the `destination`, the
-`ecn` codepoint, and the local `source` address. The kernel reads the bytes in place.
+`ecn` codepoint, and the local `source` address. The kernel reads the bytes in place. A reply
+from the `metadata.destination` of a received datagram goes from the address and the link that the
+datagram came to.
 
 With a `segment_size`, the datagram is a batch of segments: the kernel or the device sends one
 datagram for each segment, the last one can be shorter. The send is accepted or refused as a

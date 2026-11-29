@@ -3,9 +3,10 @@
 //! receive.
 
 use core::ffi::c_int;
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::num::NonZeroU32;
 
-use crate::datagram::{Ecn, Metadata, Transmit};
+use crate::datagram::{Ecn, Metadata, ScopedIp, Transmit};
 
 use super::sys::{CMSG_HEADER, IP_PKTINFO, IP_TOS, IPPROTO_IP, IPPROTO_IPV6, IPV6_PKTINFO, IPV6_TCLASS};
 #[cfg(target_os = "linux")]
@@ -52,8 +53,9 @@ impl Control {
     /// IPv4-mapped one, takes the IPv4 ECN message, and an IPv6 destination the IPv6 one. With no
     /// destination, the family of the connected peer is not known, so the ECN codepoint goes in
     /// both messages: Linux and macOS each skip the message of the other family. The source
-    /// address takes the message of its own family. macOS has no segment size message, so there
-    /// the encoding has no segment size: refuse a segmented transmit before it.
+    /// address takes the message of its own family, and the zone of an IPv6 source is its
+    /// interface. macOS has no segment size message, so there the encoding has no segment size:
+    /// refuse a segmented transmit before it.
     pub fn encode(&mut self, transmit: &Transmit<'_>) -> usize {
         // Whether the destination is IPv4, or `None` when the socket fixes it.
         let ipv4 = transmit.destination.map(|destination| match destination {
@@ -74,17 +76,18 @@ impl Control {
                 len = self.push(len, IPPROTO_IPV6, IPV6_TCLASS, &value);
             }
         }
-        match transmit.source.map(canonical) {
-            Some(IpAddr::V4(source)) => {
+        match transmit.source.map(ScopedIp::unmapped) {
+            Some(ScopedIp::V4(source)) => {
                 // `struct in_pktinfo` with no interface: `ipi_spec_dst` is the source.
                 let mut info = [0; 12];
                 info[4..8].copy_from_slice(&source.octets());
                 len = self.push(len, IPPROTO_IP, IP_PKTINFO, &info);
             }
-            Some(IpAddr::V6(source)) => {
-                // `struct in6_pktinfo` with no interface.
+            Some(ScopedIp::V6(source, zone)) => {
+                // `struct in6_pktinfo`: the address, then `ipi6_ifindex`, 0 for no interface.
                 let mut info = [0; 20];
                 info[..16].copy_from_slice(&source.octets());
+                info[16..].copy_from_slice(&zone.map_or(0, NonZeroU32::get).to_ne_bytes());
                 len = self.push(len, IPPROTO_IPV6, IPV6_PKTINFO, &info);
             }
             None => {}
@@ -123,11 +126,14 @@ impl Control {
                     metadata.ecn = u8::try_from(class & 0b11).ok().and_then(Ecn::from_bits);
                 }
                 (IPPROTO_IP, IP_PKTINFO) if data.len() >= 12 => {
-                    metadata.destination = Some(IpAddr::V4(Ipv4Addr::from(array::<4>(&data[8..12]))));
+                    metadata.destination = Some(ScopedIp::V4(Ipv4Addr::from(array::<4>(&data[8..12]))));
                 }
-                // A dual-stack socket of macOS gives an IPv4 datagram here, at its IPv4-mapped address.
+                // `struct in6_pktinfo`: the address, then the index of the interface that took the
+                // datagram. A dual-stack socket of macOS gives an IPv4 datagram here, at its
+                // IPv4-mapped address.
                 (IPPROTO_IPV6, IPV6_PKTINFO) if data.len() >= 20 => {
-                    metadata.destination = Some(canonical(IpAddr::V6(Ipv6Addr::from(array::<16>(data)))));
+                    let index = u32::from_ne_bytes(array(&data[16..20]));
+                    metadata.destination = Some(ScopedIp::arrived(Ipv6Addr::from(array::<16>(data)), index));
                 }
                 _ => {}
             }
@@ -150,14 +156,6 @@ impl Control {
 impl Default for Control {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// An IPv4-mapped IPv6 address as its IPv4 address; each other address as it is.
-fn canonical(address: IpAddr) -> IpAddr {
-    match address {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
-        IpAddr::V4(_) => address,
     }
 }
 

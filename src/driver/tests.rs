@@ -2413,7 +2413,7 @@ pub(in crate::driver) fn send_metadata_sets_the_source_and_ecn_that_the_receive_
         let source: IpAddr = source.parse().unwrap();
         let datagram = Datagram {
             ecn: Some(Ecn::Ect1),
-            source: Some(source),
+            source: Some(source.into()),
             ..Datagram::new(Lease::from(b"metadata".to_vec()), receiver.local_addr())
         };
         let send = driver.send_to(&mut sender, datagram).unwrap();
@@ -2422,8 +2422,48 @@ pub(in crate::driver) fn send_metadata_sets_the_source_and_ecn_that_the_receive_
         assert_eq!(bytes, b"metadata");
         assert_eq!(received.source.ip(), source);
         assert_eq!(received.metadata.ecn, Some(Ecn::Ect1));
-        assert_eq!(received.metadata.destination, Some(receiver.local_addr().ip()));
+        assert_eq!(received.metadata.destination, Some(receiver.local_addr().ip().into()));
     }
+}
+
+/// A wildcard socket reports the link-local address of a datagram with the index of the interface
+/// that took it, and a reply from that address and index reaches the peer from them. The loopback
+/// address `::1` has no zone, as a global address has none
+/// (`send_metadata_sets_the_source_and_ecn_that_the_receive_metadata_reports`).
+pub(in crate::driver) fn a_link_local_destination_keeps_the_index_of_its_interface(backend: Backend) {
+    let mut driver = suite::driver(Config::new(), backend);
+    let mut server = udp(&mut driver, "[::]:0", METADATA);
+    let mut client = udp(&mut driver, "[::1]:0", UdpOptions::default());
+    // `fe80::1` on the loopback interface: `lo0` of macOS has it, and Linux and Windows need it
+    // added (`rsnetwork-udp/src/tests.rs`, `loopback_link_local`).
+    let name = if cfg!(target_os = "macos") {
+        "fe80::1%lo0"
+    } else if cfg!(target_os = "linux") {
+        "fe80::1%lo"
+    } else {
+        "fe80::1%1"
+    };
+    let link_local = std::net::ToSocketAddrs::to_socket_addrs(&(name, server.local_addr().port()))
+        .unwrap()
+        .next()
+        .unwrap();
+    let send = driver
+        .send_to(&mut client, Datagram::new(Lease::from(b"scope".to_vec()), link_local))
+        .unwrap();
+    assert_eq!(drive(&mut driver, send).unwrap().0.unwrap(), 1);
+    let (received, bytes) = receive(&mut driver, &mut server, 64);
+    assert_eq!(bytes, b"scope");
+    let local = received.metadata.destination.unwrap();
+    assert_eq!(local.with_port(link_local.port()), link_local);
+
+    let reply = Datagram {
+        source: Some(local),
+        ..Datagram::new(Lease::from(b"reply".to_vec()), received.source)
+    };
+    let send = driver.send_to(&mut server, reply).unwrap();
+    assert_eq!(drive(&mut driver, send).unwrap().0.unwrap(), 1);
+    let (received, bytes) = receive(&mut driver, &mut client, 64);
+    assert_eq!((received.source, &bytes[..]), (link_local, &b"reply"[..]));
 }
 
 /// A half-close of a UDP socket refuses before any submission, and the socket goes on: a datagram

@@ -10,7 +10,7 @@ use super::sys::{
     self, EINTR, EMSGSIZE, IP_PKTINFO, IP_RECVTOS, IPPROTO_IP, IPPROTO_IPV6, IPV6_DONTFRAG, IPV6_RECVPKTINFO,
     IPV6_RECVTCLASS, IPV6_V6ONLY, IoVec, MSG_DONTWAIT, MSG_TRUNC, MsgHdr,
 };
-use crate::addr::{AF_INET, AF_INET6, SockAddrStorage};
+use crate::addr::{AF_INET, AF_INET6, SockAddrInet, SockAddrStorage};
 use crate::datagram::{Received, Refused, Transmit};
 
 #[cfg(target_os = "linux")]
@@ -98,13 +98,13 @@ pub fn send(socket: BorrowedFd<'_>, transmit: &Transmit<'_>) -> io::Result<usize
 /// `WouldBlock` when no datagram is ready, or another error of `recvmsg`.
 #[expect(unsafe_code, reason = "the message header names memory that lives during the call")]
 pub fn recv(socket: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<Received> {
-    let mut name = SockAddrStorage::EMPTY;
+    let mut name = SockAddrInet::EMPTY;
     let mut region = IoVec {
         iov_base: buffer.as_mut_ptr().cast(),
         iov_len: buffer.len(),
     };
     let mut control = Control::new();
-    let mut header = header(&mut name, SockAddrStorage::LEN, &mut region, &mut control, Control::LEN);
+    let mut header = header(&mut name, SockAddrInet::LEN, &mut region, &mut control, Control::LEN);
     loop {
         // SAFETY: the header names the address storage, `buffer`, and the control storage, which
         // live during the call. The kernel writes at most their lengths.
@@ -125,10 +125,8 @@ pub fn recv(socket: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<Received> {
 
 /// The address of the destination of `transmit`, and its length. A send to the peer of a connected
 /// socket has no address, and its length is 0.
-fn name(transmit: &Transmit<'_>) -> (SockAddrStorage, u32) {
-    transmit
-        .destination
-        .map_or((SockAddrStorage::EMPTY, 0), SockAddrStorage::new)
+fn name(transmit: &Transmit<'_>) -> (SockAddrInet, u32) {
+    transmit.destination.map_or((SockAddrInet::EMPTY, 0), SockAddrInet::new)
 }
 
 /// The region of `bytes`, which the kernel only reads.
@@ -142,7 +140,7 @@ fn region(bytes: &[u8]) -> IoVec {
 /// A header that names one address of `name_len` bytes, or none for a length of 0, one region, and
 /// `control_len` bytes of control messages.
 fn header(
-    name: &mut SockAddrStorage,
+    name: &mut SockAddrInet,
     name_len: u32,
     region: &mut IoVec,
     control: &mut Control,
@@ -180,7 +178,7 @@ impl Received {
     ///
     /// `InvalidData` when the peer address is not an IP address.
     pub fn from_message(
-        name: &SockAddrStorage,
+        name: &SockAddrInet,
         name_len: u32,
         flags: c_int,
         control: &Control,

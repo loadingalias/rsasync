@@ -1,14 +1,115 @@
 //! The datagram types of each target: the send and its metadata, and the received datagram and the
 //! refusals of a send.
 
-use core::net::{IpAddr, SocketAddr};
 #[cfg(feature = "std")]
-use core::{
-    fmt,
-    net::{Ipv4Addr, SocketAddrV4},
-};
+use core::fmt;
+#[cfg(feature = "std")]
+use core::net::SocketAddrV4;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use core::num::NonZeroU32;
 #[cfg(feature = "std")]
 use std::io;
+
+/// The local address of a datagram: an IP address, and for a scoped IPv6 address the index of the
+/// interface of its zone ([RFC 4007, section 6](https://www.rfc-editor.org/rfc/rfc4007.html#section-6)).
+/// A link-local address names its link only with that index, so a reply from it needs the index.
+///
+/// A server on a wildcard socket replies from the address and the link that a datagram came to:
+///
+/// ```
+/// # #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// # fn main() -> std::io::Result<()> {
+/// use std::net::UdpSocket;
+/// use std::os::fd::AsFd;
+///
+/// use rsnetwork_udp::{Transmit, configure, recv, send};
+///
+/// let server = UdpSocket::bind("[::]:0")?;
+/// let port = server.local_addr()?.port();
+/// configure(server.as_fd())?;
+/// let client = UdpSocket::bind("[::1]:0")?;
+/// client.send_to(b"ping", ("::1", port))?;
+///
+/// // `recv` does not wait, so wait for the datagram first.
+/// server.peek_from(&mut [0])?;
+/// let mut buffer = [0; 64];
+/// let received = recv(server.as_fd(), &mut buffer)?;
+/// let local = received.metadata.destination.expect("`configure` reports the local address");
+/// let reply = Transmit {
+///     destination: Some(received.source),
+///     contents: &buffer[..received.len],
+///     segment_size: None,
+///     ecn: None,
+///     source: Some(local),
+/// };
+/// send(server.as_fd(), &reply)?;
+///
+/// let mut answer = [0; 64];
+/// let (len, from) = client.recv_from(&mut answer)?;
+/// assert_eq!((&answer[..len], from), (&b"ping"[..], local.with_port(port)));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// # fn main() {}
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScopedIp {
+    /// An IPv4 address, which has no zone.
+    V4(Ipv4Addr),
+    /// An IPv6 address and the interface index of its zone, or `None` for an address with no
+    /// zone, such as a global address.
+    V6(Ipv6Addr, Option<NonZeroU32>),
+}
+
+impl ScopedIp {
+    /// The socket address of this address at `port`. The zone of an IPv6 address becomes its
+    /// scope identifier.
+    #[must_use]
+    pub fn with_port(self, port: u16) -> SocketAddr {
+        match self {
+            Self::V4(ip) => SocketAddr::new(IpAddr::V4(ip), port),
+            Self::V6(ip, zone) => SocketAddr::V6(SocketAddrV6::new(ip, port, 0, zone.map_or(0, NonZeroU32::get))),
+        }
+    }
+
+    /// The local address of a datagram that arrived at `ip` on the interface `index`. The index is
+    /// the zone only of a unicast link-local address (`fe80::/10`), as in the socket addresses of
+    /// the kernel. Index 0 is no interface. An IPv4-mapped address gives its IPv4 address.
+    pub(crate) fn arrived(ip: Ipv6Addr, index: u32) -> Self {
+        if let Some(ip) = ip.to_ipv4_mapped() {
+            return Self::V4(ip);
+        }
+        Self::V6(ip, NonZeroU32::new(index).filter(|_| ip.is_unicast_link_local()))
+    }
+
+    /// An IPv4-mapped IPv6 address as its IPv4 address, and each other address as it is.
+    pub(crate) fn unmapped(self) -> Self {
+        match self {
+            Self::V6(ip, _) => ip.to_ipv4_mapped().map_or(self, Self::V4),
+            Self::V4(_) => self,
+        }
+    }
+}
+
+impl From<IpAddr> for ScopedIp {
+    /// The address with no zone.
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(ip) => Self::V4(ip),
+            IpAddr::V6(ip) => Self::V6(ip, None),
+        }
+    }
+}
+
+impl From<SocketAddr> for ScopedIp {
+    /// The address of `address`, with its scope identifier as the zone, and with no port.
+    fn from(address: SocketAddr) -> Self {
+        match address {
+            SocketAddr::V4(address) => Self::V4(*address.ip()),
+            SocketAddr::V6(address) => Self::V6(*address.ip(), NonZeroU32::new(address.scope_id())),
+        }
+    }
+}
 
 /// An ECN codepoint other than Not-ECT (RFC 3168), in the low 2 bits of the traffic class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,8 +151,9 @@ pub struct Transmit<'a> {
     pub segment_size: Option<u16>,
     /// The ECN codepoint, or `None` for Not-ECT.
     pub ecn: Option<Ecn>,
-    /// The local source address, or `None` to let the route choose it.
-    pub source: Option<IpAddr>,
+    /// The local source address, or `None` to let the route choose it. The zone of a link-local
+    /// address selects the interface of the send.
+    pub source: Option<ScopedIp>,
 }
 
 impl Transmit<'_> {
@@ -74,8 +176,10 @@ pub struct Metadata {
     /// The ECN codepoint, or `None` for Not-ECT or for a socket that does not report it.
     pub ecn: Option<Ecn>,
     /// The local address that the datagram came to, or `None` for a socket that does not report
-    /// it. On a dual-stack socket, an IPv4 datagram gives its IPv4 address.
-    pub destination: Option<IpAddr>,
+    /// it. On a dual-stack socket, an IPv4 datagram gives its IPv4 address. A link-local address
+    /// has the index of the interface that took the datagram as its zone, and a global address has
+    /// no zone.
+    pub destination: Option<ScopedIp>,
 }
 
 /// The most datagrams of one [`send_batch`](crate::send_batch) or [`recv_batch`](crate::recv_batch).

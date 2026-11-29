@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd};
 
 use super::{c_uint_len, header, name, region, set};
 use crate::sys::{self, EINTR, MSG_DONTWAIT, MmsgHdr, MsgHdr, SOL_UDP, UDP_GRO};
-use crate::{BATCH, Control, Received, Refused, SockAddrStorage, Transmit};
+use crate::{BATCH, Control, Received, Refused, SockAddrInet, Transmit};
 
 /// Turns coalesced receive (GRO) on or off. A coalesced receive gives several datagrams of one
 /// peer in one buffer, with their segment size in [`Metadata::segment_size`](crate::Metadata::segment_size).
@@ -26,7 +26,7 @@ pub fn set_gro(socket: BorrowedFd<'_>, on: bool) -> io::Result<()> {
 #[expect(unsafe_code, reason = "the message headers name memory that lives during the call")]
 pub fn send_batch(socket: BorrowedFd<'_>, transmits: &[Transmit<'_>]) -> io::Result<usize> {
     let transmits = &transmits[..transmits.len().min(BATCH)];
-    let mut names = [SockAddrStorage::EMPTY; BATCH];
+    let mut names = [SockAddrInet::EMPTY; BATCH];
     let mut regions = [region(&[]); BATCH];
     let mut controls = [Control::new(); BATCH];
     let mut headers = [MmsgHdr {
@@ -73,7 +73,7 @@ pub fn send_batch(socket: BorrowedFd<'_>, transmits: &[Transmit<'_>]) -> io::Res
 #[expect(unsafe_code, reason = "the message headers name memory that lives during the call")]
 pub fn recv_batch(socket: BorrowedFd<'_>, buffers: &mut [&mut [u8]], received: &mut [Received]) -> io::Result<usize> {
     let count = buffers.len().min(received.len()).min(BATCH);
-    let mut names = [SockAddrStorage::EMPTY; BATCH];
+    let mut names = [SockAddrInet::EMPTY; BATCH];
     let mut regions = [region(&[]); BATCH];
     let mut controls = [Control::new(); BATCH];
     let mut headers = [MmsgHdr {
@@ -87,7 +87,7 @@ pub fn recv_batch(socket: BorrowedFd<'_>, buffers: &mut [&mut [u8]], received: &
         };
         headers[index].msg_hdr = header(
             &mut names[index],
-            SockAddrStorage::LEN,
+            SockAddrInet::LEN,
             &mut regions[index],
             &mut controls[index],
             Control::LEN,

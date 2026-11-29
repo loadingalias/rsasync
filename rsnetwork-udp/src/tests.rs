@@ -284,7 +284,7 @@ fn ecn_and_the_local_addresses_round_trip() {
         let contents = bytes(100);
         let transmit = Transmit {
             ecn: Some(ecn),
-            source: Some(source),
+            source: Some(source.into()),
             ..datagram(destination, &contents)
         };
         assert_eq!(send_on(sender, &transmit).await.unwrap(), 1);
@@ -303,7 +303,7 @@ fn ecn_and_the_local_addresses_round_trip() {
         assert_eq!(received.source, at(v4(2), &sender));
         assert_eq!(
             (received.metadata.destination, received.metadata.ecn),
-            (Some(v4(3)), Some(Ecn::Ect0))
+            (Some(v4(3).into()), Some(Ecn::Ect0))
         );
 
         // IPv6.
@@ -313,7 +313,7 @@ fn ecn_and_the_local_addresses_round_trip() {
         assert_eq!(received.source, at(loopback, &sender));
         assert_eq!(
             (received.metadata.destination, received.metadata.ecn),
-            (Some(loopback), Some(MARKED))
+            (Some(loopback.into()), Some(MARKED))
         );
 
         // Dual-stack: an IPv4 datagram to an IPv6 socket, and from it.
@@ -322,15 +322,63 @@ fn ecn_and_the_local_addresses_round_trip() {
         assert_eq!(received.source, at(mapped(5), &ipv4));
         assert_eq!(
             (received.metadata.destination, received.metadata.ecn),
-            (Some(v4(4)), Some(Ecn::Ect1))
+            (Some(v4(4).into()), Some(Ecn::Ect1))
         );
         let received = round_trip(&dual, &ipv4, at(mapped(6), &ipv4), mapped(7), Ecn::Ect0).await;
         assert_eq!(received.source, at(v4(7), &dual));
         assert_eq!(
             (received.metadata.destination, received.metadata.ecn),
-            (Some(v4(6)), Some(Ecn::Ect0))
+            (Some(v4(6).into()), Some(Ecn::Ect0))
         );
     });
+}
+
+/// A wildcard socket reports the link-local address of a datagram with the index of the interface
+/// that took it, and a reply from that address and index reaches the peer from them. The loopback
+/// address `::1` has no zone, as a global address has none (`ecn_and_the_local_addresses_round_trip`).
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "needs `fe80::1` on the loopback interface, which only an administrator can add"
+)]
+#[test]
+fn a_link_local_destination_keeps_the_index_of_its_interface() {
+    tokio(async {
+        let (server, client) = (bind("[::]:0").await, bind("[::1]:0").await);
+        configure(server.handle()).unwrap();
+        let link_local = loopback_link_local(server.local_addr().unwrap().port());
+        let contents = bytes(100);
+        assert_eq!(send_on(&client, &datagram(link_local, &contents)).await.unwrap(), 1);
+        let mut buffer = [0; 256];
+        let received = recv_on(&server, &mut buffer).await;
+        assert_eq!(&buffer[..received.len], contents);
+        let local = received.metadata.destination.unwrap();
+        assert_eq!(local.with_port(link_local.port()), link_local);
+
+        let reply = Transmit {
+            source: Some(local),
+            ..datagram(received.source, &contents)
+        };
+        assert_eq!(send_on(&server, &reply).await.unwrap(), 1);
+        let received = recv_on(&client, &mut buffer).await;
+        assert_eq!((received.source, &buffer[..received.len]), (link_local, &contents[..]));
+    });
+}
+
+/// `fe80::1` on the loopback interface, at `port`. macOS has it on `lo0`. Linux and Windows need
+/// it added: `ip -6 addr add fe80::1/64 dev lo`, or `netsh interface ipv6 add address
+/// "Loopback Pseudo-Interface 1" fe80::1`.
+fn loopback_link_local(port: u16) -> SocketAddr {
+    let name = if cfg!(target_os = "macos") {
+        "fe80::1%lo0"
+    } else if cfg!(target_os = "linux") {
+        "fe80::1%lo"
+    } else {
+        "fe80::1%1"
+    };
+    std::net::ToSocketAddrs::to_socket_addrs(&(name, port))
+        .unwrap()
+        .next()
+        .unwrap()
 }
 
 /// A datagram larger than the buffer fills the buffer and reports the truncation.
@@ -544,7 +592,7 @@ fn a_batch_keeps_each_datagram_and_its_metadata() {
             assert_eq!(received[index].metadata.ecn, ecn[index]);
             assert_eq!(
                 received[index].metadata.destination,
-                Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST).into())
             );
         }
     });

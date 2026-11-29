@@ -139,6 +139,8 @@
 //! - UDP
 //!   - Bind with options, and whole datagrams with their metadata:
 //!     `send_metadata_sets_the_source_and_ecn_that_the_receive_metadata_reports`.
+//!   - The zone of a link-local local address, on receive and on send:
+//!     `a_link_local_destination_keeps_the_index_of_its_interface`.
 //!   - Segmented send and coalesced receive:
 //!     `a_segmented_send_arrives_as_its_datagrams_and_a_coalesced_receive_reports_its_segment_size`.
 //!   - Truncation: `an_oversized_datagram_gives_the_truncation_outcome`.
@@ -598,6 +600,11 @@ mod operation {
         ipc::tests => a_bind_does_not_replace_a_stale_socket_file_of_another_user,
         // UDP.
         tests => send_metadata_sets_the_source_and_ecn_that_the_receive_metadata_reports,
+        #[cfg_attr(
+            not(target_os = "macos"),
+            ignore = "needs `fe80::1` on the loopback interface, which only an administrator can add"
+        )]
+        tests => a_link_local_destination_keeps_the_index_of_its_interface,
         #[cfg(not(target_os = "macos"))]
         tests => a_segmented_send_arrives_as_its_datagrams_and_a_coalesced_receive_reports_its_segment_size,
         #[cfg(target_os = "macos")]

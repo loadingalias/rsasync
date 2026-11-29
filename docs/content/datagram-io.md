@@ -50,7 +50,9 @@ A `Transmit` is one send:
   Each datagram has the same metadata. macOS has no segmentation offload, so there each segment
   size gives `Refused::NoSegmentation`.
 - `ecn`: the ECN codepoint (`Ect0`, `Ect1`, or `Ce`), or `None` for Not-ECT.
-- `source`: the local source address, or `None` to let the route choose it.
+- `source`: the local source address as a `ScopedIp`, or `None` to let the route choose it. The
+  zone of an IPv6 source is the interface of the send, so a reply from a link-local address goes
+  out on the link of that address.
 
 ## Receive metadata
 
@@ -65,6 +67,57 @@ A `Received` gives:
 - `metadata.ecn` and `metadata.destination`: the ECN codepoint and the local address that the
   datagram came to, after `configure`. On a dual-stack socket, an IPv4 datagram gives its IPv4
   address.
+
+## Local addresses and their zones
+
+A link-local IPv6 address (`fe80::/10`) is the same on each link of a host. Only the index of its
+interface, the zone of [RFC 4007, section 6](https://www.rfc-editor.org/rfc/rfc4007.html#section-6),
+names the link. So `metadata.destination` and `source` are a `ScopedIp`:
+
+- `ScopedIp::V4(ip)`: an IPv4 address, which has no zone.
+- `ScopedIp::V6(ip, zone)`: an IPv6 address, with `Some(index)` for a link-local address and `None`
+  for each other address, for example `::1` or a global address. The index is the interface that
+  took the datagram (`ipi6_ifindex` of `IPV6_PKTINFO`). A host that gives no index gives `None`.
+- `with_port(port)` gives the socket address, with the zone as its scope identifier. `From<SocketAddr>`
+  takes the address and the zone of a socket address, and `From<IpAddr>` takes an address with no
+  zone.
+
+A server on a wildcard socket replies from the address and the link that a datagram came to. The
+example runs on Linux and macOS:
+
+```rust
+use std::net::UdpSocket;
+use std::os::fd::AsFd;
+
+use rsnetwork_udp::{Transmit, configure, recv, send};
+
+let server = UdpSocket::bind("[::]:0")?;
+let port = server.local_addr()?.port();
+configure(server.as_fd())?;
+let client = UdpSocket::bind("[::1]:0")?;
+client.send_to(b"ping", ("::1", port))?;
+
+// `recv` does not wait, so wait for the datagram first.
+server.peek_from(&mut [0])?;
+let mut buffer = [0; 64];
+let received = recv(server.as_fd(), &mut buffer)?;
+let local = received.metadata.destination.expect("`configure` reports the local address");
+let reply = Transmit {
+    destination: Some(received.source),
+    contents: &buffer[..received.len],
+    segment_size: None,
+    ecn: None,
+    source: Some(local),
+};
+send(server.as_fd(), &reply)?;
+
+let mut answer = [0; 64];
+let (len, from) = client.recv_from(&mut answer)?;
+assert_eq!((&answer[..len], from), (&b"ping"[..], local.with_port(port)));
+```
+
+To give the local address to a protocol that names a path by socket addresses, as QUIC does, use
+`received.metadata.destination.map(|local| local.with_port(port))`, with the port of the socket.
 
 ## Refusals
 
@@ -236,9 +289,11 @@ family and its runtimes share: `setsockopt`, `getsockopt`, and `getsockname`; on
 `sendmmsg` and `recvmmsg`; and on Windows `bind`, `getpeername`, `WSAIoctl`, `WSASendMsg`, and
 `WSAPROTOCOL_INFOW`. The drivers of rsasync make their sockets with them. `Control` is the one
 encoding of the control messages: `Control::encode` writes those of a `Transmit`, and
-`Control::decode` reads those of a received datagram. They need only `core`, so a completion
-backend, such as the io_uring driver of rsasync, builds its messages with them. The calls need the
-`std` feature, which is on by default.
+`Control::decode` reads those of a received datagram. `SockAddrInet` is the 28 bytes of the peer
+address of a datagram message (`SOCKADDR_INET` on Windows), and `Received::from_message` reads a
+received message from it. They need only `core`, except `Received`, so a completion backend, such
+as the io_uring driver of rsasync, builds its messages with them. The calls need the `std` feature,
+which is on by default.
 
 ## Limits
 

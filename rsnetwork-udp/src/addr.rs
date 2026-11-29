@@ -90,74 +90,14 @@ impl SockAddrStorage {
     /// Storage that holds `address`, and the length of that address, as a call takes them.
     #[must_use]
     pub fn new(address: SocketAddr) -> (Self, u32) {
-        let mut storage = Self::EMPTY;
-        match address {
-            SocketAddr::V4(address) => {
-                storage.write(SockAddrIn {
-                    #[cfg(target_os = "macos")]
-                    sin_len: 16,
-                    sin_family: AF_INET,
-                    sin_port: address.port().to_be(),
-                    sin_addr: address.ip().octets(),
-                    sin_zero: [0; 8],
-                });
-                (storage, 16)
-            }
-            SocketAddr::V6(address) => {
-                storage.write(SockAddrIn6 {
-                    #[cfg(target_os = "macos")]
-                    sin6_len: 28,
-                    sin6_family: AF_INET6,
-                    sin6_port: address.port().to_be(),
-                    sin6_flowinfo: address.flowinfo().to_be(),
-                    sin6_addr: address.ip().octets(),
-                    sin6_scope_id: address.scope_id(),
-                });
-                (storage, 28)
-            }
-        }
+        store(address)
     }
 
     /// The address that the kernel wrote, with the length that it gave. `None` for another
     /// family, or for a length that is too short for its family.
     #[must_use]
     pub fn to_socket_addr(&self, len: u32) -> Option<SocketAddr> {
-        let len = usize::try_from(len).ok()?;
-        match self.ss_family {
-            AF_INET if len >= size_of::<SockAddrIn>() => {
-                let raw = self.read::<SockAddrIn>();
-                Some(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::from(raw.sin_addr),
-                    u16::from_be(raw.sin_port),
-                )))
-            }
-            AF_INET6 if len >= size_of::<SockAddrIn6>() => {
-                let raw = self.read::<SockAddrIn6>();
-                Some(SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::from(raw.sin6_addr),
-                    u16::from_be(raw.sin6_port),
-                    u32::from_be(raw.sin6_flowinfo),
-                    raw.sin6_scope_id,
-                )))
-            }
-            _ => None,
-        }
-    }
-
-    /// Writes `address` at the start of the storage.
-    #[expect(unsafe_code, reason = "the storage holds the bytes of each socket address")]
-    fn write<A: Address>(&mut self, address: A) {
-        // SAFETY: `A` is a socket address, which is smaller than the storage and needs no more
-        // alignment.
-        unsafe { core::ptr::from_mut(self).cast::<A>().write(address) };
-    }
-
-    /// The bytes of the storage as the address type `A`.
-    #[expect(unsafe_code, reason = "the storage holds the bytes of each socket address")]
-    fn read<A: Address>(&self) -> A {
-        // SAFETY: `A` is a socket address, which is smaller than the storage and needs no more
-        // alignment, and each of its bit patterns is valid: it has only integers and byte arrays.
-        unsafe { core::ptr::from_ref(self).cast::<A>().read() }
+        load(self, len)
     }
 }
 
@@ -167,10 +107,160 @@ impl Default for SockAddrStorage {
     }
 }
 
-/// A socket address type that [`SockAddrStorage`] can hold.
+/// `SOCKADDR_INET` of `ws2ipdef.h` in the Windows 11 SDK, and the same 28 bytes on Linux and macOS:
+/// room for an IPv4 or an IPv6 socket address. The peer of a datagram is an IP address, so a
+/// datagram message names it here, in less memory than a [`SockAddrStorage`].
+#[repr(C, align(4))]
+#[derive(Debug, Clone, Copy)]
+pub struct SockAddrInet {
+    /// The length of the address.
+    #[cfg(target_os = "macos")]
+    pub si_len: u8,
+    /// The address family, which tells the layout of the bytes.
+    pub si_family: SaFamily,
+    data: [u8; 26],
+}
+
+impl SockAddrInet {
+    /// Storage with no address.
+    pub const EMPTY: Self = Self {
+        #[cfg(target_os = "macos")]
+        si_len: 0,
+        si_family: 0,
+        data: [0; 26],
+    };
+
+    /// The size of the storage, as the kernel takes it in a `socklen_t`.
+    pub const LEN: u32 = 28;
+
+    /// Storage that holds `address`, and the length of that address, as a call takes them.
+    #[must_use]
+    pub fn new(address: SocketAddr) -> (Self, u32) {
+        store(address)
+    }
+
+    /// The address that the kernel wrote, with the length that it gave. `None` for another
+    /// family, or for a length that is too short for its family.
+    #[must_use]
+    pub fn to_socket_addr(&self, len: u32) -> Option<SocketAddr> {
+        load(self, len)
+    }
+}
+
+impl Default for SockAddrInet {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// A storage of socket addresses: a family at the start, as in each socket address, and no padding,
+/// so each of its bytes is initialized.
+trait Storage: Sized {
+    /// Storage with no address.
+    const EMPTY: Self;
+
+    /// The address family of the bytes.
+    fn family(&self) -> SaFamily;
+}
+
+impl Storage for SockAddrStorage {
+    const EMPTY: Self = Self::EMPTY;
+
+    fn family(&self) -> SaFamily {
+        self.ss_family
+    }
+}
+
+impl Storage for SockAddrInet {
+    const EMPTY: Self = Self::EMPTY;
+
+    fn family(&self) -> SaFamily {
+        self.si_family
+    }
+}
+
+/// A socket address type that a [`Storage`] can hold.
 trait Address {}
 impl Address for SockAddrIn {}
 impl Address for SockAddrIn6 {}
+
+/// Storage that holds `address`, and the length of that address.
+fn store<S: Storage>(address: SocketAddr) -> (S, u32) {
+    let mut storage = S::EMPTY;
+    match address {
+        SocketAddr::V4(address) => {
+            write(
+                &mut storage,
+                SockAddrIn {
+                    #[cfg(target_os = "macos")]
+                    sin_len: 16,
+                    sin_family: AF_INET,
+                    sin_port: address.port().to_be(),
+                    sin_addr: address.ip().octets(),
+                    sin_zero: [0; 8],
+                },
+            );
+            (storage, 16)
+        }
+        SocketAddr::V6(address) => {
+            write(
+                &mut storage,
+                SockAddrIn6 {
+                    #[cfg(target_os = "macos")]
+                    sin6_len: 28,
+                    sin6_family: AF_INET6,
+                    sin6_port: address.port().to_be(),
+                    sin6_flowinfo: address.flowinfo().to_be(),
+                    sin6_addr: address.ip().octets(),
+                    sin6_scope_id: address.scope_id(),
+                },
+            );
+            (storage, 28)
+        }
+    }
+}
+
+/// The address of `len` bytes in `storage`, or `None` for another family or a short length.
+fn load<S: Storage>(storage: &S, len: u32) -> Option<SocketAddr> {
+    let len = usize::try_from(len).ok()?;
+    match storage.family() {
+        AF_INET if len >= size_of::<SockAddrIn>() => {
+            let raw = read::<S, SockAddrIn>(storage);
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(raw.sin_addr),
+                u16::from_be(raw.sin_port),
+            )))
+        }
+        AF_INET6 if len >= size_of::<SockAddrIn6>() => {
+            let raw = read::<S, SockAddrIn6>(storage);
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(raw.sin6_addr),
+                u16::from_be(raw.sin6_port),
+                u32::from_be(raw.sin6_flowinfo),
+                raw.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// Writes `address` at the start of `storage`.
+#[expect(unsafe_code, reason = "a storage holds the bytes of each socket address")]
+fn write<S: Storage, A: Address>(storage: &mut S, address: A) {
+    const { assert!(size_of::<A>() <= size_of::<S>() && align_of::<A>() <= align_of::<S>()) };
+    // SAFETY: the assertion: `A` fits in `S` and needs no more alignment.
+    unsafe { core::ptr::from_mut(storage).cast::<A>().write(address) };
+}
+
+/// The bytes at the start of `storage` as the address type `A`.
+#[expect(unsafe_code, reason = "a storage holds the bytes of each socket address")]
+fn read<S: Storage, A: Address>(storage: &S) -> A {
+    const { assert!(size_of::<A>() <= size_of::<S>() && align_of::<A>() <= align_of::<S>()) };
+    // SAFETY: the assertion: `A` fits in `S` and needs no more alignment. Each byte of a storage is
+    // initialized, because a storage has no padding, and each bit pattern of `A` is valid: it has
+    // only integers and byte arrays.
+    unsafe { core::ptr::from_ref(storage).cast::<A>().read() }
+}
 
 const _: () = {
     assert!(size_of::<SockAddrIn>() == 16);
@@ -182,13 +272,15 @@ const _: () = {
     assert!(offset_of!(SockAddrIn6, sin6_scope_id) == 24);
     assert!(size_of::<SockAddrStorage>() == 128);
     assert!(align_of::<SockAddrStorage>() == 8);
-    assert!(align_of::<SockAddrIn>() <= align_of::<SockAddrStorage>());
-    assert!(align_of::<SockAddrIn6>() <= align_of::<SockAddrStorage>());
+    // `SOCKADDR_INET` and `sockaddr_in6` have 28 bytes, and the alignment of their `u32` fields.
+    assert!(size_of::<SockAddrInet>() == 28);
+    assert!(align_of::<SockAddrInet>() == 4);
     #[cfg(target_os = "macos")]
     assert!(
         offset_of!(SockAddrIn, sin_family) == 1
             && offset_of!(SockAddrIn6, sin6_family) == 1
             && offset_of!(SockAddrStorage, ss_family) == 1
+            && offset_of!(SockAddrInet, si_family) == 1
     );
 };
 

@@ -6,13 +6,14 @@
 //! each message starts at a multiple of 8 bytes, as on Linux.
 
 use core::ffi::c_int;
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::num::NonZeroU32;
 
 use super::sys::{
     CMSG_HEADER, IP_ECN, IP_PKTINFO, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, IPV6_ECN, IPV6_PKTINFO, UDP_COALESCED_INFO,
     UDP_SEND_MSG_SIZE,
 };
-use crate::datagram::{Ecn, Metadata, Transmit};
+use crate::datagram::{Ecn, Metadata, ScopedIp, Transmit};
 
 /// Storage for the control messages of one datagram, with the alignment of a `WSACMSGHDR`. It has
 /// room for each control message of this crate.
@@ -42,7 +43,8 @@ impl Control {
     /// IPv4-mapped one, takes the IPv4 ECN message, and an IPv6 destination the IPv6 one. With no
     /// destination, the ECN codepoint goes in both messages, which the stack refuses
     /// (`WSAEINVAL`): [`send`](crate::send) gives the peer of a connected socket as the
-    /// destination. The source address takes the message of its own family.
+    /// destination. The source address takes the message of its own family, and the zone of an
+    /// IPv6 source is its interface.
     pub fn encode(&mut self, transmit: &Transmit<'_>) -> usize {
         // Whether the destination is IPv4, or `None` when the socket fixes it.
         let ipv4 = transmit.destination.map(|destination| match destination {
@@ -62,17 +64,18 @@ impl Control {
                 len = self.push(len, IPPROTO_IPV6, IPV6_ECN, &value);
             }
         }
-        match transmit.source.map(canonical) {
-            Some(IpAddr::V4(source)) => {
+        match transmit.source.map(ScopedIp::unmapped) {
+            Some(ScopedIp::V4(source)) => {
                 // `IN_PKTINFO` with no interface: the address comes first.
                 let mut info = [0; 8];
                 info[..4].copy_from_slice(&source.octets());
                 len = self.push(len, IPPROTO_IP, IP_PKTINFO, &info);
             }
-            Some(IpAddr::V6(source)) => {
-                // `IN6_PKTINFO` with no interface.
+            Some(ScopedIp::V6(source, zone)) => {
+                // `IN6_PKTINFO`: the address, then `ipi6_ifindex`, 0 for no interface.
                 let mut info = [0; 20];
                 info[..16].copy_from_slice(&source.octets());
+                info[16..].copy_from_slice(&zone.map_or(0, NonZeroU32::get).to_ne_bytes());
                 len = self.push(len, IPPROTO_IPV6, IPV6_PKTINFO, &info);
             }
             None => {}
@@ -107,11 +110,14 @@ impl Control {
                     metadata.ecn = u8::try_from(bits & 0b11).ok().and_then(Ecn::from_bits);
                 }
                 (IPPROTO_IP, IP_PKTINFO) if data.len() >= 8 => {
-                    metadata.destination = Some(IpAddr::V4(Ipv4Addr::from(array::<4>(data))));
+                    metadata.destination = Some(ScopedIp::V4(Ipv4Addr::from(array::<4>(data))));
                 }
-                // A dual-stack socket can give an IPv4 datagram here, at its IPv4-mapped address.
+                // `IN6_PKTINFO`: the address, then the index of the interface that took the
+                // datagram. A dual-stack socket can give an IPv4 datagram here, at its IPv4-mapped
+                // address.
                 (IPPROTO_IPV6, IPV6_PKTINFO) if data.len() >= 20 => {
-                    metadata.destination = Some(canonical(IpAddr::V6(Ipv6Addr::from(array::<16>(data)))));
+                    let index = u32::from_ne_bytes(array(&data[16..20]));
+                    metadata.destination = Some(ScopedIp::arrived(Ipv6Addr::from(array::<16>(data)), index));
                 }
                 _ => {}
             }
@@ -134,14 +140,6 @@ impl Control {
 impl Default for Control {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// An IPv4-mapped IPv6 address as its IPv4 address; each other address as it is.
-fn canonical(address: IpAddr) -> IpAddr {
-    match address {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
-        IpAddr::V4(_) => address,
     }
 }
 
