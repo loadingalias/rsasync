@@ -663,7 +663,13 @@ pub(in crate::driver) fn a_child_whose_status_a_tracer_holds_does_not_make_the_d
         Ok("child") => {
             // SAFETY: the option names no memory.
             let allowed = unsafe { prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0_u64, 0_u64, 0_u64) };
-            assert_eq!(allowed, 0, "prctl");
+            // A kernel with no Yama, such as that of Docker Desktop, has no such option
+            // (`EINVAL`), and no rule of Yama stops the tracer.
+            let error = std::io::Error::last_os_error();
+            assert!(
+                allowed == 0 || error.kind() == std::io::ErrorKind::InvalidInput,
+                "prctl: {error}"
+            );
             std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).expect("the child reads its input");
             std::process::exit(7);
         }
