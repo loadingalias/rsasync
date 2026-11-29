@@ -110,7 +110,8 @@ the whole workspace and the doctests.
 
 The [runtime](runtime.md), `rsasync::runtime`, is on Linux only. Its local workers, its movable
 workers, and both together ([mixed mode](mixed-mode.md)) run on io_uring on these four hosts, with
-glibc. Each host was an AWS EC2 instance:
+glibc. The local and the movable I/O types also run on [epoll](epoll.md) there. Each host was an
+AWS EC2 instance:
 
 | Distribution | Architecture | Kernel | Instance |
 | --- | --- | --- | --- |
@@ -139,8 +140,8 @@ and 2. The MSI and MSI-X interrupts of a PCI network device have only the test o
 facts.
 
 The movable workers and the [movable TCP types](tcp.md#use-tcp-from-a-movable-task),
-`rsasync::movable`, run on io_uring only. The same runs passed their tests on each of the four
-hosts. The pool tests check a steal by an idle worker, a spawn from another thread while the queue
+`rsasync::movable`, ran on io_uring in the runs of 2026-11-25. Those runs passed their tests on
+each of the four hosts. The pool tests check a steal by an idle worker, a spawn from another thread while the queue
 of its worker never empties, each outcome of a movable task, and a close that cancels each task
 of a full list.
 The tests of the movable types check a receive whose task goes to the other worker, a cancel and a
@@ -148,8 +149,14 @@ close from the other worker, the bytes of a dropped receive, the order of two se
 homes, and a shutdown. The mixed-mode tests check typed values between a local task and a movable
 task, the plan of both modes on the CPUs of the host, the compute service, and one shutdown
 report for both modes. The `movable_only` and `mixed_mode` examples of
-[Run the examples](mixed-mode.md#run-the-examples) printed their documented output. On epoll, each
-movable call refuses, and one test checks that refusal.
+[Run the examples](mixed-mode.md#run-the-examples) printed their documented output on io_uring.
+
+On 2026-11-29, `cargo xtask check` and `cargo xtask test` passed again on each of the four hosts,
+with 892 tests and the doctests in each run. The local and the movable tests ran on io_uring and on
+epoll in each run, with the driver suites on epoll. On epoll they check the same outcomes as on
+io_uring: a task that another worker takes during its receive, a cancel and a close from the other
+worker, the send queue, and a receive and a send of one movable stream that wait at one time. The
+examples ran on io_uring only.
 
 Two exploration campaigns checked the loom models of the task code with more forced thread
 switches than the test suite uses:
