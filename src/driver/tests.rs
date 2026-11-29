@@ -8,7 +8,7 @@ use core::alloc::Layout;
 use core::assert_matches;
 use core::future::Future;
 use core::mem::{self, ManuallyDrop};
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::pin::Pin;
 #[cfg(unix)]
 use core::pin::pin;
@@ -38,7 +38,7 @@ use rsnetwork_udp::{Ecn, Received};
 use super::suite::{self, Backend};
 use super::{
     Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Operation, OperationId, Reason, Refused,
-    SendCount, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket, WriteFailed,
+    SendCount, SendLimits, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket, WriteFailed,
 };
 #[cfg(target_os = "linux")]
 use super::{Call, Error, Feature, Features, Files, KEPT_BUFFERS, Route, Shot, eventfd, probe, sys};
@@ -2485,6 +2485,202 @@ pub(in crate::driver) fn a_link_local_destination_keeps_the_index_of_its_interfa
     assert_eq!(drive(&mut driver, send).unwrap().0.unwrap(), 1);
     let (received, bytes) = receive(&mut driver, &mut client, 64);
     assert_eq!((received.source, &bytes[..]), (link_local, &b"reply"[..]));
+}
+
+/// The limits of the send queues of the tests: 8 regions and 32 MiB.
+const QUEUE: SendLimits = SendLimits {
+    regions: NonZeroU16::new(8).unwrap(),
+    bytes: NonZeroUsize::new(32 << 20).unwrap(),
+};
+
+/// The bytes of the send queue of `stream` that the kernel took.
+fn accepted(driver: &mut Driver, stream: &TcpStream) -> u64 {
+    driver.accepted(stream).expect("the stream has a send queue").bytes
+}
+
+/// Turns `driver` until `done` holds, at most until the bound of a test loop.
+fn turn_until(driver: &mut Driver, what: &str, mut done: impl FnMut(&mut Driver) -> bool) {
+    let bound = Bound::new();
+    while !done(driver) {
+        if !driver.turn().expect("a turn of the test driver works").more() && !done(driver) {
+            bound.wait(driver, || what.to_owned());
+        }
+    }
+}
+
+/// Turns `driver` for about 100 ms, so that the kernel takes what it can.
+fn turn_a_while(driver: &mut Driver) {
+    for _ in 0..20 {
+        driver.turn().expect("a turn of the test driver works");
+        thread::sleep(core::time::Duration::from_millis(5));
+    }
+}
+
+/// A stream with a send queue and a send buffer of 64 KiB, and its peer, which reads with a bound.
+fn queued(driver: &mut Driver, limits: SendLimits) -> (TcpStream, std::net::TcpStream) {
+    let (mut stream, peer) = connected(driver, "127.0.0.1:0");
+    peer.set_read_timeout(Some(WAIT_MAX)).unwrap();
+    let small = TcpOptions {
+        send_buffer: Some(64 << 10),
+        ..TcpOptions::default()
+    };
+    driver.set_options(&stream, small).unwrap();
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    driver.set_send_limits(&mut stream, limits, &budget).unwrap();
+    (stream, peer)
+}
+
+/// The send queue of a stream sends each admitted region once and in order, across short sends of
+/// the kernel, while the caller makes no call: the peer reads nothing, so the kernel takes only a
+/// prefix, and when the peer reads again, the rest goes with turns of the driver alone. The
+/// accepted prefix then is the admitted length, with no error.
+pub(in crate::driver) fn the_send_queue_sends_each_admitted_region_once_in_order_with_no_call(backend: Backend) {
+    const SIZE: usize = 4 << 20;
+    let mut driver = suite::driver(Config::new(), backend);
+    let (mut stream, mut peer) = queued(&mut driver, QUEUE);
+    let mut end = 0;
+    for region in 0..4 {
+        end = driver
+            .admit(&mut stream, Lease::from(numbered(region * SIZE, SIZE)))
+            .unwrap();
+    }
+    let total = 4 * SIZE;
+    assert_eq!(end, total as u64);
+
+    turn_until(&mut driver, "the first accepted byte", |driver| {
+        accepted(driver, &stream) > 0
+    });
+    turn_a_while(&mut driver);
+    let paused = accepted(&mut driver, &stream);
+    assert!(paused > 0 && paused < end, "the kernel took {paused} of {end} bytes");
+
+    let reader = thread::spawn(move || {
+        let mut bytes = alloc::vec![0; total];
+        peer.read_exact(&mut bytes).unwrap();
+        bytes
+    });
+    turn_until(&mut driver, "each admitted byte", |driver| {
+        accepted(driver, &stream) == end
+    });
+    assert!(
+        reader.join().unwrap() == numbered(0, total),
+        "the peer read other bytes"
+    );
+    let progress = driver.accepted(&stream).unwrap();
+    assert_eq!((progress.bytes, progress.error.map(|error| error.kind())), (end, None));
+    let close = driver.close(stream).unwrap();
+    drive(&mut driver, close).unwrap();
+}
+
+/// A full send queue refuses a region and gives it back, and room for it comes when the kernel
+/// takes an earlier region. While the queue holds bytes, another send and the half-close refuse
+/// with `Busy`, so the bytes of the stream keep the order of the calls.
+pub(in crate::driver) fn a_full_send_queue_refuses_with_the_region_and_keeps_the_order_of_the_calls(backend: Backend) {
+    const SIZE: usize = 512 << 10;
+    let mut driver = suite::driver(Config::new(), backend);
+    let limits = SendLimits {
+        regions: NonZeroU16::new(2).unwrap(),
+        ..QUEUE
+    };
+    let (mut stream, mut peer) = queued(&mut driver, limits);
+    for region in 0..2 {
+        driver
+            .admit(&mut stream, Lease::from(numbered(region * SIZE, SIZE)))
+            .unwrap();
+    }
+    let refused = driver
+        .admit(&mut stream, Lease::from(numbered(2 * SIZE, SIZE)))
+        .unwrap_err();
+    assert_eq!(refused.reason(), Reason::Full);
+    let third = refused.into_inner();
+    let refused = driver.send(&mut stream, Lease::from(b"cut".to_vec())).unwrap_err();
+    assert_eq!(refused.reason(), Reason::Busy);
+    assert_eq!(driver.shutdown_write(&mut stream).unwrap_err().reason(), Reason::Busy);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(driver.poll_room(&mut stream, SIZE, &mut cx).is_pending());
+
+    let reader = thread::spawn(move || {
+        let mut bytes = alloc::vec![0; 3 * SIZE];
+        peer.read_exact(&mut bytes).unwrap();
+        bytes
+    });
+    turn_until(&mut driver, "room for the third region", |driver| {
+        driver.poll_room(&mut stream, SIZE, &mut cx).is_ready()
+    });
+    let end = driver.admit(&mut stream, third).unwrap();
+    assert_eq!(end, 3 * SIZE as u64);
+    turn_until(&mut driver, "each admitted byte", |driver| {
+        accepted(driver, &stream) == end
+    });
+    assert!(
+        reader.join().unwrap() == numbered(0, 3 * SIZE),
+        "the peer read other bytes"
+    );
+    let close = driver.close(stream).unwrap();
+    drive(&mut driver, close).unwrap();
+}
+
+/// A close of a stream whose send queue holds regions that the peer never reads ends with no
+/// wait for the peer, and each region goes back once, before the close returns.
+pub(in crate::driver) fn a_close_with_queued_regions_ends_and_gives_back_each_region_once(backend: Backend) {
+    let log = Log::default();
+    let mut driver = suite::driver(Config::new(), backend);
+    let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
+    let filled = fill(&mut driver, &mut stream);
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    driver.set_send_limits(&mut stream, QUEUE, &budget).unwrap();
+    for region in 0..3 {
+        let mut loan = WriteLoan::new(recorded(&log, 4096));
+        assert_eq!(loan.fill_from(&numbered(filled + region * 4096, 4096)), 4096);
+        driver.admit(&mut stream, Lease::from(loan.into_inner())).unwrap();
+    }
+    turn_a_while(&mut driver);
+    let close = driver.close(stream).unwrap();
+    drive(&mut driver, close).unwrap();
+    assert_eq!(taken(&log), ["released"; 3]);
+}
+
+/// A send error of the queue fails the write direction and keeps the exact prefix: the peer
+/// closes with bytes that it did not read, which resets the connection while regions wait. The
+/// queue gives the error with the bytes that went, an admission then refuses with `Failed`, and a
+/// wait for the rest gives the error.
+pub(in crate::driver) fn a_send_error_of_the_queue_keeps_its_prefix_and_fails_the_write_direction(backend: Backend) {
+    const SIZE: usize = 256 << 10;
+    let mut driver = suite::driver(Config::new(), backend);
+    let (mut stream, peer) = queued(&mut driver, QUEUE);
+    let mut end = 0;
+    for region in 0..4 {
+        end = driver
+            .admit(&mut stream, Lease::from(numbered(region * SIZE, SIZE)))
+            .unwrap();
+    }
+    turn_until(&mut driver, "the first accepted byte", |driver| {
+        accepted(driver, &stream) > 0
+    });
+    drop(peer);
+    turn_until(&mut driver, "the send error", |driver| {
+        driver.accepted(&stream).unwrap().error.is_some()
+    });
+    let progress = driver.accepted(&stream).unwrap();
+    let kind = progress.error.map(|error| error.kind());
+    assert!(
+        matches!(kind, Some(ErrorKind::ConnectionReset | ErrorKind::BrokenPipe)),
+        "the send failed with {kind:?}"
+    );
+    assert!(
+        progress.bytes > 0 && progress.bytes < end,
+        "the kernel took {} bytes",
+        progress.bytes
+    );
+    let refused = driver.admit(&mut stream, Lease::from(b"late".to_vec())).unwrap_err();
+    assert_eq!(refused.reason(), Reason::Failed);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        driver.poll_settled(&mut stream, end, &mut cx),
+        Poll::Ready(Err(_))
+    ));
+    let close = driver.close(stream).unwrap();
+    drive(&mut driver, close).unwrap();
 }
 
 /// The close of a stream with `Close::Reset` resets the connection: its peer reads the bytes that

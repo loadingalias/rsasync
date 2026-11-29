@@ -8,9 +8,11 @@ use core::net::SocketAddr;
 use std::io;
 use std::os::fd::OwnedFd;
 
-use super::{Each, Home, Homed, Operation, ReadHalf, Receive, Transmit, WriteHalf, call, rewrap, submit};
+use super::{
+    Each, Home, Homed, Operation, ReadHalf, Receive, SendWait, Transmit, Want, WriteHalf, call, rewrap, submit,
+};
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Closed, Completion, Driver, Refused, Regions, TcpOptions};
+use crate::driver::{self, Accepted, Closed, Completion, Driver, Refused, Regions, SendLimits, TcpOptions};
 
 /// A listening TCP socket whose home is the driver of the owner of this thread.
 ///
@@ -322,6 +324,97 @@ impl TcpStream {
     pub fn shutdown_write(&mut self) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
         let stream = &mut self.inner.resource;
         submit((), |driver, ()| driver.shutdown_write(stream)).map(Operation::home)
+    }
+
+    /// Gives the write direction a send queue of `limits`, as
+    /// [`Driver::set_send_limits`](crate::driver::Driver::set_send_limits) does, charged to the
+    /// budget of the owner of this thread. [`TcpStream::admit`] then takes owned regions in
+    /// stream order, with no future for each one, and the driver of this thread sends them, also
+    /// when the task makes no call. A protocol binding can so take the next output while the
+    /// earlier output waits for the kernel, and read the exact count of the bytes that went:
+    ///
+    /// ```
+    /// use core::num::{NonZeroU16, NonZeroUsize};
+    /// use std::io::Read as _;
+    ///
+    /// use rsasync::buffer::Lease;
+    /// use rsasync::driver::{SendLimits, TcpOptions};
+    /// use rsasync::local::TcpStream;
+    /// use rsasync::runtime::Runtime;
+    ///
+    /// let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    /// let runtime = Runtime::builder().build()?;
+    /// runtime.block_on(async {
+    ///     let mut stream = TcpStream::connect(listener.local_addr()?, TcpOptions::default())?.await??;
+    ///     let limits = SendLimits {
+    ///         regions: NonZeroU16::new(64).unwrap(),
+    ///         bytes: NonZeroUsize::new(1 << 20).unwrap(),
+    ///     };
+    ///     stream.set_send_limits(limits)?;
+    ///
+    ///     // Each admission is at once. The driver sends the head, and then the body.
+    ///     stream.admit(Lease::from(b"head:".to_vec()))?;
+    ///     let end = stream.admit(Lease::from(b"body".to_vec()))?;
+    ///     stream.settled(end).await?;
+    ///     assert_eq!(stream.accepted()?.bytes, end);
+    ///
+    ///     let (mut peer, _) = listener.accept()?;
+    ///     let mut bytes = [0; 9];
+    ///     peer.read_exact(&mut bytes)?;
+    ///     assert_eq!(&bytes, b"head:body");
+    ///     Ok::<(), Box<dyn std::error::Error>>(())
+    /// })??;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A refusal with the reason of `Driver::set_send_limits`: `Reason::Budget` when the budget of
+    /// the owner refuses the memory of the queue, and `Reason::NoDriver` when no driver runs on
+    /// this thread.
+    pub fn set_send_limits(&mut self, limits: SendLimits) -> Result<(), Refused<()>> {
+        super::set_send_limits(self.inner.resource.as_mut(), limits)
+    }
+
+    /// Admits `lease` to the send queue, as [`Driver::admit`](crate::driver::Driver::admit)
+    /// does: the driver sends its bytes after each earlier admitted byte. Gives the offset after
+    /// its last byte. While the queue holds bytes, the other sends and the half-close refuse
+    /// with `Reason::Busy`.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with the lease, with the reason of `Driver::admit`, for example `Reason::Full`
+    /// when the queue has no room: wait with [`TcpStream::room`], then admit it again.
+    pub fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
+        let write: &mut driver::WriteHalf = self.inner.resource.as_mut();
+        submit(lease, |driver, lease| driver.admit(write, lease))
+    }
+
+    /// The progress of the send queue, with no system call, as
+    /// [`Driver::accepted`](crate::driver::Driver::accepted) gives it: the bytes that the kernel
+    /// took, and the error that failed the write direction.
+    ///
+    /// # Errors
+    ///
+    /// An error of the kind `NotFound` when no driver of this thread owns the stream, and
+    /// `Unsupported` for a stream with no send queue.
+    pub fn accepted(&self) -> io::Result<Accepted> {
+        let stream = &self.inner.resource;
+        call(|driver| driver.accepted(stream))
+    }
+
+    /// Waits for room for a region of `len` bytes in the send queue, as
+    /// [`Driver::poll_room`](crate::driver::Driver::poll_room) does. A drop of the wait changes
+    /// nothing.
+    pub fn room(&mut self, len: usize) -> SendWait<'_> {
+        SendWait::new(self.inner.resource.as_mut(), Want::Room(len))
+    }
+
+    /// Waits until the kernel took each byte of the send queue up to `end`, an offset that
+    /// [`TcpStream::admit`] gave, as [`Driver::poll_settled`](crate::driver::Driver::poll_settled)
+    /// does. The wait submits nothing, and a drop of it changes nothing: the queue sends on.
+    pub fn settled(&mut self, end: u64) -> SendWait<'_> {
+        SendWait::new(self.inner.resource.as_mut(), Want::Settled(end))
     }
 
     /// The address of the peer, with the value of the kernel, as

@@ -147,7 +147,8 @@ pub use process::{Child, ChildOptions, End, SignalChildError, Wait};
 #[cfg(unix)]
 pub use signal::{Escalation, Recv, Signal, SignalError, SignalStream};
 pub use tcp::{
-    Close, Closed, ReadHalf, Regions, SendCount, Socket, TcpListener, TcpOptions, TcpStream, WriteFailed, WriteHalf,
+    Accepted, Close, Closed, ReadHalf, Regions, SendCount, SendLimits, Socket, TcpListener, TcpOptions, TcpStream,
+    WriteFailed, WriteHalf,
 };
 pub use udp::{Arrivals, Datagram, Datagrams, UdpOptions, UdpSocket};
 // The outputs of the operations that make a resource, which the local I/O types wrap.
@@ -612,6 +613,10 @@ pub(crate) enum Kind {
     SendAll,
     /// A send of the regions, in order.
     Vectored,
+    /// A send of the regions of the send queue of a stream ([`Driver::admit`]), which no future
+    /// owns: its end gives its count to the queue, and the next send starts at the first byte that
+    /// the kernel did not take.
+    Queued,
     /// A shutdown of the write side of a stream.
     Shutdown,
     /// A connect of a new socket, which `accepted` holds.
@@ -651,7 +656,13 @@ impl Kind {
     pub(crate) const fn writes(self) -> bool {
         matches!(
             self,
-            Self::Send | Self::SendAll | Self::Vectored | Self::Shutdown | Self::SendTo | Self::SendBatch
+            Self::Send
+                | Self::SendAll
+                | Self::Vectored
+                | Self::Queued
+                | Self::Shutdown
+                | Self::SendTo
+                | Self::SendBatch
         )
     }
 
@@ -724,9 +735,15 @@ pub enum Reason {
     NotTcp,
     /// The stream has an operation that runs or waits, or a state that a later operation or its
     /// close takes: bytes, an error, or a report that a dropped operation left, or a multishot
-    /// receive.
-    #[cfg(unix)]
+    /// receive. A send also gives it while the send queue of the stream holds bytes
+    /// ([`Driver::admit`]), and an admission while another send runs or waits.
     Busy,
+    /// The send queue of the stream has no room for the region: its limit of regions or of bytes
+    /// ([`SendLimits`]). Wait with [`Driver::poll_room`], then admit the region again.
+    Full,
+    /// The write direction of the stream failed, so it takes no region: [`Driver::accepted`]
+    /// gives the error and the bytes that went.
+    Failed,
     /// The pipe end does not have the direction of the adoption: a read end for a writer, or a
     /// write end for a reader.
     #[cfg(unix)]
@@ -745,10 +762,10 @@ pub enum Reason {
     /// The allocator did not give the memory of the operation, such as the job of an operation on
     /// the blocking service. A later operation can succeed.
     Allocation,
-    /// The budget of the owner of the thread refused the memory of the operation: a call of
-    /// `rsasync::movable` charges the state that its direction keeps, as each owner of a runtime
-    /// charges its memory to the one budget of the runtime. A later operation can succeed.
-    #[cfg(all(feature = "movable", target_os = "linux"))]
+    /// The budget refused the memory of the operation: a call of `rsasync::movable` charges the
+    /// state that its direction keeps to the budget of the owner of the thread, as each owner of a
+    /// runtime charges its memory to the one budget of the runtime, and
+    /// [`Driver::set_send_limits`] charges its queue. A later operation can succeed.
     Budget,
     /// Each child slot of the driver is in use ([`Config::children`]).
     #[cfg(unix)]
@@ -3086,6 +3103,7 @@ fn finish(
         | Kind::Send
         | Kind::SendAll
         | Kind::Vectored
+        | Kind::Queued
         | Kind::Shutdown
         | Kind::Close
         | Kind::SendTo

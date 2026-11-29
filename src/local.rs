@@ -528,6 +528,100 @@ impl WriteHalf<'_> {
         let write = &mut *self.write;
         submit((), |driver, ()| driver.shutdown_write(write)).map(Operation::home)
     }
+
+    /// Gives the write direction a send queue, as [`TcpStream::set_send_limits`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::set_send_limits`].
+    pub fn set_send_limits(&mut self, limits: driver::SendLimits) -> Result<(), Refused<()>> {
+        set_send_limits(self.write, limits)
+    }
+
+    /// Admits `lease` to the send queue, as [`TcpStream::admit`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::admit`].
+    pub fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
+        let write = &mut *self.write;
+        submit(lease, |driver, lease| driver.admit(write, lease))
+    }
+
+    /// The progress of the send queue, as [`TcpStream::accepted`] gives it.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::accepted`].
+    pub fn accepted(&self) -> io::Result<driver::Accepted> {
+        let write = &*self.write;
+        call(|driver| driver.accepted(write))
+    }
+
+    /// Waits for room for a region of `len` bytes in the send queue, as [`TcpStream::room`] does.
+    pub fn room(&mut self, len: usize) -> SendWait<'_> {
+        SendWait::new(self.write, Want::Room(len))
+    }
+
+    /// Waits for the acceptance of each byte of the send queue up to `end`, as
+    /// [`TcpStream::settled`] does.
+    pub fn settled(&mut self, end: u64) -> SendWait<'_> {
+        SendWait::new(self.write, Want::Settled(end))
+    }
+}
+
+/// Gives `write` a send queue of `limits`, charged to the budget of the owner of this thread.
+fn set_send_limits(write: &mut driver::WriteHalf, limits: driver::SendLimits) -> Result<(), Refused<()>> {
+    let size = u64::try_from(limits.size()).unwrap_or(u64::MAX);
+    let charge = match crate::task::reserve(size) {
+        Some(Ok(charge)) => charge,
+        Some(Err(_)) => return Err(Refused::new(Reason::Budget, ())),
+        None => return Err(Refused::new(Reason::NoDriver, ())),
+    };
+    submit((), |driver, ()| driver.set_send_queue(write, limits, charge))
+}
+
+/// What a [`SendWait`] waits for.
+#[derive(Debug, Clone, Copy)]
+enum Want {
+    /// Room for a region of this many bytes.
+    Room(usize),
+    /// The acceptance of each byte up to this offset.
+    Settled(u64),
+}
+
+/// The future of a wait of the send queue of a stream: [`TcpStream::room`] or
+/// [`TcpStream::settled`]. It submits nothing, and a drop of it changes nothing: the queue sends on.
+#[derive(Debug)]
+#[must_use = "a wait does nothing unless it is polled"]
+pub struct SendWait<'a> {
+    write: &'a mut driver::WriteHalf,
+    want: Want,
+    _home: Home,
+}
+
+impl<'a> SendWait<'a> {
+    fn new(write: &'a mut driver::WriteHalf, want: Want) -> Self {
+        Self {
+            write,
+            want,
+            _home: Home::default(),
+        }
+    }
+}
+
+impl Future for SendWait<'_> {
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let (write, want) = (&mut *this.write, this.want);
+        with_driver((), |driver, ()| match want {
+            Want::Room(len) => driver.poll_room(write, len, cx),
+            Want::Settled(end) => driver.poll_settled(write, end, cx),
+        })
+        .unwrap_or_else(|()| Poll::Ready(Err(io::ErrorKind::NotFound.into())))
+    }
 }
 
 /// A stream of `signal`, whose home is the driver of the owner of this thread, as

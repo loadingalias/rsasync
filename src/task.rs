@@ -489,7 +489,7 @@ pub(crate) fn with_driver<V, R>(value: V, f: impl FnOnce(&mut crate::driver::Dri
 /// Reserves `amount` units of the budget of the owner of this thread, which is the budget of its
 /// runtime: `None` when the thread has no owner.
 #[cfg(all(
-    feature = "movable",
+    feature = "local",
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]

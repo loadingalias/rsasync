@@ -634,6 +634,13 @@ did not go and never waits for the peer.
 | `Fail(s)` | A send error fails the direction. The prefix stays, and the direction keeps the error |
 | `Close`, `Cancelled(s)`, `CloseDone` | A close asks the kernel to cancel the send in flight, waits for its terminal event, and returns each region that did not go in full |
 
+In the code (`src/driver/tcp.rs`): `Admit` is `Driver::admit`, `Submit` is `Driver::drain`, which
+opens one `Kind::Queued` operation with no future, `Complete(s)` and `Fail(s)` are
+`Directions::queued`, which the abandoned rule calls at the end of that operation, and `Close` and
+`CloseDone` are `Driver::close` and `close_if_idle`, which drop the queue with the resource.
+`Sent::Queued` holds each other send of the direction while the queue holds bytes, so only the
+queue sends: the `fly = {}` of `Submit`.
+
 | Property | Kind | Meaning |
 | --- | --- | --- |
 | `InOrderOnce` | Invariant | The peer reads byte `i` at place `i`: once, in order, with no gap |

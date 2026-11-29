@@ -30,6 +30,10 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::set_options(&socket, options)` | Nothing | `io::Result<()>`, at once. See [Socket options](#socket-options) | None |
 | `Driver::options(&socket)` | Nothing | `io::Result<TcpOptions>`, at once | None |
 | `Driver::peer_addr(&stream)`, `Driver::local_addr(&stream)` | Nothing | `io::Result<SocketAddr>`, at once. See [The addresses of a stream](#the-addresses-of-a-stream) | None |
+| `Driver::set_send_limits(&mut writer, limits, &budget)` | Nothing | `()`, at once: the stream has a send queue. See [Send in order through a queue](#send-in-order-through-a-queue) | `Refused<()>` |
+| `Driver::admit(&mut writer, lease)` | Nothing | `u64`, at once: the offset after the last byte of the lease | `Refused<Lease>`, with the lease |
+| `Driver::accepted(&writer)` | Nothing | `io::Result<Accepted>`, at once, with no system call | None |
+| `Driver::poll_room(&mut writer, len, cx)`, `Driver::poll_settled(&mut writer, end, cx)` | Nothing | `Poll<io::Result<()>>` | None |
 
 The future of `bind` and `connect` gives an error of the system, for example `ConnectionRefused`
 when no listener has the port, or `OutOfMemory` when each resource slot of the driver is in use.
@@ -166,6 +170,50 @@ while !regions.is_empty() {
 
 A vectored send is a send of the write direction: it waits for the sends before it, and the rules
 for a dropped send apply to it.
+
+## Send in order through a queue
+
+A protocol binding often has the next output before the kernel took the earlier output, for
+example the next response of a connection. A send queue takes owned regions in stream order, with
+no future for each one, and the driver sends them, also when the caller makes no call. The caller
+reads the exact count of the bytes that the kernel took, for example to count the plaintext of
+complete TLS records.
+
+1. Call `Driver::set_send_limits(&mut stream, limits, &budget)` one time. `SendLimits` holds the
+   most regions and the most bytes that the queue holds: the regions that did not go in full, and
+   the bytes that the kernel did not take. The queue charges its memory to `budget`, also its
+   arrays for the regions, so an admission and a send allocate nothing.
+2. Call `Driver::admit(&mut stream, lease)` for each region. It returns at once with the offset
+   after the last byte of the region, counted from the first byte that the queue admitted. The
+   driver keeps the lease until the kernel took its last byte, and then drops it.
+3. Read the progress with `Driver::accepted(&stream)`: `Accepted::bytes` counts the bytes that
+   the kernel took, and `Accepted::error` gives the error that failed the write direction. A
+   region went in full when `bytes` reaches its offset.
+4. To wait, poll `Driver::poll_room(&mut stream, len, cx)` for room for a region of `len` bytes,
+   or `Driver::poll_settled(&mut stream, end, cx)` until `bytes` reaches `end`. A wait submits
+   nothing, and a drop of it changes nothing: the queue sends on.
+
+The driver keeps one send of the kernel in flight for each stream. It gathers the regions that
+wait, with no copy, in one vectored send of at most 1,024 regions. After a short send, the next
+send starts at the first byte that the kernel did not take, before each later region. Two sends of
+one socket in flight could run out of order on io_uring, so the driver never has two.
+
+| Case | Result |
+| --- | --- |
+| The queue has no room for the region | `Refused` with `Reason::Full`, with the lease. Wait for room, then admit it again |
+| The write direction failed | `Refused` with `Reason::Failed`, with the lease. `accepted` gives the error and the bytes that went |
+| Another send of the direction runs or waits, or the close started | `Refused` with `Reason::Busy`, with the lease |
+| The stream has no send queue | `Refused` with `Reason::Unsupported` |
+| A lease with no byte | Accepted at once, with no send |
+
+While the queue holds bytes, it owns the write direction: `send`, `send_all`, `send_vectored`, and
+`shutdown_write` refuse with `Reason::Busy`, so the bytes of the stream keep the order of the
+calls. Wait with `poll_settled` for the last offset, and then half-close or send.
+
+A send error, for example a reset of the peer, fails the write direction. The count stays exact:
+the bytes before the error went, and no later byte goes. Each wait that is not ready gives the
+error. A close cancels the send in flight, waits for its end, drops each region that did not go in
+full, and does not wait for the peer.
 
 ## Half-close
 
@@ -304,6 +352,8 @@ same as on the driver.
 | `stream.shutdown_write()` | `Driver::shutdown_write` |
 | `options()`, `set_options(options)` | `Driver::options`, `Driver::set_options` |
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr` |
+| `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()` | `Driver::set_send_limits`, charged to the budget of the runtime, `Driver::admit`, `Driver::accepted` |
+| `stream.room(len)`, `stream.settled(end)` | `Driver::poll_room`, `Driver::poll_settled`. The future is a `rsasync::local::SendWait` |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 | `stream.into_fd()`, `TcpStream::adopt(fd)` | `Driver::release_stream`, `Driver::adopt_stream` |
 

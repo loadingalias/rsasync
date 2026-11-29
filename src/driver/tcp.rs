@@ -12,6 +12,8 @@ use core::ffi::c_int;
 #[cfg(unix)]
 use core::ffi::c_void;
 use core::net::SocketAddr;
+use core::num::{NonZeroU16, NonZeroUsize};
+use core::task::{Context, Poll};
 use core::{fmt, ptr};
 use std::io;
 #[cfg(unix)]
@@ -29,6 +31,7 @@ use super::{
     Resource, Resources, Route, Shot, Tag, borrow, number,
 };
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
+use crate::capacity::{Budget, Permit};
 use crate::sync::Arc;
 use crate::table::{OpId, Shape};
 use crate::uring::Sqe;
@@ -222,6 +225,18 @@ impl AsMut<WriteHalf> for TcpStream {
 
 impl AsMut<WriteHalf> for WriteHalf {
     fn as_mut(&mut self) -> &mut WriteHalf {
+        self
+    }
+}
+
+impl AsRef<WriteHalf> for TcpStream {
+    fn as_ref(&self) -> &WriteHalf {
+        &self.write
+    }
+}
+
+impl AsRef<WriteHalf> for WriteHalf {
+    fn as_ref(&self) -> &WriteHalf {
         self
     }
 }
@@ -461,6 +476,20 @@ impl Regions {
         }
     }
 
+    /// No regions, with room for `regions` of them, or `None` when the allocator refuses.
+    fn try_with_capacity(regions: usize) -> Option<Self> {
+        let mut leases = Vec::new();
+        leases.try_reserve_exact(regions).ok()?;
+        let mut vectors = Vec::new();
+        vectors.try_reserve_exact(regions).ok()?;
+        Some(Self {
+            leases,
+            vectors,
+            #[cfg(unix)]
+            header: EMPTY_HEADER,
+        })
+    }
+
     /// Adds `lease` after the other regions. It allocates only when the regions have no room.
     pub fn push(&mut self, lease: Lease) {
         self.leases.push(lease);
@@ -685,6 +714,106 @@ pub enum SendCount {
     Unknown,
 }
 
+/// The limits of the send queue of a stream ([`Driver::set_send_limits`]). The queue holds at
+/// most `regions` regions that did not go in full, and at most `bytes` bytes that the kernel did
+/// not take. An admission above either limit refuses with [`Reason::Full`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendLimits {
+    /// The most regions in the queue, also those of the send that runs.
+    pub regions: NonZeroU16,
+    /// The most bytes in the queue that the kernel did not take.
+    pub bytes: NonZeroUsize,
+}
+
+impl SendLimits {
+    /// The memory of a send queue of these limits, which its charge counts.
+    #[cfg(all(feature = "local", target_os = "linux"))]
+    pub(crate) const fn size(self) -> usize {
+        SendQueue::size(self)
+    }
+}
+
+/// The progress of the send queue of a stream ([`Driver::accepted`]).
+#[derive(Debug)]
+pub struct Accepted {
+    /// The bytes that the kernel took, from the first byte that the queue admitted. A region
+    /// went in full when this count reaches the offset that [`Driver::admit`] gave for it.
+    pub bytes: u64,
+    /// The error of the send that failed the write direction, or `None`. The bytes before the
+    /// failure went, and no later byte goes.
+    pub error: Option<io::Error>,
+}
+
+/// The most regions of one send of a send queue: `IOV_MAX` of Linux and macOS. A send of more
+/// regions sends the first of them, and the next send the rest.
+const GATHER_MAX: usize = 1024;
+
+/// The send queue of the write direction of a stream ([`Driver::set_send_limits`]): the regions
+/// that the caller admitted and that did not go in full, in stream order, and the counts of their
+/// bytes. One send of the queue runs at a time, as an operation with no future
+/// ([`Kind::Queued`]), and its regions are in its payload while it runs. Each `Regions` has the
+/// capacity of the limit, so an admission and a send allocate nothing.
+#[derive(Debug)]
+struct SendQueue {
+    limits: SendLimits,
+    /// The regions that wait for the next send.
+    waiting: Regions,
+    /// Room for the regions that wait, while a send runs.
+    spare: Regions,
+    /// The regions in the queue, also those of the send that runs.
+    regions: usize,
+    /// The bytes that the caller admitted, and that the kernel took, from the first admitted byte.
+    admitted: u64,
+    accepted: u64,
+    /// A send of the queue runs.
+    runs: bool,
+    /// The error number of the send that failed the write direction.
+    error: Option<i32>,
+    /// The waker of the last poll of a wait for room or for the acceptance of bytes.
+    waker: Option<core::task::Waker>,
+    _charge: Permit,
+}
+
+impl SendQueue {
+    /// The memory of a queue of `limits`, which its charge counts.
+    const fn size(limits: SendLimits) -> usize {
+        let room = limits.regions.get() as usize * (size_of::<Lease>() + size_of::<Region>());
+        size_of::<Self>() + 2 * room
+    }
+
+    /// A queue of `limits`, with the memory that `charge` holds. `None` when the allocator refuses.
+    fn new(limits: SendLimits, charge: Permit) -> Option<Box<Self>> {
+        let regions = usize::from(limits.regions.get());
+        Box::try_new(Self {
+            limits,
+            waiting: Regions::try_with_capacity(regions)?,
+            spare: Regions::try_with_capacity(regions)?,
+            regions: 0,
+            admitted: 0,
+            accepted: 0,
+            runs: false,
+            error: None,
+            waker: None,
+            _charge: charge,
+        })
+        .ok()
+    }
+
+    /// Whether the queue has room for a region of `len` bytes.
+    fn room(&self, len: usize) -> bool {
+        let queued = self.admitted - self.accepted;
+        self.regions < usize::from(self.limits.regions.get())
+            && queued.saturating_add(len as u64) <= self.limits.bytes.get() as u64
+    }
+
+    /// Wakes the waiter of the last poll.
+    fn wake(&mut self) {
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
 /// One direction of a stream, or the accepts of a listener: the operation that runs or ran last,
 /// and the operations that wait for it, in start order, linked through `Held::next`.
 #[derive(Debug, Default)]
@@ -882,6 +1011,9 @@ enum Sent {
     /// Each dropped send sent all its bytes.
     #[default]
     Ok,
+    /// The send queue of the direction holds bytes, so no other send runs until it is empty
+    /// ([`Driver::admit`]).
+    Queued,
     /// The direction failed, and the next send or the close gives the count.
     Owe,
     /// The direction failed, and a send gave the count.
@@ -988,6 +1120,9 @@ pub(super) struct Directions {
     kept: Option<Kept>,
     /// The close that waits for the operations of the resource.
     closing: Option<Closing>,
+    /// The send queue of the write direction, after [`Driver::set_send_limits`]. It is last, so a
+    /// stream with no queue reads no line of it.
+    queue: Option<Box<SendQueue>>,
 }
 
 /// Who waits for the close of a resource.
@@ -1004,7 +1139,7 @@ impl Directions {
     /// The count that the write direction owes.
     const fn count(&self) -> SendCount {
         match self.sent {
-            Sent::Ok | Sent::Reported => SendCount::Settled,
+            Sent::Ok | Sent::Queued | Sent::Reported => SendCount::Settled,
             Sent::Owe => SendCount::Sent(self.unreported),
             #[cfg(target_os = "windows")]
             Sent::Lost => SendCount::Unknown,
@@ -1017,9 +1152,13 @@ impl Directions {
             Kind::Recv | Kind::Selected | Kind::Accept | Kind::RecvFrom | Kind::RecvSelectedFrom | Kind::RecvBatch => {
                 Some(&mut self.read)
             }
-            Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Shutdown | Kind::SendTo | Kind::SendBatch => {
-                Some(&mut self.write)
-            }
+            Kind::Send
+            | Kind::SendAll
+            | Kind::Vectored
+            | Kind::Queued
+            | Kind::Shutdown
+            | Kind::SendTo
+            | Kind::SendBatch => Some(&mut self.write),
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind => None,
             Kind::File(_) => None,
             #[cfg(unix)]
@@ -1269,7 +1408,9 @@ impl Directions {
         let waits = self.read.first.is_some()
             || self.write.first.is_some()
             || self.closing.is_some()
-            || (self.awaiting && self.armed == Armed::No);
+            || (self.awaiting && self.armed == Armed::No)
+            // The send queue holds regions and runs no send: the home starts the next one.
+            || self.sent == Sent::Queued && self.queue.as_deref().is_some_and(|queue| !queue.runs);
         let needs = waits && !self.pending;
         self.pending |= needs;
         needs
@@ -1320,12 +1461,44 @@ impl Directions {
         }
     }
 
+    /// The send of the send queue ended with `result`, and gives back its regions in `held`. Each
+    /// region that went drops, a region that went in part keeps its rest, and the rest goes first
+    /// in the next send, before the regions that the caller admitted while the send ran. A send
+    /// error fails the write direction and keeps the count. The waiter wakes, and the home starts
+    /// the next send ([`Directions::needs_home`]).
+    fn queued(&mut self, result: i32, held: Held) {
+        let Payload::Regions(mut regions) = held.payload else {
+            return;
+        };
+        let Some(queue) = self.queue.as_deref_mut() else {
+            return;
+        };
+        let sent = usize::try_from(result).unwrap_or(0);
+        let before = regions.leases.len();
+        regions.advance(sent);
+        queue.regions -= before - regions.leases.len();
+        queue.accepted += sent as u64;
+        queue.runs = false;
+        if result < 0 && result != -ECANCELED {
+            queue.error = Some(result.saturating_neg());
+            self.sent = Sent::Reported;
+        }
+        // The rest and the regions that wait fit in the capacity of the limit.
+        regions.leases.append(&mut queue.waiting.leases);
+        queue.spare = core::mem::replace(&mut queue.waiting, regions);
+        if queue.waiting.is_empty() && self.sent == Sent::Queued {
+            self.sent = Sent::Ok;
+        }
+        queue.wake();
+    }
+
     /// The abandoned rule for the result of an operation of `kind` whose consumer ended its
     /// interest, with its resources `held`. Received bytes, the error of a receive, and an accepted
     /// connection stay for the next operation of the direction. A send that failed, sent only part
     /// of its bytes, or was cancelled makes the write direction fail.
     pub(super) fn abandon(&mut self, kind: Kind, result: i32, held: Held) {
         match kind {
+            Kind::Queued => self.queued(result, held),
             Kind::Recv | Kind::Selected => {
                 let buffer = held.loan.map(WriteLoan::into_inner);
                 if held.copied > 0
@@ -1574,7 +1747,9 @@ impl Directions {
                 self.kept,
                 Some(Kept::Datagram { .. } | Kept::Arrivals(_) | Kept::Error(_))
             ),
-            Kind::Other | Kind::Close | Kind::Connect | Kind::Bind | Kind::SendTo | Kind::SendBatch => false,
+            Kind::Other | Kind::Close | Kind::Connect | Kind::Bind | Kind::SendTo | Kind::SendBatch | Kind::Queued => {
+                false
+            }
             Kind::File(_) => false,
             #[cfg(unix)]
             Kind::Spawn(_) | Kind::Exit(_) => false,
@@ -1983,6 +2158,264 @@ impl Driver {
         Ok(Operation::new(completion, shut))
     }
 
+    /// Gives the write direction of `writer` a send queue of `limits`, charged to `budget` for the
+    /// life of the stream. [`Driver::admit`] then takes owned regions in stream order, with no
+    /// future for each one, and the home sends them in as many sends of the kernel as it takes,
+    /// also when the caller makes no call. One send of the queue runs at a time, and it gathers
+    /// the regions that wait, with no copy.
+    ///
+    /// # Errors
+    ///
+    /// A refusal that gives [`Reason::Unsupported`] for a resource that is not a stream,
+    /// [`Reason::Busy`] for a stream that has a queue, [`Reason::Budget`] when `budget` refuses the
+    /// memory of the queue, [`Reason::Allocation`] when the allocator refuses it, or
+    /// [`Reason::Resource`] for a stream of another driver. A refusal changes nothing.
+    pub fn set_send_limits<W: AsMut<WriteHalf>>(
+        &mut self,
+        writer: &mut W,
+        limits: SendLimits,
+        budget: &Budget,
+    ) -> Result<(), Refused<()>> {
+        let size = u64::try_from(SendQueue::size(limits)).unwrap_or(u64::MAX);
+        let charge = budget.reserve(size).map_err(|_| Refused {
+            reason: Reason::Budget,
+            value: (),
+        })?;
+        self.set_send_queue(writer, limits, charge)
+    }
+
+    /// [`Driver::set_send_limits`] with `charge`, which holds the memory of the queue: the size of
+    /// [`SendQueue::size`] for `limits`.
+    pub(crate) fn set_send_queue<W: AsMut<WriteHalf>>(
+        &mut self,
+        writer: &mut W,
+        limits: SendLimits,
+        charge: Permit,
+    ) -> Result<(), Refused<()>> {
+        let refuse = |reason| Err(Refused { reason, value: () });
+        let Some(owned) = self.resources.get(writer.as_mut().resource) else {
+            return refuse(Reason::Resource);
+        };
+        if owned.medium != Medium::Stream {
+            return refuse(Reason::Unsupported);
+        }
+        if owned.directions.queue.is_some() {
+            return refuse(Reason::Busy);
+        }
+        owned.directions.queue = Some(SendQueue::new(limits, charge).ok_or(Refused {
+            reason: Reason::Allocation,
+            value: (),
+        })?);
+        Ok(())
+    }
+
+    /// Admits `lease` to the send queue of `writer` ([`Driver::set_send_limits`]): the home sends
+    /// its bytes after each byte that the queue admitted before it, with no further call. Gives
+    /// the offset after its last byte, from the first byte that the queue admitted: the lease went
+    /// in full when [`Accepted::bytes`] reaches it. The home keeps the lease until then, and then
+    /// drops it. A lease with no byte drops at once.
+    ///
+    /// While the queue holds bytes, each other send of the direction, and its half-close, refuse
+    /// with [`Reason::Busy`], so the bytes of the stream keep the order of the calls.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with the lease, that gives [`Reason::Full`] when the queue has no room for it,
+    /// [`Reason::Failed`] when the write direction failed, [`Reason::Busy`] while another send of
+    /// the direction runs or waits or the close of the stream started, [`Reason::Unsupported`]
+    /// for a stream with no send queue, or [`Reason::Resource`] for a stream of another driver.
+    pub fn admit<W: AsMut<WriteHalf>>(&mut self, writer: &mut W, lease: Lease) -> Result<u64, Refused<Lease>> {
+        let resource = writer.as_mut().resource;
+        let table = &self.table;
+        let Some(owned) = self.resources.get(resource) else {
+            return Err(Refused {
+                reason: Reason::Resource,
+                value: lease,
+            });
+        };
+        let directions = &mut owned.directions;
+        let other = directions.record_holds()
+            || directions.closing.is_some()
+            || directions.write.first.is_some()
+            || directions.sent == Sent::Ok && directions.write.current.is_some_and(|id| table.runs(id));
+        let sent = directions.sent;
+        let reason = match directions.queue.as_deref() {
+            None => Some(Reason::Unsupported),
+            Some(_) if !matches!(sent, Sent::Ok | Sent::Queued) => Some(Reason::Failed),
+            Some(_) if other => Some(Reason::Busy),
+            Some(queue) if !queue.room(lease.initialized()) => Some(Reason::Full),
+            Some(_) => None,
+        };
+        if let Some(reason) = reason {
+            return Err(Refused { reason, value: lease });
+        }
+        let Some(queue) = directions.queue.as_deref_mut() else {
+            return Err(Refused {
+                reason: Reason::Unsupported,
+                value: lease,
+            });
+        };
+        let len = lease.initialized() as u64;
+        if len == 0 {
+            return Ok(queue.admitted);
+        }
+        // The capacity of the regions is the limit, which `room` checked.
+        queue.waiting.leases.push(lease);
+        queue.regions += 1;
+        queue.admitted += len;
+        let end = queue.admitted;
+        directions.sent = Sent::Queued;
+        self.drain(resource);
+        Ok(end)
+    }
+
+    /// The progress of the send queue of `writer`, with no system call: the bytes that the
+    /// kernel took, and the error that failed the write direction.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` for a stream of another driver, and `Unsupported` for a stream with no send
+    /// queue.
+    pub fn accepted<W: AsRef<WriteHalf>>(&mut self, writer: &W) -> io::Result<Accepted> {
+        let owned = self
+            .resources
+            .get(writer.as_ref().resource)
+            .ok_or(io::ErrorKind::NotFound)?;
+        let queue = owned.directions.queue.as_deref().ok_or(io::ErrorKind::Unsupported)?;
+        Ok(Accepted {
+            bytes: queue.accepted,
+            error: queue.error.map(io::Error::from_raw_os_error),
+        })
+    }
+
+    /// Polls for room for a region of `len` bytes in the send queue of `writer`: ready when an
+    /// admission of such a region would not refuse with [`Reason::Full`]. A drop of the wait
+    /// changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The error that failed the write direction, `InvalidInput` for a region above the limit of
+    /// bytes, which never fits, and the errors of [`Driver::accepted`].
+    pub fn poll_room<W: AsMut<WriteHalf>>(
+        &mut self,
+        writer: &mut W,
+        len: usize,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_queue(writer.as_mut().resource, cx, |queue| {
+            if len > queue.limits.bytes.get() {
+                Some(Err(io::ErrorKind::InvalidInput.into()))
+            } else {
+                queue.room(len).then_some(Ok(()))
+            }
+        })
+    }
+
+    /// Polls for the acceptance of each byte of the send queue of `writer` up to the offset
+    /// `end`, which [`Driver::admit`] gave: ready when [`Accepted::bytes`] reaches it. The poll
+    /// submits nothing, and a drop of the wait changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The error that failed the write direction before `end`, `InvalidInput` for an offset that
+    /// the queue did not admit, and the errors of [`Driver::accepted`].
+    pub fn poll_settled<W: AsMut<WriteHalf>>(
+        &mut self,
+        writer: &mut W,
+        end: u64,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_queue(writer.as_mut().resource, cx, |queue| {
+            if queue.accepted >= end {
+                Some(Ok(()))
+            } else if end > queue.admitted {
+                Some(Err(io::ErrorKind::InvalidInput.into()))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The poll of a wait of the send queue of `resource`: `ready` gives the output, or `None`
+    /// to wait. The error that failed the direction ends each wait that is not ready.
+    fn poll_queue(
+        &mut self,
+        resource: Resource,
+        cx: &mut Context<'_>,
+        ready: impl FnOnce(&SendQueue) -> Option<io::Result<()>>,
+    ) -> Poll<io::Result<()>> {
+        let Some(owned) = self.resources.get(resource) else {
+            return Poll::Ready(Err(io::ErrorKind::NotFound.into()));
+        };
+        let Some(queue) = owned.directions.queue.as_deref_mut() else {
+            return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
+        };
+        if let Some(output) = ready(queue) {
+            return Poll::Ready(output);
+        }
+        if let Some(error) = queue.error {
+            return Poll::Ready(Err(io::Error::from_raw_os_error(error)));
+        }
+        match &queue.waker {
+            Some(waker) if waker.will_wake(cx.waker()) => {}
+            _ => queue.waker = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
+
+    /// Starts the next send of the send queue of `resource`, when no send of the queue runs and
+    /// regions wait: one operation with no future, of the regions that wait, up to
+    /// [`GATHER_MAX`]. With no room for it, the next turn tries again.
+    fn drain(&mut self, resource: Resource) {
+        let Some(owned) = self.resources.get(resource) else {
+            return;
+        };
+        let directions = &mut owned.directions;
+        if directions.sent != Sent::Queued || directions.closing.is_some() {
+            return;
+        }
+        let Some(queue) = directions.queue.as_deref_mut() else {
+            return;
+        };
+        if queue.runs || queue.waiting.is_empty() {
+            return;
+        }
+        let mut later = core::mem::replace(&mut queue.spare, Regions::with_capacity(0));
+        if queue.waiting.leases.len() > GATHER_MAX {
+            later.leases.extend(queue.waiting.leases.drain(GATHER_MAX..));
+        }
+        let regions = core::mem::replace(&mut queue.waiting, later);
+        queue.runs = true;
+        let tag = Tag::new(Some(resource), Kind::Queued);
+        let opened = self.open(tag, 1, regions, |regions| Held::with_payload(Payload::Regions(regions)));
+        let id = match opened {
+            Ok(id) => id,
+            Err((_, mut regions)) => {
+                // No operation slot or no room in the queue: the regions wait again, first.
+                if let Some(owned) = self.resources.get(resource)
+                    && let Some(queue) = owned.directions.queue.as_deref_mut()
+                {
+                    regions.leases.append(&mut queue.waiting.leases);
+                    queue.spare = core::mem::replace(&mut queue.waiting, regions);
+                    queue.runs = false;
+                    if !owned.directions.pending {
+                        owned.directions.pending = true;
+                        self.pending.push(resource);
+                    }
+                }
+                return;
+            }
+        };
+        if let Some(direction) = self.direction(resource, Kind::Queued) {
+            direction.current = Some(id);
+        }
+        if !self.start(id, resource, Kind::Queued) {
+            self.wait_first(resource, Kind::Queued, id);
+        }
+        // No future owns the send: its end gives its count to the queue ([`Directions::queued`]).
+        self.forgo(id);
+    }
+
     /// Sets each option of `options` that is not `None` on `socket`.
     ///
     /// # Errors
@@ -2299,6 +2732,19 @@ impl Driver {
         } else {
             (value, held)
         };
+        // While the send queue holds bytes, it owns the write direction, so the bytes of the
+        // stream keep the order of the calls. The fast path above sees the same state.
+        if kind.writes()
+            && self
+                .resources
+                .get(resource)
+                .is_some_and(|owned| owned.directions.sent == Sent::Queued)
+        {
+            return Err(Refused {
+                reason: Reason::Busy,
+                value,
+            });
+        }
         let Some((current, first)) = self
             .direction(resource, kind)
             .map(|direction| (direction.current, direction.first))
@@ -3214,9 +3660,13 @@ impl Driver {
                 continue;
             };
             owned.directions.pending = false;
+            let queued = owned.directions.sent == Sent::Queued;
             self.attend_armed(resource);
             if !self.resend(resource) {
                 return;
+            }
+            if queued {
+                self.drain(resource);
             }
             for kind in [Kind::Recv, Kind::Send] {
                 let table = &self.table;
@@ -3444,15 +3894,15 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, pipe: bool, group
                 Sqe::send(fd, bytes, len)
             }
         }
-        (Kind::Vectored, Payload::Regions(regions), _) if pipe => {
+        (Kind::Vectored | Kind::Queued, Payload::Regions(regions), _) if pipe => {
             let (vectors, count) = regions.vectors();
             Sqe::writev(fd, vectors, count)
         }
         #[cfg(unix)]
-        (Kind::Vectored, Payload::Regions(regions), _) => Sqe::send_message(fd, regions.message()),
+        (Kind::Vectored | Kind::Queued, Payload::Regions(regions), _) => Sqe::send_message(fd, regions.message()),
         // The port sends the `WSABUF` array of a vectored write with one `WSASend`.
         #[cfg(target_os = "windows")]
-        (Kind::Vectored, Payload::Regions(regions), _) => {
+        (Kind::Vectored | Kind::Queued, Payload::Regions(regions), _) => {
             let (vectors, count) = regions.vectors();
             Sqe::writev(fd, vectors, count)
         }

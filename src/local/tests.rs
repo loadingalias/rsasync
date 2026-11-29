@@ -29,8 +29,8 @@ use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::capacity::Budget;
 use crate::channel::oneshot;
 use crate::driver::{
-    ChildOptions, Close, Config, Datagram, End, Escalation, OpenOptions, Reason, SendCount, Shot, Signal, Stale,
-    SyncMode, TcpOptions, UdpOptions, WriteFailed, WriteMode,
+    ChildOptions, Close, Config, Datagram, End, Escalation, OpenOptions, Reason, SendCount, SendLimits, Shot, Signal,
+    Stale, SyncMode, TcpOptions, UdpOptions, WriteFailed, WriteMode,
 };
 use crate::runtime::{GroupError, Runtime, WorkerId};
 use crate::task;
@@ -122,6 +122,75 @@ fn the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection() {
         .unwrap();
     let next = peer.read(&mut [0; 1]);
     assert_eq!(next.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+/// R419, through the local API on io_uring: the peer reads nothing, the stream admits distinct
+/// regions while its queue has room, and the kernel takes only a prefix. Then the task makes no
+/// call on the stream while the peer reads again: the peer reads each admitted byte once and in
+/// order, and the accepted prefix is the admitted length.
+#[test]
+fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call() {
+    const SIZE: usize = 4 << 20;
+    let numbered = |start: usize, len: usize| -> Vec<u8> {
+        (start..start + len)
+            .map(|position| u8::try_from(position % 251).unwrap())
+            .collect()
+    };
+    let runtime = Runtime::builder().build().unwrap();
+    runtime
+        .block_on(async {
+            let listener = std::net::TcpListener::bind(loopback()).unwrap();
+            let small = TcpOptions {
+                send_buffer: Some(64 << 10),
+                ..TcpOptions::default()
+            };
+            let connect = TcpStream::connect(listener.local_addr().unwrap(), small).unwrap();
+            let mut stream = connect.await.unwrap().unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(core::time::Duration::from_secs(10)))
+                .unwrap();
+            let limits = SendLimits {
+                regions: core::num::NonZeroU16::new(8).unwrap(),
+                bytes: core::num::NonZeroUsize::new(32 << 20).unwrap(),
+            };
+            stream.set_send_limits(limits).unwrap();
+            let mut end = 0;
+            for region in 0..4 {
+                end = stream.admit(Lease::from(numbered(region * SIZE, SIZE))).unwrap();
+            }
+            for _ in 0..40 {
+                yield_once().await;
+                thread::sleep(core::time::Duration::from_millis(5));
+            }
+            let paused = stream.accepted().unwrap().bytes;
+            assert!(paused > 0 && paused < end, "the kernel took {paused} of {end} bytes");
+
+            let total = 4 * SIZE;
+            let done = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let reader = {
+                let done = std::sync::Arc::clone(&done);
+                thread::spawn(move || {
+                    let mut bytes = vec![0; total];
+                    let read = peer.read_exact(&mut bytes);
+                    done.store(true, core::sync::atomic::Ordering::Release);
+                    read.map(|()| bytes)
+                })
+            };
+            let start = std::time::Instant::now();
+            while !done.load(core::sync::atomic::Ordering::Acquire) {
+                assert!(
+                    start.elapsed() < core::time::Duration::from_secs(20),
+                    "the peer read no end"
+                );
+                yield_once().await;
+            }
+            assert!(
+                reader.join().unwrap().unwrap() == numbered(0, total),
+                "the peer read other bytes"
+            );
+            assert_eq!(stream.accepted().unwrap().bytes, end);
+        })
+        .unwrap();
 }
 
 /// The local TCP types run each operation on the driver of their owner, with no driver argument:
