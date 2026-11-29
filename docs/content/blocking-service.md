@@ -2,8 +2,8 @@
 
 Some host calls block their thread, for example a name lookup through the system resolver or a
 host trust check that reads the system trust store. Run such a call on the blocking service, so
-that no task or driver thread waits for it. The service has a fixed number of threads and a fixed
-bound of jobs. Its submission is public, so the application and each library can share one
+that no task or driver thread waits for it. The service has a bound of threads, which start when
+jobs come, and a bound of jobs. Its submission is public, so the application and each library can share one
 service. The type is `rsasync::blocking::Service`. rsasync is in development, and its alpha
 releases are on crates.io.
 
@@ -20,7 +20,7 @@ Select the service by what the job waits for:
 
 | The job | Service | Why |
 | --- | --- | --- |
-| Waits for the host: a name lookup, a host trust check, a blocking system call | The blocking service | Its threads sleep in the call, so they cost little CPU. The plan does not count them, and a runtime starts one by default |
+| Waits for the host: a name lookup, a host trust check, a blocking system call | The blocking service | Its threads sleep in the call, so they cost little CPU. The plan does not count them, and a runtime makes one by default |
 | Uses the CPU and cannot yield: a hash of a large file, a compression, a parse of a large document | The [compute service](#the-compute-service) of a runtime | Its threads run on the CPUs of the workers, so the plan counts them. You admit it explicitly |
 | Uses the CPU and can yield | A task | A movable task moves to an idle worker, and a local task yields at its checkpoints |
 
@@ -30,7 +30,8 @@ until it returns.
 
 ## Start a service and submit a job
 
-`Service::new` starts the threads. `Service::submitter` gives a `Submitter`, which each library
+`Service::new` makes the service. A thread starts when a job finds no idle thread, so a process
+that submits no job starts no thread. `Service::submitter` gives a `Submitter`, which each library
 can clone and keep. `Submitter::submit` never waits: it admits the job and gives its `Waiter`, or
 it refuses and gives the job back. `Service::teardown` joins each thread.
 
@@ -61,7 +62,8 @@ assert_eq!((report.running(), report.dropped()), (0, 0));
 
 | Setting | Default | Limits | Meaning |
 | --- | --- | --- | --- |
-| `Config::threads` | 4 | 1 to 65 535 | The threads. The service starts them all in `new` and keeps them until it ends |
+| `Config::threads` | 4 | 1 to 65 535 | The most threads. A thread that starts stays until the service ends |
+| `Config::started` | 0 | 0 to `threads` | The threads that `new` starts at once. Each other thread starts when a job finds no idle thread. Start them all when the failure of a start must show in `new`, or when the first jobs must not wait for a start |
 | `Config::jobs` | 64 | 1 to 2^27 | The jobs that the service admits at one time, in its queue and on its threads together |
 | `Config::stack` | 2 MiB | Not 0 | The bytes of stack of each thread |
 
@@ -69,10 +71,10 @@ assert_eq!((report.running(), report.dropped()), (0, 0));
 
 | Error | Cause |
 | --- | --- |
-| `Error::Config` | A limit is 0 or too large |
+| `Error::Config` | A limit is 0 or too large, or `started` is above `threads` |
 | `Error::Budget` | The budget has fewer free units than the service, its queue, and its stacks |
 | `Error::Allocation` | The allocator did not give the memory of the service or of its queue |
-| `Error::Thread` | The system did not start a thread. The service joins the threads that started before it returns |
+| `Error::Thread` | The system did not start a thread of `Config::started`. The service joins the threads that started before it returns |
 
 ## Submit a job from a library
 
@@ -124,6 +126,7 @@ charge:
 | `Reason::Budget` | The budget has fewer free units than the job and its result | Free memory in the budget, or report the overload |
 | `Reason::Allocation` | The allocator did not give the memory of the job or of its result | Try again when memory is free, or report the overload |
 | `Reason::Ended` | The service stopped | Do not submit again. No later submission can succeed |
+| `Reason::Thread(kind)` | No thread of the service lives, and the system did not start one: `kind` is its error, for example `WouldBlock` at a limit of threads | Try again later, or start a thread in `new` with `Config::started`, so that the failure shows there |
 
 ## Wait for the result
 
@@ -156,25 +159,36 @@ life of the service, and each such job leaves one job slot less for other jobs.
 - A job that runs when the teardown starts runs until it returns, and the teardown waits for it.
   So a job that never returns stops the teardown.
 
-The `Teardown` report gives two counts:
+The `Teardown` report gives three counts:
 
 | Count | Meaning |
 | --- | --- |
 | `Teardown::running()` | The jobs that ran when the teardown started. The teardown waited until each one returned |
 | `Teardown::dropped()` | The jobs of the queue that did not run |
+| `Teardown::started()` | The threads that started in the life of the service. The teardown joined each one |
 
 Only the teardown joins the threads. A drop of the service also stops it and drops the jobs of the
 queue, but it does not wait: each thread ends after its running job returns.
 
 ## Threads and memory
 
-The service starts all of its threads in `Service::new`, and it starts no other thread later. It
-charges its memory to the `Budget` of `new` before it allocates (see [Capacity](capacity.md)):
+The service starts the threads of `Config::started` in `Service::new`. It starts each other
+thread when a job finds no idle thread, up to `Config::threads`. A job whose waiter has its result
+leaves its thread idle, so the next job takes that thread. A thread that starts stays until the
+service ends.
+
+With no live thread, a submission whose thread the system does not start refuses with
+`Reason::Thread`. While a thread lives, a start that fails only delays the job: a live thread takes
+it after its job.
+
+The service charges its memory to the `Budget` of `new` before it allocates (see
+[Capacity](capacity.md)). It charges each stack in `new`, also of a thread that starts later, so a
+start never needs more of the budget:
 
 | Charge | Units | Ends |
 | --- | --- | --- |
 | The service and its queue | Their size in memory | When the service, each submitter, and each thread are gone |
-| The stack of each thread | `Config::stack` | When that thread ends, also after a drop of the service with no teardown |
+| The stack of each thread | `Config::stack` | When that thread ends, also after a drop of the service with no teardown. The stop of the service ends the charge of each thread that did not start |
 | Each job | The size of the job in memory | When the job returns |
 | The result of each job | The size of the result in memory | When the waiter and the job are both done with it |
 
@@ -194,7 +208,7 @@ plan:
   compute threads outnumber the CPUs of the process refuses with `PlanError::Oversubscribed`,
   unless `oversubscription(Oversubscription::Allow)` allows it (see
   [Share CPUs](runtime.md#share-cpus)).
-- `runtime.report().compute_threads()` gives its threads. Each one runs unpinned on the CPUs of
+- `runtime.report().compute_threads()` gives its most threads. Each one runs unpinned on the CPUs of
   the process, so `shared()` of each worker gives each CPU of that worker.
 - `handle.compute()` gives its `Submitter`. A full service gives the job back with
   `Reason::Full`. A task waits for the result with `waiter.wait().await`, so its worker runs other

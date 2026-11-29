@@ -46,11 +46,16 @@ const P_PID: c_int = 1;
 const ESRCH: i32 = 3;
 
 /// A driver on `backend` with a blocking service of one thread and `jobs` job slots, for its
-/// spawns.
+/// spawns. The thread starts at once, so a count of the threads of the process before a spawn
+/// already holds it.
 fn with_service(config: Config, jobs: u32, backend: Backend) -> (Driver, Service) {
     let budget = Budget::new(NonZeroU64::new(64 << 20).expect("not 0"));
-    let service = Service::new(&budget, blocking::Config::new().threads(1).jobs(jobs).stack(256 << 10))
-        .expect("the test budget holds the service");
+    let limits = blocking::Config::new()
+        .threads(1)
+        .started(1)
+        .jobs(jobs)
+        .stack(256 << 10);
+    let service = Service::new(&budget, limits).expect("the test budget holds the service");
     let mut driver = suite::driver(config, backend);
     driver.use_blocking(service.submitter());
     (driver, service)

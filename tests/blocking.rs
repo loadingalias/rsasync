@@ -14,7 +14,7 @@ use std::task::Wake;
 use std::thread;
 use std::time::Instant;
 
-use rsasync::blocking::{Config, Failed, Job, Reason, Refused, Service};
+use rsasync::blocking::{Config, Error, Failed, Job, Reason, Refused, Service};
 use rsasync::capacity::Budget;
 
 const STACK: usize = 256 << 10;
@@ -293,4 +293,83 @@ fn a_panic_in_the_drop_of_an_abandoned_result_does_not_end_the_thread() {
     };
     assert_eq!(next.wait_blocking(), Ok(7));
     service.teardown();
+}
+
+/// A thread starts only when a job finds no idle thread, within the bound. A service with the
+/// default configuration starts none at `new`, and `Config::started` starts its threads at once.
+/// Two jobs one after the other take one thread. Three jobs that block at one time start the two
+/// threads of the bound, and the third job waits for one of them.
+#[test]
+fn a_thread_starts_only_when_a_job_finds_no_idle_thread_within_the_bound() {
+    let budget = budget();
+    let config = Config::new().threads(2).jobs(3).stack(STACK);
+    assert_eq!(Service::new(&budget, config).unwrap().teardown().started(), 0);
+    assert_eq!(
+        Service::new(&budget, config.started(2)).unwrap().teardown().started(),
+        2
+    );
+    assert_matches!(Service::new(&budget, config.started(3)), Err(Error::Config));
+
+    // A waiter has its result after the thread counts itself idle, so the next job takes it.
+    let service = Service::new(&budget, config).unwrap();
+    let submitter = service.submitter();
+    for value in [1, 2] {
+        assert_eq!(submitter.submit(move || value).unwrap().wait_blocking(), Ok(value));
+    }
+    assert_eq!(service.teardown().started(), 1);
+
+    let service = Service::new(&budget, config).unwrap();
+    let submitter = service.submitter();
+    let gate = Gate::default();
+    let mut waiters: Vec<_> = (0..3)
+        .map(|value| {
+            let gate = gate.clone();
+            submitter
+                .submit(move || {
+                    gate.wait();
+                    value
+                })
+                .unwrap()
+        })
+        .collect();
+    gate.open();
+    for (value, waiter) in (0..).zip(&mut waiters) {
+        assert_eq!(waiter.wait_blocking(), Ok(value));
+    }
+    assert_eq!(service.teardown().started(), 2);
+}
+
+/// With no thread that lives, a submission for which the system starts no thread refuses with the
+/// error of the system, gives the job back, and keeps no charge. `Service::new` refuses the same
+/// start of `Config::started`. No process has the address space for a stack of 2^50 bytes.
+#[test]
+fn a_submission_refuses_when_no_thread_lives_and_none_starts() {
+    let budget = Budget::new(NonZeroU64::new(1 << 52).unwrap());
+    let config = Config::new().threads(1).jobs(1).stack(1 << 50);
+    let service = Service::new(&budget, config).unwrap();
+    let before = budget.available();
+    let Refused { reason, job } = service.submitter().submit(Lookup("thread.example".into())).unwrap_err();
+    assert_matches!(reason, Reason::Thread(_));
+    assert_eq!((job.0.as_str(), budget.available()), ("thread.example", before));
+    assert_eq!(service.teardown().started(), 0);
+    assert_matches!(Service::new(&budget, config.started(1)), Err(Error::Thread(_)));
+}
+
+/// A service charges the stack of each thread at `new`, also of a thread that has not started,
+/// so a start on demand never needs more of the budget: the charge is the one of a service whose
+/// threads all started at once. The teardown ends each charge.
+#[test]
+fn a_service_charges_each_stack_at_new_also_of_a_thread_that_has_not_started() {
+    let charged = |config| {
+        let budget = budget();
+        let service = Service::new(&budget, config).unwrap();
+        let held = budget.bound() - budget.available();
+        service.teardown();
+        assert_eq!(budget.available(), budget.bound());
+        held
+    };
+    let config = Config::new().threads(3).jobs(2).stack(STACK);
+    let on_demand = charged(config);
+    assert!(on_demand >= 3 * STACK as u64, "the charge {on_demand} holds each stack");
+    assert_eq!(on_demand, charged(config.started(3)));
 }

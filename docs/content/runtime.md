@@ -54,7 +54,7 @@ Each setting has a default:
 | `placement(placement, selection)` | `Domain`, `Permissive` | Where the workers run. See [Placement](#placement) |
 | `seed(seed)` or `generator(generator)` | A seed from the operating system | The generator of the runtime. See [Random values](#random-values) |
 | `handles(n)` | 64 | The handles that can exist at one time |
-| `blocking(config)` | `Some(blocking::Config::new())`: 4 threads, 64 jobs, 2 MiB of stack each | The blocking service of the runtime, or `None` for no service. See [The blocking service](#the-blocking-service) |
+| `blocking(config)` | `Some(blocking::Config::new())`: at most 4 threads, which start when jobs come, 64 jobs, 2 MiB of stack each | The blocking service of the runtime, or `None` for no service. See [The blocking service](#the-blocking-service) |
 | `compute(config)` | `None` | The compute service of the runtime, for CPU work that cannot yield. The plan counts its threads. See [The compute service](blocking-service.md#the-compute-service) |
 | `grace_period(duration)` | 5 s (`DEFAULT_GRACE`) | The grace period of `shutdown()`. See [Stop a runtime](#stop-a-runtime) |
 | `oversubscription(choice)` | `Oversubscription::Refuse` | Whether the local and the movable workers together can outnumber the CPUs of the process. See [Share CPUs](#share-cpus) |
@@ -68,8 +68,9 @@ Each setting has a default:
    `/sys/devices/system`, and the CPU limit of the cgroup.
 2. It resolves the placement of each worker. A strict placement that falls back refuses here.
 3. It reads the seed from the kernel with `getrandom(2)`, unless `seed` or `generator` gives one.
-4. It starts the blocking service, unless `blocking(None)` turns it off. A failure gives
-   `Cause::Blocking` with the `blocking::Error`, and no worker starts.
+4. It makes the blocking service, unless `blocking(None)` turns it off, and starts the threads of
+   its `blocking::Config::started`, none by default. A failure gives `Cause::Blocking` with the
+   `blocking::Error`, and no worker starts.
 5. It starts the workers one at a time. Each worker binds its thread, makes its driver, its task
    tables, and its timers on that thread, and then reports that it is ready. The next worker
    starts only after that report.
@@ -121,7 +122,7 @@ match Runtime::builder().local_workers(4).build() {
 | `Seed(io::Error)` | The kernel gave no seed. No worker started | Give a seed with `seed`, or start again |
 | `Allocation` | The allocator did not give the memory of the start: the default budget, the facts of the host, the plans, or the tables of the workers. No worker started | Start fewer workers, or start again when memory is free |
 | `Pool(Refused)` | The budget (`Refused::Budget`) or the allocator (`Refused::Allocation`) refused the tables of the movable pool. No worker started | Give a larger budget, or fewer movable workers or task slots |
-| `Blocking(blocking::Error)` | The blocking service did not start: a limit of its `Config` is 0 or too large, the budget refused it, or the system started no thread. No worker started | Correct the `Config`, give a larger budget, or start fewer threads |
+| `Blocking(blocking::Error)` | The blocking service did not start: a limit of its `Config` is 0 or too large, the budget refused it, or the system did not start a thread of `Config::started`. No worker started | Correct the `Config`, give a larger budget, or start fewer threads |
 | `Compute(blocking::Error)` | The compute service did not start, for the same reasons. No worker started | As for `Blocking` |
 | `Clock(clock::Unsupported)` | The target has no native clock that pauses while the system is suspended, which measures the grace period. No worker started | Use a target of [Native clock of each target](clocks.md#native-clock-of-each-target) |
 | `Worker { index, error }` | Worker `index` did not start | See `WorkerError` below |
@@ -449,7 +450,9 @@ A runtime owns one bounded [blocking service](blocking-service.md), which each d
 runtime uses: each worker, and the driver of each `block_on`. A spawn of a child runs on it, and
 so does each file call that the backend has no operation for (`Route::BlockingService`). On epoll,
 for example in a container that refuses io_uring, that is each file call. The budget of the runtime
-charges the service, and `runtime.report()` does not list it.
+charges the service, and `runtime.report()` does not list it. Its threads start when jobs come, as
+on [Threads and memory](blocking-service.md#threads-and-memory), so a runtime that blocks on no
+call starts no thread for it.
 
 - `handle.blocking()` gives the `blocking::Submitter` of the service for your own blocking work,
   such as a name lookup. A full service gives the job back with the reason.

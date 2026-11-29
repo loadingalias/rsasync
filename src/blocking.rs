@@ -1,8 +1,10 @@
-//! The bounded blocking service: a fixed number of threads that run blocking host work, such as
+//! The bounded blocking service: a bounded number of threads that run blocking host work, such as
 //! name resolution or a host trust check, for the application and for other libraries.
 //!
-//! [`Service::new`] starts the threads. [`Service::submitter`] gives a [`Submitter`], which each
-//! library can clone and keep. [`Submitter::submit`] never waits: it admits the [`Job`], or it
+//! [`Service::new`] makes the service and starts the threads of [`Config::started`], none by
+//! default. Each other thread starts when a job finds no idle thread, so a process that never
+//! blocks starts no thread. [`Service::submitter`] gives a [`Submitter`], which each library can
+//! clone and keep. [`Submitter::submit`] never waits: it admits the [`Job`], or it
 //! refuses and gives the job back in [`Refused`] with its [`Reason`]. An admitted job gives its
 //! result through its [`Waiter`], with a future or a blocking wait, so a caller-owned loop, a
 //! scheduler, or a plain thread can wait for it.
@@ -32,13 +34,23 @@
 //!
 //! # Bounds and charges
 //!
-//! - The service has [`Config::threads`] threads for its whole life.
+//! - The service has at most [`Config::threads`] threads. A thread that starts stays until the
+//!   service ends.
 //! - At most [`Config::jobs`] jobs are admitted at one time. An admitted job holds its job slot
 //!   while it waits in the queue and while it runs, until it returns. The slot is free before the
 //!   waiter can see the result, so a waiter that has its result can submit again at once.
 //! - [`Service::new`] charges the memory of the service and of the queue to its budget, and
-//!   [`Config::stack`] for each thread. The platform can round a stack up, so keep headroom for it.
-//!   Each thread holds the charge of its stack until it ends.
+//!   [`Config::stack`] for each thread, also for each thread that starts later. So a start on
+//!   demand never exceeds the budget. The platform can round a stack up, so keep headroom for it.
+//!   Each thread holds the charge of its stack until it ends. The stop of the service releases the
+//!   charges of the threads that did not start.
+//!
+//! # A thread that cannot start
+//!
+//! A thread that the system does not start while another thread of the service lives delays the
+//! job: a thread that lives takes it after its job. With no live thread, the submission refuses
+//! with [`Reason::Thread`] and gives the job back. [`Config::started`] starts threads at once, so a
+//! failure of the system shows in [`Service::new`].
 //! - Each submission charges the memory of its job and of its result to the same budget before it
 //!   allocates. The job charge ends when the job returns. The result charge ends when the waiter
 //!   and the job are both done with it.
@@ -68,7 +80,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
-use core::mem::MaybeUninit;
+use core::mem::{self, MaybeUninit};
 use core::num::NonZeroU64;
 use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
@@ -77,11 +89,11 @@ use std::io;
 use std::panic;
 
 use crate::capacity::{Budget, Exhausted, Permit};
-use crate::channel::{self, Closed, TooManyReceivers, mpmc, oneshot};
+use crate::channel::{self, Closed, mpmc, oneshot};
 use crate::sync::thread::{self, JoinHandle};
 use crate::sync::{
-    Arc, arc_size,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, arc_size,
+    atomic::{AtomicBool, AtomicU32, Ordering},
     try_arc,
 };
 
@@ -154,26 +166,39 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     threads: u32,
+    started: u32,
     jobs: u32,
     stack: usize,
 }
 
 impl Config {
-    /// 4 threads, 64 jobs, and 2 MiB of stack for each thread.
+    /// 4 threads, none of them started at once, 64 jobs, and 2 MiB of stack for each thread.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             threads: 4,
+            started: 0,
             jobs: 64,
             stack: 2 << 20,
         }
     }
 
-    /// The threads, which run the jobs. The service starts them all, and keeps them until it
-    /// ends. At least 1, and at most 65 535.
+    /// The most threads, which run the jobs. A thread stays until the service ends. At least 1,
+    /// and at most 65 535.
     #[must_use]
     pub const fn threads(self, threads: u32) -> Self {
         Self { threads, ..self }
+    }
+
+    /// The threads that [`Service::new`] starts at once, 0 by default. Each other thread starts
+    /// when a job finds no idle thread. At most [`Config::threads`]. Start them all when the
+    /// failure of a start must show at once, or when the first jobs must not wait for a start.
+    #[must_use]
+    pub const fn started(self, threads: u32) -> Self {
+        Self {
+            started: threads,
+            ..self
+        }
     }
 
     /// The jobs that the service admits at one time, in the queue and on the threads together.
@@ -216,7 +241,7 @@ pub enum Error {
     Budget(Exhausted),
     /// The allocator did not give the memory of the queue.
     Allocation,
-    /// The system did not start a thread.
+    /// The system did not start a thread of [`Config::started`].
     Thread(io::Error),
 }
 
@@ -252,6 +277,9 @@ pub enum Reason {
     Ended,
     /// The allocator did not give the memory of the job. A later submission can succeed.
     Allocation,
+    /// No thread of the service lives, and the system did not start one, with this error. A
+    /// later submission can succeed, for example after another process of the user ended.
+    Thread(io::ErrorKind),
 }
 
 impl fmt::Display for Reason {
@@ -261,6 +289,7 @@ impl fmt::Display for Reason {
             Self::Budget(refused) => write!(f, "the budget cannot charge the job: {refused}"),
             Self::Ended => f.write_str("the service stopped"),
             Self::Allocation => f.write_str("the allocator did not give the memory of the job"),
+            Self::Thread(kind) => write!(f, "no thread of the service lives, and none started: {kind}"),
         }
     }
 }
@@ -320,9 +349,16 @@ impl core::error::Error for Failed {}
 pub struct Teardown {
     running: u32,
     dropped: u32,
+    started: u32,
 }
 
 impl Teardown {
+    /// The threads that started in the life of the service. The teardown joined each one.
+    #[must_use]
+    pub const fn started(self) -> u32 {
+        self.started
+    }
+
     /// The jobs that ran when the teardown started. The teardown waited until each one returned.
     #[must_use]
     pub const fn running(self) -> u32 {
@@ -350,12 +386,12 @@ struct Task<J: Job> {
 /// A task of any job type, for the queue.
 trait Run: Send {
     /// Runs the job, and gives its result to the waiter, or drops it when the waiter is gone.
-    /// Gives whether the job returned after the stop of the service in `stopped`.
-    fn run(self: Box<Self>, stopped: &AtomicBool) -> bool;
+    /// Gives whether the job returned after the stop of `shared`.
+    fn run(self: Box<Self>, shared: &Shared) -> bool;
 }
 
 impl<J: Job> Run for Task<J> {
-    fn run(self: Box<Self>, stopped: &AtomicBool) -> bool {
+    fn run(self: Box<Self>, shared: &Shared) -> bool {
         let Self {
             job,
             reply,
@@ -366,10 +402,15 @@ impl<J: Job> Run for Task<J> {
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| job.run())).map_err(|_| Failed::Panicked);
         // The check comes before the send: a waiter that took the result before the stop makes
         // the teardown count no running job. Ordering: `Acquire` reads the release of the stop.
-        let late = stopped.load(Ordering::Acquire);
+        let late = shared.stopped.load(Ordering::Acquire);
         // The job slot ends when the job returned, before the waiter can see the result, so a
         // waiter that has its result finds its slot free.
         drop(slot);
+        // So does the thread: a job that the waiter then submits takes it, and starts no thread.
+        // Ordering: `Relaxed`, because the count only says whether a thread starts, and the queue
+        // carries each job. The send of the result below comes after the count, so a waiter that
+        // has its result sees the count.
+        shared.idle.fetch_add(1, Ordering::Relaxed);
         // A waiter that is gone gives the result back, and it drops here, still under the memory
         // charge of the task and on this thread.
         drop(reply.send(outcome));
@@ -384,53 +425,166 @@ struct Shared {
     slots: Budget,
     /// The budget of [`Service::new`].
     memory: Budget,
-    /// The service stopped: it admits no job, and its threads drop the jobs of the queue.
+    /// The service stopped: it admits no job, its threads drop the jobs of the queue, and no
+    /// thread starts.
     stopped: AtomicBool,
+    /// The idle threads that no sent job took. Each thread counts itself when it starts idle and
+    /// when its job returns, and each sent job takes one ([`Shared::take_thread`]). The count only
+    /// says whether a thread starts. A job that a thread takes with no count makes it one too
+    /// high, which delays a start, and that comes only when no thread could start for that job.
+    idle: AtomicU32,
+    /// The threads that started. Only the holder of `pool` changes it.
+    started: AtomicU32,
+    pool: Mutex<Pool>,
+    /// The most threads ([`Config::threads`]).
+    threads: u32,
+    /// The bytes of stack of each thread.
+    stack: usize,
+    /// The name of each thread.
+    name: &'static str,
     _charge: Permit,
+}
+
+/// What a thread takes at its start, and the threads that started.
+struct Pool {
+    /// The receiver of the service. Each thread clones it at its start, and the stop closes it.
+    queue: mpmc::Receiver<Box<dyn Run>>,
+    /// The charge of the stack of each thread that did not take its charge.
+    stacks: Vec<Permit>,
+    /// The threads that started, which the teardown joins.
+    threads: Vec<JoinHandle<Teardown>>,
+}
+
+/// Who takes a thread that starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// No job: the thread counts itself idle.
+    Idle,
+    /// The job that started it.
+    Taken,
+}
+
+impl Shared {
+    /// Starts one more thread, unless each thread started or the service stopped.
+    ///
+    /// The start holds the lock of `pool`, so the stop finds each thread that starts, and no
+    /// thread starts after the stop. A start is rare: at most [`Config::threads`] in the life of
+    /// the service. The new thread takes the charge of its stack and its receiver itself, under the
+    /// same lock, so a start that the system refuses drops no permit under the lock.
+    fn start(shared: &Arc<Self>, pool: &mut Pool, start: Start) -> io::Result<()> {
+        let started = shared.started.load(Ordering::Relaxed);
+        // Ordering: `Acquire` reads the release of the stop, which comes before its lock of `pool`.
+        if started == shared.threads || shared.stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let serving = Arc::clone(shared);
+        let thread = thread::Builder::new()
+            .name(shared.name.into())
+            .stack_size(shared.stack)
+            .spawn(move || serve(&serving))?;
+        // The room of each thread was reserved at the start of the service, so no push allocates.
+        pool.threads.push(thread);
+        if start == Start::Idle {
+            // Ordering: `Relaxed`, as for the count of a thread whose job returns ([`Task::run`]).
+            shared.idle.fetch_add(1, Ordering::Relaxed);
+        }
+        // Ordering: `Relaxed`: a reader without the lock only selects whether to take the lock.
+        shared.started.store(started + 1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Starts the first thread when no thread started, so that the job of the caller has a
+    /// thread. It refuses when the system does not start that thread.
+    fn live(shared: &Arc<Self>) -> Result<(), Reason> {
+        // Ordering: `Relaxed`, because the check under the lock decides.
+        if shared.started.load(Ordering::Relaxed) > 0 {
+            return Ok(());
+        }
+        let mut pool = shared.pool.lock();
+        // Another submission can start it first.
+        if shared.started.load(Ordering::Relaxed) > 0 {
+            return Ok(());
+        }
+        Self::start(shared, &mut pool, Start::Idle).map_err(|error| Reason::Thread(error.kind()))
+    }
+
+    /// Gives a thread to the job that the caller sent: an idle thread, or a thread that starts.
+    /// With neither, or when the system does not start the thread, a thread that lives takes the
+    /// job after its job.
+    fn take_thread(shared: &Arc<Self>) {
+        // One attempt: a take that loses to another change of the count starts a thread, at most
+        // one more than the jobs need, within the bound. Ordering: `Relaxed`, as for the count of
+        // a thread whose job returns ([`Task::run`]).
+        let idle = shared.idle.load(Ordering::Relaxed);
+        let taken = idle > 0
+            && shared
+                .idle
+                .compare_exchange(idle, idle - 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        if taken || shared.started.load(Ordering::Relaxed) == shared.threads {
+            return;
+        }
+        // A thread lives ([`Shared::live`]), so a start that fails only delays the job.
+        drop(Self::start(shared, &mut shared.pool.lock(), Start::Taken));
+    }
 }
 
 /// A bounded service of blocking threads. Only [`Service::teardown`] joins its threads.
 pub struct Service {
     shared: Arc<Shared>,
-    /// The receiver of the service itself, which closes the queue at the stop.
-    queue: mpmc::Receiver<Box<dyn Run>>,
-    threads: Vec<JoinHandle<Teardown>>,
     config: Config,
-    /// The name of each thread.
-    name: &'static str,
 }
 
 impl Service {
-    /// Starts a service with the limits of `config`. It charges the service, its queue, and the
-    /// stack of each thread to `budget` before it allocates, and each submission charges its job
-    /// and its result to `budget` too.
+    /// Makes a service with the limits of `config`, and starts the threads of
+    /// [`Config::started`]. It charges the service, its queue, and the stack of each thread to
+    /// `budget` before it allocates, and each submission charges its job and its result to
+    /// `budget` too.
     ///
     /// # Errors
     ///
     /// [`Error::Config`] when a limit is 0 or too large, [`Error::Budget`] when the budget has too
     /// few free units, [`Error::Allocation`] when the allocator did not give the memory of the service, and
-    /// [`Error::Thread`] when the system did not start a thread. The threads that started then
-    /// end, and the service joins them before it returns.
+    /// [`Error::Thread`] when the system did not start a thread of [`Config::started`]. The
+    /// threads that started then end, and the service joins them before it returns.
     pub fn new(budget: &Budget, config: Config) -> Result<Self, Error> {
         Self::named(budget, config, "rsasync-blocking")
     }
 
-    /// Starts a service as [`Service::new`] does, whose threads have the name `name`: the compute
+    /// Makes a service as [`Service::new`] does, whose threads have the name `name`: the compute
     /// service of a runtime is a service of its own.
     pub(crate) fn named(budget: &Budget, config: Config, name: &'static str) -> Result<Self, Error> {
-        let Config { threads, jobs, stack } = config;
-        let Some(slots) = NonZeroU64::new(u64::from(jobs)).filter(|_| threads > 0 && stack > 0) else {
+        let Config {
+            threads,
+            started,
+            jobs,
+            stack,
+        } = config;
+        let Some(slots) = NonZeroU64::new(u64::from(jobs)).filter(|_| threads > 0 && stack > 0 && started <= threads)
+        else {
             return Err(Error::Config);
         };
         let stack_units = u64::try_from(stack).map_err(|_| Error::Config)?;
-        // The handles, the shared state, and the budget of the job slots.
-        let fixed = size_of::<JoinHandle<Teardown>>()
+        // The handles, the charges of the stacks, the shared state, and the budget of the job slots.
+        let fixed = (size_of::<JoinHandle<Teardown>>() + size_of::<Permit>())
             .checked_mul(threads as usize)
-            .and_then(|handles| handles.checked_add(arc_size::<Shared>()))
+            .and_then(|room| room.checked_add(arc_size::<Shared>()))
             .and_then(|size| u64::try_from(size).ok())
             .and_then(|size| size.checked_add(Budget::ALLOCATION_BYTES))
             .ok_or(Error::Config)?;
         let charge = budget.reserve(fixed).map_err(Error::Budget)?;
+        let mut handles = Vec::new();
+        handles
+            .try_reserve_exact(threads as usize)
+            .map_err(|_| Error::Allocation)?;
+        let mut stacks = Vec::new();
+        stacks
+            .try_reserve_exact(threads as usize)
+            .map_err(|_| Error::Allocation)?;
+        // Each stack is charged now, also of a thread that starts later.
+        for _ in 0..threads {
+            stacks.push(budget.reserve(stack_units).map_err(Error::Budget)?);
+        }
         // A receiver place for each thread, and one for the service.
         let (sender, receiver) =
             mpmc::channel(budget, jobs, 1, threads.saturating_add(1)).map_err(|refused| match refused {
@@ -443,42 +597,28 @@ impl Service {
             slots: Budget::try_new(slots).map_err(|_| Error::Allocation)?,
             memory: budget.clone(),
             stopped: AtomicBool::new(false),
+            idle: AtomicU32::new(0),
+            started: AtomicU32::new(0),
+            pool: Mutex::new(Pool {
+                queue: receiver,
+                stacks,
+                threads: handles,
+            }),
+            threads,
+            stack,
+            name,
             _charge: charge,
         })
         .map_err(|_| Error::Allocation)?;
-        let mut handles = Vec::new();
-        handles
-            .try_reserve_exact(threads as usize)
-            .map_err(|_| Error::Allocation)?;
-        let mut service = Self {
-            shared,
-            queue: receiver,
-            threads: handles,
-            config,
-            name,
-        };
-        for _ in 0..threads {
-            if let Err(error) = service.start(budget, stack_units) {
+        let service = Self { shared, config };
+        for _ in 0..started {
+            let begun = Shared::start(&service.shared, &mut service.shared.pool.lock(), Start::Idle);
+            if let Err(error) = begun {
                 service.teardown();
-                return Err(error);
+                return Err(Error::Thread(error));
             }
         }
         Ok(service)
-    }
-
-    /// Starts one more thread, which holds the charge of its stack until it ends.
-    fn start(&mut self, budget: &Budget, stack_units: u64) -> Result<(), Error> {
-        let stack = budget.reserve(stack_units).map_err(Error::Budget)?;
-        // The channel has a receiver place for each thread, so the clone succeeds.
-        let queue = self.queue.try_clone().map_err(|TooManyReceivers| Error::Config)?;
-        let shared = Arc::clone(&self.shared);
-        let thread = thread::Builder::new()
-            .name(self.name.into())
-            .stack_size(self.config.stack)
-            .spawn(move || serve(&shared, queue, stack))
-            .map_err(Error::Thread)?;
-        self.threads.push(thread);
-        Ok(())
     }
 
     /// Gives a submitter of this service. Each clone submits to the same service.
@@ -487,7 +627,7 @@ impl Service {
         Submitter(Arc::clone(&self.shared))
     }
 
-    /// The threads of the service.
+    /// The most threads of the service.
     #[must_use]
     pub const fn threads(&self) -> u32 {
         self.config.threads
@@ -508,32 +648,42 @@ impl Service {
     /// Stops the service, and joins each thread. Each later submission gives [`Reason::Ended`].
     /// A job of the queue drops with no run. A running job runs until it returns, and the
     /// teardown waits for it, so a job that never returns stops the teardown.
-    pub fn teardown(mut self) -> Teardown {
-        self.stop();
-        let mut report = Teardown { running: 0, dropped: 0 };
-        for thread in self.threads.drain(..) {
+    pub fn teardown(self) -> Teardown {
+        let (threads, unstarted) = self.stop();
+        drop(unstarted);
+        let mut report = Teardown {
+            running: 0,
+            dropped: 0,
+            started: 0,
+        };
+        for thread in threads {
             // A thread catches each panic of a job, so its join gives its counts.
             if let Ok(counts) = thread.join() {
                 report.running += counts.running;
                 report.dropped += counts.dropped;
+                report.started += counts.started;
             }
         }
         report
     }
 
-    /// Stops the admission of jobs, and closes the queue, which wakes each waiting thread.
-    fn stop(&mut self) {
+    /// Stops the admission of jobs and the start of threads, and closes the queue, which wakes each
+    /// waiting thread. Gives the threads that started, and the charges of the stacks of the threads
+    /// that did not start, so that the caller drops them after the lock.
+    fn stop(&self) -> (Vec<JoinHandle<Teardown>>, Vec<Permit>) {
         // Ordering: `Release` orders the stop before each load that sees it, so a submission or a
         // thread that sees the stop also sees each change before it.
         self.shared.stopped.store(true, Ordering::Release);
-        self.queue.close();
+        let mut pool = self.shared.pool.lock();
+        pool.queue.close();
+        (mem::take(&mut pool.threads), mem::take(&mut pool.stacks))
     }
 }
 
 impl Drop for Service {
     /// Stops the service, and joins no thread: each thread ends after its running job returns.
     fn drop(&mut self) {
-        self.stop();
+        drop(self.stop());
     }
 }
 
@@ -545,13 +695,27 @@ impl fmt::Debug for Service {
     }
 }
 
-/// The work of one thread: runs each job of the queue until the stop, and then drops the jobs
-/// that are left. It holds the charge of its stack until it ends.
+/// The work of one thread: takes its receiver and the charge of its stack, runs each job of the
+/// queue until the stop, and then drops the jobs that are left. It holds the charge of its stack
+/// until it ends.
 ///
 /// A panic in the drop of a job or of a result is caught here, so a thread ends only at the stop,
-/// and the service keeps its number of threads.
-fn serve(shared: &Shared, mut queue: mpmc::Receiver<Box<dyn Run>>, _stack: Permit) -> Teardown {
-    let mut counts = Teardown { running: 0, dropped: 0 };
+/// and the service keeps its threads.
+fn serve(shared: &Shared) -> Teardown {
+    let mut counts = Teardown {
+        running: 0,
+        dropped: 0,
+        started: 1,
+    };
+    let taken = {
+        let mut pool = shared.pool.lock();
+        // A stop before this lock took each charge, and the thread then ends at once.
+        pool.stacks.pop().map(|stack| (pool.queue.try_clone(), stack))
+    };
+    // The channel has a receiver place for each thread, so the clone succeeds.
+    let Some((Ok(mut queue), _stack)) = taken else {
+        return counts;
+    };
     while let Ok(task) = queue.recv_blocking() {
         // Ordering: `Acquire` reads the release of the stop.
         if shared.stopped.load(Ordering::Acquire) {
@@ -559,7 +723,7 @@ fn serve(shared: &Shared, mut queue: mpmc::Receiver<Box<dyn Run>>, _stack: Permi
             counts.dropped += 1;
             continue;
         }
-        let late = panic::catch_unwind(AssertUnwindSafe(|| task.run(&shared.stopped)))
+        let late = panic::catch_unwind(AssertUnwindSafe(|| task.run(shared)))
             // A drop of the result panicked after the check, so check again. Ordering: `Acquire`,
             // as above.
             .unwrap_or_else(|_| shared.stopped.load(Ordering::Acquire));
@@ -581,8 +745,9 @@ impl Submitter {
     ///
     /// [`Refused`] with the job and its [`Reason`]: [`Reason::Full`] when each job slot is
     /// occupied, [`Reason::Budget`] when the budget cannot charge the job and its result,
-    /// [`Reason::Allocation`] when the allocator does not give their memory, and
-    /// [`Reason::Ended`] when the service stopped.
+    /// [`Reason::Allocation`] when the allocator does not give their memory, [`Reason::Thread`]
+    /// when no thread lives and the system does not start one, and [`Reason::Ended`] when the
+    /// service stopped.
     pub fn submit<J: Job>(&self, job: J) -> Result<Waiter<J::Output>, Refused<J>> {
         match self.reserve() {
             Ok(reservation) => Ok(reservation.send(job)),
@@ -599,6 +764,7 @@ impl Submitter {
         if shared.stopped.load(Ordering::Acquire) {
             return Err(Reason::Ended);
         }
+        Shared::live(shared)?;
         let Ok(slot) = shared.slots.reserve(1) else {
             return Err(Reason::Full);
         };
@@ -655,6 +821,7 @@ impl<J: Job> Reservation<J> {
         // The queue has a slot for each job slot, so only the stop refuses the task. The stop came
         // after the reservation: the task drops, and its waiter gives `Failed::Ended`.
         drop(self.shared.queue.try_send_shared(task));
+        Shared::take_thread(&self.shared);
         Waiter { reply: self.waiter }
     }
 }

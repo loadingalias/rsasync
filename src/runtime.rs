@@ -305,7 +305,8 @@ impl Builder {
     /// child runs on it, and each file call that the backend has no operation for
     /// ([`Route::BlockingService`](driver::Route::BlockingService)), such as each file call on
     /// epoll. The budget charges it, and [`Handle::blocking`] gives its submitter for your own
-    /// blocking jobs. `None` starts no service: those calls then refuse with
+    /// blocking jobs. Its threads start as [`blocking::Config::started`] says: by default, each one
+    /// when a job finds no idle thread. `None` starts no service: those calls then refuse with
     /// [`Reason::Blocking`](driver::Reason::Blocking).
     #[must_use]
     pub fn blocking(self, config: Option<blocking::Config>) -> Self {
@@ -331,8 +332,8 @@ impl Builder {
     /// on the CPUs of the process with the workers, so the plan counts them as it counts the
     /// workers ([`Builder::oversubscription`]), and the report gives them
     /// ([`Startup::compute_threads`]). [`Handle::compute`] gives its submitter, and a full service
-    /// gives the job back with its reason. The budget charges it. `None`, the default, starts no
-    /// service.
+    /// gives the job back with its reason. The budget charges it. Its threads start as the blocking
+    /// service's do. `None`, the default, starts no service.
     #[must_use]
     pub fn compute(self, config: Option<blocking::Config>) -> Self {
         Self {

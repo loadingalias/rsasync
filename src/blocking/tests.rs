@@ -10,7 +10,9 @@ use crate::table::tests::allocations::each_refusal;
 #[test]
 fn a_submission_that_the_allocator_refuses_gives_the_job_back() {
     let budget = Budget::new(NonZeroU64::new(1 << 22).unwrap());
-    let service = Service::new(&budget, Config::new().threads(1).jobs(1).stack(256 << 10)).unwrap();
+    // The thread starts at `new`: `std` aborts at a refused allocation of a thread start.
+    let config = Config::new().threads(1).started(1).jobs(1).stack(256 << 10);
+    let service = Service::new(&budget, config).unwrap();
     let submitter = service.submitter();
     let before = budget.available();
     let refusals = each_refusal(|| {
