@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::sync::Arc;
@@ -441,7 +442,11 @@ fn a_panic_in_the_drop_of_one_task_does_not_skip_the_others() {
     drop(panicked);
     assert_eq!(budget.available(), free);
 
-    // After a panic of the root, the owner drops each live task with no outcome.
+    // After a panic of the root, the owner drops each live task with no outcome. The drop of a task
+    // then panics while the root unwinds, and for that panic the default hook prints a full
+    // backtrace, whose symbols take seconds in a test binary. This hook prints the message only.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| std::eprintln!("{info}")));
     let kept = RefCell::new(Vec::new());
     let failed = catch_unwind(AssertUnwindSafe(|| {
         owner.block_on(async {
@@ -454,6 +459,7 @@ fn a_panic_in_the_drop_of_one_task_does_not_skip_the_others() {
             panic!("the root panics");
         })
     }));
+    std::panic::set_hook(hook);
     assert!(failed.is_err());
     for task in kept.take() {
         assert_matches!(task.join_blocking(), Outcome::OwnerFailed(OwnerFailure));
