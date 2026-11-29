@@ -57,6 +57,42 @@ async fn pair() -> (TcpListener, TcpStream, TcpStream) {
     (listener, server, client)
 }
 
+/// A local stream gives the addresses that an independent peer sees from its end: a stream that a
+/// wildcard listener accepted, the same stream after a worker adopts it, and a connected stream.
+#[test]
+fn a_local_stream_gives_the_addresses_that_its_peer_sees() {
+    let runtime = Runtime::builder().build().unwrap();
+    runtime
+        .block_on(async {
+            let wildcard = "0.0.0.0:0".parse().unwrap();
+            let mut listener = TcpListener::bind(wildcard, TcpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let peer = std::net::TcpStream::connect(("127.0.0.1", listener.local_addr().port())).unwrap();
+            let (accepted, _) = listener.accept().unwrap().await.unwrap().unwrap();
+            let expected = (peer.peer_addr().unwrap(), peer.local_addr().unwrap());
+            assert_eq!(
+                (accepted.local_addr().unwrap(), accepted.peer_addr().unwrap()),
+                expected
+            );
+            let adopted = TcpStream::adopt(accepted.into_fd().unwrap()).unwrap();
+            assert_eq!((adopted.local_addr().unwrap(), adopted.peer_addr().unwrap()), expected);
+
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let connect = TcpStream::connect(server.local_addr().unwrap(), TcpOptions::default()).unwrap();
+            let connected = connect.await.unwrap().unwrap();
+            let (other, _) = server.accept().unwrap();
+            assert_eq!(
+                (connected.local_addr().unwrap(), connected.peer_addr().unwrap()),
+                (other.peer_addr().unwrap(), other.local_addr().unwrap())
+            );
+            drop((listener, adopted, connected));
+        })
+        .unwrap();
+}
+
 /// The local TCP types run each operation on the driver of their owner, with no driver argument:
 /// a send and a receive on a stream, both at one time on its halves, a half-close, and each close.
 #[test]

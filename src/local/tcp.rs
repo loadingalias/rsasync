@@ -324,6 +324,29 @@ impl TcpStream {
         submit((), |driver, ()| driver.shutdown_write(stream)).map(Operation::home)
     }
 
+    /// The address of the peer, with the value of the kernel, as
+    /// [`Driver::peer_addr`](crate::driver::Driver::peer_addr) gives it.
+    ///
+    /// # Errors
+    ///
+    /// An error of the system, for example `NotConnected` after the peer reset the connection, or
+    /// of the kind `NotFound` when no driver of this thread owns the stream.
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        call(|driver| driver.peer_addr(&self.inner.resource))
+    }
+
+    /// The local address, with the value of the kernel, as
+    /// [`Driver::local_addr`](crate::driver::Driver::local_addr) gives it: the concrete address,
+    /// also for a stream whose listener has a wildcard address.
+    ///
+    /// # Errors
+    ///
+    /// An error of the system, or of the kind `NotFound` when no driver of this thread owns the
+    /// stream.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        call(|driver| driver.local_addr(&self.inner.resource))
+    }
+
     /// The options of the socket, with the values of the kernel.
     ///
     /// # Errors

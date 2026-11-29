@@ -29,6 +29,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Operation::cancel(&self)` | Nothing | The future gives its output later, as usual | None |
 | `Driver::set_options(&socket, options)` | Nothing | `io::Result<()>`, at once. See [Socket options](#socket-options) | None |
 | `Driver::options(&socket)` | Nothing | `io::Result<TcpOptions>`, at once | None |
+| `Driver::peer_addr(&stream)`, `Driver::local_addr(&stream)` | Nothing | `io::Result<SocketAddr>`, at once. See [The addresses of a stream](#the-addresses-of-a-stream) | None |
 
 The future of `bind` and `connect` gives an error of the system, for example `ConnectionRefused`
 when no listener has the port, or `OutOfMemory` when each resource slot of the driver is in use.
@@ -52,6 +53,18 @@ Where the kernel has the bind and listen operations of io_uring (Linux 6.11 and 
 runs them, and the future is ready after the next turn. On an earlier kernel, the driver makes
 the system calls, and the future is ready at once. The driver finds the operations with a probe
 of the ring when it starts, not from the kernel version.
+
+## The addresses of a stream
+
+`Driver::peer_addr` and `Driver::local_addr` give the addresses of a stream with the values of the
+kernel (`getpeername` and `getsockname`). They make one system call each time, so read them once
+for each connection. Each stream has them: a stream from `connect`, from `accept`, and from
+`adopt_stream`. A stream that a listener with a wildcard address accepted gives the concrete
+local address, for example `127.0.0.1:8080` for a listener at `0.0.0.0:8080`.
+
+A failed call gives the error of the system, for example `NotConnected` after the peer reset the
+connection, or `NotFound` for a stream of another driver. It never gives an address that it did not
+read from the kernel.
 
 ## Socket options
 
@@ -267,6 +280,7 @@ same as on the driver.
 | `stream.recv_selected()` | `Driver::recv_selected`, into the provided buffers of the owner. The future is a `rsasync::local::Receive` |
 | `stream.shutdown_write()` | `Driver::shutdown_write` |
 | `options()`, `set_options(options)` | `Driver::options`, `Driver::set_options` |
+| `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr` |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 | `stream.into_fd()`, `TcpStream::adopt(fd)` | `Driver::release_stream`, `Driver::adopt_stream` |
 
@@ -394,6 +408,7 @@ have a home:
 | `stream.shutdown_write()` | `Driver::shutdown_write` |
 | `stream.split()` | `TcpStream::split`: a `movable::ReadHalf` (`recv`, `recv_selected`) and a `movable::WriteHalf` (`send`, `send_vectored`, `shutdown_write`) |
 | `stream.options()`, `stream.set_options(options)` | `Driver::options`, `Driver::set_options`, with no driver |
+| `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr`, with no driver |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 
 Each call gives a `rsasync::movable::Operation` future, with `cancel()` and the same outputs as

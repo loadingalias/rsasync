@@ -174,6 +174,47 @@ fn a_task_that_another_worker_takes_during_its_receive_gets_the_bytes_on_that_wo
     assert!(elsewhere, "the other worker took the result");
 }
 
+/// A movable stream gives the addresses that an independent peer sees from its end: a stream
+/// that a wildcard listener accepted, and a connected stream.
+#[test]
+fn a_movable_stream_gives_the_addresses_that_its_peer_sees() {
+    let runtime = runtime();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let wildcard = "0.0.0.0:0".parse().unwrap();
+            let mut listener = TcpListener::bind(wildcard, TcpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            // The kernel completes the handshake before the accept.
+            let peer = net::TcpStream::connect(("127.0.0.1", listener.local_addr().port())).unwrap();
+            let (accepted, _) = listener.accept().unwrap().await.unwrap().unwrap();
+            let accepted = (
+                (accepted.local_addr().unwrap(), accepted.peer_addr().unwrap()),
+                (peer.peer_addr().unwrap(), peer.local_addr().unwrap()),
+            );
+
+            let server = net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let connect = TcpStream::connect(server.local_addr().unwrap(), TcpOptions::default()).unwrap();
+            let connected = connect.await.unwrap().unwrap();
+            let (other, _) = server.accept().unwrap();
+            let connected = (
+                (connected.local_addr().unwrap(), connected.peer_addr().unwrap()),
+                (other.peer_addr().unwrap(), other.local_addr().unwrap()),
+            );
+            (accepted, connected)
+        })
+        .unwrap();
+    let Outcome::Completed((accepted, connected)) = task.join_blocking() else {
+        panic!("the task ended with no output");
+    };
+    assert_eq!(accepted.0, accepted.1);
+    assert_eq!(connected.0, connected.1);
+}
+
 /// R411: a worker counts itself parked only while its home waits. So one wake from a thread that
 /// is no worker, for a task in the list of a worker that runs a local task, goes to the worker
 /// that waits, and that one takes the task. The task leaves its worker eight times, with one wake

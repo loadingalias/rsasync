@@ -1575,7 +1575,7 @@ unsafe fn send(fd: i32, regions: *const sys::WsaBuf, count: u32, overlapped: *mu
 #[expect(unsafe_code, reason = "the caller keeps the address storage and the OVERLAPPED")]
 unsafe fn accept(slot: &mut Slot, overlapped: *mut Overlapped) -> Returned {
     let listener = socket(slot.sqe.fd);
-    let family = name(listener).map_or(AF_INET, |(address, _)| address.ss_family);
+    let family = name(listener, sys::getsockname).map_or(AF_INET, |(address, _)| address.ss_family);
     let accepted = match new_socket(family, sys::SOCK_STREAM) {
         Ok(accepted) => accepted,
         Err(error) => return Returned::Failed(error.raw_os_error().unwrap_or(sys::WSAEINVAL)),
@@ -1868,19 +1868,28 @@ pub(crate) fn int(socket: BorrowedSocket<'_>, level: c_int, name: c_int) -> io::
 
 /// The local address of `socket`, and its length.
 pub(crate) fn local_address(socket: impl AsSocket) -> Option<(SockAddrStorage, u32)> {
-    name(socket.as_socket().as_raw_socket())
+    name(socket.as_socket().as_raw_socket(), sys::getsockname)
 }
 
-/// The local address of the open socket `socket`, and its length.
+/// The address of the peer of `socket`, and its length, or `None` when the socket has no peer.
+pub(crate) fn peer_address(socket: impl AsSocket) -> Option<(SockAddrStorage, u32)> {
+    name(socket.as_socket().as_raw_socket(), sys::getpeername)
+}
+
+/// The address of the open socket `socket` that `call` gives, `getsockname` or `getpeername`, and
+/// its length.
 #[expect(
     unsafe_code,
     reason = "the stack writes the address into storage that lives during the call"
 )]
-fn name(socket: RawSocket) -> Option<(SockAddrStorage, u32)> {
+fn name(
+    socket: RawSocket,
+    call: unsafe extern "system" fn(RawSocket, *mut core::ffi::c_void, *mut c_int) -> c_int,
+) -> Option<(SockAddrStorage, u32)> {
     let mut address = SockAddrStorage::EMPTY;
     let mut len = c_int::try_from(SockAddrStorage::LEN).unwrap_or(0);
     // SAFETY: the stack writes at most `len` bytes into `address`, which lives during the call.
-    let result = unsafe { sys::getsockname(socket, ptr::from_mut(&mut address).cast(), &raw mut len) };
+    let result = unsafe { call(socket, ptr::from_mut(&mut address).cast(), &raw mut len) };
     (result != sys::SOCKET_ERROR).then(|| (address, u32::try_from(len).unwrap_or(0)))
 }
 

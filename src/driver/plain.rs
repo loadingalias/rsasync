@@ -103,6 +103,16 @@ pub(crate) fn set_options(socket: &PlainSocket, options: TcpOptions) -> io::Resu
     options.apply(borrow(&socket.fd))
 }
 
+/// The address of the peer of the stream `socket`, with the value of the kernel.
+pub(crate) fn peer_addr(socket: &PlainSocket) -> io::Result<SocketAddr> {
+    tcp::socket_addr(tcp::peer_address(&socket.fd))
+}
+
+/// The local address of the stream `socket`, with the value of the kernel.
+pub(crate) fn local_addr(socket: &PlainSocket) -> io::Result<SocketAddr> {
+    tcp::socket_addr(tcp::local_address(&socket.fd))
+}
+
 /// A new chain, with the charge of its memory to the budget of the owner of this thread.
 fn chain() -> Result<Box<Chain>, Reason> {
     let charge = charge(size_of::<Chain>())?;

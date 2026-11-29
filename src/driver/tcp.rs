@@ -1982,6 +1982,34 @@ impl Driver {
         TcpOptions::read(fd)
     }
 
+    /// The address of the peer of `stream`, with the value of the kernel (`getpeername`).
+    ///
+    /// # Errors
+    ///
+    /// An error of the system, for example `NotConnected` after the peer reset the connection, or
+    /// `NotFound` for a stream of another driver.
+    pub fn peer_addr(&self, stream: &TcpStream) -> io::Result<SocketAddr> {
+        let fd = self
+            .resources
+            .borrow(stream.read.resource)
+            .ok_or(io::ErrorKind::NotFound)?;
+        socket_addr(peer_address(fd))
+    }
+
+    /// The local address of `stream`, with the value of the kernel (`getsockname`): the concrete
+    /// address, also for a stream whose listener has a wildcard address.
+    ///
+    /// # Errors
+    ///
+    /// An error of the system, or `NotFound` for a stream of another driver.
+    pub fn local_addr(&self, stream: &TcpStream) -> io::Result<SocketAddr> {
+        let fd = self
+            .resources
+            .borrow(stream.read.resource)
+            .ok_or(io::ErrorKind::NotFound)?;
+        socket_addr(local_address(fd))
+    }
+
     /// Makes the socket of the connect or the bind `id`: a new nonblocking socket of `family` and
     /// `kind`, which `setup` sets up before the bind or the connect, as a resource that `id`
     /// holds. Gives the resource and its descriptor.
@@ -3501,7 +3529,7 @@ pub(super) fn errno(error: &io::Error) -> i32 {
 
 // The socket calls of Windows, which the port module declares.
 #[cfg(target_os = "windows")]
-pub(super) use super::iocp::{bind_now, int, local_address, new_socket, set_int};
+pub(super) use super::iocp::{bind_now, int, local_address, new_socket, peer_address, set_int};
 
 /// The size of an `int`, as a `socklen_t`.
 #[cfg(unix)]
@@ -3556,6 +3584,15 @@ fn int(socket: Borrowed<'_>, level: c_int, name: c_int) -> io::Result<c_int> {
     }
 }
 
+/// The IP socket address of a name that `local_address` or `peer_address` gave, or the error of
+/// its call for `None`: no other call comes between them.
+pub(super) fn socket_addr(name: Option<(SockAddrStorage, u32)>) -> io::Result<SocketAddr> {
+    let (address, len) = name.ok_or_else(io::Error::last_os_error)?;
+    address
+        .to_socket_addr(len)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+}
+
 /// The local address of `socket`, and its length.
 #[cfg(unix)]
 pub(super) fn local_address(socket: impl std::os::fd::AsFd) -> Option<(SockAddrStorage, u32)> {
@@ -3564,7 +3601,7 @@ pub(super) fn local_address(socket: impl std::os::fd::AsFd) -> Option<(SockAddrS
 
 /// The address of the peer of `socket`, and its length, or `None` when the socket has no peer.
 #[cfg(unix)]
-fn peer_address(socket: impl std::os::fd::AsFd) -> Option<(SockAddrStorage, u32)> {
+pub(super) fn peer_address(socket: impl std::os::fd::AsFd) -> Option<(SockAddrStorage, u32)> {
     address(socket, sys::getpeername)
 }
 

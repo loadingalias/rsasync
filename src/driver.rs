@@ -169,7 +169,8 @@ pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
 // The operations of the movable I/O types, and their outputs.
 #[cfg(all(feature = "movable", target_os = "linux"))]
 pub(crate) use plain::{
-    Direction, PlainSocket, options as plain_options, set_options as set_plain_options, socket as plain_socket,
+    Direction, PlainSocket, local_addr as plain_local_addr, options as plain_options, peer_addr as plain_peer_addr,
+    set_options as set_plain_options, socket as plain_socket,
 };
 #[cfg(all(feature = "movable", target_os = "linux"))]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};

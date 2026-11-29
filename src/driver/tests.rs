@@ -2466,6 +2466,46 @@ pub(in crate::driver) fn a_link_local_destination_keeps_the_index_of_its_interfa
     assert_eq!((received.source, &bytes[..]), (link_local, &b"reply"[..]));
 }
 
+/// A stream gives the addresses of the kernel, as an independent peer sees them from its end: the
+/// local address of the stream is the remote address of the peer, and the reverse. An accepted
+/// stream of a wildcard listener gives its concrete local address. On IPv4 and IPv6, for an
+/// accepted and a connected stream.
+pub(in crate::driver) fn a_stream_gives_the_addresses_that_its_peer_sees(backend: Backend) {
+    let mut driver = suite::driver(Config::new(), backend);
+    for (wildcard, loopback) in [("0.0.0.0:0", "127.0.0.1"), ("[::]:0", "::1")] {
+        let mut listener = listen(&mut driver, wildcard);
+        let peer = std::net::TcpStream::connect((loopback, listener.local_addr().port())).unwrap();
+        let accept = driver.accept(&mut listener).unwrap();
+        let (accepted, _) = drive(&mut driver, accept).unwrap().unwrap();
+        assert_eq!(
+            (
+                driver.local_addr(&accepted).unwrap(),
+                driver.peer_addr(&accepted).unwrap()
+            ),
+            (peer.peer_addr().unwrap(), peer.local_addr().unwrap())
+        );
+
+        let server = std::net::TcpListener::bind((loopback, 0)).unwrap();
+        let connect = driver
+            .connect(server.local_addr().unwrap(), TcpOptions::default())
+            .unwrap();
+        let connected = drive(&mut driver, connect).unwrap().unwrap();
+        let (other, _) = server.accept().unwrap();
+        assert_eq!(
+            (
+                driver.local_addr(&connected).unwrap(),
+                driver.peer_addr(&connected).unwrap()
+            ),
+            (other.peer_addr().unwrap(), other.local_addr().unwrap())
+        );
+        for close in [driver.close(accepted).unwrap(), driver.close(connected).unwrap()] {
+            drive(&mut driver, close).unwrap();
+        }
+        let close = driver.close_listener(listener).unwrap();
+        drive(&mut driver, close).unwrap();
+    }
+}
+
 /// A half-close of a UDP socket refuses before any submission, and the socket goes on: a datagram
 /// goes and arrives after it.
 pub(in crate::driver) fn a_half_close_of_a_udp_socket_refuses_and_changes_nothing(backend: Backend) {

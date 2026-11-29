@@ -269,6 +269,28 @@ impl TcpStream {
         (ReadHalf { socket, read }, WriteHalf { socket, write })
     }
 
+    /// The address of the peer, with the value of the kernel, as
+    /// [`local::TcpStream::peer_addr`](crate::local::TcpStream::peer_addr) gives it. It needs no
+    /// driver.
+    ///
+    /// # Errors
+    ///
+    /// An error of the system, for example `NotConnected` after the peer reset the connection.
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        driver::plain_peer_addr(&self.socket)
+    }
+
+    /// The local address, with the value of the kernel, as
+    /// [`local::TcpStream::local_addr`](crate::local::TcpStream::local_addr) gives it. It needs no
+    /// driver.
+    ///
+    /// # Errors
+    ///
+    /// An error of the system.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        driver::plain_local_addr(&self.socket)
+    }
+
     /// Reads each option of the stream, with the value of the kernel, as
     /// [`local::TcpStream::options`](crate::local::TcpStream::options) does. It needs no driver.
     ///
