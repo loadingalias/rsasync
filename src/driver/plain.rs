@@ -2,8 +2,9 @@
 //! (`rsasync::movable`).
 //!
 //! A movable resource owns its descriptor and the state of its directions, and both move with its
-//! task. Each operation is one submission with the plain descriptor on the ring of the driver of
-//! the thread that starts it. That driver is the home of the operation until its terminal event,
+//! task. Each operation is one submission with the plain descriptor at the driver of the thread
+//! that starts it: on its ring, or in its poller, which waits for the descriptor in a one-shot
+//! registration. That driver is the home of the operation until its terminal event,
 //! and the consumer of the operation takes the result on any thread. The resources of the operation
 //! hold the descriptor, so it stays open until that event.
 //!
@@ -816,19 +817,6 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
 }
 
 impl Driver {
-    /// Gives `value` back when the backend is io_uring, which takes an entry with a descriptor
-    /// that the driver does not own. The poller registers each descriptor that it waits for, so
-    /// it refuses with [`Reason::Unsupported`].
-    fn ring_only<P>(&mut self, value: P) -> Result<P, Refused<P>> {
-        match self.queue.ring() {
-            Some(_) => Ok(value),
-            None => Err(Refused {
-                reason: Reason::Unsupported,
-                value,
-            }),
-        }
-    }
-
     /// Starts the drain of a movable send queue on `socket` at this home: one operation with no
     /// future, of `regions`, which goes again after each send while regions wait ([`drained`]).
     /// Gives its home and its operation, which a close cancels.
@@ -854,7 +842,6 @@ impl Driver {
     /// from `value`, and starts it, or makes it wait for the earlier operations of its chain. This
     /// driver is its home. Refuses with `value`, before `held` runs, when the driver has no room.
     fn begin_plain<P>(&mut self, kind: Kind, value: P, held: impl FnOnce(P) -> Held) -> Result<Completion, Refused<P>> {
-        let value = self.ring_only(value)?;
         let tag = Tag::new(None, kind);
         let id = self
             .open(tag, u32::from(kind != Kind::Close), value, held)
@@ -942,7 +929,6 @@ impl Driver {
     /// as [`Driver::bind`] does. The system calls end at once, so the operation is ready then.
     /// [`socket`] gives its output.
     pub(crate) fn bind_plain(&mut self, address: SocketAddr, options: TcpOptions) -> Result<Direction, Refused<()>> {
-        self.ring_only(())?;
         let (storage, len) = SockAddrStorage::new(address);
         let tag = Tag::new(None, Kind::Bind);
         let id = self
@@ -968,7 +954,6 @@ impl Driver {
     /// [`Driver::connect`] does. The resources of the connect hold the socket, so an abandoned
     /// connect closes it. [`socket`] gives its output.
     pub(crate) fn connect_plain(&mut self, address: SocketAddr, options: TcpOptions) -> Result<Direction, Refused<()>> {
-        self.ring_only(())?;
         let (storage, len) = SockAddrStorage::new(address);
         let tag = Tag::new(None, Kind::Connect);
         let id = self

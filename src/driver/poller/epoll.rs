@@ -1,6 +1,7 @@
 //! The selector of the poller on Linux: one epoll descriptor. Each resource has one
 //! edge-triggered registration for reads and writes, a descriptor that is no resource has a
-//! one-shot registration, and the wake descriptor has a level-triggered one.
+//! one-shot registration for the entries that wait on it ([`OneShots`]), and the wake descriptor
+//! has a level-triggered one.
 //!
 //! The declarations agree with `sys/epoll.h` of glibc and musl and with
 //! `include/uapi/linux/eventpoll.h` of Linux 6.1 and 7.0. The structure `epoll_event` is packed on
@@ -8,14 +9,19 @@
 //! `poll` bits that the poller reads.
 
 use alloc::rc::Rc;
+use alloc::vec::Vec;
 use core::ffi::c_int;
 use core::mem::{offset_of, size_of};
 use core::time::Duration;
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 
-use super::{POLLIN, POLLOUT, POLLRDHUP, WAKE};
-use crate::driver::out_of_memory;
+use super::{ONE_SHOT, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, WAKE};
+use crate::driver::{filled, out_of_memory};
+
+/// `EBUSY` and `ENOSPC` (`include/uapi/asm-generic/errno-base.h`).
+const EBUSY: i32 = 16;
+const ENOSPC: i32 = 28;
 
 /// The events of a resource: each edge of its reads and its writes, and the end of the read side
 /// of its peer.
@@ -71,11 +77,6 @@ impl Selector {
             .or_else(|_| self.control(EPOLL_CTL_ADD, fd, events, data))
     }
 
-    /// Ends the one-shot registration of `fd`.
-    pub(super) fn disarm(&self, fd: RawFd, _events: u32) {
-        self.delete(fd);
-    }
-
     /// Waits at most for `timeout`, or with no limit, for events, and writes them into `events`.
     /// Gives their number.
     ///
@@ -106,9 +107,163 @@ impl Selector {
     }
 }
 
-/// The data of the registration of `event`, and its events as `poll` bits.
-pub(super) const fn decode(event: Event) -> (u64, u32) {
-    (event.data, event.events)
+/// The one-shot registrations of the entries of descriptors that are no resource. epoll has one
+/// registration for each descriptor, so a receive and a send that wait on one descriptor at one
+/// time share it: it waits for the events of both, and an event goes to each entry whose
+/// direction it makes ready. So each entry waits as with a one-shot registration of its own, as
+/// with a filter of kqueue.
+#[derive(Debug)]
+pub(super) struct OneShots {
+    /// The entries that wait on each descriptor, at the place of its number, with linear probing.
+    /// It has room for twice the entries in flight, so a probe always ends at an empty place.
+    places: Vec<Option<Waiting>>,
+}
+
+/// The entries that wait on one descriptor: the data and the events of the entry of each
+/// direction, read and write.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    fd: RawFd,
+    entries: [Option<(u64, u32)>; 2],
+}
+
+impl Waiting {
+    /// The events that the registration of the descriptor waits for.
+    fn events(&self) -> u32 {
+        self.entries
+            .iter()
+            .flatten()
+            .fold(0, |events, &(_, entry)| events | entry)
+    }
+}
+
+/// The direction of a wait for `events`: the read direction for `POLLIN`, else the write
+/// direction.
+const fn direction(events: u32) -> usize {
+    if events & POLLIN != 0 { 0 } else { 1 }
+}
+
+impl OneShots {
+    /// Room for the one-shot waits of `entries` entries in flight.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfMemory` when the allocator does not give the memory.
+    pub(super) fn new(entries: u32) -> io::Result<Self> {
+        let places = (entries as usize).saturating_mul(2).next_power_of_two();
+        Ok(Self {
+            places: filled(places, || None).map_err(out_of_memory)?,
+        })
+    }
+
+    /// The place of `fd`, or the empty place where it goes. `None` only when each place holds
+    /// another descriptor.
+    fn place(&self, fd: RawFd) -> Option<usize> {
+        let mask = self.places.len() - 1;
+        let mut place = fd.cast_unsigned() as usize & mask;
+        for _ in 0..self.places.len() {
+            match &self.places[place] {
+                Some(waiting) if waiting.fd != fd => place = (place + 1) & mask,
+                _ => return Some(place),
+            }
+        }
+        None
+    }
+
+    /// Empties `place`, and moves back each later entry of its probe, so that each probe still
+    /// finds its descriptor.
+    fn remove(&mut self, mut place: usize) {
+        let mask = self.places.len() - 1;
+        self.places[place] = None;
+        let mut next = (place + 1) & mask;
+        while let Some(waiting) = self.places[next] {
+            let home = waiting.fd.cast_unsigned() as usize & mask;
+            if next.wrapping_sub(home) & mask >= next.wrapping_sub(place) & mask {
+                self.places[place] = self.places[next].take();
+                place = next;
+            }
+            next = (next + 1) & mask;
+        }
+    }
+
+    /// Waits one time for the `poll` bits `events` of `fd`, with `data`, beside the entry of the
+    /// other direction that waits on `fd`.
+    ///
+    /// # Errors
+    ///
+    /// `EBUSY` when another entry of the same direction waits on `fd`, else the error of
+    /// `epoll_ctl`. Nothing changes then.
+    pub(super) fn arm(&mut self, selector: &Selector, fd: RawFd, events: u32, data: u64) -> io::Result<()> {
+        let place = self.place(fd).ok_or_else(|| io::Error::from_raw_os_error(ENOSPC))?;
+        let mut waiting = self.places[place].unwrap_or(Waiting {
+            fd,
+            entries: [None, None],
+        });
+        let entry = &mut waiting.entries[direction(events)];
+        if entry.is_some_and(|(other, _)| other != data) {
+            return Err(io::Error::from_raw_os_error(EBUSY));
+        }
+        *entry = Some((data, events));
+        selector.arm(fd, waiting.events(), ONE_SHOT | u64::from(fd.cast_unsigned()))?;
+        self.places[place] = Some(waiting);
+        Ok(())
+    }
+
+    /// Ends the wait of the entry of `events` on `fd`. The entry of the other direction waits on:
+    /// the registration keeps the events of both, and an event of only the ended ones arms it
+    /// again ([`OneShots::decode`]).
+    pub(super) fn disarm(&mut self, selector: &Selector, fd: RawFd, events: u32) {
+        let Some(place) = self.place(fd) else {
+            return;
+        };
+        let Some(waiting) = &mut self.places[place] else {
+            return;
+        };
+        waiting.entries[direction(events)] = None;
+        if waiting.entries.iter().all(Option::is_none) {
+            selector.delete(fd);
+            self.remove(place);
+        }
+    }
+
+    /// The waits that `event` ends: the data and the events of each entry that it makes ready. An
+    /// event of another registration is its own data and events. The entries of the descriptor
+    /// that the event does not make ready wait again. When that registration fails, they end
+    /// too, and each one runs its call again: it ends, or its next wait gives the error.
+    pub(super) fn decode(&mut self, selector: &Selector, event: Event) -> [Option<(u64, u32)>; 2] {
+        let (data, events) = (event.data, event.events);
+        if data == WAKE || data & ONE_SHOT == 0 {
+            return [Some((data, events)), None];
+        }
+        let fd = u32::try_from(data & u64::from(u32::MAX))
+            .unwrap_or(u32::MAX)
+            .cast_signed();
+        let Some(place) = self.place(fd) else {
+            return [None, None];
+        };
+        let Some(waiting) = &mut self.places[place] else {
+            return [None, None];
+        };
+        let mut ended = [None, None];
+        for (end, entry) in ended.iter_mut().zip(&mut waiting.entries) {
+            if let Some((own, interest)) = *entry
+                && events & (interest | POLLHUP | POLLERR) != 0
+            {
+                *end = Some((own, events));
+                *entry = None;
+            }
+        }
+        let rest = waiting.events();
+        if rest != 0 && selector.arm(fd, rest, data).is_err() {
+            for (end, entry) in ended.iter_mut().zip(&mut waiting.entries) {
+                *end = entry.take().or(*end);
+            }
+        }
+        if waiting.entries.iter().all(Option::is_none) {
+            self.remove(place);
+        }
+        ended
+    }
 }
 
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]

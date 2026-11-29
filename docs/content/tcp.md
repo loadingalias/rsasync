@@ -459,9 +459,9 @@ echoes one message on the connection.
 ## Use TCP from a movable task
 
 A [movable task](runtime.md#spawn-movable-work) uses `rsasync::movable::TcpListener` and
-`rsasync::movable::TcpStream` (Linux, on io_uring). They are `Send`, so the task keeps them on each
-worker that polls it. A movable resource has no home. It owns its socket, and only its operations
-have a home:
+`rsasync::movable::TcpStream` (Linux, on io_uring and on epoll). They are `Send`, so the task
+keeps them on each worker that polls it. A movable resource has no home. It owns its socket, and
+only its operations have a home:
 
 - A call submits its operation to the driver of the worker that polls the task at that time. That
   driver is the home of the operation until its terminal event.
@@ -548,13 +548,14 @@ The rules of this page apply, with these differences from the local types:
 - A call never refuses with `Reason::Resource`, because no driver owns the resource. A call on a
   thread with no driver refuses with `Reason::NoDriver`. A call when the allocator gives no
   memory for the wait refuses with `Reason::Allocation`.
-- A call on a worker that runs on [epoll](epoll.md) refuses with `Reason::Unsupported`. Only
-  io_uring takes an operation for a descriptor that its driver does not own.
+- On [epoll](epoll.md), an operation that must wait waits at its home in a one-shot
+  registration of the socket, with one `epoll_ctl` call for each wait. The rules above are the
+  same on io_uring and on epoll.
 - A drop of a listener or a stream cancels each of its operations, a dropped send too. It needs
   no driver, so it also works after the task moved or on a thread with no driver. The socket
   closes when each operation ended.
 - The memory of a movable resource has no charge to the budget of the runtime yet.
 
 A completion waits while the worker of its home is in a poll, also when other workers are idle:
-only the worker that owns a ring takes its completions. Keep each poll short, or give long work
+only the worker that owns a ring or a poller takes its completions. Keep each poll short, or give long work
 to the blocking service.

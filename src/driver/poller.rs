@@ -8,10 +8,11 @@
 //! The driver registers each resource one time, at its adoption, edge-triggered for reads and
 //! writes, with the index and the generation of its slot as the data ([`Registrar`]). An entry
 //! runs at once when its direction is ready. When its call gives `EAGAIN`, the direction is not
-//! ready, and the entry waits in the list of that direction until the next edge. A poll of a
-//! descriptor that is not a resource, such as a process descriptor, has a one-shot registration,
-//! and so do a poll of the exit of a process and a poll of a time on macOS ([`EXITED`] and
-//! [`ELAPSED`]).
+//! ready, and the entry waits in the list of that direction until the next edge. An entry of a
+//! descriptor that is not a resource, such as a process descriptor or the socket of a movable
+//! resource, waits in a one-shot registration. A receive and a send of one such socket can wait
+//! at one time, each in its own wait ([`OneShots`]). A poll of the exit of a process and a poll of
+//! a time on macOS have one-shot registrations too ([`EXITED`] and [`ELAPSED`]).
 //! A linked chain of datagram sends or receives, the batch of the driver, is one `sendmmsg` or
 //! `recvmmsg` on Linux, and one `sendmsg` or `recvmsg` for each datagram on macOS, through
 //! `rsnetwork-udp`.
@@ -38,9 +39,9 @@ use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
 
 #[cfg(target_os = "linux")]
-use epoll::{Event, Selector, decode};
+use epoll::{Event, OneShots, Selector};
 #[cfg(target_os = "macos")]
-use kqueue::{Event, Selector, decode};
+use kqueue::{Event, OneShots, Selector};
 
 #[cfg(target_os = "linux")]
 use rsnetwork_udp::sys::MmsgHdr;
@@ -55,7 +56,9 @@ use crate::uring::{Cqe, Group, Sqe};
 /// The data of the registration of the wake descriptor.
 const WAKE: u64 = u64::MAX;
 
-/// The bit of the data of a one-shot registration, with the index of its slot in the low bits.
+/// The bit of the data of a one-shot wait, with the index of its slot in the low bits. On Linux,
+/// the registration has the number of its descriptor in the low bits, and [`OneShots`] gives
+/// each event to the waits of that descriptor.
 const ONE_SHOT: u64 = 1 << 63;
 
 /// The data of the timer of the retry of the stream sends that macOS refused for its memory. It
@@ -215,6 +218,8 @@ enum Step {
 /// A poller of one driver.
 pub(crate) struct Poller {
     selector: Selector,
+    /// The one-shot registrations of the entries of descriptors that are no resource.
+    one_shots: OneShots,
     /// The entries that the driver pushed, with their resources, which the next submit takes.
     queue: VecDeque<(Sqe, Option<Token>)>,
     entries: u32,
@@ -266,6 +271,7 @@ impl Poller {
         free.extend((0..completions).rev());
         Ok(Self {
             selector,
+            one_shots: OneShots::new(completions)?,
             queue: VecDeque::from(room(entries as usize).map_err(out_of_memory)?),
             entries,
             slots: filled(completions as usize, || None).map_err(out_of_memory)?,
@@ -537,10 +543,10 @@ impl Poller {
         let armed = if events & ELAPSED != 0 {
             self.selector.delay(slot.sqe.fd, slot.sqe.off, data)
         } else {
-            self.selector.arm(slot.sqe.fd, events, data)
+            self.one_shots.arm(&self.selector, slot.sqe.fd, events, data)
         };
         #[cfg(target_os = "linux")]
-        let armed = self.selector.arm(slot.sqe.fd, events, data);
+        let armed = self.one_shots.arm(&self.selector, slot.sqe.fd, events, data);
         match armed {
             Ok(()) => {}
             // A process that ended before the registration is no process for kqueue then, so its
@@ -647,7 +653,7 @@ impl Poller {
                     next = after;
                 }
             }
-            _ => self.selector.disarm(slot.sqe.fd, interest(&slot)),
+            _ => self.one_shots.disarm(&self.selector, slot.sqe.fd, interest(&slot)),
         }
     }
 
@@ -658,30 +664,42 @@ impl Poller {
         self.full = count == self.events.len();
         let mut woke = false;
         for event in 0..count {
-            let (data, events) = decode(self.events[event]);
-            #[cfg(target_os = "macos")]
-            if data == RETRY {
-                self.retried();
-                continue;
-            }
-            if data == WAKE {
-                woke = true;
-            } else if data & ONE_SHOT != 0 {
-                self.fired(u32::try_from(data & !ONE_SHOT).unwrap_or(u32::MAX), events);
-            } else {
-                let token = Token::of(data);
-                let Some(readiness) = self.readiness_of(token) else {
-                    continue;
-                };
-                for (direction, mask) in [(READ, READABLE), (WRITE, WRITABLE)] {
-                    if events & mask != 0 {
-                        self.readiness[readiness].ready[direction] = true;
-                        self.run(readiness, direction);
-                    }
-                }
+            for (data, events) in self
+                .one_shots
+                .decode(&self.selector, self.events[event])
+                .into_iter()
+                .flatten()
+            {
+                woke |= self.happened(data, events);
             }
         }
         Ok(woke)
+    }
+
+    /// Runs the entries that `events` of the registration of `data` make ready. Gives whether it
+    /// is the wake.
+    fn happened(&mut self, data: u64, events: u32) -> bool {
+        #[cfg(target_os = "macos")]
+        if data == RETRY {
+            self.retried();
+            return false;
+        }
+        if data == WAKE {
+            return true;
+        }
+        if data & ONE_SHOT != 0 {
+            self.fired(u32::try_from(data & !ONE_SHOT).unwrap_or(u32::MAX), events);
+            return false;
+        }
+        if let Some(readiness) = self.readiness_of(Token::of(data)) {
+            for (direction, mask) in [(READ, READABLE), (WRITE, WRITABLE)] {
+                if events & mask != 0 {
+                    self.readiness[readiness].ready[direction] = true;
+                    self.run(readiness, direction);
+                }
+            }
+        }
+        false
     }
 
     /// The one-shot registration of the entry of `index` gave `events`.

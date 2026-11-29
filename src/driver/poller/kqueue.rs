@@ -139,8 +139,37 @@ impl Selector {
     }
 }
 
+/// The one-shot registrations of the entries of descriptors that are no resource. Each filter of
+/// kqueue has its own, so a receive and a send that wait on one descriptor at one time each have
+/// one, and this type only gives each call to the selector.
+#[derive(Debug)]
+pub(super) struct OneShots;
+
+impl OneShots {
+    /// The one-shot registrations of a poller, which need no memory of their own.
+    #[expect(clippy::unnecessary_wraps, reason = "the epoll form refuses when the allocator does")]
+    pub(super) const fn new(_entries: u32) -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    /// Waits one time for `events` of `fd`, with `data` ([`Selector::arm`]).
+    pub(super) fn arm(&mut self, selector: &Selector, fd: RawFd, events: u32, data: u64) -> io::Result<()> {
+        selector.arm(fd, events, data)
+    }
+
+    /// Ends the one-shot registration of `fd` for `events` ([`Selector::disarm`]).
+    pub(super) fn disarm(&mut self, selector: &Selector, fd: RawFd, events: u32) {
+        selector.disarm(fd, events);
+    }
+
+    /// The data and the events of `event`, the one wait that it ends.
+    pub(super) fn decode(&mut self, _selector: &Selector, event: Event) -> [Option<(u64, u32)>; 2] {
+        [Some(decode(event)), None]
+    }
+}
+
 /// The data of the registration of `event`, and its events as `poll` bits.
-pub(super) fn decode(event: Event) -> (u64, u32) {
+fn decode(event: Event) -> (u64, u32) {
     let events = match event.filter {
         EVFILT_READ => POLLIN,
         EVFILT_WRITE => POLLOUT,

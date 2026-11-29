@@ -29,8 +29,8 @@ use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::capacity::Budget;
 use crate::channel::oneshot;
 use crate::driver::{
-    ChildOptions, Close, Config, Datagram, End, Escalation, OpenOptions, Reason, SendCount, SendLimits, Shot, Signal,
-    Stale, SyncMode, TcpOptions, UdpOptions, WriteFailed, WriteMode,
+    Backend, ChildOptions, Close, Config, Datagram, End, Escalation, OpenOptions, Reason, SendCount, SendLimits, Shot,
+    Signal, Stale, SyncMode, TcpOptions, UdpOptions, WriteFailed, WriteMode,
 };
 use crate::runtime::{GroupError, ReceiveBuffers, Runtime, WorkerId};
 use crate::task;
@@ -59,9 +59,11 @@ async fn pair() -> (TcpListener, TcpStream, TcpStream) {
 
 /// A local stream gives the addresses that an independent peer sees from its end: a stream that a
 /// wildcard listener accepted, the same stream after a worker adopts it, and a connected stream.
-#[test]
-fn a_local_stream_gives_the_addresses_that_its_peer_sees() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_local_stream_gives_the_addresses_that_its_peer_sees(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let wildcard = "0.0.0.0:0".parse().unwrap();
@@ -95,9 +97,11 @@ fn a_local_stream_gives_the_addresses_that_its_peer_sees() {
 
 /// The drop of a local stream with `Close::Reset` resets the connection, as its close does: the
 /// peer reads a reset, not the end of the stream.
-#[test]
-fn the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection() {
-    let runtime = Runtime::builder().build().unwrap();
+fn the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     let mut peer = runtime
         .block_on(async {
             let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
@@ -127,11 +131,14 @@ fn the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection() {
 /// R418 on the local surface: with 4 receive buffers, 4 streams hold each buffer, a fifth stream
 /// with data waits with no `ENOBUFS`, and the drop of one held buffer on another thread gives the
 /// fifth receive its data.
-#[test]
-fn a_local_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns() {
+fn a_local_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
     let slot = core::alloc::Layout::from_size_align(64, 64).unwrap();
     let buffers = ReceiveBuffers::new(core::num::NonZeroU32::new(4).unwrap(), slot);
-    let runtime = Runtime::builder().receive_buffers(Some(buffers)).build().unwrap();
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .receive_buffers(Some(buffers))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let mut holders = Vec::new();
@@ -178,15 +185,17 @@ fn a_local_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns() {
 /// regions while its queue has room, and the kernel takes only a prefix. Then the task makes no
 /// call on the stream while the peer reads again: the peer reads each admitted byte once and in
 /// order, and the accepted prefix is the admitted length.
-#[test]
-fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call() {
+fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backend) {
     const SIZE: usize = 4 << 20;
     let numbered = |start: usize, len: usize| -> Vec<u8> {
         (start..start + len)
             .map(|position| u8::try_from(position % 251).unwrap())
             .collect()
     };
-    let runtime = Runtime::builder().build().unwrap();
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let listener = std::net::TcpListener::bind(loopback()).unwrap();
@@ -245,9 +254,11 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call() {
 
 /// The local TCP types run each operation on the driver of their owner, with no driver argument:
 /// a send and a receive on a stream, both at one time on its halves, a half-close, and each close.
-#[test]
-fn bytes_cross_local_tcp_streams_and_their_halves() {
-    let runtime = Runtime::builder().build().unwrap();
+fn bytes_cross_local_tcp_streams_and_their_halves(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let (listener, mut server, mut client) = pair().await;
@@ -280,10 +291,12 @@ fn bytes_cross_local_tcp_streams_and_their_halves() {
 /// A local stream receives into the provided buffers of the driver of its owner, with one
 /// submission for each receive and with the multishot receive of its stream, and the bytes come
 /// in order. A runtime with no provided buffers refuses the receive with `Reason::Buffers`.
-#[test]
-fn a_local_stream_receives_into_the_provided_buffers_of_its_owner() {
+fn a_local_stream_receives_into_the_provided_buffers_of_its_owner(backend: Backend) {
     for shot in [Shot::Single, Shot::Multi] {
-        let runtime = Runtime::builder().driver(Config::new().receives(shot)).build().unwrap();
+        let runtime = Runtime::builder()
+            .driver(Config::new().backend(backend).receives(shot))
+            .build()
+            .unwrap();
         runtime
             .block_on(async {
                 let (_listener, mut server, mut client) = pair().await;
@@ -297,7 +310,11 @@ fn a_local_stream_receives_into_the_provided_buffers_of_its_owner() {
             })
             .unwrap();
     }
-    let runtime = Runtime::builder().receive_buffers(None).build().unwrap();
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .receive_buffers(None)
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let (_listener, mut server, _client) = pair().await;
@@ -311,9 +328,11 @@ fn a_local_stream_receives_into_the_provided_buffers_of_its_owner() {
 /// root only would leave the task pending, and the join would never end. A selected receive with
 /// the multishot receive of its stream keeps its waiter in the record of the stream, with the
 /// same rule.
-#[test]
-fn a_receive_that_another_task_awaits_wakes_that_task() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_receive_that_another_task_awaits_wakes_that_task(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let (_listener, server, mut client) = pair().await;
@@ -352,9 +371,11 @@ fn a_receive_that_another_task_awaits_wakes_that_task() {
 /// A selected receive of a local stream that drops while it waits loses no byte, and a cancel ends
 /// the wait of a receive that has no bytes with `ECANCELED`. The next receives get the later bytes
 /// in order.
-#[test]
-fn a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let (_listener, mut server, mut client) = pair().await;
@@ -381,9 +402,11 @@ fn a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte() {
 
 /// The local UDP socket sends and receives whole datagrams with their source, also both at one
 /// time on its halves, and closes.
-#[test]
-fn datagrams_cross_local_udp_sockets_and_their_halves() {
-    let runtime = Runtime::builder().build().unwrap();
+fn datagrams_cross_local_udp_sockets_and_their_halves(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let mut first = UdpSocket::bind(loopback(), UdpOptions::default())
@@ -447,11 +470,13 @@ async fn until_window_closes(peer: &std::net::TcpStream) {
 /// send that waits in the kernel. A send waits there when the send buffer is full and the receive
 /// window of the peer is closed, so each send before it took only what fit. The future of the close
 /// ends after the terminal events, and its report gives the count of the dropped send: 0.
-#[test]
-fn a_close_cancels_a_dropped_send_to_a_peer_that_never_reads_and_ends() {
+fn a_close_cancels_a_dropped_send_to_a_peer_that_never_reads_and_ends(backend: Backend) {
     /// The sends that can end before one waits: each one fills the room that the last one left.
     const FILLS: usize = 16;
-    let runtime = Runtime::builder().build().unwrap();
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     let sent = runtime
         .block_on(async {
             let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
@@ -509,9 +534,11 @@ fn drain(mut peer: std::net::TcpStream, until: usize) -> thread::JoinHandle<(usi
 /// A cancel of a local send that waits in the kernel ends it with `ECANCELED` and sends no byte of
 /// it, and the stream sends on. A send that drops while it waits runs on, and the next send follows
 /// it: the peer reads the bytes of both, in order.
-#[test]
-fn a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
@@ -555,9 +582,11 @@ fn a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream() {
 /// A send of each byte of a local stream sends a lease that is larger than the buffers of the
 /// socket in as many sends of the kernel as it takes. A send of each byte whose future drops at once
 /// runs on, and the next send follows it: the peer reads each byte in order.
-#[test]
-fn a_local_send_of_each_byte_sends_each_byte_also_after_its_drop() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_local_send_of_each_byte_sends_each_byte_also_after_its_drop(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
@@ -584,9 +613,11 @@ fn a_local_send_of_each_byte_sends_each_byte_also_after_its_drop() {
 /// send gives the count of the bytes that went, and the peer reads exactly those bytes after the
 /// bytes of the sends before it. The count has no byte of a dropped send before a send whose result
 /// the task took.
-#[test]
-fn a_dropped_partial_local_send_fails_the_write_direction_with_its_count() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_dropped_partial_local_send_fails_the_write_direction_with_its_count(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
@@ -617,9 +648,11 @@ fn a_dropped_partial_local_send_fails_the_write_direction_with_its_count() {
 /// on the thread with `Reason::NoDriver`, and in the next `block_on`, whose driver has its own
 /// stream in the same slot, with `Reason::Resource`. An option read with no owner gives an error
 /// of the kind `NotFound`, which allocates nothing.
-#[test]
-fn a_stream_after_its_block_on_refuses_and_gives_its_buffer_back() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_stream_after_its_block_on_refuses_and_gives_its_buffer_back(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     let (_listener, mut stream, _client) = runtime.block_on(pair()).unwrap();
 
     let given = buffer();
@@ -644,9 +677,11 @@ fn a_stream_after_its_block_on_refuses_and_gives_its_buffer_back() {
 /// A receive that a `block_on` started ends with `Ended` at a poll outside that owner, and does not
 /// wait: no turn of its driver comes there, so a wait would never end. A selected receive with the
 /// multishot receive of its stream and a send of a stream, which use its record, do the same.
-#[test]
-fn a_receive_polled_outside_its_owner_ends_and_does_not_wait() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_receive_polled_outside_its_owner_ends_and_does_not_wait(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     let (_listener, _client, mut receive, mut selected, mut send) = runtime
         .block_on(async {
             let (listener, server, client) = pair().await;
@@ -671,9 +706,11 @@ fn a_receive_polled_outside_its_owner_ends_and_does_not_wait() {
 
 /// A stream that drops while its owner runs closes, so its peer reads the end of the stream before
 /// `block_on` ends.
-#[test]
-fn a_dropped_stream_closes_while_its_owner_runs() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_dropped_stream_closes_while_its_owner_runs(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     let budget = Budget::new(NonZeroU64::new(1 << 16).unwrap());
     runtime
         .block_on(async {
@@ -703,9 +740,11 @@ fn a_dropped_stream_closes_while_its_owner_runs() {
 
 /// A listener that drops while each operation slot of its driver is in use closes at its drop, so a
 /// plain listener binds its address at once.
-#[test]
-fn a_listener_that_drops_while_each_operation_slot_is_in_use_closes_at_its_drop() {
-    let runtime = Runtime::builder().driver(Config::new().operations(1)).build().unwrap();
+fn a_listener_that_drops_while_each_operation_slot_is_in_use_closes_at_its_drop(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend).operations(1))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let listener = TcpListener::bind(loopback(), TcpOptions::default())
@@ -755,9 +794,11 @@ impl Drop for DropsKept {
 /// A listener that drops in a destructor that a turn of its driver runs closes in a later turn, so
 /// a plain listener then binds its address. The driver drops the lease of a send whose future
 /// dropped at the end of the send, and the drop of the lease drops the listener.
-#[test]
-fn a_listener_that_drops_in_a_turn_of_its_driver_closes_in_a_later_turn() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_listener_that_drops_in_a_turn_of_its_driver_closes_in_a_later_turn(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let listener = TcpListener::bind(loopback(), TcpOptions::default())
@@ -790,13 +831,15 @@ thread_local! {
 
 /// A socket that a thread-local value keeps after its `block_on` drops at the exit of the thread,
 /// after the destructor of the owner of the thread, and the process does not abort.
-#[test]
-fn a_socket_that_a_thread_local_value_keeps_drops_at_the_exit_of_the_thread() {
-    thread::spawn(|| {
+fn a_socket_that_a_thread_local_value_keeps_drops_at_the_exit_of_the_thread(backend: Backend) {
+    thread::spawn(move || {
         // The first use registers the destructor of the cache before the destructor of the owner,
         // so the destructor of the owner runs first at the exit of the thread.
         CACHED.with(|_| ());
-        let runtime = Runtime::builder().build().unwrap();
+        let runtime = Runtime::builder()
+            .driver(Config::new().backend(backend))
+            .build()
+            .unwrap();
         let socket = runtime
             .block_on(async {
                 UdpSocket::bind(loopback(), UdpOptions::default())
@@ -843,9 +886,12 @@ fn assert_distinct(threads: &[ThreadId]) {
 /// accepts a connection on its own worker thread. Each member accepts one connection, closes its
 /// listener, and then reports its thread, so the kernel gives the next connection to another
 /// member.
-#[test]
-fn a_tcp_group_of_four_workers_accepts_connections_on_each_worker() {
-    let runtime = Runtime::builder().local_workers(4).build().unwrap();
+fn a_tcp_group_of_four_workers_accepts_connections_on_each_worker(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .local_workers(4)
+        .build()
+        .unwrap();
     let mut handle = runtime.handle().unwrap();
     let (report, reports) = mpsc::channel();
     let serve = move |_worker, mut listener: TcpListener| {
@@ -869,9 +915,12 @@ fn a_tcp_group_of_four_workers_accepts_connections_on_each_worker() {
 /// A group of four workers binds one UDP socket on each worker at one port, and each socket
 /// receives a datagram on its own worker thread. Each member receives one datagram, closes its
 /// socket, and then reports its thread, so the kernel gives the next datagram to another member.
-#[test]
-fn a_udp_group_of_four_workers_receives_datagrams_on_each_worker() {
-    let runtime = Runtime::builder().local_workers(4).build().unwrap();
+fn a_udp_group_of_four_workers_receives_datagrams_on_each_worker(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .local_workers(4)
+        .build()
+        .unwrap();
     let mut handle = runtime.handle().unwrap();
     let (report, reports) = mpsc::channel();
     let serve = move |_worker, mut socket: UdpSocket| {
@@ -897,12 +946,12 @@ fn a_udp_group_of_four_workers_receives_datagrams_on_each_worker() {
 /// A group start that the budget or the allocator refuses gives a typed refusal: the budget pays
 /// for the list of the members before each channel, and each allocation of the start on this
 /// thread can fail with no abort.
-#[test]
-fn a_group_start_that_the_budget_or_the_allocator_refuses_gives_a_typed_refusal() {
+fn a_group_start_that_the_budget_or_the_allocator_refuses_gives_a_typed_refusal(backend: Backend) {
     use crate::table::tests::allocations::each_refusal;
 
     let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
     let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
         .local_workers(2)
         .budget(budget.clone())
         .build()
@@ -950,14 +999,13 @@ fn a_group_start_that_the_budget_or_the_allocator_refuses_gives_a_typed_refusal(
 /// thread from the bind of the member until a release `HOLD` later, so the close of that listener
 /// comes after the release. Each driver has one resource slot, so a bind on worker 0 after the
 /// error gets that slot at once.
-#[test]
-fn a_group_that_worker_1_refuses_fails_only_after_the_listener_of_worker_0_closed() {
+fn a_group_that_worker_1_refuses_fails_only_after_the_listener_of_worker_0_closed(backend: Backend) {
     const HOLD: Duration = Duration::from_millis(300);
     let address = std::net::TcpListener::bind(loopback()).unwrap().local_addr().unwrap();
     let runtime = Runtime::builder()
         .local_workers(2)
         .task_slots(2)
-        .driver(Config::new().resources(1))
+        .driver(Config::new().backend(backend).resources(1))
         .build()
         .unwrap();
     let mut handle = runtime.handle().unwrap();
@@ -1040,10 +1088,12 @@ impl Drop for Scratch {
 /// A file and a directory run each operation on the driver of their owner, with no driver
 /// argument: a write, a read, the length, a sync, a rename, a directory sync, an unlink, and each
 /// close.
-#[test]
-fn a_file_and_a_directory_run_their_operations_with_no_driver_argument() {
+fn a_file_and_a_directory_run_their_operations_with_no_driver_argument(backend: Backend) {
     let scratch = Scratch::new("file");
-    let runtime = Runtime::builder().build().unwrap();
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let path = scratch.join("data");
@@ -1074,12 +1124,14 @@ fn a_file_and_a_directory_run_their_operations_with_no_driver_argument() {
 
 /// A write whose future dropped runs to its end, and the close of its file returns only after it:
 /// the file then holds each byte of the write.
-#[test]
-fn the_close_of_a_file_returns_after_its_dropped_write_ends() {
+fn the_close_of_a_file_returns_after_its_dropped_write_ends(backend: Backend) {
     const LEN: usize = 4 << 20;
     let scratch = Scratch::new("dropped");
     let path = scratch.join("data");
-    let runtime = Runtime::builder().build().unwrap();
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let options = OpenOptions::new().write(true).create(true);
@@ -1097,11 +1149,13 @@ fn the_close_of_a_file_returns_after_its_dropped_write_ends() {
 /// An IPC listener and its streams run each operation with no driver argument, and the peer has
 /// the user of the socket file. The close of a stream cancels a receive that waits in the kernel
 /// and returns after its terminal event: the receive is forgotten, so only the close can end it.
-#[test]
 #[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
-fn an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive() {
+fn an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive(backend: Backend) {
     let scratch = Scratch::short("ipc");
-    let runtime = Runtime::builder().build().unwrap();
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let path = scratch.join("socket");
@@ -1125,9 +1179,11 @@ fn an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive() {
 
 /// Pipe ends that a task adopts run their operations with no driver argument, and the close of the
 /// write end is the end of the stream for the read end.
-#[test]
-fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let (read, write) = std::io::pipe().unwrap();
@@ -1147,9 +1203,12 @@ fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader() {
 /// On a worker, a child spawns on the blocking service of the runtime with no driver argument, its
 /// piped output arrives, and its status comes. A child with the kill policy dies at its close, and
 /// the driver reaps it, so its process entry goes.
-#[test]
-fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at_its_close() {
-    let runtime = Runtime::builder().local_workers(1).build().unwrap();
+fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at_its_close(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .local_workers(1)
+        .build()
+        .unwrap();
     let mut handle = runtime.handle().unwrap();
     let task = handle
         .spawn_on(WorkerId::new(0), || async {
@@ -1202,10 +1261,12 @@ unsafe extern "C" {
 
 /// A signal stream of a task registers on the driver of its owner, and a raised signal reaches
 /// it. `SIGWINCH` ends no process by default.
-#[test]
 #[expect(unsafe_code, reason = "raise names no memory")]
-fn a_signal_stream_of_a_task_reports_a_raised_signal() {
-    let runtime = Runtime::builder().build().unwrap();
+fn a_signal_stream_of_a_task_reports_a_raised_signal(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     runtime
         .block_on(async {
             let mut stream = signal(Signal::WINDOW_CHANGE, Escalation::Never).unwrap();
@@ -1218,9 +1279,12 @@ fn a_signal_stream_of_a_task_reports_a_raised_signal() {
 
 /// A runtime with no blocking service refuses a spawn with `Reason::Blocking` and gives the command
 /// back. The service of a runtime runs a job of the caller.
-#[test]
-fn a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job() {
-    let runtime = Runtime::builder().blocking(None).build().unwrap();
+fn a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .blocking(None)
+        .build()
+        .unwrap();
     assert!(runtime.handle().unwrap().blocking().is_none());
     runtime
         .block_on(async {
@@ -1230,8 +1294,66 @@ fn a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job
         })
         .unwrap();
 
-    let runtime = Runtime::builder().build().unwrap();
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
     let handle = runtime.handle().unwrap();
     let mut waiter = handle.blocking().unwrap().submit(|| 6 * 7).unwrap();
     assert_eq!(waiter.wait_blocking().unwrap(), 42);
+}
+
+/// Each case runs on each backend of a local worker on Linux: `io_uring::<case>` and `epoll::<case>`.
+macro_rules! backends {
+    ($($case:ident),* $(,)?) => {
+        mod io_uring {
+            $(
+                #[test]
+                fn $case() {
+                    super::$case(super::Backend::IoUring);
+                }
+            )*
+        }
+        mod epoll {
+            $(
+                #[test]
+                fn $case() {
+                    super::$case(super::Backend::Epoll);
+                }
+            )*
+        }
+    };
+}
+
+backends! {
+    a_local_stream_gives_the_addresses_that_its_peer_sees,
+    the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection,
+    a_local_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
+    a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call,
+    bytes_cross_local_tcp_streams_and_their_halves,
+    a_local_stream_receives_into_the_provided_buffers_of_its_owner,
+    a_receive_that_another_task_awaits_wakes_that_task,
+    a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte,
+    datagrams_cross_local_udp_sockets_and_their_halves,
+    a_close_cancels_a_dropped_send_to_a_peer_that_never_reads_and_ends,
+    a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream,
+    a_local_send_of_each_byte_sends_each_byte_also_after_its_drop,
+    a_dropped_partial_local_send_fails_the_write_direction_with_its_count,
+    a_stream_after_its_block_on_refuses_and_gives_its_buffer_back,
+    a_receive_polled_outside_its_owner_ends_and_does_not_wait,
+    a_dropped_stream_closes_while_its_owner_runs,
+    a_listener_that_drops_while_each_operation_slot_is_in_use_closes_at_its_drop,
+    a_listener_that_drops_in_a_turn_of_its_driver_closes_in_a_later_turn,
+    a_socket_that_a_thread_local_value_keeps_drops_at_the_exit_of_the_thread,
+    a_tcp_group_of_four_workers_accepts_connections_on_each_worker,
+    a_udp_group_of_four_workers_receives_datagrams_on_each_worker,
+    a_group_start_that_the_budget_or_the_allocator_refuses_gives_a_typed_refusal,
+    a_group_that_worker_1_refuses_fails_only_after_the_listener_of_worker_0_closed,
+    a_file_and_a_directory_run_their_operations_with_no_driver_argument,
+    the_close_of_a_file_returns_after_its_dropped_write_ends,
+    an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive,
+    a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader,
+    a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at_its_close,
+    a_signal_stream_of_a_task_reports_a_raised_signal,
+    a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job,
 }

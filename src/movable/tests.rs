@@ -31,9 +31,9 @@ fn buffer(capacity: usize) -> Backing {
     Backing::from(Vec::with_capacity(capacity))
 }
 
-/// A runtime with two movable workers. Each one runs on io_uring, which the movable types need.
-fn runtime() -> Runtime {
-    let driver = Config::new().backend(Backend::IoUring);
+/// A runtime with two movable workers, each on `backend`.
+fn runtime(backend: Backend) -> Runtime {
+    let driver = Config::new().backend(backend);
     Runtime::builder().movable_workers(2).driver(driver).build().unwrap()
 }
 
@@ -141,9 +141,8 @@ async fn elsewhere<F: Future + Unpin>(home: ThreadId, mut future: F) -> (F::Outp
 /// R402: the home of an operation is the worker that started it. The task goes to the other
 /// worker while its receive runs. The home has no task then, and it still completes the receive.
 /// The task takes the result on the other worker.
-#[test]
-fn a_task_that_another_worker_takes_during_its_receive_gets_the_bytes_on_that_worker() {
-    let runtime = runtime();
+fn a_task_that_another_worker_takes_during_its_receive_gets_the_bytes_on_that_worker(backend: Backend) {
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let (waits, waiting) = mpsc::channel();
     let task = runtime
@@ -176,9 +175,8 @@ fn a_task_that_another_worker_takes_during_its_receive_gets_the_bytes_on_that_wo
 
 /// A movable stream gives the addresses that an independent peer sees from its end: a stream
 /// that a wildcard listener accepted, and a connected stream.
-#[test]
-fn a_movable_stream_gives_the_addresses_that_its_peer_sees() {
-    let runtime = runtime();
+fn a_movable_stream_gives_the_addresses_that_its_peer_sees(backend: Backend) {
+    let runtime = runtime(backend);
     let task = runtime
         .handle()
         .unwrap()
@@ -217,9 +215,8 @@ fn a_movable_stream_gives_the_addresses_that_its_peer_sees() {
 
 /// The drop of a movable stream with `Close::Reset` resets the connection: the peer reads a reset,
 /// not the end of the stream.
-#[test]
-fn the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection() {
-    let runtime = runtime();
+fn the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection(backend: Backend) {
+    let runtime = runtime(backend);
     let task = runtime
         .handle()
         .unwrap()
@@ -250,14 +247,13 @@ fn the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection() {
 /// R418 on the movable surface: with one worker of 4 receive buffers, 4 streams hold each buffer,
 /// a fifth stream with data waits with no `ENOBUFS`, and the drop of one held buffer on another
 /// thread gives the fifth receive its data.
-#[test]
-fn a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns() {
+fn a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
     let slot = core::alloc::Layout::from_size_align(64, 64).unwrap();
     let buffers = crate::runtime::ReceiveBuffers::new(core::num::NonZeroU32::new(4).unwrap(), slot);
     let runtime = Runtime::builder()
         .movable_workers(1)
         .receive_buffers(Some(buffers))
-        .driver(Config::new().backend(Backend::IoUring))
+        .driver(Config::new().backend(backend))
         .build()
         .unwrap();
     let task = runtime
@@ -312,8 +308,7 @@ fn a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns()
 /// worker took the task. The kernel takes only a prefix. Then the task makes no call on the stream
 /// while the peer reads again: the peer reads each admitted byte once and in order, the accepted
 /// prefix is the admitted length, and an ordinary send waits for no queue byte.
-#[test]
-fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves() {
+fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves(backend: Backend) {
     const SIZE: usize = 4 << 20;
     let numbered = |start: usize, len: usize| -> Vec<u8> {
         (start..start + len)
@@ -321,7 +316,7 @@ fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves() {
             .collect()
     };
     let total = 4 * SIZE;
-    let runtime = runtime();
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let (read, reading) = mpsc::channel::<()>();
     let task = runtime
@@ -377,12 +372,11 @@ fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves() {
 
 /// The close of a movable stream whose send queue holds regions that the peer never reads cancels
 /// the drain at its home, ends with no wait for the peer, and gives back each region once.
-#[test]
-fn a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once() {
+fn a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once(backend: Backend) {
     const AHEAD: usize = 16 << 20;
     let log = crate::driver::tests::Log::default();
     let regions = log.clone();
-    let runtime = runtime();
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let task = runtime
         .handle()
@@ -430,9 +424,8 @@ async fn next_wake_soon() {
 /// that waits, and that one takes the task. The task leaves its worker eight times, with one wake
 /// each time. A pool that counts a worker parked while it runs a local task gives a part of these
 /// wakes to the blocked worker, and the task then stays in its list.
-#[test]
-fn a_wake_from_no_worker_goes_to_the_worker_that_waits_and_not_to_one_that_runs_a_local_task() {
-    let runtime = runtime();
+fn a_wake_from_no_worker_goes_to_the_worker_that_waits_and_not_to_one_that_runs_a_local_task(backend: Backend) {
+    let runtime = runtime(backend);
     let task = runtime
         .handle()
         .unwrap()
@@ -450,9 +443,8 @@ fn a_wake_from_no_worker_goes_to_the_worker_that_waits_and_not_to_one_that_runs_
 
 /// R402: a cancel on another worker reaches the home of the operation, which ends it. The peer
 /// sends nothing, so only the cancel ends the receive.
-#[test]
-fn a_cancel_on_another_worker_ends_the_receive_at_its_home() {
-    let runtime = runtime();
+fn a_cancel_on_another_worker_ends_the_receive_at_its_home(backend: Backend) {
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let task = runtime
         .handle()
@@ -481,10 +473,9 @@ fn a_cancel_on_another_worker_ends_the_receive_at_its_home() {
 /// R402: a close on another worker cancels the receive at its home, ends after it, and closes the
 /// socket, so the peer reads the end of the stream. The receive has no future: the stream keeps
 /// it.
-#[test]
 #[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
-fn a_close_on_another_worker_ends_the_receive_at_its_home_and_closes_the_socket() {
-    let runtime = runtime();
+fn a_close_on_another_worker_ends_the_receive_at_its_home_and_closes_the_socket(backend: Backend) {
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let task = runtime
         .handle()
@@ -511,9 +502,8 @@ fn a_close_on_another_worker_ends_the_receive_at_its_home_and_closes_the_socket(
 /// starts on the other worker and takes it over: it has the identity of the first receive, so the
 /// two calls submit one receive. It gives the bytes that the peer sends after the drop. A cancel
 /// at the drop would end the receive before the bytes come.
-#[test]
-fn a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_future() {
-    let runtime = runtime();
+fn a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_future(backend: Backend) {
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let (waits, waiting) = mpsc::channel();
     let task = runtime
@@ -552,9 +542,8 @@ fn a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_futu
 /// The bytes that a dropped receive took stay with the stream. The next receives start on the
 /// other worker, whose driver takes the bytes from the home of the dropped receive: they come in
 /// order, and none is lost.
-#[test]
-fn the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_order() {
-    let runtime = runtime();
+fn the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_order(backend: Backend) {
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let (waits, waiting) = mpsc::channel();
     let task = runtime
@@ -588,9 +577,8 @@ fn the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_o
 /// A dropped send runs on at its home. A send that starts on the other worker waits for it, so
 /// the bytes of the stream keep their order when the two sends have different homes. The home of
 /// the first send is blocked, so that send is not in the kernel when the second one starts.
-#[test]
-fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction() {
-    let runtime = runtime();
+fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backend: Backend) {
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let (blocks, blocking) = mpsc::channel();
     let task = runtime
@@ -627,10 +615,9 @@ fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction() {
 /// once, also while the home of the earlier receive is blocked, and so does the drop of its
 /// future. Each one gives the earlier receive back, so the next receive still waits for it and
 /// then gets each byte.
-#[test]
 #[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
-fn a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_one() {
-    let runtime = runtime();
+fn a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_one(backend: Backend) {
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let (waits, waiting) = mpsc::channel();
     let task = runtime
@@ -662,9 +649,8 @@ fn a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_o
 /// A close takes the dropped sends of both workers. The second send waits for the first one, so
 /// the close ends it before its start. The first send ran, and the close cancelled it, so the
 /// close reports its bytes: the caller cannot know its framing. The peer reads only those bytes.
-#[test]
-fn a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers() {
-    let runtime = runtime();
+fn a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers(backend: Backend) {
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let task = runtime
         .handle()
@@ -689,10 +675,9 @@ fn a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_work
 /// The completions of one turn of a driver make several tasks ready at one worker. That worker
 /// wakes the other one, which takes a part of them. Each receive has its home at one worker,
 /// because the other one is blocked while they start.
-#[test]
-fn the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_ready() {
+fn the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_ready(backend: Backend) {
     const TASKS: usize = 8;
-    let runtime = runtime();
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let (waits, waiting) = mpsc::channel();
     let pollers = Arc::new(Mutex::new(Vec::new()));
@@ -754,9 +739,8 @@ fn the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_rea
 /// A shutdown cancels a movable task, whose stream drops with a receive that runs. The home of the
 /// receive ends it before the worker exits, and the socket closes then, so the peer reads the end
 /// of the stream.
-#[test]
-fn a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket() {
-    let runtime = runtime();
+fn a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket(backend: Backend) {
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let (waits, waiting) = mpsc::channel();
     let task = runtime
@@ -782,28 +766,11 @@ fn a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket
     );
 }
 
-/// Only io_uring runs the operations of a movable resource. A driver on epoll refuses each call,
-/// so no operation waits there with no progress.
-#[test]
-fn a_worker_on_epoll_refuses_each_movable_call() {
-    let driver = Config::new().backend(Backend::Epoll);
-    let runtime = Runtime::builder().driver(driver).build().unwrap();
-    runtime
-        .block_on(async {
-            let bind = TcpListener::bind(loopback(), TcpOptions::default()).unwrap_err();
-            assert_eq!(bind.reason(), Reason::Unsupported);
-            let connect = TcpStream::connect(loopback(), TcpOptions::default()).unwrap_err();
-            assert_eq!(connect.reason(), Reason::Unsupported);
-        })
-        .unwrap();
-}
-
 /// The halves of a movable stream run a receive and a send at one time. A vectored send gives its
 /// regions in order, a receive into a selected buffer takes a buffer of the driver of its worker,
 /// and a half-close ends the stream of the peer while the receives go on.
-#[test]
-fn the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_peer_stream() {
-    let runtime = runtime();
+fn the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_peer_stream(backend: Backend) {
+    let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
     let server = runtime
         .handle()
@@ -834,15 +801,88 @@ fn the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_pee
     assert_matches!(server.join_blocking(), Outcome::Completed(bytes) if bytes == b"after");
 }
 
+/// A receive and a send of one stream wait at one home at one time, and each one ends when its
+/// direction is ready: the receive at the byte of the peer, while the send still waits, and the
+/// send when the peer reads. On epoll, both wait in the one registration of the socket in the
+/// poller of their home, so a registration that kept only the later wait would leave the receive
+/// waiting. The runtime has one worker, so both operations have one home. The peer reads nothing,
+/// so the sends fill the socket buffers until one send makes no progress for 200 ms, as in the
+/// `fill` of the driver tests.
+fn a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends(backend: Backend) {
+    const REGION: usize = 4 << 20;
+    // More bytes than the buffers of a loopback connection hold.
+    const REGIONS_MAX: usize = 64;
+    let runtime = Runtime::builder()
+        .movable_workers(1)
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
+    let (address, addressed) = mpsc::channel();
+    let (waits, waiting) = mpsc::channel();
+    let (receives, received) = mpsc::channel();
+    let server = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let clock = crate::clock::NativeClock::new(crate::time::Suspend::Pauses).unwrap();
+            let (_listener, mut stream) = accepted(address).await;
+            let (mut read, mut write) = stream.split();
+            let mut receive = read.recv(buffer(1)).unwrap();
+            assert!(poll_once(&mut receive).await.is_pending());
+            let mut sent = 0;
+            let send = 'fill: {
+                for _ in 0..REGIONS_MAX {
+                    let mut send = write.send(Lease::from(alloc::vec![7; REGION])).unwrap();
+                    let later = clock.now().checked_add(Duration::from_millis(200)).unwrap();
+                    let mut timer = task::timer(crate::time::Deadline::at(later)).unwrap();
+                    let ended = poll_fn(|cx| match Pin::new(&mut send).poll(cx) {
+                        Poll::Ready(output) => Poll::Ready(Some(output)),
+                        Poll::Pending => Pin::new(&mut timer).poll(cx).map(|_| None),
+                    })
+                    .await;
+                    match ended {
+                        Some(output) => sent += output.unwrap().0.unwrap(),
+                        None => break 'fill send,
+                    }
+                }
+                panic!("the socket took {REGIONS_MAX} sends of 4 MiB while its peer did not read");
+            };
+            waits.send(()).unwrap();
+            let (count, byte) = receive.await.unwrap();
+            assert_eq!((count.unwrap(), byte.bytes()), (1, &b"x"[..]));
+            receives.send(()).unwrap();
+            let (count, _lease) = send.await.unwrap();
+            sent + count.unwrap()
+        })
+        .unwrap();
+    let mut client = client(&addressed);
+    waiting.recv().unwrap();
+    client.write_all(b"x").unwrap();
+    received
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the receive ends while the send waits");
+    let mut read = 0;
+    let mut chunk = alloc::vec![0; 1 << 16];
+    loop {
+        match client.read(&mut chunk).unwrap() {
+            0 => break,
+            count => read += count,
+        }
+    }
+    let Outcome::Completed(sent) = server.join_blocking() else {
+        panic!("the server ended with no output");
+    };
+    assert_eq!(read, sent, "the peer reads each byte that went");
+}
+
 /// The socket of a movable stream charges the one budget of the runtime, on each worker: with the
 /// budget held, a connect gives `OutOfMemory` and closes its socket, and after the release the
 /// next connect works. A worker with a budget of its own would admit the connect.
-#[test]
-fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime() {
+fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend: Backend) {
     let budget = crate::capacity::Budget::new(core::num::NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
     let runtime = Runtime::builder()
         .movable_workers(2)
-        .driver(Config::new().backend(Backend::IoUring))
+        .driver(Config::new().backend(backend))
         .budget(budget.clone())
         .build()
         .unwrap();
@@ -903,4 +943,48 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime() {
     let refused = task.join_blocking();
     drop(drained);
     assert_matches!(refused, Outcome::Completed(Reason::Budget));
+}
+
+/// Each case runs on each backend of a movable worker: `io_uring::<case>` and `epoll::<case>`.
+macro_rules! backends {
+    ($($case:ident),* $(,)?) => {
+        mod io_uring {
+            $(
+                #[test]
+                fn $case() {
+                    super::$case(super::Backend::IoUring);
+                }
+            )*
+        }
+        mod epoll {
+            $(
+                #[test]
+                fn $case() {
+                    super::$case(super::Backend::Epoll);
+                }
+            )*
+        }
+    };
+}
+
+backends! {
+    a_task_that_another_worker_takes_during_its_receive_gets_the_bytes_on_that_worker,
+    a_movable_stream_gives_the_addresses_that_its_peer_sees,
+    the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection,
+    a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
+    a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves,
+    a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once,
+    a_wake_from_no_worker_goes_to_the_worker_that_waits_and_not_to_one_that_runs_a_local_task,
+    a_cancel_on_another_worker_ends_the_receive_at_its_home,
+    a_close_on_another_worker_ends_the_receive_at_its_home_and_closes_the_socket,
+    a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_future,
+    the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_order,
+    a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction,
+    a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_one,
+    a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers,
+    the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_ready,
+    a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket,
+    the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_peer_stream,
+    a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends,
+    the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime,
 }

@@ -1,9 +1,13 @@
 use alloc::vec::Vec;
 use core::assert_matches;
+#[cfg(target_os = "linux")]
+use core::time::Duration;
 use std::io;
 use std::io::{Read as _, Write as _};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd as _, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream;
 
 use super::super::tests::{drive, driver};
 use super::super::{Backend, Call, Config, Delivery, Driver, Error, OpenOptions, Reason, Route, TcpOptions};
@@ -179,4 +183,72 @@ fn a_command_that_the_file_system_lacks_gives_unsupported() {
     let kind = |errno| io::Error::from_raw_os_error(super::unsupported(errno)).kind();
     assert_eq!(kind(ENOTTY), io::ErrorKind::Unsupported);
     assert_eq!(kind(EPERM), io::ErrorKind::PermissionDenied);
+}
+
+/// The selector of a case, with room for the one-shot waits of `entries` entries. The first end of
+/// the pair is its wake, which no case writes.
+#[cfg(target_os = "linux")]
+fn one_shots(entries: u32) -> (super::epoll::Selector, super::epoll::OneShots, [UnixStream; 2]) {
+    let (wake, writer) = UnixStream::pair().unwrap();
+    let selector = super::epoll::Selector::new(std::os::fd::AsFd::as_fd(&wake)).unwrap();
+    (selector, super::epoll::OneShots::new(entries).unwrap(), [wake, writer])
+}
+
+/// The data of each wait that ends in one wait of the selector, of at most 100 ms, in order.
+#[cfg(target_os = "linux")]
+fn ended(selector: &super::epoll::Selector, one_shots: &mut super::epoll::OneShots) -> Vec<u64> {
+    let mut events = alloc::vec![super::epoll::Event::default(); 8];
+    let count = selector.wait(&mut events, Some(Duration::from_millis(100))).unwrap();
+    let mut ended: Vec<u64> = events[..count]
+        .iter()
+        .flat_map(|&event| one_shots.decode(selector, event))
+        .flatten()
+        .map(|(data, _)| data)
+        .collect();
+    ended.sort_unstable();
+    ended
+}
+
+/// A send that waits on a socket beside a receive goes on waiting after the cancel of the receive,
+/// and it ends when the socket has room: here at once. A cancel that ended the one registration of
+/// the socket would leave the send waiting.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_wait_of_one_direction_ends_after_the_cancel_of_the_wait_of_the_other() {
+    let (selector, mut one_shots, _wake) = one_shots(4);
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let fd = socket.as_raw_fd();
+    one_shots.arm(&selector, fd, super::POLLIN, 1).unwrap();
+    one_shots.arm(&selector, fd, super::POLLOUT, 2).unwrap();
+    one_shots.disarm(&selector, fd, super::POLLIN);
+    assert_eq!(ended(&selector, &mut one_shots), [2]);
+}
+
+/// The waits of descriptors at one place of the table each end after the first of them left it.
+/// The table has room for 4 entries, so 8 places, and descriptors whose numbers differ by 8 share
+/// a place. A removal that only empties its place would end the probe of each later descriptor
+/// there, and their events would end no wait.
+#[test]
+#[cfg(target_os = "linux")]
+fn each_wait_of_descriptors_at_one_place_ends_after_the_first_of_them_left() {
+    let (selector, mut one_shots, _wake) = one_shots(4);
+    // Each pair takes the next two numbers, so each fourth pair has the residue of the first.
+    let pairs: Vec<_> = (0..12).map(|_| UnixStream::pair().unwrap()).collect();
+    let residue = pairs[0].0.as_raw_fd() % 8;
+    let sharing: Vec<_> = pairs
+        .iter()
+        .filter(|(socket, _)| socket.as_raw_fd() % 8 == residue)
+        .take(3)
+        .collect();
+    assert_eq!(sharing.len(), 3, "three descriptors share a place");
+    for (data, (socket, _)) in (10..).zip(&sharing) {
+        one_shots
+            .arm(&selector, socket.as_raw_fd(), super::POLLIN, data)
+            .unwrap();
+    }
+    one_shots.disarm(&selector, sharing[0].0.as_raw_fd(), super::POLLIN);
+    for (_, peer) in &sharing[1..] {
+        (&*peer).write_all(b"x").unwrap();
+    }
+    assert_eq!(ended(&selector, &mut one_shots), [11, 12]);
 }

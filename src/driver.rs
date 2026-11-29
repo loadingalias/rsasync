@@ -753,9 +753,7 @@ pub enum Reason {
     /// write end for a reader.
     #[cfg(unix)]
     Direction,
-    /// The operation does not apply to this resource, for example a half-close of a pipe. A call
-    /// of `rsasync::movable` also gives it when the driver of the thread runs on epoll: only
-    /// io_uring runs the operations of a movable resource.
+    /// The operation does not apply to this resource, for example a half-close of a pipe.
     Unsupported,
     /// The buffer, the length, or the offset of a direct-I/O operation does not have the
     /// [`Alignment`] of its file.
