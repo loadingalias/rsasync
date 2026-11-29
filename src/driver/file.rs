@@ -976,17 +976,18 @@ pub enum NvmePath {
     Other,
 }
 
-/// The waker of the jobs of the blocking service: it wakes the driver, also in a wait.
-struct JobWaker(super::WakeHandle);
+/// The waker of the driver: it wakes the driver, also in a wait, at the end of a job of the
+/// blocking service and at the return of a slot of the provided pool.
+struct DriverWaker(super::WakeHandle);
 
-/// The waker of the jobs of the driver whose shared state is `shared`. The driver makes it with
-/// its other state, so [`Driver::use_blocking`] allocates nothing.
-pub(super) fn job_waker(shared: &Arc<super::Shared>) -> Result<core::task::Waker, AllocError> {
-    let waker = alloc::sync::Arc::try_new(JobWaker(super::WakeHandle(Arc::clone(shared))))?;
+/// The waker of the driver whose shared state is `shared`. The driver makes it with its other
+/// state, so [`Driver::use_blocking`] and a wait for a slot of its pool allocate nothing.
+pub(super) fn driver_waker(shared: &Arc<super::Shared>) -> Result<core::task::Waker, AllocError> {
+    let waker = alloc::sync::Arc::try_new(DriverWaker(super::WakeHandle(Arc::clone(shared))))?;
     Ok(core::task::Waker::from(waker))
 }
 
-impl alloc::task::Wake for JobWaker {
+impl alloc::task::Wake for DriverWaker {
     fn wake(self: alloc::sync::Arc<Self>) {
         self.0.wake();
     }
@@ -1513,7 +1514,7 @@ impl Driver {
         if self.jobs.is_empty() {
             return;
         }
-        let waker = self.job_waker.clone();
+        let waker = self.waker.clone();
         let cx = Context::from_waker(&waker);
         let mut index = 0;
         while let Some(&id) = self.jobs.get(index) {
@@ -1828,11 +1829,9 @@ impl Driver {
         #[cfg(target_os = "windows")]
         let jobs = Some(self.queue.port());
         match (sqe, jobs) {
-            (Some(sqe), Some(jobs)) => jobs.add_job(
-                id.user_data(),
-                reservation.send(FileJob { sqe, _fd: fd }),
-                &self.job_waker,
-            ),
+            (Some(sqe), Some(jobs)) => {
+                jobs.add_job(id.user_data(), reservation.send(FileJob { sqe, _fd: fd }), &self.waker)
+            }
             _ => self.complete_now(id, -EINVAL),
         }
         Ok(self.completion(id, cancel_on_drop))
@@ -1898,7 +1897,7 @@ impl Driver {
                 #[cfg(target_os = "windows")]
                 let jobs = Some(self.queue.port());
                 if let (Start::Job(reservation, file_job), Some(jobs)) = (waiting.start, jobs) {
-                    jobs.add_job(waiting.id.user_data(), reservation.send(file_job), &self.job_waker);
+                    jobs.add_job(waiting.id.user_data(), reservation.send(file_job), &self.waker);
                 }
                 continue;
             }

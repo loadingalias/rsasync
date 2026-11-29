@@ -362,16 +362,20 @@ let receive = driver.recv_selected(&mut stream)?;
 let request = run(&mut driver, receive)???;
 ```
 
-If no slot is free when the kernel tries the receive, the receive ends with the error `ENOBUFS`
-(`io::Error::raw_os_error`). The data stays in the socket, so receive again after a slot comes
-back.
+If no slot is free when the kernel tries the receive, the receive waits until a slot comes back,
+also from another thread, and then receives. The data stays in the socket until then. The return of
+the slot wakes the driver, also in a wait, so the receive needs no new data and no call. Each
+receive that waits takes the next free slot in the order of their waits. A cancel and a close end
+the wait as they end each receive: the cancel gives `ECANCELED`, and the data stays in the socket for
+the next receive. The pool pays for this wake only while a receive waits.
 
 The kernel takes the slots of its ring in order. So the driver gives the kernel at most four turns
 of completions of free slots (four times `Config::completions_per_turn`), and at least 256, and
 keeps the other free slots. Each slot then comes back to the kernel while its memory is still in
-the cache. A pool of more than 256 slots can therefore give `ENOBUFS` while it has a free slot. The
-next turn gives the kernel more slots, and each `ENOBUFS` doubles the slots that the kernel gets,
-up to the whole pool. A pool of 256 slots or fewer is always in the ring.
+the cache. A pool of more than 256 slots can therefore find the ring empty while it has a free slot. The
+receive then waits only until the next turn gives the kernel more slots, and each empty ring
+doubles the slots that the kernel gets, up to the whole pool. A pool of 256 slots or fewer is
+always in the ring.
 
 ### One multishot receive for each stream
 
@@ -390,9 +394,8 @@ io_uring with `Config::receives(Shot::Single)`.
   its multishot receive, and the kernel keeps the later bytes in the socket. The slots that the
   kernel filled before the end still come. The next receive that finds no kept slot arms it
   again. So one slow stream holds only a few slots of the pool.
-- When the pool has no free slot, the multishot receive ends. A receive that waits arms it again.
-  It gets `ENOBUFS` only when that new receive fills no slot, as with one submission for each
-  receive.
+- When the pool has no free slot, the multishot receive ends. A receive that waits then waits for
+  a slot that comes back, and the driver arms the multishot receive again then.
 - `Driver::recv` into your buffer ends the multishot receive of its stream. It copies the kept
   slots first, counted in `Driver::copied()`, and then it receives into your buffer with no copy.
   The next `recv_selected` arms the multishot receive again.

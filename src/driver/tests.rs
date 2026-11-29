@@ -727,51 +727,6 @@ pub(in crate::driver) fn a_selected_buffer_is_decrypted_in_place_and_returns_to_
     client.join().unwrap();
 }
 
-/// `ENOBUFS` (`include/uapi/asm-generic/errno.h`, and `sys/errno.h` of macOS).
-#[cfg(target_os = "linux")]
-const ENOBUFS: i32 = 105;
-#[cfg(target_os = "macos")]
-const ENOBUFS: i32 = 55;
-#[cfg(target_os = "windows")]
-const ENOBUFS: i32 = 10055;
-
-/// A selecting receive that finds no free buffer ends with `ENOBUFS`, which its future gives: the
-/// driver does not retry it. The data stays in the socket, and a receive after the buffer comes
-/// back gets it.
-pub(in crate::driver) fn a_selecting_receive_with_no_free_buffer_gives_enobufs(backend: Backend) {
-    let budget = pool_budget();
-    let slot = Layout::from_size_align(64, 64).unwrap();
-    let mut driver = suite::driver(Config::new(), backend);
-    driver
-        .provide(Pool::new(&budget, NonZeroU32::MIN, slot).unwrap())
-        .unwrap();
-    let mut listener = listen(&mut driver, "127.0.0.1:0");
-    let address = listener.local_addr();
-    let (next, wait) = std::sync::mpsc::channel::<()>();
-    let client = thread::spawn(move || {
-        let mut stream = std::net::TcpStream::connect(address).unwrap();
-        stream.write_all(b"first").unwrap();
-        wait.recv().unwrap();
-        stream.write_all(b"second").unwrap();
-        wait.recv().unwrap();
-    });
-    let accept = driver.accept(&mut listener).unwrap();
-    let (mut stream, _) = drive(&mut driver, accept).unwrap().unwrap();
-    let receive = driver.recv_selected(&mut stream).unwrap();
-    let held = drive(&mut driver, receive).unwrap().unwrap();
-
-    next.send(()).unwrap();
-    let receive = driver.recv_selected(&mut stream).unwrap();
-    let refused = drive(&mut driver, receive).unwrap().unwrap_err();
-    assert_eq!(refused.raw_os_error(), Some(ENOBUFS));
-
-    drop(held);
-    let receive = driver.recv_selected(&mut stream).unwrap();
-    assert_eq!(drive(&mut driver, receive).unwrap().unwrap().bytes(), b"second");
-    next.send(()).unwrap();
-    client.join().unwrap();
-}
-
 /// Turns the driver each time that its wake descriptor is readable, as the reactor of a host does,
 /// and polls `future` after each turn, until it gives its output. It never calls `Driver::wait`.
 #[cfg(unix)]
@@ -2485,6 +2440,83 @@ pub(in crate::driver) fn a_link_local_destination_keeps_the_index_of_its_interfa
     assert_eq!(drive(&mut driver, send).unwrap().0.unwrap(), 1);
     let (received, bytes) = receive(&mut driver, &mut client, 64);
     assert_eq!((received.source, &bytes[..]), (link_local, &b"reply"[..]));
+}
+
+/// A driver with a pool of 4 slots of 64 bytes, and 4 streams whose receives hold each slot: the
+/// streams, their peers, and the buffers.
+fn starved_pool(backend: Backend) -> (Driver, Vec<(TcpStream, std::net::TcpStream, Backing)>) {
+    let budget = pool_budget();
+    let slot = Layout::from_size_align(64, 64).unwrap();
+    let mut driver = suite::driver(Config::new(), backend);
+    driver
+        .provide(Pool::new(&budget, NonZeroU32::new(4).unwrap(), slot).unwrap())
+        .unwrap();
+    let mut holders = Vec::new();
+    for _ in 0..4 {
+        let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+        peer.write_all(b"held").unwrap();
+        let receive = driver.recv_selected(&mut stream).unwrap();
+        let buffer = drive(&mut driver, receive).unwrap().unwrap();
+        assert_eq!(buffer.bytes(), b"held");
+        holders.push((stream, peer, buffer));
+    }
+    (driver, holders)
+}
+
+/// Turns `driver` for about 100 ms, and checks that `receive` gives no result in that time.
+fn waits_for_a_buffer<T: core::fmt::Debug>(driver: &mut Driver, receive: &mut Operation<'_, io::Result<T>>) {
+    for _ in 0..20 {
+        driver.turn().expect("a turn of the test driver works");
+        let polled = Pin::new(&mut *receive).poll(&mut Context::from_waker(Waker::noop()));
+        assert!(polled.is_pending(), "the receive ended with no buffer: {polled:?}");
+        thread::sleep(core::time::Duration::from_millis(5));
+    }
+}
+
+/// R418: a selected receive that finds no free buffer waits until a buffer returns, with no
+/// `ENOBUFS`. Four streams hold each slot of a pool of 4, a fifth stream with data waits, and the
+/// drop of one held buffer on another thread, while the driver waits, ends the wait: the fifth
+/// receive gives its data.
+pub(in crate::driver) fn a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
+    let (mut driver, mut holders) = starved_pool(backend);
+    let (mut fifth, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    peer.write_all(b"fifth").unwrap();
+    let mut receive = driver.recv_selected(&mut fifth).unwrap();
+    waits_for_a_buffer(&mut driver, &mut receive);
+    let (_stream, _peer, buffer) = holders.pop().unwrap();
+    let returns = thread::spawn(move || {
+        thread::sleep(core::time::Duration::from_millis(50));
+        drop(buffer);
+    });
+    let buffer = drive(&mut driver, receive).unwrap().unwrap();
+    assert_eq!(buffer.bytes(), b"fifth");
+    returns.join().unwrap();
+}
+
+/// A cancel and a close of a selected receive that waits for a free buffer end it with their
+/// usual results, and its data stays in the socket: after a buffer returns, the next receive
+/// gives it. The close ends with no wait for a buffer.
+pub(in crate::driver) fn a_cancel_and_a_close_end_the_wait_of_a_selected_receive_for_a_buffer(backend: Backend) {
+    let (mut driver, mut holders) = starved_pool(backend);
+    let (mut fifth, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    peer.write_all(b"fifth").unwrap();
+    let mut receive = driver.recv_selected(&mut fifth).unwrap();
+    waits_for_a_buffer(&mut driver, &mut receive);
+    receive.cancel();
+    let cancelled = drive(&mut driver, receive).unwrap().unwrap_err();
+    assert_eq!(cancelled.raw_os_error(), Some(ECANCELED));
+
+    let (mut sixth, _peer) = connected(&mut driver, "127.0.0.1:0");
+    let mut waiting = driver.recv_selected(&mut sixth).unwrap();
+    waits_for_a_buffer(&mut driver, &mut waiting);
+    drop(waiting);
+    let close = driver.close(sixth).unwrap();
+    drive(&mut driver, close).unwrap();
+
+    drop(holders.pop());
+    let receive = driver.recv_selected(&mut fifth).unwrap();
+    let buffer = drive(&mut driver, receive).unwrap().unwrap();
+    assert_eq!(buffer.bytes(), b"fifth");
 }
 
 /// The limits of the send queues of the tests: 8 regions and 32 MiB.

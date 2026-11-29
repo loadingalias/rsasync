@@ -580,14 +580,14 @@ impl Driver {
     /// chain, and then it ends with the result that its direction holds, or the home submits it.
     /// Gives `false` while it waits: for an earlier operation, whose end wakes this driver, or for
     /// room in the queue, which the next turn gives.
-    fn advance(&mut self, id: OpId) -> bool {
+    pub(super) fn advance(&mut self, id: OpId) -> bool {
         let Some(&Tag { kind, .. }) = self.table.resources(id) else {
             return true;
         };
         let Some(slot) = self.shared.entries.get(id.index() as usize) else {
             return true;
         };
-        let (cx, copied) = (Context::from_waker(&self.job_waker), &mut self.copied);
+        let (cx, copied) = (Context::from_waker(&self.waker), &mut self.copied);
         let mut next = Step::Wait;
         slot.update(id, |held| {
             if let Some(held) = held {

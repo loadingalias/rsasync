@@ -258,8 +258,8 @@ inspection and change, preallocation, sync, rename, unlink, and the NVMe report.
   and `Driver::options` gives `None`. Windows keeps the buffer sizes that you set, with no doubling.
 - The driver has no `AsFd` on Windows: a port handle is not a handle that another reactor can wait
   on. Turn and wait the driver on its own thread.
-- A cancelled operation gives `ERROR_OPERATION_ABORTED` (995), where Linux gives `ECANCELED`, and a
-  selecting receive with no free buffer gives `WSAENOBUFS` (10055), where Linux gives `ENOBUFS`.
+- A cancelled operation gives `ERROR_OPERATION_ABORTED` (995), where Linux gives `ECANCELED`. A
+  selecting receive of a stream with no free buffer waits for a returned one, as on Linux.
 
 ## Limits
 

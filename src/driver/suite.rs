@@ -122,7 +122,9 @@
 //!   - Vectored send (`law`): `a_vectored_send_gives_its_exact_progress_across_regions`.
 //!   - Receive into a selected buffer:
 //!     `a_selected_buffer_is_decrypted_in_place_and_returns_to_its_ring_when_its_last_view_drops_elsewhere`
-//!     and `idle_connections_with_a_waiting_selecting_receive_hold_no_receive_buffer`.
+//!     and `idle_connections_with_a_waiting_selecting_receive_hold_no_receive_buffer`. With no free
+//!     buffer: `a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns` and
+//!     `a_cancel_and_a_close_end_the_wait_of_a_selected_receive_for_a_buffer`.
 //!   - Half-close: `a_half_close_ends_the_peer_receive_at_the_sent_count_and_local_receives_go_on`
 //!     and `a_half_close_on_a_failed_write_direction_sends_no_end_of_stream`.
 //!   - Zero-copy send: no case before R611 adds the operation.
@@ -361,7 +363,6 @@ mod law {
         tests => a_vectored_send_gives_its_exact_progress_across_regions,
         // Failed I/O.
         tests => a_connect_to_a_port_with_no_listener_is_refused,
-        tests => a_selecting_receive_with_no_free_buffer_gives_enobufs,
         tests => a_dropped_receive_that_failed_leaves_its_error_to_the_next_receive,
         #[cfg(unix)]
         pipe::tests => a_send_after_the_reader_closed_gives_broken_pipe,
@@ -552,6 +553,8 @@ mod operation {
         tests => a_full_send_queue_refuses_with_the_region_and_keeps_the_order_of_the_calls,
         tests => a_close_with_queued_regions_ends_and_gives_back_each_region_once,
         tests => a_send_error_of_the_queue_keeps_its_prefix_and_fails_the_write_direction,
+        tests => a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
+        tests => a_cancel_and_a_close_end_the_wait_of_a_selected_receive_for_a_buffer,
         tests => a_connected_stream_waits_for_late_bytes_and_for_room_to_send,
         tests => a_selected_buffer_is_decrypted_in_place_and_returns_to_its_ring_when_its_last_view_drops_elsewhere,
         tests => idle_connections_with_a_waiting_selecting_receive_hold_no_receive_buffer,

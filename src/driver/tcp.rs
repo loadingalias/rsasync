@@ -1081,8 +1081,6 @@ pub(super) struct Directions {
     armed: Armed,
     /// The current receive waits for a buffer of `armed`, or for its end, with no submission.
     awaiting: bool,
-    /// `armed` filled no buffer yet.
-    fresh: bool,
     /// The resource is in the pending list of the driver.
     pending: bool,
     /// A local receive waits for a buffer of `armed`, or for its end, with no operation, until its
@@ -1177,19 +1175,33 @@ impl Directions {
             shelf.put(&mut self.shelved, buffer, false);
         }
         // The end of the stream or the error follows the buffers that the direction keeps. An
-        // empty ring ends no stream: a receive that waits gets it only when the receive filled no
-        // buffer, and else arms again, so a buffer that came back after the end is used. A
-        // cancel, at the bound or at a close, gives nothing.
+        // empty ring ends no stream: a receive that waits then waits for a returned slot, and the
+        // home arms again when one returns ([`Directions::starves`]). A cancel, at the bound or at
+        // a close, gives nothing.
         if !more {
             self.armed = Armed::No;
-            if !filled && result <= 0 && result != -ECANCELED && (result != -ENOBUFS || self.waits() && self.fresh) {
+            if !filled && result <= 0 && result != -ECANCELED && result != -ENOBUFS {
                 self.ended = Terminal::of(result);
             }
         }
-        self.fresh &= !filled;
-        let needs = (self.awaiting || !more || self.shelved.len >= super::KEPT_BUFFERS) && !self.pending;
+        let needs = (self.awaiting || !more || self.shelved.len >= super::KEPT_BUFFERS)
+            && !self.pending
+            && !self.starves(result, more);
         self.pending |= needs;
         needs
+    }
+
+    /// Puts the resource in the pending list of the driver, so the next attend looks at it: for
+    /// example to arm the multishot receive again after a wait for a returned slot. Gives whether
+    /// the caller pushes it: it is not in the list yet.
+    pub(super) fn needs_attend(&mut self) -> bool {
+        !core::mem::replace(&mut self.pending, true)
+    }
+
+    /// Whether the multishot receive ended with an empty ring, `ENOBUFS`, while a receive waits
+    /// for it with no buffer kept: that receive then waits until a slot of the pool returns.
+    pub(super) fn starves(&self, result: i32, more: bool) -> bool {
+        !more && result == -ENOBUFS && self.waits() && self.shelved.is_empty()
     }
 
     /// Whether a receive waits for the multishot receive: an operation, or a local receive.
@@ -2558,6 +2570,10 @@ impl Driver {
     /// the backing, or its last lease or view, drops, on any thread, the buffer goes back to the
     /// kernel. A drop of the future asks for a cancel.
     ///
+    /// When no buffer is free, the receive waits until one returns, also from another thread, and
+    /// then receives: its data stays in the socket until then. A cancel and a close end the wait
+    /// as they end each receive.
+    ///
     /// # Errors
     ///
     /// A refusal when the driver has no provided buffers or no room for the operation.
@@ -3278,7 +3294,7 @@ impl Driver {
     /// Starts the operation `id`: it takes the result that its direction holds, or the home
     /// submits it. Gives `false`, and changes nothing, when it needs a submission and the queue has
     /// no room.
-    fn start(&mut self, id: OpId, resource: Resource, kind: Kind) -> bool {
+    pub(super) fn start(&mut self, id: OpId, resource: Resource, kind: Kind) -> bool {
         let Some((owned, shelf)) = self.resources.with_shelf(resource) else {
             return true;
         };
@@ -3411,7 +3427,6 @@ impl Driver {
         assert!(pushed, "the queue has room for the entry");
         if let Some(owned) = self.resources.get(resource) {
             owned.directions.armed = Armed::Runs;
-            owned.directions.fresh = true;
         }
         self.resources.in_flight += 1;
         true

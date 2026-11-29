@@ -17,7 +17,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::connect(address, options)` | Nothing | `io::Result<TcpStream>`: a nonblocking stream to `address` | `Refused<()>` |
 | `Driver::accept(&mut listener)` | The listener | `io::Result<(TcpStream, SocketAddr)>`: the stream and the address of its peer | `Refused<()>` |
 | `Driver::recv(&mut stream, backing)` | The read half | `(io::Result<usize>, Backing)`: the count, and the buffer with the bytes after its earlier bytes | `Refused<Backing>`, with the buffer |
-| `Driver::recv_selected(&mut stream)` | The read half | `io::Result<Backing>`: the buffer that the kernel selected from the pool of `Driver::provide`, with the bytes | `Refused<()>`, also with `Reason::Buffers` when the driver has no pool |
+| `Driver::recv_selected(&mut stream)` | The read half | `io::Result<Backing>`: the buffer that the kernel selected from the pool of `Driver::provide`, with the bytes. With no free buffer, it waits until one returns ([Driver-only use](driver-only.md#receive-with-no-buffer-while-you-wait)) | `Refused<()>`, also with `Reason::Buffers` when the driver has no pool |
 | `Driver::send(&mut stream, lease)` | The write half | `(io::Result<usize>, Lease)`: the count, and the lease | `Refused<Lease>`, with the lease |
 | `Driver::send_all(&mut stream, lease)` | The write half | `(io::Result<usize>, Lease)`: the length of the lease, and the lease. See [Send each byte](#send-each-byte) | `Refused<Lease>`, with the lease |
 | `Driver::send_vectored(&mut stream, regions)` | The write half | `(io::Result<usize>, Regions)`: the count across the regions, and the regions. See [Send several regions](#send-several-regions) | `Refused<Regions>`, with the regions |

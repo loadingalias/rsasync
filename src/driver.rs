@@ -93,6 +93,7 @@ pub(crate) mod tests;
 mod udp;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::alloc::AllocError;
 #[cfg(target_os = "linux")]
@@ -123,7 +124,7 @@ use std::os::windows::io::{BorrowedSocket as Borrowed, OwnedSocket as Handle};
 
 use rsnetwork_udp::SockAddrStorage;
 
-use crate::buffer::{Backing, BufferMut as _, Lease, Pool, WriteLoan};
+use crate::buffer::{Arm, Backing, BufferMut as _, Lease, Pool, WriteLoan};
 use crate::memory::{items, room};
 use crate::sync::{Arc, try_arc};
 use crate::table::{CONTROL, Ended as Done, Event, MAX_SLOTS, OpId, Outcome, Request, Requests, Shape, Table, Taken};
@@ -1511,6 +1512,19 @@ struct Selected {
     /// slot gives the kernel and the driver a slot that they used last a whole pool ago, whose
     /// memory left the cache. Each `ENOBUFS` doubles it, up to the whole pool.
     depth: u32,
+    /// The selected receives that found no free buffer, first in first, which wait until a slot
+    /// of the pool returns: at most one for each stream.
+    starved: VecDeque<Starved>,
+}
+
+/// A selected receive of a stream that found no free buffer, and waits until a slot of the pool
+/// returns, with no submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Starved {
+    /// The receive operation, which runs with no entry in the kernel.
+    Receive(OpId),
+    /// The multishot receive of the stream, for which a receive waits.
+    Multishot(Resource),
 }
 
 /// The turns of completions of free buffers that the kernel ring of a driver starts with.
@@ -1549,6 +1563,10 @@ impl Selected {
         // The memory comes before the buffer ring, so a refusal of the allocator provides nothing.
         let free = room(usize::from(count)).map_err(out_of_memory)?;
         let shelf = tcp::Shelf::new(slots.saturating_add(streams)).map_err(out_of_memory)?;
+        let mut starved = VecDeque::new();
+        starved
+            .try_reserve_exact(streams as usize)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         let depth = per_turn.saturating_mul(RING_TURNS).max(RING_MIN).min(u32::from(count));
         let mut selected = Self {
             ring: queue.provide(count.next_power_of_two(), GROUP)?,
@@ -1558,6 +1576,7 @@ impl Selected {
             len,
             provided: depth,
             depth,
+            starved,
         };
         for (bid, slot) in (0..).zip(selected.buffers.iter_mut()) {
             if u32::from(bid) >= depth {
@@ -1616,6 +1635,17 @@ impl Selected {
         }
         if added {
             self.ring.publish();
+        }
+    }
+
+    /// The selected receive `starved` found no free buffer: it waits for a returned slot. A full
+    /// list first drops each entry that `live` finds ended, so it keeps a place for each stream.
+    fn starve(&mut self, starved: Starved, live: impl FnMut(&Starved) -> bool) {
+        if self.starved.len() == self.starved.capacity() {
+            self.starved.retain(live);
+        }
+        if self.starved.len() < self.starved.capacity() {
+            self.starved.push_back(starved);
         }
     }
 
@@ -1747,8 +1777,9 @@ pub struct Driver {
     /// The blocking service of the operations that the kernel cannot run
     /// ([`Driver::use_blocking`]), and the waker that its jobs wake.
     blocking: Option<crate::blocking::Submitter>,
-    /// The waker of the jobs of [`Driver::use_blocking`], which wakes this driver.
-    job_waker: core::task::Waker,
+    /// The waker that wakes this driver, also in a wait: of the jobs of [`Driver::use_blocking`],
+    /// and of the wait for a returned slot of the provided pool.
+    waker: core::task::Waker,
     /// The operations that run on the blocking service, which each turn polls.
     jobs: Vec<OpId>,
     /// The file operations that wait for an operation that runs alone on their file, or that such
@@ -1872,7 +1903,7 @@ impl Driver {
             wake,
         })
         .map_err(refused)?;
-        let job_waker = file::job_waker(&shared).map_err(refused)?;
+        let waker = file::driver_waker(&shared).map_err(refused)?;
         Ok(Self {
             queue: Queue::Port(port),
             table,
@@ -1885,7 +1916,7 @@ impl Driver {
             report: Report::new(selection, config.required, Features::NONE, false),
             completions_per_turn: config.completions_per_turn,
             blocking: None,
-            job_waker,
+            waker,
             jobs: room(config.operations as usize).map_err(refused)?,
             waiting: room(config.operations as usize).map_err(refused)?,
             control: None,
@@ -1932,7 +1963,7 @@ impl Driver {
             wake_read,
         })
         .map_err(refused)?;
-        let job_waker = file::job_waker(&shared).map_err(refused)?;
+        let waker = file::driver_waker(&shared).map_err(refused)?;
         Ok(Self {
             queue: Queue::Poller(poller),
             table,
@@ -1947,7 +1978,7 @@ impl Driver {
             signals: room(signal::STREAMS).map_err(refused)?,
             children: process::Children::new(config.children, driver).map_err(Error::System)?,
             blocking: None,
-            job_waker,
+            waker,
             jobs: room(config.operations as usize).map_err(refused)?,
             waiting: room(config.operations as usize).map_err(refused)?,
             control: None,
@@ -2054,7 +2085,7 @@ impl Driver {
             wake,
         })
         .map_err(refused)?;
-        let job_waker = file::job_waker(&shared).map_err(refused)?;
+        let waker = file::driver_waker(&shared).map_err(refused)?;
         #[cfg(all(feature = "local", target_os = "linux"))]
         let wakes = home::Wakes::new(&queue, &shared).map_err(Error::System)?;
         Ok(Self {
@@ -2077,7 +2108,7 @@ impl Driver {
             wake_failed: Cell::new(None),
             signals: room(signal::STREAMS).map_err(refused)?,
             blocking: None,
-            job_waker,
+            waker,
             jobs: room(config.operations as usize).map_err(refused)?,
             #[cfg(all(feature = "local", target_os = "linux"))]
             wakes,
@@ -2256,6 +2287,7 @@ impl Driver {
             }
         }
         let completed = self.harvest(self.completions_per_turn);
+        more |= self.restart_starved();
         // Start the operations that waited for an operation that ended, and end the closes.
         self.attend();
         #[cfg(all(feature = "movable", target_os = "linux"))]
@@ -2472,6 +2504,15 @@ impl Driver {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         for waiting in mem::take(&mut self.waiting) {
             self.complete_now(waiting.id(), -ECANCELED);
+        }
+        // A selected receive that waits for a free buffer has no entry in the kernel, so it ends
+        // now. A receive that waits for a multishot receive ends with its stream below.
+        while let Some(starved) = self.selected.as_mut().and_then(|selected| selected.starved.pop_front()) {
+            if let Starved::Receive(id) = starved
+                && self.table.runs(id)
+            {
+                self.complete_now(id, -ECANCELED);
+            }
         }
         for index in 0..self.resources.slots.len() {
             let Some(resource) = self.resources.slots.get(index).map(|owned| Resource {
@@ -2799,6 +2840,94 @@ impl Driver {
         tcp::after(&mut self.resources, &mut self.pending, tag);
     }
 
+    /// Starts the selected receives that wait for a free buffer again, first in first, one for
+    /// each buffer that the ring holds after a refill. While receives still wait, the pool wakes
+    /// this driver at the next return of a slot, on any thread. Gives whether a return is under
+    /// way, so the turn reports more work and the owner turns again before it waits.
+    fn restart_starved(&mut self) -> bool {
+        let Some(selected) = self.selected.as_mut() else {
+            return false;
+        };
+        if selected.starved.is_empty() {
+            return false;
+        }
+        selected.refill();
+        let mut room = selected.provided;
+        while room > 0
+            && let Some(starved) = self.selected.as_mut().and_then(|selected| selected.starved.pop_front())
+        {
+            match starved {
+                Starved::Receive(id) => {
+                    if !self.table.runs(id) {
+                        continue;
+                    }
+                    room -= 1;
+                    if !self.resubmit(id) {
+                        // No room in the queue: the receive waits first again, for the next turn.
+                        if let Some(selected) = self.selected.as_mut() {
+                            selected.starved.push_front(starved);
+                        }
+                        return true;
+                    }
+                }
+                Starved::Multishot(resource) => {
+                    room -= 1;
+                    // The home arms the multishot receive again for the receive that waits.
+                    if self
+                        .resources
+                        .get(resource)
+                        .is_some_and(|owned| owned.directions.needs_attend())
+                    {
+                        self.pending.push(resource);
+                    }
+                }
+            }
+        }
+        let Some(selected) = self.selected.as_mut() else {
+            return false;
+        };
+        if selected.starved.is_empty() {
+            selected.pool.disarm();
+            return false;
+        }
+        selected.pool.arm(&self.waker) == Arm::Returned
+    }
+
+    /// Submits the running receive `id` again, after a wait for a free buffer. Gives `false`, and
+    /// changes nothing, when the queue has no room.
+    fn resubmit(&mut self, id: OpId) -> bool {
+        let Some(&tag) = self.table.resources(id) else {
+            return true;
+        };
+        match tag.resource {
+            Some(resource) => self.start(id, resource, tag.kind),
+            #[cfg(all(feature = "movable", target_os = "linux"))]
+            None => self.advance(id),
+            #[cfg(not(all(feature = "movable", target_os = "linux")))]
+            None => true,
+        }
+    }
+
+    /// Takes `id` out of the selected receives that wait for a free buffer, if it waits there: it
+    /// has no entry in the kernel, so a cancel ends it at once. Gives whether it waited.
+    fn unstarve(&mut self, id: OpId) -> bool {
+        let Some(selected) = self.selected.as_mut() else {
+            return false;
+        };
+        let Some(place) = selected
+            .starved
+            .iter()
+            .position(|&starved| starved == Starved::Receive(id))
+        else {
+            return false;
+        };
+        selected.starved.remove(place);
+        if selected.starved.is_empty() {
+            selected.pool.disarm();
+        }
+        true
+    }
+
     /// Asks the kernel to cancel the running operation `id`, once. An operation that waits for
     /// the one before it never ran, so it ends now.
     fn cancel(&mut self, id: OpId) {
@@ -2815,7 +2944,7 @@ impl Driver {
             self.children.kill(child);
             return;
         }
-        if self.unqueue(tag, id) {
+        if self.unqueue(tag, id) || self.unstarve(id) {
             self.complete_now(id, -ECANCELED);
             return;
         }
@@ -2909,6 +3038,12 @@ impl Driver {
                 if let Some((owned, shelf)) = resources.with_shelf(resource) {
                     if owned.directions.received(buffer, cqe.res, event.more, shelf) {
                         pending.push(resource);
+                    } else if owned.directions.starves(cqe.res, event.more)
+                        && let Some(selected) = selected.as_mut()
+                    {
+                        // The receive that waits waits on for a returned slot, and the home arms
+                        // the multishot receive again then.
+                        selected.starve(Starved::Multishot(resource), |_| true);
                     }
                     #[cfg(all(feature = "local", target_os = "linux"))]
                     consumers.wake_waiter(owned.directions.take_reader());
@@ -2978,6 +3113,29 @@ impl Driver {
                         (event.more, event.result) = udp::batch_completion(held, cqe.res, buffer);
                     }
                 });
+            }
+            // A selected receive that found no free buffer waits until a slot of the pool returns,
+            // with no result: the table does not see this completion. A cancel ends it, and a
+            // receive whose cancel came first ends with the cancel.
+            if cqe.res == -tcp::ENOBUFS
+                && let Some(id) = op
+                && let Some(Tag {
+                    kind: Kind::Selected, ..
+                }) = tagged
+                && table.runs(id)
+                && let Some(slot) = shared.entries.get(id.index() as usize)
+                && let Some(selected) = selected.as_mut()
+            {
+                let mut cancelled = false;
+                slot.update(id, |held| cancelled = held.as_ref().is_some_and(|held| held.cancelled));
+                if !cancelled {
+                    selected.starve(Starved::Receive(id), |starved| match *starved {
+                        Starved::Receive(id) => table.runs(id),
+                        Starved::Multishot(_) => true,
+                    });
+                    continue;
+                }
+                event.result = -ECANCELED;
             }
             // A send of each byte that sent only part of its bytes goes again with the rest, after
             // the harvest: the table does not see this completion. Its last one ends it.
