@@ -66,6 +66,7 @@ failure means.
 | `OperationOwnership.<Name>_bad.cfg` | The known-bad variants: each must violate its one property |
 | `OperationOwnership.<Name>_reach.cfg` | The reachability witnesses: each must violate its `Unreached<Name>` property, which shows a trace to the target |
 | `statechart.md` | Two statecharts derived from the module |
+| `SendQueue.tla` and its profiles | The ordered send queue of a stream (R419): see [The send queue](#the-send-queue-r419) |
 
 Each profile is a TLC configuration of `OperationOwnership.tla`. The xtask passes a `_bad` or
 `_reach` profile only when TLC reports a violation of the one property that the profile names.
@@ -611,6 +612,52 @@ resets of 2026-11-07, and a reset purges every pending notice of the connection.
   branches that need a result with `IORING_CQE_F_MORE` or a pending notice, and IOCP has neither.
   The IOCP profiles must still run again, because the module text changed; each one should give
   the state count of the record of 2026-11-07.
+
+## The send queue (R419)
+
+`SendQueue.tla` refines the send direction (`tx`) of `OperationOwnership.tla`, which counts no
+bytes, for the ordered send of a stream: the decision of R419 of 2026-11-28 in the local
+`docs/tasks/04-r4-movable-mixed.md`, and the TCP row of Initial Public I/O Surface. The caller
+admits regions within a limit, with no future for each one. The one send in flight is the one
+outstanding operation of the direction, and a queued region runs on as a dropped send does.
+
+The promise: the peer reads each admitted byte once and in order, also across short sends, and the
+driver sends each one when the caller makes no call. The accepted prefix is exact, a region goes
+back to its pool only after the kernel took its last byte, and a close returns each region that
+did not go and never waits for the peer.
+
+| Action | Design rule |
+| --- | --- |
+| `Admit` | The caller admits the next region while the queue holds fewer than its limit. A refusal keeps the region with the caller |
+| `Submit` | The home keeps at most one kernel send in flight for each stream. It gathers the unsent bytes of each admitted region, from the first byte that the kernel did not take |
+| `Complete(s)` | The kernel takes a prefix of 1 or more bytes of the range, in the order of its execution. The driver adds them to the accepted prefix and releases each region whose last byte went |
+| `Fail(s)` | A send error fails the direction. The prefix stays, and the direction keeps the error |
+| `Close`, `Cancelled(s)`, `CloseDone` | A close asks the kernel to cancel the send in flight, waits for its terminal event, and returns each region that did not go in full |
+
+| Property | Kind | Meaning |
+| --- | --- | --- |
+| `InOrderOnce` | Invariant | The peer reads byte `i` at place `i`: once, in order, with no gap |
+| `ExactPrefix` | Invariant | The accepted prefix is the count of bytes that the kernel took |
+| `SentAfterLastByte` | Invariant | A region is released only after the kernel took its last byte |
+| `Bounded` | Invariant | The queue holds at most its limit |
+| `CloseReleasesEach` | Invariant | After the close, each admitted region was sent or returned |
+| `Drains` | Liveness | With no call of the caller, the driver sends each admitted byte, unless the direction fails or the caller closes |
+| `CloseEnds` | Liveness | A close ends, with no step of the peer other than the end of the send in flight |
+
+| Profile | Check |
+| --- | --- |
+| `SendQueue.cfg` | Three regions of two bytes, a queue of two: every property |
+| `SendQueue.Wide.cfg` | Four regions of three bytes, a queue of three: every property |
+| `SendQueue.TwoSends_bad.cfg` | A second kernel send while one runs. io_uring can run two sends of one socket out of order. It must violate `InOrderOnce` |
+| `SendQueue.SkipRest_bad.cfg` | After a short send, the next send starts after its range, the wrong implementation of R419. It must violate `InOrderOnce` |
+| `SendQueue.CallDriven_bad.cfg` | The driver submits only after a call of the caller. It must violate `Drains` |
+| `SendQueue.CloseKeeps_bad.cfg` | The close returns no region. It must violate `CloseReleasesEach` |
+| `SendQueue.ShortSend_reach.cfg`, `CloseReturns_reach`, `ErrorPrefix_reach`, `Full_reach` | The witnesses: a short send, a close that returns a region, an error with a positive prefix, and a full queue |
+
+The caller and the peer are free: `Admit` and `Close` have no fairness, and the kernel takes any
+prefix. `Submit`, the end of each send, and `CloseDone` are weakly fair. Only a closed stream has no
+next step (`Terminated`). On 2026-11-28 on this Mac, each of the 10 profiles gave its required
+result: `SendQueue.cfg` explored 152 distinct states to depth 12, and `SendQueue.Wide.cfg` 477.
 
 ## Evidence record
 
