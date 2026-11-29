@@ -245,6 +245,11 @@ receive.
 - A backing from `acquire`, and a lease of it, count nothing in the slot until their first clone
   or view. So their drop returns the slot with no read of the count, and only a lease with views
   pays for the count.
+- `Pool::arm(&waker)` lets the home wait for a slot when it finds none free. `Arm::Armed`: the next
+  return, on any thread, wakes the waker one time. `Arm::Returned`: a slot is free or a return is
+  under way, so acquire again. A return takes its place in the ring a moment before it writes the
+  slot there, so an acquire after `Returned` can still refuse: then arm again. `Pool::disarm`, and
+  a drop of the pool, end the wait. A return with no armed wait adds no atomic operation.
 
 ```rust
 use core::alloc::Layout;
@@ -275,6 +280,37 @@ assert_eq!(pool.acquire().unwrap_err(), PoolEmpty);
 std::thread::spawn(move || assert_eq!(body.bytes(), b"BODY")).join().unwrap();
 let again = pool.acquire().unwrap();
 assert_eq!((again.capacity(), again.allocation_size()), (4000, 4096));
+```
+
+A home with no free slot waits for the next return:
+
+```rust
+use core::alloc::Layout;
+use core::num::{NonZeroU32, NonZeroU64};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Wake, Waker};
+
+use rsasync::buffer::{Arm, Pool};
+use rsasync::capacity::Budget;
+
+struct Count(AtomicUsize);
+impl Wake for Count {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+let mut pool = Pool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 1024]>()).unwrap();
+let slot = pool.acquire().unwrap();
+let count = Arc::new(Count(AtomicUsize::new(0)));
+
+// The only slot is in use, so the home waits for its return.
+assert_eq!(pool.arm(&Waker::from(Arc::clone(&count))), Arm::Armed);
+std::thread::spawn(move || drop(slot)).join().unwrap();
+assert_eq!(count.0.load(Ordering::Relaxed), 1);
+assert!(pool.acquire().is_ok());
 ```
 
 ## Put your own memory in a backing

@@ -7,15 +7,29 @@ use core::alloc::{Allocator, Layout};
 use core::fmt;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
+use core::task::Waker;
 
 use super::{Backing, Hook, Release};
 use crate::capacity::{Budget, Exhausted, Permit};
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
-use crate::sync::{Arc, arc_size, try_arc};
+use crate::sync::{Arc, UnsafeCell, arc_size, try_arc};
 
 /// The bit of a cell of the return ring that holds the lap of the return that wrote it. A pool has
 /// fewer slots, so no slot index has this bit.
 const LAP: u32 = 1 << 31;
+
+/// The bit of the return counter that a wait of the home sets: the next return wakes the waker of
+/// the pool. A return reads it in the result of its `fetch_add`, so a return with no wait does no
+/// more work.
+const ARMED: u64 = 1 << 63;
+
+/// The bit of the return counter that tells that the waker cell holds a waker: the home sets it
+/// with [`ARMED`], and the return that clears `ARMED` takes the waker and then clears it. The cell
+/// is the home's only while the bit is clear.
+const HELD: u64 = 1 << 62;
+
+/// The bits of the return counter that count the returns. 62 bits do not wrap.
+const COUNT: u64 = HELD - 1;
 
 /// A bounded pool of slots of one size, which it charges to a budget for its whole life.
 ///
@@ -35,6 +49,9 @@ const LAP: u32 = 1 << 31;
 /// that drops, on any thread, goes into the return ring of the pool, which has one cell for each
 /// slot. Each acquire takes the returned slots, and gives the slot that came back last first, so
 /// a busy pool reuses slots whose memory is still in the cache.
+///
+/// A home that finds no free slot can wait for a return: [`arm`](Self::arm) gives the next
+/// return, on any thread, a waker to wake one time. A return with no armed wait does no more work.
 ///
 /// ```
 /// # extern crate rstypes as rsasync;
@@ -113,9 +130,11 @@ struct Slot {
 /// wrote it (`LAP`), so the home reads a cell of the next lap as not written, and writes no cell.
 struct ReturnRing {
     cells: Box<[AtomicU32]>,
-    /// The returns so far. Return `n` writes cell `n % cells` in lap `n / cells`. 64 bits do not
-    /// wrap.
+    /// The returns so far in the [`COUNT`] bits, and the [`ARMED`] and [`HELD`] marks of a wait.
+    /// Return `n` writes cell `n % cells` in lap `n / cells`.
     tail: AtomicU64,
+    /// The waker of the wait of the home, while [`HELD`] is set.
+    waker: UnsafeCell<Option<Waker>>,
 }
 
 impl ReturnRing {
@@ -123,18 +142,55 @@ impl ReturnRing {
     fn push(&self, index: u32) {
         // Ordering: `Relaxed`: the count gives each return its own cell, and the store below
         // publishes the slot.
-        let tail = self.tail.fetch_add(1, Ordering::Relaxed);
+        let marked = self.tail.fetch_add(1, Ordering::Relaxed);
+        let tail = marked & COUNT;
         let len = self.cells.len() as u64;
         let lap = if (tail / len) % 2 == 1 { LAP } else { 0 };
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the remainder is less than the cell count, a `u32`"
-        )]
+        // The remainder is less than the cell count, a `u32`.
         let cell = (tail % len) as usize;
         // Ordering: `Release` publishes each use of the slot before its return to the `Acquire` of
         // the home that reads the cell.
         self.cells[cell].store(index | lap, Ordering::Release);
+        if marked & ARMED != 0 {
+            self.wake();
+        }
     }
+
+    /// Wakes the waker of the home one time, after a return, if no other return or disarm cleared
+    /// the mark first.
+    #[expect(
+        unsafe_code,
+        reason = "the return that clears `ARMED` owns the waker until it clears `HELD`"
+    )]
+    #[cold]
+    fn wake(&self) {
+        // Ordering: `Acquire` reads the waker that the `Release` of the arm wrote. `Release` orders
+        // the return before the `Acquire` of the home that sees the mark clear.
+        if self.tail.fetch_and(!ARMED, Ordering::AcqRel) & ARMED == 0 {
+            return;
+        }
+        // SAFETY: this return cleared `ARMED` while `HELD` was set, so only it uses the cell until
+        // it clears `HELD`: the home writes the cell only while `HELD` is clear.
+        let waker = self.waker.with_mut(|waker| unsafe { (*waker).take() });
+        // Ordering: `Release` orders the take before the next write of the home.
+        self.tail.fetch_and(!HELD, Ordering::Release);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// The result of [`Pool::arm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Arm {
+    /// No slot is free or on its way back. The next return of a slot, on any thread, wakes the
+    /// waker one time.
+    Armed,
+    /// A slot is free, or a return is under way: acquire again. The pool keeps no waker. A return
+    /// can take its place in the return ring a moment before it writes the slot there, so an
+    /// acquire can still refuse: then arm again, or try again a moment later.
+    Returned,
 }
 
 /// A refusal to make a pool. A refusal keeps no charge and no memory.
@@ -247,6 +303,7 @@ impl Pool {
             returned: ReturnRing {
                 cells,
                 tail: AtomicU64::new(0),
+                waker: UnsafeCell::new(None),
             },
             allocator,
             _charge: charge,
@@ -313,6 +370,101 @@ impl Pool {
             }
         }
     }
+
+    /// Asks the next return of a slot, on any thread, to wake `waker` one time, when the home
+    /// finds no free slot. Gives [`Arm::Returned`] when a slot is free or a return is under way:
+    /// then acquire again. A later arm replaces the waker, and [`disarm`](Self::disarm) or a drop
+    /// of the pool ends the wait. A return with no armed wait does no more work.
+    ///
+    /// ```
+    /// # extern crate rstypes as rsasync;
+    /// use core::alloc::Layout;
+    /// use core::num::{NonZeroU32, NonZeroU64};
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    /// use std::task::{Wake, Waker};
+    ///
+    /// use rsasync::buffer::{Arm, Pool};
+    /// use rsasync::capacity::Budget;
+    ///
+    /// struct Count(AtomicUsize);
+    /// impl Wake for Count {
+    ///     fn wake(self: Arc<Self>) {
+    ///         self.0.fetch_add(1, Ordering::Relaxed);
+    ///     }
+    /// }
+    ///
+    /// let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+    /// let mut pool = Pool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 1024]>()).unwrap();
+    /// let slot = pool.acquire().unwrap();
+    /// let count = Arc::new(Count(AtomicUsize::new(0)));
+    ///
+    /// // The only slot is in use, so the home waits for its return.
+    /// assert_eq!(pool.arm(&Waker::from(Arc::clone(&count))), Arm::Armed);
+    /// std::thread::spawn(move || drop(slot)).join().unwrap();
+    /// assert_eq!(count.0.load(Ordering::Relaxed), 1);
+    /// assert!(pool.acquire().is_ok());
+    /// ```
+    #[expect(unsafe_code, reason = "the home writes the waker cell only while `HELD` is clear")]
+    pub fn arm(&mut self, waker: &Waker) -> Arm {
+        let (held, earlier) = self.unarm();
+        self.take_returns();
+        // A return that holds the waker of an earlier arm wrote its slot before it took the waker.
+        if self.top > 0 || held {
+            return Arm::Returned;
+        }
+        let waker = earlier
+            .filter(|earlier| earlier.will_wake(waker))
+            .unwrap_or_else(|| waker.clone());
+        let returned = &self.shared.returned;
+        // SAFETY: `HELD` is clear, so no return uses the cell.
+        returned.waker.with_mut(|cell| unsafe { *cell = Some(waker) });
+        // Ordering: `Release` publishes the waker to the `Acquire` of the return that clears the
+        // mark.
+        let tail = returned.tail.fetch_or(ARMED | HELD, Ordering::Release);
+        // Each return that took its cell before the mark wakes nothing. Its slot is in the ring, or
+        // it comes a moment later.
+        let laps = 2 * returned.cells.len() as u64;
+        if (tail & COUNT) % laps != self.taken() {
+            self.disarm();
+            return Arm::Returned;
+        }
+        Arm::Armed
+    }
+
+    /// Ends the wait of [`arm`](Self::arm): a later return wakes nothing, and the pool drops its
+    /// waker. A return that took the waker before the disarm still wakes it one time.
+    pub fn disarm(&mut self) {
+        drop(self.unarm());
+    }
+
+    /// Ends the wait of the home. Gives whether a return holds the waker, which it then wakes, and
+    /// the waker that the home took back.
+    #[expect(unsafe_code, reason = "the home that clears `ARMED` owns the waker cell again")]
+    fn unarm(&mut self) -> (bool, Option<Waker>) {
+        let returned = &self.shared.returned;
+        // Ordering: `Acquire` reads the slot of the return that cleared the mark, and its take of
+        // the waker, before the home reads the ring or writes the cell.
+        let tail = returned.tail.fetch_and(!ARMED, Ordering::Acquire);
+        if tail & ARMED == 0 {
+            return (tail & HELD != 0, None);
+        }
+        // SAFETY: the home cleared `ARMED` while `HELD` was set, so no return uses the cell.
+        let waker = returned.waker.with_mut(|cell| unsafe { (*cell).take() });
+        // Ordering: `Relaxed`: only the home uses the cell from now on.
+        returned.tail.fetch_and(!HELD, Ordering::Relaxed);
+        (false, waker)
+    }
+
+    /// The returns that the home took, modulo two laps of the return ring.
+    fn taken(&self) -> u64 {
+        let lap = if self.lap == LAP {
+            self.shared.returned.cells.len() as u64
+        } else {
+            0
+        };
+        u64::from(self.cell) + lap
+    }
 }
 
 /// `count` items that `make` gives for each index, or `Allocation` when the allocator refuses.
@@ -323,6 +475,12 @@ fn filled<T>(count: u32, make: impl FnMut(u32) -> T) -> Result<Box<[T]>, PoolRef
         .map_err(|_| PoolRefused::Allocation)?;
     items.extend((0..count).map(make));
     Ok(items.into_boxed_slice())
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.disarm();
+    }
 }
 
 impl fmt::Debug for Pool {
@@ -346,12 +504,13 @@ impl Drop for Shared {
 
 #[expect(unsafe_code, reason = "the arena pointer of a pool is for each thread")]
 // SAFETY: the pool itself uses its arena only to free it. Each slot of the arena is for the owners
-// of that slot, which `Backing` and `Lease` make safe on each thread. The allocator is `Send`. The
-// other fields are atomic, immutable, or a `Permit`, which each thread can use.
+// of that slot, which `Backing` and `Lease` make safe on each thread. The allocator and a `Waker`
+// are `Send`. The other fields are atomic, immutable, or a `Permit`, which each thread can use.
 unsafe impl Send for Shared {}
 
 #[expect(unsafe_code, reason = "the arena pointer of a pool is for each thread")]
-// SAFETY: see `Send`. A shared `Shared` gives only atomic operations and immutable facts. Only
+// SAFETY: see `Send`. A shared `Shared` gives only atomic operations, immutable facts, and the waker
+// cell, which one thread at a time uses: the owner of the `HELD` mark of the return counter. Only
 // `Drop::drop`, which has the only reference, uses the allocator, so the allocator needs no `Sync`.
 unsafe impl Sync for Shared {}
 

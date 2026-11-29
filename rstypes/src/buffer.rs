@@ -1025,7 +1025,7 @@ impl<B: BufferMut> WriteLoan<B> {
 
 mod pool;
 
-pub use pool::{Pool, PoolEmpty, PoolRefused};
+pub use pool::{Arm, Pool, PoolEmpty, PoolRefused};
 
 #[cfg(test)]
 mod tests;

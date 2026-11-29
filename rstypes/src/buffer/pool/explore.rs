@@ -1,13 +1,32 @@
-//! The named risk: a concurrent return and acquire issues one slot twice. A slot that the pool
-//! gives two times, or loses, shows as a wrong set of slots at the end of a model.
+//! The named risks: a concurrent return and acquire issues one slot twice, and a return while the
+//! home arms or disarms its wait loses the wake or uses the waker at the same time as the home. A
+//! slot that the pool gives two times, or loses, shows as a wrong set of slots at the end of a
+//! model. A lost wake shows as a count of wakes that disagrees with the result of the arm, and a
+//! shared use of the waker as a data race of the loom cell.
 
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64};
 
-use super::{Pool, PoolEmpty};
+use super::{Arm, Pool, PoolEmpty};
 use crate::buffer::{Buffer, Lease};
 use crate::capacity::Budget;
+use crate::sync::atomic::{AtomicUsize, Ordering};
+
+/// A waker that counts its wakes.
+struct Wakes(AtomicUsize);
+
+impl std::task::Wake for Wakes {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A count of wakes, and its waker.
+fn wakes() -> (std::sync::Arc<Wakes>, core::task::Waker) {
+    let wakes = std::sync::Arc::new(Wakes(AtomicUsize::new(0)));
+    (std::sync::Arc::clone(&wakes), core::task::Waker::from(wakes))
+}
 
 fn pool(slots: u32) -> Pool {
     let budget = Budget::new(NonZeroU64::new(4096).unwrap());
@@ -84,5 +103,58 @@ fn the_first_clones_of_a_lone_lease_on_two_threads_keep_its_slot_until_its_last_
         let slot = pool.acquire().unwrap();
         assert_eq!(pool.acquire().unwrap_err(), PoolEmpty);
         drop(slot);
+    });
+}
+
+/// A return while the home arms either wakes the home one time, or makes the arm give `Returned`
+/// and wakes nothing. Either way the slot comes back.
+#[test]
+fn a_return_while_the_home_arms_wakes_the_home_or_makes_the_arm_give_returned() {
+    model(|| {
+        let mut pool = pool(1);
+        let slot = pool.acquire().unwrap();
+        let (wakes, waker) = wakes();
+        let returns = loom::thread::spawn(move || drop(slot));
+        let armed = pool.arm(&waker);
+        returns.join().unwrap();
+        let expected = usize::from(armed == Arm::Armed);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), expected);
+        assert!(pool.acquire().is_ok());
+    });
+}
+
+/// Two concurrent returns after an arm wake the home one time, and the pool keeps no waker.
+#[test]
+fn two_concurrent_returns_after_an_arm_wake_the_home_once() {
+    model(|| {
+        let mut pool = pool(2);
+        let (one, two) = (pool.acquire().unwrap(), pool.acquire().unwrap());
+        let (wakes, waker) = wakes();
+        assert_eq!(pool.arm(&waker), Arm::Armed);
+        drop(waker);
+        let returns = loom::thread::spawn(move || drop(one));
+        drop(two);
+        returns.join().unwrap();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(std::sync::Arc::strong_count(&wakes), 1);
+    });
+}
+
+/// A second arm, and then a disarm, while a slot returns: the return and the home never use the
+/// waker at one time, the one return wakes at most once, and the pool keeps no waker.
+#[test]
+fn an_arm_and_a_disarm_while_a_slot_returns_share_no_waker() {
+    model(|| {
+        let mut pool = pool(1);
+        let slot = pool.acquire().unwrap();
+        let (wakes, waker) = wakes();
+        assert_eq!(pool.arm(&waker), Arm::Armed);
+        let returns = loom::thread::spawn(move || drop(slot));
+        let _ = pool.arm(&waker);
+        pool.disarm();
+        returns.join().unwrap();
+        assert!(wakes.0.load(Ordering::Relaxed) <= 1);
+        drop((pool, waker));
+        assert_eq!(std::sync::Arc::strong_count(&wakes), 1);
     });
 }

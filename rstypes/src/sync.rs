@@ -3,16 +3,38 @@
 //! `Arc`s of a trait object, which the loom `Arc` cannot hold: the owner of `Lease::from_owner`,
 //! and the release listener of a `Budget`.
 //!
-//! - Native, with or without `std`: the `core` atomics and `alloc::sync::Arc`. On a target with
+//! - Native, with or without `std`: the `core` atomics, `alloc::sync::Arc`, and a
+//!   `core::cell::UnsafeCell` with the access API of loom. On a target with
 //!   one thread, such as `wasm32v1-none`, the atomic operations compile to plain memory operations.
 //! - Verification: with `--cfg loom`, the unit tests use the loom model of each item. Loom runs
 //!   each test in many thread orders, and gives some loads an older value that the memory model
 //!   permits. `cargo xtask explore` runs these tests.
 
 #[cfg(all(test, loom))]
-pub(crate) use loom::sync::{Arc, atomic};
+pub(crate) use loom::{
+    cell::UnsafeCell,
+    sync::{Arc, atomic},
+};
 #[cfg(not(all(test, loom)))]
-pub(crate) use {alloc::sync::Arc, core::sync::atomic};
+pub(crate) use {alloc::sync::Arc, core::sync::atomic, native::UnsafeCell};
+
+#[cfg(not(all(test, loom)))]
+mod native {
+    /// `core::cell::UnsafeCell` with the access API of the loom form. Each access is a closure,
+    /// so the loom form knows when the access starts and ends.
+    pub(crate) struct UnsafeCell<T>(core::cell::UnsafeCell<T>);
+
+    impl<T> UnsafeCell<T> {
+        pub(crate) const fn new(value: T) -> Self {
+            Self(core::cell::UnsafeCell::new(value))
+        }
+
+        /// Calls `f` with a pointer to the value, for exclusive access while `f` runs.
+        pub(crate) fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
+            f(self.0.get())
+        }
+    }
+}
 
 /// `Arc::try_new` in each form: a refusal of the allocator gives `AllocError`. The loom `Arc` has no
 /// fallible form, so its allocation never fails.

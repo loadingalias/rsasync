@@ -5,9 +5,11 @@ use core::cell::Cell;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::Waker;
 use std::alloc::System;
+use std::task::Wake;
 
-use super::{Pool, PoolEmpty, PoolRefused};
+use super::{Arm, Pool, PoolEmpty, PoolRefused};
 use alloc::alloc::Global;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -396,4 +398,75 @@ fn a_backing_gives_the_layout_of_its_lease_and_none_where_it_allocates_nothing()
     assert_eq!(slot.lease_layout(), None);
     let (_lease, bytes) = allocated(|| Lease::from(slot));
     assert_eq!(bytes, 0);
+}
+
+/// A waker that counts its wakes.
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A count of wakes, and its waker.
+fn wakes() -> (Arc<Wakes>, Waker) {
+    let wakes = Arc::new(Wakes::default());
+    (Arc::clone(&wakes), Waker::from(wakes))
+}
+
+/// The next return on another thread wakes a home that waits one time, the pool keeps no waker
+/// after the wake, and that slot is the next acquire. A later return with no new arm wakes nothing.
+#[test]
+fn an_armed_wait_wakes_once_at_the_next_return_on_another_thread() {
+    let budget = budget();
+    let mut pool = pool(&budget, 2);
+    let (first, second) = (pool.acquire().unwrap(), pool.acquire().unwrap());
+    let address = first.as_ptr().addr();
+    let (wakes, waker) = wakes();
+    assert_eq!(pool.arm(&waker), Arm::Armed);
+    drop(waker);
+
+    std::thread::spawn(move || drop(first)).join().unwrap();
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert_eq!(Arc::strong_count(&wakes), 1, "the pool keeps no waker after the wake");
+    assert_eq!(pool.acquire().unwrap().as_ptr().addr(), address);
+    std::thread::spawn(move || drop(second)).join().unwrap();
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+}
+
+/// A disarm, and a drop of the pool, end the wait: a later return wakes nothing, and the pool
+/// keeps no waker, also while a slot keeps the memory of the pool.
+#[test]
+fn a_disarm_and_a_drop_of_the_pool_end_the_wait() {
+    let budget = budget();
+    let mut pool = pool(&budget, 1);
+    let (wakes, waker) = wakes();
+    let slot = pool.acquire().unwrap();
+    assert_eq!(pool.arm(&waker), Arm::Armed);
+    pool.disarm();
+    drop(slot);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+
+    let slot = pool.acquire().unwrap();
+    assert_eq!(pool.arm(&waker), Arm::Armed);
+    drop((pool, waker));
+    assert_eq!(Arc::strong_count(&wakes), 1, "the drop of the pool drops its waker");
+    drop(slot);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+}
+
+/// A slot that returned before the arm makes the arm give `Returned`, and the pool keeps no waker.
+#[test]
+fn an_arm_after_a_return_gives_returned() {
+    let budget = budget();
+    let mut pool = pool(&budget, 1);
+    let slot = pool.acquire().unwrap();
+    std::thread::spawn(move || drop(slot)).join().unwrap();
+    let (wakes, waker) = wakes();
+    assert_eq!(pool.arm(&waker), Arm::Returned);
+    drop(waker);
+    assert_eq!(Arc::strong_count(&wakes), 1);
+    pool.acquire().unwrap();
 }
