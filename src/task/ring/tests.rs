@@ -41,10 +41,23 @@ fn driver(owner: &RingOwner) -> core::cell::RefMut<'_, Driver> {
 }
 
 /// Takes the writes of the wake descriptor since the last take, from a descriptor that shares
-/// its count ([`interrupts`]). A descriptor with no write gives `WouldBlock`.
+/// its count ([`interrupts`]). A descriptor with no write gives `WouldBlock`. On Linux, the
+/// `eventfd` sums the writes. On macOS, the pipe holds the 8 bytes of each write.
 fn take(interrupts: &File) -> u64 {
-    let mut count = [0; 8];
-    (&*interrupts).read(&mut count).map_or(0, |_| u64::from_ne_bytes(count))
+    cfg_select! {
+        target_os = "linux" => {
+            let mut count = [0; 8];
+            (&*interrupts).read(&mut count).map_or(0, |_| u64::from_ne_bytes(count))
+        }
+        _ => {
+            let mut bytes = [0; 64];
+            let mut writes = 0;
+            while let Ok(read @ 1..) = (&*interrupts).read(&mut bytes) {
+                writes += u64::try_from(read / 8).unwrap();
+            }
+            writes
+        }
+    }
 }
 
 /// Gives its waker to `wakers` at its first poll, and ends at its next poll.
@@ -108,6 +121,7 @@ fn a_burst_of_wakes_from_threads_with_no_ring_signals_once_for_each_batch() {
 /// alone ends the wait of the home in its ring: the wake descriptor of the home gets no
 /// write. The wakes, the message, and its submit allocate nothing.
 #[test]
+#[cfg(target_os = "linux")]
 fn a_wake_from_a_thread_with_a_ring_ends_the_wait_of_its_home_by_a_message() {
     const TASKS: usize = 8;
     let (wakers, received) = mpsc::channel::<Vec<Waker>>();
@@ -318,13 +332,21 @@ fn signals_do_not_delay_the_timer_of_a_parked_owner(backend: Backend) {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn signals_do_not_delay_the_timer_of_a_parked_owner_on_io_uring() {
     signals_do_not_delay_the_timer_of_a_parked_owner(Backend::IoUring);
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn signals_do_not_delay_the_timer_of_a_parked_owner_on_epoll() {
     signals_do_not_delay_the_timer_of_a_parked_owner(Backend::Epoll);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn signals_do_not_delay_the_timer_of_a_parked_owner_on_kqueue() {
+    signals_do_not_delay_the_timer_of_a_parked_owner(Backend::Kqueue);
 }
 
 /// The charge of an owner with a ring equals the bytes that its construction allocates. A home

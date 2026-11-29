@@ -6,6 +6,10 @@ its charge, and a dropped or forgotten future ends only the interest. This page 
 operation runs on kqueue, what you give the driver, and what differs from Linux. rsasync is in development, and the
 kqueue backend is not in a published release yet.
 
+The [runtime](runtime.md) runs its local workers, its movable workers, and `block_on` on kqueue
+too. Its local and movable I/O types call the operations of this page. macOS has no CPU binding:
+see [Placement on macOS](runtime.md#placement-on-macos).
+
 ## Select the backend
 
 kqueue is the one backend of the driver on macOS on aarch64 (`aarch64-apple-darwin`).

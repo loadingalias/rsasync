@@ -66,7 +66,7 @@ pub struct PipeReader {
 
 impl PipeReader {
     /// The resource of the read end, whose close a local type records at its drop.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     pub(crate) const fn resource(&self) -> Resource {
         self.read.resource
     }
@@ -87,7 +87,7 @@ pub struct PipeWriter {
 
 impl PipeWriter {
     /// The resource of the write end, whose close a local type records at its drop.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     pub(crate) const fn resource(&self) -> Resource {
         self.write.resource
     }

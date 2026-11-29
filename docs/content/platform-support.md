@@ -108,7 +108,8 @@ the whole workspace and the doctests.
 
 ## The runtime on Linux
 
-The [runtime](runtime.md), `rsasync::runtime`, is on Linux only. Its local workers, its movable
+The [runtime](runtime.md), `rsasync::runtime`, is on Linux and macOS. [macOS](#macos) gives the
+evidence of macOS. On Linux, its local workers, its movable
 workers, and both together ([mixed mode](mixed-mode.md)) run on io_uring on these four hosts, with
 glibc. The local and the movable I/O types also run on [epoll](epoll.md) there. Each host was an
 AWS EC2 instance:
@@ -231,7 +232,7 @@ cargo xtask test -p rsnetwork-udp --features macos-private-batch
 
 The iOS target (`aarch64-apple-ios`) compiles and links with the iPhoneOS 27.2 SDK of Xcode 27.2.
 It gives the driver-only surface on [kqueue](kqueue.md) and the portable subset. The runtime and
-the local and movable types are on Linux only. The target has no run evidence: no device and no
+the local and movable types are on Linux and macOS only. The target has no run evidence: no device and no
 simulator ran its tests. CI checks the target on each push to `main`. Use this command on a Mac to
 link its tests:
 

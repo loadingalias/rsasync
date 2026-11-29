@@ -66,9 +66,15 @@ use core::cell::Cell;
 use crate::capacity::Permit;
 use core::ptr;
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 use super::late::{Late, Read};
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 use crate::driver;
 use crate::sync::{
     Arc,
@@ -90,7 +96,7 @@ const CANCEL: u64 = 1 << 3;
     all(test, loom),
     all(
         feature = "movable",
-        target_os = "linux",
+        any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -100,7 +106,7 @@ const LIVE: u64 = 1 << 4;
     all(test, loom),
     all(
         feature = "movable",
-        target_os = "linux",
+        any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -117,7 +123,10 @@ pub(super) struct Home {
     thread: thread::Thread,
     /// The ring of the driver of the owner, which the owner sets one time and detaches when it
     /// ends, so a kept waker holds no descriptor of it.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     ring: Late<driver::Home>,
 }
 
@@ -125,13 +134,18 @@ impl Home {
     /// The home of an owner on `thread`, which waits in `ring` if it has one.
     pub(super) fn new(
         thread: thread::Thread,
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))] ring: Option<
-            Arc<driver::Home>,
-        >,
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        ring: Option<Arc<driver::Home>>,
     ) -> Self {
         Self {
             thread,
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             ring: Late::new(ring),
         }
     }
@@ -196,7 +210,10 @@ impl Shared {
 
     /// Gives the home its ring, the first time the owner needs one. The next turn of the owner then
     /// takes the list and the root flag before it waits in the ring.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn set_ring(&self, home: Arc<driver::Home>) {
         self.home.ring.set(home);
         // Ordering: `Release`, with no change of a value. Each later push and wake of the root reads
@@ -209,7 +226,10 @@ impl Shared {
 
     /// Detaches the ring of the home when its owner ends: each later wake does nothing, and the
     /// descriptors of the ring close when the last message to it completes.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn detach_ring(&self) {
         self.home.ring.detach();
     }
@@ -235,7 +255,10 @@ impl Shared {
 
     /// Wakes the task of `generation` in `slot` on the thread of the owner. Gives `true` if the task
     /// was idle: the owner then pushes its one entry to its local queue.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn wake_idle(&self, slot: u32, generation: u64) -> bool {
         self.words
             .get(slot as usize)
@@ -271,7 +294,10 @@ impl Shared {
         if ptr::eq(current, self) {
             return;
         }
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         match self.home.ring.with(|home| {
             if current.is_null() || !super::ring::post(home) {
                 home.interrupt();
@@ -281,7 +307,10 @@ impl Shared {
             // A detached home has no owner that waits.
             Read::Value(()) | Read::Detached => {}
         }
-        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        #[cfg(not(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
         self.home.thread.unpark();
     }
 
@@ -374,7 +403,7 @@ pub(super) fn start(word: &AtomicU64) {
     all(test, loom),
     all(
         feature = "movable",
-        target_os = "linux",
+        any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -390,7 +419,7 @@ pub(super) fn start_live(word: &AtomicU64) {
     all(test, loom),
     all(
         feature = "movable",
-        target_os = "linux",
+        any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -424,7 +453,7 @@ pub(super) fn cancel_live(word: &AtomicU64) -> Option<bool> {
     all(test, loom),
     all(
         feature = "movable",
-        target_os = "linux",
+        any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]

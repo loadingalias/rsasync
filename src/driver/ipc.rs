@@ -145,7 +145,7 @@ impl IpcStream {
     }
 
     /// The resource of the stream, whose close a local type records at its drop.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     pub(crate) const fn resource(&self) -> Resource {
         self.read.resource
     }
@@ -181,7 +181,7 @@ pub struct IpcListener {
 
 impl IpcListener {
     /// The resource of the listener, whose close a local type records at its drop.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     pub(crate) const fn resource(&self) -> Resource {
         self.resource
     }

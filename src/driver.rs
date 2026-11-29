@@ -60,16 +60,16 @@ mod capability;
 mod completion;
 mod control;
 mod file;
-#[cfg(all(feature = "local", target_os = "linux"))]
+#[cfg(all(feature = "local", unix))]
 mod home;
-#[cfg(all(feature = "local", target_os = "linux"))]
+#[cfg(all(feature = "local", unix))]
 pub(crate) use home::LocalTask;
 #[cfg(target_os = "windows")]
 mod iocp;
 mod ipc;
 #[cfg(unix)]
 mod pipe;
-#[cfg(all(feature = "movable", target_os = "linux"))]
+#[cfg(all(feature = "movable", unix))]
 mod plain;
 #[cfg(unix)]
 mod poller;
@@ -153,11 +153,11 @@ pub use tcp::{
 };
 pub use udp::{Arrivals, Datagram, Datagrams, UdpOptions, UdpSocket};
 // The outputs of the operations that make a resource, which the local I/O types wrap.
-#[cfg(all(feature = "local", target_os = "linux"))]
+#[cfg(all(feature = "local", unix))]
 pub(crate) use tcp::{accepted, bound as tcp_bound, connected};
-#[cfg(all(feature = "local", target_os = "linux"))]
+#[cfg(all(feature = "local", unix))]
 pub(crate) use udp::bound as udp_bound;
-#[cfg(all(feature = "local", target_os = "linux"))]
+#[cfg(all(feature = "local", unix))]
 pub(crate) use {
     file::{directory_opened, file_opened},
     ipc::{ipc_bound, ipc_connected},
@@ -166,15 +166,15 @@ pub(crate) use {
 
 use crate::completion::Entry;
 pub(crate) use completion::Completion;
-#[cfg(all(feature = "local", target_os = "linux"))]
+#[cfg(all(feature = "local", unix))]
 pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
 // The operations of the movable I/O types, and their outputs.
-#[cfg(all(feature = "movable", target_os = "linux"))]
+#[cfg(all(feature = "movable", unix))]
 pub(crate) use plain::{
     Direction, PlainSocket, QueueHandle, local_addr as plain_local_addr, options as plain_options,
     peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
 };
-#[cfg(all(feature = "movable", target_os = "linux"))]
+#[cfg(all(feature = "movable", unix))]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
 
 /// The limits of a driver, each of which bounds memory that the driver allocates when it starts,
@@ -368,7 +368,7 @@ enum Enter {
     /// In the turn: [`Driver::turn`].
     Now,
     /// In the wait that follows a turn with no work, which submits and waits in one entry.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     AtWait,
 }
 
@@ -472,7 +472,7 @@ pub(crate) struct Held {
     /// The report of a close.
     pub(crate) closed: Option<Closed>,
     /// The descriptor and the chain of an operation of a movable resource, which no driver owns.
-    #[cfg(all(feature = "movable", target_os = "linux"))]
+    #[cfg(all(feature = "movable", unix))]
     pub(crate) plain: Option<plain::Plain>,
     /// The resources of the kind of the operation. Its start sets the variant, and nothing
     /// changes the variant before the terminal event.
@@ -492,7 +492,7 @@ impl Held {
             copied: 0,
             cancelled: false,
             error: None,
-            #[cfg(all(feature = "movable", target_os = "linux"))]
+            #[cfg(all(feature = "movable", unix))]
             plain: None,
         }
     }
@@ -526,7 +526,7 @@ pub(crate) enum Payload {
     Regions(Regions),
     /// The regions of the drain of the send queue of a movable stream, and that queue, which the
     /// end of each send of the drain updates ([`plain::drained`]).
-    #[cfg(all(feature = "movable", target_os = "linux"))]
+    #[cfg(all(feature = "movable", unix))]
     Queued { regions: Regions, queue: Arc<plain::Queue> },
     /// The address of a connect or a bind, the local address that a bind gives, or the peer
     /// address that an accept writes, with its length.
@@ -705,7 +705,7 @@ pub(crate) enum Consumer {
     /// On the thread of the home, through its driver: the operation of a local type, whose future
     /// is not `Send`. The home takes the result in place and wakes the waiter that the driver
     /// keeps.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     Home,
 }
 
@@ -725,7 +725,7 @@ pub enum Reason {
     /// driver, or the driver of `Runtime::block_on` did not start, and `block_on` then gives its
     /// error. A turn of the driver also uses it, so a call in a destructor that the turn runs gets
     /// this refusal.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     NoDriver,
     /// The driver has no provided buffers ([`Driver::provide`]).
     Buffers,
@@ -792,7 +792,7 @@ pub struct Refused<T> {
 
 impl<T> Refused<T> {
     /// A refusal with `reason` that gives `value` back.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     pub(crate) const fn new(reason: Reason, value: T) -> Self {
         Self { reason, value }
     }
@@ -894,7 +894,7 @@ enum Output<T> {
     Driver(fn(i32, &mut Held) -> Option<T>),
     /// The output of a call of a local type, which also gets the operation: each resource that it
     /// makes keeps the home of its close ([`Completion::cleanup`]).
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     Local(fn(i32, &mut Held, &Completion) -> Option<T>),
 }
 
@@ -912,7 +912,7 @@ impl<'a, T> Operation<'a, T> {
 
     /// The same operation, with `output` in place of its output: the local I/O types give their own
     /// resources.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     pub(crate) fn with_output<U>(self, output: fn(i32, &mut Held, &Completion) -> Option<U>) -> Operation<'a, U> {
         Operation {
             completion: self.completion,
@@ -944,7 +944,7 @@ impl<T> Future for Operation<'_, T> {
         this.completion
             .poll_with(cx, |result, held, _operation| match this.output {
                 Output::Driver(output) => output(result, held),
-                #[cfg(all(feature = "local", target_os = "linux"))]
+                #[cfg(all(feature = "local", unix))]
                 Output::Local(output) => output(result, held, _operation),
             })
             .map(|output| output.ok().flatten().ok_or(Ended))
@@ -1666,7 +1666,7 @@ struct Shared {
     entries: Box<[Entry<Held>]>,
     requests: Requests,
     /// The closes that the drops of local resources record ([`home::Cleanup`]).
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     closes: home::Closes,
     /// The wake descriptor: the one descriptor that a wake of another thread writes, and a signal
     /// handler. On Linux, an `eventfd`. The poller watches it. A ring polls it during a wait, and
@@ -1789,21 +1789,21 @@ pub struct Driver {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     waiting: Vec<file::Waiting>,
     /// The home of a local owner on this driver, and the wake messages that it sent.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     wakes: home::Wakes,
     /// The operations of movable resources that wait here before their submission: for an earlier
     /// operation of their direction, or for room in the queue. At most one entry for each
     /// operation.
-    #[cfg(all(feature = "movable", target_os = "linux"))]
+    #[cfg(all(feature = "movable", unix))]
     following: Vec<OpId>,
     /// The consumers of the home operations: the operations of local types.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     consumers: home::Consumers,
     /// The state of [`Delivery::Controlled`].
     control: Option<control::Controlled>,
     /// The bytes that dropped sends had sent when the closes of their dropped resources ended
     /// them, for the shutdown report of a runtime.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     dropped_sent: u64,
 }
 
@@ -1961,13 +1961,18 @@ impl Driver {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
             requests: table.requests(),
+            #[cfg(feature = "local")]
+            closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
             wake_read,
         })
         .map_err(refused)?;
         let waker = file::driver_waker(&shared).map_err(refused)?;
+        let queue = Queue::Poller(poller);
+        #[cfg(feature = "local")]
+        let wakes = home::Wakes::new(&queue, &shared).map_err(Error::System)?;
         Ok(Self {
-            queue: Queue::Poller(poller),
+            queue,
             table,
             shared,
             resources: Resources::new(driver, config.resources, Some(registrar)).map_err(refused)?,
@@ -1983,7 +1988,15 @@ impl Driver {
             waker,
             jobs: room(config.operations as usize).map_err(refused)?,
             waiting: room(config.operations as usize).map_err(refused)?,
+            #[cfg(feature = "local")]
+            wakes,
+            #[cfg(feature = "movable")]
+            following: room(config.operations as usize).map_err(refused)?,
+            #[cfg(feature = "local")]
+            consumers: home::Consumers::new(config.operations, config.resources).map_err(refused)?,
             control: None,
+            #[cfg(feature = "local")]
+            dropped_sent: 0,
         })
     }
 
@@ -2082,13 +2095,13 @@ impl Driver {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
             requests: table.requests(),
-            #[cfg(all(feature = "local", target_os = "linux"))]
+            #[cfg(all(feature = "local", unix))]
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
         })
         .map_err(refused)?;
         let waker = file::driver_waker(&shared).map_err(refused)?;
-        #[cfg(all(feature = "local", target_os = "linux"))]
+        #[cfg(all(feature = "local", unix))]
         let wakes = home::Wakes::new(&queue, &shared).map_err(Error::System)?;
         Ok(Self {
             queue,
@@ -2112,14 +2125,14 @@ impl Driver {
             blocking: None,
             waker,
             jobs: room(config.operations as usize).map_err(refused)?,
-            #[cfg(all(feature = "local", target_os = "linux"))]
+            #[cfg(all(feature = "local", unix))]
             wakes,
-            #[cfg(all(feature = "movable", target_os = "linux"))]
+            #[cfg(all(feature = "movable", unix))]
             following: room(config.operations as usize).map_err(refused)?,
             #[cfg(feature = "local")]
             consumers: home::Consumers::new(config.operations, config.resources).map_err(refused)?,
             control: None,
-            #[cfg(all(feature = "local", target_os = "linux"))]
+            #[cfg(all(feature = "local", unix))]
             dropped_sent: 0,
         })
     }
@@ -2143,7 +2156,7 @@ impl Driver {
 
     /// The bytes that dropped sends had sent when the closes of their dropped resources ended
     /// them, in total.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     pub(crate) const fn dropped_sent(&self) -> u64 {
         self.dropped_sent
     }
@@ -2260,7 +2273,7 @@ impl Driver {
     /// # Errors
     ///
     /// As for [`turn`](Self::turn).
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     pub(crate) fn turn_before_wait(&mut self) -> io::Result<Turn> {
         self.turn_with(Enter::AtWait)
     }
@@ -2292,7 +2305,7 @@ impl Driver {
         more |= self.restart_starved();
         // Start the operations that waited for an operation that ended, and end the closes.
         self.attend();
-        #[cfg(all(feature = "movable", target_os = "linux"))]
+        #[cfg(all(feature = "movable", unix))]
         self.follow();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.start_waiting();
@@ -2331,7 +2344,7 @@ impl Driver {
             || self.control.as_ref().is_some_and(control::Controlled::due);
         // A drop that this turn ran, for example of a buffer, can record a close. The owner turns
         // again before it waits, so the close needs no wake.
-        #[cfg(all(feature = "local", target_os = "linux"))]
+        #[cfg(all(feature = "local", unix))]
         {
             more |= self.shared.closes.posted();
         }
@@ -2487,7 +2500,7 @@ impl Driver {
             control.deliver_all();
         }
         // An operation that waits for an earlier one of its direction never ran, so it ends now.
-        #[cfg(all(feature = "movable", target_os = "linux"))]
+        #[cfg(all(feature = "movable", unix))]
         self.end_following();
         // A spawn cannot be cancelled, and its child starts at the end of its job, so teardown
         // applies the end of each child after each spawn ended.
@@ -2532,7 +2545,7 @@ impl Driver {
             // A receive that waits for the multishot receive of its stream has no submission.
             self.end_awaiting(resource);
             self.cancel_armed(resource)?;
-            #[cfg(all(feature = "local", target_os = "linux"))]
+            #[cfg(all(feature = "local", unix))]
             self.cancel_record_send(resource)?;
         }
         let mut cancelled = 0_u32;
@@ -2612,7 +2625,7 @@ impl Driver {
     /// says so.
     pub(crate) fn completion(&mut self, id: OpId, cancel_on_drop: bool) -> Completion {
         let completion = Completion::new(Arc::clone(&self.shared), id, cancel_on_drop);
-        #[cfg(all(feature = "local", target_os = "linux"))]
+        #[cfg(all(feature = "local", unix))]
         if self.consumers.calls
             && let Some(tag) = self.table.resources_mut(id)
         {
@@ -2623,7 +2636,7 @@ impl Driver {
     }
 
     /// The consumer of an operation that starts now.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     const fn consumer(&self) -> Consumer {
         if self.consumers.calls {
             Consumer::Home
@@ -2781,7 +2794,7 @@ impl Driver {
             file::ended(&mut self.resources, &mut self.pending, tag);
         }
         match outcome {
-            #[cfg(all(feature = "local", target_os = "linux"))]
+            #[cfg(all(feature = "local", unix))]
             Outcome::Ready
                 if self
                     .table
@@ -2818,7 +2831,7 @@ impl Driver {
             }
             self.taken = taken;
         }
-        #[cfg(all(feature = "local", target_os = "linux"))]
+        #[cfg(all(feature = "local", unix))]
         self.take_closes();
         if mem::take(&mut self.resources.recancel) {
             self.recancel();
@@ -2903,9 +2916,9 @@ impl Driver {
         };
         match tag.resource {
             Some(resource) => self.start(id, resource, tag.kind),
-            #[cfg(all(feature = "movable", target_os = "linux"))]
+            #[cfg(all(feature = "movable", unix))]
             None => self.advance(id),
-            #[cfg(not(all(feature = "movable", target_os = "linux")))]
+            #[cfg(not(all(feature = "movable", unix)))]
             None => true,
         }
     }
@@ -2950,7 +2963,7 @@ impl Driver {
             self.complete_now(id, -ECANCELED);
             return;
         }
-        #[cfg(all(feature = "movable", target_os = "linux"))]
+        #[cfg(all(feature = "movable", unix))]
         if self.unfollow(id) {
             self.complete_now(id, -ECANCELED);
             return;
@@ -3010,11 +3023,11 @@ impl Driver {
         let (resources, selected) = (&mut self.resources, &mut self.selected);
         #[cfg(target_os = "linux")]
         let (waking, watched) = (&mut self.waking, self.watched.get());
-        #[cfg(all(feature = "local", target_os = "linux"))]
+        #[cfg(all(feature = "local", unix))]
         let (wakes, consumers) = (&mut self.wakes, &mut self.consumers);
         #[cfg(unix)]
         let (children, ring_wait) = (&mut self.children, self.report.route(Call::WaitChild) == Route::Ring);
-        #[cfg(all(feature = "movable", target_os = "linux"))]
+        #[cfg(all(feature = "movable", unix))]
         let following = &mut self.following;
         for cqe in native.iter_mut().flatten().chain(kept.iter_mut().flatten()) {
             completed += 1;
@@ -3049,7 +3062,7 @@ impl Driver {
                         // the multishot receive again then.
                         selected.starve(Starved::Multishot(resource), |_| true);
                     }
-                    #[cfg(all(feature = "local", target_os = "linux"))]
+                    #[cfg(all(feature = "local", unix))]
                     consumers.wake_waiter(owned.directions.take_reader());
                     if !event.more {
                         resources.in_flight -= 1;
@@ -3059,7 +3072,7 @@ impl Driver {
             }
             // The terminal completion of the send of a record wakes the future, or the abandoned
             // rule applies to it. A part of a send of each byte goes again after the harvest.
-            #[cfg(all(feature = "local", target_os = "linux"))]
+            #[cfg(all(feature = "local", unix))]
             if let Some((resource, Half::Write)) = record {
                 if let Some(owned) = resources.get(resource) {
                     let (needs, waiter) = owned.directions.record_sent(cqe.res);
@@ -3121,7 +3134,7 @@ impl Driver {
             // A send of the drain of a movable send queue goes again with the regions that wait, at
             // this home, after the harvest: the table does not see this completion
             // ([`plain::drained`]). Its last one ends it.
-            #[cfg(all(feature = "movable", target_os = "linux"))]
+            #[cfg(all(feature = "movable", unix))]
             if let Some(id) = op
                 && let Some(Tag {
                     kind: Kind::Queued,
@@ -3215,7 +3228,7 @@ impl Driver {
                 }
                 // A wake message of this driver completed. If it failed, it did not reach its
                 // home, and the wake descriptor wakes the home instead.
-                #[cfg(all(feature = "local", target_os = "linux"))]
+                #[cfg(all(feature = "local", unix))]
                 (Outcome::Control(data), _) if home::Wakes::is_message(data) => {
                     wakes.complete(data, cqe.res);
                     continue;
@@ -3244,7 +3257,7 @@ impl Driver {
                 }
                 tcp::after(resources, pending, tag);
             } else {
-                #[cfg(all(feature = "local", target_os = "linux"))]
+                #[cfg(all(feature = "local", unix))]
                 if tag.consumer == Consumer::Home {
                     slot.publish_home(id, event.result);
                     consumers.wake(id);
@@ -3483,16 +3496,16 @@ impl Drop for Driver {
         {
             drop(ring.unregister_files());
         }
-        #[cfg(all(feature = "local", target_os = "linux"))]
+        #[cfg(all(feature = "local", unix))]
         self.settle_messages();
         // The kernel uses nothing of an operation that waits for its start, so it leaks nothing.
-        #[cfg(all(feature = "movable", target_os = "linux"))]
+        #[cfg(all(feature = "movable", unix))]
         self.end_following();
         let busy = self.busy();
         for entry in &self.shared.entries {
             entry.close();
         }
-        #[cfg(all(feature = "local", target_os = "linux"))]
+        #[cfg(all(feature = "local", unix))]
         {
             self.consumers.end();
             for owned in &mut self.resources.slots {

@@ -1,17 +1,24 @@
-//! The declarations of `sched_getaffinity`, `sched_setaffinity`, `getrandom`, and the directory
-//! calls, from the C library, glibc or musl, and their safe forms.
+//! The system calls of the runtime and their safe forms: the CPU set of a thread, its binding,
+//! random bytes, and on Linux the directory calls.
 //!
-//! Each item agrees with `sched.h`, `sys/random.h`, `dirent.h`, and `errno.h` of glibc (2.25 or
-//! later) and musl (1.1.20 or later) on x86_64 and aarch64. Both wrappers of the affinity calls
-//! return 0, and the one of `sched_getaffinity` clears the part of the mask that the kernel did not
-//! write. A `pid` of 0 names the calling thread.
+//! On Linux, each item agrees with `sched.h`, `sys/random.h`, `dirent.h`, and `errno.h` of glibc
+//! (2.25 or later) and musl (1.1.20 or later) on x86_64 and aarch64. Both wrappers of the affinity
+//! calls return 0, and the one of `sched_getaffinity` clears the part of the mask that the kernel
+//! did not write. A `pid` of 0 names the calling thread.
+//!
+//! On macOS, `getentropy` and `ENOTSUP` agree with `sys/random.h` and `sys/errno.h` of the macOS
+//! 27.2 SDK. macOS has no CPU set of a thread and no CPU binding.
 
-use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
+#[cfg(target_os = "linux")]
+use core::ffi::{CStr, c_char, c_uint};
+use core::ffi::{c_int, c_void};
+#[cfg(target_os = "linux")]
 use core::ptr::NonNull;
 use std::io;
 
 use super::placement::CpuSet;
 
+#[cfg(target_os = "linux")]
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
     /// `int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask)`.
@@ -30,14 +37,32 @@ unsafe extern "C" {
     fn __errno_location() -> *mut c_int;
 }
 
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "the C library of macOS gives this function")]
+unsafe extern "C" {
+    /// `int getentropy(void *buf, size_t buflen)`.
+    fn getentropy(buf: *mut c_void, buflen: usize) -> c_int;
+}
+
+/// `ENOTSUP` of macOS: the error of a binding, which the system does not have.
+#[cfg(target_os = "macos")]
+const ENOTSUP: c_int = 45;
+
+/// The most bytes of one call of `getentropy`.
+#[cfg(target_os = "macos")]
+const ENTROPY_BYTES: usize = 256;
+
 /// The offset of `d_name` in `struct dirent` of glibc and musl on x86_64 and aarch64: after
 /// `d_ino` (8 bytes), `d_off` (8), `d_reclen` (2), and `d_type` (1).
+#[cfg(target_os = "linux")]
 const NAME_OFFSET: usize = 19;
 
 /// The most interrupted calls of `getrandom` in one fill.
+#[cfg(target_os = "linux")]
 const INTERRUPTS: u32 = 64;
 
 /// The CPU set of the calling thread.
+#[cfg(target_os = "linux")]
 #[expect(unsafe_code, reason = "the kernel writes at most the mask that the call names")]
 pub(super) fn affinity() -> io::Result<CpuSet> {
     let mut set = CpuSet::new();
@@ -50,6 +75,7 @@ pub(super) fn affinity() -> io::Result<CpuSet> {
 }
 
 /// Binds the calling thread to `set`.
+#[cfg(target_os = "linux")]
 #[expect(unsafe_code, reason = "the kernel reads at most the mask that the call names")]
 pub(super) fn bind(set: &CpuSet) -> io::Result<()> {
     let words = set.words();
@@ -60,8 +86,21 @@ pub(super) fn bind(set: &CpuSet) -> io::Result<()> {
     Ok(())
 }
 
+/// Refuses with `ENOTSUP`: macOS has no CPU set of a thread.
+#[cfg(target_os = "macos")]
+pub(super) fn affinity() -> io::Result<CpuSet> {
+    Err(io::Error::from_raw_os_error(ENOTSUP))
+}
+
+/// Refuses the binding of the calling thread with `ENOTSUP`: macOS has no CPU binding.
+#[cfg(target_os = "macos")]
+pub(super) fn bind(_: &CpuSet) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(ENOTSUP))
+}
+
 /// Fills `buffer` with random bytes of the kernel. The call waits until the kernel initialized
 /// its generator, at boot.
+#[cfg(target_os = "linux")]
 #[expect(unsafe_code, reason = "the kernel writes at most the bytes that the call names")]
 pub(super) fn random(buffer: &mut [u8]) -> io::Result<()> {
     let mut filled = 0;
@@ -85,9 +124,25 @@ pub(super) fn random(buffer: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Fills `buffer` with random bytes of the kernel, in calls of at most [`ENTROPY_BYTES`]. Each call
+/// fills all of its bytes or fails.
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "the kernel writes at most the bytes that the call names")]
+pub(super) fn random(buffer: &mut [u8]) -> io::Result<()> {
+    for chunk in buffer.chunks_mut(ENTROPY_BYTES) {
+        // SAFETY: `chunk` is `chunk.len()` writable bytes, at most `ENTROPY_BYTES`.
+        if unsafe { getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// A directory that is open for [`Directory::next`]. A drop closes it.
+#[cfg(target_os = "linux")]
 pub(super) struct Directory(NonNull<c_void>);
 
+#[cfg(target_os = "linux")]
 impl Directory {
     /// Opens the directory at `path`. The C library allocates its buffer, and a refusal gives
     /// `ENOMEM`.
@@ -123,6 +178,7 @@ impl Directory {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Directory {
     #[expect(unsafe_code, reason = "`closedir` closes the directory that `opendir` gave")]
     fn drop(&mut self) {

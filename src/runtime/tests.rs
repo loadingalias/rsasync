@@ -32,31 +32,28 @@ fn completed<T: core::fmt::Debug>(outcome: TaskOutcome<T>) -> T {
     }
 }
 
+/// The directory that lists the open descriptors of this process.
+const DESCRIPTORS: &str = if cfg!(target_os = "linux") {
+    "/proc/self/fd"
+} else {
+    "/dev/fd"
+};
+
 /// The open descriptors of this process. The descriptor of the listing itself is closed again, so
 /// it is not in the list.
 fn descriptors() -> Vec<u32> {
-    let listed: Vec<u32> = std::fs::read_dir("/proc/self/fd")
+    let listed: Vec<u32> = std::fs::read_dir(DESCRIPTORS)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_str().unwrap().parse().unwrap())
         .collect();
     listed
         .into_iter()
-        .filter(|fd| std::path::Path::new(&alloc::format!("/proc/self/fd/{fd}")).exists())
+        .filter(|fd| std::path::Path::new(&alloc::format!("{DESCRIPTORS}/{fd}")).exists())
         .collect()
 }
 
-/// The io_uring rings of this process.
-fn rings() -> usize {
-    descriptors()
-        .into_iter()
-        .filter(|fd| {
-            std::fs::read_link(alloc::format!("/proc/self/fd/{fd}"))
-                .is_ok_and(|target| target.as_os_str() == "anon_inode:[io_uring]")
-        })
-        .count()
-}
-
 /// The threads of this process: each thread ID with its name.
+#[cfg(target_os = "linux")]
 fn threads() -> Vec<(String, String)> {
     std::fs::read_dir("/proc/self/task")
         .unwrap()
@@ -67,6 +64,46 @@ fn threads() -> Vec<(String, String)> {
                 entry.file_name().to_string_lossy().into_owned(),
                 String::from(name.trim()),
             ))
+        })
+        .collect()
+}
+
+/// The threads of this process: each thread ID with its name, from `proc_pidinfo` of `libproc.h`
+/// and `sys/proc_info.h` of the macOS 27.2 SDK.
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "the kernel writes at most the buffer that each call names")]
+fn threads() -> Vec<(String, String)> {
+    /// `PROC_PIDTHREADINFO`: a `struct proc_threadinfo` of one thread.
+    const THREAD_INFO: c_int = 5;
+    /// `PROC_PIDLISTTHREADS`: the `uint64_t` handle of each thread.
+    const LIST_THREADS: c_int = 6;
+    /// `sizeof(struct proc_threadinfo)`, and the offset of its last field, `pth_name`, of
+    /// `MAXTHREADNAMESIZE` (64) bytes.
+    const INFO_BYTES: usize = 112;
+    const NAME_OFFSET: usize = 48;
+    unsafe extern "C" {
+        /// `int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize)`.
+        fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut core::ffi::c_void, size: c_int) -> c_int;
+    }
+    let pid = c_int::try_from(std::process::id()).unwrap();
+    let mut handles = [0_u64; 1024];
+    let room = c_int::try_from(size_of_val(&handles)).unwrap();
+    // SAFETY: the buffer is `room` writable bytes.
+    let listed = unsafe { proc_pidinfo(pid, LIST_THREADS, 0, handles.as_mut_ptr().cast(), room) };
+    assert!(listed > 0 && listed < room, "the list of threads fits");
+    let count = usize::try_from(listed).unwrap() / size_of::<u64>();
+    handles[..count]
+        .iter()
+        .map(|&handle| {
+            let mut info = [0_u8; INFO_BYTES];
+            let size = c_int::try_from(INFO_BYTES).unwrap();
+            // SAFETY: the buffer is `size` writable bytes. A thread that ended gives 0 bytes.
+            let wrote = unsafe { proc_pidinfo(pid, THREAD_INFO, handle, info.as_mut_ptr().cast(), size) };
+            let name = (wrote == size)
+                .then(|| core::ffi::CStr::from_bytes_until_nul(&info[NAME_OFFSET..]).ok())
+                .flatten()
+                .map_or_else(String::new, |name| String::from(name.to_str().unwrap()));
+            (alloc::format!("{handle}"), name)
         })
         .collect()
 }
@@ -99,10 +136,11 @@ struct Limit {
     max: u64,
 }
 
-/// `RLIMIT_NOFILE` of `include/uapi/asm-generic/resource.h`, which x86_64 and aarch64 use.
-const RLIMIT_NOFILE: c_int = 7;
+/// `RLIMIT_NOFILE`: of `include/uapi/asm-generic/resource.h` on Linux, which x86_64 and aarch64
+/// use, and of `sys/resource.h` of the macOS 27.2 SDK, where 7 is `RLIMIT_NPROC`.
+const RLIMIT_NOFILE: c_int = if cfg!(target_os = "linux") { 7 } else { 8 };
 
-#[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
+#[expect(unsafe_code, reason = "the C library of each target gives these functions")]
 unsafe extern "C" {
     fn getrlimit(resource: c_int, limit: *mut Limit) -> c_int;
     fn setrlimit(resource: c_int, limit: *const Limit) -> c_int;
@@ -230,13 +268,21 @@ fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_co
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back_on_io_uring() {
     a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back(Backend::IoUring);
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back_on_epoll() {
     a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back(Backend::Epoll);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back_on_kqueue() {
+    a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back(Backend::Kqueue);
 }
 
 /// A cancel ends a factory spawn whether it comes before the worker calls the factory, which then
@@ -285,6 +331,7 @@ fn a_cancel_ends_a_factory_spawn_before_or_after_its_worker_places_it() {
 
 /// The first CPU of the physical core of `cpu`, from the topology files of the kernel: a list in
 /// ascending order begins with it.
+#[cfg(target_os = "linux")]
 fn first_sibling(cpu: u32) -> u32 {
     let path = alloc::format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
     let siblings = std::fs::read_to_string(path).unwrap();
@@ -294,6 +341,7 @@ fn first_sibling(cpu: u32) -> u32 {
 /// Each worker of `Dedicated` runs on one CPU, of a physical core that no other worker has, and its
 /// thread reports the same CPU as the start.
 #[test]
+#[cfg(target_os = "linux")]
 fn dedicated_placement_pins_each_worker_to_one_cpu_of_its_own_physical_core() {
     let mut cores: Vec<u32> = sys::affinity().unwrap().iter().map(first_sibling).collect();
     cores.sort_unstable();
@@ -322,6 +370,7 @@ fn dedicated_placement_pins_each_worker_to_one_cpu_of_its_own_physical_core() {
 /// An exact CPU that is not in the CPU set of the process runs its worker unpinned with the
 /// fallback in the report, and a strict selection refuses the plan before a worker starts.
 #[test]
+#[cfg(target_os = "linux")]
 fn an_exact_cpu_outside_the_cpu_set_runs_unpinned_and_a_strict_plan_refuses() {
     let allowed = sys::affinity().unwrap();
     let inside = allowed.iter().next().unwrap();
@@ -357,6 +406,45 @@ fn an_exact_cpu_outside_the_cpu_set_runs_unpinned_and_a_strict_plan_refuses() {
     );
     assert!(refused.cleanup().is_empty());
     assert_no_new_thread(&threads_before);
+}
+
+/// macOS has no CPU binding: a placement that binds runs its worker unpinned with its fallback in
+/// the report, and with a strict selection the start fails.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_placement_that_binds_runs_unpinned_on_macos_and_a_strict_one_fails_the_start() {
+    /// `ENOTSUP` of `sys/errno.h` of the macOS 27.2 SDK.
+    const ENOTSUP: i32 = 45;
+    let start = |placement, selection| {
+        Runtime::builder()
+            .local_workers(1)
+            .placement(placement, selection)
+            .build()
+    };
+    let fallback = |placement| {
+        let runtime = start(placement, Selection::Permissive).unwrap();
+        let [worker] = runtime.report().workers() else {
+            panic!("one worker");
+        };
+        assert_eq!(worker.placement().applied(), None);
+        worker.placement().fallback()
+    };
+    assert_eq!(fallback(Placement::Dedicated), Some(Fallback::NoTopology));
+    assert_eq!(fallback(Placement::Exact([0].into())), Some(Fallback::Refused(ENOTSUP)));
+    assert_matches!(
+        start(Placement::Dedicated, Selection::Strict).unwrap_err().cause(),
+        Cause::Plan(PlanError::Refused {
+            worker: 0,
+            fallback: Fallback::NoTopology
+        })
+    );
+    assert_matches!(
+        start(Placement::Exact([0].into()), Selection::Strict).unwrap_err().cause(),
+        Cause::Worker {
+            index: 0,
+            error: WorkerError::Placement(error)
+        } if error.raw_os_error() == Some(ENOTSUP)
+    );
 }
 
 /// A host of 16 CPUs: 8 physical cores with SMT siblings `c` and `c + 8`, two NUMA nodes, and
@@ -499,24 +587,33 @@ fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released(back
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released_on_io_uring() {
     block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released(Backend::IoUring);
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released_on_epoll() {
     block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released(Backend::Epoll);
 }
 
-/// A root that only waits for a value from another thread makes no driver.
+#[test]
+#[cfg(target_os = "macos")]
+fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released_on_kqueue() {
+    block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released(Backend::Kqueue);
+}
+
+/// A root that only waits for a value from another thread makes no driver: it opens no descriptor,
+/// and each driver opens some.
 #[test]
 fn a_root_that_only_waits_starts_no_driver() {
     let runtime = Runtime::builder().build().unwrap();
-    let before = rings();
+    let before = descriptors();
     let (sender, mut receiver) = oneshot::channel::<u32>(&budget()).unwrap();
     let sending = thread::spawn(move || sender.send(7).unwrap());
     let (value, during) = runtime
-        .block_on(async { (receiver.recv().await.unwrap(), rings()) })
+        .block_on(async { (receiver.recv().await.unwrap(), descriptors()) })
         .unwrap();
     sending.join().unwrap();
     assert_eq!((value, during), (7, before));
@@ -548,13 +645,21 @@ fn a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_d
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver_on_io_uring() {
     a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver(Backend::IoUring);
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver_on_epoll() {
     a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver(Backend::Epoll);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver_on_kqueue() {
+    a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver(Backend::Kqueue);
 }
 
 /// One value of a new generator of the owner of this thread.
@@ -980,6 +1085,27 @@ fn the_report_gives_the_count_of_a_send_that_a_peer_never_read() {
     assert_eq!(u64::try_from(received.len()).unwrap(), sent);
 }
 
+/// Whether the process `pid` is a zombie, or `None` when no process has the ID: from `/proc` on
+/// Linux, and from `ps` on macOS.
+fn zombie(pid: u32) -> Option<bool> {
+    cfg_select! {
+        target_os = "linux" => {
+            let stat = std::fs::read_to_string(alloc::format!("/proc/{pid}/stat")).ok()?;
+            Some(stat.contains(") Z "))
+        }
+        _ => {
+            let pid = alloc::format!("{pid}");
+            let output = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8(output.stdout).unwrap();
+            let state = state.trim();
+            (!state.is_empty()).then(|| state.starts_with('Z'))
+        }
+    }
+}
+
 /// At the shutdown, a child with the kill policy dies and the driver reaps it, so its process entry
 /// goes. A child with the keep policy runs on, and the report counts it.
 #[test]
@@ -1012,12 +1138,8 @@ fn a_kill_child_dies_and_a_keep_child_runs_on_and_the_report_counts_it() {
     let [killed, kept] = [(); 2].map(|()| received.recv().unwrap());
     let report = runtime.shutdown();
     assert_eq!(report.workers()[0].kept(), 1);
-    assert!(
-        !std::path::Path::new(&alloc::format!("/proc/{killed}")).exists(),
-        "the child of the kill policy was not reaped"
-    );
-    let stat = std::fs::read_to_string(alloc::format!("/proc/{kept}/stat")).unwrap();
-    assert!(!stat.contains(") Z "), "the child of the keep policy ended");
+    assert_eq!(zombie(killed), None, "the child of the kill policy was not reaped");
+    assert_eq!(zombie(kept), Some(false), "the child of the keep policy ended");
     let killed = Command::new("kill")
         .args(["-9", &alloc::format!("{kept}")])
         .status()
@@ -1028,6 +1150,7 @@ fn a_kill_child_dies_and_a_keep_child_runs_on_and_the_report_counts_it() {
 /// The report of a plan gives the mode of each worker, and the CPUs that it shares with another
 /// worker: none for workers pinned to two CPUs, and each CPU of the process for unpinned workers.
 #[test]
+#[cfg(target_os = "linux")]
 fn the_report_gives_the_mode_of_each_worker_and_the_cpus_that_it_shares() {
     let allowed = sys::affinity().unwrap();
     let mut cpus = allowed.iter();
@@ -1054,6 +1177,7 @@ fn the_report_gives_the_mode_of_each_worker_and_the_cpus_that_it_shares() {
 /// A plan with more workers than CPUs refuses before a worker starts, with both counts, and the
 /// same plan starts when the builder allows oversubscription.
 #[test]
+#[cfg(target_os = "linux")]
 fn a_plan_with_more_workers_than_cpus_refuses_unless_the_builder_allows_oversubscription() {
     let cpus = sys::affinity().unwrap().len();
     let builder = || Runtime::builder().local_workers(cpus).movable_workers(1);
@@ -1215,6 +1339,7 @@ fn a_shutdown_waits_for_the_running_compute_job_and_reports_the_jobs() {
 /// The plan counts the compute threads with the workers: one thread more than the CPUs refuses,
 /// and a plan that fits reports its compute threads, which share each CPU of each worker.
 #[test]
+#[cfg(target_os = "linux")]
 fn the_plan_counts_the_compute_threads_with_the_workers_and_reports_them() {
     let allowed = sys::affinity().unwrap();
     let cpus = allowed.len();

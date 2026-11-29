@@ -167,7 +167,8 @@ fn prepare(start: Start) -> Result<(RingOwner, WorkerReport, ChaCha20Rng), Worke
             Err(error) => plan.fallback = Some(Fallback::Refused(error.raw_os_error().unwrap_or(0))),
         }
     }
-    // On Linux, the driver runs io_uring, or epoll, and the home of an owner runs on both.
+    // The driver runs io_uring or epoll on Linux, and kqueue on macOS. The home of an owner runs on
+    // each.
     let mut driver = Driver::new(driver).map_err(WorkerError::Driver)?;
     if let Some(submitter) = blocking {
         driver.use_blocking(submitter);

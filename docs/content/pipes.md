@@ -121,7 +121,7 @@ room in a full pipe.
 ## Use pipes from a task
 
 A task of a [runtime](runtime.md) owner uses `rsasync::local::PipeReader` and
-`rsasync::local::PipeWriter` (Linux). `PipeReader::adopt(fd)` and `PipeWriter::adopt(fd)` take a
+`rsasync::local::PipeWriter` (Linux and macOS). `PipeReader::adopt(fd)` and `PipeWriter::adopt(fd)` take a
 pipe end, as `Driver::adopt_reader` and `Driver::adopt_writer` do. A local
 [child](processes.md#use-child-processes-from-a-task) gives its piped standard streams as these
 types. `recv`, `send`, `send_vectored`, and `close` have the meaning and the output of their driver

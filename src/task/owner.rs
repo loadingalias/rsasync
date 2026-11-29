@@ -260,7 +260,10 @@ pub(super) fn init<T>(mut memory: alloc::sync::Arc<MaybeUninit<T>>, value: T) ->
 /// The settings of the driver that an owner makes at its first operation that needs a home
 /// (`RingOwner::lazy`): its limits, the blocking service, and the provided buffers, which the budget
 /// charges then.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(super) struct Lazy {
     pub(super) config: crate::driver::Config,
     pub(super) blocking: Option<crate::blocking::Submitter>,
@@ -279,29 +282,50 @@ pub(super) struct Local {
     queue: RefCell<VecDeque<u32>>,
     /// The homes with a ring that a wake on this thread signals with a message from the ring of
     /// this owner (`ring`). It has no room if this home can have no ring.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) outbox: RefCell<Vec<Arc<crate::driver::Home>>>,
     /// The driver of this owner, the home of the operations of its tasks (`ring`).
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) driver: RefCell<Option<crate::driver::Driver>>,
     /// The limits of the driver that this owner makes at the first operation that needs a home,
     /// if it has no driver.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) lazy: Cell<Option<Lazy>>,
     /// The live tasks that the end of the last `block_on` cancelled.
     pub(super) cancelled: Cell<u32>,
     /// The owner has a driver, so the messages of its outbox go out at its next turn or wait.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) sends: Cell<bool>,
     /// The home got its ring after the last turn, so the next park returns at once: the turn
     /// after it takes the list and the root flag before a wait in the ring (`slot`).
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) switched: Cell<bool>,
     /// The error of a driver that did not start, which fails the owner at its next turn (`ring`).
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) failure: Cell<Option<crate::driver::Error>>,
     /// The generator of this owner, and the index of its next child (`task::generator`).
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) generator: RefCell<Option<(rscrypto::ChaCha20Rng, u64)>>,
     live: Cell<u32>,
     /// The end of `block_on` refuses new spawns.
@@ -314,14 +338,20 @@ pub(super) struct Local {
     pub(super) timers: RefCell<Option<(Timers, NativeClock)>>,
     pub(super) waiting: List,
     /// The task that the owner polls, with the data and the vtable of its own waker.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     polling: Cell<Option<Polling>>,
     _charge: Permit,
 }
 
 /// The task that an owner polls: a home operation that the task's own waker polls wakes the task
 /// directly ([`crate::driver::LocalTask`]).
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[derive(Clone, Copy)]
 struct Polling {
     task: crate::driver::LocalTask,
@@ -376,7 +406,10 @@ impl Local {
         let mut free = room(slots as usize).map_err(refused)?;
         free.extend((0..slots).rev());
         let queue = VecDeque::from(room(slots as usize).map_err(refused)?);
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         let outbox = RefCell::new(room(outbox).map_err(refused)?);
         let shared = try_arc(Shared::new(words, next, home, shared_charge)).map_err(refused)?;
         let root = alloc::sync::Arc::try_new(RootRef {
@@ -391,20 +424,41 @@ impl Local {
             memory,
             free: RefCell::new(free),
             queue: RefCell::new(queue),
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             outbox,
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             driver: RefCell::new(None),
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             lazy: Cell::new(None),
             cancelled: Cell::new(0),
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             sends: Cell::new(false),
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             switched: Cell::new(false),
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             failure: Cell::new(None),
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             generator: RefCell::new(None),
             live: Cell::new(0),
             closed: Cell::new(false),
@@ -412,7 +466,10 @@ impl Local {
             poll_budget: Cell::new(super::DEFAULT_POLL_BUDGET.get()),
             timers: RefCell::new(None),
             waiting: List::new(),
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             polling: Cell::new(None),
             _charge: charge,
         })
@@ -520,7 +577,10 @@ impl Local {
     }
 
     /// Whether the `block_on` of this owner ended, or failed: it refuses each new task.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn closed(&self) -> bool {
         self.closed.get()
     }
@@ -533,7 +593,10 @@ impl Local {
     }
 
     /// The task that this owner polls, when `waker` is that task's own waker.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn polling_task(&self, waker: &Waker) -> Option<crate::driver::LocalTask> {
         let polling = self.polling.get()?;
         (core::ptr::eq(waker.data(), polling.data) && core::ptr::eq(waker.vtable(), polling.vtable))
@@ -542,7 +605,10 @@ impl Local {
 
     /// Wakes `task` of this owner on its thread: a task that was idle goes to the local ready
     /// queue, with no remote-ready list. A task of another generation does not change.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn wake_local(&self, task: crate::driver::LocalTask) {
         // The next turn polls the task: its entry and its memory load while the wake changes its
         // word.
@@ -554,7 +620,10 @@ impl Local {
     }
 
     /// The part of this owner that each thread can change.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn shared(&self) -> &Arc<Shared> {
         &self.shared
     }
@@ -589,7 +658,10 @@ impl Local {
             return self.finish(slot, entry, outcome);
         }
         let Entry { task, waker } = &mut entry;
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         self.polling.set(Some(Polling {
             task: crate::driver::LocalTask {
                 slot,
@@ -603,7 +675,10 @@ impl Local {
                 task.as_mut().poll(&mut Context::from_waker(waker))
             })
         }));
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         self.polling.set(None);
         match polled {
             Ok(Poll::Pending) => {
@@ -706,7 +781,10 @@ impl Local {
     /// the deadline of the next timer and the coarsening of the storage after it.
     #[cfg_attr(
         not(any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
             target_os = "macos",
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         )),
@@ -803,7 +881,10 @@ pub(super) struct Enter {
     local: Rc<Local>,
     previous: Option<Rc<Local>>,
     previous_home: *const Shared,
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     previous_owner: *const Local,
     pub(super) ended: bool,
 }
@@ -812,13 +893,19 @@ impl Enter {
     pub(super) fn new(local: &Rc<Local>) -> Self {
         let previous = super::CURRENT.with(|current| current.replace(Some(Rc::clone(local))));
         let previous_home = super::HOME.with(|home| home.replace(Arc::as_ptr(&local.shared)));
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         let previous_owner = super::OWNER.with(|owner| owner.replace(Rc::as_ptr(local)));
         Self {
             local: Rc::clone(local),
             previous,
             previous_home,
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             previous_owner,
             ended: false,
         }
@@ -831,13 +918,19 @@ impl Drop for Enter {
             self.local.fail_all();
         }
         super::HOME.with(|home| home.set(self.previous_home));
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         super::OWNER.with(|owner| owner.set(self.previous_owner));
         let previous = self.previous.take();
         super::CURRENT.with(|current| current.replace(previous));
         // No later turn of this owner sends the messages of a wake that came after its last turn,
         // such as a wake from the drop of the root.
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         for home in self.local.outbox.borrow_mut().drain(..) {
             home.interrupt();
         }

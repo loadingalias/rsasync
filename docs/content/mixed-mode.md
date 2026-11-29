@@ -1,7 +1,7 @@
 # Run local and movable work in one runtime
 
-A runtime can have local workers and movable workers at one time (Linux, the default features
-`local` and `movable`). A local worker owns its tasks, so they can hold `!Send` state and stay on
+A runtime can have local workers and movable workers at one time (Linux and macOS, the default
+features `local` and `movable`). A local worker owns its tasks, so they can hold `!Send` state and stay on
 one thread. A movable worker polls the tasks of one pool, and an idle movable worker steals them.
 Use local workers for state that one thread owns, such as the connections of a thread-per-core
 server. Use movable workers for `Send` work whose load is uneven.
@@ -82,8 +82,8 @@ too, because each movable worker, as each `block_on`, is a local owner that runs
 
 ## Run the examples
 
-Two examples run the movable workers on Linux, on io_uring. Each one prints one line for each
-outcome, and it ends with a shutdown that has no live debt.
+Two examples run the movable workers on Linux and macOS, with the same output on both. Each one
+prints one line for each outcome, and it ends with a shutdown that has no live debt.
 
 - `cargo run -p movable_only` runs a runtime with two movable workers and no local worker. 64 echo
   tasks and 8 tasks that use the CPU run in the pool at one time, and an accept loop gives each

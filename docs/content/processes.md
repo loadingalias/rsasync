@@ -189,7 +189,7 @@ teardown, nothing reaps a kept child: it stays a zombie after its end until this
 
 ## Use child processes from a task
 
-A task of a [runtime](runtime.md) owner uses `rsasync::local::Child` (Linux). Each call takes no
+A task of a [runtime](runtime.md) owner uses `rsasync::local::Child` (Linux and macOS). Each call takes no
 driver argument, and it has the meaning of its driver call. A spawn runs on the [blocking service of
 the runtime](runtime.md#the-blocking-service), so a runtime with `blocking(None)` refuses it with
 `Reason::Blocking` and gives the command back.

@@ -7,10 +7,12 @@ release yet.
 
 The runtime needs the `local` feature, which is on by default. The movable workers, `spawn_movable`,
 and `rsasync::movable` need the `movable` feature too, which is also on by default. A build with
-`default-features = false, features = ["local"]` has the local mode only: no movable code. It is
-on Linux only, on x86_64 and aarch64. A worker runs its driver on io_uring, or on epoll when the kernel refuses io_uring (see
-[Capability report](capability-report.md)). macOS and Windows get local workers later. Until then,
-use [`LocalOwner`](tasks.md) or [driver-only use](driver-only.md) there.
+`default-features = false, features = ["local"]` has the local mode only: no movable code. The
+runtime is on Linux and macOS, on x86_64 and aarch64. On Linux, a worker runs its driver on
+io_uring, or on epoll when the kernel refuses io_uring (see
+[Capability report](capability-report.md)). On macOS, it runs its driver on [kqueue](kqueue.md).
+Windows gets local workers later. Until then, use [`LocalOwner`](tasks.md) or
+[driver-only use](driver-only.md) there.
 
 ## Start a runtime
 
@@ -86,7 +88,8 @@ used again.
   has its `worker()` and its `outcome()`.
 
 For example, a process whose descriptor limit (`ulimit -n`) leaves worker 2 of 4 too few
-descriptors for its driver gets this report. The Linux tests of the runtime check this case:
+descriptors for its driver gets this report. The tests of the runtime check this case on Linux and
+macOS:
 
 | Part | Value |
 | --- | --- |
@@ -354,6 +357,17 @@ system refuses then fails its start with `WorkerError::Placement`.
 `Exact` refuses with `DuplicateCpu` or `NoSuchCpu` for a CPU that it names two times, or that is
 not below `MAX_CPUS` (4096).
 
+### Placement on macOS
+
+macOS has no CPU set of a thread and no CPU binding, so the kernel places each worker thread. The
+host facts give only `online()`, the online CPUs. Each other fact is `None` or `Quota::Unknown`.
+
+| `Placement` | With `Selection::Permissive` | With `Selection::Strict` |
+| --- | --- | --- |
+| `Domain`, `Dedicated` | The worker runs unpinned, with `Fallback::NoTopology` | `build()` refuses with `PlanError::Refused`, before a worker starts |
+| `Exact(cpus)` | The worker runs unpinned, with `Fallback::Refused(45)` (`ENOTSUP`) | The start fails with `WorkerError::Placement`, whose error is `ENOTSUP` |
+| `Unpinned` | No binding | No binding |
+
 ### Share CPUs
 
 One plan places the local and the movable workers together. A worker that waits for its CPU adds
@@ -364,7 +378,7 @@ that wait to the latency of each of its tasks, so a sharing of CPUs is always yo
   CPU set of the process, and at most the CPU quota of its cgroup, rounded up.
 - `oversubscription(Oversubscription::Allow)` starts such a plan. The kernel then divides the time
   of the CPUs among the workers.
-- A host that gives no CPU set gives no count, so no plan refuses there.
+- A host that gives no CPU set, such as macOS, gives no count, so no plan refuses there.
 
 `runtime.report().workers()[i].mode()` gives `Mode::Local` or `Mode::Movable`, and `shared()`
 gives the CPUs of worker `i` that another worker of the runtime can also run on. It is empty when
@@ -447,9 +461,9 @@ CPU work that cannot yield goes to the [compute service](blocking-service.md#the
 
 ## Run the examples
 
-These examples use the runtime on Linux. Each one prints one line for each outcome, and it ends
-with a shutdown that has no live debt. The three examples of `rsasync::local` each run one task on
-worker 0.
+These examples use the runtime on Linux and macOS, with the same output on both. Each one prints
+one line for each outcome, and it ends with a shutdown that has no live debt. The three examples of
+`rsasync::local` each run one task on worker 0.
 
 - `cargo run -p local_only` keeps the state of its task in an `Rc` across each wait, and it does
   file, TCP, UDP, and IPC stream I/O. It shows partial progress, the reuse of a buffer after a
@@ -468,7 +482,7 @@ worker 0.
   2. Spawn each child with `ChildOptions::new().tree(true).end(End::Kill)`. The child leads its own
      process group, so a Ctrl-C at the terminal reaches only the supervisor.
   3. Write 256 KiB to each child while both of its outputs drain, in one join. That is 4 times the
-     capacity of a Linux pipe, so a write before the reads would wait forever.
+     capacity of a Linux pipe, so there a write before the reads would wait forever.
   4. Send `SIGINT` to the example itself with `kill -s INT`, as Ctrl-C does.
   5. On the interrupt, send `SIGTERM` to the tree of each child. Kill the tree of a child that
      still runs after 1 s. One child obeys `SIGTERM`, and one child ignores it.

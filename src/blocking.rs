@@ -192,7 +192,7 @@ impl Config {
     /// The threads of these limits.
     #[cfg(all(
         feature = "local",
-        target_os = "linux",
+        any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) const fn thread_count(self) -> u32 {

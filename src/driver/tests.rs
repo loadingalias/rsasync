@@ -110,15 +110,16 @@ pub(crate) fn pipe() -> (OwnedFd, File) {
 }
 
 /// A descriptor of the wake descriptor of `driver`, which shares its count, so a read takes the
-/// writes of the other threads since the last read. The kernel signals the descriptor only after
-/// a host used it, which these tests do not do.
-#[cfg(all(feature = "local", target_os = "linux"))]
+/// writes of the other threads since the last read: the `eventfd` on Linux, and the read end of
+/// the wake pipe on macOS. On Linux, the kernel signals the descriptor only after a host used it,
+/// which these tests do not do.
+#[cfg(all(feature = "local", unix))]
 pub(crate) fn interrupts(driver: &Driver) -> File {
-    driver
-        .shared
-        .wake
-        .try_clone()
-        .expect("the test process has a free descriptor")
+    #[cfg(target_os = "linux")]
+    let wake = &driver.shared.wake;
+    #[cfg(target_os = "macos")]
+    let wake = &driver.shared.wake_read;
+    wake.try_clone().expect("the test process has a free descriptor")
 }
 
 /// The order of the events of a test, from any thread.

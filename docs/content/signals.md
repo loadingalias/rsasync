@@ -112,7 +112,7 @@ signal on Linux.
 
 ## Use signals from a task
 
-A task of a [runtime](runtime.md) owner calls `rsasync::local::signal(signal, escalation)` (Linux).
+A task of a [runtime](runtime.md) owner calls `rsasync::local::signal(signal, escalation)` (Linux and macOS).
 It registers a stream, as `Driver::signal` does, whose home is the driver of the owner of the
 thread, and it gives the same `SignalStream`. A turn of that driver wakes the stream, so the
 stream can move to another thread. On a thread with no driver, the call gives

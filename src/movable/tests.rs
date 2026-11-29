@@ -945,9 +945,11 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
     assert_matches!(refused, Outcome::Completed(Reason::Budget));
 }
 
-/// Each case runs on each backend of a movable worker: `io_uring::<case>` and `epoll::<case>`.
+/// Each case runs on each backend of a movable worker: `io_uring::<case>` and `epoll::<case>` on
+/// Linux, and `kqueue::<case>` on macOS.
 macro_rules! backends {
     ($($case:ident),* $(,)?) => {
+        #[cfg(target_os = "linux")]
         mod io_uring {
             $(
                 #[test]
@@ -956,11 +958,21 @@ macro_rules! backends {
                 }
             )*
         }
+        #[cfg(target_os = "linux")]
         mod epoll {
             $(
                 #[test]
                 fn $case() {
                     super::$case(super::Backend::Epoll);
+                }
+            )*
+        }
+        #[cfg(target_os = "macos")]
+        mod kqueue {
+            $(
+                #[test]
+                fn $case() {
+                    super::$case(super::Backend::Kqueue);
                 }
             )*
         }

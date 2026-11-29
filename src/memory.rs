@@ -24,12 +24,12 @@ pub(crate) fn items<T>(count: u32, make: impl FnMut(u32) -> T) -> Result<Box<[T]
 #[cfg_attr(
     not(all(
         feature = "local",
-        target_os = "linux",
+        any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )),
     expect(
         dead_code,
-        reason = "the start of the runtime uses it, and the runtime is on Linux only"
+        reason = "the start of the runtime uses it, and the runtime is on Linux and macOS only"
     )
 )]
 pub(crate) fn push<T>(items: &mut Vec<T>, item: T) -> Result<(), AllocError> {

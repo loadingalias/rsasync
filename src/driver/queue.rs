@@ -5,7 +5,7 @@
 use std::io;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
-#[cfg(all(feature = "local", target_os = "linux"))]
+#[cfg(all(feature = "local", unix))]
 use std::os::fd::OwnedFd;
 
 #[cfg(target_os = "windows")]
@@ -207,11 +207,21 @@ impl Queue {
         poller.fd()
     }
 
+    /// Whether the backend is an io_uring ring.
+    #[cfg(all(feature = "local", unix))]
+    pub(crate) const fn is_ring(&self) -> bool {
+        cfg_select! {
+            target_os = "linux" => matches!(self, Self::Ring(_)),
+            _ => false,
+        }
+    }
+
     /// A new descriptor of the backend, the target of the wake messages of local tasks. A message
     /// to the descriptor of a poller fails, and the home is then woken by its wake descriptor.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     pub(crate) fn duplicate(&self) -> io::Result<OwnedFd> {
         match self {
+            #[cfg(target_os = "linux")]
             Self::Ring(ring) => ring.duplicate(),
             Self::Poller(poller) => poller.fd().try_clone_to_owned(),
         }

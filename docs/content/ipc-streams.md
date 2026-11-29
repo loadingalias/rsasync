@@ -244,7 +244,7 @@ already limits to the user of the listener.
 ## Use IPC streams from a task
 
 A task of a [runtime](runtime.md) owner uses `rsasync::local::IpcListener` and
-`rsasync::local::IpcStream` (Linux). Each call takes no driver argument, and it has the meaning
+`rsasync::local::IpcStream` (Linux and macOS). Each call takes no driver argument, and it has the meaning
 and the output of its driver call. The rules of [TCP from a task](tcp.md#use-tcp-from-a-task) apply. The types are not `Send`. A call refuses with `Reason::NoDriver` on a thread with no driver, and with `Reason::Resource` on another owner. A drop closes the resource, as `close` does, with no future.
 
 | Local call | Driver call |

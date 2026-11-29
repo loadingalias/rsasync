@@ -409,7 +409,10 @@ impl Shared {
     }
 
     /// Whether a queue or a list of a worker holds a task: the last look of a worker that parks.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn has_work(&self) -> bool {
         // Ordering: `Relaxed`: the fence before this look orders it, as in `balance`.
         self.lanes.iter().any(|lane| {
@@ -549,13 +552,19 @@ impl Pool {
 
     /// Gives worker `lane` the shared part of its owner, whose root future runs its turns. Call it
     /// on the thread of the worker, before its first turn.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn attach(&self, lane: u32, owner: Arc<Home>) {
         self.shared.lanes[lane as usize].owner.set(owner);
     }
 
     /// Detaches worker `lane` from its owner at its end: a later wake signals nothing.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(crate) fn detach(&self, lane: u32) {
         self.shared.lanes[lane as usize].owner.detach();
     }
@@ -749,14 +758,20 @@ impl Pool {
 
     /// A worker of the pool ended with an error: each other worker wakes and looks at the queues
     /// again, so the tasks of that worker go to a thief.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(crate) fn worker_failed(&self) {
         self.shared.wake_all();
     }
 
     /// The tasks that a worker dropped because the close cancelled them. A task in its last poll at
     /// the close completes, and it does not count. The count is final when each worker ended.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(crate) fn cancelled(&self) -> u32 {
         // Ordering: `Relaxed`: the join of each worker orders its counts before this read.
         self.cancelled.load(Ordering::Relaxed)
@@ -771,7 +786,10 @@ impl Pool {
     /// Worker `lane` counts itself parked, at the park of its home, and then looks one last time at
     /// each queue. Gives `false`, with the worker not parked, when a queue holds a task or the
     /// pool ended: the worker then turns again and does not wait.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(crate) fn park(&self, lane: u32) -> bool {
         let shared = &*self.shared;
         // Ordering: `Relaxed`: the counts are hints, and the fence orders them before the look.
@@ -788,7 +806,10 @@ impl Pool {
 
     /// The park of worker `lane` ended, or did not start. A balance wake that selected the worker
     /// took its mark already.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(crate) fn unpark(&self, lane: u32) {
         let shared = &*self.shared;
         // Ordering: `Relaxed`: the counts are hints.
@@ -939,7 +960,10 @@ impl Pool {
 
 /// The root future of worker `lane` of `pool`: it runs the turns of the worker until the pool
 /// closed and no task remains. `start` gives the random start of each steal.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(crate) fn serve<'a>(
     pool: &'a Pool,
     lane: u32,

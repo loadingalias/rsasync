@@ -599,7 +599,10 @@ fn the_owner_parks_at_most_until_the_deadline_and_the_coarsening_of_the_next_tim
     let thread = crate::sync::thread::current();
     let home = super::slot::Home::new(
         thread,
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         None,
     );
     let local = Rc::new(super::owner::Local::new(&budget, 1, home, 0).unwrap());

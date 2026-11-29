@@ -76,25 +76,25 @@ mod table;
 mod wait;
 
 pub mod clock;
-/// The I/O types of a local owner, on Linux, where the runtime has its workers.
+/// The I/O types of a local owner, on Linux and macOS, where the runtime has its workers.
 #[cfg(all(
     feature = "local",
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod local;
-/// The I/O types of a movable task, on Linux, on io_uring workers.
+/// The I/O types of a movable task, on Linux and macOS.
 #[cfg(all(
     feature = "movable",
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod movable;
-/// Local workers and `block_on` on one lifecycle, on Linux: macOS and Windows get them with their
-/// worker topologies.
+/// Local workers and `block_on` on one lifecycle, on Linux and macOS: Windows gets them with its
+/// worker topology.
 #[cfg(all(
     feature = "local",
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod runtime;

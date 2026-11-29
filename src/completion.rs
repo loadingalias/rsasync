@@ -102,7 +102,7 @@ impl<T> Entry<T> {
     /// The home publishes the result of the terminal event of `id`, whose consumer polls on the
     /// thread of the home through its driver ([`Entry::take_home`]): no waiter of the entry wakes.
     /// The `Release` keeps the phase a valid order for each later reader, such as the close.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn publish_home(&self, id: OpId, result: i32) {
         self.result.store(result, Ordering::Relaxed);
         self.state.store(word(id, READY), Ordering::Release);
@@ -111,7 +111,7 @@ impl<T> Entry<T> {
     /// The consumer of `id` takes the result on the thread of the home, with exclusive access to
     /// its driver: it makes the output in place and drops the remaining resources. Gives `None`
     /// while the operation runs, and `Some(Err(Gone))` for another generation or an ended driver.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
     #[expect(
         unsafe_code,
         reason = "the home owns the cell of a ready slot whose consumer is at the home"

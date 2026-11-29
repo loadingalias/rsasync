@@ -336,7 +336,7 @@ bytes that did not go are lost. Set `Close::Orderly` to undo the mode.
 ## Use TCP from a task
 
 A task of a [runtime](runtime.md) owner uses `rsasync::local::TcpListener` and
-`rsasync::local::TcpStream` (Linux). Each call takes no driver argument: it submits its operation
+`rsasync::local::TcpStream` (Linux and macOS). Each call takes no driver argument: it submits its operation
 to the driver of the owner of its thread, and that driver is the home of the resource that it
 makes. The operations, their outputs, the `Operation` future, and the rules of this page are the
 same as on the driver.
@@ -459,7 +459,7 @@ echoes one message on the connection.
 ## Use TCP from a movable task
 
 A [movable task](runtime.md#spawn-movable-work) uses `rsasync::movable::TcpListener` and
-`rsasync::movable::TcpStream` (Linux, on io_uring and on epoll). They are `Send`, so the task
+`rsasync::movable::TcpStream` (io_uring and epoll on Linux, kqueue on macOS). They are `Send`, so the task
 keeps them on each worker that polls it. A movable resource has no home. It owns its socket, and
 only its operations have a home:
 

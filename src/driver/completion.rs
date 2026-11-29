@@ -6,7 +6,7 @@ use crate::completion::{Entry, Gone};
 use crate::sync::Arc;
 use crate::table::{OpId, Request};
 
-#[cfg(all(feature = "local", target_os = "linux"))]
+#[cfg(all(feature = "local", unix))]
 use super::Consumer;
 use super::{Held, Shared};
 
@@ -20,7 +20,7 @@ pub(crate) struct Completion {
     /// A drop asks the home to cancel the operation: a receive, not a send.
     cancel_on_drop: bool,
     /// Where the consumer polls the operation.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     consumer: Consumer,
     done: bool,
 }
@@ -31,21 +31,21 @@ impl Completion {
             shared,
             id,
             cancel_on_drop,
-            #[cfg(all(feature = "local", target_os = "linux"))]
+            #[cfg(all(feature = "local", unix))]
             consumer: Consumer::Any,
             done: false,
         }
     }
 
     /// The same future, with `consumer` as its consumer, which the tag of its operation names.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     pub(super) const fn with_consumer(mut self, consumer: Consumer) -> Self {
         self.consumer = consumer;
         self
     }
 
     /// The operation, in the table of its home.
-    #[cfg(all(feature = "movable", target_os = "linux"))]
+    #[cfg(all(feature = "movable", unix))]
     pub(super) const fn op(&self) -> OpId {
         self.id
     }
@@ -92,7 +92,7 @@ impl Completion {
     /// home, outside a turn, the driver frees it now, so the next operation of its direction does
     /// not look at it. Else the home frees it at its next turn, and needs no wake for that.
     fn end_taken(&self, id: OpId) {
-        #[cfg(all(feature = "local", target_os = "linux"))]
+        #[cfg(all(feature = "local", unix))]
         if crate::task::with_driver(id, |driver, id| driver.end_taken(&self.shared, id)) == Ok(true) {
             return;
         }
@@ -117,7 +117,7 @@ impl Completion {
         if self.done {
             panic!("an `Operation` was polled after it gave `Ready`");
         }
-        #[cfg(all(feature = "local", target_os = "linux"))]
+        #[cfg(all(feature = "local", unix))]
         if self.consumer == Consumer::Home {
             return crate::coop::poll(cx, |cx| self.poll_home(cx, take));
         }
@@ -127,7 +127,7 @@ impl Completion {
     /// The poll of a home operation: its driver takes the result in place, or keeps the waiter.
     /// With no driver of the home on this thread, outside a turn, it gives [`Gone`]: the context
     /// is refused, and the drop of the future ends the interest.
-    #[cfg(all(feature = "local", target_os = "linux"))]
+    #[cfg(all(feature = "local", unix))]
     fn poll_home<T>(
         &mut self,
         cx: &Context<'_>,
@@ -156,16 +156,16 @@ impl Drop for Completion {
             return;
         }
         // The waiter of a home operation is at its driver, which the end of interest clears.
-        #[cfg(all(feature = "local", target_os = "linux"))]
+        #[cfg(all(feature = "local", unix))]
         let home = self.consumer == Consumer::Home;
-        #[cfg(not(all(feature = "local", target_os = "linux")))]
+        #[cfg(not(all(feature = "local", unix)))]
         let home = false;
         if !home && let Some(entry) = self.entry() {
             entry.cancel_wait();
         }
         // On the thread of the home, outside a turn, the driver ends the interest now, and the
         // cancel needs no wake.
-        #[cfg(all(feature = "local", target_os = "linux"))]
+        #[cfg(all(feature = "local", unix))]
         {
             let cancel = self.cancel_on_drop;
             if crate::task::with_driver(self.id, |driver, id| driver.forgo_now(&self.shared, id, cancel)) == Ok(true) {

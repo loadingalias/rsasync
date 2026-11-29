@@ -73,11 +73,13 @@ impl CpuSet {
     }
 
     /// The words of the mask, for the system calls of affinity.
+    #[cfg(target_os = "linux")]
     pub(super) const fn words(&self) -> &[u64; WORDS] {
         &self.words
     }
 
     /// The words of the mask, for `sched_getaffinity`.
+    #[cfg(target_os = "linux")]
     pub(super) const fn words_mut(&mut self) -> &mut [u64; WORDS] {
         &mut self.words
     }
@@ -132,6 +134,10 @@ impl fmt::Debug for CpuSet {
 }
 
 /// Where the workers run.
+///
+/// macOS has no CPU binding. There `Domain` and `Dedicated` fall back with
+/// [`Fallback::NoTopology`], `Exact` falls back with [`Fallback::Refused`] (`ENOTSUP`), and with a
+/// strict selection the start fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Placement {

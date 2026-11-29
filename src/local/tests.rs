@@ -110,6 +110,9 @@ fn the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection(backend:
                 .unwrap()
                 .unwrap();
             let peer = std::net::TcpStream::connect(listener.local_addr()).unwrap();
+            // Before the reset: macOS refuses a socket option of a socket that the peer reset.
+            peer.set_read_timeout(Some(core::time::Duration::from_secs(10)))
+                .unwrap();
             let (stream, _) = listener.accept().unwrap().await.unwrap().unwrap();
             let options = TcpOptions {
                 close: Some(Close::Reset),
@@ -122,8 +125,6 @@ fn the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection(backend:
         .unwrap();
     // The close of the drop runs at the next turn of the driver, at the latest at its teardown.
     drop(runtime);
-    peer.set_read_timeout(Some(core::time::Duration::from_secs(10)))
-        .unwrap();
     let next = peer.read(&mut [0; 1]);
     assert_eq!(next.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 }
@@ -1303,9 +1304,11 @@ fn a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job
     assert_eq!(waiter.wait_blocking().unwrap(), 42);
 }
 
-/// Each case runs on each backend of a local worker on Linux: `io_uring::<case>` and `epoll::<case>`.
+/// Each case runs on each backend of a local worker: `io_uring::<case>` and `epoll::<case>` on
+/// Linux, and `kqueue::<case>` on macOS.
 macro_rules! backends {
     ($($case:ident),* $(,)?) => {
+        #[cfg(target_os = "linux")]
         mod io_uring {
             $(
                 #[test]
@@ -1314,11 +1317,21 @@ macro_rules! backends {
                 }
             )*
         }
+        #[cfg(target_os = "linux")]
         mod epoll {
             $(
                 #[test]
                 fn $case() {
                     super::$case(super::Backend::Epoll);
+                }
+            )*
+        }
+        #[cfg(target_os = "macos")]
+        mod kqueue {
+            $(
+                #[test]
+                fn $case() {
+                    super::$case(super::Backend::Kqueue);
                 }
             )*
         }
