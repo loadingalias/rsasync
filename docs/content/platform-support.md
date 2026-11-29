@@ -1,9 +1,9 @@
 # Platform support
 
 rsasync is in development, and its alpha releases are on crates.io. This page gives the Linux C
-libraries that rsasync supports, the hosts of the io_uring driver, the macOS and Windows parts of
-the driver and of `rsnetwork-udp`, the WebAssembly targets of its portable subset, and the evidence
-that its tests give today.
+libraries that rsasync supports, the hosts of the io_uring driver, the macOS, iOS, and Windows
+parts of the driver and of `rsnetwork-udp`, the WebAssembly targets of its portable subset, and
+the evidence that its tests give today.
 
 ## Linux C libraries
 
@@ -225,6 +225,18 @@ On the same Mac, the tests of `rsnetwork-udp` pass with each of these commands:
 ```sh
 cargo xtask test -p rsnetwork-udp
 cargo xtask test -p rsnetwork-udp --features macos-private-batch
+```
+
+## iOS
+
+The iOS target (`aarch64-apple-ios`) compiles and links with the iPhoneOS 27.2 SDK of Xcode 27.2.
+It gives the driver-only surface on [kqueue](kqueue.md) and the portable subset. The runtime and
+the local and movable types are on Linux only. The target has no run evidence: no device and no
+simulator ran its tests. CI checks the target on each push to `main`. Use this command on a Mac to
+link its tests:
+
+```sh
+cargo test --locked --workspace --no-run --target aarch64-apple-ios
 ```
 
 ## Windows

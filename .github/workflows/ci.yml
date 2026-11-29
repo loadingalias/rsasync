@@ -116,6 +116,9 @@ jobs:
       - name: Check the Intel macOS build
         run: cargo xtask check --target x86_64-apple-darwin
 
+      - name: Check the iOS build
+        run: cargo xtask check --target aarch64-apple-ios
+
       - name: cargo xtask test
         shell: bash
         run: cargo xtask test
