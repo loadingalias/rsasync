@@ -76,7 +76,9 @@ use core::task::{Context, Poll, ready};
 use std::io;
 
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Closed, Direction, Ended, Held, PlainSocket, Refused, Regions, TcpOptions};
+use crate::driver::{
+    self, Accepted, Closed, Direction, Ended, Held, PlainSocket, QueueHandle, Refused, Regions, SendLimits, TcpOptions,
+};
 use crate::local::{rewrap, submit_any};
 
 /// A listening TCP socket that moves with its task.
@@ -144,12 +146,16 @@ impl TcpListener {
     /// driver runs on this thread.
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
         let Self { socket, local, accepts } = self;
-        let parts = (socket, accepts, Direction::default());
-        match submit_any(parts, |driver, (socket, accepts, none)| {
-            Direction::close(driver, socket, accepts, none)
+        let parts = (socket, accepts, Direction::default(), None);
+        match submit_any(parts, |driver, (socket, accepts, none, queue)| {
+            Direction::close(driver, socket, accepts, none, queue)
         }) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, accepts, _)| Self { socket, local, accepts })),
+            Err(refused) => Err(rewrap(refused, |(socket, accepts, _, _)| Self {
+                socket,
+                local,
+                accepts,
+            })),
         }
     }
 }
@@ -165,6 +171,8 @@ pub struct TcpStream {
     socket: PlainSocket,
     read: Direction,
     write: Direction,
+    /// The send queue of the write direction ([`TcpStream::set_send_limits`]).
+    queue: Option<QueueHandle>,
 }
 
 impl TcpStream {
@@ -173,6 +181,7 @@ impl TcpStream {
             socket,
             read: Direction::default(),
             write: Direction::default(),
+            queue: None,
         }
     }
 
@@ -232,7 +241,10 @@ impl TcpStream {
     ///
     /// As for [`TcpStream::recv`], with the lease.
     pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
-        let Self { socket, write, .. } = self;
+        let Self {
+            socket, write, queue, ..
+        } = self;
+        let lease = unqueued(queue.as_ref(), lease)?;
         submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
         Ok(Operation::borrowed(write, driver::sent))
     }
@@ -248,7 +260,7 @@ impl TcpStream {
         &mut self,
         regions: Regions,
     ) -> Result<Operation<'_, (io::Result<usize>, Regions)>, Refused<Regions>> {
-        send_vectored(&self.socket, &mut self.write, regions)
+        send_vectored(&self.socket, &mut self.write, self.queue.as_ref(), regions)
     }
 
     /// Ends the write side of the stream after the sends before it, as
@@ -259,14 +271,80 @@ impl TcpStream {
     ///
     /// As for [`TcpStream::recv`].
     pub fn shutdown_write(&mut self) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
-        shutdown_write(&self.socket, &mut self.write)
+        shutdown_write(&self.socket, &mut self.write, self.queue.as_ref())
+    }
+
+    /// Gives the write direction a send queue of `limits`, as
+    /// [`local::TcpStream::set_send_limits`](crate::local::TcpStream::set_send_limits) does,
+    /// charged to the budget of the runtime. The regions go in order while the task moves: one
+    /// drain at a time sends them, at the worker where an admission started it.
+    ///
+    /// # Errors
+    ///
+    /// A refusal with `driver::Reason::Busy` for a stream that has a queue, `Reason::Budget` when the
+    /// budget refuses the memory of the queue, or `Reason::NoDriver` when the thread has no owner.
+    pub fn set_send_limits(&mut self, limits: SendLimits) -> Result<(), Refused<()>> {
+        if self.queue.is_some() {
+            return Err(Refused::new(driver::Reason::Busy, ()));
+        }
+        self.queue = Some(QueueHandle::new(limits)?);
+        Ok(())
+    }
+
+    /// Admits `lease` to the send queue, as
+    /// [`local::TcpStream::admit`](crate::local::TcpStream::admit) does. Gives the offset after
+    /// its last byte.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with the lease, as for `local::TcpStream::admit`, and `Reason::NoDriver` when
+    /// no driver runs on this thread to start the drain.
+    pub fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
+        admit(&self.socket, &self.write, self.queue.as_ref(), lease)
+    }
+
+    /// The progress of the send queue, as
+    /// [`local::TcpStream::accepted`](crate::local::TcpStream::accepted) gives it. It needs no
+    /// driver.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a stream with no send queue.
+    pub fn accepted(&self) -> io::Result<Accepted> {
+        accepted(self.queue.as_ref())
+    }
+
+    /// Waits for room for a region of `len` bytes in the send queue, as
+    /// [`local::TcpStream::room`](crate::local::TcpStream::room) does.
+    pub fn room(&mut self, len: usize) -> SendWait<'_> {
+        SendWait {
+            queue: self.queue.as_ref(),
+            room: Some(len),
+            end: 0,
+        }
+    }
+
+    /// Waits until the kernel took each byte of the send queue up to `end`, as
+    /// [`local::TcpStream::settled`](crate::local::TcpStream::settled) does.
+    pub fn settled(&mut self, end: u64) -> SendWait<'_> {
+        SendWait {
+            queue: self.queue.as_ref(),
+            room: None,
+            end,
+        }
     }
 
     /// Gives a read half and a write half, so that a receive and a send run at one time, each in
     /// its own direction. The halves borrow the stream.
     pub fn split(&mut self) -> (ReadHalf<'_>, WriteHalf<'_>) {
-        let Self { socket, read, write } = self;
-        (ReadHalf { socket, read }, WriteHalf { socket, write })
+        let Self {
+            socket,
+            read,
+            write,
+            queue,
+        } = self;
+        let queue = queue.as_ref();
+        (ReadHalf { socket, read }, WriteHalf { socket, write, queue })
     }
 
     /// The address of the peer, with the value of the kernel, as
@@ -321,12 +399,45 @@ impl TcpStream {
     /// A refusal, with the stream, when the driver has no room for the operation or when no driver
     /// runs on this thread.
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self { socket, read, write } = self;
-        match submit_any((socket, read, write), |driver, (socket, read, write)| {
-            Direction::close(driver, socket, read, write)
+        let Self {
+            socket,
+            read,
+            write,
+            queue,
+        } = self;
+        match submit_any((socket, read, write, queue), |driver, (socket, read, write, queue)| {
+            Direction::close(driver, socket, read, write, queue)
         }) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, read, write)| Self { socket, read, write })),
+            Err(refused) => Err(rewrap(refused, |(socket, read, write, queue)| Self {
+                socket,
+                read,
+                write,
+                queue,
+            })),
+        }
+    }
+}
+
+/// The future of a wait of the send queue of a movable stream: [`TcpStream::room`] or
+/// [`TcpStream::settled`]. It polls the queue on any worker, submits nothing, and a drop of it
+/// changes nothing: the queue sends on.
+#[derive(Debug)]
+#[must_use = "a wait does nothing unless it is polled"]
+pub struct SendWait<'a> {
+    queue: Option<&'a QueueHandle>,
+    /// Room for this many bytes, or with `None` the acceptance of each byte up to `end`.
+    room: Option<usize>,
+    end: u64,
+}
+
+impl Future for SendWait<'_> {
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<Self::Output> {
+        match self.queue {
+            Some(queue) => queue.poll(self.room, self.end, cx),
+            None => Poll::Ready(Err(io::ErrorKind::Unsupported.into())),
         }
     }
 }
@@ -366,6 +477,7 @@ impl ReadHalf<'_> {
 pub struct WriteHalf<'a> {
     socket: &'a PlainSocket,
     write: &'a mut Direction,
+    queue: Option<&'a QueueHandle>,
 }
 
 impl WriteHalf<'_> {
@@ -375,7 +487,8 @@ impl WriteHalf<'_> {
     ///
     /// As for [`TcpStream::send`].
     pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
-        let Self { socket, write } = self;
+        let Self { socket, write, queue } = self;
+        let lease = unqueued(*queue, lease)?;
         submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
         Ok(Operation::borrowed(write, driver::sent))
     }
@@ -389,7 +502,43 @@ impl WriteHalf<'_> {
         &mut self,
         regions: Regions,
     ) -> Result<Operation<'_, (io::Result<usize>, Regions)>, Refused<Regions>> {
-        send_vectored(self.socket, self.write, regions)
+        send_vectored(self.socket, self.write, self.queue, regions)
+    }
+
+    /// Admits `lease` to the send queue, as [`TcpStream::admit`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::admit`].
+    pub fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
+        admit(self.socket, self.write, self.queue, lease)
+    }
+
+    /// The progress of the send queue, as [`TcpStream::accepted`] gives it.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::accepted`].
+    pub fn accepted(&self) -> io::Result<Accepted> {
+        accepted(self.queue)
+    }
+
+    /// Waits for room in the send queue, as [`TcpStream::room`] does.
+    pub fn room(&mut self, len: usize) -> SendWait<'_> {
+        SendWait {
+            queue: self.queue,
+            room: Some(len),
+            end: 0,
+        }
+    }
+
+    /// Waits for the acceptance of the send queue up to `end`, as [`TcpStream::settled`] does.
+    pub fn settled(&mut self, end: u64) -> SendWait<'_> {
+        SendWait {
+            queue: self.queue,
+            room: None,
+            end,
+        }
     }
 
     /// Ends the write side of the stream, as [`TcpStream::shutdown_write`] does.
@@ -398,7 +547,7 @@ impl WriteHalf<'_> {
     ///
     /// As for [`TcpStream::shutdown_write`].
     pub fn shutdown_write(&mut self) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
-        shutdown_write(self.socket, self.write)
+        shutdown_write(self.socket, self.write, self.queue)
     }
 }
 
@@ -411,23 +560,57 @@ fn recv_selected<'a>(
     Ok(Operation::borrowed(read, driver::received_selected))
 }
 
-/// Starts a vectored send of `regions` on `socket` in its direction `write`.
+/// Starts a vectored send of `regions` on `socket` in its direction `write`, whose send queue is
+/// `queue`.
 fn send_vectored<'a>(
     socket: &PlainSocket,
     write: &'a mut Direction,
+    queue: Option<&QueueHandle>,
     regions: Regions,
 ) -> Result<Operation<'a, (io::Result<usize>, Regions)>, Refused<Regions>> {
+    let regions = unqueued(queue, regions)?;
     submit_any(regions, |driver, regions| write.send_vectored(driver, socket, regions))?;
     Ok(Operation::borrowed(write, driver::sent_regions))
 }
 
-/// Starts a half-close of `socket` in its direction `write`.
+/// Starts a half-close of `socket` in its direction `write`, whose send queue is `queue`.
 fn shutdown_write<'a>(
     socket: &PlainSocket,
     write: &'a mut Direction,
+    queue: Option<&QueueHandle>,
 ) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
+    unqueued(queue, ())?;
     submit_any((), |driver, ()| write.shutdown_write(driver, socket))?;
     Ok(Operation::borrowed(write, driver::shut))
+}
+
+/// Gives `value` back when the send queue `queue` holds no byte, and else refuses it with
+/// `driver::Reason::Busy`: the queue owns the write direction until it is empty.
+fn unqueued<V>(queue: Option<&QueueHandle>, value: V) -> Result<V, Refused<V>> {
+    match queue {
+        Some(queue) if queue.queued() => Err(Refused::new(driver::Reason::Busy, value)),
+        _ => Ok(value),
+    }
+}
+
+/// Admits `lease` to the send queue `queue` of `socket`, whose write direction is `write`.
+fn admit(
+    socket: &PlainSocket,
+    write: &Direction,
+    queue: Option<&QueueHandle>,
+    lease: Lease,
+) -> Result<u64, Refused<Lease>> {
+    let Some(queue) = queue else {
+        return Err(Refused::new(driver::Reason::Unsupported, lease));
+    };
+    submit_any(lease, |driver, lease| queue.admit(driver, socket, write, lease))
+}
+
+/// The progress of the send queue `queue`, or `Unsupported` with no queue.
+fn accepted(queue: Option<&QueueHandle>) -> io::Result<Accepted> {
+    queue
+        .map(QueueHandle::accepted)
+        .ok_or_else(|| io::ErrorKind::Unsupported.into())
 }
 
 /// The place of the operation of a future: the direction that the future borrows, or its own

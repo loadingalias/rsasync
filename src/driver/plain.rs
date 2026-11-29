@@ -42,11 +42,12 @@ use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 
 use rsnetwork_udp::{SockAddrStorage, sys};
 
-use super::tcp::{self, Directions, Regions, TcpOptions};
-use super::{Completion, Driver, ECANCELED, Held, Kind, Payload, Reason, Refused, Tag, borrow, out_of_memory};
-use crate::buffer::{Backing, Lease, WriteLoan};
+use super::tcp::{self, Accepted, Directions, Regions, SendLimits, TcpOptions};
+use super::{Completion, Driver, ECANCELED, Held, Kind, Payload, Reason, Refused, Shared, Tag, borrow, out_of_memory};
+use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use crate::capacity::Permit;
 use crate::completion::Gone;
+use crate::sync::Arc;
 use crate::table::OpId;
 use crate::uring::Sqe;
 
@@ -161,6 +162,8 @@ struct Chain {
     before: [Option<Tail>; 2],
     /// What the operations before left.
     flow: Directions,
+    /// The send queue of the stream of a close, whose drain the close waits for.
+    queue: Option<QueueHandle>,
     /// The charge of the memory of the chain, which ends with the chain.
     _charge: Option<Permit>,
 }
@@ -197,7 +200,9 @@ impl Chain {
                 self.flow.abandon(kind, result, held);
             }
         }
-        self.before.iter().all(Option::is_none)
+        // A close also waits for the drain of the send queue, which it cancelled.
+        let drained = self.queue.as_ref().is_none_or(|queue| queue.0.drained(cx));
+        self.before.iter().all(Option::is_none) && drained
     }
 
     /// Gives the operation of `kind`, with the resources `held`, the result that its direction
@@ -222,6 +227,263 @@ impl Chain {
         Some(0)
     }
 }
+
+/// The send queue of the write direction of a movable stream (R421), which each worker reads.
+/// A worker admits a region under its lock. One drain at a time sends the regions: one operation
+/// with no future ([`Kind::Queued`]) at the home where an admission started it. After each send
+/// of the kernel, the end of the send takes the regions that wait, and the operation goes again,
+/// at the same home, while regions wait ([`drained`]). So the regions go in order, also when the
+/// task moves and when it makes no call.
+#[derive(Debug)]
+pub(crate) struct Queue(std::sync::Mutex<QueueState>);
+
+/// The drain of a [`Queue`] that runs: the shared state of its home, and its operation.
+type Drain = (Arc<Shared>, OpId);
+
+/// The state of a [`Queue`], under its lock.
+#[derive(Debug)]
+struct QueueState {
+    limits: SendLimits,
+    /// The regions that wait for the drain, after the regions of the drain.
+    waiting: Regions,
+    /// Room for the regions of the next drain, with the capacity of the limit, while no drain
+    /// runs.
+    spare: Regions,
+    /// The regions in the queue, also those of the drain.
+    regions: usize,
+    /// The bytes that the caller admitted, and that the kernel took, from the first admitted byte.
+    admitted: u64,
+    accepted: u64,
+    /// The error number of the send that failed the write direction.
+    error: Option<i32>,
+    /// The drain that runs, which a close cancels.
+    drain: Option<Drain>,
+    /// A close or a drop of the stream started: the drain ends at its next send, or at its cancel.
+    closing: bool,
+    /// The waker of the last wait for room or for the acceptance of bytes.
+    waker: Option<core::task::Waker>,
+    /// The waker of the close that waits for the end of the drain.
+    closer: Option<core::task::Waker>,
+    _charge: Permit,
+}
+
+impl Queue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether no drain runs. Else the waker of `cx` is the waker of the close.
+    fn drained(&self, cx: &Context<'_>) -> bool {
+        let mut state = self.lock();
+        if state.drain.is_none() {
+            return true;
+        }
+        state.closer = Some(cx.waker().clone());
+        false
+    }
+
+    /// Starts the close: the drain that runs ends at its cancel.
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closing = true;
+        if let Some((home, id)) = &state.drain {
+            home.requests.post(*id, super::Request::Cancel);
+            home.wake();
+        }
+    }
+}
+
+impl QueueState {
+    /// Whether the queue has room for a region of `len` bytes.
+    fn room(&self, len: usize) -> bool {
+        let queued = self.admitted - self.accepted;
+        self.regions < usize::from(self.limits.regions.get())
+            && queued.saturating_add(len as u64) <= self.limits.bytes.get() as u64
+    }
+}
+
+/// The handle of the [`Queue`] of a movable stream. Its drop, at the drop of the stream, cancels
+/// the drain, as the drop of a stream cancels each of its operations.
+#[derive(Debug)]
+pub(crate) struct QueueHandle(Arc<Queue>);
+
+impl QueueHandle {
+    /// A send queue of `limits`, charged to the budget of the owner of this thread for the life of
+    /// the stream.
+    pub(crate) fn new(limits: SendLimits) -> Result<Self, Refused<()>> {
+        let refuse = |reason| Refused { reason, value: () };
+        let regions = usize::from(limits.regions.get());
+        let size = crate::sync::arc_size::<Queue>() + limits.rooms();
+        let charge = charge(size).map_err(refuse)?;
+        let room = || Regions::try_room(regions).ok_or_else(|| refuse(Reason::Allocation));
+        let state = QueueState {
+            limits,
+            waiting: room()?,
+            spare: room()?,
+            regions: 0,
+            admitted: 0,
+            accepted: 0,
+            error: None,
+            drain: None,
+            closing: false,
+            waker: None,
+            closer: None,
+            _charge: charge,
+        };
+        let queue =
+            crate::sync::try_arc(Queue(std::sync::Mutex::new(state))).map_err(|_| refuse(Reason::Allocation))?;
+        Ok(Self(queue))
+    }
+
+    /// Admits `lease` to the send queue of the stream `socket`, whose write direction is `write`.
+    /// With no drain, it starts one with `driver` as its home. Gives the offset after the last
+    /// byte of the lease.
+    pub(crate) fn admit(
+        &self,
+        driver: &mut Driver,
+        socket: &PlainSocket,
+        write: &Direction,
+        lease: Lease,
+    ) -> Result<u64, Refused<Lease>> {
+        let refuse = |reason, value| Err(Refused { reason, value });
+        let queue = &self.0;
+        let mut state = queue.lock();
+        let len = lease.initialized();
+        let reason = if state.error.is_some() {
+            Some(Reason::Failed)
+        } else if state.closing || write.tail.is_some() {
+            Some(Reason::Busy)
+        } else if !state.room(len) {
+            Some(Reason::Full)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return refuse(reason, lease);
+        }
+        if len == 0 {
+            return Ok(state.admitted);
+        }
+        if state.drain.is_some() {
+            // The drain takes the region at the end of its send of the kernel.
+            state.waiting.push(lease);
+        } else {
+            // The lock stays while the drain starts, so no other admission comes before this
+            // region. No step of the start takes the lock of this queue.
+            let mut regions = mem::replace(&mut state.spare, Regions::with_capacity(0));
+            regions.append(&mut state.waiting);
+            regions.push(lease);
+            match driver.start_drain(socket, (regions, Arc::clone(queue))) {
+                Ok(drain) => state.drain = Some(drain),
+                Err(Refused {
+                    reason,
+                    value: (mut regions, _),
+                }) => {
+                    let lease = regions.pop_last();
+                    regions.append(&mut state.waiting);
+                    state.waiting = regions;
+                    return match lease {
+                        Some(lease) => refuse(reason, lease),
+                        None => refuse(reason, Lease::from(alloc::vec::Vec::new())),
+                    };
+                }
+            }
+        }
+        state.regions += 1;
+        state.admitted += len as u64;
+        Ok(state.admitted)
+    }
+
+    /// The progress of the send queue.
+    pub(crate) fn accepted(&self) -> Accepted {
+        let state = self.0.lock();
+        Accepted {
+            bytes: state.accepted,
+            error: state.error.map(io::Error::from_raw_os_error),
+        }
+    }
+
+    /// Polls a wait of the send queue: for room for a region of `len` bytes with `Some(len)`, and
+    /// else for the acceptance of each byte up to `end`.
+    pub(crate) fn poll(&self, room: Option<usize>, end: u64, cx: &Context<'_>) -> Poll<io::Result<()>> {
+        let mut state = self.0.lock();
+        let ready = match room {
+            Some(len) if len > state.limits.bytes.get() => Some(Err(io::ErrorKind::InvalidInput.into())),
+            Some(len) => state.room(len).then_some(Ok(())),
+            None if state.accepted >= end => Some(Ok(())),
+            None if end > state.admitted => Some(Err(io::ErrorKind::InvalidInput.into())),
+            None => None,
+        };
+        if let Some(ready) = ready {
+            return Poll::Ready(ready);
+        }
+        if let Some(error) = state.error {
+            return Poll::Ready(Err(io::Error::from_raw_os_error(error)));
+        }
+        match &state.waker {
+            Some(waker) if waker.will_wake(cx.waker()) => {}
+            _ => state.waker = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
+
+    /// Whether the send queue holds bytes, so no other send of the stream starts. After a send
+    /// error of the queue, another send starts, and the kernel gives it the error.
+    pub(crate) fn queued(&self) -> bool {
+        let state = self.0.lock();
+        state.regions > 0 && state.error.is_none()
+    }
+}
+
+impl Drop for QueueHandle {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// The end of a send of the drain of a movable send queue, with `result`: each region that went
+/// drops, a region that went in part keeps its rest, and the regions that wait go after it. Gives
+/// whether the drain goes again with its regions. It ends with no region, at an error, and at a
+/// cancel or a close, and then gives its room back to the queue, and wakes the close.
+pub(super) fn drained(held: &mut Held, result: i32) -> bool {
+    let cancelled = held.cancelled;
+    let Payload::Queued { regions, queue } = &mut held.payload else {
+        return false;
+    };
+    let mut state = queue.lock();
+    let sent = usize::try_from(result).unwrap_or(0);
+    let before = regions.leases().len();
+    regions.advance(sent);
+    state.regions -= before - regions.leases().len();
+    state.accepted += sent as u64;
+    if result < 0 && result != -ECANCELED {
+        state.error = Some(result.saturating_neg());
+    }
+    let ends = cancelled || result < 0 || state.closing || state.error.is_some();
+    if !ends {
+        regions.append(&mut state.waiting);
+    }
+    let again = !ends && !regions.is_empty();
+    let closer = if again {
+        None
+    } else {
+        // The regions that did not go drop, and the drain keeps no room.
+        regions.clear();
+        state.spare = mem::replace(regions, Regions::with_capacity(0));
+        state.drain = None;
+        state.closer.take()
+    };
+    let waker = state.waker.take();
+    drop(state);
+    for waker in [waker, closer].into_iter().flatten() {
+        waker.wake();
+    }
+    again
+}
+
+/// The parts of a movable stream that its close takes: its socket, its two directions, and its send
+/// queue. A refused close gives them back.
+pub(crate) type CloseParts = (PlainSocket, Direction, Direction, Option<QueueHandle>);
 
 /// One direction of a movable resource: the read direction or the write direction of a stream, or
 /// the accepts of a listener. It is also the place of an operation that has no resource yet, such
@@ -364,22 +626,24 @@ impl Direction {
         socket: PlainSocket,
         read: Self,
         write: Self,
-    ) -> Result<Self, Refused<(PlainSocket, Self, Self)>> {
-        let tails = read.tail.is_some() || write.tail.is_some();
+        queue: Option<QueueHandle>,
+    ) -> Result<Self, Refused<CloseParts>> {
+        let tails = read.tail.is_some() || write.tail.is_some() || queue.is_some();
         let fresh = if tails && read.chain.is_none() && write.chain.is_none() {
             match chain() {
                 Ok(chain) => Some(chain),
                 Err(reason) => {
                     return Err(Refused {
                         reason,
-                        value: (socket, read, write),
+                        value: (socket, read, write, queue),
                     });
                 }
             }
         } else {
             None
         };
-        let completion = driver.begin_plain(Kind::Close, (socket, read, write), |(socket, mut read, mut write)| {
+        let parts = (socket, read, write, queue);
+        let completion = driver.begin_plain(Kind::Close, parts, |(socket, mut read, mut write, queue)| {
             let mut chain = match (read.chain.take(), write.chain.take()) {
                 (Some(mut chain), Some(mut other)) => {
                     chain.flow.inherit(&mut other.flow, Kind::Send);
@@ -392,6 +656,11 @@ impl Direction {
                 for tail in chain.before.iter().flatten() {
                     tail.completion.cancel();
                 }
+                // The close cancels the drain of the send queue and waits for its end.
+                if let Some(QueueHandle(queue)) = &queue {
+                    queue.close();
+                }
+                chain.queue = queue;
             }
             Held {
                 plain: Some(Plain { socket, chain }),
@@ -558,6 +827,27 @@ impl Driver {
                 value,
             }),
         }
+    }
+
+    /// Starts the drain of a movable send queue on `socket` at this home: one operation with no
+    /// future, of `regions`, which goes again after each send while regions wait ([`drained`]).
+    /// Gives its home and its operation, which a close cancels.
+    fn start_drain(
+        &mut self,
+        socket: &PlainSocket,
+        (regions, queue): (Regions, Arc<Queue>),
+    ) -> Result<Drain, Refused<(Regions, Arc<Queue>)>> {
+        let completion = self.begin_plain(Kind::Queued, (regions, queue), |(regions, queue)| Held {
+            plain: Some(Plain {
+                socket: PlainSocket::clone(socket),
+                chain: None,
+            }),
+            ..Held::with_payload(Payload::Queued { regions, queue })
+        })?;
+        let drain = (Arc::clone(&completion.shared), completion.op());
+        // No future owns the drain: its end goes to the queue, through the abandoned rule.
+        drop(completion);
+        Ok(drain)
     }
 
     /// Records an operation of `kind` on a plain descriptor, with the resources that `held` makes

@@ -171,8 +171,8 @@ pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
 // The operations of the movable I/O types, and their outputs.
 #[cfg(all(feature = "movable", target_os = "linux"))]
 pub(crate) use plain::{
-    Direction, PlainSocket, local_addr as plain_local_addr, options as plain_options, peer_addr as plain_peer_addr,
-    set_options as set_plain_options, socket as plain_socket,
+    Direction, PlainSocket, QueueHandle, local_addr as plain_local_addr, options as plain_options,
+    peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
 };
 #[cfg(all(feature = "movable", target_os = "linux"))]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
@@ -524,6 +524,10 @@ pub(crate) enum Payload {
     Lease(Lease),
     /// The regions of a vectored send or write, and the message header that names them.
     Regions(Regions),
+    /// The regions of the drain of the send queue of a movable stream, and that queue, which the
+    /// end of each send of the drain updates ([`plain::drained`]).
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    Queued { regions: Regions, queue: Arc<plain::Queue> },
     /// The address of a connect or a bind, the local address that a bind gives, or the peer
     /// address that an accept writes, with its length.
     Socket {
@@ -3012,6 +3016,8 @@ impl Driver {
         let (wakes, consumers) = (&mut self.wakes, &mut self.consumers);
         #[cfg(unix)]
         let (children, ring_wait) = (&mut self.children, self.report.route(Call::WaitChild) == Route::Ring);
+        #[cfg(all(feature = "movable", target_os = "linux"))]
+        let following = &mut self.following;
         for cqe in native.iter_mut().flatten().chain(kept.iter_mut().flatten()) {
             completed += 1;
             let mut event = cqe.event();
@@ -3113,6 +3119,31 @@ impl Driver {
                         (event.more, event.result) = udp::batch_completion(held, cqe.res, buffer);
                     }
                 });
+            }
+            // A send of the drain of a movable send queue goes again with the regions that wait, at
+            // this home, after the harvest: the table does not see this completion
+            // ([`plain::drained`]). Its last one ends it.
+            #[cfg(all(feature = "movable", target_os = "linux"))]
+            if let Some(id) = op
+                && let Some(Tag {
+                    kind: Kind::Queued,
+                    resource: None,
+                    ..
+                }) = tagged
+                && table.runs(id)
+                && let Some(slot) = shared.entries.get(id.index() as usize)
+            {
+                let mut again = false;
+                slot.update(id, |held| {
+                    if let Some(held) = held {
+                        again = plain::drained(held, cqe.res);
+                    }
+                });
+                if again {
+                    // At most one entry for each operation, so the capacity of the list holds it.
+                    following.push(id);
+                    continue;
+                }
             }
             // A selected receive that found no free buffer waits until a slot of the pool returns,
             // with no result: the table does not see this completion. A cancel ends it, and a

@@ -44,6 +44,12 @@ impl Completion {
         self
     }
 
+    /// The operation, in the table of its home.
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    pub(super) const fn op(&self) -> OpId {
+        self.id
+    }
+
     /// The identity of the operation and its driver.
     pub(super) fn id(&self) -> super::OperationId {
         super::OperationId {

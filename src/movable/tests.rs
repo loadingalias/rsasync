@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use super::{TcpListener, TcpStream};
 use crate::buffer::{Backing, Buffer as _, Lease};
-use crate::driver::{Backend, Close, Config, ECANCELED, Reason, SendCount, TcpOptions};
+use crate::driver::{Backend, Close, Config, ECANCELED, Reason, SendCount, SendLimits, TcpOptions};
 use crate::runtime::Runtime;
 use crate::sync::Arc;
 use crate::task::{self, JoinHandle, Outcome};
@@ -305,6 +305,124 @@ fn a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns()
         panic!("the task ended with no output");
     };
     assert_eq!(received, b"data");
+}
+
+/// R421, through the movable API on io_uring: the peer reads nothing, and the stream admits
+/// distinct regions while its queue has room, the first on one worker and the rest after another
+/// worker took the task. The kernel takes only a prefix. Then the task makes no call on the stream
+/// while the peer reads again: the peer reads each admitted byte once and in order, the accepted
+/// prefix is the admitted length, and an ordinary send waits for no queue byte.
+#[test]
+fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves() {
+    const SIZE: usize = 4 << 20;
+    let numbered = |start: usize, len: usize| -> Vec<u8> {
+        (start..start + len)
+            .map(|position| u8::try_from(position % 251).unwrap())
+            .collect()
+    };
+    let total = 4 * SIZE;
+    let runtime = runtime();
+    let (address, addressed) = mpsc::channel();
+    let (read, reading) = mpsc::channel::<()>();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let (_listener, mut stream) = accepted(address).await;
+            let small = TcpOptions {
+                send_buffer: Some(64 << 10),
+                ..TcpOptions::default()
+            };
+            stream.set_options(small).unwrap();
+            let limits = SendLimits {
+                regions: core::num::NonZeroU16::new(8).unwrap(),
+                bytes: core::num::NonZeroUsize::new(32 << 20).unwrap(),
+            };
+            stream.set_send_limits(limits).unwrap();
+            let home = thread::current().id();
+            stream.admit(Lease::from(numbered(0, SIZE))).unwrap();
+            let blocked = leave().await;
+            assert_ne!(thread::current().id(), home, "the other worker took the task");
+            let mut end = 0;
+            for region in 1..4 {
+                end = stream.admit(Lease::from(numbered(region * SIZE, SIZE))).unwrap();
+            }
+            let refused = stream.send(Lease::from(b"cut".to_vec())).unwrap_err();
+            assert_eq!(refused.reason(), Reason::Busy);
+            drop(blocked);
+            thread::sleep(Duration::from_millis(100));
+            let paused = stream.accepted().unwrap().bytes;
+            assert!(paused > 0 && paused < end, "the kernel took {paused} of {end} bytes");
+
+            // The peer reads again; the task waits with no call on the stream.
+            read.send(()).unwrap();
+            let start = std::time::Instant::now();
+            while stream.accepted().unwrap().bytes < end {
+                assert!(start.elapsed() < Duration::from_secs(20), "the queue did not drain");
+                next_wake_soon().await;
+            }
+            (end, stream.accepted().unwrap().bytes)
+        })
+        .unwrap();
+    let mut client = client(&addressed);
+    reading.recv().unwrap();
+    let mut bytes = alloc::vec![0; total];
+    client.read_exact(&mut bytes).unwrap();
+    let Outcome::Completed((end, accepted)) = task.join_blocking() else {
+        panic!("the task ended with no output");
+    };
+    assert!(bytes == numbered(0, total), "the peer read other bytes");
+    assert_eq!((end, accepted), (total as u64, total as u64));
+}
+
+/// The close of a movable stream whose send queue holds regions that the peer never reads cancels
+/// the drain at its home, ends with no wait for the peer, and gives back each region once.
+#[test]
+fn a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once() {
+    const AHEAD: usize = 16 << 20;
+    let log = crate::driver::tests::Log::default();
+    let regions = log.clone();
+    let runtime = runtime();
+    let (address, addressed) = mpsc::channel();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let (_listener, mut stream) = accepted(address).await;
+            let small = TcpOptions {
+                send_buffer: Some(64 << 10),
+                ..TcpOptions::default()
+            };
+            stream.set_options(small).unwrap();
+            let limits = SendLimits {
+                regions: core::num::NonZeroU16::new(8).unwrap(),
+                bytes: core::num::NonZeroUsize::new(32 << 20).unwrap(),
+            };
+            stream.set_send_limits(limits).unwrap();
+            // A region that the peer never reads in full keeps the recorded regions behind it.
+            stream.admit(Lease::from(alloc::vec![7; AHEAD])).unwrap();
+            for _ in 0..3 {
+                let mut loan = crate::buffer::WriteLoan::new(crate::driver::tests::recorded(&regions, 4096));
+                assert_eq!(loan.fill_from(&[1; 4096]), 4096);
+                stream.admit(Lease::from(loan.into_inner())).unwrap();
+            }
+            thread::sleep(Duration::from_millis(50));
+            stream.close().unwrap().await.unwrap();
+        })
+        .unwrap();
+    let _client = client(&addressed);
+    assert!(matches!(task.join_blocking(), Outcome::Completed(())));
+    assert_eq!(crate::driver::tests::taken(&log), ["released"; 3]);
+}
+
+/// Yields to the pool for about 10 ms, so the task polls again later with no call on a stream.
+async fn next_wake_soon() {
+    let waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(10));
+        waker.wake();
+    });
+    next_wake().await;
 }
 
 /// R411: a worker counts itself parked only while its home waits. So one wake from a thread that

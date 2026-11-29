@@ -542,6 +542,25 @@ impl Regions {
         self.leases.clear();
     }
 
+    /// Moves each region of `other` after the regions of this one. It allocates only when these
+    /// regions have no room.
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    pub(super) fn append(&mut self, other: &mut Self) {
+        self.leases.append(&mut other.leases);
+    }
+
+    /// No regions, with room for `regions` of them, or `None` when the allocator refuses.
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    pub(super) fn try_room(regions: usize) -> Option<Self> {
+        Self::try_with_capacity(regions)
+    }
+
+    /// Takes away the last region.
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    pub(super) fn pop_last(&mut self) -> Option<Lease> {
+        self.leases.pop()
+    }
+
     /// The regions, in order.
     #[must_use]
     pub fn into_leases(self) -> Vec<Lease> {
@@ -731,6 +750,12 @@ impl SendLimits {
     pub(crate) const fn size(self) -> usize {
         SendQueue::size(self)
     }
+
+    /// The memory of the two arrays of regions of a send queue of these limits: the regions that
+    /// wait, and the regions of the send that runs.
+    pub(crate) const fn rooms(self) -> usize {
+        2 * self.regions.get() as usize * (size_of::<Lease>() + size_of::<Region>())
+    }
 }
 
 /// The progress of the send queue of a stream ([`Driver::accepted`]).
@@ -777,8 +802,7 @@ struct SendQueue {
 impl SendQueue {
     /// The memory of a queue of `limits`, which its charge counts.
     const fn size(limits: SendLimits) -> usize {
-        let room = limits.regions.get() as usize * (size_of::<Lease>() + size_of::<Region>());
-        size_of::<Self>() + 2 * room
+        size_of::<Self>() + limits.rooms()
     }
 
     /// A queue of `limits`, with the memory that `charge` holds. `None` when the allocator refuses.
@@ -3915,6 +3939,8 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, pipe: bool, group
         }
         #[cfg(unix)]
         (Kind::Vectored | Kind::Queued, Payload::Regions(regions), _) => Sqe::send_message(fd, regions.message()),
+        #[cfg(all(feature = "movable", target_os = "linux"))]
+        (Kind::Queued, Payload::Queued { regions, .. }, _) => Sqe::send_message(fd, regions.message()),
         // The port sends the `WSABUF` array of a vectored write with one `WSASend`.
         #[cfg(target_os = "windows")]
         (Kind::Vectored | Kind::Queued, Payload::Regions(regions), _) => {
