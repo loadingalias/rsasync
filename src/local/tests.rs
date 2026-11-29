@@ -29,8 +29,8 @@ use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::capacity::Budget;
 use crate::channel::oneshot;
 use crate::driver::{
-    ChildOptions, Config, Datagram, End, Escalation, OpenOptions, Reason, SendCount, Shot, Signal, Stale, SyncMode,
-    TcpOptions, UdpOptions, WriteFailed, WriteMode,
+    ChildOptions, Close, Config, Datagram, End, Escalation, OpenOptions, Reason, SendCount, Shot, Signal, Stale,
+    SyncMode, TcpOptions, UdpOptions, WriteFailed, WriteMode,
 };
 use crate::runtime::{GroupError, Runtime, WorkerId};
 use crate::task;
@@ -91,6 +91,37 @@ fn a_local_stream_gives_the_addresses_that_its_peer_sees() {
             drop((listener, adopted, connected));
         })
         .unwrap();
+}
+
+/// The drop of a local stream with `Close::Reset` resets the connection, as its close does: the
+/// peer reads a reset, not the end of the stream.
+#[test]
+fn the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection() {
+    let runtime = Runtime::builder().build().unwrap();
+    let mut peer = runtime
+        .block_on(async {
+            let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let peer = std::net::TcpStream::connect(listener.local_addr()).unwrap();
+            let (stream, _) = listener.accept().unwrap().await.unwrap().unwrap();
+            let options = TcpOptions {
+                close: Some(Close::Reset),
+                ..TcpOptions::default()
+            };
+            stream.set_options(options).unwrap();
+            drop((stream, listener));
+            peer
+        })
+        .unwrap();
+    // The close of the drop runs at the next turn of the driver, at the latest at its teardown.
+    drop(runtime);
+    peer.set_read_timeout(Some(core::time::Duration::from_secs(10)))
+        .unwrap();
+    let next = peer.read(&mut [0; 1]);
+    assert_eq!(next.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 }
 
 /// The local TCP types run each operation on the driver of their owner, with no driver argument:

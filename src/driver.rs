@@ -147,7 +147,7 @@ pub use process::{Child, ChildOptions, End, SignalChildError, Wait};
 #[cfg(unix)]
 pub use signal::{Escalation, Recv, Signal, SignalError, SignalStream};
 pub use tcp::{
-    Closed, ReadHalf, Regions, SendCount, Socket, TcpListener, TcpOptions, TcpStream, WriteFailed, WriteHalf,
+    Close, Closed, ReadHalf, Regions, SendCount, Socket, TcpListener, TcpOptions, TcpStream, WriteFailed, WriteHalf,
 };
 pub use udp::{Arrivals, Datagram, Datagrams, UdpOptions, UdpSocket};
 // The outputs of the operations that make a resource, which the local I/O types wrap.

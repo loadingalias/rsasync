@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use super::{TcpListener, TcpStream};
 use crate::buffer::{Backing, Buffer as _, Lease};
-use crate::driver::{Backend, Config, ECANCELED, Reason, SendCount, TcpOptions};
+use crate::driver::{Backend, Close, Config, ECANCELED, Reason, SendCount, TcpOptions};
 use crate::runtime::Runtime;
 use crate::sync::Arc;
 use crate::task::{self, JoinHandle, Outcome};
@@ -213,6 +213,38 @@ fn a_movable_stream_gives_the_addresses_that_its_peer_sees() {
     };
     assert_eq!(accepted.0, accepted.1);
     assert_eq!(connected.0, connected.1);
+}
+
+/// The drop of a movable stream with `Close::Reset` resets the connection: the peer reads a reset,
+/// not the end of the stream.
+#[test]
+fn the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection() {
+    let runtime = runtime();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let peer = connect(listener.local_addr());
+            let (stream, _) = listener.accept().unwrap().await.unwrap().unwrap();
+            let options = TcpOptions {
+                close: Some(Close::Reset),
+                ..TcpOptions::default()
+            };
+            stream.set_options(options).unwrap();
+            drop(stream);
+            peer
+        })
+        .unwrap();
+    let Outcome::Completed(mut peer) = task.join_blocking() else {
+        panic!("the task ended with no output");
+    };
+    let next = peer.read(&mut [0; 1]);
+    assert_eq!(next.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 }
 
 /// R411: a worker counts itself parked only while its home waits. So one wake from a thread that

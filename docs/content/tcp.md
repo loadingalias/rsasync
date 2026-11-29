@@ -82,11 +82,11 @@ reads each one back, with the value of the kernel.
 | `send_buffer` | `SO_SNDBUF` | The send buffer size in bytes |
 | `receive_buffer` | `SO_RCVBUF` | The receive buffer size in bytes |
 | `reuse_port` | `SO_REUSEPORT` | Sockets of one user can bind the same address, and the kernel spreads the connections between them |
+| `close` | `SO_LINGER` | `Close::Reset`: each later close of the stream, also at a drop, resets the connection. `Close::Orderly`: a close gives the peer the end of the stream. `options` gives `None` for a linger with a time other than 0, which the runtime never sets. See [A close that resets](#a-close-that-resets) |
 
 Linux takes a buffer size of at most `net.core.wmem_max` (send) or `net.core.rmem_max`
 (receive), and it doubles the value for its own bookkeeping. So `options` gives twice the value
-that you set, when that value is not above the limit. Other kernels may not double the value; the
-driver runs only on Linux now.
+that you set, when that value is not above the limit. macOS and Windows keep the value.
 
 ## Send each byte
 
@@ -261,6 +261,29 @@ send owes a count, also when a send already gave the count with `WriteFailed`.
 
 `Driver::close_listener` cancels the accept that runs, waits until it ends, closes each connection
 that no accept took, and closes the socket.
+
+### A close that resets
+
+A peer reads the end of the stream after an orderly close. When the connection has no clean end,
+for example when a response did not go out in full, the peer must not read that end as the end of
+a message. Set `TcpOptions { close: Some(Close::Reset), .. }` with `set_options` before the close,
+here on a `driver` and its `stream`:
+
+```rust
+use rsasync::driver::{Close, TcpOptions};
+
+let reset = TcpOptions { close: Some(Close::Reset), ..TcpOptions::default() };
+driver.set_options(&stream, reset)?;
+let close = driver.close(stream)?;
+```
+
+The call sets `SO_LINGER` with a time of 0 at once, and a failed call returns its error and keeps
+the orderly close. The kernel keeps the mode, so each later close of the descriptor resets: the
+close of the driver, and the drop of a `rsasync::local::TcpStream` or a
+`rsasync::movable::TcpStream`. The close cancels the
+operations of the stream as an orderly close does, and the reset goes out when the descriptor
+closes. The peer reads the bytes that went before it, and then the error `ConnectionReset`. The
+bytes that did not go are lost. Set `Close::Orderly` to undo the mode.
 
 ## Use TCP from a task
 

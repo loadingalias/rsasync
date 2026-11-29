@@ -66,7 +66,18 @@ pub struct In6PktInfo {
     pub ipi6_ifindex: c_uint,
 }
 
+/// `struct linger` (`sys/socket.h`): the value of [`SO_LINGER`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Linger {
+    /// Not 0: the close waits for the output, for at most `l_linger`.
+    pub l_onoff: c_int,
+    /// The time of the wait. 0 with `l_onoff` set resets the connection at the close.
+    pub l_linger: c_int,
+}
+
 const _: () = {
+    assert!(size_of::<Linger>() == 8);
     assert!(size_of::<IoVec>() == 16);
     assert!(offset_of!(IoVec, iov_len) == 8);
     assert!(size_of::<MsgHdr>() == 48);
@@ -99,6 +110,9 @@ pub const SO_REUSEADDR: c_int = 0x0004;
 pub const SO_TYPE: c_int = 0x1008;
 /// `SO_KEEPALIVE`: the stack probes an idle connection.
 pub const SO_KEEPALIVE: c_int = 0x0008;
+/// `SO_LINGER`: the close of a stream with output, with a time in clock ticks. With
+/// [`Linger::l_onoff`] set and a time of 0, the close resets the connection.
+pub const SO_LINGER: c_int = 0x0080;
 /// `SO_REUSEPORT`: sockets can bind the same address and port.
 pub const SO_REUSEPORT: c_int = 0x0200;
 /// `SO_SNDBUF`: the send buffer size.

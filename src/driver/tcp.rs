@@ -280,6 +280,24 @@ pub struct TcpOptions {
     /// between them (`SO_REUSEPORT`). Windows has no such option: a value gives the error
     /// `WSAENOPROTOOPT`, and [`Driver::options`] gives `None`.
     pub reuse_port: Option<bool>,
+    /// How each later close of the stream, also at a drop, ends the connection (`SO_LINGER`).
+    /// [`Driver::options`] gives `None` for a linger with a time other than 0, which the runtime
+    /// never sets.
+    pub close: Option<Close>,
+}
+
+/// How a close of a TCP stream ends the connection: the value of [`TcpOptions::close`].
+///
+/// A close of a stream with no option set is orderly. Set [`Close::Reset`] when the connection
+/// has no clean end, for example when a response did not go out in full, so that the peer never
+/// reads a cut as the end of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Close {
+    /// The peer reads the end of the stream after the bytes that went (`SO_LINGER` off).
+    Orderly,
+    /// The close resets the connection (`SO_LINGER` on, with a time of 0). The peer reads a
+    /// reset, and the bytes that did not go are lost.
+    Reset,
 }
 
 impl TcpOptions {
@@ -311,6 +329,9 @@ impl TcpOptions {
                 set_int(socket, sys::SOL_SOCKET, name, value)?;
             }
         }
+        if let Some(close) = self.close {
+            set_close(socket, close)?;
+        }
         Ok(())
     }
 
@@ -338,6 +359,7 @@ impl TcpOptions {
             reuse_port: flag(sys::SOL_SOCKET, sys::SO_REUSEPORT)?,
             #[cfg(target_os = "windows")]
             reuse_port: None,
+            close: close(socket)?,
         })
     }
 }
@@ -3529,7 +3551,7 @@ pub(super) fn errno(error: &io::Error) -> i32 {
 
 // The socket calls of Windows, which the port module declares.
 #[cfg(target_os = "windows")]
-pub(super) use super::iocp::{bind_now, int, local_address, new_socket, peer_address, set_int};
+pub(super) use super::iocp::{bind_now, close, int, local_address, new_socket, peer_address, set_close, set_int};
 
 /// The size of an `int`, as a `socklen_t`.
 #[cfg(unix)]
@@ -3568,6 +3590,68 @@ fn set_int(socket: Borrowed<'_>, level: c_int, name: c_int, value: c_int) -> io:
         Ok(())
     }
 }
+
+/// Sets `SO_LINGER` of `socket` for `close`: off for an orderly close, and on with a time of 0
+/// for a reset.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "the kernel reads one `struct linger` that lives during the call"
+)]
+fn set_close(socket: Borrowed<'_>, close: Close) -> io::Result<()> {
+    let linger = sys::Linger {
+        l_onoff: c_int::from(close == Close::Reset),
+        l_linger: 0,
+    };
+    // SAFETY: `linger` lives during the call, and `LINGER_LEN` is its size.
+    let result = unsafe {
+        sys::setsockopt(
+            socket.as_raw_fd(),
+            sys::SOL_SOCKET,
+            sys::SO_LINGER,
+            (&raw const linger).cast(),
+            LINGER_LEN,
+        )
+    };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// The close of `socket` that `SO_LINGER` gives, or `None` for a linger with a time other than 0.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "the kernel writes one `struct linger` that lives during the call"
+)]
+fn close(socket: Borrowed<'_>) -> io::Result<Option<Close>> {
+    let (mut linger, mut len) = (sys::Linger::default(), LINGER_LEN);
+    // SAFETY: the kernel writes at most `len` bytes into `linger`, which lives during the call,
+    // and the length into `len`.
+    let result = unsafe {
+        sys::getsockopt(
+            socket.as_raw_fd(),
+            sys::SOL_SOCKET,
+            sys::SO_LINGER,
+            (&raw mut linger).cast(),
+            &raw mut len,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(match (linger.l_onoff != 0, linger.l_linger) {
+        (false, _) => Some(Close::Orderly),
+        (true, 0) => Some(Close::Reset),
+        (true, _) => None,
+    })
+}
+
+/// The size of a `struct linger`, as a `socklen_t`, which the declaration asserts.
+#[cfg(unix)]
+const LINGER_LEN: u32 = 8;
 
 /// The `int` option `name` of `level` of `socket`.
 #[cfg(unix)]

@@ -37,7 +37,7 @@ use rsnetwork_udp::{Ecn, Received};
 
 use super::suite::{self, Backend};
 use super::{
-    Arrivals, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Operation, OperationId, Reason, Refused,
+    Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Operation, OperationId, Reason, Refused,
     SendCount, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket, WriteFailed,
 };
 #[cfg(target_os = "linux")]
@@ -2060,6 +2060,7 @@ pub(in crate::driver) fn each_socket_option_reads_back_the_value_that_was_set(ba
     #[cfg(target_os = "windows")]
     let (scale, reuse_port) = (1, |_| None);
     let mut driver = suite::driver(Config::new(), backend);
+    let close = |reset| Some(if reset { Close::Reset } else { Close::Orderly });
     for (on, off) in [(true, false), (false, true)] {
         let options = TcpOptions {
             no_delay: Some(on),
@@ -2068,6 +2069,7 @@ pub(in crate::driver) fn each_socket_option_reads_back_the_value_that_was_set(ba
             send_buffer: Some(64 << 10),
             receive_buffer: Some(32 << 10),
             reuse_port: reuse_port(off),
+            close: close(on),
         };
         // A bind to one IPv6 address makes Linux set `only_v6` itself, so the test binds `::`.
         let bind = driver.bind("[::]:0".parse().unwrap(), options).unwrap();
@@ -2088,13 +2090,26 @@ pub(in crate::driver) fn each_socket_option_reads_back_the_value_that_was_set(ba
             keepalive: Some(on),
             send_buffer: Some(16 << 10),
             receive_buffer: Some(8 << 10),
+            close: close(off),
             ..TcpOptions::default()
         };
         driver.set_options(&stream, options).unwrap();
         let read = driver.options(&stream).unwrap();
         assert_eq!(
-            (read.no_delay, read.keepalive, read.send_buffer, read.receive_buffer),
-            (Some(off), Some(on), Some(scale * (16 << 10)), Some(scale * (8 << 10)))
+            (
+                read.no_delay,
+                read.keepalive,
+                read.send_buffer,
+                read.receive_buffer,
+                read.close
+            ),
+            (
+                Some(off),
+                Some(on),
+                Some(scale * (16 << 10)),
+                Some(scale * (8 << 10)),
+                close(off)
+            )
         );
     }
     // Windows refuses the option that it does not have, and binds nothing.
@@ -2464,6 +2479,34 @@ pub(in crate::driver) fn a_link_local_destination_keeps_the_index_of_its_interfa
     assert_eq!(drive(&mut driver, send).unwrap().0.unwrap(), 1);
     let (received, bytes) = receive(&mut driver, &mut client, 64);
     assert_eq!((received.source, &bytes[..]), (link_local, &b"reply"[..]));
+}
+
+/// The close of a stream with `Close::Reset` resets the connection: its peer reads the bytes that
+/// came before, and then a reset, not the end of the stream. With `Close::Orderly`, a close after
+/// each byte went gives the peer the end of the stream.
+pub(in crate::driver) fn a_close_with_the_reset_mode_gives_the_peer_a_reset_after_its_bytes(backend: Backend) {
+    let mut driver = suite::driver(Config::new(), backend);
+    for close in [Close::Reset, Close::Orderly] {
+        let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+        peer.set_read_timeout(Some(WAIT_MAX)).unwrap();
+        let options = TcpOptions {
+            close: Some(close),
+            ..TcpOptions::default()
+        };
+        driver.set_options(&stream, options).unwrap();
+        let send = driver.send_all(&mut stream, Lease::from(b"prefix".to_vec())).unwrap();
+        assert_eq!(drive(&mut driver, send).unwrap().0.unwrap(), 6);
+        let mut prefix = [0; 6];
+        peer.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"prefix");
+        let end = driver.close(stream).unwrap();
+        drive(&mut driver, end).unwrap();
+        let next = peer.read(&mut [0; 1]);
+        match close {
+            Close::Reset => assert_eq!(next.unwrap_err().kind(), io::ErrorKind::ConnectionReset),
+            Close::Orderly => assert_eq!(next.unwrap(), 0),
+        }
+    }
 }
 
 /// A stream gives the addresses of the kernel, as an independent peer sees them from its end: the

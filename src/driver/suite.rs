@@ -112,6 +112,7 @@
 //!   - Bind and listen with socket options, and the options:
 //!     `each_socket_option_reads_back_the_value_that_was_set`.
 //!   - The peer and local addresses of a stream: `a_stream_gives_the_addresses_that_its_peer_sees`.
+//!   - A close that resets: `a_close_with_the_reset_mode_gives_the_peer_a_reset_after_its_bytes`.
 //!   - Accept, connect, receive, send, and close (`law`): the cases of their abandoned and failed
 //!     forms.
 //!   - Vectored send (`law`): `a_vectored_send_gives_its_exact_progress_across_regions`.
@@ -542,6 +543,7 @@ mod operation {
         // TCP.
         tests => each_socket_option_reads_back_the_value_that_was_set,
         tests => a_stream_gives_the_addresses_that_its_peer_sees,
+        tests => a_close_with_the_reset_mode_gives_the_peer_a_reset_after_its_bytes,
         tests => a_connected_stream_waits_for_late_bytes_and_for_room_to_send,
         tests => a_selected_buffer_is_decrypted_in_place_and_returns_to_its_ring_when_its_last_view_drops_elsewhere,
         tests => idle_connections_with_a_waiting_selecting_receive_hold_no_receive_buffer,

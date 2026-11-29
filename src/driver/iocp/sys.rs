@@ -83,7 +83,18 @@ pub(crate) struct WsaData {
     pub(crate) description_and_status: [u8; 257 + 129],
 }
 
+/// `struct linger` (`winsock2.h`): the value of [`SO_LINGER`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Linger {
+    /// Not 0: the close waits for the output, for at most `l_linger` seconds.
+    pub(crate) l_onoff: u16,
+    /// The time of the wait, in seconds. 0 with `l_onoff` set resets the connection at the close.
+    pub(crate) l_linger: u16,
+}
+
 const _: () = {
+    assert!(size_of::<Linger>() == 4);
     assert!(size_of::<Overlapped>() == 32);
     assert!(offset_of!(Overlapped, internal_high) == 8);
     assert!(offset_of!(Overlapped, offset) == 16);
@@ -155,6 +166,9 @@ pub(crate) const SD_SEND: c_int = 1;
 
 /// `SO_KEEPALIVE`.
 pub(crate) const SO_KEEPALIVE: c_int = 0x0008;
+/// `SO_LINGER`: the close of a stream with output. With `l_onoff` set and a time of 0,
+/// `closesocket` resets the connection.
+pub(crate) const SO_LINGER: c_int = 0x0080;
 /// `SO_SNDBUF`.
 pub(crate) const SO_SNDBUF: c_int = 0x1001;
 /// `SO_RCVBUF`.

@@ -95,7 +95,7 @@ use rsnetwork_udp::{AF_INET, AF_INET6, SaFamily, SockAddrStorage};
 use sys::{Overlapped, OverlappedEntry};
 
 use crate::blocking::Waiter;
-use crate::driver::{Delivery, filled, out_of_memory};
+use crate::driver::{Close, Delivery, filled, out_of_memory};
 use crate::memory::{items, room};
 use crate::uring::sys as ring;
 use crate::uring::{Cqe, Group, Sqe};
@@ -1839,6 +1839,69 @@ pub(crate) fn set_int(socket: BorrowedSocket<'_>, level: c_int, name: c_int, val
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Sets `SO_LINGER` of `socket` for `close`: off for an orderly close, and on with a time of 0
+/// for a reset, which `closesocket` then gives.
+///
+/// # Errors
+///
+/// The error of `setsockopt`.
+#[expect(
+    unsafe_code,
+    reason = "the stack reads one `struct linger` that lives during the call"
+)]
+pub(crate) fn set_close(socket: BorrowedSocket<'_>, close: Close) -> io::Result<()> {
+    let linger = sys::Linger {
+        l_onoff: u16::from(close == Close::Reset),
+        l_linger: 0,
+    };
+    // SAFETY: `linger` lives during the call, and the length is its size.
+    let result = unsafe {
+        sys::setsockopt(
+            socket.as_raw_socket(),
+            sys::SOL_SOCKET,
+            sys::SO_LINGER,
+            ptr::from_ref(&linger).cast(),
+            c_int::try_from(size_of::<sys::Linger>()).unwrap_or(0),
+        )
+    };
+    if result == sys::SOCKET_ERROR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The close of `socket` that `SO_LINGER` gives, or `None` for a linger with a time other than 0.
+///
+/// # Errors
+///
+/// The error of `getsockopt`.
+#[expect(
+    unsafe_code,
+    reason = "the stack writes one `struct linger` that lives during the call"
+)]
+pub(crate) fn close(socket: BorrowedSocket<'_>) -> io::Result<Option<Close>> {
+    let mut linger = sys::Linger::default();
+    let mut len = c_int::try_from(size_of::<sys::Linger>()).unwrap_or(0);
+    // SAFETY: the stack writes at most `len` bytes into `linger`, which lives during the call.
+    let result = unsafe {
+        sys::getsockopt(
+            socket.as_raw_socket(),
+            sys::SOL_SOCKET,
+            sys::SO_LINGER,
+            ptr::from_mut(&mut linger).cast(),
+            &raw mut len,
+        )
+    };
+    if result == sys::SOCKET_ERROR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(match (linger.l_onoff != 0, linger.l_linger) {
+        (false, _) => Some(Close::Orderly),
+        (true, 0) => Some(Close::Reset),
+        (true, _) => None,
+    })
 }
 
 /// The `int` option `name` of `level` of `socket`.
