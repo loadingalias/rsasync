@@ -3168,7 +3168,7 @@ impl Driver {
         let native_steps = kept.is_none() && resources.pipes_poll;
         for cqe in native.iter_mut().flatten().chain(kept.iter_mut().flatten()) {
             completed += 1;
-            let event = cqe.event();
+            let mut event = cqe.event();
             if cqe.res == -tcp::ENOBUFS
                 && let Some(selected) = selected.as_mut()
             {
@@ -3223,34 +3223,190 @@ impl Driver {
                 }
                 continue;
             }
-            // The end of an operation is a call of its own, so the code of the record paths above
-            // stays together.
-            Ending {
-                shared,
-                table,
-                pending,
-                resources,
-                selected,
-                #[cfg(target_os = "linux")]
-                waking,
-                #[cfg(target_os = "linux")]
-                watched,
-                #[cfg(all(feature = "local", unix))]
-                wakes,
-                #[cfg(all(feature = "local", unix))]
-                consumers,
-                #[cfg(unix)]
-                children,
-                #[cfg(unix)]
-                ring_wait,
-                #[cfg(all(feature = "movable", unix))]
-                following,
-                #[cfg(target_os = "linux")]
-                stepping,
-                #[cfg(target_os = "linux")]
-                native_steps,
+            // A pipe operation has no record, so its step comes after the records.
+            #[cfg(target_os = "linux")]
+            if native_steps && pipe_step(&cqe, table, resources, shared, stepping) {
+                continue;
             }
-            .give(&cqe, event);
+            // One look at the slot gives the tag of the operation, for each step below.
+            let op = OpId::from_user_data(cqe.user_data);
+            let tagged = op.and_then(|id| table.resources(id).copied());
+            // The completion of an exit operation ends it when the home has the status of its child.
+            #[cfg(unix)]
+            if let Some(id) = op
+                && let Some(Tag {
+                    kind: Kind::Exit(child),
+                    ..
+                }) = tagged
+                && table.runs(id)
+                && let Some(slot) = shared.entries.get(id.index() as usize)
+            {
+                let mut ended = Some(cqe.res);
+                slot.update(id, |held| {
+                    if let Some(Held {
+                        payload: Payload::Exit(info),
+                        ..
+                    }) = held
+                    {
+                        ended = children.exited(id, child, cqe.res, ring_wait, info);
+                    }
+                });
+                match ended {
+                    Some(result) => event.result = result,
+                    None => continue,
+                }
+            }
+            // A completion of a batch is one of its entries: its last one ends the batch, and the
+            // result of the batch is its count.
+            if let Some(id) = op
+                && tagged.is_some_and(|tag| tag.kind.batch())
+                && table.runs(id)
+                && let Some(slot) = shared.entries.get(id.index() as usize)
+            {
+                let buffer = cqe
+                    .buffer()
+                    .zip(selected.as_mut())
+                    .and_then(|(bid, selected)| selected.take(bid));
+                slot.update(id, |held| {
+                    if let Some(held) = held {
+                        (event.more, event.result) = udp::batch_completion(held, cqe.res, buffer);
+                    }
+                });
+            }
+            // A send of the drain of a movable send queue goes again with the regions that wait, at
+            // this home, after the harvest: the table does not see this completion
+            // ([`plain::drained`]). Its last one ends it.
+            #[cfg(all(feature = "movable", unix))]
+            if let Some(id) = op
+                && let Some(Tag {
+                    kind: Kind::Queued,
+                    resource: None,
+                    ..
+                }) = tagged
+                && table.runs(id)
+                && let Some(slot) = shared.entries.get(id.index() as usize)
+            {
+                let mut again = false;
+                slot.update(id, |held| {
+                    if let Some(held) = held {
+                        again = plain::drained(held, cqe.res);
+                    }
+                });
+                if again {
+                    // At most one entry for each operation, so the capacity of the list holds it.
+                    following.push(id);
+                    continue;
+                }
+            }
+            // A selected receive that found no free buffer waits until a slot of the pool returns,
+            // with no result: the table does not see this completion. A cancel ends it, and a
+            // receive whose cancel came first ends with the cancel.
+            if cqe.res == -tcp::ENOBUFS
+                && let Some(id) = op
+                && let Some(Tag {
+                    kind: Kind::Selected, ..
+                }) = tagged
+                && table.runs(id)
+                && let Some(slot) = shared.entries.get(id.index() as usize)
+                && let Some(selected) = selected.as_mut()
+            {
+                let mut cancelled = false;
+                slot.update(id, |held| cancelled = held.as_ref().is_some_and(|held| held.cancelled));
+                if !cancelled {
+                    selected.starve(Starved::Receive(id), |starved| match *starved {
+                        Starved::Receive(id) => table.runs(id),
+                        Starved::Multishot(_) => true,
+                    });
+                    continue;
+                }
+                event.result = -ECANCELED;
+            }
+            // A send of each byte that sent only part of its bytes goes again with the rest, after
+            // the harvest: the table does not see this completion. Its last one ends it.
+            if let Some(id) = op
+                && let Some(Tag {
+                    kind: Kind::SendAll,
+                    resource,
+                    ..
+                }) = tagged
+                && table.runs(id)
+                && let Some(slot) = shared.entries.get(id.index() as usize)
+            {
+                let mut again = false;
+                slot.update(id, |held| {
+                    if let Some(held) = held {
+                        again = tcp::sent_part(held, &mut event);
+                    }
+                });
+                if again {
+                    if let Some(resource) = resource
+                        && resources
+                            .get(resource)
+                            .is_some_and(|owned| owned.directions.send_again())
+                    {
+                        pending.push(resource);
+                    }
+                    continue;
+                }
+            }
+            let outcome = table.complete(cqe.user_data, event);
+            let (id, abandoned, tag) = match (outcome, op) {
+                // The poll of the wake descriptor ended: the next wait polls it again. When
+                // something watches the descriptor, the turn clears it after the harvest, and
+                // registers it again on a kernel with the defect of `probe`.
+                #[cfg(target_os = "linux")]
+                (Outcome::Control(WAKE), _) => {
+                    *waking = false;
+                    if !watched {
+                        shared.clear();
+                    }
+                    continue;
+                }
+                // The timer of the children ended: the poll of each child whose time came follows.
+                #[cfg(target_os = "linux")]
+                (Outcome::Control(CHILD_TIMER), _) => {
+                    children.timed();
+                    continue;
+                }
+                // A wake message of this driver completed. If it failed, it did not reach its
+                // home, and the wake descriptor wakes the home instead.
+                #[cfg(all(feature = "local", unix))]
+                (Outcome::Control(data), _) if home::Wakes::is_message(data) => {
+                    wakes.complete(data, cqe.res);
+                    continue;
+                }
+                (Outcome::Ready, Some(id)) => match tagged {
+                    Some(tag) => (id, false, tag),
+                    None => continue,
+                },
+                (Outcome::Abandoned(Done { resources: tag, .. }), Some(id)) => (id, true, tag),
+                // The other outcomes, such as a wake message that `ARRIVED` or the result of the
+                // cancel of a multishot receive (`RECORD_CANCEL`), change nothing.
+                _ => continue,
+            };
+            let Some(slot) = shared.entries.get(id.index() as usize) else {
+                continue;
+            };
+            slot.update(id, |held| {
+                if let Some(held) = held {
+                    finish(held, tag, &cqe, abandoned, resources, selected.as_mut());
+                }
+            });
+            file::ended(resources, pending, tag);
+            if abandoned {
+                if let Some(held) = slot.reclaim(id) {
+                    tcp::abandon(resources, tag, event.result, held);
+                }
+                tcp::after(resources, pending, tag);
+            } else {
+                #[cfg(all(feature = "local", unix))]
+                if tag.consumer == Consumer::Home {
+                    slot.publish_home(id, event.result);
+                    consumers.wake(id);
+                    continue;
+                }
+                slot.publish(id, event.result);
+            }
         }
         if let Some(control) = &mut self.control {
             #[cfg(target_os = "linux")]
@@ -3269,252 +3425,6 @@ impl Driver {
         #[cfg(unix)]
         self.poll_again();
         completed
-    }
-}
-
-/// The parts of a driver that the harvest changes when a completion is not a record: the step or
-/// the end of an operation, or a control entry.
-struct Ending<'a> {
-    shared: &'a Shared,
-    table: &'a mut Table<Tag>,
-    pending: &'a mut Vec<Resource>,
-    resources: &'a mut Resources,
-    selected: &'a mut Option<Selected>,
-    #[cfg(target_os = "linux")]
-    waking: &'a mut bool,
-    #[cfg(target_os = "linux")]
-    watched: bool,
-    #[cfg(all(feature = "local", unix))]
-    wakes: &'a mut home::Wakes,
-    #[cfg(all(feature = "local", unix))]
-    consumers: &'a mut home::Consumers,
-    #[cfg(unix)]
-    children: &'a mut process::Children,
-    #[cfg(unix)]
-    ring_wait: bool,
-    #[cfg(all(feature = "movable", unix))]
-    following: &'a mut Vec<OpId>,
-    #[cfg(target_os = "linux")]
-    stepping: &'a mut Vec<(OpId, Step)>,
-    /// The ring polls a pipe before its call, and the control did not step its completions.
-    #[cfg(target_os = "linux")]
-    native_steps: bool,
-}
-
-impl Ending<'_> {
-    /// Gives `cqe`, with its `event`, to its operation or its control entry. It is never inline in
-    /// the harvest, so that its code does not lie between the blocks of the record paths.
-    #[inline(never)]
-    fn give(self, cqe: &Cqe, mut event: Event) {
-        let Self {
-            shared,
-            table,
-            pending,
-            resources,
-            selected,
-            #[cfg(target_os = "linux")]
-            waking,
-            #[cfg(target_os = "linux")]
-            watched,
-            #[cfg(all(feature = "local", unix))]
-            wakes,
-            #[cfg(all(feature = "local", unix))]
-            consumers,
-            #[cfg(unix)]
-            children,
-            #[cfg(unix)]
-            ring_wait,
-            #[cfg(all(feature = "movable", unix))]
-            following,
-            #[cfg(target_os = "linux")]
-            stepping,
-            #[cfg(target_os = "linux")]
-            native_steps,
-        } = self;
-        // A pipe operation has no record, so its step comes after the records.
-        #[cfg(target_os = "linux")]
-        if native_steps && pipe_step(cqe, table, resources, shared, stepping) {
-            return;
-        }
-        // One look at the slot gives the tag of the operation, for each step below.
-        let op = OpId::from_user_data(cqe.user_data);
-        let tagged = op.and_then(|id| table.resources(id).copied());
-        // The completion of an exit operation ends it when the home has the status of its child.
-        #[cfg(unix)]
-        if let Some(id) = op
-            && let Some(Tag {
-                kind: Kind::Exit(child),
-                ..
-            }) = tagged
-            && table.runs(id)
-            && let Some(slot) = shared.entries.get(id.index() as usize)
-        {
-            let mut ended = Some(cqe.res);
-            slot.update(id, |held| {
-                if let Some(Held {
-                    payload: Payload::Exit(info),
-                    ..
-                }) = held
-                {
-                    ended = children.exited(id, child, cqe.res, ring_wait, info);
-                }
-            });
-            match ended {
-                Some(result) => event.result = result,
-                None => return,
-            }
-        }
-        // A completion of a batch is one of its entries: its last one ends the batch, and the
-        // result of the batch is its count.
-        if let Some(id) = op
-            && tagged.is_some_and(|tag| tag.kind.batch())
-            && table.runs(id)
-            && let Some(slot) = shared.entries.get(id.index() as usize)
-        {
-            let buffer = cqe
-                .buffer()
-                .zip(selected.as_mut())
-                .and_then(|(bid, selected)| selected.take(bid));
-            slot.update(id, |held| {
-                if let Some(held) = held {
-                    (event.more, event.result) = udp::batch_completion(held, cqe.res, buffer);
-                }
-            });
-        }
-        // A send of the drain of a movable send queue goes again with the regions that wait, at
-        // this home, after the harvest: the table does not see this completion
-        // ([`plain::drained`]). Its last one ends it.
-        #[cfg(all(feature = "movable", unix))]
-        if let Some(id) = op
-            && let Some(Tag {
-                kind: Kind::Queued,
-                resource: None,
-                ..
-            }) = tagged
-            && table.runs(id)
-            && let Some(slot) = shared.entries.get(id.index() as usize)
-        {
-            let mut again = false;
-            slot.update(id, |held| {
-                if let Some(held) = held {
-                    again = plain::drained(held, cqe.res);
-                }
-            });
-            if again {
-                // At most one entry for each operation, so the capacity of the list holds it.
-                following.push(id);
-                return;
-            }
-        }
-        // A selected receive that found no free buffer waits until a slot of the pool returns,
-        // with no result: the table does not see this completion. A cancel ends it, and a
-        // receive whose cancel came first ends with the cancel.
-        if cqe.res == -tcp::ENOBUFS
-            && let Some(id) = op
-            && let Some(Tag {
-                kind: Kind::Selected, ..
-            }) = tagged
-            && table.runs(id)
-            && let Some(slot) = shared.entries.get(id.index() as usize)
-            && let Some(selected) = selected.as_mut()
-        {
-            let mut cancelled = false;
-            slot.update(id, |held| cancelled = held.as_ref().is_some_and(|held| held.cancelled));
-            if !cancelled {
-                selected.starve(Starved::Receive(id), |starved| match *starved {
-                    Starved::Receive(id) => table.runs(id),
-                    Starved::Multishot(_) => true,
-                });
-                return;
-            }
-            event.result = -ECANCELED;
-        }
-        // A send of each byte that sent only part of its bytes goes again with the rest, after
-        // the harvest: the table does not see this completion. Its last one ends it.
-        if let Some(id) = op
-            && let Some(Tag {
-                kind: Kind::SendAll,
-                resource,
-                ..
-            }) = tagged
-            && table.runs(id)
-            && let Some(slot) = shared.entries.get(id.index() as usize)
-        {
-            let mut again = false;
-            slot.update(id, |held| {
-                if let Some(held) = held {
-                    again = tcp::sent_part(held, &mut event);
-                }
-            });
-            if again {
-                if let Some(resource) = resource
-                    && resources
-                        .get(resource)
-                        .is_some_and(|owned| owned.directions.send_again())
-                {
-                    pending.push(resource);
-                }
-                return;
-            }
-        }
-        let outcome = table.complete(cqe.user_data, event);
-        let (id, abandoned, tag) = match (outcome, op) {
-            // The poll of the wake descriptor ended: the next wait polls it again. When
-            // something watches the descriptor, the turn clears it after the harvest, and
-            // registers it again on a kernel with the defect of `probe`.
-            #[cfg(target_os = "linux")]
-            (Outcome::Control(WAKE), _) => {
-                *waking = false;
-                if !watched {
-                    shared.clear();
-                }
-                return;
-            }
-            // The timer of the children ended: the poll of each child whose time came follows.
-            #[cfg(target_os = "linux")]
-            (Outcome::Control(CHILD_TIMER), _) => {
-                children.timed();
-                return;
-            }
-            // A wake message of this driver completed. If it failed, it did not reach its
-            // home, and the wake descriptor wakes the home instead.
-            #[cfg(all(feature = "local", unix))]
-            (Outcome::Control(data), _) if home::Wakes::is_message(data) => {
-                wakes.complete(data, cqe.res);
-                return;
-            }
-            (Outcome::Ready, Some(id)) => match tagged {
-                Some(tag) => (id, false, tag),
-                None => return,
-            },
-            (Outcome::Abandoned(Done { resources: tag, .. }), Some(id)) => (id, true, tag),
-            // The other outcomes, such as a wake message that `ARRIVED` or the result of the
-            // cancel of a multishot receive (`RECORD_CANCEL`), change nothing.
-            _ => return,
-        };
-        let Some(slot) = shared.entries.get(id.index() as usize) else {
-            return;
-        };
-        slot.update(id, |held| {
-            if let Some(held) = held {
-                finish(held, tag, cqe, abandoned, resources, selected.as_mut());
-            }
-        });
-        file::ended(resources, pending, tag);
-        if abandoned {
-            if let Some(held) = slot.reclaim(id) {
-                tcp::abandon(resources, tag, event.result, held);
-            }
-            tcp::after(resources, pending, tag);
-        } else {
-            #[cfg(all(feature = "local", unix))]
-            if tag.consumer == Consumer::Home {
-                slot.publish_home(id, event.result);
-                consumers.wake(id);
-                return;
-            }
-            slot.publish(id, event.result);
-        }
     }
 }
 
