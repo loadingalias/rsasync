@@ -460,6 +460,11 @@ pub(crate) struct Held {
     pub(crate) next: Option<OpId>,
     /// The home asked the kernel to cancel the operation.
     pub(crate) cancelled: bool,
+    /// The call of a pipe operation on a ring that waits for readiness first is in the kernel,
+    /// after the end of its poll ([`tcp::Path::PipeAfterPoll`]). The poll and the call have the
+    /// user data of the operation, so this flag tells their completions apart.
+    #[cfg(target_os = "linux")]
+    pub(crate) called: bool,
     /// An error of the home that the future gives in place of the result of the kernel.
     pub(crate) error: Option<io::ErrorKind>,
     /// The bytes that a receive copied from the data that an abandoned receive left, or the bytes
@@ -491,6 +496,8 @@ impl Held {
             closed: None,
             copied: 0,
             cancelled: false,
+            #[cfg(target_os = "linux")]
+            called: false,
             error: None,
             #[cfg(all(feature = "movable", unix))]
             plain: None,
@@ -1658,7 +1665,9 @@ impl Selected {
     }
 
     /// Gives slots that came back to the pool to the kernel ring again, up to `depth` in the ring,
-    /// the last free identifier and the last returned slot first.
+    /// the last free identifier and the last returned slot first. Each turn calls it, so it is
+    /// inline in the turn.
+    #[inline]
     fn refill(&mut self) {
         let mut added = false;
         while self.provided < self.depth
@@ -2350,10 +2359,18 @@ impl Driver {
         }
         let completed = self.harvest(self.completions_per_turn);
         #[cfg(target_os = "linux")]
-        {
+        if !self.stepping.is_empty() {
             more |= self.step_pipes();
         }
-        more |= self.restart_starved();
+        // A receive waits for a free buffer only under pressure of the pool, so the turn looks
+        // inline, and the restart is a call of its own.
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| !selected.starved.is_empty())
+        {
+            more |= self.restart_starved();
+        }
         // Start the operations that waited for an operation that ended, and end the closes.
         self.attend();
         #[cfg(all(feature = "movable", unix))]
@@ -2858,12 +2875,13 @@ impl Driver {
             if let Some(slot) = self.shared.entries.get(id.index() as usize) {
                 slot.update(id, |held| {
                     if let Some(held) = held.as_mut().filter(|held| !held.cancelled) {
-                        entry = Some(match step {
-                            Step::Call => tcp::submission(held, kind, fd, tcp::Path::Pipe, group, slot_len)
-                                .with_user_data(id.call_user_data()),
-                            Step::Poll => tcp::submission(held, kind, fd, tcp::Path::PipeAfterPoll, group, slot_len)
-                                .with_user_data(id.user_data()),
-                        });
+                        held.called = step == Step::Call;
+                        let path = match step {
+                            Step::Call => tcp::Path::Pipe,
+                            Step::Poll => tcp::Path::PipeAfterPoll,
+                        };
+                        entry =
+                            Some(tcp::submission(held, kind, fd, path, group, slot_len).with_user_data(id.user_data()));
                     }
                 });
             }
@@ -2970,6 +2988,8 @@ impl Driver {
     /// each buffer that the ring holds after a refill. While receives still wait, the pool wakes
     /// this driver at the next return of a slot, on any thread. Gives whether a return is under
     /// way, so the turn reports more work and the owner turns again before it waits.
+    #[cold]
+    #[inline(never)]
     fn restart_starved(&mut self) -> bool {
         let Some(selected) = self.selected.as_mut() else {
             return false;
@@ -3142,14 +3162,15 @@ impl Driver {
         let following = &mut self.following;
         #[cfg(target_os = "linux")]
         let stepping = &mut self.stepping;
-        // Under controlled delivery, the pipe steps ran when the control took the completions.
+        // Under controlled delivery, the pipe steps ran when the control took the completions. A
+        // ring that does not poll its pipes first has no step.
         #[cfg(target_os = "linux")]
-        let native_steps = kept.is_none();
+        let native_steps = kept.is_none() && resources.pipes_poll;
         for cqe in native.iter_mut().flatten().chain(kept.iter_mut().flatten()) {
             completed += 1;
             #[cfg(target_os = "linux")]
             let Some(cqe) = (if native_steps {
-                pipe_step(cqe, table, resources, stepping)
+                pipe_step(cqe, table, resources, shared, stepping)
             } else {
                 Some(cqe)
             }) else {
@@ -3393,11 +3414,12 @@ impl Driver {
         if let Some(control) = &mut self.control {
             #[cfg(target_os = "linux")]
             {
-                let (table, resources, stepping) = (&self.table, &mut self.resources, &mut self.stepping);
+                let (table, resources, shared) = (&self.table, &mut self.resources, &self.shared);
+                let stepping = &mut self.stepping;
                 control.take(
                     self.queue
                         .completions()
-                        .filter_map(|cqe| pipe_step(cqe, table, resources, stepping)),
+                        .filter_map(|cqe| pipe_step(cqe, table, resources, shared, stepping)),
                 );
             }
             #[cfg(not(target_os = "linux"))]
@@ -3411,46 +3433,52 @@ impl Driver {
 
 /// The step of a pipe operation on a ring that waits for readiness first
 /// ([`tcp::Path::PipeAfterPoll`]): the end of its poll starts its call after the harvest
-/// (`Driver::step_pipes`), and a call that found the pipe not ready polls again. Gives `cqe` as the
-/// end of its operation, with the user data of the operation, or `None` for a step. It runs where
-/// the driver takes a completion from the backend, so a hold of the control and the table see only
-/// the end of the call.
+/// (`Driver::step_pipes`), and a call that found the pipe not ready polls again. The flag `called`
+/// of its resources tells the two completions apart, because both have the user data of the
+/// operation. Gives `cqe` as the end of its operation, or `None` for a step. It runs where the
+/// driver takes a completion from the backend, so a hold of the control and the table see only the
+/// end of the call.
 #[cfg(target_os = "linux")]
 fn pipe_step(
-    mut cqe: Cqe,
+    cqe: Cqe,
     table: &Table<Tag>,
     resources: &mut Resources,
+    shared: &Shared,
     stepping: &mut Vec<(OpId, Step)>,
 ) -> Option<Cqe> {
-    if !resources.pipes_poll {
+    let Some(id) = OpId::from_user_data(cqe.user_data).filter(|&id| resources.pipes_poll && table.runs(id)) else {
         return Some(cqe);
-    }
-    if let Some(id) = OpId::from_call_user_data(cqe.user_data) {
-        cqe.user_data = id.user_data();
-        if cqe.res == -tcp::EAGAIN && table.runs(id) {
-            // At most one entry for each operation, so the capacity of the list holds it.
-            stepping.push((id, Step::Poll));
-            return None;
-        }
+    };
+    let Some(Tag {
+        kind: Kind::Recv | Kind::Selected | Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Queued,
+        resource: Some(resource),
+        ..
+    }) = table.resources(id).copied()
+    else {
         return Some(cqe);
-    }
-    if cqe.res >= 0
-        && let Some(id) = OpId::from_user_data(cqe.user_data)
-        && table.runs(id)
-        && let Some(Tag {
-            kind: Kind::Recv | Kind::Selected | Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Queued,
-            resource: Some(resource),
-            ..
-        }) = table.resources(id).copied()
-        && resources
-            .get(resource)
-            .is_some_and(|owned| owned.medium == Medium::Pipe)
+    };
+    if !resources
+        .get(resource)
+        .is_some_and(|owned| owned.medium == Medium::Pipe)
     {
-        // As above.
-        stepping.push((id, Step::Call));
-        return None;
+        return Some(cqe);
     }
-    Some(cqe)
+    let mut called = false;
+    if let Some(slot) = shared.entries.get(id.index() as usize) {
+        slot.update(id, |held| {
+            if let Some(held) = held {
+                called = core::mem::take(&mut held.called);
+            }
+        });
+    }
+    let step = match (called, cqe.res) {
+        (false, 0..) => Step::Call,
+        (true, result) if result == -tcp::EAGAIN => Step::Poll,
+        _ => return Some(cqe),
+    };
+    // At most one entry for each operation, so the capacity of the list holds it.
+    stepping.push((id, step));
+    None
 }
 
 /// The error of an operation that a cancel ended: `ECANCELED` (`include/uapi/asm-generic/errno.h`)

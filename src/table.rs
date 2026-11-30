@@ -49,12 +49,6 @@ const CANCEL_RESULT: u64 = 1 << 63;
 /// The user data of another completion of the driver, for example a wake message.
 pub(crate) const CONTROL: u64 = 0b11 << 62;
 
-/// The user data of the call of an operation whose wait for readiness ended: this tag and the user
-/// data of the operation. The wait has the user data of the operation, so a cancel of the
-/// operation finds it.
-#[cfg(target_os = "linux")]
-const CALL: u64 = 0b01 << 62;
-
 /// No slot: the end of a list.
 const NIL: u32 = u32::MAX;
 
@@ -97,18 +91,6 @@ impl OpId {
     /// [`Table::complete`] as a cancel result.
     pub(crate) fn cancel_user_data(self) -> u64 {
         CANCEL_RESULT | self.user_data()
-    }
-
-    /// The user data of the call of this operation after its wait for readiness.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn call_user_data(self) -> u64 {
-        CALL | self.user_data()
-    }
-
-    /// The operation whose call `user_data` names, or `None` for other user data.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn from_call_user_data(user_data: u64) -> Option<Self> {
-        (user_data & CONTROL == CALL).then(|| Self::from_bits(user_data))
     }
 
     /// The target of the cancel result of `user_data`, or `None` for other user data.
