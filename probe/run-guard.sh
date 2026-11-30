@@ -13,7 +13,8 @@
 # symbol (`record`), or by symbol and line, from builds with line tables (`lines`). In those two
 # modes, the count follows the profile in each window, so give a window of 20 s (`GUARD_WINDOW`).
 # `GUARD_EVENTS` replaces the counters, for example with the stalls of the front end and the back
-# end; at most 6 events of the core need no multiplexing on Neoverse-V2.
+# end; at most 6 events of the core need no multiplexing on Neoverse-V2. `GUARD_SAMPLE` replaces
+# the event of the profile, for example `l1i_cache_refill:u` for the refills of each symbol.
 # `probe/compare-guard.py` gives the numbers.
 set -euo pipefail
 
@@ -91,7 +92,7 @@ for cell in $cells; do
             # of a difference.
             sort=symbol
             [ "$perf" = lines ] && sort=symbol,srcline
-            on "sudo taskset -c 14-15 perf record -q -e cycles:u -F 4999 -o /tmp/$name.data -p \$(cat /tmp/server.pid) -- sleep 8 > /dev/null 2>&1; sudo perf report -q -i /tmp/$name.data --stdio --no-children --sort $sort --percent-limit 0.2 2>/dev/null" > "$evidence/$name.symbols.txt"
+            on "sudo taskset -c 14-15 perf record -q -e ${GUARD_SAMPLE:-cycles:u} -F 4999 -o /tmp/$name.data -p \$(cat /tmp/server.pid) -- sleep 8 > /dev/null 2>&1; sudo perf report -q -i /tmp/$name.data --stdio --no-children --sort $sort --percent-limit 0.2 2>/dev/null" > "$evidence/$name.symbols.txt"
         fi
         on "sudo taskset -c 14-15 perf stat -x, -e $events -p \$(cat /tmp/server.pid) -- sleep 8 2>&1" > "$evidence/$name.perf.csv"
         wait "$client" || echo "the client of $name failed" | tee -a "$evidence/skipped.txt"
