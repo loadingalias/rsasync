@@ -83,6 +83,15 @@ fn pool(budget: &Budget, slots: u32) -> Pool {
     Pool::new(budget, NonZeroU32::new(slots).unwrap(), slot()).unwrap()
 }
 
+/// Drops `value` on another thread. The WebAssembly targets of the tests have no threads, so there
+/// it drops on this thread, and the test checks the same return from the thread of the home.
+fn drop_on_another_thread(value: impl Send + 'static) {
+    cfg_select! {
+        target_family = "wasm" => drop(value),
+        _ => std::thread::spawn(move || drop(value)).join().unwrap(),
+    }
+}
+
 /// An allocator that gives each call to `Global` and records its blocks, so that a test can show
 /// where a pool takes its slots and when it gives them back. It is not zero-sized.
 struct Recording(Arc<Record>);
@@ -344,7 +353,7 @@ fn a_pool_in_an_allocator_takes_its_slots_from_it_and_gives_them_back_after_the_
     // The last slot keeps the block after the pool drops.
     drop((pool, first));
     assert_eq!(record.frees.load(Ordering::Relaxed), 0);
-    std::thread::spawn(move || drop(second)).join().unwrap();
+    drop_on_another_thread(second);
     assert_eq!(record.frees.load(Ordering::Relaxed), 1);
     assert_eq!(block(&record.freed), (start, size));
     assert_eq!(budget.available(), MIB);
@@ -428,11 +437,11 @@ fn an_armed_wait_wakes_once_at_the_next_return_on_another_thread() {
     assert_eq!(pool.arm(&waker), Arm::Armed);
     drop(waker);
 
-    std::thread::spawn(move || drop(first)).join().unwrap();
+    drop_on_another_thread(first);
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     assert_eq!(Arc::strong_count(&wakes), 1, "the pool keeps no waker after the wake");
     assert_eq!(pool.acquire().unwrap().as_ptr().addr(), address);
-    std::thread::spawn(move || drop(second)).join().unwrap();
+    drop_on_another_thread(second);
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
 }
 
@@ -463,7 +472,7 @@ fn an_arm_after_a_return_gives_returned() {
     let budget = budget();
     let mut pool = pool(&budget, 1);
     let slot = pool.acquire().unwrap();
-    std::thread::spawn(move || drop(slot)).join().unwrap();
+    drop_on_another_thread(slot);
     let (wakes, waker) = wakes();
     assert_eq!(pool.arm(&waker), Arm::Returned);
     drop(waker);

@@ -1,8 +1,10 @@
-# CI checks the workspace on Linux and for Intel macOS. It runs the tests on glibc and x86_64 musl.
+# CI checks the workspace on Linux and for Intel macOS. It runs the tests on glibc and x86_64 musl,
+# and the tests of the portable subset on wasm32-wasip1 in Wasmtime.
 #
 # Each version comes from a file that `machine update all` writes:
 # rust-toolchain.toml, .config/nextest.toml, and Cargo.lock. A pin change
-# reaches CI with the next commit, and it changes the cache keys.
+# reaches CI with the next commit, and it changes the cache keys. The
+# Wasmtime version below is the pin of `machine` (tools.txt): move both.
 #
 # The tests use the `ci` profile of .config/nextest.toml through
 # NEXTEST_PROFILE, not a `--profile` argument: `cargo xtask test` runs the
@@ -76,7 +78,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          packages=(build-essential ca-certificates curl)
+          packages=(build-essential ca-certificates curl xz-utils)
           dpkg -s "${packages[@]}" > /dev/null 2>&1 && exit 0
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends "${packages[@]}"
@@ -126,3 +128,24 @@ jobs:
       - name: cargo xtask test on x86_64 musl
         shell: bash
         run: cargo xtask test --target x86_64-unknown-linux-musl
+
+      # The runner of wasm32-wasip1 in .cargo/config.toml. The SHA-256 is the
+      # digest that GitHub publishes for the archive.
+      - name: Install Wasmtime
+        shell: bash
+        env:
+          WASMTIME_VERSION: 50.0.1
+          WASMTIME_SHA256: 685466455dd42a14774a86c36c8f2e45cbb9bd6d92a850139315df60a75498a5
+        run: |
+          set -euo pipefail
+          name="wasmtime-v$WASMTIME_VERSION-x86_64-linux"
+          curl -fsSL -o "$RUNNER_TEMP/$name.tar.xz" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v$WASMTIME_VERSION/$name.tar.xz"
+          echo "$WASMTIME_SHA256  $RUNNER_TEMP/$name.tar.xz" | sha256sum -c
+          tar -xJf "$RUNNER_TEMP/$name.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      # The portable subset: rstypes and rsasync without std (platform-support.md).
+      - name: cargo xtask test on wasm32-wasip1
+        shell: bash
+        run: cargo xtask test -p rstypes -p rsasync --target wasm32-wasip1 --no-default-features

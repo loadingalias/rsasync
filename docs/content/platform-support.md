@@ -367,7 +367,8 @@ includes the two targets.
 - The doctests do not run on WebAssembly.
 - A test that panics stops its process. Nextest runs each test in a separate process, so it
   reports that test as failed, with the panic message.
-- CI does not run these commands. A WebAssembly result does not depend on the host.
+- CI runs the test command in Wasmtime 50.0.1 on x86_64 Linux at each push to `main`. It does not
+  run the build for `wasm32-unknown-unknown`. A WebAssembly result does not depend on the host.
 
 ### Build and test the subset
 
@@ -382,4 +383,4 @@ cargo xtask test -p rstypes -p rsasync --target wasm32-wasip1 --no-default-featu
 `--no-default-features` builds both crates without their `std` feature, and rsasync also without
 its `local` feature, the scheduler. The test harness uses the `std` of `wasm32-wasip1`, but the
 crates under test do not. The test command passes when Nextest reports that each test passed, for
-example `97 tests run: 97 passed, 0 skipped`.
+example `117 tests run: 117 passed, 0 skipped`.
