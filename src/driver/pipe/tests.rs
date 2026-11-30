@@ -265,3 +265,36 @@ pub(in crate::driver) fn an_adopted_nonblocking_read_end_waits_for_data(backend:
     let (count, buffer) = drive(&mut driver, receive).unwrap();
     assert_eq!((count.unwrap(), buffer.bytes()), (4, &b"data"[..]));
 }
+
+/// A send of more bytes than a pipe holds, to a reader that does not read, waits with no kernel
+/// worker thread: it ends with the count of the bytes that fit, as a send of a stream does. On
+/// Linux 6.1, a ring that wrote the pipe on a descriptor that blocks would run the write on an
+/// `iou-wrk` thread, which would wait until the reader took the rest.
+#[cfg(target_os = "linux")]
+pub(in crate::driver) fn a_send_of_more_than_a_pipe_holds_ends_with_the_count_that_fits_and_holds_no_kernel_worker(
+    backend: Backend,
+) {
+    use core::pin::pin;
+
+    use super::super::process::tests::kernel_workers;
+
+    const BYTES: usize = 1 << 20;
+    let mut driver = suite::driver(Config::new(), backend);
+    let (_reader, mut writer) = adopted(&mut driver);
+    let before = kernel_workers();
+    let send = driver
+        .send(&mut writer, Lease::from(alloc::vec![7_u8; BYTES]))
+        .expect("the test driver has room");
+    let mut send = pin!(send);
+    assert!(send.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    driver.turn().expect("a turn works");
+    std::thread::sleep(core::time::Duration::from_millis(500));
+    let during = kernel_workers();
+    assert!(
+        during <= before,
+        "{during} kernel worker threads, and {before} before the send"
+    );
+    let (sent, _lease) = drive(&mut driver, send).expect("the driver runs");
+    let sent = sent.expect("the send works");
+    assert!(0 < sent && sent < BYTES, "the send ends with the {sent} bytes that fit");
+}

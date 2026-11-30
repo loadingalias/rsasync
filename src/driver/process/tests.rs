@@ -811,7 +811,7 @@ fn the_report_names_the_wait_path_of_a_pipe_on_the_kernel() {
 
 /// The kernel worker threads of this process: `iou-wrk-<thread>` in `/proc/self/task/*/comm`.
 #[cfg(target_os = "linux")]
-fn kernel_workers() -> usize {
+pub(in crate::driver) fn kernel_workers() -> usize {
     std::fs::read_dir("/proc/self/task")
         .expect("the test host has procfs")
         .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())

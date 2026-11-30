@@ -165,6 +165,8 @@
 //!     `a_driver_with_one_resource_slot_takes_a_new_resource_after_each_close`.
 //!   - Receive into a selected buffer: `idle_read_ends_with_a_waiting_selecting_receive_hold_no_buffer`.
 //!   - Half-close: `a_half_close_of_a_pipe_writer_refuses_and_changes_nothing`.
+//!   - A send of more than a pipe holds, which holds no kernel thread (Linux):
+//!     `a_send_of_more_than_a_pipe_holds_ends_with_the_count_that_fits_and_holds_no_kernel_worker`.
 //!   - The piped streams of a child: `the_caller_writes_the_input_while_both_outputs_drain`, and
 //!     their waits, which hold no thread:
 //!     `waiting_receives_of_256_children_hold_no_kernel_worker_and_each_output_arrives_in_order` (Linux)
@@ -648,6 +650,8 @@ mod operation {
         pipe::tests => idle_read_ends_with_a_waiting_selecting_receive_hold_no_buffer,
         #[cfg(unix)]
         pipe::tests => a_half_close_of_a_pipe_writer_refuses_and_changes_nothing,
+        #[cfg(target_os = "linux")]
+        pipe::tests => a_send_of_more_than_a_pipe_holds_ends_with_the_count_that_fits_and_holds_no_kernel_worker,
         // Child process.
         #[cfg(unix)]
         process::tests => a_child_exit_status_is_reported_once_with_no_sigchld_handler_and_no_helper_thread,

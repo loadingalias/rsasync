@@ -88,10 +88,11 @@ assert_eq!(end?, 0, "the end of the stream");
 | [epoll](epoll.md) | One nonblocking `read`, `write`, or `writev` on the thread of the driver, when epoll reports the end ready | Set, at the adoption | It ends with the count of the bytes that fit |
 | [kqueue](kqueue.md), on macOS | One nonblocking `read`, `write`, or `writev` on the thread of the driver, when kqueue reports the end ready (`EVFILT_READ` or `EVFILT_WRITE`) | Set, at the adoption | It ends with the count of the bytes that fit |
 
-No receive or send that waits holds a thread, on each backend. On Linux 6.1, the ring reads or
-writes a pipe that blocks on a kernel worker thread (`iou-wrk`), which waits as long as the
-operation. So there the driver waits with a poll in the ring, and the call that follows ends at
-once. The driver finds the path at its start: a read of an empty pipe with `RWF_NOWAIT` ends with
+No receive or send that waits holds a thread, on each backend. On Linux 6.1, the ring waits for
+a pipe that blocks with a poll, but then it runs the read or the write on a kernel worker thread
+(`iou-wrk`). A write of more bytes than the pipe has room for holds that thread until the reader
+takes the rest. So there the driver gives each pipe end `O_NONBLOCK` and waits with a poll in the
+ring, and the call that follows ends at once. The driver finds the path at its start: a read of an empty pipe with `RWF_NOWAIT` ends with
 `EAGAIN` where the ring waits with a poll of its own, and Linux 6.1 refuses the flag.
 `report().route(Call::PipeData)` names the path (see [Capability report](capability-report.md#routes)).
 A cancel ends a waiting receive or send at once on each path.
