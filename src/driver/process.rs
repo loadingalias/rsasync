@@ -1320,11 +1320,17 @@ impl Driver {
     /// Polls again each exit operation whose poll ended before the status of its child was ready.
     /// On Linux, a child waits until its due time, and the timer of the children is armed for the
     /// earliest one. One that finds no room in the queue stays for the next turn.
-    #[expect(unsafe_code, reason = "a poll names no memory")]
     pub(super) fn poll_again(&mut self) {
-        if self.children.again.is_empty() {
-            return;
+        // Each harvest looks, and a list with an entry is rare: its work is a call of its own.
+        if !self.children.again.is_empty() {
+            self.poll_each_again();
         }
+    }
+
+    /// The work of [`poll_again`](Self::poll_again) for a list with an entry.
+    #[cold]
+    #[expect(unsafe_code, reason = "a poll names no memory")]
+    fn poll_each_again(&mut self) {
         #[cfg(target_os = "linux")]
         let (now, mut earliest) = (self.children.clock.now(), None::<Instant>);
         #[cfg_attr(
