@@ -682,6 +682,18 @@ impl Kind {
     pub(crate) const fn batch(self) -> bool {
         matches!(self, Self::SendBatch | Self::RecvBatch)
     }
+
+    /// Whether the harvest can read a completion of this kind before the table does: an entry of a
+    /// batch, a send of a queue, a selected receive, a send of each byte, or an exit. The harvest
+    /// tests this once, so each other kind goes to the table with no more work.
+    const fn before_table(self) -> bool {
+        match self {
+            Self::RecvBatch | Self::SendBatch | Self::Queued | Self::Selected | Self::SendAll => true,
+            #[cfg(unix)]
+            Self::Exit(_) => true,
+            _ => false,
+        }
+    }
 }
 
 /// The facts of an operation that the operation table keeps for the home: its resource, its
@@ -1561,9 +1573,6 @@ struct Selected {
     /// slot gives the kernel and the driver a slot that they used last a whole pool ago, whose
     /// memory left the cache. Each `ENOBUFS` doubles it, up to the whole pool.
     depth: u32,
-    /// The selected receives that found no free buffer, first in first, which wait until a slot
-    /// of the pool returns: at most one for each stream.
-    starved: VecDeque<Starved>,
 }
 
 /// A selected receive of a stream that found no free buffer, and waits until a slot of the pool
@@ -1574,6 +1583,17 @@ enum Starved {
     Receive(OpId),
     /// The multishot receive of the stream, for which a receive waits.
     Multishot(Resource),
+}
+
+/// The selected receive `starved` found no free buffer: it waits in `list` for a returned slot. A
+/// full list first drops each entry that `live` finds ended, so it keeps a place for each stream.
+fn starve(list: &mut VecDeque<Starved>, starved: Starved, live: impl FnMut(&Starved) -> bool) {
+    if list.len() == list.capacity() {
+        list.retain(live);
+    }
+    if list.len() < list.capacity() {
+        list.push_back(starved);
+    }
 }
 
 /// The turns of completions of free buffers that the kernel ring of a driver starts with.
@@ -1612,10 +1632,6 @@ impl Selected {
         // The memory comes before the buffer ring, so a refusal of the allocator provides nothing.
         let free = room(usize::from(count)).map_err(out_of_memory)?;
         let shelf = tcp::Shelf::new(slots.saturating_add(streams)).map_err(out_of_memory)?;
-        let mut starved = VecDeque::new();
-        starved
-            .try_reserve_exact(streams as usize)
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         let depth = per_turn.saturating_mul(RING_TURNS).max(RING_MIN).min(u32::from(count));
         let mut selected = Self {
             ring: queue.provide(count.next_power_of_two(), GROUP)?,
@@ -1625,7 +1641,6 @@ impl Selected {
             len,
             provided: depth,
             depth,
-            starved,
         };
         for (bid, slot) in (0..).zip(selected.buffers.iter_mut()) {
             if u32::from(bid) >= depth {
@@ -1686,17 +1701,6 @@ impl Selected {
         }
         if added {
             self.ring.publish();
-        }
-    }
-
-    /// The selected receive `starved` found no free buffer: it waits for a returned slot. A full
-    /// list first drops each entry that `live` finds ended, so it keeps a place for each stream.
-    fn starve(&mut self, starved: Starved, live: impl FnMut(&Starved) -> bool) {
-        if self.starved.len() == self.starved.capacity() {
-            self.starved.retain(live);
-        }
-        if self.starved.len() < self.starved.capacity() {
-            self.starved.push_back(starved);
         }
     }
 
@@ -1797,6 +1801,10 @@ pub struct Driver {
     /// The bytes that receives copied from the data that an abandoned receive left.
     copied: u64,
     selected: Option<Selected>,
+    /// The selected receives that found no free buffer, first in first, which wait until a slot of
+    /// the pool returns: at most one for each stream. It is outside `selected`, so the check of
+    /// each turn is one load and a branch. With no provided buffers, it has no room.
+    starved: VecDeque<Starved>,
     /// What the driver found and applied when it started.
     report: Report,
     completions_per_turn: u32,
@@ -1969,6 +1977,7 @@ impl Driver {
             pending: room(config.resources as usize).map_err(refused)?,
             copied: 0,
             selected: None,
+            starved: VecDeque::new(),
             report: Report::new(selection, config.required, Features::NONE, false),
             completions_per_turn: config.completions_per_turn,
             blocking: None,
@@ -2034,6 +2043,7 @@ impl Driver {
             pending: room(config.resources as usize).map_err(refused)?,
             copied: 0,
             selected: None,
+            starved: VecDeque::new(),
             report: Report::new(selection, config.required, Features::NONE, false),
             completions_per_turn: config.completions_per_turn,
             signals: room(signal::STREAMS).map_err(refused)?,
@@ -2168,6 +2178,7 @@ impl Driver {
             pending: room(config.resources as usize).map_err(refused)?,
             copied: 0,
             selected: None,
+            starved: VecDeque::new(),
             report: Report::new(selection, config.required, probed, false)
                 .with_files(files)
                 .with_receives(receives),
@@ -2306,9 +2317,15 @@ impl Driver {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let streams = u32::try_from(self.resources.slots.len()).unwrap_or(u32::MAX);
+        // The memory comes before the buffer ring, so a refusal of the allocator provides nothing.
+        let mut starved = VecDeque::new();
+        starved
+            .try_reserve_exact(streams as usize)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         let (selected, shelf) = Selected::new(&mut self.queue, pool, streams, self.completions_per_turn)?;
         self.resources.shelf = shelf;
         self.selected = Some(selected);
+        self.starved = starved;
         Ok(())
     }
 
@@ -2364,11 +2381,7 @@ impl Driver {
         }
         // A receive waits for a free buffer only under pressure of the pool, so the turn looks
         // inline, and the restart is a call of its own.
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|selected| !selected.starved.is_empty())
-        {
+        if !self.starved.is_empty() {
             more |= self.restart_starved();
         }
         // Start the operations that waited for an operation that ended, and end the closes.
@@ -2590,7 +2603,7 @@ impl Driver {
         }
         // A selected receive that waits for a free buffer has no entry in the kernel, so it ends
         // now. A receive that waits for a multishot receive ends with its stream below.
-        while let Some(starved) = self.selected.as_mut().and_then(|selected| selected.starved.pop_front()) {
+        while let Some(starved) = self.starved.pop_front() {
             if let Starved::Receive(id) = starved
                 && self.table.runs(id)
             {
@@ -2994,13 +3007,10 @@ impl Driver {
         let Some(selected) = self.selected.as_mut() else {
             return false;
         };
-        if selected.starved.is_empty() {
-            return false;
-        }
         selected.refill();
         let mut room = selected.provided;
         while room > 0
-            && let Some(starved) = self.selected.as_mut().and_then(|selected| selected.starved.pop_front())
+            && let Some(starved) = self.starved.pop_front()
         {
             match starved {
                 Starved::Receive(id) => {
@@ -3010,9 +3020,7 @@ impl Driver {
                     room -= 1;
                     if !self.resubmit(id) {
                         // No room in the queue: the receive waits first again, for the next turn.
-                        if let Some(selected) = self.selected.as_mut() {
-                            selected.starved.push_front(starved);
-                        }
+                        self.starved.push_front(starved);
                         return true;
                     }
                 }
@@ -3032,7 +3040,7 @@ impl Driver {
         let Some(selected) = self.selected.as_mut() else {
             return false;
         };
-        if selected.starved.is_empty() {
+        if self.starved.is_empty() {
             selected.pool.disarm();
             return false;
         }
@@ -3057,18 +3065,13 @@ impl Driver {
     /// Takes `id` out of the selected receives that wait for a free buffer, if it waits there: it
     /// has no entry in the kernel, so a cancel ends it at once. Gives whether it waited.
     fn unstarve(&mut self, id: OpId) -> bool {
-        let Some(selected) = self.selected.as_mut() else {
+        let Some(place) = self.starved.iter().position(|&starved| starved == Starved::Receive(id)) else {
             return false;
         };
-        let Some(place) = selected
-            .starved
-            .iter()
-            .position(|&starved| starved == Starved::Receive(id))
-        else {
-            return false;
-        };
-        selected.starved.remove(place);
-        if selected.starved.is_empty() {
+        self.starved.remove(place);
+        if self.starved.is_empty()
+            && let Some(selected) = self.selected.as_mut()
+        {
             selected.pool.disarm();
         }
         true
@@ -3134,8 +3137,7 @@ impl Driver {
     /// the completions that the backend posted wait for the next turn.
     fn harvest(&mut self, limit: u32) -> u32 {
         let mut completed = 0;
-        let (mut native, mut kept) = (None, None);
-        match &mut self.control {
+        let mut source = match &mut self.control {
             None => {
                 let completions = self.queue.completions();
                 // The records of the first completions load together, before the harvest reads
@@ -3146,10 +3148,10 @@ impl Driver {
                         self.resources.prefetch(resource);
                     }
                 });
-                native = Some(completions.take(limit as usize));
+                Source::Native(completions)
             }
-            Some(control) => kept = Some(core::iter::from_fn(|| control.give()).take(limit as usize)),
-        }
+            Some(control) => Source::Kept(control),
+        };
         let (shared, table, pending) = (&self.shared, &mut self.table, &mut self.pending);
         let (resources, selected) = (&mut self.resources, &mut self.selected);
         #[cfg(target_os = "linux")]
@@ -3165,8 +3167,10 @@ impl Driver {
         // Under controlled delivery, the pipe steps ran when the control took the completions. A
         // ring that does not poll its pipes first has no step.
         #[cfg(target_os = "linux")]
-        let native_steps = kept.is_none() && resources.pipes_poll;
-        for cqe in native.iter_mut().flatten().chain(kept.iter_mut().flatten()) {
+        let native_steps = matches!(source, Source::Native(_)) && resources.pipes_poll;
+        while completed < limit
+            && let Some(cqe) = source.next()
+        {
             completed += 1;
             let mut event = cqe.event();
             if cqe.res == -tcp::ENOBUFS
@@ -3192,12 +3196,10 @@ impl Driver {
                 if let Some((owned, shelf)) = resources.with_shelf(resource) {
                     if owned.directions.received(buffer, cqe.res, event.more, shelf) {
                         pending.push(resource);
-                    } else if owned.directions.starves(cqe.res, event.more)
-                        && let Some(selected) = selected.as_mut()
-                    {
+                    } else if owned.directions.starves(cqe.res, event.more) {
                         // The receive that waits waits on for a returned slot, and the home arms
                         // the multishot receive again then.
-                        selected.starve(Starved::Multishot(resource), |_| true);
+                        starve(&mut self.starved, Starved::Multishot(resource), |_| true);
                     }
                     #[cfg(all(feature = "local", unix))]
                     consumers.wake_waiter(owned.directions.take_reader());
@@ -3231,122 +3233,102 @@ impl Driver {
             // One look at the slot gives the tag of the operation, for each step below.
             let op = OpId::from_user_data(cqe.user_data);
             let tagged = op.and_then(|id| table.resources(id).copied());
-            // The completion of an exit operation ends it when the home has the status of its child.
-            #[cfg(unix)]
+            // A few kinds read their completion before the table does. One test of the kind lets
+            // each other kind pass to the table with no more work.
             if let Some(id) = op
-                && let Some(Tag {
-                    kind: Kind::Exit(child),
-                    ..
-                }) = tagged
+                && let Some(tag) = tagged
+                && tag.kind.before_table()
                 && table.runs(id)
                 && let Some(slot) = shared.entries.get(id.index() as usize)
             {
-                let mut ended = Some(cqe.res);
-                slot.update(id, |held| {
-                    if let Some(Held {
-                        payload: Payload::Exit(info),
-                        ..
-                    }) = held
-                    {
-                        ended = children.exited(id, child, cqe.res, ring_wait, info);
+                match tag.kind {
+                    // The completion of an exit operation ends it when the home has the status of
+                    // its child.
+                    #[cfg(unix)]
+                    Kind::Exit(child) => {
+                        let mut ended = Some(cqe.res);
+                        slot.update(id, |held| {
+                            if let Some(Held {
+                                payload: Payload::Exit(info),
+                                ..
+                            }) = held
+                            {
+                                ended = children.exited(id, child, cqe.res, ring_wait, info);
+                            }
+                        });
+                        match ended {
+                            Some(result) => event.result = result,
+                            None => continue,
+                        }
                     }
-                });
-                match ended {
-                    Some(result) => event.result = result,
-                    None => continue,
-                }
-            }
-            // A completion of a batch is one of its entries: its last one ends the batch, and the
-            // result of the batch is its count.
-            if let Some(id) = op
-                && tagged.is_some_and(|tag| tag.kind.batch())
-                && table.runs(id)
-                && let Some(slot) = shared.entries.get(id.index() as usize)
-            {
-                let buffer = cqe
-                    .buffer()
-                    .zip(selected.as_mut())
-                    .and_then(|(bid, selected)| selected.take(bid));
-                slot.update(id, |held| {
-                    if let Some(held) = held {
-                        (event.more, event.result) = udp::batch_completion(held, cqe.res, buffer);
+                    // A completion of a batch is one of its entries: its last one ends the batch,
+                    // and the result of the batch is its count.
+                    Kind::RecvBatch | Kind::SendBatch => {
+                        let buffer = cqe
+                            .buffer()
+                            .zip(selected.as_mut())
+                            .and_then(|(bid, selected)| selected.take(bid));
+                        slot.update(id, |held| {
+                            if let Some(held) = held {
+                                (event.more, event.result) = udp::batch_completion(held, cqe.res, buffer);
+                            }
+                        });
                     }
-                });
-            }
-            // A send of the drain of a movable send queue goes again with the regions that wait, at
-            // this home, after the harvest: the table does not see this completion
-            // ([`plain::drained`]). Its last one ends it.
-            #[cfg(all(feature = "movable", unix))]
-            if let Some(id) = op
-                && let Some(Tag {
-                    kind: Kind::Queued,
-                    resource: None,
-                    ..
-                }) = tagged
-                && table.runs(id)
-                && let Some(slot) = shared.entries.get(id.index() as usize)
-            {
-                let mut again = false;
-                slot.update(id, |held| {
-                    if let Some(held) = held {
-                        again = plain::drained(held, cqe.res);
+                    // A send of the drain of a movable send queue goes again with the regions that
+                    // wait, at this home, after the harvest: the table does not see this completion
+                    // ([`plain::drained`]). Its last one ends it.
+                    #[cfg(all(feature = "movable", unix))]
+                    Kind::Queued if tag.resource.is_none() => {
+                        let mut again = false;
+                        slot.update(id, |held| {
+                            if let Some(held) = held {
+                                again = plain::drained(held, cqe.res);
+                            }
+                        });
+                        if again {
+                            // At most one entry for each operation, so the capacity of the list
+                            // holds it.
+                            following.push(id);
+                            continue;
+                        }
                     }
-                });
-                if again {
-                    // At most one entry for each operation, so the capacity of the list holds it.
-                    following.push(id);
-                    continue;
-                }
-            }
-            // A selected receive that found no free buffer waits until a slot of the pool returns,
-            // with no result: the table does not see this completion. A cancel ends it, and a
-            // receive whose cancel came first ends with the cancel.
-            if cqe.res == -tcp::ENOBUFS
-                && let Some(id) = op
-                && let Some(Tag {
-                    kind: Kind::Selected, ..
-                }) = tagged
-                && table.runs(id)
-                && let Some(slot) = shared.entries.get(id.index() as usize)
-                && let Some(selected) = selected.as_mut()
-            {
-                let mut cancelled = false;
-                slot.update(id, |held| cancelled = held.as_ref().is_some_and(|held| held.cancelled));
-                if !cancelled {
-                    selected.starve(Starved::Receive(id), |starved| match *starved {
-                        Starved::Receive(id) => table.runs(id),
-                        Starved::Multishot(_) => true,
-                    });
-                    continue;
-                }
-                event.result = -ECANCELED;
-            }
-            // A send of each byte that sent only part of its bytes goes again with the rest, after
-            // the harvest: the table does not see this completion. Its last one ends it.
-            if let Some(id) = op
-                && let Some(Tag {
-                    kind: Kind::SendAll,
-                    resource,
-                    ..
-                }) = tagged
-                && table.runs(id)
-                && let Some(slot) = shared.entries.get(id.index() as usize)
-            {
-                let mut again = false;
-                slot.update(id, |held| {
-                    if let Some(held) = held {
-                        again = tcp::sent_part(held, &mut event);
+                    // A selected receive that found no free buffer waits until a slot of the pool
+                    // returns, with no result: the table does not see this completion. A cancel
+                    // ends it, and a receive whose cancel came first ends with the cancel.
+                    Kind::Selected if cqe.res == -tcp::ENOBUFS && selected.is_some() => {
+                        let mut cancelled = false;
+                        slot.update(id, |held| cancelled = held.as_ref().is_some_and(|held| held.cancelled));
+                        if !cancelled {
+                            starve(&mut self.starved, Starved::Receive(id), |starved| match *starved {
+                                Starved::Receive(id) => table.runs(id),
+                                Starved::Multishot(_) => true,
+                            });
+                            continue;
+                        }
+                        event.result = -ECANCELED;
                     }
-                });
-                if again {
-                    if let Some(resource) = resource
-                        && resources
-                            .get(resource)
-                            .is_some_and(|owned| owned.directions.send_again())
-                    {
-                        pending.push(resource);
+                    // A send of each byte that sent only part of its bytes goes again with the
+                    // rest, after the harvest: the table does not see this completion. Its last one
+                    // ends it.
+                    Kind::SendAll => {
+                        let mut again = false;
+                        slot.update(id, |held| {
+                            if let Some(held) = held {
+                                again = tcp::sent_part(held, &mut event);
+                            }
+                        });
+                        if again {
+                            if let Some(resource) = tag.resource
+                                && resources
+                                    .get(resource)
+                                    .is_some_and(|owned| owned.directions.send_again())
+                            {
+                                pending.push(resource);
+                            }
+                            continue;
+                        }
                     }
-                    continue;
+                    _ => {}
                 }
             }
             let outcome = table.complete(cqe.user_data, event);
@@ -3425,6 +3407,23 @@ impl Driver {
         #[cfg(unix)]
         self.poll_again();
         completed
+    }
+}
+
+/// Where a harvest takes its completions: from the backend, or the kept completions of
+/// [`Delivery::Controlled`].
+enum Source<'a> {
+    Native(queue::Completions<'a>),
+    Kept(&'a mut control::Controlled),
+}
+
+impl Source<'_> {
+    /// The next completion, with no bound: the harvest counts its limit.
+    fn next(&mut self) -> Option<Cqe> {
+        match self {
+            Self::Native(completions) => completions.next(),
+            Self::Kept(control) => control.give(),
+        }
     }
 }
 
