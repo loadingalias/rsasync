@@ -13,10 +13,13 @@
 # symbol (`record`), or by symbol and line, from builds with line tables (`lines`). In those two
 # modes, the count follows the profile in each window, so give a window of 20 s (`GUARD_WINDOW`).
 # `GUARD_EVENTS` replaces the counters, for example with the stalls of the front end and the back
-# end; at most 6 events of the core need no multiplexing on Neoverse-V2. `GUARD_SAMPLE` replaces
-# the event of the profile, for example `l1i_cache_refill:u` for the refills of each symbol.
-# A tree `<name>:<commit>:ordered` links its hot functions first, for example
-# `GUARD_TREES='baseO:<commit before>:ordered candO:<commit>:ordered'`.
+# end. On the c8g.4xlarge guest, perf multiplexed each event of the core already with 4 of them
+# (2026-11-30). `GUARD_SAMPLE` replaces the event of the profile, for example `l1i_cache_refill:u`
+# for the refills of each symbol.
+#
+# Each tree links its hot functions first, so the guard compares code and not where the link puts
+# it: one tree moved 3.4% between four layouts of its link (R418). A third field `plain` keeps the
+# link as it is, and `aligned` puts each function at 64 bytes, for a study of the layout.
 # `probe/compare-guard.py` gives the numbers.
 set -euo pipefail
 
@@ -50,8 +53,8 @@ echo "== builds"
 builds=""
 first=""
 for tree in $trees; do
-    # A third field `aligned` builds with each function at 64 bytes, a second layout of the code,
-    # and `ordered` relinks it below.
+    # A third field `aligned` builds with each function at 64 bytes, and `plain` keeps the link.
+    # Each other tree is relinked with its hot functions first, below.
     IFS=: read -r name commit layout <<<"$tree"
     first="${first:-$name}"
     flags=""
@@ -66,7 +69,7 @@ done
 for build in $builds; do wait "$build"; done
 for tree in $trees; do
     IFS=: read -r name commit layout <<<"$tree"
-    on "mkdir -p ~/bin && cp ~/t-$name/target/release/probe ~/bin/$name && echo $name $commit ${layout:-default} \$(sha256sum ~/bin/$name)"
+    on "mkdir -p ~/bin && cp ~/t-$name/target/release/probe ~/bin/$name && echo $name $commit ${layout:-unordered} \$(sha256sum ~/bin/$name)"
 done | tee "$evidence/binaries.txt"
 echo "built after $(( $(date +%s) - started )) s"
 
@@ -79,12 +82,11 @@ drive() { # connections, rate
     on "ulimit -n 65536; taskset -c 4-11 ~/bin/$first client --target 127.0.0.1:7000 --connections $1 --rate $2 --workers 8 --warmup 4 --window ${GUARD_WINDOW:-10} --seed 1"
 }
 
-# A third field `ordered` links the hot functions first, so the cycles compare code and not where
-# the link put it: one tree can move 3.4% between layouts. The hot functions are the user symbols
-# of 0.05% or more in a profile of the default build at 1,000 connections, and `lld` puts them first.
+# The hot functions of a tree are the user symbols of 0.05% or more in a profile of its build at
+# 1,000 connections, and `lld` links them first.
 for tree in $trees; do
     IFS=: read -r name commit layout <<<"$tree"
-    [ "$layout" = ordered ] || continue
+    [ -z "$layout" ] || continue
     serve "$name" 1
     drive 1000 100000 > /dev/null &
     client=$!
@@ -94,8 +96,11 @@ for tree in $trees; do
             | sed -n 's/.*\[\.\] \([^ ]*\).*/\1/p' > ~/t-$name/order.txt"
     wait "$client" || true
     on 'kill -TERM $(cat /tmp/server.pid); sleep 2'
+    # The relink keeps the line tables of `lines`, so it rebuilds only the probe crate.
+    debug=""
+    [ "$perf" = lines ] && debug="CARGO_PROFILE_RELEASE_DEBUG=line-tables-only"
     on "cd ~/t-$name && lld=\$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld \
-        && cargo rustc --quiet --release --locked -p probe --bin probe -- -C link-arg=-fuse-ld=lld -C link-arg=-B\$lld \
+        && $debug cargo rustc --quiet --release --locked -p probe --bin probe -- -C link-arg=-fuse-ld=lld -C link-arg=-B\$lld \
             -C link-arg=-Wl,--symbol-ordering-file=\$HOME/t-$name/order.txt -C link-arg=-Wl,--no-warn-symbol-ordering \
         && cp target/release/probe ~/bin/$name && echo $name $commit ordered \$(wc -l < order.txt) symbols \$(sha256sum ~/bin/$name)"
 done | tee -a "$evidence/binaries.txt"

@@ -1,6 +1,7 @@
 """The numbers of `probe/run-guard.sh`: the user instructions and cycles of each request in each
-window, against the windows of the tree `base`, of `baseA` for a tree of the aligned layout, and of
-`baseO` for a tree of the ordered layout.
+window, against the windows of the tree `base` (and of `baseA` for a tree of the aligned layout).
+`probe/run-guard.sh` links each tree with its hot functions first, so the verdict compares code, not
+where the link put it.
 
 The work of a request is its user instructions: one session gives them within 1% between windows,
 and a restart of one binary does not change them. Its cycles change by up to 17% between windows
@@ -62,11 +63,10 @@ for cell, windows in cells.items():
     trees = {}
     for session, _, tree, per in windows:
         trees.setdefault(tree, {}).setdefault(session, []).append(per)
-    references = {name: trees.pop(name) for name in ('base', 'baseA', 'baseO') if name in trees}
+    references = {name: trees.pop(name) for name in ('base', 'baseA') if name in trees}
     for name, cand in trees.items():
-        # A tree of the aligned (`...A`) or ordered (`...O`) layout has the tree before in its layout as
-        # its reference.
-        base = references.get('base' + name[-1]) or references['base']
+        # A tree of the aligned layout (`...A`) has the aligned tree before as its reference.
+        base = references['baseA' if name.endswith('A') and 'baseA' in references else 'base']
         sessions = sorted(cand)
         work = ratio([([p['instructions:u'] for p in base[s]], [p['instructions:u'] for p in cand[s]]) for s in sessions])
         cycles = [([p['cycles:u'] for p in base[s]], [p['cycles:u'] for p in cand[s]]) for s in sessions]
