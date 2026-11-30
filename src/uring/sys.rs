@@ -18,6 +18,7 @@ unsafe extern "C" {
     pub(super) fn syscall(number: c_long, ...) -> c_long;
     /// `ssize_t preadv2(int fd, const struct iovec *iov, int iovcnt, off_t offset, int flags)`,
     /// with a 64-bit `off_t` on both targets: glibc 2.26 and musl 1.1.17 give it.
+    #[cfg(target_os = "linux")]
     pub(super) fn preadv2(
         fd: c_int,
         iov: *const rsnetwork_udp::sys::IoVec,

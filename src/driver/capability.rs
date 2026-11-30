@@ -162,9 +162,9 @@ pub enum Call {
     SetFileLen,
     /// The exit of a `Child`, on Linux and macOS: the reap of the child and its status.
     WaitChild,
-    /// The receives and sends of a pipe end ([`Driver::adopt_reader`](super::Driver::adopt_reader)
-    /// and [`Driver::adopt_writer`](super::Driver::adopt_writer)), and of the piped standard streams
-    /// of a child. On no route does a receive or a send that waits hold a thread.
+    /// The receives and sends of a pipe end (`Driver::adopt_reader` and `Driver::adopt_writer`, on
+    /// Linux and macOS), and of the piped standard streams of a child. On no route does a receive or
+    /// a send that waits hold a thread.
     PipeData,
     /// The operations on the bytes of a file: the positional and vectored reads and writes.
     FileData,
