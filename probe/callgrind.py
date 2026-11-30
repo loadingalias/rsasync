@@ -1,19 +1,26 @@
 """The user-mode cost of the probe server for each request, from the two runs of
 `probe/run-callgrind.sh`.
 
+The batching of a run changes the turns of the driver for each request, and each turn costs
+instructions, so two runs of one tree can differ by more than a change does. To compare two trees,
+run each at three rates, for example 1,000, 2,500, and 5,000 requests each second, and give the three
+result directories of one tree to `--fit`: it fits the instructions of a request to its turns, and
+gives the instructions of a request at the turns that you name.
+
+A run with `DUMP_INSTR=yes` also gives the code lines of 64 bytes and the code pages of 4 KiB that a
+request runs: an instruction counts when it runs at least 0.05 times for each request.
+
 Usage: python3 -I probe/callgrind.py <result directory> [rows] [inclusive]
+       python3 -I probe/callgrind.py --fit <turns> <result directory>...
 """
 import json
 import pathlib
 import re
+import statistics
 import sys
 
-out = pathlib.Path(sys.argv[1])
-rows = int(sys.argv[2]) if len(sys.argv) > 2 else 40
-kind = 'inclusive' if len(sys.argv) > 3 else 'self'
 
-
-def load(window):
+def load(out, kind, window):
     events, table, total = [], {}, None
     for line in (out / f'{kind}.{window}.txt').read_text().splitlines():
         if line.startswith('Events shown:'):
@@ -38,30 +45,13 @@ def load(window):
     return events, table, total
 
 
-def requests(window):
+def requests(out, window):
     # Each connection sends at the offered rate also during the warm-up of 2 s.
     result = json.loads((out / f'client.{window}.json').read_text().strip().splitlines()[-1])
     return result['requests'], result['achieved']
 
 
-events, short, short_total = load(3)
-_, long, long_total = load(9)
-(short_requests, _), (long_requests, achieved) = requests(3), requests(9)
-delta = long_requests - short_requests
-print(f'{out.name}: {delta} requests between the runs, achieved {achieved}/s, events {events}')
-per = [(b - a) / delta for a, b in zip(short_total, long_total)]
-print('each request: ' + ', '.join(f'{name} {value:.1f}' for name, value in zip(events, per)))
-table = []
-for name, numbers in long.items():
-    before = short.get(name, [0] * len(numbers))
-    table.append(([(b - a) / delta for a, b in zip(before, numbers)], name))
-table.sort(key=lambda item: -item[0][0])
-for values, name in table[:rows]:
-    short_name = re.sub(r'::<.*', '', name)[:86]
-    print(' '.join(f'{value:9.1f}' for value in values) + '  ' + short_name)
-
-
-def calls(window):
+def calls(out, window):
     """The number of calls of each function: the sum of the counts of its callers."""
     counts, pending = {}, 0
     for line in (out / f'callers.{window}.txt').read_text().splitlines():
@@ -77,17 +67,83 @@ def calls(window):
     return counts
 
 
-if (out / 'callers.9.txt').is_file() and kind == 'self':
-    short_calls, long_calls = calls(3), calls(9)
-    wanted = ('syscall', 'memcpy', 'clock_gettime', '::fire_timers', 'Driver>::turn', 'Local>::turn', 'Driver>::harvest',
-              'Driver>::take_requests', 'Driver>::start', 'Driver>::send', 'Driver>::recv', 'Driver>::forgo',
-              'Requests>::post', 'TaskRef as alloc::task::Wake>::wake', '__aarch64_')
-    print('calls for each request:')
-    atomics = 0.0
-    for name in sorted(long_calls):
-        each = (long_calls[name] - short_calls.get(name, 0)) / delta
-        if name.startswith('__aarch64_'):
-            atomics += each
-        if any(part in name for part in wanted) and each >= 0.05:
-            print(f'{each:9.2f}  ' + re.sub(r'::<.*', '', name)[:90])
-    print(f'{atomics:9.2f}  all atomic helpers')
+def instructions(path):
+    """The runs of each instruction address in a Callgrind output, or `None` with no addresses."""
+    counts, position, columns, call = {}, 0, 0, False
+    for line in path.read_text(errors='replace').splitlines():
+        if line.startswith('positions:'):
+            if 'instr' not in line:
+                return None
+            columns = len(line.split()) - 1
+        if not line or not (line[0].isdigit() or line[0] in '+-*'):
+            call = call or line.startswith('calls=')
+            continue
+        parts = line.split()
+        if parts[0][0] in '+-':
+            position += int(parts[0], 0)
+        elif parts[0] != '*':
+            position = int(parts[0], 0)
+        # The line after `calls=` gives the cost of the call, not of this instruction.
+        if call:
+            call = False
+        elif len(parts) > columns:
+            counts[position] = counts.get(position, 0) + int(parts[columns])
+    return counts if columns else None
+
+
+def report(out, rows, kind):
+    """Prints the cost of a request of one result directory, and gives its instructions and turns."""
+    events, short, short_total = load(out, kind, 3)
+    _, long, long_total = load(out, kind, 9)
+    (short_requests, _), (long_requests, achieved) = requests(out, 3), requests(out, 9)
+    delta = long_requests - short_requests
+    print(f'{out.name}: {delta} requests between the runs, achieved {achieved}/s, events {events}')
+    per = [(b - a) / delta for a, b in zip(short_total, long_total)]
+    print('each request: ' + ', '.join(f'{name} {value:.1f}' for name, value in zip(events, per)))
+    if (out / 'cg.9.out').is_file() and (long_code := instructions(out / 'cg.9.out')):
+        short_code = instructions(out / 'cg.3.out') or {}
+        hot = [address for address, runs in long_code.items() if (runs - short_code.get(address, 0)) / delta >= 0.05]
+        print(f'code: {len({a >> 6 for a in hot})} lines of 64 bytes, {len({a >> 12 for a in hot})} pages of 4 KiB')
+    table = []
+    for name, numbers in long.items():
+        before = short.get(name, [0] * len(numbers))
+        table.append(([(b - a) / delta for a, b in zip(before, numbers)], name))
+    table.sort(key=lambda item: -item[0][0])
+    for values, name in table[:rows]:
+        short_name = re.sub(r'::<.*', '', name)[:86]
+        print(' '.join(f'{value:9.1f}' for value in values) + '  ' + short_name)
+    turns = None
+    if (out / 'callers.9.txt').is_file() and kind == 'self':
+        short_calls, long_calls = calls(out, 3), calls(out, 9)
+        wanted = ('syscall', 'memcpy', 'clock_gettime', '::fire_timers', 'Driver>::turn', 'Local>::turn',
+                  'Driver>::harvest', 'Driver>::take_requests', 'Driver>::start', 'Driver>::send', 'Driver>::recv',
+                  'Driver>::forgo', 'Requests>::post', 'TaskRef as alloc::task::Wake>::wake', '__aarch64_')
+        if rows:
+            print('calls for each request:')
+        atomics = 0.0
+        for name in sorted(long_calls):
+            each = (long_calls[name] - short_calls.get(name, 0)) / delta
+            if name.startswith('__aarch64_'):
+                atomics += each
+            if name.endswith('Driver>::turn_with'):
+                turns = each
+            if rows and any(part in name for part in wanted) and each >= 0.05:
+                print(f'{each:9.2f}  ' + re.sub(r'::<.*', '', name)[:90])
+        if rows:
+            print(f'{atomics:9.2f}  all atomic helpers')
+    return per[0], turns
+
+
+if sys.argv[1] == '--fit':
+    at = float(sys.argv[2])
+    points = [report(pathlib.Path(directory), 0, 'self') for directory in sys.argv[3:]]
+    turns, costs = [point[1] for point in points], [point[0] for point in points]
+    mean_turns, mean_cost = statistics.fmean(turns), statistics.fmean(costs)
+    slope = sum((t - mean_turns) * (c - mean_cost) for t, c in zip(turns, costs)) / sum(
+        (t - mean_turns) ** 2 for t in turns
+    )
+    print(f'fit: {mean_cost - slope * mean_turns:.1f} + {slope:.1f} for each turn; '
+          f'at {at} turns, {mean_cost + slope * (at - mean_turns):.1f} instructions for each request')
+else:
+    report(pathlib.Path(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 40,
+           'inclusive' if len(sys.argv) > 3 else 'self')
