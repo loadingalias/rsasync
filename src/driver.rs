@@ -1666,8 +1666,8 @@ impl Selected {
 
     /// Gives slots that came back to the pool to the kernel ring again, up to `depth` in the ring,
     /// the last free identifier and the last returned slot first. Each turn calls it, so it is
-    /// inline in the turn.
-    #[inline]
+    /// always inline: with its second caller, `restart_starved`, `#[inline]` gave a call in each turn.
+    #[inline(always)]
     fn refill(&mut self) {
         let mut added = false;
         while self.provided < self.depth
@@ -3168,14 +3168,6 @@ impl Driver {
         let native_steps = kept.is_none() && resources.pipes_poll;
         for cqe in native.iter_mut().flatten().chain(kept.iter_mut().flatten()) {
             completed += 1;
-            #[cfg(target_os = "linux")]
-            let Some(cqe) = (if native_steps {
-                pipe_step(cqe, table, resources, shared, stepping)
-            } else {
-                Some(cqe)
-            }) else {
-                continue;
-            };
             let mut event = cqe.event();
             if cqe.res == -tcp::ENOBUFS
                 && let Some(selected) = selected.as_mut()
@@ -3229,6 +3221,11 @@ impl Driver {
                         resources.in_flight -= 1;
                     }
                 }
+                continue;
+            }
+            // A pipe operation has no record, so its step comes after the records.
+            #[cfg(target_os = "linux")]
+            if native_steps && pipe_step(&cqe, table, resources, shared, stepping) {
                 continue;
             }
             // One look at the slot gives the tag of the operation, for each step below.
@@ -3419,7 +3416,7 @@ impl Driver {
                 control.take(
                     self.queue
                         .completions()
-                        .filter_map(|cqe| pipe_step(cqe, table, resources, shared, stepping)),
+                        .filter(|cqe| !pipe_step(cqe, table, resources, shared, stepping)),
                 );
             }
             #[cfg(not(target_os = "linux"))]
@@ -3435,19 +3432,19 @@ impl Driver {
 /// ([`tcp::Path::PipeAfterPoll`]): the end of its poll starts its call after the harvest
 /// (`Driver::step_pipes`), and a call that found the pipe not ready polls again. The flag `called`
 /// of its resources tells the two completions apart, because both have the user data of the
-/// operation. Gives `cqe` as the end of its operation, or `None` for a step. It runs where the
-/// driver takes a completion from the backend, so a hold of the control and the table see only the
-/// end of the call.
+/// operation. Gives whether `cqe` is a step, which the caller drops: `false` for the end of its
+/// operation. It runs where the driver takes a completion from the backend, so a hold of the
+/// control and the table see only the end of the call.
 #[cfg(target_os = "linux")]
 fn pipe_step(
-    cqe: Cqe,
+    cqe: &Cqe,
     table: &Table<Tag>,
     resources: &mut Resources,
     shared: &Shared,
     stepping: &mut Vec<(OpId, Step)>,
-) -> Option<Cqe> {
+) -> bool {
     let Some(id) = OpId::from_user_data(cqe.user_data).filter(|&id| resources.pipes_poll && table.runs(id)) else {
-        return Some(cqe);
+        return false;
     };
     let Some(Tag {
         kind: Kind::Recv | Kind::Selected | Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Queued,
@@ -3455,13 +3452,13 @@ fn pipe_step(
         ..
     }) = table.resources(id).copied()
     else {
-        return Some(cqe);
+        return false;
     };
     if !resources
         .get(resource)
         .is_some_and(|owned| owned.medium == Medium::Pipe)
     {
-        return Some(cqe);
+        return false;
     }
     let mut called = false;
     if let Some(slot) = shared.entries.get(id.index() as usize) {
@@ -3474,11 +3471,11 @@ fn pipe_step(
     let step = match (called, cqe.res) {
         (false, 0..) => Step::Call,
         (true, result) if result == -tcp::EAGAIN => Step::Poll,
-        _ => return Some(cqe),
+        _ => return false,
     };
     // At most one entry for each operation, so the capacity of the list holds it.
     stepping.push((id, step));
-    None
+    true
 }
 
 /// The error of an operation that a cancel ended: `ECANCELED` (`include/uapi/asm-generic/errno.h`)
