@@ -15,6 +15,8 @@
 # `GUARD_EVENTS` replaces the counters, for example with the stalls of the front end and the back
 # end; at most 6 events of the core need no multiplexing on Neoverse-V2. `GUARD_SAMPLE` replaces
 # the event of the profile, for example `l1i_cache_refill:u` for the refills of each symbol.
+# A tree `<name>:<commit>:ordered` links its hot functions first, for example
+# `GUARD_TREES='baseO:<commit before>:ordered candO:<commit>:ordered'`.
 # `probe/compare-guard.py` gives the numbers.
 set -euo pipefail
 
@@ -48,7 +50,8 @@ echo "== builds"
 builds=""
 first=""
 for tree in $trees; do
-    # A third field `aligned` builds with each function at 64 bytes, a second layout of the code.
+    # A third field `aligned` builds with each function at 64 bytes, a second layout of the code,
+    # and `ordered` relinks it below.
     IFS=: read -r name commit layout <<<"$tree"
     first="${first:-$name}"
     flags=""
@@ -75,6 +78,27 @@ serve() { # binary, workers
 drive() { # connections, rate
     on "ulimit -n 65536; taskset -c 4-11 ~/bin/$first client --target 127.0.0.1:7000 --connections $1 --rate $2 --workers 8 --warmup 4 --window ${GUARD_WINDOW:-10} --seed 1"
 }
+
+# A third field `ordered` links the hot functions first, so the cycles compare code and not where
+# the link put it: one tree can move 3.4% between layouts. The hot functions are the user symbols
+# of 0.05% or more in a profile of the default build at 1,000 connections, and `lld` puts them first.
+for tree in $trees; do
+    IFS=: read -r name commit layout <<<"$tree"
+    [ "$layout" = ordered ] || continue
+    serve "$name" 1
+    drive 1000 100000 > /dev/null &
+    client=$!
+    sleep 5
+    on "sudo perf record -q -e instructions:u -F 4999 -o /tmp/order.data -p \$(cat /tmp/server.pid) -- sleep 6 > /dev/null 2>&1
+        sudo perf report -q -i /tmp/order.data --stdio --no-children --no-demangle --sort symbol --percent-limit 0.05 2>/dev/null \
+            | sed -n 's/.*\[\.\] \([^ ]*\).*/\1/p' > ~/t-$name/order.txt"
+    wait "$client" || true
+    on 'kill -TERM $(cat /tmp/server.pid); sleep 2'
+    on "cd ~/t-$name && lld=\$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld \
+        && cargo rustc --quiet --release --locked -p probe --bin probe -- -C link-arg=-fuse-ld=lld -C link-arg=-B\$lld \
+            -C link-arg=-Wl,--symbol-ordering-file=\$HOME/t-$name/order.txt -C link-arg=-Wl,--no-warn-symbol-ordering \
+        && cp target/release/probe ~/bin/$name && echo $name $commit ordered \$(wc -l < order.txt) symbols \$(sha256sum ~/bin/$name)"
+done | tee -a "$evidence/binaries.txt"
 
 for cell in $cells; do
     IFS=: read -r connections rate workers <<<"$cell"
