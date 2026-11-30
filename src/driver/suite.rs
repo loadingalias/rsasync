@@ -170,14 +170,21 @@
 //!   - Spawn and wait:
 //!     `a_child_exit_status_is_reported_once_with_no_sigchld_handler_and_no_helper_thread` and
 //!     `a_full_child_table_and_a_full_blocking_service_give_the_command_back`.
-//!   - Adoption: `the_driver_never_reaps_a_child_that_the_test_starts_itself`.
+//!   - Adoption: `the_driver_never_reaps_a_child_that_the_test_starts_itself`, and on Linux, of a
+//!     process descriptor: `a_child_that_clone3_starts_reports_its_exit_once_through_its_adopted_descriptor`,
+//!     `a_child_that_clone3_starts_in_a_new_control_group_reports_its_exit_once` (root), and
+//!     `a_descriptor_of_no_unreaped_child_is_refused_and_given_back`.
 //!   - An exit before the registration, and a lost status:
 //!     `a_child_that_ends_before_its_registration_has_its_exit_reported_once` and
 //!     `an_ignored_sigchld_ends_the_wait_with_echild`.
 //!   - A status that a tracer holds, on Linux:
 //!     `a_child_whose_status_a_tracer_holds_does_not_make_the_driver_spin`.
-//!   - Signal and kill: `a_kill_ends_the_child_and_a_signal_after_the_reap_refuses`.
-//!   - Process tree: `a_tree_kill_ends_a_grandchild_and_a_tree_signal_after_the_reap_refuses`.
+//!   - Signal and kill: `a_kill_ends_the_child_and_a_signal_after_the_reap_refuses`, and through an
+//!     adopted descriptor:
+//!     `a_signal_and_a_kill_through_an_adopted_descriptor_reach_the_child_and_a_kill_after_the_reap_refuses`.
+//!   - Process tree: `a_tree_kill_ends_a_grandchild_and_a_tree_signal_after_the_reap_refuses`, and
+//!     a tree that the caller made:
+//!     `a_tree_that_the_caller_made_ends_with_its_grandchild_and_a_child_with_no_group_is_refused`.
 //!   - End policy: `the_kill_policy_close_kills_and_reaps_the_child`, and
 //!     `the_keep_policy_leaves_a_closed_and_a_dropped_child_running_and_teardown_counts_them`
 //!     (`law`).
@@ -650,6 +657,15 @@ mod operation {
         #[cfg(unix)]
         process::tests => a_tree_kill_ends_a_grandchild_and_a_tree_signal_after_the_reap_refuses,
         #[cfg(unix)]
+        process::tests => a_tree_that_the_caller_made_ends_with_its_grandchild_and_a_child_with_no_group_is_refused,
+        #[cfg(target_os = "linux")]
+        process::tests => a_child_that_clone3_starts_reports_its_exit_once_through_its_adopted_descriptor,
+        #[cfg(target_os = "linux")]
+        process::tests => a_signal_and_a_kill_through_an_adopted_descriptor_reach_the_child_and_a_kill_after_the_reap_refuses,
+        #[cfg(target_os = "linux")]
+        #[ignore = "makes a control group, which needs root and a writable cgroup2 file system"]
+        process::tests => a_child_that_clone3_starts_in_a_new_control_group_reports_its_exit_once,
+        #[cfg(unix)]
         process::tests => the_caller_writes_the_input_while_both_outputs_drain,
         #[cfg(unix)]
         process::tests => the_kill_policy_close_kills_and_reaps_the_child,
@@ -670,6 +686,8 @@ mod operation {
     once! {
         #[cfg(unix)]
         pipe::tests => an_adoption_refuses_a_socket_a_wrong_direction_and_a_full_driver,
+        #[cfg(target_os = "linux")]
+        process::tests => a_descriptor_of_no_unreaped_child_is_refused_and_given_back,
         #[cfg(target_os = "linux")]
         tests => a_stream_with_no_place_in_the_file_table_runs_on_its_plain_descriptor,
         #[cfg(unix)]

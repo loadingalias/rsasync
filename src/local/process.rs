@@ -8,7 +8,7 @@ use std::io;
 use std::process::Command;
 
 use super::{Home, Operation, PipeReader, PipeWriter, rewrap, submit};
-use crate::driver::{self, ChildOptions, Cleanup, Driver, End, Refused, Resource, Signal, SignalChildError, Wait};
+use crate::driver::{self, ChildOptions, Cleanup, Driver, Refused, Resource, Signal, SignalChildError, Wait};
 use crate::task::with_driver;
 
 /// A child process whose home is the driver of the owner of this thread.
@@ -68,15 +68,33 @@ impl Child {
         })))
     }
 
-    /// Takes `child`, which you started, with the end policy `end`, as [`Driver::adopt_child`] does.
+    /// Takes `child`, which you started, with `options`, as [`Driver::adopt_child`] does.
     ///
     /// # Errors
     ///
     /// A refusal, with `child`, with the reason of [`Driver::adopt_child`], or `Reason::NoDriver`
     /// when no driver runs on this thread.
-    pub fn adopt(child: std::process::Child, end: End) -> Result<Self, Refused<std::process::Child>> {
+    pub fn adopt(child: std::process::Child, options: ChildOptions) -> Result<Self, Refused<std::process::Child>> {
         submit(child, |driver, child| {
-            let child = driver.adopt_child(child, end)?;
+            let child = driver.adopt_child(child, options)?;
+            Ok(Self::new(child, |resource| driver.cleanup(resource)))
+        })
+    }
+
+    /// Takes the child of the process descriptor `process`, which you started with a spawn path of
+    /// your own, with `options`, as [`Driver::adopt_pidfd`] does.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `process`, with the reason of [`Driver::adopt_pidfd`], or
+    /// `Reason::NoDriver` when no driver runs on this thread.
+    #[cfg(target_os = "linux")]
+    pub fn adopt_pidfd(
+        process: std::os::fd::OwnedFd,
+        options: ChildOptions,
+    ) -> Result<Self, Refused<std::os::fd::OwnedFd>> {
+        submit(process, |driver, process| {
+            let child = driver.adopt_pidfd(process, options)?;
             Ok(Self::new(child, |resource| driver.cleanup(resource)))
         })
     }

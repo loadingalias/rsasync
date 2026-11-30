@@ -2,7 +2,8 @@
 
 This page is the reference for child processes on the driver, `rsasync::driver::Driver`, on
 io_uring and epoll on Linux and on kqueue on macOS: how to start a child or give one to the driver,
-the wait for its exit, signals, a process tree, and the end policy.
+also a child of your own spawn path, the wait for its exit, signals, a process tree, and the end
+policy.
 [Drive the I/O driver yourself](driver-only.md) tells how to start, turn, and end the driver.
 
 On Linux, the driver holds a process descriptor (pidfd) for each child. macOS has no process
@@ -18,8 +19,9 @@ a child.
 blocks and its cost grows with the memory of the parent. The future gives the `Child`, or the error
 of the spawn, for example `NotFound` for a program that does not exist.
 
-`ChildOptions::new()` has no process tree and `End::Keep`. `.tree(true)` makes the child lead a
-process tree, and `.end(End::Kill)` sets the end policy.
+`ChildOptions::new()` has no process tree (`Tree::Alone`) and `End::Keep`. `.tree(Tree::New)` makes
+the child lead a new process tree, `.tree(Tree::Made)` takes a tree that your own hook made (see
+[Process tree](#process-tree)), and `.end(End::Kill)` sets the end policy.
 
 A spawn refuses, gives the command back in its `Refused`, and changes nothing:
 
@@ -30,6 +32,9 @@ A spawn refuses, gives the command back in its `Refused`, and changes nothing:
 | `Reason::Resources` | Fewer than three resource slots are free for the pipe ends of the child |
 | `Reason::Unsupported` | On Linux, the kernel gives no process descriptor, for example under a seccomp filter |
 | `Reason::Operations`, `Reason::Queue` | The driver has no room for the operations |
+
+With `Tree::Made`, the driver checks that the child leads its process group after the exec. If it
+does not, the driver kills and reaps the child, and the future gives `EINVAL` (`InvalidInput`).
 
 A drop of the future of a spawn ends only the interest: the child starts, and its end policy
 applies as at a drop of the `Child`.
@@ -72,9 +77,10 @@ service.teardown();
 ## Adopt a child
 
 A caller that must start the child itself, for example suspended or with its own launcher, gives
-the `std::process::Child` to `Driver::adopt_child(child, end)`. The driver takes its piped standard
-streams as pipe ends, and it clears `O_NONBLOCK` of each one, as [Pipes on the driver](pipes.md)
-does. An adopted child leads no process tree for the driver.
+the `std::process::Child` to `Driver::adopt_child(child, options)`. The driver takes its piped
+standard streams as pipe ends, and it clears `O_NONBLOCK` of each one, as
+[Pipes on the driver](pipes.md) does. The tree of an adopted child is `Tree::Alone`, or `Tree::Made`
+when your hook made the child lead a group.
 
 An adoption refuses, gives the `std::process::Child` back, and changes nothing:
 
@@ -82,12 +88,43 @@ An adoption refuses, gives the `std::process::Child` back, and changes nothing:
 | --- | --- |
 | `Reason::Children` | Each child slot of the driver is in use |
 | `Reason::Exited` | The child ended. The `std::process::Child` has its status: call its `wait` |
+| `Reason::NoGroup` | `Tree::Made`, and the child does not lead its process group |
 | `Reason::Resources` | The driver has no resource slot for a pipe end of the child |
-| `Reason::Unsupported` | On Linux, the kernel gave no process descriptor |
+| `Reason::Unsupported` | `Tree::New`, which a child that runs cannot get, or on Linux, the kernel gave no process descriptor |
 | `Reason::Operations`, `Reason::Queue` | The driver has no room for the operation |
 
 Give the driver only a child that nothing reaped. The standard library keeps the status that its
 own `wait` or `try_wait` took, and the driver refuses such a child with `Reason::Exited`.
+
+## Adopt a process descriptor
+
+On Linux, a caller with its own spawn path gives the process descriptor (pidfd) of the child to
+`Driver::adopt_pidfd(process, options)`. An example is `clone3` with `CLONE_PIDFD`, and with
+`CLONE_INTO_CGROUP` to start the child in a control group. No `std::process::Child` exists then.
+The caller keeps its spawn, its control group, and its hook. The driver reaps the child, reports
+its exit, and signals it through the descriptor, as for a child that it spawned.
+
+1. Start the child, and keep its process descriptor, an `OwnedFd`.
+2. With `Tree::Made`, wait until the hook of the child ran, for example until its exec.
+3. Call `driver.adopt_pidfd(process, options)`. It gives a `Child` with no standard streams.
+4. Give each pipe end of the child to `Driver::adopt_reader` or `Driver::adopt_writer`.
+
+The driver reads the process ID of the child from the `Pid:` line of the
+`/proc/self/fdinfo/<descriptor>` file. Then a `waitid` with `WNOWAIT`, which reaps nothing, checks
+that the descriptor names an unreaped child of this process. A child that ended and that nothing
+reaped passes: its wait gives the status at once.
+
+An adoption refuses, gives the descriptor back open, and changes nothing:
+
+| `Refused::reason()` | Cause |
+| --- | --- |
+| `Reason::NotChild` | The descriptor names no unreaped child of this process: the descriptor of another process, such as the parent, of a child that something reaped, or a descriptor that is no process descriptor |
+| `Reason::NoGroup` | `Tree::Made`, and the child does not lead its process group |
+| `Reason::Unsupported` | `Tree::New`, the kernel gives no process descriptor, or the host has no `/proc` |
+| `Reason::Children` | Each child slot of the driver is in use |
+| `Reason::Operations`, `Reason::Queue` | The driver has no room for the operation |
+
+macOS has no process descriptor. There, adopt a `std::process::Child`.
 
 ## Wait for the exit
 
@@ -153,9 +190,18 @@ signal.
 
 ## Process tree
 
-With `ChildOptions::tree(true)`, the child leads a new process group, its tree, and the group ID is
-the process ID of the child. Its descendants join the group unless they leave it. The tree calls and
-`End::Kill` signal the group.
+A process tree is the process group that the child leads, and the group ID is the process ID of
+the child. Its descendants join the group unless they leave it. The tree calls and `End::Kill`
+signal the group. `ChildOptions::tree` selects it:
+
+| `Tree` | At a spawn | At an adoption |
+| --- | --- | --- |
+| `Tree::Alone` (the default) | No tree: the calls signal the child alone | The same |
+| `Tree::New` | The child leads a new process group (`setpgid(0, 0)`) | Refused with `Reason::Unsupported`: a child that runs cannot get a new group |
+| `Tree::Made` | Your hook made the child lead a group, for example with `setsid` in `CommandExt::pre_exec`. The driver checks it after the exec | The driver checks that the child leads its group (`getpgid(pid) == pid`), or refuses with `Reason::NoGroup` |
+
+With `Tree::Made`, your hook can make the child lead a session, which `Tree::New` cannot give: a
+child of `Tree::New` already leads a group, and `setsid` then fails.
 
 - The driver signals the group only while it holds the child unreaped. After the reap, the group
   ID can name another group, so a tree call refuses with `SignalChildError::Reaped`. A descendant
@@ -197,7 +243,8 @@ the runtime](runtime.md#the-blocking-service), so a runtime with `blocking(None)
 | Local call | Driver call |
 | --- | --- |
 | `Child::spawn(command, options)` | `Driver::spawn` |
-| `Child::adopt(child, end)` | `Driver::adopt_child` |
+| `Child::adopt(child, options)` | `Driver::adopt_child` |
+| `Child::adopt_pidfd(process, options)` (Linux) | `Driver::adopt_pidfd` |
 | `child.wait()` | `Child::wait` |
 | `child.signal(signal)`, `kill()` | `Driver::signal_child`, `kill_child` |
 | `child.signal_tree(signal)`, `kill_tree()` | `Driver::signal_tree`, `kill_tree` |

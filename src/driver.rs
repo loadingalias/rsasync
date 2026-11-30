@@ -144,7 +144,7 @@ pub use ipc::{IpcListener, IpcStream, Peer, Stale};
 #[cfg(unix)]
 pub use pipe::{PipeReader, PipeWriter};
 #[cfg(unix)]
-pub use process::{Child, ChildOptions, End, SignalChildError, Wait};
+pub use process::{Child, ChildOptions, End, SignalChildError, Tree, Wait};
 #[cfg(unix)]
 pub use signal::{Escalation, Recv, Signal, SignalError, SignalStream};
 pub use tcp::{
@@ -777,6 +777,15 @@ pub enum Reason {
     /// status.
     #[cfg(unix)]
     Exited,
+    /// The process descriptor names no unreaped child of this process: the descriptor of another
+    /// process, of a child that something reaped, or a descriptor that is no process descriptor
+    /// ([`Driver::adopt_pidfd`]).
+    #[cfg(target_os = "linux")]
+    NotChild,
+    /// The child does not lead its process group, so it has no tree that the caller made
+    /// ([`Tree::Made`]).
+    #[cfg(unix)]
+    NoGroup,
     /// The backend did not take the descriptor: on epoll, `epoll_ctl` failed, for example at the
     /// limit of `fs.epoll.max_user_watches`. On kqueue, `kevent` refused a registration, for
     /// example with no kernel memory. On IOCP, the association of the socket with the port failed

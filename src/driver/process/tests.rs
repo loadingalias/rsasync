@@ -30,7 +30,7 @@ use super::super::tests::{Bound, drive, numbered};
 #[cfg(target_os = "linux")]
 use super::super::{Call, Route};
 use super::super::{Config, Driver, PipeReader, Reason, Signal};
-use super::{Child, ChildOptions, End, SignalChildError, sys};
+use super::{Child, ChildOptions, End, SignalChildError, Tree, sys};
 use crate::blocking::{self, Service};
 use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::capacity::Budget;
@@ -377,7 +377,7 @@ pub(in crate::driver) fn the_driver_never_reaps_a_child_that_the_test_starts_its
         .expect("the test host runs sh");
     let input = adopted.stdin.take();
     let mut adopted = driver
-        .adopt_child(adopted, End::Keep)
+        .adopt_child(adopted, ChildOptions::new())
         .expect("the test driver has room");
     drop(input);
     let status = drive(&mut driver, adopted.wait()).expect("the driver runs");
@@ -468,25 +468,35 @@ pub(in crate::driver) fn a_child_of_another_driver_refuses_and_no_child_gets_the
     }
 }
 
-/// A tree kill ends each process of the group of the child, also a grandchild. A tree signal
-/// after the reap of the leader refuses, because its group ID can name another group then.
-pub(in crate::driver) fn a_tree_kill_ends_a_grandchild_and_a_tree_signal_after_the_reap_refuses(backend: Backend) {
-    let (mut driver, _service) = with_service(Config::new(), 4, backend);
+/// A shell that starts a grandchild, gives its process ID on its output, and waits for it.
+fn with_grandchild() -> Command {
     let mut command = sh("sleep 600 & echo $!; wait");
     command.stdout(Stdio::piped());
-    let mut child = spawn(&mut driver, command, ChildOptions::new().tree(true));
+    command
+}
+
+/// The process ID of the grandchild that the shell of [`with_grandchild`] gives on its output.
+fn grandchild(driver: &mut Driver, child: &mut Child) -> u32 {
     let mut stdout = child.stdout.take().expect("the command pipes its output");
     let mut line = Vec::new();
     while !line.ends_with(b"\n") {
         let receive = driver
             .recv(&mut stdout, Backing::from(Vec::with_capacity(64)))
             .expect("the test driver has room");
-        let (count, buffer) = drive(&mut driver, receive).expect("the driver runs");
+        let (count, buffer) = drive(driver, receive).expect("the driver runs");
         assert!(count.expect("the receive works") > 0, "the shell gives the grandchild");
         line.extend_from_slice(buffer.bytes());
     }
     let grandchild = core::str::from_utf8(&line).expect("text").trim().parse::<u32>();
-    let grandchild = grandchild.expect("a process ID");
+    grandchild.expect("a process ID")
+}
+
+/// A tree kill ends each process of the group of the child, also a grandchild. A tree signal
+/// after the reap of the leader refuses, because its group ID can name another group then.
+pub(in crate::driver) fn a_tree_kill_ends_a_grandchild_and_a_tree_signal_after_the_reap_refuses(backend: Backend) {
+    let (mut driver, _service) = with_service(Config::new(), 4, backend);
+    let mut child = spawn(&mut driver, with_grandchild(), ChildOptions::new().tree(Tree::New));
+    let grandchild = grandchild(&mut driver, &mut child);
 
     driver.kill_tree(&child).expect("the leader runs");
     let status = drive(&mut driver, child.wait()).expect("the driver runs");
@@ -774,4 +784,264 @@ fn the_report_names_the_wait_path_of_the_kernel() {
     std::println!("Linux {}: the wait of a child takes {route:?}", release.trim());
     let expected = if version >= (6, 7) { Route::Ring } else { Route::Poll };
     assert_eq!(route, expected);
+}
+
+#[expect(unsafe_code, reason = "the C library of each Unix target gives this function")]
+unsafe extern "C" {
+    /// `pid_t setsid(void)`: the caller leads a new session and a new process group.
+    fn setsid() -> c_int;
+}
+
+/// `command`, whose hook makes the child lead a new session and group, as a caller's own hook
+/// does.
+#[expect(unsafe_code, reason = "the hook calls only `setsid`, which is safe after a fork")]
+fn in_own_session(mut command: Command) -> Command {
+    // SAFETY: `setsid` is async-signal-safe and allocates nothing.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            if setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+/// A tree that the hook of the caller made, given at a spawn and at an adoption: a tree kill ends
+/// the child and its grandchild. A child that leads no group of its own is refused at its
+/// adoption and given back, and at its spawn it is killed and reaped, and the spawn gives
+/// `EINVAL`.
+pub(in crate::driver) fn a_tree_that_the_caller_made_ends_with_its_grandchild_and_a_child_with_no_group_is_refused(
+    backend: Backend,
+) {
+    let (mut driver, _service) = with_service(Config::new(), 4, backend);
+    let made = ChildOptions::new().tree(Tree::Made);
+    let mut spawned = spawn(&mut driver, in_own_session(with_grandchild()), made);
+    let adopted = in_own_session(with_grandchild())
+        .spawn()
+        .expect("the test host starts the shell");
+    // The spawn of the standard library returns after the exec, so the hook ran.
+    let mut adopted = driver.adopt_child(adopted, made).expect("the child leads its group");
+    for child in [&mut spawned, &mut adopted] {
+        let grandchild = grandchild(&mut driver, child);
+        driver.kill_tree(child).expect("the leader runs");
+        let status = drive(&mut driver, child.wait()).expect("the driver runs");
+        assert_eq!(status.expect("the wait works").signal(), Some(9));
+        assert!(ends(grandchild), "the grandchild ends");
+    }
+
+    let alone = sleeper().spawn().expect("the test host starts the sleeper");
+    let pid = alone.id();
+    let refused = driver.adopt_child(alone, made).expect_err("the child leads no group");
+    assert_eq!(refused.reason(), Reason::NoGroup);
+    let mut alone = refused.into_inner();
+    assert_eq!((alone.id(), state(pid)), (pid, State::Running));
+    alone.kill().expect("the sleeper runs");
+    alone.wait().expect("the test reaps the sleeper");
+
+    let spawn = driver.spawn(sleeper(), made).expect("the test driver admits the spawn");
+    let error = drive(&mut driver, spawn)
+        .expect("the driver runs")
+        .expect_err("the child leads no group");
+    assert_eq!(error.raw_os_error(), Some(22));
+    assert!(!a_zombie_waits(), "the spawn reaped the child that it killed");
+}
+
+/// The Linux declarations of the tests that start a child with `clone3`, as the spawn path of a
+/// caller does.
+#[cfg(target_os = "linux")]
+mod clone {
+    use alloc::vec::Vec;
+    use core::ffi::{CStr, c_char, c_int, c_long};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    use super::sys;
+
+    /// `struct clone_args` of `include/uapi/linux/sched.h` of Linux 6.1 and 7.0, to `cgroup`
+    /// (`CLONE_ARGS_SIZE_VER2`, Linux 5.7).
+    #[repr(C)]
+    #[derive(Default)]
+    struct CloneArgs {
+        flags: u64,
+        pidfd: u64,
+        child_tid: u64,
+        parent_tid: u64,
+        exit_signal: u64,
+        stack: u64,
+        stack_size: u64,
+        tls: u64,
+        set_tid: u64,
+        set_tid_size: u64,
+        cgroup: u64,
+    }
+
+    const _: () = {
+        assert!(size_of::<CloneArgs>() == 88);
+        assert!(core::mem::offset_of!(CloneArgs, exit_signal) == 32);
+        assert!(core::mem::offset_of!(CloneArgs, cgroup) == 80);
+    };
+
+    /// `clone3` (`include/uapi/asm-generic/unistd.h`; the same number on x86_64), the flags of
+    /// `clone3`, and `SIGCHLD`.
+    const SYS_CLONE3: c_long = 435;
+    const CLONE_PIDFD: u64 = 0x1000;
+    const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+    const SIGCHLD: u64 = 17;
+
+    #[expect(unsafe_code, reason = "the C library of each Linux target gives this function")]
+    unsafe extern "C" {
+        /// `int execve(const char *path, char *const argv[], char *const envp[])`.
+        fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
+        /// `void _exit(int status)`, which is safe after a fork.
+        fn _exit(status: c_int) -> !;
+    }
+
+    /// Starts `argv`, a program path and its arguments, as a child of this process with `clone3`
+    /// and `CLONE_PIDFD`, in the control group of `cgroup` when it is given. Gives the process
+    /// descriptor of the child.
+    #[expect(unsafe_code, reason = "the child calls only `execve` and `_exit` after the clone")]
+    pub(super) fn start(argv: &[&CStr], cgroup: Option<&std::fs::File>) -> OwnedFd {
+        // Each pointer is ready before the clone, so the child allocates nothing.
+        let arguments: Vec<*const c_char> = argv
+            .iter()
+            .map(|argument| argument.as_ptr())
+            .chain([core::ptr::null()])
+            .collect();
+        let environment = [core::ptr::null::<c_char>()];
+        let mut pidfd: c_int = -1;
+        let mut args = CloneArgs {
+            flags: CLONE_PIDFD | cgroup.map_or(0, |_| CLONE_INTO_CGROUP),
+            pidfd: (&raw mut pidfd).addr() as u64,
+            exit_signal: SIGCHLD,
+            cgroup: cgroup.map_or(0, |cgroup| cgroup.as_raw_fd().cast_unsigned().into()),
+            ..CloneArgs::default()
+        };
+        // SAFETY: the kernel reads `args` and writes only `pidfd`. With no `CLONE_VM`, the child
+        // runs in a copy of this process, and it calls only `execve` and `_exit`, which are safe
+        // after a fork of a process with threads.
+        let pid = unsafe { sys::syscall(SYS_CLONE3, &raw mut args, size_of::<CloneArgs>()) };
+        if pid == 0 {
+            // SAFETY: each pointer names a string that lives in this copy, or is null.
+            unsafe {
+                execve(arguments[0], arguments.as_ptr(), environment.as_ptr());
+                _exit(127)
+            }
+        }
+        assert!(pid > 0, "clone3 starts the child: {}", std::io::Error::last_os_error());
+        // SAFETY: `CLONE_PIDFD` gave a new descriptor that nothing else owns.
+        unsafe { OwnedFd::from_raw_fd(pidfd) }
+    }
+}
+
+/// A child that the caller starts with `clone3` and `CLONE_PIDFD` reports its exit status once
+/// through its adopted process descriptor: the driver reaps it once, and a second wait gives the
+/// same status at once.
+#[cfg(target_os = "linux")]
+pub(in crate::driver) fn a_child_that_clone3_starts_reports_its_exit_once_through_its_adopted_descriptor(
+    backend: Backend,
+) {
+    let (mut driver, _service) = with_service(Config::new(), 4, backend);
+    let process = clone::start(&[c"/bin/sh", c"-c", c"exit 7"], None);
+    let mut child = driver
+        .adopt_pidfd(process, ChildOptions::new())
+        .expect("the child is a child of the test");
+    let status = drive(&mut driver, child.wait()).expect("the driver runs");
+    assert_eq!(status.expect("the wait works").code(), Some(7));
+    assert_eq!(state(child.id()), State::Reaped);
+    let again = poll_ready(pin!(child.wait()), &mut Context::from_waker(Waker::noop()));
+    let again = again
+        .expect("a second wait gives the status at once")
+        .expect("the driver runs");
+    assert_eq!(again.expect("the wait works").code(), Some(7));
+}
+
+/// A signal and a kill through an adopted descriptor reach the child. After its reap, a kill gives
+/// `Reaped` and reaches no process.
+#[cfg(target_os = "linux")]
+pub(in crate::driver) fn a_signal_and_a_kill_through_an_adopted_descriptor_reach_the_child_and_a_kill_after_the_reap_refuses(
+    backend: Backend,
+) {
+    let (mut driver, _service) = with_service(Config::new(), 4, backend);
+    let sleep = [c"/bin/sleep", c"600"];
+    let mut signalled = driver
+        .adopt_pidfd(clone::start(&sleep, None), ChildOptions::new())
+        .expect("the child is a child of the test");
+    let mut killed = driver
+        .adopt_pidfd(clone::start(&sleep, None), ChildOptions::new())
+        .expect("the child is a child of the test");
+    driver
+        .signal_child(&signalled, Signal::TERMINATE)
+        .expect("the child runs");
+    driver.kill_child(&killed).expect("the child runs");
+    for (child, signal) in [(&mut signalled, 15), (&mut killed, 9)] {
+        let status = drive(&mut driver, child.wait()).expect("the driver runs");
+        assert_eq!(status.expect("the wait works").signal(), Some(signal));
+    }
+    assert_matches!(driver.kill_child(&killed), Err(SignalChildError::Reaped));
+}
+
+/// The process descriptor of the parent of the test, the descriptor of a child that the test
+/// reaped first, and a descriptor that is no process descriptor are each refused with `NotChild`
+/// and given back.
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "the calls name no memory, or only the status that they write")]
+pub(in crate::driver) fn a_descriptor_of_no_unreaped_child_is_refused_and_given_back() {
+    #[expect(unsafe_code, reason = "the C library of each Linux target gives this function")]
+    unsafe extern "C" {
+        /// `pid_t getppid(void)`.
+        fn getppid() -> c_int;
+    }
+    let mut driver = driver(Config::new());
+    // SAFETY: the calls name no memory.
+    let parent = unsafe { sys::syscall(sys::SYS_PIDFD_OPEN, getppid(), 0_u32) };
+    let parent = c_int::try_from(parent).expect("the parent of the test runs");
+    // SAFETY: `pidfd_open` gave a new descriptor that nothing else owns.
+    let parent = unsafe { std::os::fd::FromRawFd::from_raw_fd(parent) };
+    let reaped = clone::start(&[c"/bin/true"], None);
+    let mut info = sys::SigInfo::default();
+    // SAFETY: the call writes only `info`.
+    let waited = unsafe {
+        sys::waitid(
+            sys::P_PIDFD,
+            reaped.as_raw_fd().cast_unsigned(),
+            &raw mut info,
+            sys::WEXITED,
+        )
+    };
+    assert_eq!(waited, 0, "the test reaps its child");
+    let (pipe, _writer) = std::io::pipe().expect("the test host makes a pipe");
+    for process in [parent, reaped, std::os::fd::OwnedFd::from(pipe)] {
+        let number = process.as_raw_fd();
+        let refused = driver
+            .adopt_pidfd(process, ChildOptions::new())
+            .expect_err("no unreaped child");
+        assert_eq!(
+            (refused.reason(), refused.into_inner().as_raw_fd()),
+            (Reason::NotChild, number)
+        );
+    }
+}
+
+/// A child that the caller starts with `clone3` into a new control group (`CLONE_INTO_CGROUP`)
+/// runs in that group, and its adopted descriptor reports its exit once.
+#[cfg(target_os = "linux")]
+pub(in crate::driver) fn a_child_that_clone3_starts_in_a_new_control_group_reports_its_exit_once(backend: Backend) {
+    let (mut driver, _service) = with_service(Config::new(), 4, backend);
+    let group = std::path::PathBuf::from(format!("/sys/fs/cgroup/rsasync-test-{}", std::process::id()));
+    std::fs::create_dir(&group).expect("root makes a control group");
+    let _remove = DropGuard::new(&group, |group| drop(std::fs::remove_dir(group)));
+    let directory = std::fs::File::open(&group).expect("the group opens");
+    let process = clone::start(&[c"/bin/sleep", c"600"], Some(&directory));
+    let mut child = driver
+        .adopt_pidfd(process, ChildOptions::new())
+        .expect("the child is a child of the test");
+    let groups = std::fs::read_to_string(format!("/proc/{}/cgroup", child.id())).expect("the child runs");
+    assert!(
+        groups.contains(&format!("/rsasync-test-{}", std::process::id())),
+        "{groups}"
+    );
+    driver.kill_child(&child).expect("the child runs");
+    let status = drive(&mut driver, child.wait()).expect("the driver runs");
+    assert_eq!(status.expect("the wait works").signal(), Some(9));
 }

@@ -12,7 +12,7 @@ use std::process::{Command, ExitStatus, Stdio};
 
 use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::clock::NativeClock;
-use rsasync::driver::{ChildOptions, End, Escalation, Signal};
+use rsasync::driver::{ChildOptions, End, Escalation, Signal, Tree};
 use rsasync::local::{self, Child, PipeReader, PipeWriter};
 use rsasync::runtime::{Runtime, WorkerId};
 use rsasync::task::{Outcome, timer};
@@ -130,7 +130,7 @@ async fn spawn(script: &str) -> Result<Child, Box<dyn Error>> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let options = ChildOptions::new().tree(true).end(End::Kill);
+    let options = ChildOptions::new().tree(Tree::New).end(End::Kill);
     Ok(Child::spawn(command, options)?.await??)
 }
 

@@ -159,6 +159,8 @@ that the kernel ran and that failed gives the `io::Error` of the kernel.
 | `Refused` with `Reason::Blocking` | The operation needs the blocking service, and it has none or it refused | Give a service with `Driver::use_blocking`, or keep the service of the runtime (`Builder::blocking`). `Driver::report` gives the route of each call |
 | `Refused` with `Reason::Allocation` | The allocator did not give the memory of the operation, such as its job on the blocking service | Try again when memory is free |
 | `Refused` with `Reason::Budget` | The budget refused the memory of a movable operation, the state that its direction keeps after a dropped operation, or the memory of a send queue (`set_send_limits`) | Try again when the budget has room, or give the runtime a larger budget, or smaller `SendLimits`. A drop of the resource needs no memory |
+| `Refused` with `Reason::NotChild` | `Driver::adopt_pidfd` got a descriptor that names no unreaped child of this process: the descriptor of another process, of a reaped child, or no process descriptor | Give the process descriptor of a child of this process that nothing reaped. The refusal gives the descriptor back, open |
+| `Refused` with `Reason::NoGroup` | `Tree::Made`, and the child does not lead its process group | Make the child lead a group in its hook (`setsid` or `setpgid`), and adopt it after the hook ran. The refusal gives the child back |
 | `Ended` | The driver ended before the operation gave its result | Keep the driver driven until each future takes its result |
 | `ControlError` | A call of the `Control` of a driver under controlled delivery changed nothing: `OtherDriver`, `NoCompletion`, `Full`, `NoCode`, or `NoRegistration` | See [Control calls](controlled-delivery.md#control-calls) |
 | `SignalError::Fault`, `Uncatchable`, `Invalid` | No stream can take the signal | Use another signal |
@@ -168,7 +170,7 @@ that the kernel ran and that failed gives the `io::Error` of the kernel.
 | `SignalError::NoDriver` | `rsasync::local::signal` found no driver on its thread | Register the stream in a task or the root of a `Runtime` |
 | `SignalChildError::Reaped` | The driver reaped the child, so no process has its identity for the driver | Take the status with `Child::wait` |
 | `SignalChildError::OtherDriver` | Another driver spawned or adopted the child | Signal the child through that driver |
-| `SignalChildError::NoTree` | A tree call on a child with no process tree | Spawn with `ChildOptions::tree(true)`, or signal the child alone |
+| `SignalChildError::NoTree` | A tree call on a child with no process tree (`Tree::Alone`) | Spawn with `ChildOptions::tree(Tree::New)`, give a tree that your hook made with `Tree::Made`, or signal the child alone |
 | `SignalChildError::System(io::Error)` | The system refused the signal, for example a number that is not a signal | Read the `io::Error` |
 | `Incomplete` | An exact read ended before the end of its buffer | Continue at the offset of the read plus `Incomplete::read` |
 | `WriteFailed` | A send whose future dropped failed, so the framing of the stream is unknown | Close the stream. `WriteFailed::of` finds it in the `io::Error` of a send, and `WriteFailed::sent` gives the `SendCount` of the dropped sends (see [A failed write direction](tcp.md#a-failed-write-direction)) |

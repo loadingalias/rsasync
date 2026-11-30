@@ -98,6 +98,8 @@ unsafe extern "C" {
     pub(super) fn waitid(idtype: c_int, id: c_uint, infop: *mut SigInfo, options: c_int) -> c_int;
     /// `int kill(pid_t pid, int sig)`: a negative `pid` names a process group.
     pub(super) fn kill(pid: c_int, sig: c_int) -> c_int;
+    /// `pid_t getpgid(pid_t pid)`: the process group of `pid`, or -1.
+    pub(super) fn getpgid(pid: c_int) -> c_int;
 }
 
 #[cfg(target_os = "linux")]

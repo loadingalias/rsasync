@@ -1,6 +1,7 @@
 //! Child processes on the driver: a spawn of a [`Command`] on the blocking service, or the adoption
-//! of a [`std::process::Child`]; the exit, which the driver reaps once and reports once; signals
-//! that never reach a reused process ID; a process tree; and the end policy.
+//! of a [`std::process::Child`] or, on Linux, of a process descriptor; the exit, which the driver
+//! reaps once and reports once; signals that never reach a reused process ID; a process tree; and
+//! the end policy.
 //!
 //! On Linux, the driver holds a process descriptor (pidfd) for each child. The exit is an operation
 //! with a home: on Linux 6.7 and later, `IORING_OP_WAITID` takes the status in the ring; before
@@ -55,6 +56,9 @@ const ESRCH: i32 = 3;
 
 /// `EIO`, on Linux and macOS, for a spawn whose job gave no result.
 const EIO: i32 = 5;
+
+/// `EINVAL`, on Linux and macOS, for a spawn with [`Tree::Made`] whose child leads no group.
+const EINVAL: i32 = 22;
 
 /// The first wait after a poll of the exit that found no status, in microseconds: on macOS 27.2.1,
 /// the status came 1 ms after the exit event on average and 12 ms after it at most.
@@ -113,10 +117,33 @@ pub enum End {
     Kill,
 }
 
-/// The options of [`Driver::spawn`].
+/// The process tree of a child: the process group that it leads, with the group ID equal to its
+/// process ID. [`Driver::signal_tree`] and [`Driver::kill_tree`] signal each process of the group,
+/// and [`End::Kill`] kills each one. A descendant that leaves the group is outside the tree.
+///
+/// The driver signals the group only while it holds the child unreaped, so the group ID cannot
+/// name another group.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Tree {
+    /// No tree: the driver signals the child alone.
+    #[default]
+    Alone,
+    /// The spawn makes the child lead a new process group (`setpgid(0, 0)`). An adoption refuses
+    /// it with [`Reason::Unsupported`]: a child that runs already cannot get a new group.
+    New,
+    /// The caller made the group: its own hook made the child lead a group, with `setsid` or
+    /// `setpgid`, for example in [`CommandExt::pre_exec`](std::os::unix::process::CommandExt::pre_exec).
+    /// The driver checks that the child leads its group (`getpgid(pid) == pid`). An adoption
+    /// refuses a child that does not with [`Reason::NoGroup`], and a spawn kills and reaps such a
+    /// child and gives `EINVAL` (`InvalidInput`). Adopt the child after its hook ran, for example
+    /// after its exec.
+    Made,
+}
+
+/// The options of [`Driver::spawn`] and of each adoption of a child.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ChildOptions {
-    tree: bool,
+    tree: Tree,
     end: End,
 }
 
@@ -125,16 +152,14 @@ impl ChildOptions {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            tree: false,
+            tree: Tree::Alone,
             end: End::Keep,
         }
     }
 
-    /// The child leads a new process group, its tree, with the group ID equal to its process ID.
-    /// [`Driver::signal_tree`] and [`Driver::kill_tree`] then signal each process of the group,
-    /// and [`End::Kill`] kills each one. A descendant that leaves the group is outside the tree.
+    /// The process tree of the child.
     #[must_use]
-    pub const fn tree(self, tree: bool) -> Self {
+    pub const fn tree(self, tree: Tree) -> Self {
         Self { tree, ..self }
     }
 
@@ -153,7 +178,7 @@ pub enum SignalChildError {
     Reaped,
     /// Another driver spawned or adopted the child. Signal it through that driver.
     OtherDriver,
-    /// A tree signal of a child that leads no process tree ([`ChildOptions::tree`]).
+    /// A tree signal of a child that leads no process tree ([`Tree::Alone`]).
     NoTree,
     /// The system refused the signal, for example `EINVAL` for a number that is not a signal.
     System(io::Error),
@@ -187,7 +212,8 @@ struct ChildId {
     generation: u32,
 }
 
-/// A child process that a driver owns, from [`Driver::spawn`] or [`Driver::adopt_child`].
+/// A child process that a driver owns, from [`Driver::spawn`], [`Driver::adopt_child`], or, on
+/// Linux, `Driver::adopt_pidfd`.
 ///
 /// The driver reaps the child exactly once, when it ends, also after a drop of this handle, and
 /// [`Child::wait`] gives the status. Each piped standard stream is a pipe end of the driver, a
@@ -343,18 +369,24 @@ pub(crate) struct Spawned {
 /// The job of a spawn on the blocking service. A refusal gives it back, with its command.
 struct SpawnJob {
     command: Command,
-    tree: bool,
+    tree: Tree,
 }
 
 impl Job for SpawnJob {
     type Output = io::Result<Spawned>;
 
     fn run(mut self) -> io::Result<Spawned> {
-        if self.tree {
+        if self.tree == Tree::New {
             self.command.process_group(0);
         }
         let mut child = self.command.spawn()?;
-        match unsafe_call::open(child.id()) {
+        // The spawn returns after the exec of the child, so its hook ran.
+        let opened = if self.tree == Tree::Made && unsafe_call::leads_group(child.id()).is_none() {
+            Err(io::Error::from_raw_os_error(EINVAL))
+        } else {
+            unsafe_call::open(child.id())
+        };
+        match opened {
             Ok(process) => Ok(Spawned {
                 process,
                 pid: child.id(),
@@ -362,8 +394,9 @@ impl Job for SpawnJob {
                 stdout: child.stdout.take().map(OwnedFd::from),
                 stderr: child.stderr.take().map(OwnedFd::from),
             }),
-            // No child runs without a descriptor: this thread kills it and reaps it. The process
-            // ID still names the child, because nothing has reaped it.
+            // No child runs without a descriptor or outside the tree that the caller asked for:
+            // this thread kills it and reaps it. The process ID still names the child, because
+            // nothing has reaped it.
             Err(error) => {
                 drop(child.kill());
                 drop(child.wait());
@@ -371,6 +404,55 @@ impl Job for SpawnJob {
             }
         }
     }
+}
+
+/// Checks the tree `tree` of the child `pid`, which the caller holds unreaped: a child of
+/// [`Tree::Made`] leads its process group. An adoption cannot give a running child a new group.
+fn grouped(tree: Tree, pid: u32) -> Result<(), Reason> {
+    match tree {
+        Tree::Alone => Ok(()),
+        Tree::New => Err(Reason::Unsupported),
+        Tree::Made => unsafe_call::leads_group(pid).ok_or(Reason::NoGroup),
+    }
+}
+
+/// The process ID of the child of the process descriptor `process`, from the `Pid:` line of its
+/// `/proc/self/fdinfo` file: `Unsupported` with no such file. The line gives 0 for a process of
+/// another PID namespace, and -1 for one that ended and was reaped, so each is `NotChild`.
+#[cfg(target_os = "linux")]
+fn pid_of(process: &OwnedFd) -> Result<u32, Reason> {
+    use std::io::{Read as _, Write as _};
+    // The longest path has 18 bytes and 10 digits. A path this short and the text need no
+    // allocation.
+    let mut path = [0_u8; 32];
+    let mut text = [0_u8; 512];
+    let fd = std::os::fd::AsRawFd::as_raw_fd(process);
+    let mut rest = &mut path[..];
+    write!(rest, "/proc/self/fdinfo/{fd}").map_err(|_| Reason::Unsupported)?;
+    let length = 32 - rest.len();
+    let path = core::str::from_utf8(&path[..length]).map_err(|_| Reason::Unsupported)?;
+    let mut file = std::fs::File::open(path).map_err(|_| Reason::Unsupported)?;
+    let mut read = 0;
+    // The text of a process descriptor has six short lines. Each step reads more bytes or ends,
+    // so the loop ends at the end of the file or of the buffer.
+    while read < text.len() {
+        match file.read(&mut text[read..]) {
+            Ok(0) => break,
+            Ok(count) => read += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(Reason::Unsupported),
+        }
+    }
+    let line = text[..read]
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"Pid:"))
+        .ok_or(Reason::Unsupported)?;
+    let pid = core::str::from_utf8(line)
+        .ok()
+        .and_then(|pid| pid.trim().parse::<i32>().ok());
+    pid.and_then(|pid| u32::try_from(pid).ok())
+        .filter(|&pid| pid > 0)
+        .ok_or(Reason::NotChild)
 }
 
 /// One child slot: a child from its spawn or adoption to its reap.
@@ -724,6 +806,13 @@ mod unsafe_call {
         kill(process.0, signal)
     }
 
+    /// Whether the process `pid` leads its process group.
+    pub(super) fn leads_group(pid: u32) -> Option<()> {
+        let pid = c_int::try_from(pid).ok()?;
+        // SAFETY: `getpgid` names no memory.
+        (unsafe { sys::getpgid(pid) } == pid).then_some(())
+    }
+
     pub(super) fn kill_group(group: c_int, signal: c_int) -> Result<(), i32> {
         kill(group.saturating_neg(), signal)
     }
@@ -902,7 +991,7 @@ impl Driver {
         match self.open_with(tag, 0, job, held) {
             Ok(id) => {
                 if let Some(slot) = self.children.slot(index) {
-                    (slot.exit, slot.tree, slot.end) = (Some(exit), options.tree, options.end);
+                    (slot.exit, slot.tree, slot.end) = (Some(exit), options.tree != Tree::Alone, options.end);
                 }
                 // At most one entry for each operation, so the capacity of the list holds it.
                 self.jobs.push(id);
@@ -918,68 +1007,129 @@ impl Driver {
     }
 
     /// Takes `child`, which the caller started, for example suspended or with its own launcher,
-    /// with the end policy `end`. The driver takes its piped standard streams as pipe ends, and
-    /// clears `O_NONBLOCK` of each one. A child that the caller adopts leads no process tree for
-    /// the driver.
+    /// with `options`. The driver takes its piped standard streams as pipe ends, and clears
+    /// `O_NONBLOCK` of each one. Its tree is [`Tree::Alone`], or [`Tree::Made`] when the hook of
+    /// the caller made the child lead a group.
     ///
     /// # Errors
     ///
     /// A refusal, with `child`, that gives [`Reason::Children`] when each child slot is in use,
     /// [`Reason::Exited`] when the child ended and its status is in `child` (call its `wait`),
+    /// [`Reason::NoGroup`] for [`Tree::Made`] and a child that does not lead its group,
     /// [`Reason::Resources`] when the driver has no resource slot for a pipe end,
-    /// [`Reason::Unsupported`] when the kernel gives no process descriptor, or
-    /// [`Reason::Operations`] or [`Reason::Queue`] when the driver has no room for the operation.
+    /// [`Reason::Unsupported`] for [`Tree::New`] or when the kernel gives no process descriptor,
+    /// or [`Reason::Operations`] or [`Reason::Queue`] when the driver has no room for the operation.
     pub fn adopt_child(
         &mut self,
-        mut child: std::process::Child,
-        end: End,
+        child: std::process::Child,
+        options: ChildOptions,
     ) -> Result<Child, Refused<std::process::Child>> {
-        let refuse = |reason, value| Err(Refused { reason, value });
-        let Some(index) = self.children.free() else {
-            return refuse(Reason::Children, child);
-        };
-        if !self.children.descriptors() {
-            return refuse(Reason::Unsupported, child);
-        }
         let streams = [child.stdin.is_some(), child.stdout.is_some(), child.stderr.is_some()]
             .into_iter()
             .map(u32::from)
             .sum();
+        self.adopt_into_slot(child, streams, options, |mut child| {
+            // The standard library keeps the status that its own wait took. Such a child is
+            // reaped, and its process ID can name another process now, so the driver opens no
+            // handle for it. A child that is not reaped keeps its process ID, so the handle names
+            // it.
+            let opened = match child.try_wait() {
+                Ok(None) => grouped(options.tree, child.id())
+                    .and_then(|()| unsafe_call::open(child.id()).map_err(|_| Reason::Unsupported)),
+                Ok(Some(_)) | Err(_) => Err(Reason::Exited),
+            };
+            match opened {
+                Ok(process) => Ok(Spawned {
+                    process,
+                    pid: child.id(),
+                    stdin: child.stdin.take().map(OwnedFd::from),
+                    stdout: child.stdout.take().map(OwnedFd::from),
+                    stderr: child.stderr.take().map(OwnedFd::from),
+                }),
+                Err(reason) => Err((reason, child)),
+            }
+        })
+    }
+
+    /// Takes the child of the process descriptor `process` (pidfd), with `options`: a child of
+    /// this process that the caller started with a spawn path of its own, such as `clone3` with
+    /// `CLONE_PIDFD` into a control group. The caller keeps its control group and its hook, and
+    /// the driver reaps the child, reports its exit, and signals it through `process`. The child has
+    /// no piped standard streams for the driver: adopt each pipe end with
+    /// [`Driver::adopt_reader`] or [`Driver::adopt_writer`].
+    ///
+    /// The driver reads the process ID of the child from the descriptor, in its
+    /// `/proc/self/fdinfo` file, and a look that reaps nothing (`waitid` with `WNOWAIT`) checks that
+    /// the descriptor names an unreaped child of this process. A child that ended and that nothing
+    /// reaped is such a child: its wait gives the status at once.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `process`, that gives [`Reason::NotChild`] when the descriptor names no
+    /// unreaped child of this process, [`Reason::NoGroup`] for [`Tree::Made`] and a child that does
+    /// not lead its group, [`Reason::Unsupported`] for [`Tree::New`], when the kernel gives no
+    /// process descriptor, or with no `/proc`, [`Reason::Children`] when each child slot is in use,
+    /// or [`Reason::Operations`] or [`Reason::Queue`] when the driver has no room for the operation.
+    #[cfg(target_os = "linux")]
+    pub fn adopt_pidfd(&mut self, process: OwnedFd, options: ChildOptions) -> Result<Child, Refused<OwnedFd>> {
+        self.adopt_into_slot(process, 0, options, |process| {
+            // A descriptor of no unreaped child of this process gives `ECHILD`, and one that is no
+            // process descriptor gives `EINVAL`.
+            let pid = if unsafe_call::held(&process) {
+                pid_of(&process)
+            } else {
+                Err(Reason::NotChild)
+            };
+            match pid.and_then(|pid| grouped(options.tree, pid).map(|()| pid)) {
+                Ok(pid) => Ok(Spawned {
+                    process,
+                    pid,
+                    stdin: None,
+                    stdout: None,
+                    stderr: None,
+                }),
+                Err(reason) => Err((reason, process)),
+            }
+        })
+    }
+
+    /// Takes the child that `take` gives from `value`, with `streams` piped standard streams, into
+    /// a free child slot, with `options`. A refusal of `take` gives `value` back with its reason.
+    fn adopt_into_slot<T>(
+        &mut self,
+        value: T,
+        streams: u32,
+        options: ChildOptions,
+        take: impl FnOnce(T) -> Result<Spawned, (Reason, T)>,
+    ) -> Result<Child, Refused<T>> {
+        let refuse = |reason, value| Err(Refused { reason, value });
+        let Some(index) = self.children.free() else {
+            return refuse(Reason::Children, value);
+        };
+        if !self.children.descriptors() {
+            return refuse(Reason::Unsupported, value);
+        }
         if !self.resources.reserve(streams) {
-            return refuse(Reason::Resources, child);
+            return refuse(Reason::Resources, value);
         }
         let exit = match self.open_exit(index, 1) {
             Ok(exit) => exit,
             Err(reason) => {
                 self.resources.unreserve(streams);
-                return refuse(reason, child);
+                return refuse(reason, value);
             }
         };
-        // The standard library keeps the status that its own wait took. Such a child is reaped,
-        // and its process ID can name another process now, so the driver opens no handle for it.
-        // A child that is not reaped keeps its process ID, so the handle names it.
-        let process = match child.try_wait() {
-            Ok(None) => unsafe_call::open(child.id()).map_err(|_| Reason::Unsupported),
-            Ok(Some(_)) | Err(_) => Err(Reason::Exited),
-        };
-        let process = match process {
-            Ok(process) => process,
-            Err(reason) => {
+        let spawned = match take(value) {
+            Ok(spawned) => spawned,
+            Err((reason, value)) => {
                 self.end_exit(exit);
                 self.resources.unreserve(streams);
-                return refuse(reason, child);
+                return refuse(reason, value);
             }
         };
         if let Some(slot) = self.children.slot(index) {
-            (slot.exit, slot.tree, slot.end) = (Some(exit), false, end);
+            (slot.exit, slot.tree, slot.end) = (Some(exit), options.tree != Tree::Alone, options.end);
         }
-        let spawned = Spawned {
-            process,
-            pid: child.id(),
-            stdin: child.stdin.take().map(OwnedFd::from),
-            stdout: child.stdout.take().map(OwnedFd::from),
-            stderr: child.stderr.take().map(OwnedFd::from),
-        };
         Ok(self.register(index, exit, spawned, streams))
     }
 
@@ -1006,8 +1156,8 @@ impl Driver {
         self.children.signal(child.id, SIGKILL, false)
     }
 
-    /// Sends `signal` to each process of the tree of `child` ([`ChildOptions::tree`]): its process
-    /// group. The driver signals the group only while it holds the child unreaped, so the group
+    /// Sends `signal` to each process of the tree of `child` ([`Tree`]): its process group. The
+    /// driver signals the group only while it holds the child unreaped, so the group
     /// ID cannot name another group.
     ///
     /// # Errors

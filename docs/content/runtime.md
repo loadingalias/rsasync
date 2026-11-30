@@ -482,7 +482,7 @@ one line for each outcome, and it ends with a shutdown that has no live debt. Th
   needs `sh`, `tee`, `sleep`, and `kill` on the host. The steps are:
   1. Register a stream of `SIGINT` with `Escalation::At(2)`, so a second interrupt ends a stuck
      process.
-  2. Spawn each child with `ChildOptions::new().tree(true).end(End::Kill)`. The child leads its own
+  2. Spawn each child with `ChildOptions::new().tree(Tree::New).end(End::Kill)`. The child leads its own
      process group, so a Ctrl-C at the terminal reaches only the supervisor.
   3. Write 256 KiB to each child while both of its outputs drain, in one join. That is 4 times the
      capacity of a Linux pipe, so there a write before the reads would wait forever.
