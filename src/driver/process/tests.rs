@@ -23,8 +23,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
-#[cfg(target_os = "linux")]
-use super::super::PipeWriter;
 use super::super::suite::{self, Backend};
 #[cfg(target_os = "linux")]
 use super::super::tests::driver;
@@ -850,7 +848,8 @@ fn drive_all<T>(driver: &RefCell<Driver>, tasks: &mut [Task<'_, T>]) -> Vec<T> {
 
 /// 256 children each hold a waiting receive on their output and on their error for 1 s, and no
 /// kernel worker thread waits for them: the `iou-wrk` threads of the process are no more than
-/// with no child. Each output then arrives complete and in order.
+/// with no child. Each output then arrives complete and in order. The children share one input
+/// pipe, so the test holds 3 descriptors for each child, below the usual limit of 1024.
 #[cfg(target_os = "linux")]
 pub(in crate::driver) fn waiting_receives_of_256_children_hold_no_kernel_worker_and_each_output_arrives_in_order(
     backend: Backend,
@@ -864,24 +863,20 @@ pub(in crate::driver) fn waiting_receives_of_256_children_hold_no_kernel_worker_
     let (driver, _service) = with_service(config, 4, backend);
     let driver = RefCell::new(driver);
     let before = kernel_workers();
+    let (input, start) = std::io::pipe().expect("the test host makes a pipe");
     let mut children: Vec<Child> = (0..CHILDREN)
         .map(|_| {
             let mut command = sh("read line; seq 1 5000; seq 5001 10000 >&2");
-            command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            let input = input.try_clone().expect("the test host clones the read end");
+            command.stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
             spawn(&mut driver.borrow_mut(), command, ChildOptions::new())
         })
         .collect();
+    drop(input);
     let mut outputs: Vec<PipeReader> = children
         .iter_mut()
         .flat_map(|child| [child.stdout.take(), child.stderr.take()])
         .map(|end| end.expect("the command pipes its outputs"))
-        .collect();
-    let inputs: Vec<PipeWriter> = children
-        .iter_mut()
-        .map(|child| child.stdin.take().expect("the command pipes its input"))
         .collect();
     let mut receives: Vec<Task<'_, Vec<u8>>> = outputs
         .iter_mut()
@@ -901,20 +896,8 @@ pub(in crate::driver) fn waiting_receives_of_256_children_hold_no_kernel_worker_
         "{during} kernel worker threads, and {before} with no child"
     );
 
-    let mut closes: Vec<Task<'_, ()>> = inputs
-        .into_iter()
-        .map(|writer| {
-            let driver = &driver;
-            alloc::boxed::Box::pin(async move {
-                let close = driver
-                    .borrow_mut()
-                    .close_writer(writer)
-                    .expect("the test driver has room");
-                close.await.expect("the driver runs");
-            }) as Task<'_, ()>
-        })
-        .collect();
-    drive_all(&driver, &mut closes);
+    // The end of the input ends the wait of each child.
+    drop(start);
     let received = drive_all(&driver, &mut receives);
     let numbers = |range: core::ops::RangeInclusive<u32>| range.map(|number| format!("{number}\n")).collect::<String>();
     let expected = [numbers(1..=5000), numbers(5001..=10000)];

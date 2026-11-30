@@ -2829,13 +2829,15 @@ impl Driver {
 
     /// Pushes the next entry of each pipe operation that the harvest found: the call after the end
     /// of its poll, or the poll again after a call that found the pipe not ready. An operation with
-    /// a cancel request ends with `ECANCELED`, because its cancel found no entry in the kernel. A
-    /// step that finds no room in the queue waits for the next turn, and then gives `true`.
+    /// a cancel request ends with `ECANCELED`, because its cancel found no entry in the kernel.
+    /// Gives `true` when work remains for the next turn: an entry that it pushed, which the next
+    /// turn submits, or a step that found no room in the queue.
     #[cfg(target_os = "linux")]
     #[expect(unsafe_code, reason = "a call names the memory of the resources of its operation")]
     fn step_pipes(&mut self) -> bool {
         let group = self.selected.as_ref().map_or(0, |selected| selected.ring.group());
         let slot_len = self.selected.as_ref().map_or(0, |selected| selected.len as usize);
+        let mut pushed = false;
         // Each step takes an entry out of the list, or returns.
         while let Some(&(id, step)) = self.stepping.last() {
             let tag = self.table.resources(id).copied().filter(|_| self.table.runs(id));
@@ -2874,10 +2876,11 @@ impl Driver {
             // which the home keeps in their slot until its terminal event, and the descriptor of
             // its resource, which stays open until its close, after each of its operations ends. A
             // poll names no memory. The queue has room.
-            let pushed = unsafe { self.queue.push(&sqe, None) }.is_ok();
-            assert!(pushed, "the queue has room for the entry");
+            let accepted = unsafe { self.queue.push(&sqe, None) }.is_ok();
+            assert!(accepted, "the queue has room for the entry");
+            pushed = true;
         }
-        false
+        pushed
     }
 
     /// Ends the operation `id` at the home with `result`, with no kernel event, as its terminal
@@ -3139,41 +3142,19 @@ impl Driver {
         let following = &mut self.following;
         #[cfg(target_os = "linux")]
         let stepping = &mut self.stepping;
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(unused_mut, reason = "only a pipe step of Linux changes it")
-        )]
-        for mut cqe in native.iter_mut().flatten().chain(kept.iter_mut().flatten()) {
+        // Under controlled delivery, the pipe steps ran when the control took the completions.
+        #[cfg(target_os = "linux")]
+        let native_steps = kept.is_none();
+        for cqe in native.iter_mut().flatten().chain(kept.iter_mut().flatten()) {
             completed += 1;
-            // A pipe operation on a ring that waits for readiness first: the end of its poll starts
-            // its call after the harvest, and a call that found the pipe not ready polls again. The
-            // table sees only the end of the call, as the end of the operation.
             #[cfg(target_os = "linux")]
-            if resources.pipes_poll {
-                if let Some(id) = OpId::from_call_user_data(cqe.user_data) {
-                    cqe.user_data = id.user_data();
-                    if cqe.res == -tcp::EAGAIN && table.runs(id) {
-                        // At most one entry for each operation, so the capacity of the list holds it.
-                        stepping.push((id, Step::Poll));
-                        continue;
-                    }
-                } else if cqe.res >= 0
-                    && let Some(id) = OpId::from_user_data(cqe.user_data)
-                    && table.runs(id)
-                    && let Some(Tag {
-                        kind: Kind::Recv | Kind::Selected | Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Queued,
-                        resource: Some(resource),
-                        ..
-                    }) = table.resources(id).copied()
-                    && resources
-                        .get(resource)
-                        .is_some_and(|owned| owned.medium == Medium::Pipe)
-                {
-                    // As above.
-                    stepping.push((id, Step::Call));
-                    continue;
-                }
-            }
+            let Some(cqe) = (if native_steps {
+                pipe_step(cqe, table, resources, stepping)
+            } else {
+                Some(cqe)
+            }) else {
+                continue;
+            };
             let mut event = cqe.event();
             if cqe.res == -tcp::ENOBUFS
                 && let Some(selected) = selected.as_mut()
@@ -3410,12 +3391,66 @@ impl Driver {
             }
         }
         if let Some(control) = &mut self.control {
+            #[cfg(target_os = "linux")]
+            {
+                let (table, resources, stepping) = (&self.table, &mut self.resources, &mut self.stepping);
+                control.take(
+                    self.queue
+                        .completions()
+                        .filter_map(|cqe| pipe_step(cqe, table, resources, stepping)),
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
             control.take(self.queue.completions());
         }
         #[cfg(unix)]
         self.poll_again();
         completed
     }
+}
+
+/// The step of a pipe operation on a ring that waits for readiness first
+/// ([`tcp::Path::PipeAfterPoll`]): the end of its poll starts its call after the harvest
+/// (`Driver::step_pipes`), and a call that found the pipe not ready polls again. Gives `cqe` as the
+/// end of its operation, with the user data of the operation, or `None` for a step. It runs where
+/// the driver takes a completion from the backend, so a hold of the control and the table see only
+/// the end of the call.
+#[cfg(target_os = "linux")]
+fn pipe_step(
+    mut cqe: Cqe,
+    table: &Table<Tag>,
+    resources: &mut Resources,
+    stepping: &mut Vec<(OpId, Step)>,
+) -> Option<Cqe> {
+    if !resources.pipes_poll {
+        return Some(cqe);
+    }
+    if let Some(id) = OpId::from_call_user_data(cqe.user_data) {
+        cqe.user_data = id.user_data();
+        if cqe.res == -tcp::EAGAIN && table.runs(id) {
+            // At most one entry for each operation, so the capacity of the list holds it.
+            stepping.push((id, Step::Poll));
+            return None;
+        }
+        return Some(cqe);
+    }
+    if cqe.res >= 0
+        && let Some(id) = OpId::from_user_data(cqe.user_data)
+        && table.runs(id)
+        && let Some(Tag {
+            kind: Kind::Recv | Kind::Selected | Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Queued,
+            resource: Some(resource),
+            ..
+        }) = table.resources(id).copied()
+        && resources
+            .get(resource)
+            .is_some_and(|owned| owned.medium == Medium::Pipe)
+    {
+        // As above.
+        stepping.push((id, Step::Call));
+        return None;
+    }
+    Some(cqe)
 }
 
 /// The error of an operation that a cancel ended: `ECANCELED` (`include/uapi/asm-generic/errno.h`)

@@ -285,12 +285,16 @@ pub(super) fn posted(driver: &mut Driver, id: OperationId) -> io::Result<u32> {
     result
 }
 
-/// Turns the driver until a turn gives a completion to its operation.
+/// Turns the driver until its turns gave a completion and no work remains, so the operation got
+/// its completion: on a ring that polls a pipe first, the call of a pipe operation completes in a
+/// turn after its poll.
 fn drive_until_completed(driver: &mut Driver) {
     let bound = Bound::new();
+    let mut completed = false;
     loop {
         let turn = driver.turn().expect("a turn of the test driver works");
-        if turn.completed() > 0 {
+        completed |= turn.completed() > 0;
+        if completed && !turn.more() {
             return;
         }
         if !turn.more() {
@@ -474,7 +478,10 @@ fn a_completion_during_a_wait_adds_no_other_completion() {
             break;
         }
     }
-    assert_eq!(completed, 1);
+    // The completions of the receive: its poll and its read where the ring polls a pipe first.
+    let report = driver.report();
+    let polls = report.backend() == super::Backend::IoUring && report.route(Call::PipeData) == Route::Poll;
+    assert_eq!(completed, 1 + u32::from(polls));
     assert_matches!(block_on(future), Ok((Ok(1), _)));
 }
 
