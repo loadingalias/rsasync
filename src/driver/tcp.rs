@@ -2872,10 +2872,11 @@ impl Driver {
         } = self;
         #[cfg(target_os = "windows")]
         let ring = resources.registrar.ring;
+        let polls = resources.waits_for_pipes();
         let Some(owned) = resources.get(resource) else {
             return Err((value, held));
         };
-        let (Some(fd), pipe, place) = (owned.number(), owned.medium == Medium::Pipe, owned.place(resource)) else {
+        let (Some(fd), path, place) = (owned.number(), Path::of(owned.medium, polls), owned.place(resource)) else {
             return Err((value, held));
         };
         // The entry waits on the readiness of the resource, or names the facts of its packet.
@@ -2922,7 +2923,7 @@ impl Driver {
         let group = selected.as_ref().map_or(0, |selected| selected.ring.group());
         let slot_len = selected.as_ref().map_or(0, |selected| selected.len as usize);
         slot.start(id, held(value), |held| {
-            let sqe = submission(held, kind, fd, pipe, group, slot_len).with_user_data(id.user_data());
+            let sqe = submission(held, kind, fd, path, group, slot_len).with_user_data(id.user_data());
             let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));
             // SAFETY: the entry names the loan, the lease, the regions, the message, or the peer
             // address in the resources of `id`, which the home keeps in their slot until its
@@ -3319,13 +3320,15 @@ impl Driver {
     /// submits it. Gives `false`, and changes nothing, when it needs a submission and the queue has
     /// no room.
     pub(super) fn start(&mut self, id: OpId, resource: Resource, kind: Kind) -> bool {
+        let polls = self.resources.waits_for_pipes();
         let Some((owned, shelf)) = self.resources.with_shelf(resource) else {
             return true;
         };
         let Some(fd) = owned.number() else {
             return true;
         };
-        let (pipe, place) = (owned.medium == Medium::Pipe, owned.place(resource));
+        let (path, place) = (Path::of(owned.medium, polls), owned.place(resource));
+        let pipe = path != Path::Socket;
         let Some(slot) = self.shared.entries.get(id.index() as usize) else {
             return true;
         };
@@ -3424,7 +3427,7 @@ impl Driver {
         #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
         unsafe {
             self.push(id, |held| {
-                let sqe = submission(held, kind, fd, pipe, group, slot_len);
+                let sqe = submission(held, kind, fd, path, group, slot_len);
                 place.map_or(sqe, |place| sqe.fixed_file(fd, place))
             });
         }
@@ -3606,13 +3609,14 @@ impl Driver {
     /// operation that runs. An operation that a cancel reached meanwhile ends now, with the bytes
     /// that went. Gives `false`, and keeps the resource pending, when the queue has no room.
     fn resend(&mut self, resource: Resource) -> bool {
+        let polls = self.resources.waits_for_pipes();
         let Some(owned) = self.resources.get(resource) else {
             return true;
         };
         if !core::mem::take(&mut owned.directions.again) {
             return true;
         }
-        let (Some(fd), pipe, place) = (owned.number(), owned.medium == Medium::Pipe, owned.place(resource)) else {
+        let (Some(fd), path, place) = (owned.number(), Path::of(owned.medium, polls), owned.place(resource)) else {
             return true;
         };
         #[cfg(all(feature = "local", unix))]
@@ -3683,7 +3687,7 @@ impl Driver {
             #[expect(unsafe_code, reason = "the kernel reads the bytes of the lease")]
             unsafe {
                 self.push(id, |held| {
-                    let sqe = submission(held, Kind::SendAll, fd, pipe, group, slot_len);
+                    let sqe = submission(held, Kind::SendAll, fd, path, group, slot_len);
                     place.map_or(sqe, |place| sqe.fixed_file(fd, place))
                 });
             }
@@ -3910,7 +3914,46 @@ impl Driver {
 /// `pipe` selects the calls of a pipe end, and a selecting receive takes a buffer of `slot_len`
 /// bytes from the buffer group `group`. A batch submits in `start_batch`, and each other kind
 /// always has its resources, so the last arm gives no entry that the kernel runs.
-pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, pipe: bool, group: u16, slot_len: usize) -> Sqe {
+/// How the entries of an operation reach its descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Path {
+    /// A socket: receives and sends.
+    Socket,
+    /// A pipe end: reads and writes.
+    Pipe,
+    /// A pipe end on a ring that reads a pipe that blocks only on a kernel worker thread: a poll
+    /// for the direction of the operation, and then its read or write, which ends at once on the
+    /// descriptor with `O_NONBLOCK` (`Driver::step_pipes`).
+    #[cfg(target_os = "linux")]
+    PipeAfterPoll,
+}
+
+impl Path {
+    /// The path of a resource of `medium`, on a driver whose ring waits for the readiness of a
+    /// pipe first when `polls` holds.
+    pub(super) fn of(medium: Medium, polls: bool) -> Self {
+        match medium {
+            Medium::Pipe if polls => cfg_select! {
+                target_os = "linux" => Self::PipeAfterPoll,
+                _ => Self::Pipe,
+            },
+            Medium::Pipe => Self::Pipe,
+            _ => Self::Socket,
+        }
+    }
+}
+
+/// The first entry of the operation `kind` with the resources `held` on `fd`: its call, or for
+/// [`Path::PipeAfterPoll`], the poll for its direction.
+pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group: u16, slot_len: usize) -> Sqe {
+    let pipe = match path {
+        Path::Socket => false,
+        Path::Pipe => true,
+        #[cfg(target_os = "linux")]
+        Path::PipeAfterPoll if kind.writes() => return Sqe::poll_writable(fd),
+        #[cfg(target_os = "linux")]
+        Path::PipeAfterPoll => return Sqe::poll_readable(fd),
+    };
     match (kind, &mut held.payload, held.loan.as_mut()) {
         (Kind::Recv, _, Some(loan)) => {
             let (buffer, len) = (loan.as_mut_ptr(), u32::try_from(loan.capacity()).unwrap_or(u32::MAX));

@@ -59,10 +59,14 @@ pub enum Feature {
     RinglessMessages,
     /// `IORING_OP_RECV_ZC`: zero-copy receive (Linux 6.15).
     ZeroCopyReceive,
+    /// A pipe that ends a read at once with no data (`FMODE_NOWAIT`, which a read with
+    /// `RWF_NOWAIT` shows): the ring waits on a pipe with a poll of its own, and no kernel worker
+    /// thread reads it. Linux 6.1 has none.
+    PipeNowait,
 }
 
 /// Each feature, in the order of the bits of [`Features`].
-const ALL: [Feature; 8] = [
+const ALL: [Feature; 9] = [
     Feature::ChildWait,
     Feature::Truncate,
     Feature::Bundles,
@@ -71,17 +75,18 @@ const ALL: [Feature; 8] = [
     Feature::IncrementalBufferRings,
     Feature::RinglessMessages,
     Feature::ZeroCopyReceive,
+    Feature::PipeNowait,
 ];
 
 impl Feature {
-    const fn bit(self) -> u8 {
-        1 << self as u8
+    const fn bit(self) -> u16 {
+        1 << self as u16
     }
 }
 
 /// A set of [`Feature`] values.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub struct Features(u8);
+pub struct Features(u16);
 
 impl Features {
     /// The set with no feature.
@@ -136,6 +141,7 @@ impl Features {
             probed.incremental_buffer_rings,
             probed.ringless_messages,
             probed.zero_copy_receive,
+            probed.pipe_nowait,
         ];
         ALL.into_iter()
             .zip(found)
@@ -156,6 +162,10 @@ pub enum Call {
     SetFileLen,
     /// The exit of a `Child`, on Linux and macOS: the reap of the child and its status.
     WaitChild,
+    /// The receives and sends of a pipe end ([`Driver::adopt_reader`](super::Driver::adopt_reader)
+    /// and [`Driver::adopt_writer`](super::Driver::adopt_writer)), and of the piped standard streams
+    /// of a child. On no route does a receive or a send that waits hold a thread.
+    PipeData,
     /// The operations on the bytes of a file: the positional and vectored reads and writes.
     FileData,
     /// [`Driver::punch_hole`](super::Driver::punch_hole): a hole punch in a file.
@@ -182,9 +192,11 @@ pub enum Route {
     /// gives. With no service, the call refuses with
     /// [`Reason::Blocking`](super::Reason::Blocking).
     BlockingService,
-    /// A poll of a descriptor on the ring or the poller, then one nonblocking system call on the
-    /// thread of the driver when the descriptor is readable. On kqueue, the poll of the exit of a
-    /// child is the exit event of its process (`EVFILT_PROC`).
+    /// A poll of a descriptor on the ring or the poller, then one nonblocking call when the
+    /// descriptor is ready: a system call on the thread of the driver, or on io_uring, an entry of
+    /// the ring on a descriptor with `O_NONBLOCK`, which the kernel runs at once in the entry of
+    /// that thread. On kqueue, the poll of the exit of a child is the exit event of its process
+    /// (`EVFILT_PROC`).
     Poll,
     /// Overlapped calls on the completion port, on Windows: the packet of each call, or its return,
     /// ends it.
@@ -216,11 +228,12 @@ pub enum Durability {
 }
 
 /// Each call, in the order of the report.
-const CALLS: [Call; 9] = [
+const CALLS: [Call; 10] = [
     Call::Bind,
     Call::BindUdp,
     Call::SetFileLen,
     Call::WaitChild,
+    Call::PipeData,
     Call::FileData,
     Call::PunchHole,
     Call::SyncFile,
@@ -371,18 +384,20 @@ impl Report {
             Call::BindUdp => self.probed.contains(Feature::Bind),
             Call::SetFileLen => self.probed.contains(Feature::Truncate),
             Call::WaitChild => self.probed.contains(Feature::ChildWait),
+            Call::PipeData => self.probed.contains(Feature::PipeNowait),
             Call::FileData | Call::SyncFile => uring || matches!(self.backend, Backend::IoRing),
             Call::PunchHole | Call::SyncDirectory | Call::File => uring,
         };
         match (ring, call) {
             (true, _) => Route::Ring,
             (false, Call::FileData | Call::PunchHole) if matches!(self.backend, Backend::Iocp) => Route::Port,
+            (false, Call::PipeData) if matches!(self.backend, Backend::Iocp | Backend::IoRing) => Route::Port,
             (false, Call::Bind | Call::BindUdp) => Route::SystemCall,
             (
                 false,
                 Call::SetFileLen | Call::FileData | Call::PunchHole | Call::SyncFile | Call::SyncDirectory | Call::File,
             ) => Route::BlockingService,
-            (false, Call::WaitChild) => Route::Poll,
+            (false, Call::WaitChild | Call::PipeData) => Route::Poll,
         }
     }
 

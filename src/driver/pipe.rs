@@ -107,9 +107,14 @@ impl AsMut<WriteHalf> for PipeWriter {
 
 impl Driver {
     /// Takes `fd`, the read end of a pipe or a FIFO, for example the standard output of a child.
-    /// On io_uring, the driver clears `O_NONBLOCK` of its open file description, because a
-    /// nonblocking read ends at once with no data instead of waiting. On epoll and kqueue, the
-    /// driver sets it, because its reads run when the poller reports the descriptor readable.
+    /// On io_uring with [`Route::Ring`] for [`Call::PipeData`], the driver clears `O_NONBLOCK` of
+    /// its open file description, because a nonblocking read ends at once with no data instead of
+    /// waiting. With [`Route::Poll`], on epoll, and on kqueue, the driver sets it, because each read
+    /// runs when a poll reports the descriptor readable. Thus no waiting read holds a thread.
+    ///
+    /// [`Route::Ring`]: super::Route::Ring
+    /// [`Route::Poll`]: super::Route::Poll
+    /// [`Call::PipeData`]: super::Call::PipeData
     ///
     /// # Errors
     ///
@@ -123,9 +128,14 @@ impl Driver {
     }
 
     /// Takes `fd`, the write end of a pipe or a FIFO, for example the standard input of a child.
-    /// On io_uring, the driver clears `O_NONBLOCK` of its open file description, because a
-    /// nonblocking write to a full pipe ends at once instead of waiting. On epoll and kqueue, the
-    /// driver sets it, because its writes run when the poller reports the descriptor writable.
+    /// On io_uring with [`Route::Ring`] for [`Call::PipeData`], the driver clears `O_NONBLOCK` of
+    /// its open file description, because a nonblocking write to a full pipe ends at once instead
+    /// of waiting. With [`Route::Poll`], on epoll, and on kqueue, the driver sets it, because each
+    /// write runs when a poll reports the descriptor writable. Thus no waiting write holds a thread.
+    ///
+    /// [`Route::Ring`]: super::Route::Ring
+    /// [`Route::Poll`]: super::Route::Poll
+    /// [`Call::PipeData`]: super::Call::PipeData
     ///
     /// # Errors
     ///

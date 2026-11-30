@@ -35,6 +35,8 @@ println!("{report:#?}");
 
 The features are `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bundles` (6.10), `Bind` and `Listen`
 (6.11), `IncrementalBufferRings` (6.12), `RinglessMessages` (6.13), and `ZeroCopyReceive` (6.15).
+`PipeNowait` is no operation of the ring: a read of an empty pipe with `RWF_NOWAIT` ends with
+`EAGAIN`, so the ring waits on a pipe with a poll of its own. Linux 6.1 refuses the flag.
 
 ## Routes
 
@@ -44,6 +46,7 @@ The features are `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bundles` (6.10), `B
 | `Call::BindUdp` (`Driver::bind_udp`) | `Bind` | `Route::SystemCall` |
 | `Call::SetFileLen` (`Driver::set_file_len`) | `Truncate` | `Route::BlockingService`: the call is a job of the service of `Driver::use_blocking`. With no service, it refuses with `Reason::Blocking` |
 | `Call::WaitChild` (the exit of a `Child`, see [child processes](processes.md)) | `ChildWait` | `Route::Poll`: the ring or epoll polls the process descriptor of the child, and kqueue waits for the exit event of its process. Then the driver takes the status with one nonblocking `waitid` |
+| `Call::PipeData` (the receives and sends of a pipe end, see [pipes](pipes.md#backends)) | `PipeNowait` | `Route::Poll`: on io_uring, a poll entry of the ring, then the read or write entry on the end with `O_NONBLOCK`, which the kernel runs at once. On epoll and kqueue, one nonblocking call when the end is ready. `Route::Port` on IOCP. On no route does a waiting receive or send hold a thread |
 | `Call::FileData` (the positional and vectored reads and writes of a file, see [files](files.md)) | The io_uring and IoRing backends | `Route::Port` on IOCP: overlapped calls on the completion port. `Route::BlockingService` on epoll and kqueue |
 | `Call::PunchHole` (`Driver::punch_hole`) | The io_uring backend | `Route::Port` on IOCP. `Route::BlockingService` on epoll, kqueue, and IoRing, whose ring has no hole punch |
 | `Call::SyncFile` (`Driver::sync`) | The io_uring and IoRing backends | `Route::BlockingService` on epoll, kqueue, and IOCP |
@@ -51,7 +54,7 @@ The features are `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bundles` (6.10), `B
 | `Call::File` (each other file and directory operation: open, length, preallocation, rename, and unlink, and on Windows the NVMe report) | The io_uring backend | `Route::BlockingService`, on epoll, kqueue, IOCP, and IoRing |
 
 On epoll, kqueue, IOCP, and IoRing, no feature is probed. So `Call::Bind`, `Call::BindUdp`,
-`Call::SetFileLen`, and `Call::WaitChild` take the route of the last column there.
+`Call::SetFileLen`, `Call::WaitChild`, and `Call::PipeData` take the route of the last column there.
 
 The identity of the peer of an IPC stream (`Driver::ipc_peer`) has one rule that only Windows
 has: Windows gives the user of a named pipe client only after its security context exists. A
@@ -161,6 +164,8 @@ Report {
 
 `WaitChild` has no Windows form yet: no child process runs on Windows.
 
-These reports come from earlier revisions. A report of this revision also prints `durability` after
+These reports come from earlier revisions. A report of this revision also lists `PipeData`, after
+`WaitChild`: `Poll` on Linux 6.1, and `Ring` on Linux 7.0, whose probes also find `PipeNowait`.
+It also prints `durability` after
 `routes`, for example `durability: Fsync` on Linux, and the `files` and `receives` of the driver. On
 Windows, `SyncDirectory` is `BlockingService` in this revision.

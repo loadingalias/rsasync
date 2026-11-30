@@ -1128,6 +1128,11 @@ struct Resources {
     /// The descriptor of the ring whose file table has a place for each slot ([`Files::Registered`]).
     #[cfg(target_os = "linux")]
     files: Option<std::os::fd::RawFd>,
+    /// The ring reads a pipe that blocks only on a kernel worker thread, so each pipe end has
+    /// `O_NONBLOCK`, and each of its operations waits for readiness in the ring first
+    /// ([`Route::Poll`] of [`Call::PipeData`]).
+    #[cfg(target_os = "linux")]
+    pipes_poll: bool,
     /// The free slots that spawns keep for the pipe ends of their children.
     reserved: u32,
     /// The registrations in the poller, on the epoll and kqueue backends, or the associations with
@@ -1169,6 +1174,8 @@ impl Resources {
             file_operations: 0,
             #[cfg(target_os = "linux")]
             files: None,
+            #[cfg(target_os = "linux")]
+            pipes_poll: false,
             reserved: 0,
             registrar,
             fail_registration: false,
@@ -1176,6 +1183,14 @@ impl Resources {
             in_flight: 0,
             recancel: false,
         })
+    }
+
+    /// Whether each pipe operation waits for readiness in the ring first ([`tcp::Path::PipeAfterPoll`]).
+    const fn waits_for_pipes(&self) -> bool {
+        cfg_select! {
+            target_os = "linux" => self.pipes_poll,
+            _ => false,
+        }
     }
 
     /// Whether the backend registers each socket and pipe: the poller and the port do, and a ring
@@ -1262,6 +1277,12 @@ impl Resources {
             if mem::take(&mut self.fail_registration) || registrar.add(fd.as_fd(), token).is_err() {
                 return Err((Reason::Register, fd));
             }
+        }
+        // On a ring that waits for the readiness of a pipe, the call after the wait must end at
+        // once, so the pipe end gets `O_NONBLOCK`, as on a poller.
+        #[cfg(target_os = "linux")]
+        if self.pipes_poll && medium == Medium::Pipe && !pipe::set_nonblocking(fd.as_fd(), true) {
+            return Err((Reason::Unsupported, fd));
         }
         #[cfg(target_os = "windows")]
         {
@@ -1498,6 +1519,16 @@ enum Half {
 /// most file operations end before this time. A longer one costs one more entry for each 250 µs.
 #[cfg(target_os = "linux")]
 const FILE_WAIT: core::time::Duration = core::time::Duration::from_micros(250);
+
+/// The next entry of a pipe operation on a ring that waits for the readiness of a pipe first.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The poll again: the call found the pipe not ready (`EAGAIN`).
+    Poll,
+    /// The call: the poll ended, and the pipe is ready.
+    Call,
+}
 
 /// The user data of the poll of the timer of the children whose poll found no status, on the
 /// ring or on epoll.
@@ -1805,6 +1836,11 @@ pub struct Driver {
     /// operation.
     #[cfg(all(feature = "movable", unix))]
     following: Vec<OpId>,
+    /// The pipe operations whose next entry the home pushes after the harvest, on a ring that waits
+    /// for the readiness of a pipe first ([`tcp::Path::PipeAfterPoll`]). At most one entry for each
+    /// operation.
+    #[cfg(target_os = "linux")]
+    stepping: Vec<(OpId, Step)>,
     /// The consumers of the home operations: the operations of local types.
     #[cfg(all(feature = "local", unix))]
     consumers: home::Consumers,
@@ -2095,6 +2131,7 @@ impl Driver {
             resources.files = Some(ring.fd());
             files = Files::Registered;
         }
+        resources.pipes_poll = matches!(queue, Queue::Ring(_)) && !probed.contains(Feature::PipeNowait);
         // Only a ring has a multishot receive.
         let receives = match &queue {
             Queue::Ring(_) => config.receives,
@@ -2138,6 +2175,7 @@ impl Driver {
             wakes,
             #[cfg(all(feature = "movable", unix))]
             following: room(config.operations as usize).map_err(refused)?,
+            stepping: room(config.operations as usize).map_err(refused)?,
             #[cfg(feature = "local")]
             consumers: home::Consumers::new(config.operations, config.resources).map_err(refused)?,
             control: None,
@@ -2311,6 +2349,10 @@ impl Driver {
             }
         }
         let completed = self.harvest(self.completions_per_turn);
+        #[cfg(target_os = "linux")]
+        {
+            more |= self.step_pipes();
+        }
         more |= self.restart_starved();
         // Start the operations that waited for an operation that ended, and end the closes.
         self.attend();
@@ -2583,6 +2625,10 @@ impl Driver {
         while self.busy() {
             self.take_requests();
             self.poll_jobs();
+            // A pipe operation between its poll and its call has no entry in the kernel, and its
+            // cancel ends it here.
+            #[cfg(target_os = "linux")]
+            self.step_pipes();
             if !self.busy() {
                 break;
             }
@@ -2779,6 +2825,59 @@ impl Driver {
             let pushed = unsafe { self.queue.push(&sqe.with_user_data(id.user_data()), token) }.is_ok();
             assert!(pushed, "the queue has room for the entry");
         }
+    }
+
+    /// Pushes the next entry of each pipe operation that the harvest found: the call after the end
+    /// of its poll, or the poll again after a call that found the pipe not ready. An operation with
+    /// a cancel request ends with `ECANCELED`, because its cancel found no entry in the kernel. A
+    /// step that finds no room in the queue waits for the next turn, and then gives `true`.
+    #[cfg(target_os = "linux")]
+    #[expect(unsafe_code, reason = "a call names the memory of the resources of its operation")]
+    fn step_pipes(&mut self) -> bool {
+        let group = self.selected.as_ref().map_or(0, |selected| selected.ring.group());
+        let slot_len = self.selected.as_ref().map_or(0, |selected| selected.len as usize);
+        // Each step takes an entry out of the list, or returns.
+        while let Some(&(id, step)) = self.stepping.last() {
+            let tag = self.table.resources(id).copied().filter(|_| self.table.runs(id));
+            let target = tag.and_then(|tag| Some((tag.kind, tag.resource?)));
+            let place = target.and_then(|(_, resource)| {
+                let owned = self.resources.get(resource)?;
+                Some((owned.number()?, owned.place(resource)))
+            });
+            let (Some((kind, _)), Some((fd, place))) = (target, place) else {
+                self.stepping.pop();
+                continue;
+            };
+            if !self.room(1) {
+                return true;
+            }
+            self.stepping.pop();
+            let mut entry = None;
+            if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+                slot.update(id, |held| {
+                    if let Some(held) = held.as_mut().filter(|held| !held.cancelled) {
+                        entry = Some(match step {
+                            Step::Call => tcp::submission(held, kind, fd, tcp::Path::Pipe, group, slot_len)
+                                .with_user_data(id.call_user_data()),
+                            Step::Poll => tcp::submission(held, kind, fd, tcp::Path::PipeAfterPoll, group, slot_len)
+                                .with_user_data(id.user_data()),
+                        });
+                    }
+                });
+            }
+            let Some(sqe) = entry else {
+                self.complete_now(id, -ECANCELED);
+                continue;
+            };
+            let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));
+            // SAFETY: the call names the loan, the lease, or the regions in the resources of `id`,
+            // which the home keeps in their slot until its terminal event, and the descriptor of
+            // its resource, which stays open until its close, after each of its operations ends. A
+            // poll names no memory. The queue has room.
+            let pushed = unsafe { self.queue.push(&sqe, None) }.is_ok();
+            assert!(pushed, "the queue has room for the entry");
+        }
+        false
     }
 
     /// Ends the operation `id` at the home with `result`, with no kernel event, as its terminal
@@ -3038,8 +3137,43 @@ impl Driver {
         let (children, ring_wait) = (&mut self.children, self.report.route(Call::WaitChild) == Route::Ring);
         #[cfg(all(feature = "movable", unix))]
         let following = &mut self.following;
-        for cqe in native.iter_mut().flatten().chain(kept.iter_mut().flatten()) {
+        #[cfg(target_os = "linux")]
+        let stepping = &mut self.stepping;
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(unused_mut, reason = "only a pipe step of Linux changes it")
+        )]
+        for mut cqe in native.iter_mut().flatten().chain(kept.iter_mut().flatten()) {
             completed += 1;
+            // A pipe operation on a ring that waits for readiness first: the end of its poll starts
+            // its call after the harvest, and a call that found the pipe not ready polls again. The
+            // table sees only the end of the call, as the end of the operation.
+            #[cfg(target_os = "linux")]
+            if resources.pipes_poll {
+                if let Some(id) = OpId::from_call_user_data(cqe.user_data) {
+                    cqe.user_data = id.user_data();
+                    if cqe.res == -tcp::EAGAIN && table.runs(id) {
+                        // At most one entry for each operation, so the capacity of the list holds it.
+                        stepping.push((id, Step::Poll));
+                        continue;
+                    }
+                } else if cqe.res >= 0
+                    && let Some(id) = OpId::from_user_data(cqe.user_data)
+                    && table.runs(id)
+                    && let Some(Tag {
+                        kind: Kind::Recv | Kind::Selected | Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Queued,
+                        resource: Some(resource),
+                        ..
+                    }) = table.resources(id).copied()
+                    && resources
+                        .get(resource)
+                        .is_some_and(|owned| owned.medium == Medium::Pipe)
+                {
+                    // As above.
+                    stepping.push((id, Step::Call));
+                    continue;
+                }
+            }
             let mut event = cqe.event();
             if cqe.res == -tcp::ENOBUFS
                 && let Some(selected) = selected.as_mut()

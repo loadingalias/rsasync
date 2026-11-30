@@ -889,7 +889,9 @@ impl Driver {
                 // resources hold the descriptor too, so it stays open. The queue has room.
                 #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
                 unsafe {
-                    self.push(id, |held| tcp::submission(held, kind, fd, false, group, slot_len));
+                    self.push(id, |held| {
+                        tcp::submission(held, kind, fd, tcp::Path::Socket, group, slot_len)
+                    });
                 }
                 true
             }

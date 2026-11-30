@@ -23,13 +23,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
+use super::super::PipeWriter;
 use super::super::suite::{self, Backend};
 #[cfg(target_os = "linux")]
 use super::super::tests::driver;
 use super::super::tests::{Bound, drive, numbered};
 #[cfg(target_os = "linux")]
 use super::super::{Call, Route};
-use super::super::{Config, Driver, PipeReader, Reason, Signal};
+use super::super::{Config, Driver, ECANCELED, PipeReader, Reason, Signal};
 use super::{Child, ChildOptions, End, SignalChildError, Tree, sys};
 use crate::blocking::{self, Service};
 use crate::buffer::{Backing, Buffer as _, Lease};
@@ -276,7 +278,7 @@ async fn receive_all(driver: &RefCell<Driver>, reader: &mut PipeReader) -> Vec<u
 }
 
 /// The output of `future` when one poll gives it.
-fn poll_ready<F: Future>(future: Pin<&mut F>, cx: &mut Context<'_>) -> Option<F::Output> {
+fn poll_ready<F: Future + ?Sized>(future: Pin<&mut F>, cx: &mut Context<'_>) -> Option<F::Output> {
     match future.poll(cx) {
         Poll::Ready(output) => Some(output),
         Poll::Pending => None,
@@ -772,18 +774,206 @@ pub(in crate::driver) fn a_child_whose_status_a_tracer_holds_does_not_make_the_d
     assert!(tracer.wait().expect("the tracer ends").success());
 }
 
+/// The release of the kernel of the test host, and its major and minor numbers.
+#[cfg(target_os = "linux")]
+fn kernel() -> (String, (u32, u32)) {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("the test host has procfs");
+    let mut numbers = release.split(['.', '-']).map(|part| part.parse::<u32>().unwrap_or(0));
+    let version = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+    (String::from(release.trim()), version)
+}
+
 /// The report names the wait path of the kernel: `IORING_OP_WAITID` from Linux 6.7, and a poll of
 /// the process descriptor before.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_report_names_the_wait_path_of_the_kernel() {
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("the test host has procfs");
-    let mut numbers = release.split(['.', '-']).map(|part| part.parse::<u32>().unwrap_or(0));
-    let version = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+    let (release, version) = kernel();
     let route = driver(Config::new()).report().route(Call::WaitChild);
-    std::println!("Linux {}: the wait of a child takes {route:?}", release.trim());
+    std::println!("Linux {release}: the wait of a child takes {route:?}");
     let expected = if version >= (6, 7) { Route::Ring } else { Route::Poll };
     assert_eq!(route, expected);
+}
+
+/// The report names the wait path of a pipe on the kernel: on Linux 6.1, whose ring reads a pipe
+/// that blocks only on a kernel worker thread, a poll and then a call, and on Linux 7.0 the ring.
+/// The kernels between them are on no host of the tests, so the test only prints their path.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_report_names_the_wait_path_of_a_pipe_on_the_kernel() {
+    let (release, version) = kernel();
+    let route = driver(Config::new()).report().route(Call::PipeData);
+    std::println!("Linux {release}: a pipe receive or send takes {route:?}");
+    match version {
+        (6, 1) => assert_eq!(route, Route::Poll),
+        version if version >= (7, 0) => assert_eq!(route, Route::Ring),
+        _ => {}
+    }
+}
+
+/// The kernel worker threads of this process: `iou-wrk-<thread>` in `/proc/self/task/*/comm`.
+#[cfg(target_os = "linux")]
+fn kernel_workers() -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .expect("the test host has procfs")
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+        .filter(|name| name.starts_with("iou-wrk"))
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+/// A future of a test, which borrows the driver of the test.
+type Task<'a, T> = Pin<alloc::boxed::Box<dyn Future<Output = T> + 'a>>;
+
+#[cfg(target_os = "linux")]
+/// Turns the driver and polls each of `tasks` until each one gave its output.
+fn drive_all<T>(driver: &RefCell<Driver>, tasks: &mut [Task<'_, T>]) -> Vec<T> {
+    let mut outputs: Vec<Option<T>> = tasks.iter().map(|_| None).collect();
+    let mut cx = Context::from_waker(Waker::noop());
+    let bound = Bound::new();
+    loop {
+        let more = driver.borrow_mut().turn().expect("a turn works").more();
+        for (task, output) in tasks.iter_mut().zip(&mut outputs) {
+            if output.is_none() {
+                *output = poll_ready(task.as_mut(), &mut cx);
+            }
+        }
+        let left = outputs.iter().filter(|output| output.is_none()).count();
+        if left == 0 {
+            return outputs.into_iter().flatten().collect();
+        }
+        if !more {
+            bound.wait(&mut driver.borrow_mut(), || format!("{left} tasks wait"));
+        }
+    }
+}
+
+/// 256 children each hold a waiting receive on their output and on their error for 1 s, and no
+/// kernel worker thread waits for them: the `iou-wrk` threads of the process are no more than
+/// with no child. Each output then arrives complete and in order.
+#[cfg(target_os = "linux")]
+pub(in crate::driver) fn waiting_receives_of_256_children_hold_no_kernel_worker_and_each_output_arrives_in_order(
+    backend: Backend,
+) {
+    const CHILDREN: u32 = 256;
+    let config = Config::new()
+        .submissions(1024)
+        .operations(2048)
+        .resources(1024)
+        .children(CHILDREN);
+    let (driver, _service) = with_service(config, 4, backend);
+    let driver = RefCell::new(driver);
+    let before = kernel_workers();
+    let mut children: Vec<Child> = (0..CHILDREN)
+        .map(|_| {
+            let mut command = sh("read line; seq 1 5000; seq 5001 10000 >&2");
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            spawn(&mut driver.borrow_mut(), command, ChildOptions::new())
+        })
+        .collect();
+    let mut outputs: Vec<PipeReader> = children
+        .iter_mut()
+        .flat_map(|child| [child.stdout.take(), child.stderr.take()])
+        .map(|end| end.expect("the command pipes its outputs"))
+        .collect();
+    let inputs: Vec<PipeWriter> = children
+        .iter_mut()
+        .map(|child| child.stdin.take().expect("the command pipes its input"))
+        .collect();
+    let mut receives: Vec<Task<'_, Vec<u8>>> = outputs
+        .iter_mut()
+        .map(|reader| alloc::boxed::Box::pin(receive_all(&driver, reader)) as Task<'_, Vec<u8>>)
+        .collect();
+    // Each receive starts, and a turn gives its entry to the kernel. Each child waits for the end
+    // of its input, so each receive waits.
+    let mut cx = Context::from_waker(Waker::noop());
+    for receive in &mut receives {
+        assert!(poll_ready(receive.as_mut(), &mut cx).is_none());
+    }
+    driver.borrow_mut().turn().expect("a turn works");
+    thread::sleep(Duration::from_secs(1));
+    let during = kernel_workers();
+    assert!(
+        during <= before,
+        "{during} kernel worker threads, and {before} with no child"
+    );
+
+    let mut closes: Vec<Task<'_, ()>> = inputs
+        .into_iter()
+        .map(|writer| {
+            let driver = &driver;
+            alloc::boxed::Box::pin(async move {
+                let close = driver
+                    .borrow_mut()
+                    .close_writer(writer)
+                    .expect("the test driver has room");
+                close.await.expect("the driver runs");
+            }) as Task<'_, ()>
+        })
+        .collect();
+    drive_all(&driver, &mut closes);
+    let received = drive_all(&driver, &mut receives);
+    let numbers = |range: core::ops::RangeInclusive<u32>| range.map(|number| format!("{number}\n")).collect::<String>();
+    let expected = [numbers(1..=5000), numbers(5001..=10000)];
+    for (index, bytes) in received.iter().enumerate() {
+        assert!(
+            *bytes == expected[index % 2].as_bytes(),
+            "the output {index} is complete and in order"
+        );
+    }
+    for child in &mut children {
+        let status = drive(&mut driver.borrow_mut(), child.wait()).expect("the driver runs");
+        assert!(status.expect("the wait works").success());
+    }
+}
+
+/// A cancel ends a waiting receive of the output of a child at once: the child writes nothing
+/// before the next input. The next receive on the same end gets the bytes that the child writes
+/// after the cancel.
+pub(in crate::driver) fn a_cancel_ends_a_waiting_pipe_receive_at_once_and_the_next_receive_gets_the_later_bytes(
+    backend: Backend,
+) {
+    let (mut driver, _service) = with_service(Config::new(), 4, backend);
+    let mut command = sh("read line; echo \"$line\"");
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = spawn(&mut driver, command, ChildOptions::new());
+    let mut stdin = child.stdin.take().expect("the command pipes its input");
+    let mut stdout = child.stdout.take().expect("the command pipes its output");
+    let receive = driver
+        .recv(&mut stdout, Backing::from(Vec::with_capacity(64)))
+        .expect("the test driver has room");
+    let mut receive = pin!(receive);
+    assert!(poll_ready(receive.as_mut(), &mut Context::from_waker(Waker::noop())).is_none());
+    driver.turn().expect("a turn works");
+    receive.cancel();
+    let (count, _buffer) = drive(&mut driver, receive).expect("the driver runs");
+    assert_eq!(
+        count.expect_err("the cancel ended the receive").raw_os_error(),
+        Some(ECANCELED)
+    );
+
+    let send = driver
+        .send(&mut stdin, Lease::from(b"later\n".to_vec()))
+        .expect("the test driver has room");
+    let (sent, _lease) = drive(&mut driver, send).expect("the driver runs");
+    assert_eq!(sent.expect("the send works"), 6);
+    let receive = driver
+        .recv(&mut stdout, Backing::from(Vec::with_capacity(64)))
+        .expect("the test driver has room");
+    let (count, buffer) = drive(&mut driver, receive).expect("the driver runs");
+    assert_eq!(
+        (count.expect("the receive works"), buffer.bytes()),
+        (6, &b"later\n"[..])
+    );
+    let status = drive(&mut driver, child.wait()).expect("the driver runs");
+    assert!(status.expect("the wait works").success());
+    let close = driver.close_writer(stdin).expect("the test driver has room");
+    drive(&mut driver, close).expect("the driver runs");
+    let close = driver.close_reader(stdout).expect("the test driver has room");
+    drive(&mut driver, close).expect("the driver runs");
 }
 
 #[expect(unsafe_code, reason = "the C library of each Unix target gives this function")]

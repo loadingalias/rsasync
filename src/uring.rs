@@ -108,6 +108,9 @@ pub(crate) struct Features {
     pub(crate) ringless_messages: bool,
     /// `IORING_OP_RECV_ZC`: zero-copy receive (Linux 6.15).
     pub(crate) zero_copy_receive: bool,
+    /// A pipe that ends a read at once with no data (`FMODE_NOWAIT`), so the ring waits on a pipe
+    /// with a poll of its own, and no kernel worker thread reads it.
+    pub(crate) pipe_nowait: bool,
 }
 
 // Each address of an entry exposes its provenance: the poller and IOCP backends make the pointer
@@ -484,6 +487,16 @@ impl Sqe {
             fd,
             rw_flags: sys::POLLIN,
             ..Self::default()
+        }
+    }
+
+    /// A one-shot poll until `fd` is writable (`IORING_OP_POLL_ADD` with `POLLOUT`). It names no
+    /// memory.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn poll_writable(fd: RawFd) -> Self {
+        Self {
+            rw_flags: sys::POLLOUT,
+            ..Self::poll_readable(fd)
         }
     }
 
@@ -911,6 +924,7 @@ impl Ring {
             incremental_buffer_rings: self.probe_incremental_buffer_ring(),
             ringless_messages: self.probe_ringless_message()?,
             zero_copy_receive: opcodes.supports(sys::IORING_OP_RECV_ZC),
+            pipe_nowait: probe_pipe_nowait(),
         })
     }
 
@@ -1185,4 +1199,25 @@ unsafe fn register(fd: RawFd, opcode: u32, arg: *mut c_void, nr_args: u32) -> io
             c_long::from(nr_args),
         )
     })
+}
+
+/// Whether a read of an empty pipe with `RWF_NOWAIT` ends at once with `EAGAIN`: the pipe has
+/// `FMODE_NOWAIT`, so the ring waits on a pipe that blocks with a poll of its own. An earlier
+/// kernel, such as Linux 6.1, refuses the flag with `EOPNOTSUPP`, and its ring reads such a pipe on
+/// a kernel worker thread (`io-wq`). A pipe that cannot open gives `false`: the driver then waits
+/// for readiness first, which is right on each kernel.
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "the call writes at most the one byte that the region names")]
+fn probe_pipe_nowait() -> bool {
+    let Ok((read, _write)) = io::pipe() else {
+        return false;
+    };
+    let mut byte = 0_u8;
+    let region = Region {
+        iov_base: (&raw mut byte).cast(),
+        iov_len: 1,
+    };
+    // SAFETY: the call writes at most one byte into `byte`, which the region names.
+    let read = unsafe { sys::preadv2(read.as_raw_fd(), &raw const region, 1, -1, sys::RWF_NOWAIT) };
+    read < 0 && io::Error::last_os_error().raw_os_error() == Some(sys::EAGAIN)
 }

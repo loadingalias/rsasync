@@ -16,6 +16,15 @@ use core::mem::{offset_of, size_of};
 unsafe extern "C" {
     /// `long syscall(long number, ...)`. It returns -1 and sets `errno` on failure.
     pub(super) fn syscall(number: c_long, ...) -> c_long;
+    /// `ssize_t preadv2(int fd, const struct iovec *iov, int iovcnt, off_t offset, int flags)`,
+    /// with a 64-bit `off_t` on both targets: glibc 2.26 and musl 1.1.17 give it.
+    pub(super) fn preadv2(
+        fd: c_int,
+        iov: *const rsnetwork_udp::sys::IoVec,
+        iovcnt: c_int,
+        offset: i64,
+        flags: c_int,
+    ) -> isize;
     /// `void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)`, with a
     /// 64-bit `off_t` on both targets.
     pub(super) fn mmap(
@@ -38,6 +47,8 @@ pub(crate) const EPERM: i32 = 1;
 pub(crate) const ENOSYS: i32 = 38;
 /// The time of a wait passed (`errno.h`).
 pub(super) const ETIME: i32 = 62;
+/// `EAGAIN` (`include/uapi/asm-generic/errno-base.h`): the call would wait.
+pub(super) const EAGAIN: i32 = 11;
 
 pub(super) const PROT_READ: c_int = 0x1;
 pub(super) const PROT_WRITE: c_int = 0x2;
@@ -138,6 +149,10 @@ pub(super) const IORING_CQE_F_MORE: u32 = 1 << 1;
 
 /// `POLLIN` (`include/uapi/asm-generic/poll.h`): the descriptor is readable.
 pub(super) const POLLIN: u32 = 0x1;
+/// `POLLOUT` (`include/uapi/asm-generic/poll.h`): the descriptor is writable.
+pub(super) const POLLOUT: u32 = 0x4;
+/// `RWF_NOWAIT` (`include/uapi/linux/fs.h`): a read that would wait ends with `EAGAIN`.
+pub(super) const RWF_NOWAIT: c_int = 0x8;
 /// `MSG_NOSIGNAL` (`include/linux/socket.h`, and `sys/socket.h` of the macOS 27.2 SDK): a send to a
 /// closed peer gives `EPIPE` and raises no `SIGPIPE`.
 #[cfg(not(target_os = "macos"))]
