@@ -348,7 +348,7 @@ The channels, the event, and the waiting reservations are not in a published rel
 | Target | What runs | Evidence today |
 | --- | --- | --- |
 | `wasm32-unknown-unknown` | The library builds of `rstypes` and `rsasync` without `std` | The builds compile. No test runs on this target |
-| `wasm32-wasip1` | The unit tests of `rstypes` and `rsasync`, with both crates built without `std`, in Wasmtime | The tests pass in Wasmtime 50.0.1 on an aarch64 macOS host |
+| `wasm32-wasip1` | The unit tests of `rstypes` and `rsasync`, with both crates built without `std`, in Wasmtime | The tests pass in Wasmtime 50.0.1 on an aarch64 macOS host and on x86_64 Linux in CI |
 
 Both targets are 32-bit and have one thread. The tests on `wasm32-wasip1` use the same code and
 features as the `wasm32-unknown-unknown` build. The pinned toolchain in `rust-toolchain.toml`
