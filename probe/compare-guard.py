@@ -46,7 +46,7 @@ verdict = True
 for cell, windows in cells.items():
     print(f'== {cell}')
     for window, tree, per in windows:
-        other = ' '.join(f'{name}={value:.2f}' for name, value in sorted(per.items()) if 'refill' in name or 'mis_pred' in name)
+        other = ' '.join(f'{name}={value:.2f}' for name, value in sorted(per.items()) if any(part in name for part in ('refill', 'mis_pred', 'stall', 'walk')))
         print(f"{window:>3} {tree:5} cycles:u={per['cycles:u']:8.1f} instructions:u={per['instructions:u']:8.1f} {other}")
     trees = {}
     for _, tree, per in windows:

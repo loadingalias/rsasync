@@ -10,7 +10,10 @@
 # Each cell runs the trees in the order of `GUARD_ORDER`. The server runs on CPUs 0-3, the client
 # (8 workers, the build of the first tree) on CPUs 4-11, and perf on CPUs 14-15. `GUARD_PERF`
 # selects the counters of each window (`stat`, the default), a profile of the user cycles by
-# symbol (`record`), or by symbol and line, from builds with line tables (`lines`).
+# symbol (`record`), or by symbol and line, from builds with line tables (`lines`). In those two
+# modes, the count follows the profile in each window, so give a window of 20 s (`GUARD_WINDOW`).
+# `GUARD_EVENTS` replaces the counters, for example with the stalls of the front end and the back
+# end; at most 6 events of the core need no multiplexing on Neoverse-V2.
 # `probe/compare-guard.py` gives the numbers.
 set -euo pipefail
 
@@ -37,7 +40,7 @@ on 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y linux-tools-aws >
     | tee "$evidence/perf-check.txt"
 on 'sudo sysctl -q -w net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="1024 65535"'
 extra="$(on "sudo perf list 2>/dev/null | grep -owE 'l1i_cache_refill|l1d_cache_refill|l2d_cache_refill|br_mis_pred_retired' | sort -u" | sed 's/$/:u/' | paste -sd, -)"
-events="task-clock,cycles:u,instructions:u,cycles:k,instructions:k${extra:+,$extra}"
+events="${GUARD_EVENTS:-task-clock,cycles:u,instructions:u,cycles:k,instructions:k${extra:+,$extra}}"
 echo "events: $events" | tee "$evidence/events.txt"
 
 echo "== builds"
