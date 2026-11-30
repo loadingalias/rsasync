@@ -4,7 +4,7 @@
 //! no wake reached. A ghost reservation shows as a budget total below the bound.
 
 use core::future::Future;
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::NonZeroU64;
 use core::pin::pin;
 use core::task::Context;
 
@@ -19,18 +19,17 @@ fn model(f: impl Fn() + Sync + Send + 'static) {
     model.check(f);
 }
 
-/// A budget of `bound` units with two waiter places, its two acquirers, and the memory budget.
-fn waiting(bound: u64) -> (Budget, Budget, Acquirer, Acquirer) {
-    let memory = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-    let (budget, first) = budget(&memory, NonZeroU64::new(bound).unwrap(), NonZeroU32::new(2).unwrap()).unwrap();
-    let second = first.try_clone().unwrap();
-    (memory, budget, first, second)
+/// A budget of `bound` units, and two acquirers of it.
+fn waiting(bound: u64) -> (Budget, Acquirer, Acquirer) {
+    let (budget, first) = budget(NonZeroU64::new(bound).unwrap()).unwrap();
+    let second = first.clone();
+    (budget, first, second)
 }
 
 #[test]
 fn a_release_that_races_a_new_wait_reaches_it() {
     model(|| {
-        let (_memory, budget, mut acquirer, _second) = waiting(1);
+        let (budget, mut acquirer, _second) = waiting(1);
         let held = budget.reserve(1).unwrap();
         let releaser = loom::thread::spawn(move || drop(held));
 
@@ -47,7 +46,7 @@ fn a_release_that_races_a_new_wait_reaches_it() {
 #[test]
 fn a_release_that_races_a_cancel_of_the_first_waiter_reaches_the_next() {
     model(|| {
-        let (_memory, budget, mut first, mut second) = waiting(1);
+        let (budget, mut first, mut second) = waiting(1);
         let held = budget.reserve(1).unwrap();
 
         let (_, waker_a) = counter();
@@ -71,7 +70,7 @@ fn a_release_that_races_a_cancel_of_the_first_waiter_reaches_the_next() {
 #[test]
 fn a_release_that_races_a_change_of_the_first_waiter_reaches_the_new_one() {
     model(|| {
-        let (_memory, budget, mut first, mut second) = waiting(2);
+        let (budget, mut first, mut second) = waiting(2);
         let mut held = budget.reserve(2).unwrap();
         let other = held.split(1).unwrap();
 

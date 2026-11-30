@@ -41,9 +41,9 @@ The search finds seven exceptions:
   `Lease::from_owner`, and in `rstypes/src/capacity.rs`, which holds the release listener of a
   `Budget`. The loom `Arc` cannot hold a trait object. Each count only drops its owner or its
   listener, and the exploration of `rstypes` sees no algorithm in it.
-- The `alloc::sync::Arc` of the waiter places in `src/acquire.rs`. The budget holds it as its
-  release listener, so it is the `Arc` of a trait object. Its count only drops the places: the
-  order and the waiters, which loom explores, use the items of the module.
+- The `alloc::sync::Arc` of the order of the waiters in `src/acquire.rs`. The budget holds it as
+  its release listener, so it is the `Arc` of a trait object. Its count only drops the order: the
+  lock, the list, and the waiters, which loom explores, use the items of the module.
 - The `core::sync::atomic` imports in `src/uring.rs` and `src/uring/buffers.rs`. The kernel also
   reads and writes the head, tail, and flag words of an io_uring ring and the tail of a provided
   buffer ring, so they are hardware atomics in each form. The tests

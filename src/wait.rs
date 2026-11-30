@@ -1,5 +1,6 @@
 //! The wait handshake: one waiter cell for each waiting endpoint or future of a channel, a permit
-//! wait, a one-shot, or a timer.
+//! wait, an event, a one-shot, or a timer. The [`list`] module holds the waiters of an event or a
+//! permit wait in the order of their waits.
 //!
 //! A wait registers interest, rechecks its condition, and only then parks. A publisher first
 //! changes the condition and then wakes the waiter. Thus a publication can come before the
@@ -172,24 +173,25 @@ impl Waiter {
     /// Wakes the registered waker, and removes it. Gives `true` when it woke a waker. When it
     /// gives `false`, no waker was registered, or the owner was changing the cell and wakes its
     /// own new waker; a caller that wakes one waiter of several then wakes another.
-    #[expect(unsafe_code, reason = "the change that sets `WAKING` takes the cell")]
     pub(crate) fn wake(&self) -> bool {
+        self.take().map(Wake::wake).is_some()
+    }
+
+    /// The first half of [`Waiter::wake`]: removes the registered waker and gives it, for a call
+    /// after the caller frees its lock. Thus no waker runs under the lock. The condition changes
+    /// before the call of `take`, as before a wake.
+    #[expect(unsafe_code, reason = "the change that sets `WAKING` takes the cell")]
+    pub(crate) fn take(&self) -> Option<Wake> {
         // Ordering: `AcqRel` reads the release of the registration, and orders the change of the
         // condition before it for the next registration (module docs).
         if self.state.fetch_or(WAKING, Ordering::AcqRel) != 0 {
-            return false;
+            return None;
         }
         // SAFETY: the change from 0 to `WAKING` took the cell.
         let woken = unsafe { self.with_cell(Option::take) };
         // Ordering: `Release` gives the cell back.
         self.state.fetch_and(!WAKING, Ordering::Release);
-        match woken {
-            Some(wake) => {
-                wake.wake();
-                true
-            }
-            None => false,
-        }
+        woken
     }
 
     /// Removes the interest of this waiter: no later wake reaches its waker. Gives `true` when
@@ -240,6 +242,8 @@ unsafe impl Send for Waiter {}
 #[expect(unsafe_code, reason = "the state word orders each access to the cell")]
 // SAFETY: as for `Send`: a shared `Waiter` gives access to the cell only through the state word.
 unsafe impl Sync for Waiter {}
+
+pub(crate) mod list;
 
 #[cfg(test)]
 pub(crate) mod tests;

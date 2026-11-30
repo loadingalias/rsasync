@@ -70,24 +70,19 @@ it at any time, so use the result of `reserve`, not `available`, to know if unit
 A budget from `rsasync::acquire::budget` lets a future wait until the units that it asks for are
 free. The wait has no spin and no timed retry: the budget wakes the waiter when units return.
 
-1. Call `acquire::budget(&memory, bound, places)`. It gives a `Budget` of `bound` units and an
-   `Acquirer`. Give clones of the budget to the runtime, to each library, and to the application,
-   as for a budget from `Budget::new`.
+1. Call `acquire::budget(bound)`. It gives a `Budget` of `bound` units and an `Acquirer`, or
+   `AllocError` when the allocator refuses its memory. A refusal keeps no memory. Give clones of
+   the budget to the runtime, to each library, and to the application, as for a budget from
+   `Budget::new`.
 2. In the code that waits, call `acquirer.acquire(amount)`. It gives an `Acquire` future, or
    `AboveBound` when `amount` is above the bound, because such a wait could never end.
 3. Await the future. It gives a `Permit` of `amount` units, which releases as each permit does.
 
-Each acquirer has one waiter place, and a future borrows its acquirer mutably. Thus each waiter
-place has at most one wait at a time. `Acquirer::try_clone` takes another free place, or refuses
-with `TooManyWaiters` when each place is in use. A drop of an acquirer frees its place.
+A future borrows its acquirer mutably, so an acquirer has at most one wait at a time. Clone the
+acquirer for each task that waits: a clone is an acquirer of the same budget, and it allocates
+nothing. The waiter of a wait lives in its future, so a wait allocates nothing, and any number of
+tasks can wait. Pin the future before you poll it, for example with `.await` or `pin!`.
 
-- Places: from 1 to `acquire::MAX_PLACES` (2^16). `acquire::budget` refuses more with
-  `Refused::TooManyPlaces`.
-- Memory: `acquire::budget` charges `acquire::memory(places)` bytes to `memory` before it allocates:
-  the waiter places and the allocation of the budget that it makes. It refuses with
-  `Refused::Memory` and the `Exhausted` value when they do not fit. When the allocator refuses, it
-  refuses with `Refused::Allocation` and keeps no charge. The charge ends when the budget and each
-  acquirer have dropped.
 - Order:
   1. The waiters get units first in, first out, in the order in which their waits started. Only
      the first waiter takes units. When units return, the budget wakes the first waiter. When the
@@ -110,17 +105,15 @@ This example has a task that waits for a unit and a second task that releases th
 the local tasks of [Tasks](tasks.md):
 
 ```rust
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::NonZeroU64;
 
 use rsasync::acquire;
 use rsasync::capacity::Budget;
 use rsasync::task::{LocalOwner, Outcome, spawn_local};
 
-// The memory of the waiter places and of the tasks comes from a memory budget.
+// A budget of 4 connections, and a memory budget for the tasks.
+let (connections, mut acquirer) = acquire::budget(NonZeroU64::new(4).unwrap())?;
 let memory = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-// A budget of 4 connections, with 2 waiter places.
-let places = NonZeroU32::new(2).unwrap();
-let (connections, mut acquirer) = acquire::budget(&memory, NonZeroU64::new(4).unwrap(), places)?;
 let mut owner = LocalOwner::new(&memory, 4)?;
 
 let all = connections.reserve(4)?;

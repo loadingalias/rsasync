@@ -15,6 +15,8 @@ yet. Select the topology from the transfer that you have:
 The SPSC channel costs less for each value, so use it when one owner sends. Use MPMC only when the
 receivers compete for the same values: with one receiver, SPSC and MPSC cost less.
 
+To wake waiting tasks with no value, use an event (see [Events](#events)).
+
 ## Make a channel
 
 The SPSC, MPSC, and MPMC constructors give a `Sender` and a `Receiver`, or a refusal:
@@ -328,3 +330,61 @@ assert_eq!(receiver.recv_blocking(), Err(Closed));
 
 The example is the example of the `rsasync::channel::oneshot` documentation, which `cargo xtask
 test` runs.
+
+## Events
+
+`rsasync::event::Event` wakes waiting tasks with no value. `Event::new()` makes an event. It
+allocates nothing and needs no budget. Share the event with a reference or an `Arc`.
+
+- `event.wait()` gives a `Wait` future, which gives `()` when a notification ends the wait. Pin
+  the future before you poll it, for example with `.await` or `pin!`.
+- `event.notify_one()` wakes the first waiter. With no waiter, it keeps one permit, which the next
+  wait takes at its first poll. A second `notify_one` with no waiter keeps no second permit.
+- `event.notify_all()` wakes each waiter that waits at its call, and keeps no permit.
+
+A wait counts from the call of `wait`, not from the first poll of its future. Thus a `notify_all`
+after that call ends the future, also before its first poll. To wait for a condition that another
+task changes and then notifies:
+
+1. Call `event.wait()`.
+2. Check the condition. If it holds, drop the future and continue.
+3. Await the future, and then check the condition again.
+
+A notification that comes between step 2 and step 3 then ends the wait.
+
+Order and cancellation:
+
+- The waiters are in the order of their first polls. `notify_one` wakes the first waiter.
+- A drop of the future stops its wait. When `notify_one` chose the future, and the future did not
+  give `()`, the drop gives the notification to the next waiter. With no waiter, the drop keeps the
+  notification as the permit.
+- A forgotten future keeps its place. A `notify_one` can choose it, and that notification is then
+  lost. Drop each future that you do not poll again.
+
+The waiter of a wait lives in its future, so any number of tasks can wait, and the event has no
+error. `notify_all` wakes its waiters in groups of 32 and frees the lock of the event between two
+groups. No waker runs under that lock, so a waker can call the event again.
+
+```rust
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+
+use rsasync::event::Event;
+
+let event = Event::new();
+let mut cx = Context::from_waker(Waker::noop());
+
+// A notification of one with no waiter keeps one permit, and the next wait takes it.
+event.notify_one();
+assert_eq!(pin!(event.wait()).poll(&mut cx), Poll::Ready(()));
+
+// A notification of all ends each wait that started before it.
+let mut first = pin!(event.wait());
+let mut second = pin!(event.wait());
+assert!(first.as_mut().poll(&mut cx).is_pending());
+event.notify_all();
+assert_eq!(first.poll(&mut cx), Poll::Ready(()));
+assert_eq!(second.poll(&mut cx), Poll::Ready(()));
+```
+
+The example is the example of the `rsasync::event` documentation, which `cargo xtask test` runs.

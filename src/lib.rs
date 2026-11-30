@@ -7,9 +7,9 @@
 //! use rsasync::{buffer, capacity, time};
 //! ```
 //!
-//! The [`channel`] module holds the bounded channels, [`acquire`] holds the waiting reservation of
-//! capacity, [`clock`] holds the native and the injected clocks, and [`timer`] holds bounded
-//! timers. None of them needs a scheduler or driver. With the `local` feature, which turns on
+//! The [`channel`] module holds the bounded channels, [`event`] holds the event that wakes waiting
+//! tasks, [`acquire`] holds the waiting reservation of capacity, [`clock`] holds the native and the
+//! injected clocks, and [`timer`] holds bounded timers. None of them needs a scheduler or driver. With the `local` feature, which turns on
 //! `std`, the [`task`] module runs local tasks on a local owner.
 //!
 //! With the `std` feature, the `blocking` module holds the bounded blocking service, which runs
@@ -32,6 +32,7 @@ pub mod acquire;
 #[cfg(feature = "std")]
 pub mod blocking;
 pub mod channel;
+pub mod event;
 // The completion entries of the driver, which the exploration tests also check on each host.
 #[cfg(any(
     all(test, loom),

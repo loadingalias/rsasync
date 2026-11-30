@@ -338,11 +338,12 @@ it uses only `core` and `alloc`. It needs no scheduler and no driver. It has the
 | --- | --- | --- |
 | The shared buffer, capacity, and time types | `rsasync::buffer`, `rsasync::capacity`, `rsasync::time` (the `rstypes` crate) | Nothing |
 | The channels (see [Channels](channels.md)) | `rsasync::channel::spsc`, `mpsc`, `mpmc`, `oneshot` | The blocking forms, `send_blocking` and `recv_blocking`, which need `std` |
+| The event (see [Events](channels.md#events)) | `rsasync::event` | Nothing |
 | The waiting reservations (see [Wait for free units](capacity.md#wait-for-free-units)) | `rsasync::acquire` | Nothing |
 | The timer storage (see [Timers](timers.md)) | `rsasync::timer` | Nothing |
 | The injected clock (see [Inject the time in a test](clocks.md#inject-the-time-in-a-test)) | `rsasync::clock::InjectedClock` | `NativeClock` and `PhysicalClock`, which need `std` |
 
-The channels and the waiting reservations are not in a published release yet.
+The channels, the event, and the waiting reservations are not in a published release yet.
 
 | Target | What runs | Evidence today |
 | --- | --- | --- |
