@@ -1,5 +1,5 @@
-# CI checks the workspace on Linux and for Intel macOS. It runs the tests on glibc and x86_64 musl,
-# and the tests of the portable subset on wasm32-wasip1 in Wasmtime.
+# CI checks the workspace on Linux and for Intel macOS, iOS, and x86_64 Windows. It runs the tests on
+# glibc and x86_64 musl, and the tests of the portable subset on wasm32-wasip1 in Wasmtime.
 #
 # Each version comes from a file that `machine update all` writes:
 # rust-toolchain.toml, .config/nextest.toml, and Cargo.lock. A pin change
@@ -120,6 +120,9 @@ jobs:
 
       - name: Check the iOS build
         run: cargo xtask check --target aarch64-apple-ios
+
+      - name: Check the Windows build
+        run: cargo xtask check --target x86_64-pc-windows-msvc
 
       - name: cargo xtask test
         shell: bash

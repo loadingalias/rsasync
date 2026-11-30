@@ -269,7 +269,8 @@ On NTFS, the IoRing backend reads, writes, and syncs files on a version 3 ring.
 The route for each other file operation depends on the call.
 [IoRing files](iocp.md#ioring-files) and [IOCP files](iocp.md#files).
 
-The Windows driver has no API for pipes, processes, or signals yet. CI runs on other targets.
+The Windows driver has no API for pipes, processes, or signals yet. CI checks the build for
+`x86_64-pc-windows-msvc` on each push to `main`, and runs no test on Windows.
 
 On 2026-11-15, these runs passed on an AWS EC2 c8i.2xlarge instance with
 Windows Server 2025, OS build 10.0.26100.33822. The tests use Tokio sockets. Revision `285cc44` has
