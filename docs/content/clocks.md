@@ -1,9 +1,10 @@
 # Clocks
 
 `rsasync::clock` gives the instants of a clock domain. `NativeClock` reads the monotonic clock of
-the operating system. `InjectedClock` moves only when its owner advances it, so a test controls the
-time. For the civil time with an uncertainty bound, see [Physical time](physical-time.md). rsasync
-is in development, and its alpha releases are on crates.io.
+the operating system. `RawClock` reads the oscillator of the system, which no time daemon slews.
+`InjectedClock` moves only when its owner advances it, so a test controls the time. For the civil
+time with an uncertainty bound, see [Physical time](physical-time.md). rsasync is in development,
+and its alpha releases are on crates.io.
 
 ## Select a clock domain
 
@@ -16,6 +17,14 @@ Select the domain by what a deadline must measure:
 | `Suspend::Pauses` | Does not count | The time that the program runs, for example a retry interval |
 
 An instant of one domain does not compare with an instant of the other domain.
+
+Select the clock by what you measure:
+
+| Clock | Domain | Use it for |
+| --- | --- | --- |
+| `NativeClock` | `Suspend::Advances` or `Suspend::Pauses`, identifier `clock::NATIVE` | Deadlines, timers, and timed waits. The runtime and the driver use it |
+| `RawClock` | `Suspend::Pauses`, identifier `clock::RAW` | An elapsed time that needs a small bound of its rate error, on Linux (see [Read the raw clock](#read-the-raw-clock)) |
+| `InjectedClock` | Each domain that you give | Tests that control the time |
 
 ## Read the native clock
 
@@ -43,6 +52,45 @@ assert!(!clock.resolution().is_zero());
 An instant is the nanoseconds since the origin of the clock, for example the start of the system. A
 count above `u64::MAX` nanoseconds, about 584 years, stays at the last instant of the domain.
 
+## Read the raw clock
+
+On Linux, a time daemon changes the rate of `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`, the native
+clocks. The kernel permits a frequency change of up to 500 parts per million (ppm), and chrony slews
+by up to 83,333 ppm by default. So an elapsed time on a native clock has no small bound of its rate
+error. `CLOCK_MONOTONIC_RAW` runs at the rate of the oscillator of the system, which no time daemon
+changes.
+
+`RawClock::new()` gives that clock, on the domain with the identifier `clock::RAW`, which is
+`u32::MAX - 1`, and `Suspend::Pauses`. It needs the `std` feature. It has `now()`, `resolution()`,
+and `domain()`, as `NativeClock` has.
+
+```rust
+use rsasync::clock::{RAW, RawClock};
+
+// `Unsupported` on a target other than Linux.
+if let Ok(clock) = RawClock::new() {
+    let start = clock.now();
+    assert_eq!(start.domain().id(), RAW);
+    assert!(clock.now().compare(start)?.is_ge());
+}
+```
+
+Use it in one of two ways:
+
+- With a rate bound that a qualification of your host type gives, bound the elapsed time yourself:
+  the raw elapsed time, plus or minus that time multiplied by the rate bound.
+- With a publisher of [measured physical time](physical-time.md#measure-an-elapsed-time),
+  `MeasuredClock::elapsed` gives the elapsed time between two marks with a measured bound. The
+  instant of a mark (`Mark::instant()`) is on the raw domain.
+
+The raw clock stops while the system is suspended. An elapsed time across a suspend on it is
+shorter than the real time, and the clock does not show the suspend. `MeasuredClock::elapsed`
+finds a suspend and gives `Elapsed::Unknown`.
+
+The timers and the driver do not take a `RawClock`: the kernel measures their waits on the native
+clocks. On a target other than Linux, `RawClock::new()` gives `Unsupported`, and the native clocks
+are already free of time adjustments (see the next section).
+
 ## Native clock of each target
 
 | Target | `Suspend::Advances` | `Suspend::Pauses` | Resolution |
@@ -52,12 +100,13 @@ count above `u64::MAX` nanoseconds, about 584 years, stays at the last instant o
 | Windows 10 and later, x86_64 and aarch64 | `QueryInterruptTimePrecise` | `QueryUnbiasedInterruptTimePrecise` | 100 ns, the unit of the count |
 | Each other target | None | None | `NativeClock::new` gives `Unsupported` |
 
-- Linux: `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC` are the clocks of the kernel timers. An NTP
-  correction can change their rate a little, but they never step.
+- Linux: `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC` are the clocks of the kernel timers. A time daemon
+  changes their rate, but they never step. For an elapsed time with a small rate bound, use
+  `RawClock`.
 - macOS: `CLOCK_UPTIME_RAW` is the clock of `mach_absolute_time`, and `CLOCK_MONOTONIC_RAW` adds the
   time of sleep. No frequency or time adjustment changes them.
 - Windows: the interrupt time counts sleep and hibernation, and the unbiased interrupt time does
-  not.
+  not. Neither users nor the Windows time service adjust them.
 
 ## The clock of the runtime
 

@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use super::file::{self, Header, Source, WORDS};
 use super::map::{Access, Mapping};
 use super::model::{self, Entry, Model, Sample};
-use super::{Check, Confirmation, MeasuredClock, OpenError, sys};
-use crate::clock::native::RawClock;
+use super::{Check, Confirmation, Elapsed, Mark, MeasuredClock, OpenError, sys};
+use crate::clock::RawClock;
 use crate::time::ReadingSource;
 
 /// The interval of the samples: 5 reads at 40 reads each second.
@@ -222,6 +222,68 @@ fn each_bound_contains_the_time_of_random_paths_and_a_found_stop_confirms_nothin
 }
 
 #[test]
+fn each_bounded_elapsed_time_contains_the_time_of_random_paths_and_a_stop_makes_it_unknown() {
+    let (mut short, mut long, mut stops) = (0_u32, 0_u32, 0);
+    let (mut short_tight, mut long_tight) = (0_u32, 0_u32);
+    for seed in 1..=64_u64 {
+        let mut generator = Generator(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
+        let length = 60 * SEGMENT;
+        let path = RandomPath::new(&mut generator, length);
+        let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
+        let mut entries = Vec::new();
+        let mut raw = INTERVAL;
+        while raw < length {
+            let width = 500 + generator.below(4_501);
+            let latch = raw + generator.below(width + 1);
+            entries.push(model.add(Sample::bracket(raw, path.at(latch), raw + width).unwrap()).0);
+            let skipped = if generator.below(20) == 0 { 2 } else { 1 };
+            raw += skipped * (INTERVAL * 4 / 5 + generator.below(INTERVAL * 2 / 5));
+        }
+        // The entry with a number, from 1, and the number of the newest entry at or before an instant.
+        let entry = |number: u64| entries.get(usize::try_from(number).ok()?.checked_sub(1)?).copied();
+        let at_or_before = |raw: u64| entries.partition_point(|entry| entry.sample.raw <= raw) as u64;
+        let last_raw = entries[entries.len() - 1].sample.raw;
+        for _ in 0..200 {
+            // A span inside one interval or two, or one of 10 to 15 s.
+            let span = if generator.below(2) == 0 {
+                generator.below(2 * INTERVAL)
+            } else {
+                10 * SEGMENT + generator.below(5 * SEGMENT)
+            };
+            let start = entries[0].sample.raw + generator.below(last_raw - entries[0].sample.raw - span);
+            let end = start + span;
+            let result = model::elapsed(at_or_before(start), at_or_before(end) + 1, entry, start, end, AGE_LIMIT);
+            if path.stops_in(start, end) {
+                assert_eq!(result, None, "seed {seed}: {start} to {end}");
+                stops += 1;
+            }
+            if let Some(found) = result {
+                let truth = path.at(end) - path.at(start);
+                assert!(
+                    contains(found, truth),
+                    "seed {seed}: {found:?} from {start} to {end}, truth {truth}"
+                );
+                // A short span has the rate bound over it, about 1.3 ppm with these brackets once a
+                // model has a few seconds of samples. A long span has the bound of the confirmed
+                // readings, below the rate floor alone over it.
+                let (count, tight, limit) = if span < 2 * INTERVAL {
+                    (&mut short, &mut short_tight, span / 500_000 + 3)
+                } else {
+                    (&mut long, &mut long_tight, span / 1_000_000)
+                };
+                *count += 1;
+                *tight += u32::from(found.1 <= limit);
+            }
+        }
+    }
+    assert!(short > 5_000 && long > 5_000 && stops > 100, "{short} {long} {stops}");
+    assert!(
+        short_tight * 10 > short * 9 && long_tight * 10 > long * 9,
+        "{short_tight} of {short}, {long_tight} of {long}"
+    );
+}
+
+#[test]
 fn a_rate_change_beyond_a_quarter_of_the_floor_raises_the_rate_bound() {
     let mut generator = Generator(0x0123_4567_89ab_cdef);
     let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
@@ -354,7 +416,7 @@ fn a_measured_clock_reads_the_model_that_a_publisher_wrote_in_its_file() {
     let path = Reference::new(1_800_000_000_000_000_000);
     let mut generator = Generator(0x0bad_cafe_f00d_d00d);
     let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
-    let start = raw.now();
+    let start = raw.now().as_nanos();
     for number in 0..4 {
         let entry = model
             .add(path.sample(start - (4 - number) * INTERVAL, &mut generator))
@@ -385,7 +447,26 @@ fn a_measured_clock_reads_the_model_that_a_publisher_wrote_in_its_file() {
     assert!(confirmed.estimate().abs_diff(truth) <= confirmed.relative_bound().unwrap());
     assert!(confirmed.relative_bound() <= reading.relative_bound());
     // A mark before the kept samples has expired.
-    assert_eq!(clock.confirm(super::Mark(start - 10 * INTERVAL)), Confirmation::Expired);
+    assert_eq!(clock.confirm(Mark(start - 10 * INTERVAL)), Confirmation::Expired);
+
+    // The elapsed time from a mark between two samples to `mark`, in either order.
+    let earlier = Mark(start - 2 * INTERVAL - INTERVAL / 3);
+    let Elapsed::Bounded { elapsed, bound } = clock.elapsed(mark, earlier) else {
+        panic!("{:?}", clock.elapsed(mark, earlier));
+    };
+    let truth = Duration::from_nanos(path.at(mark.0) - path.at(earlier.0));
+    assert!(
+        elapsed.abs_diff(truth) <= bound,
+        "{elapsed:?} within {bound:?}, truth {truth:?}"
+    );
+    // A mark after the newest sample waits for the next one, and a mark before the kept samples
+    // has expired.
+    let after = Mark(entry.sample.raw + 1);
+    assert_eq!(
+        clock.elapsed(earlier, after),
+        Elapsed::Pending(Duration::from_nanos(INTERVAL))
+    );
+    assert_eq!(clock.elapsed(Mark(start - 10 * INTERVAL), mark), Elapsed::Expired);
 }
 
 #[test]
@@ -410,7 +491,7 @@ fn a_model_file_of_an_earlier_boot_gives_no_bound() {
     let path = Reference::new(1_800_000_000_000_000_000);
     let mut generator = Generator(0x5eed_5eed_5eed_5eed);
     let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
-    let start = raw.now();
+    let start = raw.now().as_nanos();
     for number in 0..4 {
         let entry = model
             .add(path.sample(start - (4 - number) * INTERVAL, &mut generator))

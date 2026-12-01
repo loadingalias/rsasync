@@ -125,7 +125,7 @@ The errors of `rsasync::timer`, `rsasync::clock`, and `rsasync::time` (see [Time
 | `timer::Refused::Closed` | The storage is closed | Terminal: stop the inserts |
 | `timer::Refused::Domain` | The deadline is on another clock domain than the storage | Give a deadline on the domain of the storage |
 | `timer::Closed` | The storage closed before the timer expired | Terminal: the timer does not fire |
-| `clock::Unsupported` | The target has no native clock for the domain | Use a domain that the target has, or inject a clock |
+| `clock::Unsupported` | The target has no native clock for the domain, or no raw clock (`RawClock::new` on a target other than Linux) | Use a domain that the target has, or inject a clock |
 | `time::TimeError::DomainMismatch` | The values are on different clock domains | Compare values of one domain |
 | `time::TimeError::Overflow` | The result is out of the range of its type | Give values with a result in range |
 | `time::TimeError::UnknownBound` | The operation needs an uncertainty bound, and the bound is unknown | Use a source that gives a bound |

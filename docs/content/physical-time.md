@@ -201,6 +201,49 @@ sample after the mark passed its check, so a fault that the check finds makes it
 wrong. Use it for a time that you store as evidence. A mark is valid on its host until the kept
 samples move past it, 128 samples. After that, it gives `Confirmation::Expired`.
 
+### Measure an elapsed time
+
+`MeasuredClock::elapsed(first, second)` gives the time of the reference that passed between two
+marks of this host, in either order. Its bound comes from the samples of the publisher, so you need
+no rate bound of your own. Use it, for example, to move a time interval forward by the local
+elapsed time.
+
+```rust
+use std::path::Path;
+
+use rsasync::clock::{Elapsed, MeasuredClock};
+
+let clock = MeasuredClock::open(&[Path::new("/run/rsasync/ptp0")], 0)?;
+let (_, start) = clock.read();
+// Later, and after the next sample of the publisher:
+let (_, end) = clock.read();
+match clock.elapsed(start, end) {
+    Elapsed::Bounded { elapsed, bound } => { /* the time passed is in elapsed ± bound */ }
+    Elapsed::Pending(wait) => { /* ask again after `wait` */ }
+    Elapsed::Unknown | Elapsed::Expired => { /* the elapsed time is not known */ }
+}
+```
+
+| Result | When |
+| --- | --- |
+| `Elapsed::Bounded { elapsed, bound }` | A sample after the later mark passed its check, and each sample between the marks passed its check, in one model |
+| `Elapsed::Pending(wait)` | No sample after the later mark yet. Ask again after `wait`, the interval of the samples |
+| `Elapsed::Unknown` | A sample between the marks missed its check, for example after a suspend, or no model reaches both marks |
+| `Elapsed::Expired` | The kept samples no longer reach back to the earlier mark, 128 samples, about 16 s with the default budget |
+
+Two estimates give the bound, and the result takes the narrower one:
+
+- The raw time of each interval between two samples, at the rate that the samples measure. Its
+  bound is that time multiplied by ρ and the uncertainty of the rate. Over 1 s with a ρ of 1 ppm,
+  this is about 1 µs.
+- The difference of the confirmed readings at the two marks. Its bound is the sum of their bounds,
+  1.2 to 1.6 µs at the median confirmed bounds of [Evidence](#evidence), and it
+  does not grow with the time between the marks.
+
+The marks are instants of `CLOCK_MONOTONIC_RAW`, so a time daemon does not move the result.
+`Mark::instant()` gives the instant of a mark on the raw domain (see
+[Read the raw clock](clocks.md#read-the-raw-clock)).
+
 ### Errors
 
 | Error | Cause | Recovery |
@@ -219,7 +262,8 @@ samples move past it, 128 samples. After that, it gives `Confirmation::Expired`.
 ### Limits
 
 - A system suspend stops the raw clock, so an immediate reading can be wrong until the next
-  sample. The check of that sample misses, so a confirmed reading cannot be wrong for this reason.
+  sample. The check of that sample misses, so a confirmed reading and an elapsed time cannot be
+  wrong for this reason.
   The check finds a stop that is larger than its allowance: the two half brackets, plus the rate
   bound and the uncertainty of the rate over the interval, about 2 µs on EC2. A smaller step of the
   raw clock is outside the bound of both readings.
@@ -288,3 +332,5 @@ checker read the PTP clock with its own code twice each second and compared each
   publisher raised ρ. Its qualified floor is 3 ppm. On i7i.xlarge, 1 ppm held at the floor.
 - The relative bound has no error of the PTP clock against UTC, because the in-tree ENA driver does
   not publish it.
+- `MeasuredClock::elapsed` has no run on these hosts yet. Its model tests check it over random
+  paths of the reference.

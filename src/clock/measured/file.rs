@@ -3,7 +3,7 @@
 
 use crate::sync::atomic::{AtomicU64, Ordering};
 
-use super::model::{Entry, KEPT, Sample, slot};
+use super::model::{self, Entry, KEPT, Sample, slot};
 use super::sequence;
 
 /// The first word of a model file: "rsasyncT".
@@ -65,6 +65,18 @@ pub(super) enum Pair {
     Expired,
 }
 
+/// What a reader finds for the elapsed time between two raw instants.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Span {
+    /// The entries reach over both instants: the elapsed reference time and its bound, or `None`
+    /// when an entry between them did not pass its check.
+    Found(Option<(u64, u64)>),
+    /// The later instant is after the newest entry, at this raw instant.
+    Pending(u64),
+    /// The kept entries do not reach back to the earlier instant.
+    Expired,
+}
+
 /// Clears the entries and writes `header`, so a new publisher starts with no sample.
 pub(super) fn reset(words: &Words, header: Header) {
     sequence::write(&words[SEQUENCE_WORD], || {
@@ -120,28 +132,51 @@ pub(super) fn newest(words: &Words) -> Option<(Header, Option<Entry>)> {
 pub(super) fn pair(words: &Words, raw: u64) -> Option<(Header, Pair)> {
     sequence::read(&words[SEQUENCE_WORD], || {
         let header = header(words)?;
-        let newest = load(words, NEWEST_WORD);
-        if newest == 0 {
+        let pair = match at_or_before(words, raw) {
             // A new publisher with no sample yet.
-            return Some((header, Pair::Pending(0)));
-        }
-        let mut after: Option<Entry> = None;
-        // From the newest entry back, at most each kept entry.
-        for number in (newest.saturating_sub(KEPT as u64 - 1).max(1)..=newest).rev() {
-            let Some(before) = entry(words, number) else {
-                break;
-            };
-            if before.sample.raw <= raw {
-                return Some((
-                    header,
-                    after.map_or(Pair::Pending(before.sample.raw), |after| Pair::Found(before, after)),
-                ));
-            }
-            after = Some(before);
-        }
-        Some((header, Pair::Expired))
+            None if load(words, NEWEST_WORD) == 0 => Pair::Pending(0),
+            None => Pair::Expired,
+            Some(before) => entry(words, before.number + 1)
+                .map_or(Pair::Pending(before.sample.raw), |after| Pair::Found(before, after)),
+        };
+        Some((header, pair))
     })
     .flatten()
+}
+
+/// The header and what the entries give for the elapsed time from the raw instant `start` to
+/// `end`, `start <= end`, or `None` as for [`newest`].
+pub(super) fn span(words: &Words, start: u64, end: u64) -> Option<(Header, Span)> {
+    sequence::read(&words[SEQUENCE_WORD], || {
+        let header = header(words)?;
+        let span = match (at_or_before(words, start), at_or_before(words, end)) {
+            (_, None) if load(words, NEWEST_WORD) == 0 => Span::Pending(0),
+            (Some(first), Some(last)) => match entry(words, last.number + 1) {
+                Some(after) => Span::Found(model::elapsed(
+                    first.number,
+                    after.number,
+                    |number| entry(words, number),
+                    start,
+                    end,
+                    header.age_limit,
+                )),
+                None => Span::Pending(last.sample.raw),
+            },
+            _ => Span::Expired,
+        };
+        Some((header, span))
+    })
+    .flatten()
+}
+
+/// The newest kept entry at or before the raw instant `raw`, or `None` when the kept entries do
+/// not reach back to it. It looks at most at each kept entry.
+fn at_or_before(words: &Words, raw: u64) -> Option<Entry> {
+    let newest = load(words, NEWEST_WORD);
+    (newest.saturating_sub(KEPT as u64 - 1).max(1)..=newest)
+        .rev()
+        .map_while(|number| entry(words, number))
+        .find(|entry| entry.sample.raw <= raw)
 }
 
 fn load(words: &Words, word: usize) -> u64 {

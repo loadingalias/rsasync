@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
-# The evidence of measured physical time (R113) on an EC2 host with the ENA PTP hardware clock:
-# the targets aws-linux-x64-h1 (i7i.xlarge) and aws-linux-arm64-h2 (i8g.xlarge), on Ubuntu 26.04.
-# From the root of the checkout:
+# The evidence of measured physical time (R113, and R115 with the argument `elapsed`) on an EC2
+# host with the ENA PTP hardware clock: the targets aws-linux-x64-h1 (i7i.xlarge) and
+# aws-linux-arm64-h2 (i8g.xlarge), on Ubuntu 26.04. From the root of the checkout:
 #
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh
+#   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh elapsed
+#
+# With `elapsed` (R115), the steps 2 and 3 below are these. chrony stops, one publisher runs at the
+# qualified floor of the host, and the checker checks each reading and each elapsed time for 270 s.
+# `probe time rates` changes the frequency of the kernel by +500 ppm from 60 s to 120 s, and gives
+# the rate of CLOCK_MONOTONIC and of the raw clock against the PTP clock before, during, and after.
+# It restores the frequency, and chrony starts again. For the wrong implementation of R115, run the
+# same command in a scratch copy where both `CLOCK_MONOTONIC_RAW` constants of src/clock (native.rs
+# and measured/ptp.rs) are 1, CLOCK_MONOTONIC: the publisher misses its checks at the change, and
+# the rate of its clock moves by about 500 ppm, far beyond ρ.
 #
 # 1. Turn on the PTP clock of the ENA device, and make it the preferred source of chrony, as the
 #    EC2 guide for the clock gives.
@@ -40,6 +50,32 @@ echo 'refclock PHC /dev/ptp0 poll 0 delay 0.000010 prefer' | sudo tee /etc/chron
 sudo systemctl restart chrony
 sleep 30
 chronyc -n sources
+
+if [ "${1:-}" = elapsed ]; then
+    # The qualified floors of ρ (R113): 1 ppm on i7i.xlarge, 3 ppm on i8g.xlarge.
+    floor=1000
+    [ "$(uname -m)" = aarch64 ] && floor=3000
+    cargo build --release --locked -p probe
+    probe="$PWD/target/release/probe"
+    sudo systemctl stop chrony
+    sudo mkdir -p /run/rsasync
+    sudo "$probe" time publish --device /dev/ptp0 --model "$model" --floor-ppb "$floor" --seconds 300 >"$out/a.json" &
+    # The kept samples fill in 16 s.
+    sleep 20
+    sudo "$probe" time check --model "$model" --writer 0 --device /dev/ptp0 --rate 2 --seconds 270 >"$out/check.json" &
+    check=$!
+    sudo "$probe" time rates --device /dev/ptp0 --seconds 240 --ppm 500 --at 60 --for 60
+    wait "$check" || echo "the checker ended with status $?"
+    sudo pkill -f "^$probe time publish" || true
+    sleep 1
+    sudo systemctl start chrony
+    echo "publisher, each minute:"
+    cat "$out/a.json"
+    grep -E '"miss"' "$out/check.json" | head -20 || true
+    tail -4 "$out/check.json"
+    rm -rf "$out"
+    exit 0
+fi
 
 # 2. The run. With the setup, it ends within the 60 min lease of an evidence host.
 echo "device counters before: $(sudo cat "$counters" 2>&1 | tr '\n' ' ' || true)"

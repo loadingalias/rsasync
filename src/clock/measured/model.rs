@@ -268,3 +268,52 @@ pub(super) fn confirm(before: &Entry, after: &Entry, raw: u64, age_limit: u64) -
     let estimate = low + (high - low) / 2;
     Some((u64::try_from(estimate).ok()?, clamp((high - estimate).cast_unsigned())))
 }
+
+/// The elapsed reference time from the raw instant `start` to `end`, and its bound, from the
+/// entries with the numbers `first` to `last` that `entry` gives. `first` is at or before `start`,
+/// and `last` is after `end`. `None` when an entry after `first` did not pass its check: a stop of
+/// the raw clock, a step of the reference, or a new model lies between the instants.
+///
+/// Two estimates hold, and the result is their intersection. One is the raw time of each interval
+/// at the rate of its entry, with the rate bound of that entry, as for an immediate reading. It is
+/// narrow over a short span. The other is the difference of the confirmed readings at `start` and
+/// at `end`, whose bound does not grow with the span.
+pub(super) fn elapsed(
+    first: u64,
+    last: u64,
+    entry: impl Fn(u64) -> Option<Entry>,
+    start: u64,
+    end: u64,
+    age_limit: u64,
+) -> Option<(u64, u64)> {
+    let (mut sum, mut bound) = (0_i128, 0_u128);
+    let mut before = entry(first)?;
+    for number in first + 1..=last {
+        let after = entry(number)?;
+        if !after.checked {
+            return None;
+        }
+        let raw = end.min(after.sample.raw).saturating_sub(start.max(before.sample.raw));
+        let raw_i = i128::from(raw);
+        sum += raw_i + raw_i * i128::from(before.rate_ppt) / PPT.cast_signed();
+        // 1 ns for the rounding of each interval.
+        bound += scale(raw, before.rate_bound_ppt) + 1;
+        before = after;
+    }
+    let (at_start, start_bound) = confirm(&entry(first)?, &entry(first + 1)?, start, age_limit)?;
+    let (at_end, end_bound) = confirm(&entry(last - 1)?, &entry(last)?, end, age_limit)?;
+    let difference = i128::from(at_end) - i128::from(at_start);
+    let difference_bound = i128::from(start_bound) + i128::from(end_bound);
+    let bound = bound.cast_signed();
+    // The reference does not run back in one model.
+    let low = (sum - bound).max(difference - difference_bound).max(0);
+    let high = (sum + bound).min(difference + difference_bound);
+    if low > high {
+        return None;
+    }
+    let estimate = low + (high - low) / 2;
+    Some((
+        clamp(estimate.cast_unsigned()),
+        clamp((high - estimate).cast_unsigned()),
+    ))
+}

@@ -9,8 +9,9 @@
 //!   the program runs, for example a retry interval.
 //!
 //! [`NativeClock`] reads the clock of the operating system, with the `std` feature. Its two
-//! domains have the identifier [`NATIVE`]. [`InjectedClock`] moves only when its owner advances it,
-//! so a test controls the time. It works without `std`.
+//! domains have the identifier [`NATIVE`]. [`RawClock`] reads the oscillator of the system, which
+//! no time daemon slews, on the domain [`RAW`]. [`InjectedClock`] moves only when its owner
+//! advances it, so a test controls the time. It works without `std`.
 //!
 //! The runtime and its driver read the time only through a clock of this module: each deadline,
 //! wait, and backoff, too. So the time of a run enters it at one transition.
@@ -47,10 +48,11 @@ use crate::time::{ClockDomain, Instant, TimeError};
 
 #[cfg(feature = "std")]
 pub use measured::{
-    Check, Confirmation, Mark, MeasuredClock, OpenError, Publisher, PublisherSettings, PublisherState, SampleError,
+    Check, Confirmation, Elapsed, Mark, MeasuredClock, OpenError, Publisher, PublisherSettings, PublisherState,
+    SampleError,
 };
 #[cfg(feature = "std")]
-pub use native::NativeClock;
+pub use native::{NativeClock, RawClock};
 #[cfg(feature = "std")]
 pub use physical::PhysicalClock;
 
@@ -58,6 +60,14 @@ pub use physical::PhysicalClock;
 /// [`Suspend`](crate::time::Suspend) value. An
 /// injected clock uses another identifier.
 pub const NATIVE: u32 = u32::MAX;
+
+/// The identifier of the raw clock domain: the oscillator of the system. The domain has
+/// [`Suspend::Pauses`](crate::time::Suspend::Pauses). `RawClock` reads it, with the `std` feature.
+pub const RAW: u32 = u32::MAX - 1;
+
+/// The domain of the raw clock, and of each [`Mark`].
+#[cfg(feature = "std")]
+const RAW_DOMAIN: ClockDomain = ClockDomain::new(RAW, crate::time::Suspend::Pauses);
 
 /// The target has no native clock for the requested domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

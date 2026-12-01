@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use super::{NATIVE, Unsupported};
+use super::{NATIVE, RAW_DOMAIN, Unsupported};
 use crate::time::{ClockDomain, Instant, Suspend};
 
 /// The native monotonic clock of one clock domain. Each read is one read of the clock of the
@@ -73,31 +73,69 @@ impl NativeClock {
     }
 }
 
-/// `CLOCK_MONOTONIC_RAW` of Linux: the oscillator of the system, which no time daemon slews or
-/// steps. Measured physical time reads it, so it has the cfg of that code. It does not advance
+/// The raw monotonic clock of the system: its oscillator, which no time daemon slews or steps.
+/// Each read is one read of the clock of the operating system, with no system call where the system
+/// maps its clock into the process.
+///
+/// Its domain has the identifier [`RAW`](super::RAW) and [`Suspend::Pauses`]: the clock stops
 /// while the system is suspended.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(all(test, loom))
-))]
+///
+/// | Target | Clock | Resolution |
+/// | --- | --- | --- |
+/// | Linux, x86_64 and aarch64 | `CLOCK_MONOTONIC_RAW` | `clock_getres` |
+/// | Each other target | None: [`RawClock::new`] gives [`Unsupported`] | |
+///
+/// On Linux, a time daemon changes the rate of the native clocks: chrony slews them by up to
+/// 83,333 parts per 10^6 by default. The rate of the raw clock changes only with its oscillator,
+/// so an elapsed time on it has a small rate bound. A qualification of the host type gives that
+/// bound, or [`MeasuredClock::elapsed`](super::MeasuredClock::elapsed) measures it. The timers and
+/// the driver do not take this clock: the kernel measures their waits on the native clocks.
+///
+/// ```
+/// use rsasync::clock::{RAW, RawClock};
+///
+/// // `Unsupported` on a target other than Linux.
+/// if let Ok(clock) = RawClock::new() {
+///     let start = clock.now();
+///     assert_eq!(start.domain().id(), RAW);
+///     assert!(clock.now().compare(start)?.is_ge());
+/// }
+/// # Ok::<(), rsasync::time::TimeError>(())
+/// ```
 #[derive(Debug, Clone, Copy)]
-pub(super) struct RawClock(sys::Source);
+pub struct RawClock {
+    resolution: Duration,
+    source: sys::Source,
+}
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(all(test, loom))
-))]
 impl RawClock {
-    /// The raw clock, or `None` when the kernel does not know it.
-    pub(super) fn new() -> Option<Self> {
-        sys::Source::raw().map(|(source, _)| Self(source))
+    /// The raw clock of the system.
+    ///
+    /// # Errors
+    ///
+    /// [`Unsupported`] on a target other than Linux, or when the kernel does not know the clock.
+    pub fn new() -> Result<Self, Unsupported> {
+        let (source, resolution) = sys::Source::raw().ok_or(Unsupported)?;
+        Ok(Self { resolution, source })
     }
 
-    /// The nanoseconds since the origin of the clock.
-    pub(super) fn now(self) -> u64 {
-        self.0.now()
+    /// The domain of the clock.
+    #[must_use]
+    pub fn domain(self) -> ClockDomain {
+        RAW_DOMAIN
+    }
+
+    /// The resolution that the operating system reports for the clock.
+    #[must_use]
+    pub fn resolution(self) -> Duration {
+        self.resolution
+    }
+
+    /// The current instant of the clock. It is never before an instant that a read before it gave,
+    /// on any thread.
+    #[must_use]
+    pub fn now(self) -> Instant {
+        Instant::new(RAW_DOMAIN, self.source.now())
     }
 }
 
@@ -124,7 +162,6 @@ cfg_select! {
             #[cfg(target_os = "macos")]
             const CLOCKS: [c_int; 2] = [CLOCK_MONOTONIC_RAW, CLOCK_UPTIME_RAW];
             /// The same value on Linux and macOS.
-            #[cfg(any(target_os = "macos", not(all(test, loom))))]
             const CLOCK_MONOTONIC_RAW: c_int = 4;
             #[cfg(target_os = "macos")]
             const CLOCK_UPTIME_RAW: c_int = 8;
@@ -164,10 +201,13 @@ cfg_select! {
                     })
                 }
 
-                /// `CLOCK_MONOTONIC_RAW` of Linux, and its resolution.
-                #[cfg(all(target_os = "linux", not(all(test, loom))))]
+                /// `CLOCK_MONOTONIC_RAW` of Linux, and its resolution. macOS gives none: its two native
+                /// clocks are already raw.
                 pub(super) fn raw() -> Option<(Self, Duration)> {
-                    Self::checked(CLOCK_MONOTONIC_RAW)
+                    cfg_select! {
+                        target_os = "linux" => Self::checked(CLOCK_MONOTONIC_RAW),
+                        _ => None,
+                    }
                 }
 
                 /// `clock` and its resolution, when the system knows the clock.
@@ -242,6 +282,11 @@ cfg_select! {
                     Some((Self(suspend), Duration::from_nanos(100)))
                 }
 
+                /// No raw clock: the interrupt time is already free of time adjustments.
+                pub(super) fn raw() -> Option<(Self, Duration)> {
+                    None
+                }
+
                 /// The nanoseconds since the start of the system.
                 #[expect(unsafe_code, reason = "the call writes only the count that it gets")]
                 pub(super) fn now(self) -> u64 {
@@ -271,6 +316,10 @@ cfg_select! {
 
             impl Source {
                 pub(super) fn new(_suspend: Suspend) -> Option<(Self, Duration)> {
+                    None
+                }
+
+                pub(super) fn raw() -> Option<(Self, Duration)> {
                     None
                 }
 

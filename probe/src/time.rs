@@ -5,10 +5,15 @@
 //! probe time publish --device /dev/ptp0 --model /run/rsasync/ptp0 --floor-ppb 1000 --seconds 1800
 //! probe time read --model /run/rsasync/ptp0 --writer 0 --rate 1000 --seconds 1800
 //! probe time check --model /run/rsasync/ptp0 --writer 0 --device /dev/ptp0 --rate 2 --seconds 1800
+//! probe time rates --device /dev/ptp0 --seconds 240 --ppm 500 --at 60 --for 60
 //! ```
 //!
 //! Each mode prints JSON lines. The publisher prints its state each minute. The checker prints one
-//! line for each reading, with its relative bound or 0 for none, and a summary.
+//! line for each reading, with its relative bound or 0 for none, and a summary. The summary also
+//! checks the elapsed time between each confirmed mark and the marks 1, 4, and 20 readings before
+//! it. `rates`, as root, changes the frequency of the kernel by `--ppm` from second `--at` for
+//! `--for` seconds, and gives the rate of `CLOCK_MONOTONIC` and of the raw clock against the PTP
+//! clock before, during, and after the change. It restores the frequency, also after a failure.
 
 use core::ffi::{c_int, c_long, c_uint, c_ulong};
 use core::time::Duration;
@@ -21,9 +26,9 @@ use std::thread;
 use std::time::Instant;
 
 use rsasync::clock::{
-    Check, Confirmation, Mark, MeasuredClock, OpenError, PhysicalClock, Publisher, PublisherSettings,
+    Check, Confirmation, Elapsed, Mark, MeasuredClock, OpenError, PhysicalClock, Publisher, PublisherSettings,
 };
-use rsasync::time::{Reading, ReadingSource};
+use rsasync::time::ReadingSource;
 
 use super::value;
 
@@ -37,7 +42,8 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
         Some((mode, rest)) if mode == "publish" => publish(rest),
         Some((mode, rest)) if mode == "read" => read(rest),
         Some((mode, rest)) if mode == "check" => check(rest),
-        _ => Err("usage: probe time publish|read|check, as the module documentation shows".to_owned()),
+        Some((mode, rest)) if mode == "rates" => rates(rest),
+        _ => Err("usage: probe time publish|read|check|rates, as the module documentation shows".to_owned()),
     }
 }
 
@@ -118,13 +124,10 @@ struct Bounds {
 }
 
 impl Bounds {
-    /// Adds the relative bound of `reading`, and checks it against the truth.
-    fn add(&mut self, reading: Reading, truth: Truth) -> Result<(), String> {
-        let Some(bound) = reading.relative_bound() else {
-            return Ok(());
-        };
+    /// Adds `bound`, and checks `estimate` with it against the truth.
+    fn add(&mut self, estimate: Duration, bound: Duration, truth: Truth) -> Result<(), String> {
         let bound = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
-        let estimate = u64::try_from(reading.estimate().as_nanos()).unwrap_or(u64::MAX);
+        let estimate = u64::try_from(estimate.as_nanos()).unwrap_or(u64::MAX);
         // 1 ns for the rate of the device over the few microseconds between the two reads.
         if estimate.abs_diff(truth.time) > bound + truth.half + 1 {
             self.misses += 1;
@@ -166,6 +169,10 @@ fn check(arguments: &[String]) -> Result<(), String> {
     let mut outcomes = [0_u64; 4];
     let (mut fallback, mut refused) = (0_u64, 0_u64);
     let mut pending: VecDeque<(Mark, Truth)> = VecDeque::new();
+    // The marks that the checker confirmed, newest last, and the elapsed times of each lag of `LAGS`.
+    let mut earlier_marks: VecDeque<(Mark, Truth)> = VecDeque::new();
+    let mut elapsed: [Bounds; 3] = Default::default();
+    let mut elapsed_outcomes = [[0_u64; 4]; 3];
     let start = Instant::now();
     while start.elapsed() < limit {
         let before = raw();
@@ -177,8 +184,11 @@ fn check(arguments: &[String]) -> Result<(), String> {
             thread::sleep(pause);
             continue;
         };
-        if reading.source() == ReadingSource::PtpClock {
-            immediate.add(reading, truth)?;
+        if let Some(bound) = reading
+            .relative_bound()
+            .filter(|_| reading.source() == ReadingSource::PtpClock)
+        {
+            immediate.add(reading.estimate(), bound, truth)?;
             pending.push_back((mark, truth));
         } else {
             fallback += 1;
@@ -194,11 +204,41 @@ fn check(arguments: &[String]) -> Result<(), String> {
             match clock.confirm(mark) {
                 Confirmation::Confirmed(reading) => {
                     outcomes[0] += 1;
-                    confirmed.add(reading, truth)?;
+                    if let Some(bound) = reading.relative_bound() {
+                        confirmed.add(reading.estimate(), bound, truth)?;
+                    }
                 }
                 Confirmation::Pending(_) => outcomes[1] += 1,
                 Confirmation::Unknown => outcomes[2] += 1,
                 _ => outcomes[3] += 1,
+            }
+            // The sample after this mark came, so the elapsed time to each earlier mark is known
+            // or unknown, not pending.
+            for ((lag, bounds), counts) in LAGS.into_iter().zip(&mut elapsed).zip(&mut elapsed_outcomes) {
+                let Some(&(earlier, before)) = earlier_marks
+                    .len()
+                    .checked_sub(lag)
+                    .and_then(|at| earlier_marks.get(at))
+                else {
+                    continue;
+                };
+                match clock.elapsed(earlier, mark) {
+                    Elapsed::Bounded { elapsed, bound } => {
+                        counts[0] += 1;
+                        let truth = Truth {
+                            time: truth.time.saturating_sub(before.time),
+                            half: truth.half + before.half,
+                        };
+                        bounds.add(elapsed, bound, truth)?;
+                    }
+                    Elapsed::Pending(_) => counts[1] += 1,
+                    Elapsed::Unknown => counts[2] += 1,
+                    Elapsed::Expired => counts[3] += 1,
+                }
+            }
+            earlier_marks.push_back((mark, truth));
+            if earlier_marks.len() > LAGS[2] {
+                earlier_marks.pop_front();
             }
         }
         line(format_args!(
@@ -218,6 +258,123 @@ fn check(arguments: &[String]) -> Result<(), String> {
         kernel.get(kernel.len() / 2).copied().unwrap_or(0),
         kernel.last().copied().unwrap_or(0)
     ))?;
+    for ((lag, bounds), [bounded, pendings, unknowns, expired]) in
+        LAGS.into_iter().zip(&mut elapsed).zip(elapsed_outcomes)
+    {
+        line(format_args!(
+            "{{\"elapsed_lag\":{lag},\"bounds\":{},\"bounded\":{bounded},\"pending\":{pendings},\"unknown\":{unknowns},\"expired\":{expired}}}",
+            bounds.summary()
+        ))?;
+    }
+    Ok(())
+}
+
+/// The lags, in confirmed readings, of the elapsed times that the checker checks: 0.5 s, 2 s, and
+/// 10 s at 2 readings each second.
+const LAGS: [usize; 3] = [1, 4, 20];
+
+/// One change of the frequency of the kernel: `ADJ_FREQUENCY` of `include/uapi/linux/timex.h`.
+const ADJ_FREQUENCY: c_uint = 0x0002;
+
+/// The unit of the frequency of the kernel: 2^-16 ppm.
+const FREQUENCY_PER_PPM: c_long = 65_536;
+
+/// `struct timex` of glibc and musl on these 64-bit targets, with the fields after `freq` as words.
+#[repr(C)]
+struct Timex {
+    modes: c_uint,
+    offset: c_long,
+    freq: c_long,
+    rest: [c_long; 23],
+}
+
+const _: () = {
+    assert!(size_of::<Timex>() == 208);
+    assert!(core::mem::offset_of!(Timex, freq) == 16);
+};
+
+#[expect(unsafe_code, reason = "the C library gives this function")]
+unsafe extern "C" {
+    fn adjtimex(buf: *mut Timex) -> c_int;
+}
+
+/// The frequency of the kernel, after a change to `set` when it is `Some`, which needs root.
+#[expect(unsafe_code, reason = "the call reads and writes only the `timex` that it gets")]
+fn frequency(set: Option<c_long>) -> Result<c_long, String> {
+    let mut timex = Timex {
+        modes: if set.is_some() { ADJ_FREQUENCY } else { 0 },
+        offset: 0,
+        freq: set.unwrap_or(0),
+        rest: [0; 23],
+    };
+    // SAFETY: `timex` is a valid `struct timex` for the call to read and write.
+    if unsafe { adjtimex(&raw mut timex) } == -1 {
+        return Err(format!("adjtimex: {}", std::io::Error::last_os_error()));
+    }
+    Ok(timex.freq)
+}
+
+fn rates(arguments: &[String]) -> Result<(), String> {
+    let device = File::open(value::<PathBuf>(arguments, "device")?).map_err(|error| error.to_string())?;
+    let seconds: u64 = value(arguments, "seconds")?;
+    let ppm: c_long = value(arguments, "ppm")?;
+    let at: u64 = value(arguments, "at")?;
+    let until = at + value::<u64>(arguments, "for")?;
+    let original = frequency(None)?;
+    let changed = original + ppm * FREQUENCY_PER_PPM;
+    line(format_args!("{{\"frequency\":{original},\"changed\":{changed}}}"))?;
+    // The frequency comes back also when a read below fails. A failed restore leaves the clock of
+    // the host fast, so it stops the probe at once.
+    let restore = core::mem::DropGuard::new(original, |original| {
+        if frequency(Some(original)).is_err() {
+            std::process::abort();
+        }
+    });
+    // For each second: the bracket of the PTP clock in `CLOCK_MONOTONIC`, and in the raw clock.
+    let mut points: Vec<(u64, [Bracket; 2])> = Vec::new();
+    let start = Instant::now();
+    for second in 0..seconds {
+        thread::sleep(Duration::from_secs(second).saturating_sub(start.elapsed()));
+        if second == at {
+            frequency(Some(changed))?;
+        } else if second == until {
+            frequency(Some(original))?;
+        }
+        if let (Some(monotonic), Some(raw)) = (bracket(&device, CLOCK_MONOTONIC), bracket(&device, CLOCK_MONOTONIC_RAW))
+        {
+            points.push((second, [monotonic, raw]));
+        }
+    }
+    drop(restore);
+    line(format_args!("{{\"restored\":{}}}", frequency(None)?))?;
+    // The rate of each clock against the PTP clock in each window, in parts per 10^9, from its first
+    // and last point. Each window leaves out 2 s at each change.
+    let windows = [
+        ("before", 0, at.saturating_sub(2)),
+        ("during", at + 2, until.saturating_sub(2)),
+        ("after", until + 2, seconds),
+    ];
+    for (name, from, to) in windows {
+        let inside: Vec<_> = points
+            .iter()
+            .filter(|(second, _)| (from..to).contains(second))
+            .collect();
+        let (Some((_, first)), Some((_, last))) = (inside.first(), inside.last()) else {
+            continue;
+        };
+        let rate = |clock: usize| {
+            let reference = i128::from(last[clock].reference) - i128::from(first[clock].reference);
+            let local = i128::from(last[clock].local) - i128::from(first[clock].local);
+            (local - reference) * 1_000_000_000 / reference.max(1)
+        };
+        line(format_args!(
+            "{{\"window\":\"{name}\",\"points\":{},\"monotonic_ppb\":{},\"raw_ppb\":{},\"half_ns\":{}}}",
+            inside.len(),
+            rate(0),
+            rate(1),
+            first[1].half.max(last[1].half).max(first[0].half).max(last[0].half)
+        ))?;
+    }
     Ok(())
 }
 
@@ -253,6 +410,7 @@ struct Timespec {
     nsec: c_long,
 }
 
+const CLOCK_MONOTONIC: c_int = 1;
 const CLOCK_MONOTONIC_RAW: c_int = 4;
 
 #[expect(unsafe_code, reason = "the C library gives these functions")]
@@ -274,13 +432,21 @@ fn nanos(time: ClockTime) -> u64 {
     u64::try_from(time.sec).unwrap_or(0) * 1_000_000_000 + u64::from(time.nsec)
 }
 
-/// The time of the device at the raw instant between `before` and `after`, from the narrowest of
-/// 5 brackets that the device gives after them, or `None` when the device refuses the read.
+/// The time of the PTP clock at an instant of a local clock: the middle of the narrowest bracket.
+#[derive(Clone, Copy)]
+struct Bracket {
+    local: u64,
+    reference: u64,
+    half: u64,
+}
+
+/// The narrowest of 5 brackets of the device in `clock`, or `None` when the device refuses the
+/// read.
 #[expect(unsafe_code, reason = "a PTP hardware clock is read only through `ioctl`")]
-fn truth(device: &File, before: u64, after: u64) -> Option<Truth> {
+fn bracket(device: &File, clock: c_int) -> Option<Bracket> {
     let mut request = Extended {
         samples: 5,
-        clock: CLOCK_MONOTONIC_RAW,
+        clock,
         reserved: [0; 2],
         times: [[ClockTime::default(); 3]; 25],
     };
@@ -293,13 +459,23 @@ fn truth(device: &File, before: u64, after: u64) -> Option<Truth> {
         .iter()
         .min_by_key(|[start, _, end]| nanos(*end).saturating_sub(nanos(*start)))
         .copied()?;
-    let (start, time, end) = (nanos(start), nanos(time), nanos(end));
-    // The device read its time between `start` and `end`, after the reading between `before`
-    // and `after`: the time at the middle of the reading, and the distance to the middles.
+    let (start, end) = (nanos(start), nanos(end));
+    Some(Bracket {
+        local: start + end.saturating_sub(start) / 2,
+        reference: nanos(time),
+        half: end.saturating_sub(start).div_ceil(2),
+    })
+}
+
+/// The time of the device at the raw instant between `before` and `after`, from the narrowest of
+/// 5 brackets that the device gives after them, or `None` when the device refuses the read.
+fn truth(device: &File, before: u64, after: u64) -> Option<Truth> {
+    let bracket = bracket(device, CLOCK_MONOTONIC_RAW)?;
+    // The device read its time in the bracket, after the reading between `before` and `after`:
+    // the time at the middle of the reading, and the distance to the middles.
     let reading = before + after.saturating_sub(before) / 2;
-    let device = start + end.saturating_sub(start) / 2;
     Some(Truth {
-        time: time.saturating_sub(device.saturating_sub(reading)),
-        half: end.saturating_sub(start).div_ceil(2) + after.saturating_sub(before).div_ceil(2),
+        time: bracket.reference.saturating_sub(bracket.local.saturating_sub(reading)),
+        half: bracket.half + after.saturating_sub(before).div_ceil(2),
     })
 }

@@ -6,13 +6,13 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use super::file::{self, Header, Pair, Source, WORDS};
+use super::file::{self, Header, Pair, Source, Span, WORDS};
 use super::map::{Access, Mapping};
 use super::model::{self, Model};
 use super::ptp::{self, Device, Failure};
-use super::{Check, Confirmation, Mark, OpenError, PublisherSettings, PublisherState, SampleError};
+use super::{Check, Confirmation, Elapsed, Mark, OpenError, PublisherSettings, PublisherState, SampleError};
 use crate::clock::PhysicalClock;
-use crate::clock::native::RawClock;
+use crate::clock::RawClock;
 use crate::time::{Reading, ReadingSource};
 
 /// The bytes of a model file.
@@ -86,7 +86,7 @@ impl Publisher {
         {
             return Err(OpenError::Settings);
         }
-        let raw = RawClock::new().ok_or(OpenError::Unsupported)?;
+        let raw = RawClock::new().map_err(|_| OpenError::Unsupported)?;
         // Without the boot ID, a reader could take the samples of an earlier boot.
         let boot = boot().map_err(|_| OpenError::Unsupported)?;
         let ahead = nanos(settings.reference_ahead_of_utc);
@@ -99,7 +99,7 @@ impl Publisher {
             Failure::Call(error) => OpenError::Device(error.kind()),
             Failure::Invalid => OpenError::Device(io::ErrorKind::InvalidData),
         })?;
-        let last = raw.now();
+        let last = raw.now().as_nanos();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -142,7 +142,7 @@ impl Publisher {
     }
 
     pub(super) fn sample(&mut self) -> Result<Check, SampleError> {
-        let now = self.raw.now();
+        let now = self.raw.now().as_nanos();
         let wait = self.next_at().saturating_sub(now);
         if wait > 0 {
             return Err(SampleError::Early(Duration::from_nanos(wait)));
@@ -162,7 +162,7 @@ impl Publisher {
     }
 
     pub(super) fn next_sample(&self) -> Duration {
-        Duration::from_nanos(self.next_at().saturating_sub(self.raw.now()))
+        Duration::from_nanos(self.next_at().saturating_sub(self.raw.now().as_nanos()))
     }
 
     pub(super) fn state(&self) -> PublisherState {
@@ -194,7 +194,7 @@ impl Clock {
         if !(1..=MODELS_MAX).contains(&paths.len()) {
             return Err(OpenError::Settings);
         }
-        let raw = RawClock::new().ok_or(OpenError::Unsupported)?;
+        let raw = RawClock::new().map_err(|_| OpenError::Unsupported)?;
         let boot = boot().map_err(|_| OpenError::Unsupported)?;
         let fallback = PhysicalClock::new().map_err(|_| OpenError::Unsupported)?;
         let mut models = [const { None }; MODELS_MAX];
@@ -222,7 +222,7 @@ impl Clock {
     }
 
     pub(super) fn read(&self) -> (Reading, Mark) {
-        let raw = self.raw.now();
+        let raw = self.raw.now().as_nanos();
         for words in self.models() {
             let newest = file::newest(words).filter(|(header, _)| header.boot == self.boot);
             let Some((header, Some(entry))) = newest else {
@@ -236,7 +236,7 @@ impl Clock {
     }
 
     pub(super) fn confirm(&self, mark: Mark) -> Confirmation {
-        let now = self.raw.now();
+        let now = self.raw.now().as_nanos();
         let mut result = Confirmation::Expired;
         for words in self.models() {
             let pair = file::pair(words, mark.0).filter(|(header, _)| header.boot == self.boot);
@@ -261,6 +261,34 @@ impl Clock {
                 (Confirmation::Pending(wait), _) | (_, Confirmation::Pending(wait)) => Confirmation::Pending(wait),
                 (Confirmation::Unknown, _) | (_, Confirmation::Unknown) => Confirmation::Unknown,
                 _ => Confirmation::Expired,
+            };
+        }
+        result
+    }
+
+    pub(super) fn elapsed(&self, start: Mark, end: Mark) -> Elapsed {
+        let now = self.raw.now().as_nanos();
+        let mut result = Elapsed::Expired;
+        for words in self.models() {
+            let outcome = match file::span(words, start.0, end.0).filter(|(header, _)| header.boot == self.boot) {
+                Some((_, Span::Found(Some((elapsed, bound))))) => {
+                    return Elapsed::Bounded {
+                        elapsed: Duration::from_nanos(elapsed),
+                        bound: Duration::from_nanos(bound),
+                    };
+                }
+                // A sample can still come only from a publisher that is not older than its limit.
+                Some((header, Span::Pending(newest))) if now.saturating_sub(newest) <= header.age_limit => {
+                    Elapsed::Pending(Duration::from_nanos(header.interval))
+                }
+                Some((_, Span::Expired)) => Elapsed::Expired,
+                Some((_, Span::Found(None) | Span::Pending(_))) | None => Elapsed::Unknown,
+            };
+            // A pending model can still give the time, so it outranks an unknown and an expired one.
+            result = match (result, outcome) {
+                (Elapsed::Pending(wait), _) | (_, Elapsed::Pending(wait)) => Elapsed::Pending(wait),
+                (Elapsed::Unknown, _) | (_, Elapsed::Unknown) => Elapsed::Unknown,
+                _ => Elapsed::Expired,
             };
         }
         result

@@ -40,7 +40,7 @@ use core::time::Duration;
 use std::io;
 use std::path::Path;
 
-use crate::time::Reading;
+use crate::time::{Instant, Reading};
 
 /// The settings of a [`Publisher`]. The caller supplies the rate bound, the error of the
 /// reference, and its time scale, because only a qualification of the host and of the reference
@@ -149,9 +149,20 @@ pub struct PublisherState {
     pub rate_uncertainty_ppb: u64,
 }
 
-/// A raw instant of a reading, from which [`MeasuredClock::confirm`] gives a confirmed reading.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A raw instant of a reading, from which [`MeasuredClock::confirm`] gives a confirmed reading, and
+/// [`MeasuredClock::elapsed`] the elapsed time between two marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Mark(u64);
+
+impl Mark {
+    /// The instant of the reading on the raw clock domain, [`RAW`](super::RAW), which
+    /// [`RawClock`](super::RawClock) reads. Compare it with the instants of a clock that the
+    /// caller qualifies, or with the instants of other marks of this boot.
+    #[must_use]
+    pub fn instant(self) -> Instant {
+        Instant::new(super::RAW_DOMAIN, self.0)
+    }
+}
 
 /// The result of [`MeasuredClock::confirm`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +177,25 @@ pub enum Confirmation {
     Unknown,
     /// The models no longer keep the samples of the mark. Confirm a mark within the kept window,
     /// 128 samples.
+    Expired,
+}
+
+/// The result of [`MeasuredClock::elapsed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elapsed {
+    /// The time of the reference passed between the marks is `elapsed`, within `bound`.
+    Bounded {
+        /// The estimate of the elapsed time.
+        elapsed: Duration,
+        /// The bound of the error of `elapsed`.
+        bound: Duration,
+    },
+    /// No sample after the later mark yet. Ask again after this time, the interval of the samples.
+    Pending(Duration),
+    /// A sample between the marks missed its check, for example after a suspend, or no model
+    /// reaches both marks: the elapsed time is unknown.
+    Unknown,
+    /// The models no longer keep the samples of the earlier mark: 128 samples.
     Expired,
 }
 
@@ -316,6 +346,19 @@ impl MeasuredClock {
     pub fn confirm(&self, mark: Mark) -> Confirmation {
         self.0.confirm(mark)
     }
+
+    /// The time of the reference that passed between two marks of this host, in either order.
+    ///
+    /// The time of each interval between two samples is its raw time at the rate that the samples
+    /// measure, within the rate bound ρ and the uncertainty of that rate. Over a long span, the
+    /// difference of the two confirmed readings bounds it more closely, and the result takes the
+    /// narrower bound. It exists only when a sample after the later mark passed its check, and each
+    /// sample between the marks passed its check, in one model. So a suspend or another stop of
+    /// the raw clock between the marks makes it unknown, not wrong.
+    #[must_use]
+    pub fn elapsed(&self, first: Mark, second: Mark) -> Elapsed {
+        self.0.elapsed(first.min(second), first.max(second))
+    }
 }
 
 cfg_select! {
@@ -332,7 +375,9 @@ cfg_select! {
             use core::time::Duration;
             use std::path::Path;
 
-            use super::{Check, Confirmation, Mark, OpenError, PublisherSettings, PublisherState, SampleError};
+            use super::{
+                Check, Confirmation, Elapsed, Mark, OpenError, PublisherSettings, PublisherState, SampleError,
+            };
             use crate::time::Reading;
 
             /// No value of this type exists.
@@ -375,6 +420,10 @@ cfg_select! {
                 }
 
                 pub(super) fn confirm(&self, _mark: Mark) -> Confirmation {
+                    self.0
+                }
+
+                pub(super) fn elapsed(&self, _start: Mark, _end: Mark) -> Elapsed {
                     self.0
                 }
             }
