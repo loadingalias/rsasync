@@ -224,8 +224,9 @@ pub enum Elapsed {
     },
     /// No sample after the later mark yet. Ask again after this time, the interval of the samples.
     Pending(Duration),
-    /// A sample between the marks missed its check, for example after a suspend, or no model
-    /// reaches both marks: the elapsed time is unknown.
+    /// A sample between the marks missed its check, for example after a suspend, the two
+    /// estimates of [`MeasuredClock::elapsed`] do not overlap, or no model reaches both marks: the
+    /// elapsed time is unknown.
     Unknown,
     /// The models no longer keep the samples of the earlier mark: 128 samples.
     Expired,
@@ -467,8 +468,10 @@ impl MeasuredClock {
     ///
     /// The time of each interval between two samples is its raw time at the rate that the samples
     /// measure, within the rate bound ρ and the uncertainty of that rate. Over a long span, the
-    /// difference of the two confirmed readings bounds it more closely, and the result takes the
-    /// narrower bound. It exists only when a sample after the later mark passed its check, and each
+    /// difference of the two confirmed readings bounds it more closely. The result is the
+    /// intersection of the two estimates. When they do not overlap, an assumption of the model
+    /// failed, for example a change of the rate beyond ρ, and the time is unknown, not wrong. It
+    /// exists only when a sample after the later mark passed its check, and each
     /// sample between the marks passed its check, in one model. So a suspend or another stop of
     /// the raw clock between the marks makes it unknown, not wrong.
     #[must_use]

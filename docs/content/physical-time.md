@@ -135,8 +135,8 @@ use std::thread;
 
 use rsasync::clock::{Check, OpenError, Publisher, PublisherSettings};
 
-// The floor of ρ, in parts per 10^9, from a qualification of the host type: 1_000 on
-// i7i.xlarge, and 3_000 on i8g.xlarge (see Evidence).
+// The floor of ρ, in parts per 10^9, from a qualification of the host type: 1_000 held on
+// i7i.xlarge at a steady load, and 3_000 on i8g.xlarge (see Evidence).
 let settings = PublisherSettings::new(1_000);
 let mut publisher = loop {
     match Publisher::ptp(Path::new("/dev/ptp0"), Path::new("/run/rsasync/ptp0"), settings) {
@@ -285,10 +285,10 @@ match clock.elapsed(start, end) {
 | --- | --- |
 | `Elapsed::Bounded { elapsed, bound }` | A sample after the later mark passed its check, and each sample between the marks passed its check, in one model |
 | `Elapsed::Pending(wait)` | No sample after the later mark yet. Ask again after `wait`, the interval of the samples |
-| `Elapsed::Unknown` | A sample between the marks missed its check, for example after a suspend, or no model reaches both marks |
+| `Elapsed::Unknown` | A sample between the marks missed its check, for example after a suspend, the two estimates below do not overlap, or no model reaches both marks |
 | `Elapsed::Expired` | The kept samples no longer reach back to the earlier mark, 128 samples, about 16 s with the default budget |
 
-Two estimates give the bound, and the result takes the narrower one:
+Two estimates give the elapsed time, and the result is their intersection:
 
 - The raw time of each interval between two samples, at the rate that the samples measure. Its
   bound is that time multiplied by ρ and the uncertainty of the rate. Over 1 s with a ρ of 1 ppm,
@@ -296,6 +296,10 @@ Two estimates give the bound, and the result takes the narrower one:
 - The difference of the confirmed readings at the two marks. Its bound is the sum of their bounds,
   1.2 to 1.6 µs at the median confirmed bounds of [Evidence](#evidence), and it
   does not grow with the time between the marks.
+
+Each estimate holds while the raw clock runs within ρ. When the two do not overlap, that assumption
+failed between the marks, for example because the rate changed by more than ρ. The result is then
+`Elapsed::Unknown`, not a wrong time.
 
 The marks are instants of `CLOCK_MONOTONIC_RAW`, so a time daemon does not move the result.
 `Mark::instant()` gives the instant of a mark on the raw domain (see
@@ -394,9 +398,35 @@ checker read the PTP clock with its own code twice each second and compared each
   the age limit of 1 s. A second process took the model file when the first one ended, and its
   readings had a bound again 0.5 s later.
 - The oscillator of i8g.xlarge changed its rate by more than a quarter of the 1 ppm floor, so the
-  publisher raised ρ. Its qualified floor is 3 ppm. On i7i.xlarge, 1 ppm held at the floor.
+  publisher raised ρ. Its qualified floor is 3 ppm. On i7i.xlarge, 1 ppm held at the floor in this
+  run, at a steady load. After a change of load, it did not hold (see [Elapsed time](#elapsed-time)).
 - The relative bound has no error of the PTP clock against UTC, because the in-tree ENA driver does
   not publish it.
-- `MeasuredClock::elapsed` and `Publisher::ntp` have no run on these hosts yet. Model tests check
-  the elapsed time over random paths of the reference, and tests with a local server check each
-  check of an NTP reply.
+- `Publisher::ntp` has no run on these hosts yet. Tests with a local server check each check of an
+  NTP reply.
+
+### Elapsed time
+
+On the same host types, chrony was stopped, and one publisher used the floor of 1 ppm on
+i7i.xlarge and 3 ppm on i8g.xlarge. For 270 s, a checker read the PTP clock twice each second. It
+compared the elapsed time from each mark to the marks 0.5 s, 2 s, and 10 s before it with the PTP
+clock. From 60 s to 120 s, the frequency of the kernel was 500 ppm higher, as a time daemon can set
+it.
+
+| Measure | i7i.xlarge | i8g.xlarge |
+| --- | --- | --- |
+| Rate of `CLOCK_MONOTONIC` against the PTP clock: before, during, after | 0.15, 499.81, −0.42 ppm | 0.05, 489.77, 0.00 ppm |
+| Rate of the raw clock against the PTP clock: before, during, after | 5.25, 4.91, 4.68 ppm | −10.22, −10.23, −10.26 ppm |
+| Elapsed times that missed the PTP clock: 0.5 s, 2 s, 10 s | 0 of 535, 0 of 529, 0 of 516 | 0 of 535, 0 of 532, 0 of 516 |
+| Elapsed bound p50: 0.5 s, 2 s, 10 s | 557 ns, 1,625 ns, 1,635 ns | 1,056 ns, 1,316 ns, 1,323 ns |
+| Elapsed bound p99: 0.5 s, 2 s, 10 s | 2,036 ns, 2,030 ns, 1,999 ns | 1,217 ns, 1,472 ns, 1,468 ns |
+| Unknown elapsed times | 3 at 2 s | None |
+
+- The change of the frequency moved `CLOCK_MONOTONIC` by about 500 ppm. It did not move the raw
+  clock.
+- On i7i.xlarge, the run started right after a full test run on all CPUs. In the first minute, the
+  rate of the raw clock changed by 1.5 ppm, above the floor of 1 ppm, and the publisher raised ρ to
+  6.2 ppm. The two estimates of three elapsed times did not overlap, so they were unknown. No
+  result was wrong.
+- A build that used `CLOCK_MONOTONIC` in place of the raw clock failed: its publisher missed a
+  check at each change of the frequency, and two of its readings missed the PTP clock.
