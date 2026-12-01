@@ -442,19 +442,19 @@ is not in the check.
 
 | Measure | i7i.xlarge | i8g.xlarge |
 | --- | --- | --- |
-| Readings that missed the PTP clock: immediate, confirmed | 0 of 3,600, 0 of 3,596 | 0 of 3,600, 0 of 3,596 |
-| Bound against UTC: p50, p99, maximum | 231 µs, 1,478 µs, 4,020 µs | 109 µs, 770 µs, 7,577 µs |
-| Confirmed bound against UTC: p50, p99, maximum | 214 µs, 277 µs, 1,339 µs | 106 µs, 140 µs, 190 µs |
-| chrony's terms: p50, p99, maximum | 124 µs, 181 µs, 205 µs | 92.5 µs, 124 µs, 139 µs |
+| Readings that missed the PTP clock: immediate, confirmed | 0 of 3,599, 0 of 3,595 | 0 of 3,600, 0 of 3,596 |
+| Bound against UTC: p50, p99, maximum | 131 µs, 228 µs, 1,689 µs | 108 µs, 129 µs, 959 µs |
+| Confirmed bound against UTC: p50, p99, maximum | 123 µs, 199 µs, 233 µs | 106 µs, 126 µs, 141 µs |
+| chrony's terms: p50, p99, maximum | 105 µs, 232 µs, 296 µs | 103 µs, 154 µs, 181 µs |
 | The bound of the kernel, p50 | 4.6 ms | 4.1 ms |
-| Exchanges with no reply in 100 ms | 7 of 1,798 | 21 of 1,798 |
-| Elapsed bound p50: 0.5 s, 2 s, 10 s | 2.1 µs, 8.4 µs, 44 µs | 2.1 µs, 8.5 µs, 43 µs |
+| Exchanges with no reply in 100 ms | 16 of 1,798 | 19 of 1,798 |
+| Elapsed bound p50: 0.5 s, 2 s, 10 s | 1.5 µs, 6.3 µs, 35 µs | 2.1 µs, 8.5 µs, 42 µs |
 
-- The bound is wider than chrony's terms. chrony measures the round trip with timestamps of the
-  kernel. The exchange measures it on the raw clock in the process, so the wake of its thread is in
-  the bracket. On i7i.xlarge, the idle state C6 has an exit latency of 190 µs. In a separate test,
-  a spin on the reply in place of a blocking wait made the median round trip 178 µs shorter.
-- One slow reply widens the immediate readings until the next sample. The confirmed readings do
-  not have this tail.
+- The bound is within chrony's terms at p99. At the median, it is 26 µs wider on i7i.xlarge and
+  5 µs wider on i8g.xlarge. chrony measures the round trip with timestamps of the kernel. The
+  exchange measures it on the raw clock in the process, so its system calls are a possible cause.
+- Two parts of the exchange keep the bound narrow. Before them, the p99 bound was 1,478 µs and
+  770 µs. The spin keeps the wake of the thread out of the bracket: C6 of i7i.xlarge has an exit
+  latency of 190 µs. The published intersection keeps one slow reply from widening the readings.
 - The service answered about one request in three at 4 requests each second, so keep the default
   rate of 1 exchange each second.
