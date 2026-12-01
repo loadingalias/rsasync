@@ -189,6 +189,10 @@ pub enum ReadingSource {
     /// A PTP hardware clock is the reference. The source measured the bound relative to the clock,
     /// and the caller supplied the error of the clock against UTC.
     PtpClock,
+    /// An NTP server that the caller trusts is the reference. The source measured the bound
+    /// relative to the server, and the server gave its error against UTC: half its root delay,
+    /// plus its root dispersion.
+    NtpServer,
 }
 
 /// A physical-time reading: an estimate, an uncertainty bound or "unknown", and its source.

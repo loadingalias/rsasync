@@ -13,14 +13,15 @@ include = ["/src", "/LICENSE", "/README.md"]
 [features]
 default = ["std", "local", "movable"]
 # Without `std`, the crate needs only `core` and `alloc`. With `std` alone, it has the blocking
-# waits, the native clocks, the physical-time source, and the blocking service, and no driver.
-std = ["rstypes/std"]
+# waits, the native clocks, the physical-time source, and the blocking service, and no driver. On
+# Linux, the NTP publisher of measured physical time takes rscrypto's generator for its nonces.
+std = ["rstypes/std", "dep:rscrypto"]
 # The I/O driver of `rsasync::driver`, and its datagram types in `rsasync::datagram`.
 driver = ["std", "dep:rsnetwork-udp"]
 # The local tasks of `rsasync::task`: a scheduler. Without it, the driver builds with no scheduler.
 # On Linux and macOS, it also gives `rsasync::runtime`, whose workers take their generators from
 # rscrypto.
-local = ["driver", "dep:rscrypto"]
+local = ["driver"]
 # The movable tasks of `rsasync::task`: the work-stealing pool, its workers, and the I/O types of
 # `rsasync::movable`. A movable worker is an owner of `local`, as `block_on` is. Without it, a
 # build has no pool and no movable code.
@@ -33,8 +34,9 @@ rstypes = { path = "rstypes", version = "=0.1.0-alpha.2", default-features = fal
 # declarations of the driver. The crate selects its items for each target.
 rsnetwork-udp = { path = "rsnetwork-udp", version = "=0.1.0-alpha.2", optional = true }
 
-# The seeded generator of the runtime: the family's only source of random values. This feature
-# alone has no dependency. The runtime reads the seed from the system itself.
+# The seeded generator of the runtime and the nonces of the NTP publisher: the family's only
+# source of random values. This feature alone has no dependency. The runtime reads the seed from
+# the system itself.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rscrypto = { workspace = true, features = ["chacha20-rng"], optional = true }
 

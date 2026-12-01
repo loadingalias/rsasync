@@ -38,9 +38,10 @@ deadline, use a timer: see [Timers](timers.md).
 - A `Reading` is physical time: an estimate, an uncertainty bound or "unknown", and its source.
   The estimate is a `Duration` since the Unix epoch, 1970-01-01 00:00:00 UTC, with no leap
   seconds. A bound of `None` is unknown. The source is `ReadingSource::SystemClock`,
-  `ReadingSource::Caller` when the caller supplied the bound, or `ReadingSource::PtpClock` for a
-  measured reading. A measured reading also has `Reading::relative_bound()`, its bound relative to
-  its reference, and `Reading::bound()` adds the error of that reference against UTC.
+  `ReadingSource::Caller` when the caller supplied the bound, or `ReadingSource::PtpClock` or
+  `ReadingSource::NtpServer` for a measured reading of that reference. A measured reading also has
+  `Reading::relative_bound()`, its bound relative to its reference, and `Reading::bound()` adds the
+  error of that reference against UTC.
   [Physical time](physical-time.md) gives the readings of the system.
 
 Instants have no `<` operator, because instants of two domains have no order. Use `compare`. A

@@ -46,6 +46,31 @@ impl Sample {
             reference,
         })
     }
+
+    /// The sample of an NTP exchange: a request that left at the raw instant `sent`, and its reply
+    /// that came at `received`. The server received the request at `server_received` and sent the
+    /// reply at `server_sent`, each within `precision` of its time. `None` when the server held the
+    /// request longer than the round trip, or a time runs back.
+    pub(super) fn exchange(
+        sent: u64,
+        server_received: u64,
+        server_sent: u64,
+        received: u64,
+        precision: u64,
+    ) -> Option<Self> {
+        let round_trip = received.checked_sub(sent)?;
+        let held = server_sent.checked_sub(server_received)?;
+        // The middle of the two times of the server is at most this far from the middle of the
+        // round trip on the raw clock.
+        let half = round_trip.checked_sub(held)?.div_ceil(2);
+        Some(Self {
+            raw: sent + round_trip / 2,
+            // The reference moves at most `RATE_LIMIT_PPT` faster over the round trip, and 2 ns
+            // for the rounding of the two middles.
+            half: half + round_trip.div_ceil(1000) + precision + 2,
+            reference: server_received + held / 2,
+        })
+    }
 }
 
 /// A sample as the model file publishes it.
@@ -62,6 +87,9 @@ pub(super) struct Entry {
     /// The sample passed the check of the prediction from the sample before it. A reading from
     /// the sample has a bound only then.
     pub(super) checked: bool,
+    /// The error of the reference against UTC at the sample, in nanoseconds, when it is known.
+    /// The publisher sets it: the model does not use it.
+    pub(super) reference_error: Option<u64>,
 }
 
 /// A kept sample, with the facts that only the publisher uses.
@@ -130,11 +158,17 @@ impl Model {
         let oldest = self.first.max(number.saturating_sub(KEPT as u64 - 1));
         let start = self.kept(oldest).entry.sample;
         let (mut rate_ppt, uncertainty_ppt) = if oldest < number { rate(&start, &sample) } else { (0, 0) };
-        if rate_ppt.unsigned_abs() > u128::from(RATE_LIMIT_PPT) {
+        // A rate beyond the limit by more than its uncertainty is a fault. Short of that, the true
+        // rate is within the limit, so the rate moves to the limit, which keeps it within its
+        // uncertainty of the true rate: an NTP server with wide brackets measures a first rate with
+        // an uncertainty of thousands of ppm.
+        let limit = i128::from(RATE_LIMIT_PPT);
+        if rate_ppt.unsigned_abs() > limit.cast_unsigned() + u128::from(uncertainty_ppt) {
             check = Check::Missed;
             self.first = number;
             rate_ppt = 0;
         }
+        rate_ppt = rate_ppt.clamp(-limit, limit);
         // The change of the rate: the older half of the window against the newer half. One
         // interval cannot show it, because the brackets are larger than a change over 125 ms.
         let (change_ppt, change_uncertainty_ppt) = match number.checked_sub(oldest) {
@@ -154,6 +188,7 @@ impl Model {
             rate_ppt: i64::try_from(rate_ppt).unwrap_or(0),
             rate_bound_ppt: self.rate_bound(change_ppt).saturating_add(uncertainty_ppt),
             checked: check == Check::Passed,
+            reference_error: None,
         };
         self.kept[slot(number)] = Kept {
             entry,

@@ -46,10 +46,12 @@ use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::time::{ClockDomain, Instant, TimeError};
 
+#[cfg(all(feature = "std", any(target_os = "linux", target_os = "macos")))]
+pub use measured::ChaCha20Rng;
 #[cfg(feature = "std")]
 pub use measured::{
     Check, Confirmation, Elapsed, Mark, MeasuredClock, OpenError, Publisher, PublisherSettings, PublisherState,
-    SampleError,
+    ReplyError, SampleError,
 };
 #[cfg(feature = "std")]
 pub use native::{NativeClock, RawClock};

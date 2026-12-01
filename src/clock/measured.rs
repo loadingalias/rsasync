@@ -24,6 +24,12 @@ mod model;
     any(target_arch = "x86_64", target_arch = "aarch64"),
     not(all(test, loom))
 ))]
+mod ntp;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(all(test, loom))
+))]
 mod ptp;
 #[cfg(any(
     all(test, loom),
@@ -36,9 +42,15 @@ mod sequence;
 mod tests;
 
 use core::fmt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use core::net::SocketAddr;
 use core::time::Duration;
 use std::io;
 use std::path::Path;
+
+/// The generator of the nonces of an NTP publisher: rscrypto's, on the targets that have it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use rscrypto::ChaCha20Rng;
 
 use crate::time::{Instant, Reading};
 
@@ -56,9 +68,10 @@ pub struct PublisherSettings {
 }
 
 impl PublisherSettings {
-    /// The settings with the floor of the rate bound ρ, in parts per 10^9: the largest change of
-    /// the rate of the raw clock against the reference that a qualification of the host type
-    /// permits. The model raises ρ above the floor when its checks measure a larger change.
+    /// The settings of a PTP clock, with the floor of the rate bound ρ, in parts per 10^9: the
+    /// largest change of the rate of the raw clock against the reference that a qualification of
+    /// the host type permits. The model raises ρ above the floor when its checks measure a larger
+    /// change.
     ///
     /// The other settings start at their defaults: an unknown reference error, a reference on
     /// UTC, 5 reads in each call, 40 reads each second, and an age limit of 1 s.
@@ -71,6 +84,22 @@ impl PublisherSettings {
             reads_per_call: 5,
             reads_per_second: 40,
             age_limit: Duration::from_secs(1),
+        }
+    }
+
+    /// The settings of an NTP server, with the floor of the rate bound ρ, as for [`new`](Self::new).
+    ///
+    /// The other settings start at the defaults of a server on the host or in its data center: 1
+    /// exchange in each sample, 1 exchange each second, and an age limit of 4 s. Each reply gives
+    /// the error of the server against UTC, and the time of NTP is UTC, so a publisher of an NTP
+    /// server refuses the settings `reference_error` and `reference_ahead_of_utc`.
+    #[must_use]
+    pub const fn ntp(rate_floor_ppb: u32) -> Self {
+        Self {
+            reads_per_call: 1,
+            reads_per_second: 1,
+            age_limit: Duration::from_secs(4),
+            ..Self::new(rate_floor_ppb)
         }
     }
 
@@ -96,6 +125,9 @@ impl PublisherSettings {
     /// The read budget: the reads of the device in each sample, from 1 to 25, and the reads in
     /// each second, which includes the samples of each call. Set it below the limit of the
     /// device, with the reads of the time daemon of the host included.
+    ///
+    /// For an NTP server, a read is one exchange, and a sample keeps the narrowest of its 1 to 8
+    /// exchanges. Set it below the limit of the server.
     #[must_use]
     pub const fn reads(self, per_call: u8, per_second: u32) -> Self {
         Self {
@@ -213,6 +245,8 @@ pub enum OpenError {
     Settings,
     /// The device does not open, or its first read fails, with this error of the system.
     Device(io::ErrorKind),
+    /// The UDP socket of an NTP server does not open or connect, with this error of the system.
+    Socket(io::ErrorKind),
     /// The model file does not open, grow, or map, with this error of the system.
     File(io::ErrorKind),
     /// The model file is shorter than its layout: no publisher wrote it yet.
@@ -229,6 +263,7 @@ impl fmt::Display for OpenError {
             Self::Published => f.write_str("another process publishes the model file"),
             Self::Settings => f.write_str("a setting is out of its range"),
             Self::Device(kind) => write!(f, "the device does not open or read: {kind}"),
+            Self::Socket(kind) => write!(f, "the socket of the server does not open or connect: {kind}"),
             Self::File(kind) => write!(f, "the model file does not open, grow, or map: {kind}"),
             Self::Layout => f.write_str("the model file is shorter than its layout"),
             Self::Untrusted => f.write_str("the model file is not a file of the trusted writer"),
@@ -245,10 +280,19 @@ pub enum SampleError {
     /// The read budget permits the next sample after this time. The publisher read nothing.
     Early(Duration),
     /// The device refused the read, with this error of the system, for example `EBUSY` above its
-    /// read limit. Sample again at the next time.
+    /// read limit. For an NTP server, the socket refused the send or the receive. Sample again at
+    /// the next time.
     Refused(io::ErrorKind),
     /// The device gave a time before the Unix epoch, or a bracket that runs back.
     Invalid,
+    /// The NTP server sent no reply to the request within 100 ms. Sample again at the next time.
+    Timeout,
+    /// The NTP server sent a kiss-o'-death reply with this kiss code, for example `RATE`. The
+    /// publisher doubled the interval of its samples, up to 1024 s, for its life. After `DENY` or
+    /// `RSTR`, the server refuses this client: stop the publisher.
+    Kiss([u8; 4]),
+    /// The reply of the NTP server failed a check.
+    Reply(ReplyError),
 }
 
 impl fmt::Display for SampleError {
@@ -257,11 +301,55 @@ impl fmt::Display for SampleError {
             Self::Early(wait) => write!(f, "the read budget permits the next sample in {wait:?}"),
             Self::Refused(kind) => write!(f, "the device refused the read: {kind}"),
             Self::Invalid => f.write_str("the device gave an invalid time"),
+            Self::Timeout => f.write_str("the server sent no reply in time"),
+            Self::Kiss(code) => write!(f, "the server sent the kiss code \"{}\"", code.escape_ascii()),
+            Self::Reply(error) => write!(f, "the reply of the server failed a check: {error}"),
         }
     }
 }
 
 impl core::error::Error for SampleError {}
+
+/// The check of an NTP reply that failed, so the reply gave no sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplyError {
+    /// The reply has fewer than the 48 bytes of a header.
+    Short,
+    /// The origin time of the reply is not the nonce of the request: a reply to another request,
+    /// or a forged reply.
+    Origin,
+    /// The mode is not 4, the mode of a server.
+    Mode,
+    /// The version is not 4.
+    Version,
+    /// The leap indicator is 3: the clock of the server is not synchronized.
+    Unsynchronized,
+    /// The stratum is above 15: the server is not synchronized.
+    Stratum,
+    /// Half the root delay plus the root dispersion is above 1 s.
+    RootDistance,
+    /// The receive or the transmit time is zero or before the Unix epoch, or the server held the
+    /// request longer than the round trip.
+    Time,
+}
+
+impl fmt::Display for ReplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Short => "the reply is shorter than a header",
+            Self::Origin => "the origin time is not the nonce of the request",
+            Self::Mode => "the mode is not that of a server",
+            Self::Version => "the version is not 4",
+            Self::Unsynchronized => "the leap indicator says that the server is not synchronized",
+            Self::Stratum => "the stratum is above 15",
+            Self::RootDistance => "the root distance is above 1 s",
+            Self::Time => "a time of the server is zero, before 1970, or longer than the round trip",
+        })
+    }
+}
+
+impl core::error::Error for ReplyError {}
 
 /// The one writer of a model file: it samples a reference, checks each prediction of its model,
 /// and publishes the model.
@@ -274,7 +362,9 @@ impl core::error::Error for SampleError {}
 /// | Target | Reference |
 /// | --- | --- |
 /// | Linux, x86_64 and aarch64, kernel 6.12 or later | A PTP hardware clock that `PTP_SYS_OFFSET_EXTENDED` reads in `CLOCK_MONOTONIC_RAW` |
-/// | Each other target | None: [`OpenError::Unsupported`] |
+/// | Linux, x86_64 and aarch64 | An NTP server that the caller trusts (`Publisher::ntp`) |
+/// | macOS | None: [`OpenError::Unsupported`] |
+/// | Each other target | None: [`OpenError::Unsupported`], and no `Publisher::ntp` |
 #[derive(Debug)]
 pub struct Publisher(sys::Publisher);
 
@@ -288,6 +378,32 @@ impl Publisher {
     /// of [`OpenError`] when the publisher cannot work.
     pub fn ptp(device: &Path, model: &Path, settings: PublisherSettings) -> Result<Self, OpenError> {
         sys::Publisher::ptp(device, model, settings).map(Self)
+    }
+
+    /// Takes the publisher of the model file at `model` for the NTP server at `server`, as
+    /// [`ptp`](Self::ptp) does for a device. Give the settings of [`PublisherSettings::ntp`].
+    ///
+    /// Each exchange is one request and its reply on a UDP socket of the publisher, which only the
+    /// replies of `server` reach. The transmit time of each request is a random nonce from
+    /// `generator`, and a reply counts only when its origin time is that nonce. So a host that does
+    /// not see the request cannot forge the reply. The caller trusts the server: it sets each bound
+    /// against UTC, and it has no authentication. An exchange waits at most 100 ms for its reply,
+    /// so call [`sample`](Self::sample) from a thread or the blocking service, not from a local
+    /// worker.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError::Settings`] when the settings have a reference error or a time ahead of UTC,
+    /// [`OpenError::Socket`] when the socket does not open or connect, and the other variants as
+    /// for [`ptp`](Self::ptp). On macOS, [`OpenError::Unsupported`].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn ntp(
+        server: SocketAddr,
+        model: &Path,
+        settings: PublisherSettings,
+        generator: ChaCha20Rng,
+    ) -> Result<Self, OpenError> {
+        sys::Publisher::ntp(server, model, settings, generator).map(Self)
     }
 
     /// Takes one sample, checks the prediction of the model, and publishes the model.
@@ -375,6 +491,11 @@ cfg_select! {
             use core::time::Duration;
             use std::path::Path;
 
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            use core::net::SocketAddr;
+
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            use super::ChaCha20Rng;
             use super::{
                 Check, Confirmation, Elapsed, Mark, OpenError, PublisherSettings, PublisherState, SampleError,
             };
@@ -389,6 +510,16 @@ cfg_select! {
                     _device: &Path,
                     _model: &Path,
                     _settings: PublisherSettings,
+                ) -> Result<Self, OpenError> {
+                    Err(OpenError::Unsupported)
+                }
+
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                pub(super) fn ntp(
+                    _server: SocketAddr,
+                    _model: &Path,
+                    _settings: PublisherSettings,
+                    _generator: ChaCha20Rng,
                 ) -> Result<Self, OpenError> {
                     Err(OpenError::Unsupported)
                 }

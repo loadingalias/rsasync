@@ -5,9 +5,9 @@ uncertainty bound or "unknown", and the source of the bound. Use it where a deci
 of the world, for example the expiry of a certificate or a token, and needs to know how wrong the
 time can be. rsasync is in development, and its alpha releases are on crates.io.
 
-On a Linux host with a PTP hardware clock, `rsasync::clock::MeasuredClock` gives a bound that it
-measures, which is much smaller than the bound of the kernel. See
-[Measured physical time](#measured-physical-time).
+On a Linux host with a PTP hardware clock or an NTP server that you trust,
+`rsasync::clock::MeasuredClock` gives a bound that it measures, which is much smaller than the bound
+of the kernel. See [Measured physical time](#measured-physical-time).
 
 A reading gives no distributed order, database visibility, or authorization. A deadline uses a
 monotonic clock of [Clocks](clocks.md), not a reading.
@@ -86,20 +86,23 @@ assert_eq!(reading.source(), ReadingSource::Caller);
 
 The bound of the kernel grows by 500 µs each second between two updates of the time daemon,
 because the kernel assumes the worst oscillator. A measured reading uses only measured terms and
-the values that you give. A `Publisher` reads a PTP hardware clock and publishes a model of it in a
-model file. Each `MeasuredClock` maps that file and reads it with no system call. This is not in a
-published release yet.
+the values that you give. A `Publisher` reads a reference, a PTP hardware clock or an NTP server,
+and publishes a model of it in a model file. Each `MeasuredClock` maps that file and reads it with
+no system call. This is not in a published release yet.
 
 | Target | Measured physical time |
 | --- | --- |
 | Linux, x86_64 and aarch64, kernel 6.12 or later, with a PTP clock whose driver reads it between two reads of the raw clock | Yes. The ENA PTP clock of EC2 is the qualified device |
+| Linux, x86_64 and aarch64, with an NTP server that you trust | Yes, with `Publisher::ntp` (see [Publish the model of an NTP server](#publish-the-model-of-an-ntp-server)). No host run yet |
 | Each other target or kernel | `OpenError::Unsupported`. Use `PhysicalClock` |
 
 ### How the bound is measured
 
 1. The publisher reads the PTP clock between two reads of `CLOCK_MONOTONIC_RAW`, the oscillator of
    the host, which no time daemon slews or steps. The clock took its time inside that bracket, so
-   half the bracket bounds the error of the read. It keeps the narrowest bracket of each call.
+   half the bracket bounds the error of the read. It keeps the narrowest bracket of each call. For
+   an NTP server, the bracket is the round trip of the request, less the time that the server held
+   it.
 2. The samples measure the rate of the oscillator against the PTP clock. The estimate is the last
    sample, advanced by the raw time since then at that rate.
 3. The bound relative to the PTP clock is half the bracket, plus the age of the sample times two
@@ -111,8 +114,9 @@ published release yet.
    until a check passes again. The publisher reports it as `Check::Missed`. A refused read of the
    device gives no sample, so the model ages: its bound grows with the age of the newest sample,
    and the readings become unknown at the age limit.
-5. The bound against UTC adds the error of the PTP clock against UTC, which you give. Without it,
-   `Reading::bound()` is `None`, and `Reading::relative_bound()` keeps the measured bound.
+5. The bound against UTC adds the error of the reference against UTC. For a PTP clock, you give
+   it. Without it, `Reading::bound()` is `None`, and `Reading::relative_bound()` keeps the measured
+   bound. An NTP server gives it with each reply: half its root delay, plus its root dispersion.
 
 ### Publish the model
 
@@ -171,6 +175,59 @@ permits.
 | `reads(per_call, per_second)` | 5, 40 | The reads of the device in each sample, from 1 to 25, and in each second. Keep the reads of the time daemon and of each other reader of the device below the limit of the device. The ENA clock refuses reads above 125 each second |
 | `age_limit(limit)` | 1 s | The age of the newest sample beyond which a reading is unknown |
 
+### Publish the model of an NTP server
+
+Use an NTP server that you trust, on the host or in its data center, for example when the host has
+no PTP clock. NTP has no authentication here: the server sets each bound against UTC. A request has
+a random transmit time, the nonce, and a reply counts only when it gives that nonce back. So a host
+that does not see the request cannot forge a reply. A host that sees it can.
+
+Prerequisites:
+
+- A server of your provider for its hosts. On EC2, the Amazon Time Sync Service is
+  `169.254.169.123:123`. For another provider, use the server that it documents for its hosts.
+- Each exchange waits at most 100 ms for its reply. Call `sample()` from a thread or the blocking
+  service, not from a local worker.
+- A generator for the nonces: `rsasync::clock::ChaCha20Rng`, which the `std` feature gives on Linux
+  and macOS. It is the generator of rscrypto, the only source of random values of the family. In a
+  task of the runtime, take one from `rsasync::task::generator`.
+
+```rust
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::thread;
+
+use rsasync::clock::{ChaCha20Rng, Publisher, PublisherSettings, SampleError};
+
+let generator = ChaCha20Rng::try_generate_with(|seed| File::open("/dev/urandom")?.read_exact(seed))?;
+// The floor of ρ, as for a PTP clock. `ntp` gives 1 exchange each second and an age limit of 4 s.
+let settings = PublisherSettings::ntp(1_000);
+let server = "169.254.169.123:123".parse()?;
+let mut publisher = Publisher::ntp(server, Path::new("/run/rsasync/ntp"), settings, generator)?;
+loop {
+    thread::sleep(publisher.next_sample());
+    match publisher.sample() {
+        Ok(_) => {}
+        Err(SampleError::Kiss(code)) if &code != b"RATE" => break, // the server refuses this client
+        Err(_) => { /* no sample: the model ages, so sample again at the next time */ }
+    }
+}
+```
+
+`PublisherSettings::ntp(rate_floor_ppb)` has the defaults of a server near the host: 1 exchange in
+each sample, 1 exchange each second, and an age limit of 4 s. `reads(per_call, per_second)` sets
+the exchanges: a sample keeps the narrowest of its 1 to 8 exchanges. Keep the rate below the limit
+of the server. `reference_error` and `reference_ahead_of_utc` give `OpenError::Settings`, because
+each reply gives the error, and the time of NTP is UTC.
+
+A reply gives a sample only when it passes each check: the nonce as its origin time, mode 4,
+version 4, a leap indicator other than 3, a stratum from 1 to 15, a root distance of at most 1 s,
+and receive and transmit times that are not zero and fit in the round trip. The kernel drops a reply
+from another address or port. Each time of the server takes the NTP era nearest to the civil clock
+of the host, so the exchange works after 2036-02-07. A kiss-o'-death reply doubles the interval of
+the samples, up to 1024 s, for the life of the publisher.
+
 ### Read and confirm
 
 ```rust
@@ -189,8 +246,8 @@ match clock.confirm(mark) {
 }
 ```
 
-`MeasuredClock::read` gives the first reading of its model files that has a bound, with
-`ReadingSource::PtpClock`. Without one, for example when the publisher stopped for longer than its
+`MeasuredClock::read` gives the first reading of its model files that has a bound, with the source
+of its model, `ReadingSource::PtpClock` or `ReadingSource::NtpServer`. Without one, for example when the publisher stopped for longer than its
 age limit, it gives the reading of `PhysicalClock`. Use the immediate reading for a decision that
 needs the time now.
 
@@ -252,12 +309,16 @@ The marks are instants of `CLOCK_MONOTONIC_RAW`, so a time daemon does not move 
 | `OpenError::Published` | Another process publishes the model file | Read it with a `MeasuredClock`, or try again later |
 | `OpenError::Settings` | A setting is out of its range, or the number of model files is not from 1 to 4 | Correct the setting |
 | `OpenError::Device(kind)` | The device does not open or read, for example with no permission | Grant the permission, or correct the path |
+| `OpenError::Socket(kind)` | The UDP socket of an NTP server does not open or connect | Correct the address of the server |
 | `OpenError::File(kind)` | The model file does not open, grow, or map | Correct the path or its permission |
 | `OpenError::Layout` | The model file is shorter than its layout: no publisher wrote it yet | Start the publisher, then open again |
 | `OpenError::Untrusted` | Another user owns the model file, or its group or other users can write it | Give the file to its writer with the mode `0644`, and give that writer's user ID |
 | `SampleError::Early(wait)` | The read budget does not permit a sample yet | Sample after `wait`, the value of `next_sample()` |
 | `SampleError::Refused(kind)` | The device refused the read, for example above its read limit | Report an alert, and sample again at the next time. The readings keep a sound bound until the age limit |
 | `SampleError::Invalid` | The device gave a time before the Unix epoch, or a bracket that runs back | Sample again, and check the device |
+| `SampleError::Timeout` | The NTP server sent no valid reply within 100 ms | Sample again at the next time. Report an alert when it repeats |
+| `SampleError::Kiss(code)` | The NTP server sent a kiss-o'-death reply, for example `RATE`. The interval of the samples doubled | After `RATE`, sample at the next time. After `DENY` or `RSTR`, stop the publisher: the server refuses this client |
+| `SampleError::Reply(error)` | The reply failed a check: `ReplyError` names it, for example `Origin` or `Unsynchronized` | Sample again. Report an alert when it repeats: the server is not synchronized, or something answers for it |
 
 ### Limits
 
@@ -276,6 +337,10 @@ The marks are instants of `CLOCK_MONOTONIC_RAW`, so a time daemon does not move 
   bound.
 - Each process that can write the model file can forge each bound. Keep the file writable only by
   its writer.
+- An NTP server sets each bound against UTC, and the exchange has no authentication (no NTS). A
+  host on the path to the server can forge a reply. Use a server on the host or in its data center,
+  and own its leap-second policy: a server that smears a leap second differs from UTC by up to 0.5 s
+  near it.
 
 ## Steps of the civil clock
 
@@ -332,5 +397,6 @@ checker read the PTP clock with its own code twice each second and compared each
   publisher raised ρ. Its qualified floor is 3 ppm. On i7i.xlarge, 1 ppm held at the floor.
 - The relative bound has no error of the PTP clock against UTC, because the in-tree ENA driver does
   not publish it.
-- `MeasuredClock::elapsed` has no run on these hosts yet. Its model tests check it over random
-  paths of the reference.
+- `MeasuredClock::elapsed` and `Publisher::ntp` have no run on these hosts yet. Model tests check
+  the elapsed time over random paths of the reference, and tests with a local server check each
+  check of an NTP reply.

@@ -3,32 +3,36 @@
 //!
 //! ```sh
 //! probe time publish --device /dev/ptp0 --model /run/rsasync/ptp0 --floor-ppb 1000 --seconds 1800
+//! probe time publish --ntp 169.254.169.123:123 --model /run/rsasync/ntp --floor-ppb 1000 --seconds 1800
 //! probe time read --model /run/rsasync/ptp0 --writer 0 --rate 1000 --seconds 1800
 //! probe time check --model /run/rsasync/ptp0 --writer 0 --device /dev/ptp0 --rate 2 --seconds 1800
 //! probe time rates --device /dev/ptp0 --seconds 240 --ppm 500 --at 60 --for 60
 //! ```
 //!
 //! Each mode prints JSON lines. The publisher prints its state each minute. The checker prints one
-//! line for each reading, with its relative bound or 0 for none, and a summary. The summary also
+//! line for each reading, with its bound or 0 for none, and a summary. It checks the bound relative
+//! to a PTP clock, and the bound against UTC of an NTP server, against the time of the device. The summary also
 //! checks the elapsed time between each confirmed mark and the marks 1, 4, and 20 readings before
 //! it. `rates`, as root, changes the frequency of the kernel by `--ppm` from second `--at` for
 //! `--for` seconds, and gives the rate of `CLOCK_MONOTONIC` and of the raw clock against the PTP
 //! clock before, during, and after the change. It restores the frequency, also after a failure.
 
 use core::ffi::{c_int, c_long, c_uint, c_ulong};
+use core::net::SocketAddr;
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Instant;
 
 use rsasync::clock::{
-    Check, Confirmation, Elapsed, Mark, MeasuredClock, OpenError, PhysicalClock, Publisher, PublisherSettings,
+    ChaCha20Rng, Check, Confirmation, Elapsed, Mark, MeasuredClock, OpenError, PhysicalClock, Publisher,
+    PublisherSettings, SampleError,
 };
-use rsasync::time::ReadingSource;
+use rsasync::time::{Reading, ReadingSource};
 
 use super::value;
 
@@ -48,14 +52,26 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
 }
 
 fn publish(arguments: &[String]) -> Result<(), String> {
-    let device: PathBuf = value(arguments, "device")?;
     let model: PathBuf = value(arguments, "model")?;
-    let settings = PublisherSettings::new(value(arguments, "floor-ppb")?);
+    let floor = value(arguments, "floor-ppb")?;
+    let server = value::<SocketAddr>(arguments, "ntp").ok();
     let limit = Duration::from_secs(value(arguments, "seconds")?);
     let start = Instant::now();
     // A second publisher waits for the lock: it takes it when the first one ends.
     let mut publisher = loop {
-        match Publisher::ptp(&device, &model, settings) {
+        let opened = match server {
+            Some(server) => {
+                let generator = ChaCha20Rng::try_generate_with(|seed| File::open("/dev/urandom")?.read_exact(seed))
+                    .map_err(|error| error.to_string())?;
+                Publisher::ntp(server, &model, PublisherSettings::ntp(floor), generator)
+            }
+            None => Publisher::ptp(
+                &value::<PathBuf>(arguments, "device")?,
+                &model,
+                PublisherSettings::new(floor),
+            ),
+        };
+        match opened {
             Ok(publisher) => break publisher,
             Err(OpenError::Published) if start.elapsed() < limit => thread::sleep(Duration::from_millis(100)),
             Err(error) => return Err(error.to_string()),
@@ -65,7 +81,7 @@ fn publish(arguments: &[String]) -> Result<(), String> {
         "{{\"published_after_ms\":{}}}",
         start.elapsed().as_millis()
     ))?;
-    let mut counts = [0_u64; 6];
+    let mut counts = [0_u64; 8];
     let mut minute = 0;
     while start.elapsed() < limit {
         thread::sleep(publisher.next_sample());
@@ -73,18 +89,23 @@ fn publish(arguments: &[String]) -> Result<(), String> {
             Ok(Check::Passed) => 0,
             Ok(Check::Missed) => 1,
             Ok(Check::Started) => 2,
-            Err(rsasync::clock::SampleError::Early(_)) => 3,
-            Err(rsasync::clock::SampleError::Refused(_)) => 4,
+            Err(SampleError::Early(_)) => 3,
+            Err(SampleError::Refused(_)) => 4,
+            Err(SampleError::Timeout) => 6,
+            Err(error @ (SampleError::Kiss(_) | SampleError::Reply(_))) => {
+                line(format_args!("{{\"rejected\":\"{error}\"}}"))?;
+                7
+            }
             Err(_) => 5,
         };
         counts[index] += 1;
         // The state and the counts each minute, so a stop of this process loses at most a minute.
         if start.elapsed().as_secs() / 60 > minute || start.elapsed() >= limit {
             minute = start.elapsed().as_secs() / 60;
-            let [passed, missed, started, early, refused, invalid] = counts;
+            let [passed, missed, started, early, refused, invalid, timeout, rejected] = counts;
             let state = publisher.state();
             line(format_args!(
-                "{{\"second\":{},\"rate_bound_ppb\":{},\"rate_change_ppb\":{},\"rate_change_uncertainty_ppb\":{},\"rate_uncertainty_ppb\":{},\"passed\":{passed},\"missed\":{missed},\"started\":{started},\"early\":{early},\"refused\":{refused},\"invalid\":{invalid}}}",
+                "{{\"second\":{},\"rate_bound_ppb\":{},\"rate_change_ppb\":{},\"rate_change_uncertainty_ppb\":{},\"rate_uncertainty_ppb\":{},\"passed\":{passed},\"missed\":{missed},\"started\":{started},\"early\":{early},\"refused\":{refused},\"invalid\":{invalid},\"timeout\":{timeout},\"rejected\":{rejected}}}",
                 start.elapsed().as_secs(),
                 state.rate_bound_ppb,
                 state.rate_change_ppb,
@@ -184,10 +205,8 @@ fn check(arguments: &[String]) -> Result<(), String> {
             thread::sleep(pause);
             continue;
         };
-        if let Some(bound) = reading
-            .relative_bound()
-            .filter(|_| reading.source() == ReadingSource::PtpClock)
-        {
+        let bound = checked_bound(reading);
+        if let Some(bound) = bound {
             immediate.add(reading.estimate(), bound, truth)?;
             pending.push_back((mark, truth));
         } else {
@@ -204,7 +223,7 @@ fn check(arguments: &[String]) -> Result<(), String> {
             match clock.confirm(mark) {
                 Confirmation::Confirmed(reading) => {
                     outcomes[0] += 1;
-                    if let Some(bound) = reading.relative_bound() {
+                    if let Some(bound) = checked_bound(reading) {
                         confirmed.add(reading.estimate(), bound, truth)?;
                     }
                 }
@@ -242,10 +261,10 @@ fn check(arguments: &[String]) -> Result<(), String> {
             }
         }
         line(format_args!(
-            "{{\"ms\":{},\"source\":\"{:?}\",\"relative_ns\":{}}}",
+            "{{\"ms\":{},\"source\":\"{:?}\",\"bound_ns\":{}}}",
             start.elapsed().as_millis(),
             reading.source(),
-            reading.relative_bound().map_or(0, |bound| bound.as_nanos())
+            bound.map_or(0, |bound| bound.as_nanos())
         ))?;
         thread::sleep(pause);
     }
@@ -267,6 +286,17 @@ fn check(arguments: &[String]) -> Result<(), String> {
         ))?;
     }
     Ok(())
+}
+
+/// The bound that the checker checks against the time of the device: the bound relative to a PTP
+/// clock, which is the device, or the bound against UTC of an NTP server, for which the device is
+/// the instrument of UTC.
+fn checked_bound(reading: Reading) -> Option<Duration> {
+    match reading.source() {
+        ReadingSource::PtpClock => reading.relative_bound(),
+        ReadingSource::NtpServer => reading.bound(),
+        _ => None,
+    }
 }
 
 /// The lags, in confirmed readings, of the elapsed times that the checker checks: 0.5 s, 2 s, and

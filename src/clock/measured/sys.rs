@@ -1,5 +1,6 @@
 //! The publisher and the measured clock on Linux.
 
+use core::net::SocketAddr;
 use core::time::Duration;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read};
@@ -9,8 +10,11 @@ use std::path::Path;
 use super::file::{self, Header, Pair, Source, Span, WORDS};
 use super::map::{Access, Mapping};
 use super::model::{self, Model};
+use super::ntp::{self, Server};
 use super::ptp::{self, Device, Failure};
-use super::{Check, Confirmation, Elapsed, Mark, OpenError, PublisherSettings, PublisherState, SampleError};
+use super::{
+    ChaCha20Rng, Check, Confirmation, Elapsed, Mark, OpenError, PublisherSettings, PublisherState, SampleError,
+};
 use crate::clock::PhysicalClock;
 use crate::clock::RawClock;
 use crate::time::{Reading, ReadingSource};
@@ -51,44 +55,67 @@ pub(super) fn boot() -> io::Result<[u64; 2]> {
     Ok(boot)
 }
 
+/// The interval of the samples of `settings`, in nanoseconds, or [`OpenError::Settings`] when a
+/// setting is out of its range: the reads of a sample above `reads_max`, for example.
+fn check(settings: PublisherSettings, reads_max: usize) -> Result<u64, OpenError> {
+    let age_limit = nanos(settings.age_limit);
+    let interval = u64::from(settings.reads_per_call)
+        .checked_mul(1_000_000_000)
+        .and_then(|reads| reads.checked_div(u64::from(settings.reads_per_second)))
+        .filter(|&interval| interval > 0 && interval < age_limit)
+        .ok_or(OpenError::Settings)?;
+    let reads = usize::from(settings.reads_per_call);
+    if !(1..=reads_max).contains(&reads) || settings.rate_floor_ppb == 0 || settings.age_limit > AGE_LIMIT_MAX {
+        return Err(OpenError::Settings);
+    }
+    Ok(interval)
+}
+
 /// The nanoseconds of `time`, at most `u64::MAX`.
 fn nanos(time: Duration) -> u64 {
     u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// The reference of a publisher.
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a host has one publisher for each model file, so the size of the larger variant costs nothing"
+)]
+enum Reference {
+    /// A PTP hardware clock, the time that it is ahead of UTC, and its error against UTC that the
+    /// caller gave.
+    Ptp {
+        device: Device,
+        ahead: u64,
+        error: Option<u64>,
+    },
+    /// An NTP server, which gives its error against UTC with each reply.
+    Ntp(Server),
+}
+
 #[derive(Debug)]
 pub(super) struct Publisher {
     raw: RawClock,
-    device: Device,
+    reference: Reference,
     model: Model,
     mapping: Mapping,
+    /// The reads of the device, or the exchanges with the server, of each sample.
     reads: usize,
-    ahead: u64,
     interval: u64,
-    /// The raw instant of the last call of the device.
+    /// The raw instant of the last call of the device or the server.
     last: u64,
     /// The lock of the model file lives as long as the publisher.
     _file: File,
 }
 
+/// The longest interval of the samples of an NTP server after kiss-o'-death replies: 1024 s, the
+/// default largest poll interval of an NTP client.
+const KISS_INTERVAL_MAX: u64 = 1024 * 1_000_000_000;
+
 impl Publisher {
     pub(super) fn ptp(device: &Path, model: &Path, settings: PublisherSettings) -> Result<Self, OpenError> {
-        let reads = usize::from(settings.reads_per_call);
-        let age_limit = nanos(settings.age_limit);
-        let interval = u64::from(settings.reads_per_call)
-            .checked_mul(1_000_000_000)
-            .and_then(|reads| reads.checked_div(u64::from(settings.reads_per_second)))
-            .filter(|&interval| interval > 0 && interval < age_limit)
-            .ok_or(OpenError::Settings)?;
-        if !(1..=ptp::MAX_SAMPLES).contains(&reads)
-            || settings.rate_floor_ppb == 0
-            || settings.age_limit > AGE_LIMIT_MAX
-        {
-            return Err(OpenError::Settings);
-        }
-        let raw = RawClock::new().map_err(|_| OpenError::Unsupported)?;
-        // Without the boot ID, a reader could take the samples of an earlier boot.
-        let boot = boot().map_err(|_| OpenError::Unsupported)?;
+        let interval = check(settings, ptp::MAX_SAMPLES)?;
         let ahead = nanos(settings.reference_ahead_of_utc);
         let device = Device::open(device).map_err(|error| OpenError::Device(error.kind()))?;
         // The first read shows that the kernel and the driver bracket in the raw clock.
@@ -99,7 +126,44 @@ impl Publisher {
             Failure::Call(error) => OpenError::Device(error.kind()),
             Failure::Invalid => OpenError::Device(io::ErrorKind::InvalidData),
         })?;
-        let last = raw.now().as_nanos();
+        let error = settings.reference_error.map(nanos);
+        Self::take(
+            model,
+            settings,
+            interval,
+            Source::PtpClock,
+            Reference::Ptp { device, ahead, error },
+        )
+    }
+
+    pub(super) fn ntp(
+        server: SocketAddr,
+        model: &Path,
+        settings: PublisherSettings,
+        generator: ChaCha20Rng,
+    ) -> Result<Self, OpenError> {
+        let interval = check(settings, ntp::EXCHANGES_MAX)?;
+        // The server gives its error with each reply, and its time is UTC.
+        if settings.reference_error.is_some() || !settings.reference_ahead_of_utc.is_zero() {
+            return Err(OpenError::Settings);
+        }
+        let server = Server::new(server, generator).map_err(|error| OpenError::Socket(error.kind()))?;
+        Self::take(model, settings, interval, Source::NtpServer, Reference::Ntp(server))
+    }
+
+    /// Takes the lock of the model file at `model`, and starts its model for `reference`, with the
+    /// samples `interval` nanoseconds apart.
+    fn take(
+        model: &Path,
+        settings: PublisherSettings,
+        interval: u64,
+        source: Source,
+        reference: Reference,
+    ) -> Result<Self, OpenError> {
+        let raw = RawClock::new().map_err(|_| OpenError::Unsupported)?;
+        // Without the boot ID, a reader could take the samples of an earlier boot.
+        let boot = boot().map_err(|_| OpenError::Unsupported)?;
+        let age_limit = nanos(settings.age_limit);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -121,8 +185,7 @@ impl Publisher {
         file::reset(
             mapping.words(),
             Header {
-                source: Source::PtpClock,
-                reference_error: settings.reference_error.map(nanos),
+                source,
                 age_limit,
                 interval,
                 boot,
@@ -130,13 +193,12 @@ impl Publisher {
         );
         Ok(Self {
             raw,
-            device,
+            reference,
             model: Model::new(u64::from(settings.rate_floor_ppb) * PPT_PER_PPB, age_limit),
             mapping,
-            reads,
-            ahead,
+            reads: usize::from(settings.reads_per_call),
             interval,
-            last,
+            last: raw.now().as_nanos(),
             _file: file,
         })
     }
@@ -147,16 +209,32 @@ impl Publisher {
         if wait > 0 {
             return Err(SampleError::Early(Duration::from_nanos(wait)));
         }
-        // A refused call also counts against the budget of the device.
+        // A refused call also counts against the budget of the device or the server.
         self.last = now;
-        let sample = self
-            .device
-            .sample(self.reads, self.ahead)
-            .map_err(|failure| match failure {
-                Failure::Call(error) => SampleError::Refused(error.kind()),
-                Failure::Invalid => SampleError::Invalid,
-            })?;
-        let (entry, check) = self.model.add(sample);
+        let (sample, error) = match &mut self.reference {
+            Reference::Ptp { device, ahead, error } => {
+                let sample = device.sample(self.reads, *ahead).map_err(|failure| match failure {
+                    Failure::Call(error) => SampleError::Refused(error.kind()),
+                    Failure::Invalid => SampleError::Invalid,
+                })?;
+                (sample, *error)
+            }
+            Reference::Ntp(server) => match server.sample(self.raw, self.reads) {
+                Ok((sample, error)) => (sample, Some(error)),
+                Err(kiss @ SampleError::Kiss(_)) => {
+                    self.interval = self
+                        .interval
+                        .saturating_mul(2)
+                        .min(KISS_INTERVAL_MAX)
+                        .max(self.interval);
+                    file::set_interval(self.mapping.words(), self.interval);
+                    return Err(kiss);
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        let (mut entry, check) = self.model.add(sample);
+        entry.reference_error = error;
         file::publish(self.mapping.words(), &entry);
         Ok(check)
     }
@@ -229,7 +307,7 @@ impl Clock {
                 continue;
             };
             if let Some((estimate, relative)) = model::read(&entry, raw, header.age_limit) {
-                return (reading(header, estimate, relative), Mark(raw));
+                return (reading(header, estimate, relative, entry.reference_error), Mark(raw));
             }
         }
         (self.fallback.read(), Mark(raw))
@@ -244,7 +322,9 @@ impl Clock {
                 Some((header, Pair::Found(before, after))) => {
                     match model::confirm(&before, &after, mark.0, header.age_limit) {
                         Some((estimate, relative)) => {
-                            return Confirmation::Confirmed(reading(header, estimate, relative));
+                            // The larger error of the reference at the two samples.
+                            let error = before.reference_error.zip(after.reference_error).map(|(a, b)| a.max(b));
+                            return Confirmation::Confirmed(reading(header, estimate, relative, error));
                         }
                         None => Confirmation::Unknown,
                     }
@@ -295,15 +375,16 @@ impl Clock {
     }
 }
 
-/// The reading of a model with `header`.
-fn reading(header: Header, estimate: u64, relative: u64) -> Reading {
+/// The reading of a model with `header`, and with the error of its reference against UTC.
+fn reading(header: Header, estimate: u64, relative: u64, reference_error: Option<u64>) -> Reading {
     let source = match header.source {
         Source::PtpClock => ReadingSource::PtpClock,
+        Source::NtpServer => ReadingSource::NtpServer,
     };
     Reading::measured(
         Duration::from_nanos(estimate),
         Duration::from_nanos(relative),
-        header.reference_error.map(Duration::from_nanos),
+        reference_error.map(Duration::from_nanos),
         source,
     )
 }

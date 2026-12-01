@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
-# The evidence of measured physical time (R113, and R115 with the argument `elapsed`) on an EC2
-# host with the ENA PTP hardware clock: the targets aws-linux-x64-h1 (i7i.xlarge) and
-# aws-linux-arm64-h2 (i8g.xlarge), on Ubuntu 26.04. From the root of the checkout:
+# The evidence of measured physical time (R113, R115 with the argument `elapsed`, and R114 with
+# the argument `ntp`) on an EC2 host with the ENA PTP hardware clock: the targets aws-linux-x64-h1
+# (i7i.xlarge) and aws-linux-arm64-h2 (i8g.xlarge), on Ubuntu 26.04. From the root of the checkout:
 #
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh elapsed
+#   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh ntp
+#
+# With `ntp` (R114), chrony keeps its NTP sources, the Amazon Time Sync Service of the host, and
+# the steps 2 and 3 below are these. For 1800 s, one NTP publisher samples 169.254.169.123 at the
+# defaults of `PublisherSettings::ntp`, and the checker compares each bound against UTC with the
+# PTP clock, which it reads with its own code. The script prints the summary, and chrony's terms
+# in the same seconds.
 #
 # With `elapsed` (R115), the steps 2 and 3 below are these. chrony stops, one publisher runs at the
 # qualified floor of the host, and the checker checks each reading and each elapsed time for 270 s.
@@ -46,10 +53,49 @@ fi
 cat /sys/class/ptp/ptp0/clock_name
 # The counters of the device reads: debugfs of the ENA device, as root.
 counters="/sys/kernel/debug/$(basename "$(readlink -f "/sys/class/net/$interface/device")")/phc_stats"
-echo 'refclock PHC /dev/ptp0 poll 0 delay 0.000010 prefer' | sudo tee /etc/chrony/conf.d/ptp.conf >/dev/null
+if [ "${1:-}" = ntp ]; then
+    # chrony's terms are then of the same NTP server.
+    sudo rm -f /etc/chrony/conf.d/ptp.conf
+else
+    echo 'refclock PHC /dev/ptp0 poll 0 delay 0.000010 prefer' | sudo tee /etc/chrony/conf.d/ptp.conf >/dev/null
+fi
 sudo systemctl restart chrony
 sleep 30
 chronyc -n sources
+
+# chrony's terms in the lines of `chronyc -c tracking` in the file $1: |offset| + root dispersion +
+# root delay / 2, in nanoseconds.
+chrony_terms() {
+    awk -F, '{ offset = $5 < 0 ? -$5 : $5; print int((offset + $12 + $11 / 2) * 1e9) }' "$1" | sort -n |
+        awk '{ value[NR] = $1 } END { print "chrony terms: p50 " value[int(NR / 2)] " ns, p99 " value[int(NR * 0.99)] " ns, max " value[NR] " ns, " NR " lines" }'
+}
+
+if [ "${1:-}" = ntp ]; then
+    floor=1000
+    [ "$(uname -m)" = aarch64 ] && floor=3000
+    cargo build --release --locked -p probe
+    probe="$PWD/target/release/probe"
+    sudo mkdir -p /run/rsasync
+    sudo "$probe" time publish --ntp 169.254.169.123:123 --model /run/rsasync/ntp --floor-ppb "$floor" \
+        --seconds "$((seconds + 30))" >"$out/a.json" &
+    # 16 samples measure a first rate.
+    sleep 20
+    sudo "$probe" time check --model /run/rsasync/ntp --writer 0 --device /dev/ptp0 --rate 2 --seconds "$seconds" \
+        >"$out/check.json" &
+    check=$!
+    (for _ in $(seq "$seconds"); do chronyc -c tracking; sleep 1; done) >"$out/tracking.csv" &
+    tracking=$!
+    wait "$check" || echo "the checker ended with status $?"
+    kill "$tracking" || true
+    sudo pkill -f "^$probe time publish" || true
+    echo "publisher, each minute:"
+    cat "$out/a.json"
+    grep -E '"miss"' "$out/check.json" | head -20 || true
+    tail -4 "$out/check.json"
+    chrony_terms "$out/tracking.csv"
+    rm -rf "$out"
+    exit 0
+fi
 
 if [ "${1:-}" = elapsed ]; then
     # The qualified floors of ρ (R113): 1 ppm on i7i.xlarge, 3 ppm on i8g.xlarge.
@@ -133,9 +179,7 @@ awk -F'[:,]' '/"ms"/ { ms = $2 + 0
     if ((ms >= 593000 && ms <= 606000) || (ms >= 893000 && ms <= 898500) ||
         (ms >= 1013000 && ms <= 1020000) || (ms >= 1203000 && ms <= 1212000)) print }' "$out/check.json"
 tail -1 "$out/check.json"
-# chrony's terms: |offset| + root dispersion + root delay / 2, in nanoseconds.
-awk -F, '{ offset = $5 < 0 ? -$5 : $5; print int((offset + $12 + $11 / 2) * 1e9) }' "$out/tracking.csv" |
-    sort -n | awk '{ value[NR] = $1 } END { print "chrony terms: p50 " value[int(NR / 2)] " ns, max " value[NR] " ns, " NR " lines" }'
+chrony_terms "$out/tracking.csv"
 
 # The cost of a read, with only publisher b on the host, and the system calls of one more run.
 "$bench" "$model" 0
