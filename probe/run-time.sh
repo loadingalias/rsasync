@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# The evidence of measured physical time (R113, R115 with the argument `elapsed`, and R114 with
-# the argument `ntp`) on an EC2 host with the ENA PTP hardware clock: the targets aws-linux-x64-h1
+# The evidence of measured physical time (R113, R115 with the argument `elapsed`, R114 with the
+# argument `ntp`, and the floor of ρ through a change of load with `load`) on an EC2 host with the
+# ENA PTP hardware clock: the targets aws-linux-x64-h1
 # (i7i.xlarge) and aws-linux-arm64-h2 (i8g.xlarge), on Ubuntu 26.04. From the root of the checkout:
 #
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh elapsed
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh ntp
+#   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh load
+#
+# With `load`, one publisher runs at the qualified floor for 600 s, and AES keeps each CPU busy
+# from 60 s to 240 s. The publisher state each minute shows whether ρ rose above the floor.
 #
 # With `ntp` (R114), chrony keeps its NTP sources, the Amazon Time Sync Service of the host, and
 # the steps 2 and 3 below are these. For 1800 s, one NTP publisher samples 169.254.169.123 at the
@@ -93,6 +98,31 @@ if [ "${1:-}" = ntp ]; then
     grep -E '"miss"' "$out/check.json" | head -20 || true
     tail -4 "$out/check.json"
     chrony_terms "$out/tracking.csv"
+    rm -rf "$out"
+    exit 0
+fi
+
+if [ "${1:-}" = load ]; then
+    # The floor of ρ through a change of load: AES on each CPU from 60 s to 240 s, then idle.
+    floor=1000
+    [ "$(uname -m)" = aarch64 ] && floor=3000
+    cargo build --release --locked -p probe
+    probe="$PWD/target/release/probe"
+    sudo mkdir -p /run/rsasync
+    sudo "$probe" time publish --device /dev/ptp0 --model "$model" --floor-ppb "$floor" --seconds 630 >"$out/a.json" &
+    sleep 20
+    sudo "$probe" time check --model "$model" --writer 0 --device /dev/ptp0 --rate 2 --seconds 600 >"$out/check.json" &
+    check=$!
+    sleep 60
+    for _ in $(seq "$(nproc)"); do timeout 180 openssl speed -seconds 180 -evp aes-256-gcm >/dev/null 2>&1 & done
+    sleep 120
+    echo "load average at 180 s: $(cat /proc/loadavg)"
+    wait "$check" || echo "the checker ended with status $?"
+    sudo pkill -f "^$probe time publish" || true
+    echo "publisher, each minute:"
+    cat "$out/a.json"
+    grep -E '"miss"' "$out/check.json" | head -20 || true
+    tail -4 "$out/check.json"
     rm -rf "$out"
     exit 0
 fi
