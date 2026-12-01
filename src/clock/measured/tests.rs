@@ -523,8 +523,9 @@ const SERVER_TIME: u64 = ((1_800_000_000 + 2_208_988_800) << 32) | 0x4000_0000;
 /// root delay of 31.25 ms and a root dispersion of 3.90625 ms.
 fn reply(request: &[u8; 48]) -> [u8; 48] {
     let mut reply = [0; 48];
-    // Leap indicator 0, version 4, mode 4, stratum 2, and a precision of 2^-20 s.
-    reply[..4].copy_from_slice(&[0b00_100_100, 2, (-20_i8).cast_unsigned(), 0]);
+    // Leap indicator 0, version 4, mode 4, stratum 2, the poll of the request (2^0 s), and a
+    // precision of 2^-20 s: the order of RFC 5905, figure 8.
+    reply[..4].copy_from_slice(&[0b00_100_100, 2, 0, (-20_i8).cast_unsigned()]);
     reply[4..8].copy_from_slice(&0x0800_u32.to_be_bytes());
     reply[8..12].copy_from_slice(&0x0100_u32.to_be_bytes());
     reply[24..32].copy_from_slice(&request[40..48]);
@@ -591,6 +592,21 @@ fn an_ntp_reply_gives_a_sample_only_after_each_check_and_each_failure_gives_its_
     }
     // The kernel drops a reply from another address, so the exchange waits until its timeout.
     assert_eq!(sample_of(|_| {}, true).unwrap_err(), SampleError::Timeout);
+}
+
+#[test]
+fn the_bracket_of_an_ntp_sample_is_half_the_round_trip_plus_the_precision_of_the_server() {
+    let mut reply = reply(&[0; 48]);
+    reply[24..32].copy_from_slice(&1_u64.to_be_bytes());
+    // A round trip of 1 µs, and a server that did not hold the request.
+    let (sample, _) = ntp::check(&reply, 1, 1_000, 2_000, 1_800_000_000).unwrap();
+    // 500 ns, plus 2^-20 s rounded up to 954 ns, plus a few ns of rounding. The poll (2^0 s)
+    // would add 1 s.
+    assert!(
+        (500 + 954..500 + 954 + 8).contains(&sample.half),
+        "half {} ns",
+        sample.half
+    );
 }
 
 #[test]

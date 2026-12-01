@@ -169,8 +169,9 @@ pub(super) fn check(
     let [Some(server_received), Some(server_sent)] = server else {
         return reject(ReplyError::Time);
     };
-    // The precision is the log2 of seconds, a signed byte: 2^precision seconds, rounded up.
-    let precision = reply[2].cast_signed();
+    // The precision, after the poll in byte 2, is the log2 of seconds, a signed byte: 2^precision
+    // seconds, rounded up.
+    let precision = reply[3].cast_signed();
     let precision = match u32::try_from(precision) {
         Ok(up) => 1_000_000_000_u64.saturating_mul(1 << up.min(63)),
         Err(_) => 1_000_000_000_u64.div_ceil(1 << precision.unsigned_abs().min(63)),
