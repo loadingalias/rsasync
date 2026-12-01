@@ -42,6 +42,9 @@ set -euo pipefail
 seconds=1800
 out="$(mktemp -d)"
 model=/run/rsasync/ptp0
+# The qualified floor of ρ on both host types, 3 ppm: i7i.xlarge once changed its rate by 1.5 ppm
+# within 16 s (R115).
+floor=3000
 uname -rv
 cat /sys/devices/virtual/dmi/id/product_name 2>/dev/null || true
 
@@ -76,8 +79,6 @@ chrony_terms() {
 }
 
 if [ "${1:-}" = ntp ]; then
-    floor=1000
-    [ "$(uname -m)" = aarch64 ] && floor=3000
     cargo build --release --locked -p probe
     probe="$PWD/target/release/probe"
     sudo mkdir -p /run/rsasync
@@ -104,8 +105,6 @@ fi
 
 if [ "${1:-}" = load ]; then
     # The floor of ρ through a change of load: AES on each CPU from 60 s to 240 s, then idle.
-    floor=1000
-    [ "$(uname -m)" = aarch64 ] && floor=3000
     cargo build --release --locked -p probe
     probe="$PWD/target/release/probe"
     sudo mkdir -p /run/rsasync
@@ -128,9 +127,6 @@ if [ "${1:-}" = load ]; then
 fi
 
 if [ "${1:-}" = elapsed ]; then
-    # The qualified floors of ρ (R113): 1 ppm on i7i.xlarge, 3 ppm on i8g.xlarge.
-    floor=1000
-    [ "$(uname -m)" = aarch64 ] && floor=3000
     cargo build --release --locked -p probe
     probe="$PWD/target/release/probe"
     sudo systemctl stop chrony

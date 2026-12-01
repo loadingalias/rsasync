@@ -138,9 +138,9 @@ use std::thread;
 
 use rsasync::clock::{Check, OpenError, Publisher, PublisherSettings};
 
-// The floor of ρ, in parts per 10^9, from a qualification of the host type: 1_000 held on
-// i7i.xlarge at a steady load, and 3_000 on i8g.xlarge (see Evidence).
-let settings = PublisherSettings::new(1_000);
+// The floor of ρ, in parts per 10^9, from a qualification of the host type: 3_000 on
+// i7i.xlarge and on i8g.xlarge (see Evidence).
+let settings = PublisherSettings::new(3_000);
 let mut publisher = loop {
     match Publisher::ptp(Path::new("/dev/ptp0"), Path::new("/run/rsasync/ptp0"), settings) {
         Ok(publisher) => break publisher,
@@ -205,7 +205,7 @@ use rsasync::clock::{ChaCha20Rng, Publisher, PublisherSettings, SampleError};
 
 let generator = ChaCha20Rng::try_generate_with(|seed| File::open("/dev/urandom")?.read_exact(seed))?;
 // The floor of ρ, as for a PTP clock. `ntp` gives 1 exchange each second and an age limit of 4 s.
-let settings = PublisherSettings::ntp(1_000);
+let settings = PublisherSettings::ntp(3_000);
 let server = "169.254.169.123:123".parse()?;
 let mut publisher = Publisher::ntp(server, Path::new("/run/rsasync/ntp"), settings, generator)?;
 loop {
@@ -401,8 +401,8 @@ checker read the PTP clock with its own code twice each second and compared each
   the age limit of 1 s. A second process took the model file when the first one ended, and its
   readings had a bound again 0.5 s later.
 - The oscillator of i8g.xlarge changed its rate by more than a quarter of the 1 ppm floor, so the
-  publisher raised ρ. Its qualified floor is 3 ppm. On i7i.xlarge, 1 ppm held at the floor in this
-  run, at a steady load. After a change of load, it did not hold (see [Elapsed time](#elapsed-time)).
+  publisher raised ρ. On i7i.xlarge, 1 ppm held in this run, but not in one later run (see
+  [Elapsed time](#elapsed-time)). The qualified floor of both host types is 3 ppm.
 - The relative bound has no error of the PTP clock against UTC, because the in-tree ENA driver does
   not publish it.
 
@@ -425,10 +425,13 @@ it.
 
 - The change of the frequency moved `CLOCK_MONOTONIC` by about 500 ppm. It did not move the raw
   clock.
-- On i7i.xlarge, the run started right after a full test run on all CPUs. In the first minute, the
-  rate of the raw clock changed by 1.5 ppm, above the floor of 1 ppm, and the publisher raised ρ to
-  6.2 ppm. The two estimates of three elapsed times did not overlap, so they were unknown. No
-  result was wrong.
+- On i7i.xlarge, in the first minute, the rate of the raw clock changed by 1.5 ppm, above the
+  floor of 1 ppm, and the publisher raised ρ to 6.2 ppm. The two estimates of three elapsed times
+  did not overlap, so they were unknown. No result was wrong.
+- The cause of that change is not known. In a later run on each host type, AES kept each CPU busy
+  for 3 minutes, and then the host was idle for 6 minutes. The largest change of the rate was below
+  0.4 ppm on i7i.xlarge and 0.67 ppm on i8g.xlarge. So 3 ppm, the floor of both host types, is
+  about twice the largest change of all runs.
 - A build that used `CLOCK_MONOTONIC` in place of the raw clock failed: its publisher missed a
   check at each change of the frequency, and two of its readings missed the PTP clock.
 
