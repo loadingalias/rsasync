@@ -93,7 +93,7 @@ no system call. This is not in a published release yet.
 | Target | Measured physical time |
 | --- | --- |
 | Linux, x86_64 and aarch64, kernel 6.12 or later, with a PTP clock whose driver reads it between two reads of the raw clock | Yes. The ENA PTP clock of EC2 is the qualified device |
-| Linux, x86_64 and aarch64, with an NTP server that you trust | Yes, with `Publisher::ntp` (see [Publish the model of an NTP server](#publish-the-model-of-an-ntp-server)). No host run yet |
+| Linux, x86_64 and aarch64, with an NTP server that you trust | Yes, with `Publisher::ntp` (see [Publish the model of an NTP server](#publish-the-model-of-an-ntp-server)). Run on EC2 with the Amazon Time Sync Service (see [NTP server](#ntp-server)) |
 | Each other target or kernel | `OpenError::Unsupported`. Use `PhysicalClock` |
 
 ### How the bound is measured
@@ -402,8 +402,6 @@ checker read the PTP clock with its own code twice each second and compared each
   run, at a steady load. After a change of load, it did not hold (see [Elapsed time](#elapsed-time)).
 - The relative bound has no error of the PTP clock against UTC, because the in-tree ENA driver does
   not publish it.
-- `Publisher::ntp` has no run on these hosts yet. Tests with a local server check each check of an
-  NTP reply.
 
 ### Elapsed time
 
@@ -430,3 +428,30 @@ it.
   result was wrong.
 - A build that used `CLOCK_MONOTONIC` in place of the raw clock failed: its publisher missed a
   check at each change of the frequency, and two of its readings missed the PTP clock.
+
+### NTP server
+
+On the same host types, chrony kept the Amazon Time Sync Service as its source. For 30 minutes,
+one publisher sampled `169.254.169.123` at the defaults of `PublisherSettings::ntp`, with a floor
+of 1 ppm on i7i.xlarge and 3 ppm on i8g.xlarge. Twice each second, a checker compared each bound
+against UTC with the PTP clock. The PTP clock is the instrument here, and its own error against UTC
+is not in the check.
+
+| Measure | i7i.xlarge | i8g.xlarge |
+| --- | --- | --- |
+| Readings that missed the PTP clock: immediate, confirmed | 0 of 3,600, 0 of 3,596 | 0 of 3,600, 0 of 3,596 |
+| Bound against UTC: p50, p99, maximum | 231 µs, 1,478 µs, 4,020 µs | 109 µs, 770 µs, 7,577 µs |
+| Confirmed bound against UTC: p50, p99, maximum | 214 µs, 277 µs, 1,339 µs | 106 µs, 140 µs, 190 µs |
+| chrony's terms: p50, p99, maximum | 124 µs, 181 µs, 205 µs | 92.5 µs, 124 µs, 139 µs |
+| The bound of the kernel, p50 | 4.6 ms | 4.1 ms |
+| Exchanges with no reply in 100 ms | 7 of 1,798 | 21 of 1,798 |
+| Elapsed bound p50: 0.5 s, 2 s, 10 s | 2.1 µs, 8.4 µs, 44 µs | 2.1 µs, 8.5 µs, 43 µs |
+
+- The bound is wider than chrony's terms. chrony measures the round trip with timestamps of the
+  kernel. The exchange measures it on the raw clock in the process, so the wake of its thread is in
+  the bracket. On i7i.xlarge, the idle state C6 has an exit latency of 190 µs. In a separate test,
+  a spin on the reply in place of a blocking wait made the median round trip 178 µs shorter.
+- One slow reply widens the immediate readings until the next sample. The confirmed readings do
+  not have this tail.
+- The service answered about one request in three at 4 requests each second, so keep the default
+  rate of 1 exchange each second.
