@@ -102,18 +102,21 @@ no system call. This is not in a published release yet.
    the host, which no time daemon slews or steps. The clock took its time inside that bracket, so
    half the bracket bounds the error of the read. It keeps the narrowest bracket of each call. For
    an NTP server, the bracket is the round trip of the request, less the time that the server held
-   it.
+   it. The exchange spins on its reply for the first 1 ms, so the wake of its thread is not in the
+   bracket.
 2. The samples measure the rate of the oscillator against the PTP clock. The estimate is the last
    sample, advanced by the raw time since then at that rate.
-3. The bound relative to the PTP clock is half the bracket, plus the age of the sample times two
-   rates: the rate bound ρ, and the uncertainty of the measured rate. ρ bounds the change of the
-   rate of the oscillator within the kept samples, 16 s with the default budget. You give its
-   floor. The publisher compares the rate of the older half of its samples with the newer half,
-   and it raises ρ when that change passes a quarter of ρ.
-4. Each sample checks the prediction of the sample before it. A miss makes the readings unknown
-   until a check passes again. The publisher reports it as `Check::Missed`. A refused read of the
-   device gives no sample, so the model ages: its bound grows with the age of the newest sample,
-   and the readings become unknown at the age limit.
+3. The bound relative to the PTP clock is half the published interval of the sample (step 4), plus
+   its age times two rates: the rate bound ρ, and the uncertainty of the measured rate. ρ bounds the
+   change of the rate of the oscillator within the kept samples, 16 s with the default budget. You
+   give its floor. The publisher compares the rate of the older half of its samples with the newer
+   half, and it raises ρ when that change passes a quarter of ρ.
+4. Each sample checks the prediction of the sample before it. When the check passes, the publisher
+   publishes the intersection of the bracket and that prediction, so one slow NTP reply does not
+   widen the readings. The check and the rate use the brackets alone. A miss makes the readings
+   unknown until a check passes again, and the publisher reports it as `Check::Missed`. A refused
+   read of the device gives no sample, so the model ages: its bound grows with the age of the newest
+   sample, and the readings become unknown at the age limit.
 5. The bound against UTC adds the error of the reference against UTC. For a PTP clock, you give
    it. Without it, `Reading::bound()` is `None`, and `Reading::relative_bound()` keeps the measured
    bound. An NTP server gives it with each reply: half its root delay, plus its root dispersion.
@@ -186,8 +189,8 @@ Prerequisites:
 
 - A server of your provider for its hosts. On EC2, the Amazon Time Sync Service is
   `169.254.169.123:123`. For another provider, use the server that it documents for its hosts.
-- Each exchange waits at most 100 ms for its reply. Call `sample()` from a thread or the blocking
-  service, not from a local worker.
+- Each exchange waits at most 100 ms for its reply, and it spins for the first 1 ms of that wait.
+  Call `sample()` from a thread or the blocking service, not from a local worker.
 - A generator for the nonces: `rsasync::clock::ChaCha20Rng`, which the `std` feature gives on Linux
   and macOS. It is the generator of rscrypto, the only source of random values of the family. In a
   task of the runtime, take one from `rsasync::task::generator`.

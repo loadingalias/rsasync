@@ -15,6 +15,11 @@ use crate::clock::{PhysicalClock, RawClock};
 /// The longest wait of one exchange for its reply.
 pub(super) const TIMEOUT: Duration = Duration::from_millis(100);
 
+/// The first part of that wait, in which the exchange spins on its reply. A sleeping thread puts
+/// its wake in the bracket: 178 µs at the median on i7i.xlarge, whose deepest idle state has an
+/// exit latency of 190 µs. A reply after it has a bracket that the model narrows anyway.
+const SPIN: Duration = Duration::from_millis(1);
+
 /// The most exchanges of one sample.
 pub(super) const EXCHANGES_MAX: usize = 8;
 
@@ -79,9 +84,9 @@ impl Server {
         narrowest.ok_or(failure)
     }
 
-    /// One request and its reply. A reply to another request, for example a late reply to an
-    /// earlier one, does not end the wait: the exchange waits for its own reply until
-    /// [`TIMEOUT`], and then gives the reason of the last such reply.
+    /// One request and its reply. The wait spins for [`SPIN`], then sleeps. A reply to another
+    /// request, for example a late reply to an earlier one, does not end the wait: the exchange
+    /// waits for its own reply until [`TIMEOUT`], and then gives the reason of the last such reply.
     fn exchange(&mut self, raw: RawClock) -> Result<(Sample, u64), SampleError> {
         // A nonce of 0 would match a reply with no origin time.
         let nonce = self.generator.next_u64().max(1);
@@ -89,23 +94,36 @@ impl Server {
         request[0] = REQUEST;
         request[40..].copy_from_slice(&nonce.to_be_bytes());
         let near = self.civil.read().estimate().as_secs();
+        self.socket.set_nonblocking(true).map_err(refused)?;
         let sent = raw.now().as_nanos();
         self.socket.send(&request).map_err(refused)?;
-        let deadline = sent.saturating_add(u64::try_from(TIMEOUT.as_nanos()).unwrap_or(u64::MAX));
+        let after = |wait: Duration| sent.saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX));
+        let (spin_end, deadline) = (after(SPIN), after(TIMEOUT));
+        let mut spinning = true;
         let mut failure = SampleError::Timeout;
         // A longer reply has extension fields, which the check does not read.
         let mut reply = [0_u8; LENGTH];
         loop {
-            let left = deadline.saturating_sub(raw.now().as_nanos());
-            if left == 0 {
+            let now = raw.now().as_nanos();
+            if now >= deadline {
                 return Err(failure);
             }
-            self.socket
-                .set_read_timeout(Some(Duration::from_nanos(left)))
-                .map_err(refused)?;
+            if spinning && now >= spin_end {
+                spinning = false;
+                self.socket.set_nonblocking(false).map_err(refused)?;
+            }
+            if !spinning {
+                self.socket
+                    .set_read_timeout(Some(Duration::from_nanos(deadline - now)))
+                    .map_err(refused)?;
+            }
             let length = match self.socket.recv(&mut reply) {
                 Ok(length) => length,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if spinning && error.kind() == io::ErrorKind::WouldBlock => {
+                    core::hint::spin_loop();
+                    continue;
+                }
                 Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
                     return Err(failure);
                 }

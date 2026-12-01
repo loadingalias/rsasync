@@ -96,6 +96,9 @@ pub(super) struct Entry {
 #[derive(Clone, Copy, Debug, Default)]
 struct Kept {
     entry: Entry,
+    /// The sample as measured. The check and the rate use it, so that no published sample, which
+    /// can be the intersection with a prediction, feeds the next one.
+    bracket: Sample,
     /// The uncertainty of the measured rate of the entry.
     uncertainty_ppt: u64,
     /// The change of the rate from the older half of the window to the newer half, at the entry:
@@ -137,15 +140,36 @@ impl Model {
     pub(super) fn add(&mut self, sample: Sample) -> (Entry, Check) {
         let number = self.newest + 1;
         let mut check = Check::Started;
-        let previous = self.kept(self.newest).entry;
+        let mut published = sample;
+        let previous = Entry {
+            sample: self.kept(self.newest).bracket,
+            ..self.kept(self.newest).entry
+        };
         let delta = sample.raw.checked_sub(previous.sample.raw).filter(|&delta| delta > 0);
         match delta {
             Some(delta) if self.newest > 0 && delta <= self.age_limit => {
                 if self.newest > self.first {
-                    let residual = predict(&previous, sample.raw).abs_diff(i128::from(sample.reference));
-                    let halves = u128::from(previous.sample.half) + u128::from(sample.half);
-                    if residual <= halves + scale(delta, previous.rate_bound_ppt) + 2 {
+                    let predicted = predict(&previous, sample.raw);
+                    // The prediction with its bound, and 2 ns for the rounding of the prediction and
+                    // of the midpoint of the sample.
+                    let allowance =
+                        i128::from(previous.sample.half) + scale(delta, previous.rate_bound_ppt).cast_signed() + 2;
+                    let reference = i128::from(sample.reference);
+                    let half = i128::from(sample.half);
+                    let low = (predicted - allowance).max(reference - half);
+                    let high = (predicted + allowance).min(reference + half);
+                    if low <= high {
                         check = Check::Passed;
+                        // Both hold the reference at the sample, so their intersection does: one
+                        // slow NTP reply then widens no reading.
+                        let estimate = low + (high - low) / 2;
+                        if let Ok(reference) = u64::try_from(estimate) {
+                            published = Sample {
+                                raw: sample.raw,
+                                half: clamp((high - estimate).cast_unsigned()),
+                                reference,
+                            };
+                        }
                     } else {
                         check = Check::Missed;
                         self.first = number;
@@ -156,7 +180,7 @@ impl Model {
         }
         // The rate from the oldest kept sample of the current model.
         let oldest = self.first.max(number.saturating_sub(KEPT as u64 - 1));
-        let start = self.kept(oldest).entry.sample;
+        let start = self.kept(oldest).bracket;
         let (mut rate_ppt, uncertainty_ppt) = if oldest < number { rate(&start, &sample) } else { (0, 0) };
         // A rate beyond the limit by more than its uncertainty is a fault. Short of that, the true
         // rate is within the limit, so the rate moves to the limit, which keeps it within its
@@ -173,7 +197,7 @@ impl Model {
         // interval cannot show it, because the brackets are larger than a change over 125 ms.
         let (change_ppt, change_uncertainty_ppt) = match number.checked_sub(oldest) {
             Some(count) if check != Check::Missed && count >= 4 => {
-                let middle = self.kept(oldest + count / 2).entry.sample;
+                let middle = self.kept(oldest + count / 2).bracket;
                 let (older, older_uncertainty) = rate(&start, &middle);
                 let (newer, newer_uncertainty) = rate(&middle, &sample);
                 let uncertainty = older_uncertainty.saturating_add(newer_uncertainty);
@@ -183,7 +207,7 @@ impl Model {
         };
         let entry = Entry {
             number,
-            sample,
+            sample: published,
             // Within `RATE_LIMIT_PPT`, so within an `i64`.
             rate_ppt: i64::try_from(rate_ppt).unwrap_or(0),
             rate_bound_ppt: self.rate_bound(change_ppt).saturating_add(uncertainty_ppt),
@@ -192,6 +216,7 @@ impl Model {
         };
         self.kept[slot(number)] = Kept {
             entry,
+            bracket: sample,
             uncertainty_ppt,
             change_ppt,
             change_uncertainty_ppt,

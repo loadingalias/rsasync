@@ -112,6 +112,28 @@ fn each_bound_of_a_model_contains_the_time_of_its_reference() {
     assert!(last.1 < 1_200, "{last:?}");
 }
 
+#[test]
+fn a_slow_reply_widens_no_reading_beyond_the_prediction_of_the_sample_before_it() {
+    let path = Reference::new(1_800_000_000_000_000_000);
+    let mut generator = Generator(0x2545_f491_4f6c_dd1d);
+    let mut model = Model::new(RATE_FLOOR_PPT, AGE_LIMIT);
+    for number in 1..=200 {
+        model.add(path.sample(number * INTERVAL, &mut generator));
+    }
+    // A reply that took 1 ms: a bracket of 1 ms, with the time of the reference at a random point.
+    let start = 201 * INTERVAL;
+    let latch = start + generator.below(1_000_001);
+    let (slow, check) = model.add(Sample::bracket(start, path.at(latch), start + 1_000_000).unwrap());
+    assert_eq!(check, Check::Passed);
+    // At the slow sample, the bound of the prediction of the sample before it: about 0.8 us of
+    // half bracket, and less than 0.2 us of rate bound over one interval. The slow bracket alone
+    // would give 500 us. Later, the rate of the slow sample, which its own bracket measures, adds
+    // its uncertainty.
+    let immediate = model::read(&slow, slow.sample.raw, AGE_LIMIT).unwrap();
+    assert!(contains(immediate, path.at(slow.sample.raw)), "{immediate:?}");
+    assert!(immediate.1 < 1_200, "{immediate:?}");
+}
+
 /// The length of a segment of constant rate of a random path.
 const SEGMENT: u64 = 1_000_000_000;
 
@@ -177,7 +199,13 @@ fn each_bound_contains_the_time_of_random_paths_and_a_found_stop_confirms_nothin
         let mut raw = INTERVAL;
         while raw < length {
             // A bracket of 0.5 to 5 us, with the time of the reference at a random point inside it.
-            let width = 500 + generator.below(4_501);
+            // One in 20 is a slow reply of 20 to 100 us, which the model narrows. A stop, at least
+            // 200 us, stays above the allowance of each check.
+            let width = if generator.below(20) == 0 {
+                20_000 + generator.below(80_001)
+            } else {
+                500 + generator.below(4_501)
+            };
             let latch = raw + generator.below(width + 1);
             let (after, check) = model.add(Sample::bracket(raw, path.at(latch), raw + width).unwrap());
             if let Some(before) = before {
