@@ -171,8 +171,9 @@ pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
 // The operations of the movable I/O types, and their outputs.
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use plain::{
-    Direction, PlainSocket, QueueHandle, local_addr as plain_local_addr, options as plain_options,
-    peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
+    Direction, PlainSocket, QueueHandle, connection as plain_connection, ipc_peer as plain_ipc_peer,
+    local_addr as plain_local_addr, made as plain_made, options as plain_options, peer_addr as plain_peer_addr,
+    set_options as set_plain_options, socket as plain_socket,
 };
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
@@ -535,6 +536,10 @@ pub(crate) enum Payload {
     /// end of each send of the drain updates ([`plain::drained`]).
     #[cfg(all(feature = "movable", unix))]
     Queued { regions: Regions, queue: Arc<plain::Queue> },
+    /// The socket that the bind or the connect of a movable IPC resource made at once, and the
+    /// lock of a listener ([`plain::made`]).
+    #[cfg(all(feature = "movable", unix))]
+    Made { socket: Handle, lock: Option<Handle> },
     /// The address of a connect or a bind, the local address that a bind gives, or the peer
     /// address that an accept writes, with its length.
     Socket {

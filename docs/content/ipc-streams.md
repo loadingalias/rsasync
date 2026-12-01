@@ -259,3 +259,25 @@ and the output of its driver call. The rules of [TCP from a task](tcp.md#use-tcp
 `stream.split()` gives a `rsasync::local::ReadHalf` and a `WriteHalf`, so a receive and a send run
 at one time. `peer()` gives an error of the kind `NotFound` on a thread with no driver, or on
 another owner.
+
+## Use IPC streams from a movable task
+
+A [movable task](runtime.md#spawn-movable-work) uses `rsasync::movable::IpcListener` and
+`rsasync::movable::IpcStream` (io_uring and epoll on Linux, kqueue on macOS). They are `Send`, so
+the task keeps them on each worker that polls it. The rules of
+[TCP from a movable task](tcp.md#use-tcp-from-a-movable-task) apply: each operation has the driver
+of the worker that started it as its home, and the task can move while the operation runs.
+
+| Movable call | Same meaning as |
+| --- | --- |
+| `IpcListener::bind(path, stale)` | `Driver::bind_ipc`: the socket file has mode 0600, and the lock of the path ends with the socket |
+| `listener.accept()` | `Driver::accept_ipc` |
+| `IpcStream::connect(path)` | `Driver::connect_ipc`: the future is ready at once |
+| `stream.recv(backing)`, `stream.send(lease)`, `stream.send_vectored(regions)`, `stream.shutdown_write()` | `Driver::recv`, `send`, `send_vectored`, `shutdown_write` |
+| `stream.split()` | A `movable::ReadHalf` and a `movable::WriteHalf`, as for a movable TCP stream |
+| `stream.peer()` | `Driver::ipc_peer`, with no driver |
+| `stream.close()`, `listener.close()` | `Driver::close_ipc`, `close_ipc_listener`: the socket file stays at its path |
+
+A movable IPC stream has no send queue and no `recv_selected`, as the local IPC stream has none.
+The socket of each stream and listener charges the one budget of the runtime, as for a movable TCP
+stream.

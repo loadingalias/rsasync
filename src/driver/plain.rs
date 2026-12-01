@@ -63,6 +63,8 @@ pub(crate) type PlainSocket = alloc::sync::Arc<Socket>;
 #[derive(Debug)]
 pub(crate) struct Socket {
     fd: OwnedFd,
+    /// The lock of an IPC listener, which keeps the path of the listener while the socket lives.
+    _lock: Option<OwnedFd>,
     _charge: Permit,
 }
 
@@ -84,15 +86,20 @@ fn charge(size: usize) -> Result<Permit, Reason> {
     }
 }
 
-/// Makes the movable socket of `fd`, charged to the budget of the owner of this thread. A
-/// refusal closes `fd`: `OutOfMemory` when the budget or the allocator refuses, and `NotFound`
-/// when the thread has no owner.
-fn charged(fd: OwnedFd) -> io::Result<PlainSocket> {
+/// Makes the movable socket of `fd`, with the lock of an IPC listener, charged to the budget of
+/// the owner of this thread. A refusal closes `fd` and `lock`: `OutOfMemory` when the budget or
+/// the allocator refuses, and `NotFound` when the thread has no owner.
+fn charged(fd: OwnedFd, lock: Option<OwnedFd>) -> io::Result<PlainSocket> {
     let charge = charge(crate::sync::arc_size::<Socket>()).map_err(|reason| match reason {
         Reason::NoDriver => io::Error::from(io::ErrorKind::NotFound),
         _ => io::Error::from(io::ErrorKind::OutOfMemory),
     })?;
-    PlainSocket::try_new(Socket { fd, _charge: charge }).map_err(out_of_memory)
+    PlainSocket::try_new(Socket {
+        fd,
+        _lock: lock,
+        _charge: charge,
+    })
+    .map_err(out_of_memory)
 }
 
 /// Reads each TCP option of `socket`.
@@ -113,6 +120,11 @@ pub(crate) fn peer_addr(socket: &PlainSocket) -> io::Result<SocketAddr> {
 /// The local address of the stream `socket`, with the value of the kernel.
 pub(crate) fn local_addr(socket: &PlainSocket) -> io::Result<SocketAddr> {
     tcp::socket_addr(tcp::local_address(&socket.fd))
+}
+
+/// The OS identity of the peer of the IPC stream `socket`, as [`Driver::ipc_peer`] gives it.
+pub(crate) fn ipc_peer(socket: &PlainSocket) -> io::Result<super::Peer> {
+    super::ipc::peer(borrow(&socket.fd))
 }
 
 /// A new chain, with the charge of its memory to the budget of the owner of this thread.
@@ -771,7 +783,29 @@ pub(crate) fn socket(result: i32, held: &mut Held) -> Option<io::Result<(PlainSo
         };
         let socket = connection.take().ok_or(io::ErrorKind::InvalidData)?;
         let address = peer.to_socket_addr(*peer_len).ok_or(io::ErrorKind::InvalidData)?;
-        Ok((charged(socket)?, address))
+        Ok((charged(socket, None)?, address))
+    }))
+}
+
+/// The output of a plain accept of an IPC listener: the connection, which no driver owns. The
+/// address of a Unix-domain peer names no process, so the output gives none.
+pub(crate) fn connection(result: i32, held: &mut Held) -> Option<io::Result<PlainSocket>> {
+    Some(tcp::count(result).and_then(|_| {
+        let Payload::Socket { connection, .. } = &mut held.payload else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        charged(connection.take().ok_or(io::ErrorKind::InvalidData)?, None)
+    }))
+}
+
+/// The output of a plain IPC bind or connect: the socket that the operation made, which no
+/// driver owns, with the lock of a listener.
+pub(crate) fn made(result: i32, held: &mut Held) -> Option<io::Result<PlainSocket>> {
+    Some(tcp::count(result).and_then(|_| {
+        let Payload::Made { socket, lock } = mem::take(&mut held.payload) else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        charged(socket, lock)
     }))
 }
 
@@ -925,6 +959,28 @@ impl Driver {
         while let Some(id) = self.following.pop() {
             self.complete_now(id, -ECANCELED);
         }
+    }
+
+    /// Records an operation of `kind` whose system calls `make` ends at once, and ends it with the
+    /// socket that `make` gives, which no driver owns, and the lock of a listener, or with the
+    /// error number of `make`. [`made`] gives its output, and the socket closes when the operation
+    /// has no consumer.
+    pub(crate) fn made_plain(
+        &mut self,
+        kind: Kind,
+        make: impl FnOnce() -> Result<(OwnedFd, Option<OwnedFd>), i32>,
+    ) -> Result<Direction, Refused<()>> {
+        let id = self
+            .open(Tag::new(None, kind), 0, (), |()| Held::default())
+            .map_err(|(reason, value)| Refused { reason, value })?;
+        match make() {
+            Ok((socket, lock)) => {
+                self.hold(id, |held| held.payload = Payload::Made { socket, lock });
+                self.complete_now(id, 0);
+            }
+            Err(errno) => self.complete_now(id, errno.saturating_neg()),
+        }
+        Ok(Direction::of(self.completion(id, false), kind))
     }
 
     /// Binds a new TCP socket that no driver owns to `address` with `options`, and listens on it,

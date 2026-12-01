@@ -324,20 +324,7 @@ impl Driver {
     pub fn connect_ipc(&mut self, path: &Path) -> Result<Operation<'static, io::Result<IpcStream>>, Refused<()>> {
         let id = self.begin_now(Kind::Connect)?;
         #[cfg(unix)]
-        {
-            let connected = unix_address(path).and_then(|address| {
-                connect(address).map_err(|errno| match errno {
-                    // A live listener with a full queue: Linux gives `EAGAIN`, and macOS gives
-                    // `ECONNREFUSED`, as for a socket file with no listener. On macOS, the lock of
-                    // the listener tells the two apart.
-                    EAGAIN => EBUSY,
-                    #[cfg(target_os = "macos")]
-                    ECONNREFUSED if locked(path) => EBUSY,
-                    errno => errno,
-                })
-            });
-            self.end_now(id, connected.map(|socket| (socket, None)));
-        }
+        self.end_now(id, connect_path(path).map(|socket| (socket, None)));
         #[cfg(target_os = "windows")]
         {
             let connected = windows::name(path).and_then(|name| windows::connect(&name));
@@ -591,7 +578,7 @@ fn new_instance(resources: &mut super::Resources, listener: Resource) -> Option<
     unsafe_code,
     reason = "the kernel writes one `struct ucred` that lives during the call"
 )]
-fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
+pub(super) fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
     let (mut credentials, mut len) = (sys::Ucred::default(), sys::UCRED_LEN);
     // SAFETY: the kernel writes at most `len` bytes into `credentials`, which is a `struct ucred`
     // that lives during the call, and the length into `len`.
@@ -619,7 +606,7 @@ fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
 /// `getpeereid`, and its process from `LOCAL_PEERPID`.
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code, reason = "the kernel writes integers that live during the calls")]
-fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
+pub(super) fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
     let (mut user, mut group) = (0, 0);
     // SAFETY: the kernel writes one `uid_t` and one `gid_t`, which live during the call.
     if unsafe { sys::getpeereid(fd.as_raw_fd(), &raw mut user, &raw mut group) } < 0 {
@@ -756,6 +743,39 @@ fn connect((storage, len): (SockAddrStorage, u32)) -> Result<OwnedFd, i32> {
         return Err(last_errno());
     }
     Ok(socket)
+}
+
+/// Connects a new Unix-domain stream socket to the listener at `path`, with the errors of
+/// [`Driver::connect_ipc`].
+#[cfg(unix)]
+fn connect_path(path: &Path) -> Result<OwnedFd, i32> {
+    unix_address(path).and_then(|address| {
+        connect(address).map_err(|errno| match errno {
+            // A live listener with a full queue: Linux gives `EAGAIN`, and macOS gives
+            // `ECONNREFUSED`, as for a socket file with no listener. On macOS, the lock of the
+            // listener tells the two apart.
+            EAGAIN => EBUSY,
+            #[cfg(target_os = "macos")]
+            ECONNREFUSED if locked(path) => EBUSY,
+            errno => errno,
+        })
+    })
+}
+
+/// The bind and the connect of an IPC resource that no driver owns: the operations of
+/// `rsasync::movable`. The system calls end at once, as for [`Driver::bind_ipc`] and
+/// [`Driver::connect_ipc`], with their errors.
+#[cfg(all(feature = "movable", unix))]
+impl Driver {
+    pub(crate) fn bind_ipc_plain(&mut self, path: &Path, stale: Stale) -> Result<super::Direction, Refused<()>> {
+        self.made_plain(Kind::Bind, || {
+            unix_address(path).and_then(|address| listen(path, address, stale))
+        })
+    }
+
+    pub(crate) fn connect_ipc_plain(&mut self, path: &Path) -> Result<super::Direction, Refused<()>> {
+        self.made_plain(Kind::Connect, || connect_path(path).map(|socket| (socket, None)))
+    }
 }
 
 /// The lock file of the listener at `path`: the path with `.lock` after it.

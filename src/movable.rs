@@ -1,5 +1,5 @@
-//! The I/O types of a movable task: TCP resources that are `Send`, so that a task keeps them on
-//! each worker that polls it.
+//! The I/O types of a movable task: TCP resources and IPC streams that are `Send`, so that a task
+//! keeps them on each worker that polls it.
 //!
 //! A call of this module submits its operation to the driver of the owner of the thread that makes
 //! the call: a worker of a [`Runtime`](crate::runtime::Runtime), or the owner of
@@ -75,10 +75,12 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, ready};
 use std::io;
+use std::path::Path;
 
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
-    self, Accepted, Closed, Direction, Ended, Held, PlainSocket, QueueHandle, Refused, Regions, SendLimits, TcpOptions,
+    self, Accepted, Closed, Direction, Ended, Held, Peer, PlainSocket, QueueHandle, Refused, Regions, SendLimits,
+    Stale, TcpOptions,
 };
 use crate::local::{rewrap, submit_any};
 
@@ -416,6 +418,194 @@ impl TcpStream {
                 write,
                 queue,
             })),
+        }
+    }
+}
+
+/// A listening IPC socket at a path that moves with its task: a Unix-domain stream socket.
+///
+/// An accept borrows the listener, so one accept runs at a time. A connection that a dropped
+/// accept took stays with the listener, and the next accept gives it. A drop of the listener
+/// cancels its accept and closes the socket when the accept ended. The socket file stays at its
+/// path, and the lock of the path ends with the socket.
+#[derive(Debug)]
+pub struct IpcListener {
+    socket: PlainSocket,
+    accepts: Direction,
+}
+
+impl IpcListener {
+    /// Binds an IPC listener at `path`, as
+    /// [`local::IpcListener::bind`](crate::local::IpcListener::bind) does: the socket file has
+    /// mode 0600, and `stale` tells what to do with a file that a closed listener left.
+    ///
+    /// # Errors
+    ///
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The future gives the errors of
+    /// [`Driver::bind_ipc`](crate::driver::Driver::bind_ipc), or `OutOfMemory` when the allocator
+    /// does not give the memory of the listener.
+    pub fn bind(path: &Path, stale: Stale) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
+        let place = submit_any((), |driver, ()| driver.bind_ipc_plain(path, stale))?;
+        Ok(Operation::owned(place, |result, held| {
+            driver::plain_made(result, held).map(|made| {
+                made.map(|socket| Self {
+                    socket,
+                    accepts: Direction::default(),
+                })
+            })
+        }))
+    }
+
+    /// Accepts a connection, as [`local::IpcListener::accept`](crate::local::IpcListener::accept)
+    /// does. [`IpcStream::peer`] gives the identity of its peer. A drop of the future asks for a
+    /// cancel.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpListener::accept`].
+    pub fn accept(&mut self) -> Result<Operation<'_, io::Result<IpcStream>>, Refused<()>> {
+        let Self { socket, accepts } = self;
+        submit_any((), |driver, ()| accepts.accept(driver, socket))?;
+        Ok(Operation::borrowed(accepts, |result, held| {
+            driver::plain_connection(result, held).map(|made| made.map(IpcStream::new))
+        }))
+    }
+
+    /// Closes the listener, as [`TcpListener::close`] does. The socket file stays at its path.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpListener::close`].
+    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
+        let Self { socket, accepts } = self;
+        let parts = (socket, accepts, Direction::default(), None);
+        match submit_any(parts, |driver, (socket, accepts, none, queue)| {
+            Direction::close(driver, socket, accepts, none, queue)
+        }) {
+            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
+            Err(refused) => Err(rewrap(refused, |(socket, accepts, _, _)| Self { socket, accepts })),
+        }
+    }
+}
+
+/// A connected IPC stream that moves with its task: a Unix-domain stream socket, with the stream
+/// rules of a [`TcpStream`].
+#[derive(Debug)]
+pub struct IpcStream {
+    socket: PlainSocket,
+    read: Direction,
+    write: Direction,
+}
+
+impl IpcStream {
+    fn new(socket: PlainSocket) -> Self {
+        Self {
+            socket,
+            read: Direction::default(),
+            write: Direction::default(),
+        }
+    }
+
+    /// Connects to the listener at `path`, as
+    /// [`local::IpcStream::connect`](crate::local::IpcStream::connect) does: the connect never
+    /// waits in the kernel, so the future is ready at once.
+    ///
+    /// # Errors
+    ///
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The future gives the errors of
+    /// [`Driver::connect_ipc`](crate::driver::Driver::connect_ipc), or `OutOfMemory` when the
+    /// allocator does not give the memory of the stream.
+    pub fn connect(path: &Path) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
+        let place = submit_any((), |driver, ()| driver.connect_ipc_plain(path))?;
+        Ok(Operation::owned(place, |result, held| {
+            driver::plain_made(result, held).map(|made| made.map(Self::new))
+        }))
+    }
+
+    /// Receives into the capacity of `buffer` after its initialized bytes, as
+    /// [`TcpStream::recv`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::recv`].
+    pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
+        let Self { socket, read, .. } = self;
+        submit_any(buffer, |driver, buffer| read.recv(driver, socket, buffer))?;
+        Ok(Operation::borrowed(read, driver::received))
+    }
+
+    /// Sends the bytes of `lease`, as [`TcpStream::send`] does. A drop of the future does not
+    /// cancel the send.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::recv`], with the lease.
+    pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        let Self { socket, write, .. } = self;
+        submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
+        Ok(Operation::borrowed(write, driver::sent))
+    }
+
+    /// Sends the bytes of `regions` in order, in one operation, as [`TcpStream::send_vectored`]
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::recv`], with the regions.
+    pub fn send_vectored(
+        &mut self,
+        regions: Regions,
+    ) -> Result<Operation<'_, (io::Result<usize>, Regions)>, Refused<Regions>> {
+        send_vectored(&self.socket, &mut self.write, None, regions)
+    }
+
+    /// Ends the write side of the stream after the sends before it, as
+    /// [`TcpStream::shutdown_write`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::recv`].
+    pub fn shutdown_write(&mut self) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
+        shutdown_write(&self.socket, &mut self.write, None)
+    }
+
+    /// Gives a read half and a write half, as [`TcpStream::split`] does.
+    pub fn split(&mut self) -> (ReadHalf<'_>, WriteHalf<'_>) {
+        let Self { socket, read, write } = self;
+        (
+            ReadHalf { socket, read },
+            WriteHalf {
+                socket,
+                write,
+                queue: None,
+            },
+        )
+    }
+
+    /// The OS identity of the peer, as [`local::IpcStream::peer`](crate::local::IpcStream::peer)
+    /// gives it. It needs no driver.
+    ///
+    /// # Errors
+    ///
+    /// An error of the system.
+    pub fn peer(&self) -> io::Result<Peer> {
+        driver::plain_ipc_peer(&self.socket)
+    }
+
+    /// Closes the stream, as [`TcpStream::close`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::close`].
+    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
+        let Self { socket, read, write } = self;
+        match submit_any((socket, read, write, None), |driver, (socket, read, write, queue)| {
+            Direction::close(driver, socket, read, write, queue)
+        }) {
+            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
+            Err(refused) => Err(rewrap(refused, |(socket, read, write, _)| Self { socket, read, write })),
         }
     }
 }

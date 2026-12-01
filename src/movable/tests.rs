@@ -16,9 +16,9 @@ use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use super::{TcpListener, TcpStream};
+use super::{IpcListener, IpcStream, TcpListener, TcpStream};
 use crate::buffer::{Backing, Buffer as _, Lease};
-use crate::driver::{Backend, Close, Config, ECANCELED, Reason, SendCount, SendLimits, TcpOptions};
+use crate::driver::{Backend, Close, Config, ECANCELED, Reason, SendCount, SendLimits, Stale, TcpOptions};
 use crate::runtime::Runtime;
 use crate::sync::Arc;
 use crate::task::{self, JoinHandle, Outcome};
@@ -801,6 +801,82 @@ fn the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_pee
     assert_matches!(server.join_blocking(), Outcome::Completed(bytes) if bytes == b"after");
 }
 
+/// R412: each call of the movable IPC types runs while its task moves, with the outcome of the
+/// local types. The accept and the receive start at one worker and end on the other one, while the
+/// peer of the standard library connects and sends only after the task moved.
+fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
+    let runtime = runtime(backend);
+    // A short path: the path of a Unix-domain socket has at most 103 bytes on macOS.
+    let path = std::env::temp_dir().join(alloc::format!("rsasync-ipc-{}-{backend:?}", std::process::id()));
+    let (steps, step) = mpsc::channel::<&'static str>();
+    let server_path = path.clone();
+    let server = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let path = server_path;
+            let mut listener = IpcListener::bind(&path, Stale::Replace)
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let home = thread::current().id();
+            let mut accept = listener.accept().unwrap();
+            let blocked = leave().await;
+            assert!(poll_once(&mut accept).await.is_pending());
+            drop(blocked);
+            steps.send("accepting").unwrap();
+            let (accepted, _) = elsewhere(home, accept).await;
+            let mut stream = accepted.unwrap().unwrap();
+            assert_eq!(stream.peer().unwrap().process(), Some(std::process::id()));
+
+            let home = thread::current().id();
+            let mut receive = stream.recv(buffer(64)).unwrap();
+            let blocked = leave().await;
+            assert!(poll_once(&mut receive).await.is_pending());
+            drop(blocked);
+            steps.send("receiving").unwrap();
+            let (output, _) = elsewhere(home, receive).await;
+            let (received, bytes) = output.unwrap();
+            assert_eq!((received.unwrap(), bytes.bytes()), (4, &b"ping"[..]));
+
+            let (_read, mut write) = stream.split();
+            let mut regions = crate::driver::Regions::with_capacity(2);
+            regions.push(Lease::from(b"po".to_vec()));
+            regions.push(Lease::from(b"ng".to_vec()));
+            assert_eq!(write.send_vectored(regions).unwrap().await.unwrap().0.unwrap(), 4);
+            stream.shutdown_write().unwrap().await.unwrap().unwrap();
+
+            // A movable client of the movable listener, which another worker can poll.
+            let mut client = IpcStream::connect(&path).unwrap().await.unwrap().unwrap();
+            let mut served = listener.accept().unwrap().await.unwrap().unwrap();
+            let (sent, _lease) = client.send(Lease::from(b"x".to_vec())).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap(), 1);
+            let (received, bytes) = served.recv(buffer(8)).unwrap().await.unwrap();
+            assert_eq!((received.unwrap(), bytes.bytes()), (1, &b"x"[..]));
+            for stream in [client, served, stream] {
+                stream.close().unwrap().await.unwrap();
+            }
+            listener.close().unwrap().await.unwrap();
+        })
+        .unwrap();
+    assert_eq!(step.recv().unwrap(), "accepting");
+    let mut peer = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    assert_eq!(step.recv().unwrap(), "receiving");
+    peer.write_all(b"ping").unwrap();
+    let mut pong = [0; 4];
+    peer.read_exact(&mut pong).unwrap();
+    assert_eq!(&pong, b"pong");
+    assert_eq!(peer.read(&mut [0; 8]).unwrap(), 0, "the half-close ends the stream");
+    assert_matches!(server.join_blocking(), Outcome::Completed(()));
+    // The socket file stays at its path after the close, as for a local listener.
+    std::fs::remove_file(&path).unwrap();
+    let mut lock = path.into_os_string();
+    lock.push(".lock");
+    std::fs::remove_file(lock).unwrap();
+}
+
 /// A receive and a send of one stream wait at one home at one time, and each one ends when its
 /// direction is ready: the receive at the byte of the peer, while the send still waits, and the
 /// send when the peer reads. On epoll, both wait in the one registration of the socket in the
@@ -999,4 +1075,5 @@ backends! {
     the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_peer_stream,
     a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends,
     the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime,
+    a_movable_ipc_stream_runs_each_call_while_its_task_moves,
 }
