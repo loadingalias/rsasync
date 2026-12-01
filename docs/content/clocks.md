@@ -21,7 +21,7 @@ An instant of one domain does not compare with an instant of the other domain.
 
 `NativeClock::new(suspend)` gives the native clock of the domain with `suspend`, or `Unsupported`
 when the target has no native clock for that domain. It needs the `std` feature, which is on by
-default.
+default and needs no driver.
 
 - `NativeClock::now()` gives the current instant. Each read is one read of the clock of the operating
   system. An instant is never before an instant that an earlier read gave, on any thread.

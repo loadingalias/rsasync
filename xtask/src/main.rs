@@ -256,17 +256,22 @@ impl Repo {
         step("clippy tests without std", &mut tests)
     }
 
-    /// Lints each example whose build of rsasync has fewer features, alone, on the host or on the
-    /// `--target` of the caller: the driver-only example (`std`, and not `local`), and the
-    /// local-only example (`local`, and not `movable`). So a driver that needs the scheduler, a
-    /// local owner that needs the pool, or code that only the other features use, fails it. In a
-    /// build of the workspace, the features of the other packages hide each of them. It runs only
-    /// when `scope` is the whole workspace, and it takes no other argument of the caller: a
-    /// feature argument applies to the other steps.
+    /// Lints each build of rsasync with fewer features, alone, on the host or on the `--target` of
+    /// the caller: rsasync with `std` and not `driver`, with its tests, the driver-only example
+    /// (`driver`, and not `local`), and the local-only example (`local`, and not `movable`). So a
+    /// clock that needs the driver, a driver that needs the scheduler, a local owner that needs the
+    /// pool, or code that only the other features use, fails it. In a build of the workspace, the
+    /// features of the other packages hide each of them. It runs only when `scope` is the whole
+    /// workspace, and it takes no other argument of the caller: a feature argument applies to the
+    /// other steps.
     fn clippy_alone(&self, scope: &[&str]) -> Result<(), Failure> {
-        for (name, package) in [
-            ("clippy driver only", "driver_only"),
-            ("clippy local only", "local_only"),
+        for (name, selection) in [
+            (
+                "clippy std only",
+                &["--package", "rsasync", "--no-default-features", "--features", "std"][..],
+            ),
+            ("clippy driver only", &["--package", "driver_only"]),
+            ("clippy local only", &["--package", "local_only"]),
         ] {
             if !scope.contains(&"--workspace") {
                 eprintln!("── {name}\n   not run: the arguments select packages; run with no -p or --package");
@@ -274,7 +279,8 @@ impl Repo {
             }
             step(
                 name,
-                self.cargo(&["clippy", "--locked", "--quiet", "--all-targets", "--package", package])
+                self.cargo(&["clippy", "--locked", "--quiet", "--all-targets"])
+                    .args(selection)
                     .args(target(scope)),
             )?;
         }

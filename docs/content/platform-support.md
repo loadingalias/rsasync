@@ -382,6 +382,6 @@ cargo xtask test -p rstypes -p rsasync --target wasm32-wasip1 --no-default-featu
 ```
 
 `--no-default-features` builds both crates without their `std` feature, and rsasync also without
-its `local` feature, the scheduler. The test harness uses the `std` of `wasm32-wasip1`, but the
+its `driver` feature and its `local` feature, the scheduler. The test harness uses the `std` of `wasm32-wasip1`, but the
 crates under test do not. The test command passes when Nextest reports that each test passed, for
 example `117 tests run: 117 passed, 0 skipped`.

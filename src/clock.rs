@@ -139,7 +139,7 @@ impl fmt::Debug for InjectedClock {
 #[cfg(any(
     feature = "local",
     all(
-        feature = "std",
+        feature = "driver",
         any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
@@ -153,7 +153,7 @@ pub(crate) struct Until {
 #[cfg(any(
     feature = "local",
     all(
-        feature = "std",
+        feature = "driver",
         any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )

@@ -3,8 +3,8 @@
 A signal stream reports that a Unix signal arrived, for example `SIGTERM` from a service manager or
 `SIGINT` from Ctrl-C. Its home is an I/O driver that you own and turn (see
 [Drive the I/O driver yourself](driver-only.md)). The type is `rsasync::driver::SignalStream`.
-rsasync is in development, and its alpha releases are on crates.io. Signal streams need the `std`
-feature, and Linux on x86_64 or aarch64 (io_uring and epoll) or macOS on aarch64 (kqueue).
+rsasync is in development, and its alpha releases are on crates.io. Signal streams need the
+`driver` feature, which is on by default, and Linux on x86_64 or aarch64 (io_uring and epoll) or macOS on aarch64 (kqueue).
 
 rsasync never connects a signal to the end of your program by itself. Your code receives the
 signal and starts its own shutdown.

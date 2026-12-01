@@ -9,7 +9,7 @@ publish = false
 # Driver-only use: the driver and the blocking service, with no scheduler. The `local` feature,
 # which holds the local tasks, stays off. The driver needs Linux on x86_64 or aarch64.
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-rsasync = { path = "../..", default-features = false, features = ["std"] }
+rsasync = { path = "../..", default-features = false, features = ["driver"] }
 
 [lints]
 workspace = true

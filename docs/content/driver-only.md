@@ -13,8 +13,8 @@ files, and child processes. The other operations come in later changes. [TCP on 
 [Child processes on the driver](processes.md) are the references for each operation and its
 results.
 
-The driver needs the `std` feature, and Linux on x86_64 or aarch64, macOS on aarch64, or Windows on
-x86_64. On Linux, it runs on io_uring, and on [epoll](epoll.md) where the kernel refuses io_uring,
+The driver needs the `driver` feature, which turns on `std` and is on by default, and Linux on
+x86_64 or aarch64, macOS on aarch64, or Windows on x86_64. On Linux, it runs on io_uring, and on [epoll](epoll.md) where the kernel refuses io_uring,
 with the same operations. On macOS, it runs TCP, UDP, and files on [kqueue](kqueue.md), and on
 Windows TCP, UDP, files, and IPC streams (named pipes) on an [I/O completion port](iocp.md), with
 the reads, writes, and syncs of files on an [I/O ring](iocp.md#ioring-files) where the system has
@@ -54,7 +54,7 @@ Its manifest takes rsasync with no scheduler:
 
 ```toml
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-rsasync = { path = "../..", default-features = false, features = ["std"] }
+rsasync = { path = "../..", default-features = false, features = ["driver"] }
 ```
 
 Run it on Linux, from the root of the repository:
@@ -95,7 +95,8 @@ is the same. On another target, the program ends with an error, because the driv
 x86_64 or aarch64. On Linux, `cargo xtask test` runs the steps of the program and compares their
 output with this text.
 
-`cargo tree -p driver_only -e features` shows `rsasync feature "std"` and no `local` feature.
+On Linux, `cargo tree -p driver_only -e features` shows `rsasync feature "driver"` and
+`rsasync feature "std"`, and no `local` feature.
 A build of the whole workspace unifies the features of its packages, so the build with no scheduler
 is the build of the package alone: `cargo build -p driver_only` or `cargo run -p driver_only`.
 `cargo xtask check` lints that build alone, on the host.

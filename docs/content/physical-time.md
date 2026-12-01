@@ -15,8 +15,9 @@ monotonic clock of [Clocks](clocks.md), not a reading.
 ## Read the physical time
 
 `PhysicalClock::new()` gives the physical-time source of the system, or `Unsupported` when the
-target has none. It needs the `std` feature, which is on by default. `PhysicalClock::read()` gives a
-`Reading`:
+target has none. It needs the `std` feature, which is on by default. An application on another runtime,
+for example on Tokio, takes it with `default-features = false, features = ["std"]`: that build
+has no driver, no scheduler, and no datagram crate. `PhysicalClock::read()` gives a `Reading`:
 
 - `Reading::estimate()` is the time since the Unix epoch, 1970-01-01 00:00:00 UTC, with no leap
   seconds.

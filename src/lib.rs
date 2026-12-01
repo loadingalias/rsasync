@@ -10,13 +10,16 @@
 //! The [`channel`] module holds the bounded channels, [`event`] holds the event that wakes waiting
 //! tasks, [`acquire`] holds the waiting reservation of capacity, [`clock`] holds the native and the
 //! injected clocks, and [`timer`] holds bounded timers. None of them needs a scheduler or driver. With the `local` feature, which turns on
-//! `std`, the [`task`] module runs local tasks on a local owner.
+//! `driver` and `std`, the [`task`] module runs local tasks on a local owner.
 //!
 //! With the `std` feature, the `blocking` module holds the bounded blocking service, which runs
-//! blocking host work on a fixed number of threads.
+//! blocking host work on a fixed number of threads, and [`clock`] has the native clocks and the
+//! physical-time source. The `driver` feature gives the I/O driver and its datagram types.
 //!
-//! The features `std` and `local` are on by default. Without `std`, the crate needs only `core`
-//! and `alloc`. With `std` and not `local`, the driver builds with no scheduler.
+//! The features `std`, `local`, and `movable` are on by default. Without `std`, the crate needs
+//! only `core` and `alloc`. With `std` and not `driver`, the crate builds no driver and no datagram
+//! crate, so an application on another runtime takes a clock or the blocking service at that cost.
+//! With `driver` and not `local`, the driver builds with no scheduler.
 
 #![no_std]
 // `Arc::try_new` and `Box::try_new_uninit`: each allocation on a refusal path refuses, and does
@@ -39,14 +42,14 @@ pub mod event;
     all(
         any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64"),
-        feature = "std"
+        feature = "driver"
     )
 ))]
 #[cfg_attr(
     not(all(
         any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64"),
-        feature = "std"
+        feature = "driver"
     )),
     expect(dead_code, reason = "with no driver, only the exploration tests use the entries")
 )]
@@ -60,7 +63,7 @@ mod memory;
     all(
         any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64"),
-        feature = "std"
+        feature = "driver"
     )
 ))]
 mod prefetch;
@@ -69,7 +72,7 @@ mod sync;
     not(all(
         any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64"),
-        feature = "std"
+        feature = "driver"
     )),
     expect(dead_code, reason = "only the driver uses the table, and this target has no driver")
 )]
@@ -108,7 +111,7 @@ pub mod timer;
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64"),
-    feature = "std"
+    feature = "driver"
 ))]
 pub mod driver;
 
@@ -119,7 +122,7 @@ pub mod driver;
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64"),
-    feature = "std"
+    feature = "driver"
 ))]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -134,5 +137,5 @@ pub use rstypes::{buffer, capacity, time};
 
 /// The datagram types of the UDP operations of the driver, and datagram I/O on any socket, with
 /// no driver: the `rsnetwork-udp` crate, so that its users add no dependency.
-#[cfg(feature = "std")]
+#[cfg(feature = "driver")]
 pub use rsnetwork_udp as datagram;
