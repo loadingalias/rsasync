@@ -348,9 +348,19 @@ fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves(backend:
             let refused = stream.send(Lease::from(b"cut".to_vec())).unwrap_err();
             assert_eq!(refused.reason(), Reason::Busy);
             drop(blocked);
-            thread::sleep(Duration::from_millis(100));
-            let paused = stream.accepted().unwrap().bytes;
-            assert!(paused > 0 && paused < end, "the kernel took {paused} of {end} bytes");
+            // The drain sends at its home with no call of the task. A loaded host can delay the
+            // first turn of the home, so the task waits for the first progress, with a bound.
+            let start = std::time::Instant::now();
+            let paused = loop {
+                let accepted = stream.accepted().unwrap().bytes;
+                if accepted > 0 {
+                    break accepted;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "the drain sent nothing");
+                next_wake_soon().await;
+            };
+            // The peer does not read, so the socket buffers hold only a part of the bytes.
+            assert!(paused < end, "the kernel took {paused} of {end} bytes");
 
             // The peer reads again; the task waits with no call on the stream.
             read.send(()).unwrap();
