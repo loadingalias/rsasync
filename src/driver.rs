@@ -171,7 +171,7 @@ pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
 // The operations of the movable I/O types, and their outputs.
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use plain::{
-    Direction, PlainSocket, QueueHandle, connection as plain_connection, ipc_peer as plain_ipc_peer,
+    Direction, PlainFd, QueueHandle, connection as plain_connection, ipc_peer as plain_ipc_peer,
     local_addr as plain_local_addr, made as plain_made, options as plain_options, peer_addr as plain_peer_addr,
     set_options as set_plain_options, socket as plain_socket,
 };
@@ -2875,15 +2875,23 @@ impl Driver {
         let mut pushed = false;
         // Each step takes an entry out of the list, or returns.
         while let Some(&(id, step)) = self.stepping.last() {
-            let tag = self.table.resources(id).copied().filter(|_| self.table.runs(id));
-            let target = tag.and_then(|tag| Some((tag.kind, tag.resource?)));
-            let place = target.and_then(|(_, resource)| {
-                let owned = self.resources.get(resource)?;
-                Some((owned.number()?, owned.place(resource)))
-            });
-            let (Some((kind, _)), Some((fd, place))) = (target, place) else {
+            let Some(tag) = self.table.resources(id).copied().filter(|_| self.table.runs(id)) else {
                 self.stepping.pop();
                 continue;
+            };
+            // The descriptor of a pipe end of the driver, and its place in the file table of the
+            // ring. A pipe end that no driver owns has none: the resources of the operation hold
+            // its descriptor.
+            let owned = match tag.resource {
+                Some(resource) => {
+                    let owned = self.resources.get(resource);
+                    let Some(owned) = owned.and_then(|owned| Some((owned.number()?, owned.place(resource)))) else {
+                        self.stepping.pop();
+                        continue;
+                    };
+                    Some(owned)
+                }
+                None => None,
             };
             if !self.room(1) {
                 return true;
@@ -2892,26 +2900,33 @@ impl Driver {
             let mut entry = None;
             if let Some(slot) = self.shared.entries.get(id.index() as usize) {
                 slot.update(id, |held| {
-                    if let Some(held) = held.as_mut().filter(|held| !held.cancelled) {
-                        held.called = step == Step::Call;
-                        let path = match step {
-                            Step::Call => tcp::Path::Pipe,
-                            Step::Poll => tcp::Path::PipeAfterPoll,
-                        };
-                        entry =
-                            Some(tcp::submission(held, kind, fd, path, group, slot_len).with_user_data(id.user_data()));
-                    }
+                    let Some(held) = held.as_mut().filter(|held| !held.cancelled) else {
+                        return;
+                    };
+                    let Some(fd) = owned.map(|(fd, _)| fd).or_else(|| plain_pipe(held)) else {
+                        return;
+                    };
+                    held.called = step == Step::Call;
+                    let path = match step {
+                        Step::Call => tcp::Path::Pipe,
+                        Step::Poll => tcp::Path::PipeAfterPoll,
+                    };
+                    let sqe = tcp::submission(held, tag.kind, fd, path, group, slot_len);
+                    entry = Some((sqe.with_user_data(id.user_data()), fd));
                 });
             }
-            let Some(sqe) = entry else {
+            let Some((sqe, fd)) = entry else {
                 self.complete_now(id, -ECANCELED);
                 continue;
             };
-            let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));
+            let sqe = match owned {
+                Some((_, Some(place))) => sqe.fixed_file(fd, place),
+                _ => sqe,
+            };
             // SAFETY: the call names the loan, the lease, or the regions in the resources of `id`,
             // which the home keeps in their slot until its terminal event, and the descriptor of
-            // its resource, which stays open until its close, after each of its operations ends. A
-            // poll names no memory. The queue has room.
+            // its resource, which stays open until its close, after each of its operations ends, or
+            // the descriptor that those resources hold. A poll names no memory. The queue has room.
             let accepted = unsafe { self.queue.push(&sqe, None) }.is_ok();
             assert!(accepted, "the queue has room for the entry");
             pushed = true;
@@ -3452,26 +3467,32 @@ fn pipe_step(
     };
     let Some(Tag {
         kind: Kind::Recv | Kind::Selected | Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Queued,
-        resource: Some(resource),
+        resource,
         ..
     }) = table.resources(id).copied()
     else {
         return false;
     };
-    if !resources
-        .get(resource)
-        .is_some_and(|owned| owned.medium == Medium::Pipe)
-    {
+    // A pipe end of the driver, or with no resource, a pipe end that no driver owns.
+    let owned = resource.map(|resource| {
+        resources
+            .get(resource)
+            .is_some_and(|owned| owned.medium == Medium::Pipe)
+    });
+    if owned == Some(false) {
         return false;
     }
-    let mut called = false;
+    let mut called = None;
     if let Some(slot) = shared.entries.get(id.index() as usize) {
         slot.update(id, |held| {
-            if let Some(held) = held {
-                called = core::mem::take(&mut held.called);
+            if owned.is_some() || held.as_ref().and_then(plain_pipe).is_some() {
+                called = Some(held.as_mut().is_some_and(|held| core::mem::take(&mut held.called)));
             }
         });
     }
+    let Some(called) = called else {
+        return false;
+    };
     let step = match (called, cqe.res) {
         (false, 0..) => Step::Call,
         (true, result) if result == -tcp::EAGAIN => Step::Poll,
@@ -3480,6 +3501,18 @@ fn pipe_step(
     // At most one entry for each operation, so the capacity of the list holds it.
     stepping.push((id, step));
     true
+}
+
+/// The descriptor of the operation of `held` on a pipe end that no driver owns.
+#[cfg(target_os = "linux")]
+fn plain_pipe(held: &Held) -> Option<std::os::fd::RawFd> {
+    cfg_select! {
+        feature = "movable" => plain::pipe_fd(held),
+        _ => {
+            let _ = held;
+            None
+        }
+    }
 }
 
 /// The error of an operation that a cancel ended: `ECANCELED` (`include/uapi/asm-generic/errno.h`)

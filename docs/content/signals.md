@@ -118,5 +118,11 @@ thread, and it gives the same `SignalStream`. A turn of that driver wakes the st
 stream can move to another thread. On a thread with no driver, the call gives
 `SignalError::NoDriver`.
 
+A movable task calls `rsasync::movable::signal(signal, escalation)`. The home of the stream is the
+driver of the worker that makes the call, for the life of the stream. The stream moves with its
+task, and a poll on any worker reads whether the signal arrived. The wake of a task that waits
+comes at a turn of the home. So while the worker of the home runs a task that does not yield, that
+wake waits.
+
 The `process_supervision` example ([Run the examples](runtime.md#run-the-examples)) stops its
 children when a stream of a task reports `SIGINT`.

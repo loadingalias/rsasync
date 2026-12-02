@@ -136,3 +136,26 @@ pipe end, as `Driver::adopt_reader` and `Driver::adopt_writer` do. A local
 [child](processes.md#use-child-processes-from-a-task) gives its piped standard streams as these
 types. `recv`, `send`, `send_vectored`, and `close` have the meaning and the output of their driver
 calls. The rules of [TCP from a task](tcp.md#use-tcp-from-a-task) apply. The types are not `Send`. A call refuses with `Reason::NoDriver` on a thread with no driver, and with `Reason::Resource` on another owner. A drop closes the resource, as `close` does, with no future. The drop of a write end is the end of the stream for its reader.
+
+## Use pipes from a movable task
+
+A movable task uses `rsasync::movable::PipeReader` and `rsasync::movable::PipeWriter`. The types
+are `Send`, so a pipe end moves with its task to each worker that polls it. `PipeReader::adopt(fd)`
+and `PipeWriter::adopt(fd)` take a pipe end with the checks of `Driver::adopt_reader` and
+`Driver::adopt_writer`. The pipe end owns its descriptor and takes no resource slot of a driver.
+Its memory is charged to the budget of the runtime.
+
+`recv`, `send`, `send_vectored`, and `close` have the meaning and the output of the local calls.
+Each operation runs at the driver of the worker that starts it, which is its home until its end.
+When another worker takes the task, the operation stays at its home, and its future gives the
+result on the new worker. The next operation of the pipe end starts at the driver of its own
+worker, after the earlier one ended, so the bytes keep their order. Each worker of one runtime has
+the same backend, so `O_NONBLOCK` of the pipe end, as [Backends](#backends) gives it, holds on each
+worker.
+
+An adoption refuses with the reasons of the driver other than `Reason::Resources`, and also with
+`Reason::Unsupported` when the flag of the descriptor does not change, `Reason::Budget` or
+`Reason::Allocation` for the memory of the pipe end, and `Reason::NoDriver` on a thread with no
+driver. Each refusal gives the descriptor back. A drop of a pipe end cancels its operation and
+closes the descriptor when the operation ended. The drop of a write end is the end of the stream
+for its reader.

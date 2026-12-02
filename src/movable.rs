@@ -1,5 +1,5 @@
-//! The I/O types of a movable task: TCP resources and IPC streams that are `Send`, so that a task
-//! keeps them on each worker that polls it.
+//! The I/O types of a movable task: TCP resources, IPC streams, and pipe ends that are `Send`, so
+//! that a task keeps them on each worker that polls it, and [`signal`] streams.
 //!
 //! A call of this module submits its operation to the driver of the owner of the thread that makes
 //! the call: a worker of a [`Runtime`](crate::runtime::Runtime), or the owner of
@@ -75,12 +75,13 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, ready};
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
-    self, Accepted, Closed, Direction, Ended, Held, Peer, PlainSocket, QueueHandle, Refused, Regions, SendLimits,
-    Stale, TcpOptions,
+    self, Accepted, Closed, Direction, Ended, Held, Peer, PlainFd, QueueHandle, Refused, Regions, SendLimits, Stale,
+    TcpOptions,
 };
 use crate::local::{rewrap, submit_any};
 
@@ -91,7 +92,7 @@ use crate::local::{rewrap, submit_any};
 /// cancels its accept, and closes the socket.
 #[derive(Debug)]
 pub struct TcpListener {
-    socket: PlainSocket,
+    socket: PlainFd,
     local: SocketAddr,
     accepts: Direction,
 }
@@ -171,7 +172,7 @@ impl TcpListener {
 /// socket when they ended.
 #[derive(Debug)]
 pub struct TcpStream {
-    socket: PlainSocket,
+    socket: PlainFd,
     read: Direction,
     write: Direction,
     /// The send queue of the write direction ([`TcpStream::set_send_limits`]).
@@ -179,7 +180,7 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
-    fn new(socket: PlainSocket) -> Self {
+    fn new(socket: PlainFd) -> Self {
         Self {
             socket,
             read: Direction::default(),
@@ -430,7 +431,7 @@ impl TcpStream {
 /// path, and the lock of the path ends with the socket.
 #[derive(Debug)]
 pub struct IpcListener {
-    socket: PlainSocket,
+    socket: PlainFd,
     accepts: Direction,
 }
 
@@ -493,13 +494,13 @@ impl IpcListener {
 /// rules of a [`TcpStream`].
 #[derive(Debug)]
 pub struct IpcStream {
-    socket: PlainSocket,
+    socket: PlainFd,
     read: Direction,
     write: Direction,
 }
 
 impl IpcStream {
-    fn new(socket: PlainSocket) -> Self {
+    fn new(socket: PlainFd) -> Self {
         Self {
             socket,
             read: Direction::default(),
@@ -610,6 +611,161 @@ impl IpcStream {
     }
 }
 
+/// The read end of a pipe that moves with its task: a pipe end that you give, or the standard
+/// output or error of a child.
+///
+/// A receive borrows the reader, so one receive runs at a time. The stream rules of a
+/// [`TcpStream`] apply: a dropped receive leaves its bytes to the next receive. A drop of the
+/// reader cancels its receive, and closes the descriptor when the receive ended.
+#[derive(Debug)]
+pub struct PipeReader {
+    pipe: PlainFd,
+    read: Direction,
+}
+
+impl PipeReader {
+    /// Takes `fd`, the read end of a pipe or a FIFO, as
+    /// [`local::PipeReader::adopt`](crate::local::PipeReader::adopt) does, with no resource slot of
+    /// a driver: the reader owns the descriptor. The descriptor gets `O_NONBLOCK` where the backend
+    /// reads a pipe after a poll of its readiness, and loses it where the ring waits on the pipe,
+    /// so each worker of the runtime reads it with no thread that waits. The memory of the reader
+    /// is charged to the budget of the runtime.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `fd`, that gives `Reason::NotPipe` or `Reason::Direction`,
+    /// `Reason::Unsupported` when the flag of the descriptor does not change, `Reason::Budget` or
+    /// `Reason::Allocation` for its memory, or `Reason::NoDriver` when no driver runs on this
+    /// thread.
+    pub fn adopt(fd: OwnedFd) -> Result<Self, Refused<OwnedFd>> {
+        let pipe = submit_any(fd, |driver, fd| driver.adopt_plain_pipe(fd, true))?;
+        Ok(Self {
+            pipe,
+            read: Direction::default(),
+        })
+    }
+
+    /// Receives into the capacity of `buffer` after its initialized bytes, as
+    /// [`local::PipeReader::recv`](crate::local::PipeReader::recv) does. A count of 0 is the end of
+    /// the stream: each write end closed. A drop of the future asks for a cancel.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::recv`].
+    pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
+        let Self { pipe, read } = self;
+        submit_any(buffer, |driver, buffer| read.recv(driver, pipe, buffer))?;
+        Ok(Operation::borrowed(read, driver::received))
+    }
+
+    /// Closes the reader: the close cancels the receive that runs, waits until it ends, releases
+    /// the bytes that no receive took, and closes the descriptor. A writer then gets `EPIPE`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::close`].
+    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
+        let Self { pipe, read } = self;
+        match submit_any(
+            (pipe, read, Direction::default(), None),
+            |driver, (pipe, read, none, queue)| Direction::close(driver, pipe, read, none, queue),
+        ) {
+            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
+            Err(refused) => Err(rewrap(refused, |(pipe, read, _, _)| Self { pipe, read })),
+        }
+    }
+}
+
+/// The write end of a pipe that moves with its task: a pipe end that you give, or the standard
+/// input of a child.
+///
+/// A send borrows the writer, so one send runs at a time. The stream rules of a [`TcpStream`]
+/// apply: a dropped send runs on, and a failed or partial dropped send fails the writer. A drop of
+/// the writer cancels its send and closes the descriptor when the send ended: the reader then reads
+/// the end of the stream.
+#[derive(Debug)]
+pub struct PipeWriter {
+    pipe: PlainFd,
+    write: Direction,
+}
+
+impl PipeWriter {
+    /// Takes `fd`, the write end of a pipe or a FIFO, as [`PipeReader::adopt`] takes a read end.
+    ///
+    /// # Errors
+    ///
+    /// As for [`PipeReader::adopt`].
+    pub fn adopt(fd: OwnedFd) -> Result<Self, Refused<OwnedFd>> {
+        let pipe = submit_any(fd, |driver, fd| driver.adopt_plain_pipe(fd, false))?;
+        Ok(Self {
+            pipe,
+            write: Direction::default(),
+        })
+    }
+
+    /// Sends the bytes of `lease`, as [`local::PipeWriter::send`](crate::local::PipeWriter::send)
+    /// does. A send to a pipe whose read end closed gives `EPIPE`, because a Rust program ignores
+    /// `SIGPIPE`. A drop of the future does not cancel the send.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::recv`], with the lease.
+    pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        let Self { pipe, write } = self;
+        submit_any(lease, |driver, lease| write.send(driver, pipe, lease))?;
+        Ok(Operation::borrowed(write, driver::sent))
+    }
+
+    /// Sends the bytes of `regions` in order, in one operation, as
+    /// [`local::PipeWriter::send_vectored`](crate::local::PipeWriter::send_vectored) does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::recv`], with the regions.
+    pub fn send_vectored(
+        &mut self,
+        regions: Regions,
+    ) -> Result<Operation<'_, (io::Result<usize>, Regions)>, Refused<Regions>> {
+        send_vectored(&self.pipe, &mut self.write, None, regions)
+    }
+
+    /// Closes the writer: the close cancels the send that runs, a dropped send too, waits until it
+    /// ends, and closes the descriptor. The reader then reads the end of the stream. The future
+    /// gives the progress that dropped sends owe.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::close`].
+    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
+        let Self { pipe, write } = self;
+        match submit_any(
+            (pipe, Direction::default(), write, None),
+            |driver, (pipe, none, write, queue)| Direction::close(driver, pipe, none, write, queue),
+        ) {
+            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
+            Err(refused) => Err(rewrap(refused, |(pipe, _, write, _)| Self { pipe, write })),
+        }
+    }
+}
+
+/// Registers a stream of `signal` at the driver of the worker that makes this call, as
+/// [`local::signal`](crate::local::signal) does. That driver is the home of the stream for its
+/// life: the handler of the signal writes the wake descriptor of the home, and a turn of the home
+/// wakes the stream. The stream moves with its task, and its poll on any worker reads whether the
+/// signal arrived. So while the worker of the home runs a task that does not yield, the wake of a
+/// task that waits on another worker comes at the next turn of the home.
+///
+/// # Errors
+///
+/// The [`SignalError`](driver::SignalError) of the driver, and `NoDriver` when no driver runs on
+/// this thread.
+pub fn signal(
+    signal: driver::Signal,
+    escalation: driver::Escalation,
+) -> Result<driver::SignalStream, driver::SignalError> {
+    crate::local::signal(signal, escalation)
+}
+
 /// The future of a wait of the send queue of a movable stream: [`TcpStream::room`] or
 /// [`TcpStream::settled`]. It polls the queue on any worker, submits nothing, and a drop of it
 /// changes nothing: the queue sends on.
@@ -636,7 +792,7 @@ impl Future for SendWait<'_> {
 /// The read half of a [`TcpStream`]: its receives borrow it.
 #[derive(Debug)]
 pub struct ReadHalf<'a> {
-    socket: &'a PlainSocket,
+    socket: &'a PlainFd,
     read: &'a mut Direction,
 }
 
@@ -666,7 +822,7 @@ impl ReadHalf<'_> {
 /// The write half of a [`TcpStream`]: its sends borrow it.
 #[derive(Debug)]
 pub struct WriteHalf<'a> {
-    socket: &'a PlainSocket,
+    socket: &'a PlainFd,
     write: &'a mut Direction,
     queue: Option<&'a QueueHandle>,
 }
@@ -744,7 +900,7 @@ impl WriteHalf<'_> {
 
 /// Starts a receive into a selected buffer on `socket` in its direction `read`.
 fn recv_selected<'a>(
-    socket: &PlainSocket,
+    socket: &PlainFd,
     read: &'a mut Direction,
 ) -> Result<Operation<'a, io::Result<Backing>>, Refused<()>> {
     submit_any((), |driver, ()| read.recv_selected(driver, socket))?;
@@ -754,7 +910,7 @@ fn recv_selected<'a>(
 /// Starts a vectored send of `regions` on `socket` in its direction `write`, whose send queue is
 /// `queue`.
 fn send_vectored<'a>(
-    socket: &PlainSocket,
+    socket: &PlainFd,
     write: &'a mut Direction,
     queue: Option<&QueueHandle>,
     regions: Regions,
@@ -766,7 +922,7 @@ fn send_vectored<'a>(
 
 /// Starts a half-close of `socket` in its direction `write`, whose send queue is `queue`.
 fn shutdown_write<'a>(
-    socket: &PlainSocket,
+    socket: &PlainFd,
     write: &'a mut Direction,
     queue: Option<&QueueHandle>,
 ) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
@@ -786,7 +942,7 @@ fn unqueued<V>(queue: Option<&QueueHandle>, value: V) -> Result<V, Refused<V>> {
 
 /// Admits `lease` to the send queue `queue` of `socket`, whose write direction is `write`.
 fn admit(
-    socket: &PlainSocket,
+    socket: &PlainFd,
     write: &Direction,
     queue: Option<&QueueHandle>,
     lease: Lease,

@@ -486,8 +486,10 @@ only its operations have a home:
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 
 Each call gives a `rsasync::movable::Operation` future, with `cancel()` and the same outputs as
-on the driver. [IPC streams](ipc-streams.md#use-ipc-streams-from-a-movable-task) are movable too.
-UDP sockets, pipes, files, children, and signals are not movable calls yet.
+on the driver. [IPC streams](ipc-streams.md#use-ipc-streams-from-a-movable-task) and
+[pipe ends](pipes.md#use-pipes-from-a-movable-task) are movable too.
+A movable task registers a [signal stream](signals.md#use-signals-from-a-task) with
+`rsasync::movable::signal`. UDP sockets, files, and children are not movable calls yet.
 
 A movable resource charges its memory to the one budget of the runtime, as each worker charges
 its tables there: the socket of each stream and listener, and the state that a direction keeps

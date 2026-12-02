@@ -175,20 +175,12 @@ impl Driver {
 
     /// Takes the pipe end `fd`, which must be readable when `read` holds, and writable when it
     /// does not.
-    #[expect(unsafe_code, reason = "fcntl names no memory with these commands")]
     fn adopt_pipe(&mut self, fd: OwnedFd, read: bool) -> Result<Resource, Refused<OwnedFd>> {
         let refuse = |reason, value| Err(Refused { reason, value });
-        let raw = fd.as_raw_fd();
-        if !sys::is_pipe(raw) {
-            return refuse(Reason::NotPipe, fd);
-        }
-        // SAFETY: the command names no memory.
-        let flags = unsafe { sys::fcntl(raw, sys::F_GETFL) };
-        let mode = flags & sys::O_ACCMODE;
-        let wanted = if read { sys::O_RDONLY } else { sys::O_WRONLY };
-        if flags < 0 || (mode != wanted && mode != sys::O_RDWR) {
-            return refuse(Reason::Direction, fd);
-        }
+        let fd = match end(fd, read) {
+            Ok(fd) => fd,
+            Err((reason, fd)) => return refuse(reason, fd),
+        };
         if !blocks(&fd) {
             return refuse(Reason::Unsupported, fd);
         }
@@ -196,6 +188,24 @@ impl Driver {
             .adopt(fd, Medium::Pipe)
             .or_else(|(reason, fd)| refuse(reason, fd))
     }
+}
+
+/// Gives `fd` back when it is a pipe or a FIFO that is readable when `read` holds, and writable
+/// when it does not. Else it gives [`Reason::NotPipe`] or [`Reason::Direction`], with `fd`.
+#[expect(unsafe_code, reason = "fcntl names no memory with these commands")]
+pub(super) fn end(fd: OwnedFd, read: bool) -> Result<OwnedFd, (Reason, OwnedFd)> {
+    let raw = fd.as_raw_fd();
+    if !sys::is_pipe(raw) {
+        return Err((Reason::NotPipe, fd));
+    }
+    // SAFETY: the command names no memory.
+    let flags = unsafe { sys::fcntl(raw, sys::F_GETFL) };
+    let mode = flags & sys::O_ACCMODE;
+    let wanted = if read { sys::O_RDONLY } else { sys::O_WRONLY };
+    if flags < 0 || (mode != wanted && mode != sys::O_RDWR) {
+        return Err((Reason::Direction, fd));
+    }
+    Ok(fd)
 }
 
 /// Clears `O_NONBLOCK` of the open file description of `fd`, because a nonblocking read or write

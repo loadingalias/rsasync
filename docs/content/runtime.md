@@ -249,8 +249,11 @@ A movable task has the same `JoinHandle`, `CancelHandle`, and outcomes as a loca
 `spawn_local` in a movable task spawns a local task on the worker that polls the movable task.
 
 A movable task does its I/O with the types of `rsasync::movable`, which are `Send` and move with
-the task: see [TCP from a movable task](tcp.md#use-tcp-from-a-movable-task). The types of
-`rsasync::local` are not `Send`, so a movable task cannot keep one across an `await`.
+the task: see [TCP](tcp.md#use-tcp-from-a-movable-task),
+[IPC streams](ipc-streams.md#use-ipc-streams-from-a-movable-task),
+[pipes](pipes.md#use-pipes-from-a-movable-task), and [signals](signals.md#use-signals-from-a-task)
+from a movable task. The types of `rsasync::local` are not `Send`, so a movable task cannot keep
+one across an `await`.
 
 ## Bind one socket on each worker
 

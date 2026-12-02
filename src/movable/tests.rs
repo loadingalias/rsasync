@@ -12,13 +12,16 @@ use core::time::Duration;
 use std::collections::HashSet;
 use std::io::{Read as _, Write as _};
 use std::net;
+use std::os::fd::OwnedFd;
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use super::{IpcListener, IpcStream, TcpListener, TcpStream};
+use super::{IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream};
 use crate::buffer::{Backing, Buffer as _, Lease};
-use crate::driver::{Backend, Close, Config, ECANCELED, Reason, SendCount, SendLimits, Stale, TcpOptions};
+use crate::driver::{
+    Backend, Close, Config, ECANCELED, Escalation, Reason, Regions, SendCount, SendLimits, Signal, Stale, TcpOptions,
+};
 use crate::runtime::Runtime;
 use crate::sync::Arc;
 use crate::task::{self, JoinHandle, Outcome};
@@ -877,6 +880,99 @@ fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
     std::fs::remove_file(lock).unwrap();
 }
 
+/// R412: each call of the movable pipe ends runs while its task moves, with the outcome of the
+/// local types. The receive and the send start at one worker and end on the other one: the test
+/// thread writes the bytes of the receive, and reads the bytes of the send, only after the task
+/// moved. The send has more bytes than a pipe holds, so it waits for the reader. Its count
+/// depends on the backend, and each count is exact.
+fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
+    let runtime = runtime(backend);
+    let (read, mut peer_write) = std::io::pipe().unwrap();
+    let (mut peer_read, write) = std::io::pipe().unwrap();
+    let (steps, step) = mpsc::channel::<&'static str>();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let mut reader = PipeReader::adopt(OwnedFd::from(read)).unwrap();
+            let mut writer = PipeWriter::adopt(OwnedFd::from(write)).unwrap();
+            let home = thread::current().id();
+            let mut receive = reader.recv(buffer(64)).unwrap();
+            let blocked = leave().await;
+            assert!(poll_once(&mut receive).await.is_pending());
+            drop(blocked);
+            steps.send("receiving").unwrap();
+            let (output, _) = elsewhere(home, receive).await;
+            let (received, bytes) = output.unwrap();
+            assert_eq!((received.unwrap(), bytes.bytes()), (4, &b"ping"[..]));
+
+            let home = thread::current().id();
+            let mut send = writer.send(Lease::from(alloc::vec![7; 1 << 20])).unwrap();
+            let blocked = leave().await;
+            assert!(poll_once(&mut send).await.is_pending());
+            drop(blocked);
+            steps.send("sending").unwrap();
+            let (output, _) = elsewhere(home, send).await;
+            let sent = output.unwrap().0.unwrap();
+            let mut regions = Regions::with_capacity(2);
+            regions.push(Lease::from(b"po".to_vec()));
+            regions.push(Lease::from(b"ng".to_vec()));
+            assert_eq!(writer.send_vectored(regions).unwrap().await.unwrap().0.unwrap(), 4);
+            writer.close().unwrap().await.unwrap();
+            reader.close().unwrap().await.unwrap();
+            sent
+        })
+        .unwrap();
+    assert_eq!(step.recv().unwrap(), "receiving");
+    peer_write.write_all(b"ping").unwrap();
+    assert_eq!(step.recv().unwrap(), "sending");
+    // The read ends at the close of the writer.
+    let mut bytes = Vec::new();
+    peer_read.read_to_end(&mut bytes).unwrap();
+    let Outcome::Completed(sent) = task.join_blocking() else {
+        panic!("the task did not complete");
+    };
+    assert!(sent > 0);
+    let (sent_bytes, rest) = bytes.split_at(sent);
+    assert!(sent_bytes.iter().all(|&byte| byte == 7));
+    assert_eq!(rest, b"pong");
+}
+
+// `raise` of the C library.
+#[expect(unsafe_code, reason = "the C library gives this function")]
+unsafe extern "C" {
+    fn raise(signal: core::ffi::c_int) -> core::ffi::c_int;
+}
+
+/// R412: a signal stream of a movable task reports on the other worker, while the worker that
+/// registered it is its home. The wait starts at that worker, the task moves, and the test thread
+/// raises the signal only then: its handler writes the wake descriptor of the home, and the turn of
+/// the home wakes the task. `SIGWINCH` ends no process by default.
+#[expect(unsafe_code, reason = "raise names no memory")]
+fn a_movable_signal_stream_reports_on_the_other_worker(backend: Backend) {
+    let runtime = runtime(backend);
+    let (steps, step) = mpsc::channel::<&'static str>();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let mut stream = super::signal(Signal::WINDOW_CHANGE, Escalation::Never).unwrap();
+            let home = thread::current().id();
+            let mut receive = stream.recv();
+            let blocked = leave().await;
+            assert!(poll_once(&mut receive).await.is_pending());
+            drop(blocked);
+            steps.send("receiving").unwrap();
+            let (output, _) = elsewhere(home, receive).await;
+            output
+        })
+        .unwrap();
+    assert_eq!(step.recv().unwrap(), "receiving");
+    // SAFETY: `raise` names no memory.
+    assert_eq!(unsafe { raise(Signal::WINDOW_CHANGE.as_raw()) }, 0);
+    assert_matches!(task.join_blocking(), Outcome::Completed(Ok(())));
+}
+
 /// A receive and a send of one stream wait at one home at one time, and each one ends when its
 /// direction is ready: the receive at the byte of the peer, while the send still waits, and the
 /// send when the peer reads. On epoll, both wait in the one registration of the socket in the
@@ -1076,4 +1172,6 @@ backends! {
     a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends,
     the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime,
     a_movable_ipc_stream_runs_each_call_while_its_task_moves,
+    a_movable_signal_stream_reports_on_the_other_worker,
+    movable_pipe_ends_run_each_call_while_their_task_moves,
 }
