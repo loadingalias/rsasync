@@ -4219,8 +4219,6 @@ pub(super) fn socket_addr(name: Option<(SockAddrStorage, u32)>) -> io::Result<So
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
 }
 
-/// The local address of `socket`, and its length.
-#[cfg(unix)]
 /// Whether `fd` is a connected TCP socket that a driver or a movable stream can adopt. When it is,
 /// its open file description now has `O_NONBLOCK`, as each socket that a driver makes has.
 #[cfg(unix)]
@@ -4230,6 +4228,8 @@ pub(super) fn adoptable(fd: &std::os::fd::OwnedFd) -> bool {
     stream && tcp && peer_address(fd).is_some() && super::pipe::set_nonblocking(borrow(fd), true)
 }
 
+/// The local address of `socket`, and its length.
+#[cfg(unix)]
 pub(super) fn local_address(socket: impl std::os::fd::AsFd) -> Option<(SockAddrStorage, u32)> {
     address(socket, sys::getsockname)
 }
