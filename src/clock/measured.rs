@@ -20,6 +20,7 @@ mod map;
 ))]
 mod model;
 #[cfg(all(
+    feature = "ntp",
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64"),
     not(all(test, loom))
@@ -42,14 +43,15 @@ mod sequence;
 mod tests;
 
 use core::fmt;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::io;
 use std::path::Path;
 
-/// The generator of the nonces of an NTP publisher: rscrypto's, on the targets that have it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The generator of the nonces of an NTP publisher: rscrypto's, with the `ntp` feature, on Linux and
+/// macOS.
+#[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
 pub use rscrypto::ChaCha20Rng;
 
 use crate::time::{Instant, Reading};
@@ -88,11 +90,13 @@ impl PublisherSettings {
     }
 
     /// The settings of an NTP server, with the floor of the rate bound ρ, as for [`new`](Self::new).
+    /// It needs the `ntp` feature.
     ///
     /// The other settings start at the defaults of a server on the host or in its data center: 1
     /// exchange in each sample, 1 exchange each second, and an age limit of 4 s. Each reply gives
     /// the error of the server against UTC, and the time of NTP is UTC, so a publisher of an NTP
     /// server refuses the settings `reference_error` and `reference_ahead_of_utc`.
+    #[cfg(feature = "ntp")]
     #[must_use]
     pub const fn ntp(rate_floor_ppb: u32) -> Self {
         Self {
@@ -382,7 +386,8 @@ impl Publisher {
     }
 
     /// Takes the publisher of the model file at `model` for the NTP server at `server`, as
-    /// [`ptp`](Self::ptp) does for a device. Give the settings of [`PublisherSettings::ntp`].
+    /// [`ptp`](Self::ptp) does for a device. Give the settings of [`PublisherSettings::ntp`]. It
+    /// needs the `ntp` feature, which builds rscrypto for the generator.
     ///
     /// Each exchange is one request and its reply on a UDP socket of the publisher, which only the
     /// replies of `server` reach. The transmit time of each request is a random nonce from
@@ -397,7 +402,7 @@ impl Publisher {
     /// [`OpenError::Settings`] when the settings have a reference error or a time ahead of UTC,
     /// [`OpenError::Socket`] when the socket does not open or connect, and the other variants as
     /// for [`ptp`](Self::ptp). On macOS, [`OpenError::Unsupported`].
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
     pub fn ntp(
         server: SocketAddr,
         model: &Path,
@@ -494,10 +499,10 @@ cfg_select! {
             use core::time::Duration;
             use std::path::Path;
 
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
             use core::net::SocketAddr;
 
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
             use super::ChaCha20Rng;
             use super::{
                 Check, Confirmation, Elapsed, Mark, OpenError, PublisherSettings, PublisherState, SampleError,
@@ -517,7 +522,7 @@ cfg_select! {
                     Err(OpenError::Unsupported)
                 }
 
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
                 pub(super) fn ntp(
                     _server: SocketAddr,
                     _model: &Path,

@@ -11,17 +11,18 @@ rust-version.workspace = true
 include = ["/src", "/LICENSE", "/README.md"]
 
 [features]
-default = ["std", "local", "movable"]
+default = ["std", "ntp", "local", "movable"]
 # Without `std`, the crate needs only `core` and `alloc`. With `std` alone, it has the blocking
-# waits, the native clocks, the physical-time source, and the blocking service, and no driver. On
-# Linux, the NTP publisher of measured physical time takes rscrypto's generator for its nonces.
-std = ["rstypes/std", "dep:rscrypto"]
+# waits, the native clocks, the physical-time source, and the blocking service, and no driver.
+std = ["rstypes/std"]
+# The NTP publisher of measured physical time, and rscrypto's generator for its nonces.
+ntp = ["std", "dep:rscrypto"]
 # The I/O driver of `rsasync::driver`, and its datagram types in `rsasync::datagram`.
 driver = ["std", "dep:rsnetwork-udp"]
 # The local tasks of `rsasync::task`: a scheduler. Without it, the driver builds with no scheduler.
 # On Linux and macOS, it also gives `rsasync::runtime`, whose workers take their generators from
 # rscrypto.
-local = ["driver"]
+local = ["driver", "dep:rscrypto"]
 # The movable tasks of `rsasync::task`: the work-stealing pool, its workers, and the I/O types of
 # `rsasync::movable`. A movable worker is an owner of `local`, as `block_on` is. Without it, a
 # build has no pool and no movable code.

@@ -95,6 +95,7 @@ pub(super) fn reset(words: &Words, header: Header) {
 }
 
 /// Writes the interval of the samples after a change, so a pending reader asks again after it.
+#[cfg(feature = "ntp")]
 pub(super) fn set_interval(words: &Words, interval: u64) {
     sequence::write(&words[SEQUENCE_WORD], || {
         words[INTERVAL_WORD].store(interval, Ordering::Relaxed);

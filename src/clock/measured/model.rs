@@ -51,6 +51,7 @@ impl Sample {
     /// that came at `received`. The server received the request at `server_received` and sent the
     /// reply at `server_sent`, each within `precision` of its time. `None` when the server held the
     /// request longer than the round trip, or a time runs back.
+    #[cfg(feature = "ntp")]
     pub(super) fn exchange(
         sent: u64,
         server_received: u64,

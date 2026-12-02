@@ -1,5 +1,6 @@
 //! The publisher and the measured clock on Linux.
 
+#[cfg(feature = "ntp")]
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -7,14 +8,15 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+#[cfg(feature = "ntp")]
+use super::ChaCha20Rng;
 use super::file::{self, Header, Pair, Source, Span, WORDS};
 use super::map::{Access, Mapping};
 use super::model::{self, Model};
+#[cfg(feature = "ntp")]
 use super::ntp::{self, Server};
 use super::ptp::{self, Device, Failure};
-use super::{
-    ChaCha20Rng, Check, Confirmation, Elapsed, Mark, OpenError, PublisherSettings, PublisherState, SampleError,
-};
+use super::{Check, Confirmation, Elapsed, Mark, OpenError, PublisherSettings, PublisherState, SampleError};
 use crate::clock::PhysicalClock;
 use crate::clock::RawClock;
 use crate::time::{Reading, ReadingSource};
@@ -78,9 +80,12 @@ fn nanos(time: Duration) -> u64 {
 
 /// The reference of a publisher.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a host has one publisher for each model file, so the size of the larger variant costs nothing"
+#[cfg_attr(
+    feature = "ntp",
+    expect(
+        clippy::large_enum_variant,
+        reason = "a host has one publisher for each model file, so the size of the larger variant costs nothing"
+    )
 )]
 enum Reference {
     /// A PTP hardware clock, the time that it is ahead of UTC, and its error against UTC that the
@@ -91,6 +96,7 @@ enum Reference {
         error: Option<u64>,
     },
     /// An NTP server, which gives its error against UTC with each reply.
+    #[cfg(feature = "ntp")]
     Ntp(Server),
 }
 
@@ -111,6 +117,7 @@ pub(super) struct Publisher {
 
 /// The longest interval of the samples of an NTP server after kiss-o'-death replies: 1024 s, the
 /// default largest poll interval of an NTP client.
+#[cfg(feature = "ntp")]
 const KISS_INTERVAL_MAX: u64 = 1024 * 1_000_000_000;
 
 impl Publisher {
@@ -136,6 +143,7 @@ impl Publisher {
         )
     }
 
+    #[cfg(feature = "ntp")]
     pub(super) fn ntp(
         server: SocketAddr,
         model: &Path,
@@ -219,6 +227,7 @@ impl Publisher {
                 })?;
                 (sample, *error)
             }
+            #[cfg(feature = "ntp")]
             Reference::Ntp(server) => match server.sample(self.raw, self.reads) {
                 Ok((sample, error)) => (sample, Some(error)),
                 Err(kiss @ SampleError::Kiss(_)) => {

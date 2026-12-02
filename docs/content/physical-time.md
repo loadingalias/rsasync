@@ -17,7 +17,8 @@ monotonic clock of [Clocks](clocks.md), not a reading.
 `PhysicalClock::new()` gives the physical-time source of the system, or `Unsupported` when the
 target has none. It needs the `std` feature, which is on by default. An application on another runtime,
 for example on Tokio, takes it with `default-features = false, features = ["std"]`: that build
-has no driver, no scheduler, and no datagram crate. `PhysicalClock::read()` gives a `Reading`:
+depends only on `rstypes`, so it has no driver, no scheduler, no datagram crate, and no rscrypto.
+`PhysicalClock::read()` gives a `Reading`:
 
 - `Reading::estimate()` is the time since the Unix epoch, 1970-01-01 00:00:00 UTC, with no leap
   seconds.
@@ -191,9 +192,13 @@ Prerequisites:
   `169.254.169.123:123`. For another provider, use the server that it documents for its hosts.
 - Each exchange waits at most 100 ms for its reply, and it spins for the first 1 ms of that wait.
   Call `sample()` from a thread or the blocking service, not from a local worker.
-- A generator for the nonces: `rsasync::clock::ChaCha20Rng`, which the `std` feature gives on Linux
-  and macOS. It is the generator of rscrypto, the only source of random values of the family. In a
-  task of the runtime, take one from `rsasync::task::generator`.
+- The `ntp` feature, which is on by default. It gives `Publisher::ntp`, `PublisherSettings::ntp`,
+  and `ChaCha20Rng`, and it builds rscrypto. An application on another runtime takes
+  `default-features = false, features = ["ntp"]`, which has no driver. A `MeasuredClock` that reads
+  the model file needs only `std`.
+- A generator for the nonces: `rsasync::clock::ChaCha20Rng`, on Linux and macOS. It is the
+  generator of rscrypto, the only source of random values of the family. In a task of the runtime,
+  take one from `rsasync::task::generator`.
 
 ```rust
 use std::fs::File;

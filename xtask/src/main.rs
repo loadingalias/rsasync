@@ -257,10 +257,11 @@ impl Repo {
     }
 
     /// Lints each build of rsasync with fewer features, alone, on the host or on the `--target` of
-    /// the caller: rsasync with `std` and not `driver`, with its tests, the driver-only example
-    /// (`driver`, and not `local`), and the local-only example (`local`, and not `movable`). So a
-    /// clock that needs the driver, a driver that needs the scheduler, a local owner that needs the
-    /// pool, or code that only the other features use, fails it. In a build of the workspace, the
+    /// the caller: rsasync with `std` and not `driver`, and with `ntp` and not `driver`, each with
+    /// its tests, the driver-only example (`driver`, and not `local`), and the local-only example
+    /// (`local`, and not `movable`). So a clock that needs the driver or rscrypto, an NTP publisher
+    /// that needs the driver, a driver that needs the scheduler, a local owner that needs the pool,
+    /// or code that only the other features use, fails it. In a build of the workspace, the
     /// features of the other packages hide each of them. It runs only when `scope` is the whole
     /// workspace, and it takes no other argument of the caller: a feature argument applies to the
     /// other steps.
@@ -269,6 +270,10 @@ impl Repo {
             (
                 "clippy std only",
                 &["--package", "rsasync", "--no-default-features", "--features", "std"][..],
+            ),
+            (
+                "clippy ntp only",
+                &["--package", "rsasync", "--no-default-features", "--features", "ntp"],
             ),
             ("clippy driver only", &["--package", "driver_only"]),
             ("clippy local only", &["--package", "local_only"]),
