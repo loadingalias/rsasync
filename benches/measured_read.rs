@@ -1,8 +1,8 @@
-//! The cost of a read of measured physical time, against its floor: one read of
-//! `CLOCK_MONOTONIC_RAW`. A publisher must write the model file, so the read measures the model
-//! and not the fallback to the kernel (`probe/run-time.sh`).
+//! The cost of a read of measured physical time, and of a raw mark, against their floor: one read
+//! of `CLOCK_MONOTONIC_RAW`. With a model file, a publisher must write it, so the read measures the
+//! model and not the fallback to the kernel (`probe/run-time.sh`).
 //!
-//! Run it on a quiet host: `cargo bench --locked --bench measured_read -- <model file> <writer>`.
+//! Run it on a quiet host: `cargo bench --locked --bench measured_read -- [<model file> <writer>]`.
 
 #![expect(clippy::print_stdout, reason = "a measurement prints its table")]
 
@@ -20,7 +20,7 @@ fn main() {
     use std::path::Path;
     use std::time::Instant;
 
-    use rsasync::clock::MeasuredClock;
+    use rsasync::clock::{MeasuredClock, RawClock};
 
     #[repr(C)]
     struct Timespec {
@@ -61,23 +61,39 @@ fn main() {
         .skip(1)
         .filter(|argument| argument != "--bench")
         .collect();
-    let [model, writer] = arguments.as_slice() else {
-        println!("usage: cargo bench --bench measured_read -- <model file> <writer>");
-        return;
+    let model = match arguments.as_slice() {
+        [] => None,
+        [model, writer] => Some((model, writer.parse().expect("the writer is a user ID"))),
+        _ => {
+            println!("usage: cargo bench --bench measured_read -- [<model file> <writer>]");
+            return;
+        }
     };
-    let writer = writer.parse().expect("the writer is a user ID");
-    let clock = MeasuredClock::open(&[Path::new(model)], writer).expect("the model file opens");
-    let source = clock.read().0.source();
+    let raw = RawClock::new().expect("Linux has the raw clock");
     let floor = median(|| {
         black_box(floor());
     });
-    let read = median(|| {
-        black_box(clock.read());
+    println!("| Operation | ns | Ratio to the floor |\n| --- | --- | --- |");
+    println!("| One read of CLOCK_MONOTONIC_RAW, the floor | {floor:.1} | 1.00 |");
+    let now = median(|| {
+        black_box(raw.now());
     });
-    println!("| Operation | ns |\n| --- | --- |");
-    println!("| One read of CLOCK_MONOTONIC_RAW, the floor | {floor:.1} |");
-    println!("| MeasuredClock::read, source {source:?} | {read:.1} |");
-    println!("| Ratio | {:.2} |", read / floor);
+    println!("| RawClock::now | {now:.1} | {:.2} |", now / floor);
+    let mark = median(|| {
+        black_box(raw.mark());
+    });
+    println!("| RawClock::mark | {mark:.1} | {:.2} |", mark / floor);
+    if let Some((model, writer)) = model {
+        let clock = MeasuredClock::open(&[Path::new(model)], writer).expect("the model file opens");
+        let source = clock.read().0.source();
+        let read = median(|| {
+            black_box(clock.read());
+        });
+        println!(
+            "| MeasuredClock::read, source {source:?} | {read:.1} | {:.2} |",
+            read / floor
+        );
+    }
 }
 
 /// Measured physical time needs Linux on x86_64 or aarch64.

@@ -1,5 +1,8 @@
 //! The native monotonic clocks of the operating system.
 
+#[cfg(test)]
+mod tests;
+
 use core::time::Duration;
 
 use super::{NATIVE, RAW_DOMAIN, Unsupported};
@@ -106,6 +109,9 @@ impl NativeClock {
 pub struct RawClock {
     resolution: Duration,
     source: sys::Source,
+    /// The native clocks of the two domains, for the suspend offset of a [`RawMark`].
+    advances: sys::Source,
+    pauses: sys::Source,
 }
 
 impl RawClock {
@@ -116,7 +122,14 @@ impl RawClock {
     /// [`Unsupported`] on a target other than Linux, or when the kernel does not know the clock.
     pub fn new() -> Result<Self, Unsupported> {
         let (source, resolution) = sys::Source::raw().ok_or(Unsupported)?;
-        Ok(Self { resolution, source })
+        let (advances, _) = sys::Source::new(Suspend::Advances).ok_or(Unsupported)?;
+        let (pauses, _) = sys::Source::new(Suspend::Pauses).ok_or(Unsupported)?;
+        Ok(Self {
+            resolution,
+            source,
+            advances,
+            pauses,
+        })
     }
 
     /// The domain of the clock.
@@ -136,6 +149,118 @@ impl RawClock {
     #[must_use]
     pub fn now(self) -> Instant {
         Instant::new(RAW_DOMAIN, self.source.now())
+    }
+
+    /// The current instant of the clock, with the bounds of the suspend offset of the system: the
+    /// time by which `CLOCK_BOOTTIME`, which advances in a suspend, is ahead of `CLOCK_MONOTONIC`.
+    /// The offset grows only by the time of each suspend, so [`RawMark::elapsed`] of two marks
+    /// bounds the time of a suspend between them, which the raw clock does not count.
+    ///
+    /// A mark makes four reads, each with no system call: `CLOCK_BOOTTIME`, `CLOCK_MONOTONIC`, the
+    /// raw clock, and `CLOCK_BOOTTIME` again. The two reads of `CLOCK_BOOTTIME` are on each side of
+    /// the raw read, so a suspend during the mark widens its bounds, and it never escapes them.
+    ///
+    /// ```
+    /// use core::time::Duration;
+    ///
+    /// use rsasync::clock::RawClock;
+    ///
+    /// // `Unsupported` on a target other than Linux.
+    /// if let Ok(clock) = RawClock::new() {
+    ///     let start = clock.mark();
+    ///     let elapsed = start.elapsed(clock.mark());
+    ///     // The longest real time, with a rate bound of 10^-3 from a qualification of the host.
+    ///     let longest = elapsed.raw + elapsed.raw / 1_000 + elapsed.suspended_max;
+    ///     // A lease of 10 s still holds.
+    ///     assert!(longest < Duration::from_secs(10));
+    /// }
+    /// ```
+    #[must_use]
+    pub fn mark(self) -> RawMark {
+        RawMark::read(|clock| match clock {
+            Read::Advances => self.advances.now(),
+            Read::Pauses => self.pauses.now(),
+            Read::Raw => self.source.now(),
+        })
+    }
+}
+
+/// An instant of the raw clock, with a low and a high bound of the suspend offset of the system
+/// at that instant. [`RawClock::mark`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawMark {
+    raw: u64,
+    /// Nanoseconds. The first read of `CLOCK_BOOTTIME` less the read of `CLOCK_MONOTONIC` after it:
+    /// below 0 by the time between the two reads when the system has never been suspended.
+    offset_low: i64,
+    /// Nanoseconds. The second read of `CLOCK_BOOTTIME` less the read of `CLOCK_MONOTONIC`.
+    offset_high: i64,
+}
+
+/// The time between two [`RawMark`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawElapsed {
+    /// The elapsed time of the raw clock, which stops while the system is suspended.
+    pub raw: Duration,
+    /// The longest time for which the system can have been suspended between the raw reads of the
+    /// two marks. With no suspend, it is the time of some reads of the marks, about 0.1 µs. A
+    /// suspend during the reads of a mark counts in full. The elapsed time of the reference is at
+    /// most `raw` at the rate bound of the caller plus this time.
+    pub suspended_max: Duration,
+}
+
+/// A clock that a [`RawMark`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// The native clock that advances in a suspend: `CLOCK_BOOTTIME` on Linux.
+    Advances,
+    /// The native clock that pauses in a suspend: `CLOCK_MONOTONIC` on Linux.
+    Pauses,
+    /// The raw clock.
+    Raw,
+}
+
+impl RawMark {
+    /// The mark of the nanoseconds that `read` gives for each clock, in the order that bounds the
+    /// offset at the raw read. Let the offset be `off(t)`, which never falls. The first
+    /// difference is `off` at the first read less the time between the first two reads, so it is at
+    /// most `off` at the raw read. The second difference is `off` at the last read plus the time
+    /// between the reads of `CLOCK_MONOTONIC` and the last read, so it is at least `off` at the raw
+    /// read.
+    fn read(mut read: impl FnMut(Read) -> u64) -> Self {
+        let before = read(Read::Advances);
+        let paused = read(Read::Pauses);
+        let raw = read(Read::Raw);
+        let after = read(Read::Advances);
+        // Each read is below 2^63 ns, 292 years, so each difference fits.
+        Self {
+            raw,
+            offset_low: before.wrapping_sub(paused).cast_signed(),
+            offset_high: after.wrapping_sub(paused).cast_signed(),
+        }
+    }
+
+    /// The instant of the raw clock.
+    #[must_use]
+    pub fn instant(self) -> Instant {
+        Instant::new(RAW_DOMAIN, self.raw)
+    }
+
+    /// The time between this mark and `other`, in either order. The suspended time is the high
+    /// bound of the offset at the later mark less the low bound at the earlier one.
+    #[must_use]
+    pub fn elapsed(self, other: Self) -> RawElapsed {
+        let (earlier, later) = if self.raw <= other.raw {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        // The offset never falls, and the bounds hold it, so the difference is at least 0.
+        let suspended = later.offset_high.saturating_sub(earlier.offset_low).max(0);
+        RawElapsed {
+            raw: Duration::from_nanos(later.raw - earlier.raw),
+            suspended_max: Duration::from_nanos(suspended.cast_unsigned()),
+        }
     }
 }
 

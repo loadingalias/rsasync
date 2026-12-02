@@ -271,7 +271,8 @@ samples move past it, 128 samples. After that, it gives `Confirmation::Expired`.
 `MeasuredClock::elapsed(first, second)` gives the time of the reference that passed between two
 marks of this host, in either order. Its bound comes from the samples of the publisher, so you need
 no rate bound of your own. Use it, for example, to move a time interval forward by the local
-elapsed time.
+elapsed time. A check that cannot wait for the next sample, such as a lease check, uses
+[`RawClock::mark`](clocks.md#bound-a-suspend-between-two-marks) with a rate bound of its own.
 
 ```rust
 use std::path::Path;

@@ -7,6 +7,7 @@
 //! probe time read --model /run/rsasync/ptp0 --writer 0 --rate 1000 --seconds 1800
 //! probe time check --model /run/rsasync/ptp0 --writer 0 --device /dev/ptp0 --rate 2 --seconds 1800
 //! probe time rates --device /dev/ptp0 --seconds 240 --ppm 500 --at 60 --for 60
+//! probe time suspend --seconds 5
 //! ```
 //!
 //! Each mode prints JSON lines. The publisher prints its state each minute. The checker prints one
@@ -16,6 +17,9 @@
 //! it. `rates`, as root, changes the frequency of the kernel by `--ppm` from second `--at` for
 //! `--for` seconds, and gives the rate of `CLOCK_MONOTONIC` and of the raw clock against the PTP
 //! clock before, during, and after the change. It restores the frequency, also after a failure.
+//! `suspend`, as root, takes a raw mark before and after a suspend of the host to idle for
+//! `--seconds` (`rtcwake -m freeze`), and then before and after a sleep of the same time. Each case
+//! prints the raw elapsed time, the suspended time of the marks, and the elapsed `CLOCK_BOOTTIME`.
 
 use core::ffi::{c_int, c_long, c_uint, c_ulong};
 use core::net::SocketAddr;
@@ -25,14 +29,15 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::process::Command;
 use std::thread;
 use std::time::Instant;
 
 use rsasync::clock::{
-    ChaCha20Rng, Check, Confirmation, Elapsed, Mark, MeasuredClock, OpenError, PhysicalClock, Publisher,
-    PublisherSettings, SampleError,
+    ChaCha20Rng, Check, Confirmation, Elapsed, Mark, MeasuredClock, NativeClock, OpenError, PhysicalClock, Publisher,
+    PublisherSettings, RawClock, SampleError,
 };
-use rsasync::time::{Reading, ReadingSource};
+use rsasync::time::{Reading, ReadingSource, Suspend};
 
 use super::value;
 
@@ -47,8 +52,40 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
         Some((mode, rest)) if mode == "read" => read(rest),
         Some((mode, rest)) if mode == "check" => check(rest),
         Some((mode, rest)) if mode == "rates" => rates(rest),
-        _ => Err("usage: probe time publish|read|check|rates, as the module documentation shows".to_owned()),
+        Some((mode, rest)) if mode == "suspend" => suspend(rest),
+        _ => Err("usage: probe time publish|read|check|rates|suspend, as the module documentation shows".to_owned()),
     }
+}
+
+/// R118: the suspended time of two raw marks across a suspend to idle, and across a sleep.
+fn suspend(arguments: &[String]) -> Result<(), String> {
+    let seconds: u32 = value(arguments, "seconds")?;
+    let raw = RawClock::new().map_err(|error| error.to_string())?;
+    let boot = NativeClock::new(Suspend::Advances).map_err(|error| error.to_string())?;
+    for case in ["suspend", "sleep"] {
+        let (start, boot_start) = (raw.mark(), boot.now());
+        if case == "suspend" {
+            let status = Command::new("rtcwake")
+                .args(["-m", "freeze", "-s", &seconds.to_string()])
+                .status()
+                .map_err(|error| format!("rtcwake: {error}"))?;
+            if !status.success() {
+                return Err(format!("rtcwake: {status}"));
+            }
+        } else {
+            thread::sleep(Duration::from_secs(seconds.into()));
+        }
+        let (end, boot_end) = (raw.mark(), boot.now());
+        let elapsed = start.elapsed(end);
+        let booted = boot_end.duration_since(boot_start).map_err(|error| error.to_string())?;
+        line(format_args!(
+            "{{\"case\":\"{case}\",\"raw_ns\":{},\"suspended_max_ns\":{},\"boottime_ns\":{}}}",
+            elapsed.raw.as_nanos(),
+            elapsed.suspended_max.as_nanos(),
+            booted.as_nanos()
+        ))?;
+    }
+    Ok(())
 }
 
 fn publish(arguments: &[String]) -> Result<(), String> {

@@ -8,6 +8,14 @@
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh elapsed
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh ntp
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh load
+#   ~/dev-machines/dev-machine run rsasync aws-linux-x64-ubuntu2604 --ephemeral --execute bash probe/run-time.sh suspend
+#   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh cost
+#
+# `suspend` and `cost` (R118) need no PTP clock, so they run on any Linux host. With `suspend`, the
+# probe takes a raw mark before and after a suspend to idle of 5 s (`rtcwake -m freeze`), and then
+# before and after a sleep of 5 s. `rtcwake` refuses when the host has no wake alarm, and then
+# nothing suspends. With `cost`, the benchmark gives the cost of `RawClock::now` and of
+# `RawClock::mark` against one read of the raw clock.
 #
 # With `load`, one publisher runs at the qualified floor for 600 s, and AES keeps each CPU busy
 # from 60 s to 240 s. The publisher state each minute shows whether ρ rose above the floor.
@@ -47,6 +55,20 @@ model=/run/rsasync/ptp0
 floor=3000
 uname -rv
 cat /sys/devices/virtual/dmi/id/product_name 2>/dev/null || true
+
+case "${1:-}" in
+suspend)
+    echo "power states: $(cat /sys/power/state 2>&1); idle: $(cat /sys/power/mem_sleep 2>&1)"
+    ls /sys/class/rtc 2>&1 || true
+    cargo build --release --locked -p probe
+    sudo "$PWD/target/release/probe" time suspend --seconds 5
+    exit
+    ;;
+cost)
+    cargo bench --locked --bench measured_read
+    exit
+    ;;
+esac
 
 # 1. The clock. The ENA driver of Linux turns it off by default.
 interface="$(for path in /sys/class/net/*; do

@@ -62,7 +62,7 @@ changes.
 
 `RawClock::new()` gives that clock, on the domain with the identifier `clock::RAW`, which is
 `u32::MAX - 1`, and `Suspend::Pauses`. It needs the `std` feature. It has `now()`, `resolution()`,
-and `domain()`, as `NativeClock` has.
+and `domain()`, as `NativeClock` has, and `mark()`.
 
 ```rust
 use rsasync::clock::{RAW, RawClock};
@@ -78,14 +78,55 @@ if let Ok(clock) = RawClock::new() {
 Use it in one of two ways:
 
 - With a rate bound that a qualification of your host type gives, bound the elapsed time yourself:
-  the raw elapsed time, plus or minus that time multiplied by the rate bound.
+  the raw elapsed time, plus or minus that time multiplied by the rate bound. Take the two instants
+  with `mark()`, which also bounds a suspend (see
+  [Bound a suspend between two marks](#bound-a-suspend-between-two-marks)).
 - With a publisher of [measured physical time](physical-time.md#measure-an-elapsed-time),
   `MeasuredClock::elapsed` gives the elapsed time between two marks with a measured bound. The
   instant of a mark (`Mark::instant()`) is on the raw domain.
 
 The raw clock stops while the system is suspended. An elapsed time across a suspend on it is
-shorter than the real time, and the clock does not show the suspend. `MeasuredClock::elapsed`
-finds a suspend and gives `Elapsed::Unknown`.
+shorter than the real time, and `now()` does not show the suspend. `MeasuredClock::elapsed` finds
+a suspend at the next sample and gives `Elapsed::Unknown`. `mark()` bounds it at once, with no
+model.
+
+### Bound a suspend between two marks
+
+`clock.mark()` gives a `RawMark`: the raw instant (`instant()`), and a low and a high bound of the
+time by which `CLOCK_BOOTTIME` is ahead of `CLOCK_MONOTONIC`. That offset grows only by the time of
+each suspend. `earlier.elapsed(later)`, in either order, gives a `RawElapsed`:
+
+- `raw`: the elapsed time of the raw clock.
+- `suspended_max`: the longest time for which the system can have been suspended between the raw
+  reads of the two marks. With no suspend, it is the time of three clock reads, about 0.1 µs. A
+  suspend during the reads of a mark counts in full.
+
+A lease check takes the longest real time: `raw`, plus `raw` multiplied by your rate bound, plus
+`suspended_max`.
+
+```rust
+use core::time::Duration;
+
+use rsasync::clock::RawClock;
+
+// `Unsupported` on a target other than Linux.
+if let Ok(clock) = RawClock::new() {
+    let start = clock.mark();
+    let elapsed = start.elapsed(clock.mark());
+    // The longest real time, with a rate bound of 10^-3 from a qualification of the host.
+    let longest = elapsed.raw + elapsed.raw / 1_000 + elapsed.suspended_max;
+    // A lease of 10 s still holds.
+    assert!(longest < Duration::from_secs(10));
+}
+```
+
+A mark makes four reads, each with no system call: `CLOCK_BOOTTIME`, `CLOCK_MONOTONIC`, the raw
+clock, and `CLOCK_BOOTTIME` again. `now()` makes one. The two reads of `CLOCK_BOOTTIME` are on each
+side of the raw read, so a suspend during a mark cannot escape its bounds.
+
+The kernel measures the time of a suspend with a clock that runs during it. Where that clock is
+the real-time clock of the hardware, it counts whole seconds, so a suspend shorter than 1 s can
+add nothing to the offset.
 
 The timers and the driver do not take a `RawClock`: the kernel measures their waits on the native
 clocks. On a target other than Linux, `RawClock::new()` gives `Unsupported`, and the native clocks

@@ -54,7 +54,7 @@ pub use measured::{
     ReplyError, SampleError,
 };
 #[cfg(feature = "std")]
-pub use native::{NativeClock, RawClock};
+pub use native::{NativeClock, RawClock, RawElapsed, RawMark};
 #[cfg(feature = "std")]
 pub use physical::PhysicalClock;
 
