@@ -7,7 +7,7 @@
 //! probe time read --model /run/rsasync/ptp0 --writer 0 --rate 1000 --seconds 1800
 //! probe time check --model /run/rsasync/ptp0 --writer 0 --device /dev/ptp0 --rate 2 --seconds 1800
 //! probe time rates --device /dev/ptp0 --seconds 240 --ppm 500 --at 60 --for 60
-//! probe time suspend --seconds 5
+//! probe time suspend --seconds 1800
 //! ```
 //!
 //! Each mode prints JSON lines. The publisher prints its state each minute. The checker prints one
@@ -17,9 +17,9 @@
 //! it. `rates`, as root, changes the frequency of the kernel by `--ppm` from second `--at` for
 //! `--for` seconds, and gives the rate of `CLOCK_MONOTONIC` and of the raw clock against the PTP
 //! clock before, during, and after the change. It restores the frequency, also after a failure.
-//! `suspend`, as root, takes a raw mark before and after a suspend of the host to idle for
-//! `--seconds` (`rtcwake -m freeze`), and then before and after a sleep of the same time. Each case
-//! prints the raw elapsed time, the suspended time of the marks, and the elapsed `CLOCK_BOOTTIME`.
+//! `suspend` takes a raw mark before and after a sleep of 5 s, and then before and after a sleep of
+//! the host that another party starts, within `--seconds`. Each case prints the raw elapsed time,
+//! the suspended time of the marks, and the elapsed `CLOCK_BOOTTIME`.
 
 use core::ffi::{c_int, c_long, c_uint, c_ulong};
 use core::net::SocketAddr;
@@ -29,7 +29,6 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::process::Command;
 use std::thread;
 use std::time::Instant;
 
@@ -57,23 +56,33 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
     }
 }
 
-/// R118: the suspended time of two raw marks across a suspend to idle, and across a sleep.
+/// R118: the suspended time of two raw marks across a sleep of the thread of 5 s, and then across a
+/// sleep of the host that another party starts, such as a hibernation of an EC2 instance. The probe
+/// waits up to `--seconds` until `CLOCK_BOOTTIME` is 1 s ahead of the raw clock: the time of the
+/// sleep of the host, which the raw clock does not count.
 fn suspend(arguments: &[String]) -> Result<(), String> {
-    let seconds: u32 = value(arguments, "seconds")?;
+    let limit = Duration::from_secs(value(arguments, "seconds")?);
     let raw = RawClock::new().map_err(|error| error.to_string())?;
     let boot = NativeClock::new(Suspend::Advances).map_err(|error| error.to_string())?;
-    for case in ["suspend", "sleep"] {
+    for case in ["sleep", "suspend"] {
         let (start, boot_start) = (raw.mark(), boot.now());
-        if case == "suspend" {
-            let status = Command::new("rtcwake")
-                .args(["-m", "freeze", "-s", &seconds.to_string()])
-                .status()
-                .map_err(|error| format!("rtcwake: {error}"))?;
-            if !status.success() {
-                return Err(format!("rtcwake: {status}"));
-            }
+        if case == "sleep" {
+            thread::sleep(Duration::from_secs(5));
         } else {
-            thread::sleep(Duration::from_secs(seconds.into()));
+            let waited = Instant::now();
+            loop {
+                let booted = boot
+                    .now()
+                    .duration_since(boot_start)
+                    .map_err(|error| error.to_string())?;
+                if booted.saturating_sub(start.elapsed(raw.mark()).raw) > Duration::from_secs(1) {
+                    break;
+                }
+                if waited.elapsed() > limit {
+                    return Err("the host did not sleep within the limit".to_owned());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
         }
         let (end, boot_end) = (raw.mark(), boot.now());
         let elapsed = start.elapsed(end);

@@ -8,14 +8,16 @@
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh elapsed
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh ntp
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh load
-#   ~/dev-machines/dev-machine run rsasync aws-linux-x64-ubuntu2604 --ephemeral --execute bash probe/run-time.sh suspend
+#   ~/dev-machines/dev-machine run rsasync aws-linux-x64-ubuntu2604 bash probe/run-time.sh suspend
 #   ~/dev-machines/dev-machine run rsasync aws-linux-x64-h1 --ephemeral --execute bash probe/run-time.sh cost
 #
-# `suspend` and `cost` (R118) need no PTP clock, so they run on any Linux host. With `suspend`, the
-# probe takes a raw mark before and after a suspend to idle of 5 s (`rtcwake -m freeze`), and then
-# before and after a sleep of 5 s. `rtcwake` refuses when the host has no wake alarm, and then
-# nothing suspends. With `cost`, the benchmark gives the cost of `RawClock::now` and of
-# `RawClock::mark` against one read of the raw clock.
+# `suspend` and `cost` (R118) need no PTP clock, so they run on any Linux host. The AWS kernel can
+# only hibernate, so `suspend` needs an instance that EC2 launched with hibernation configured. It
+# sets up the hibernation agent, starts the probe in the background, prints its first line (a
+# sleep of 5 s), and returns. Then hibernate the instance from outside (`aws ec2 stop-instances
+# --hibernate`), start it again, and print the result with `suspend-result`. With `cost`, the
+# benchmark gives the cost of `RawClock::now` and of `RawClock::mark` against one read of the raw
+# clock.
 #
 # With `load`, one publisher runs at the qualified floor for 600 s, and AES keeps each CPU busy
 # from 60 s to 240 s. The publisher state each minute shows whether ρ rose above the floor.
@@ -58,10 +60,19 @@ cat /sys/devices/virtual/dmi/id/product_name 2>/dev/null || true
 
 case "${1:-}" in
 suspend)
-    echo "power states: $(cat /sys/power/state 2>&1); idle: $(cat /sys/power/mem_sleep 2>&1)"
-    ls /sys/class/rtc 2>&1 || true
+    echo "power states: $(cat /sys/power/state 2>&1)"
+    dpkg -s ec2-hibinit-agent >/dev/null 2>&1 || sudo apt-get install -y -q ec2-hibinit-agent
+    sudo systemctl restart hibinit-agent || true
+    swapon --show
+    echo "resume: $(cat /sys/power/resume 2>&1) offset $(cat /sys/power/resume_offset 2>&1)"
     cargo build --release --locked -p probe
-    sudo "$PWD/target/release/probe" time suspend --seconds 5
+    setsid nohup "$PWD/target/release/probe" time suspend --seconds 1800 >"$HOME/suspend.json" 2>&1 </dev/null &
+    sleep 7
+    cat "$HOME/suspend.json"
+    exit
+    ;;
+suspend-result)
+    cat "$HOME/suspend.json"
     exit
     ;;
 cost)
