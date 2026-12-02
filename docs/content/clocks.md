@@ -191,3 +191,26 @@ the latest read that another thread published before it.
 | Linux, aarch64, glibc | EC2 c8g.4xlarge, Ubuntu 26.04, Linux 7.0.0-1016-aws | Both clocks pass. `clock_getres` reports 1 ns for each clock |
 | macOS, aarch64 | This Mac, Apple M1 Pro, Darwin 27.2.0 | Both clocks pass. `clock_getres` reports 42 ns for each clock |
 | Windows | No run yet. The clocks build for the two Windows targets | |
+
+### Raw marks
+
+The cost of a mark, against one read of `CLOCK_MONOTONIC_RAW`, on Ubuntu 26.04 with Linux
+7.0.0-1018-aws (`cargo bench --bench measured_read`, the median of 7 samples of 10⁷ reads):
+
+| Host | One raw read | `RawClock::now` | `RawClock::mark` |
+| --- | --- | --- | --- |
+| EC2 i7i.xlarge, x86_64 | 21.9 ns | 25.4 ns | 92.6 ns |
+| EC2 i8g.xlarge, aarch64 | 31.8 ns | 34.0 ns | 136.3 ns |
+
+The AWS kernel can only hibernate: `/sys/power/state` gives `disk`. On an EC2 c8i.4xlarge that
+EC2 launched with hibernation configured, the probe took two marks 5 s apart, and then two marks
+across a hibernation of the instance (`aws ec2 stop-instances --hibernate`, then a start):
+
+| Case | Raw elapsed | `suspended_max` | Growth of the suspend offset |
+| --- | --- | --- | --- |
+| A sleep of 5 s | 5.000074 s | 269 ns | 0 |
+| A hibernation | 24.163085 s | 123.832375 s | 123.832374 s |
+
+The offset was 0 before the hibernation, because the instance had never been suspended, and the
+kernel gave 123.832374 s after it. `suspended_max` holds it, with 742 ns for the reads of the
+marks.
