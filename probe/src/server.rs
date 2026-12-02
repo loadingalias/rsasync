@@ -1,6 +1,8 @@
 //! The echo server: local workers with `Placement::Dedicated`, one reuse-port listener on each
 //! worker, and one task for each connection, which sends back each received byte. Each receive
 //! takes a buffer from the pool of its worker, and the send of its bytes gives the buffer back.
+//! With provided buffers, each response goes through the send queue of its stream, with no future
+//! for each send.
 //!
 //! `--files registered` uses the file table of the ring. `--receives single|multi` receives into the
 //! provided buffers of the worker (`recv_selected`), with one submission for each receive or with
@@ -15,7 +17,7 @@
 use core::cell::RefCell;
 use core::future::poll_fn;
 use core::net::{Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::task::Poll;
 use core::time::Duration;
 use std::io::Write as _;
@@ -25,8 +27,8 @@ use std::time::Instant;
 
 use rsasync::buffer::{Backing, Buffer as _, Lease, Pool};
 use rsasync::capacity::Budget;
-use rsasync::driver::{Config, Files, Shot, TcpOptions};
-use rsasync::local::{ReadHalf, TcpListener, TcpStream};
+use rsasync::driver::{Config, Files, Reason, SendLimits, Shot, TcpOptions};
+use rsasync::local::{ReadHalf, TcpListener, TcpStream, WriteHalf};
 use rsasync::movable;
 use rsasync::runtime::{Handle, Placement, ReceiveBuffers, Runtime, Selection, WorkerId};
 use rsasync::task::{self, Outcome};
@@ -233,24 +235,42 @@ async fn serve(_worker: WorkerId, mut listener: TcpListener, selected: bool) -> 
     }
 }
 
+/// The limits of the send queue of each stream: a peer that reads slowly holds the echo back when
+/// 8 responses or 64 KiB wait.
+const SEND_LIMITS: SendLimits = SendLimits {
+    regions: NonZeroU16::new(8).expect("8 is not 0"),
+    bytes: NonZeroUsize::new(64 << 10).expect("64 KiB is not 0"),
+};
+
 /// Sends back each byte that `stream` receives into a provided buffer, until the end of its stream.
-/// The send of each response runs while the task waits for the next request, and the task takes
-/// its result after that request: a send that ended by then gives it with no wake of the task, and
-/// a peer that reads slowly holds the echo back by one response.
+/// Each response goes through the send queue of the stream, which sends it while the task waits for
+/// the next request. The task waits for the queue only when it has no room.
 async fn echo_selected(mut stream: TcpStream) {
-    let (mut read, mut write) = stream.split();
-    let mut request = receive_selected(&mut read).await;
-    while let Some(buffer) = request {
-        let Ok(send) = write.send_all(Lease::from(buffer)) else {
-            break;
-        };
-        request = receive_selected(&mut read).await;
-        if !matches!(send.await, Ok((Ok(_), _))) {
-            break;
+    if stream.set_send_limits(SEND_LIMITS).is_ok() {
+        let (mut read, mut write) = stream.split();
+        while let Some(buffer) = receive_selected(&mut read).await {
+            if admit(&mut write, Lease::from(buffer)).await.is_err() {
+                break;
+            }
         }
     }
     if let Ok(close) = stream.close() {
         let _closed = close.await;
+    }
+}
+
+/// Admits `lease` to the send queue of `write`, after room for it when the queue is full. Gives
+/// `Err` when the write direction failed.
+async fn admit(write: &mut WriteHalf<'_>, mut lease: Lease) -> Result<(), ()> {
+    loop {
+        match write.admit(lease) {
+            Ok(_) => return Ok(()),
+            Err(refused) if refused.reason() == Reason::Full => {
+                lease = refused.into_inner();
+                write.room(lease.initialized()).await.map_err(drop)?;
+            }
+            Err(_) => return Err(()),
+        }
     }
 }
 

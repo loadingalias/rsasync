@@ -12,7 +12,7 @@ use core::ffi::c_int;
 #[cfg(unix)]
 use core::ffi::c_void;
 use core::net::SocketAddr;
-use core::num::{NonZeroU16, NonZeroUsize};
+use core::num::{NonZeroI32, NonZeroU16, NonZeroUsize};
 use core::task::{Context, Poll};
 use core::{fmt, ptr};
 use std::io;
@@ -774,26 +774,18 @@ pub struct Accepted {
 const GATHER_MAX: usize = 1024;
 
 /// The send queue of the write direction of a stream ([`Driver::set_send_limits`]): the regions
-/// that the caller admitted and that did not go in full, in stream order, and the counts of their
-/// bytes. One send of the queue runs at a time, as an operation with no future
-/// ([`Kind::Queued`]), and its regions are in its payload while it runs. Each `Regions` has the
-/// capacity of the limit, so an admission and a send allocate nothing.
+/// that the caller admitted and that did not go in full, in stream order. Its counts are in the
+/// record of the stream ([`QueueHead`]). One send of the queue runs at a time, as an operation with
+/// no future ([`Kind::Queued`]), and its regions are in its payload while it runs. On io_uring, a
+/// send of one region of a local stream is the send of the record of the stream instead
+/// ([`record_send`]), and the record holds its lease. Each `Regions` has the capacity of the limit,
+/// so an admission and a send allocate nothing.
 #[derive(Debug)]
 struct SendQueue {
-    limits: SendLimits,
     /// The regions that wait for the next send.
     waiting: Regions,
     /// Room for the regions that wait, while a send runs.
     spare: Regions,
-    /// The regions in the queue, also those of the send that runs.
-    regions: usize,
-    /// The bytes that the caller admitted, and that the kernel took, from the first admitted byte.
-    admitted: u64,
-    accepted: u64,
-    /// A send of the queue runs.
-    runs: bool,
-    /// The error number of the send that failed the write direction.
-    error: Option<i32>,
     /// The waker of the last poll of a wait for room or for the acceptance of bytes.
     waker: Option<core::task::Waker>,
     _charge: Permit,
@@ -809,25 +801,12 @@ impl SendQueue {
     fn new(limits: SendLimits, charge: Permit) -> Option<Box<Self>> {
         let regions = usize::from(limits.regions.get());
         Box::try_new(Self {
-            limits,
             waiting: Regions::try_with_capacity(regions)?,
             spare: Regions::try_with_capacity(regions)?,
-            regions: 0,
-            admitted: 0,
-            accepted: 0,
-            runs: false,
-            error: None,
             waker: None,
             _charge: charge,
         })
         .ok()
-    }
-
-    /// Whether the queue has room for a region of `len` bytes.
-    fn room(&self, len: usize) -> bool {
-        let queued = self.admitted - self.accepted;
-        self.regions < usize::from(self.limits.regions.get())
-            && queued.saturating_add(len as u64) <= self.limits.bytes.get() as u64
     }
 
     /// Wakes the waiter of the last poll.
@@ -835,6 +814,39 @@ impl SendQueue {
         if let Some(waker) = self.waker.take() {
             waker.wake();
         }
+    }
+}
+
+/// The counts and the state of the send queue of a stream, in the record of the stream, after its
+/// send ([`Directions::sending`]). An admission and the end of a send of one region read only these
+/// and the send, and no line of the [`SendQueue`].
+#[derive(Debug, Default)]
+struct QueueHead {
+    /// The bytes that the caller admitted, and that the kernel took, from the first admitted byte.
+    admitted: u64,
+    accepted: u64,
+    /// The limits of the queue, or `None` for a stream with no queue.
+    limits: Option<SendLimits>,
+    /// The regions in the queue, also those of the send that runs. With no send that runs, the
+    /// others wait.
+    regions: usize,
+    /// The error number of the send that failed the write direction.
+    error: Option<NonZeroI32>,
+    /// A send of the queue runs.
+    runs: bool,
+    /// A wait of the queue set the waker of the [`SendQueue`].
+    waits: bool,
+}
+
+impl QueueHead {
+    /// Whether the queue has room for a region of `len` bytes.
+    fn room(&self, len: usize) -> bool {
+        let Some(limits) = self.limits else {
+            return false;
+        };
+        let queued = self.admitted - self.accepted;
+        self.regions < usize::from(limits.regions.get())
+            && queued.saturating_add(len as u64) <= limits.bytes.get() as u64
     }
 }
 
@@ -1062,9 +1074,25 @@ enum Armed {
     Ending,
 }
 
-/// The send of a local stream in its record, with no operation ([`Driver::send_record`]): from its
-/// start to the take of its result, or to its terminal event when no future has interest. It runs
-/// while it holds the lease and no result. Its waiter is [`Directions::sender`], in a later line.
+/// Who takes the terminal event of the send of the record of a stream.
+#[cfg(all(feature = "local", unix))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Taker {
+    /// The abandoned rule: no future has interest, so the lease drops, and a send that failed, sent
+    /// only part of its bytes, or was cancelled makes the write direction fail.
+    #[default]
+    Abandoned,
+    /// The future of the send ([`Driver::poll_send`]), which takes the result and the lease.
+    Future,
+    /// The send queue of the stream ([`Driver::admit`]): its count goes to the queue, and the
+    /// lease drops.
+    Queue,
+}
+
+/// The send of a local stream in its record, with no operation ([`Driver::send_record`]), or a send
+/// of its send queue ([`record_send`]): from its start to the take of its result, or to its
+/// terminal event when no future has interest. It runs while it holds the lease and no result. Its
+/// waiter is [`Directions::sender`], in a later line.
 #[cfg(all(feature = "local", unix))]
 #[derive(Debug, Default)]
 struct Sending {
@@ -1074,8 +1102,8 @@ struct Sending {
     went: usize,
     /// The result of the terminal event, until the take.
     result: Terminal,
-    /// A future has interest in the result.
-    interest: bool,
+    /// Who takes the terminal event.
+    taker: Taker,
     /// The driver asked the kernel to cancel the send.
     cancelled: bool,
     /// The send sends each byte of the lease, in as many sends of the kernel as it takes
@@ -1096,9 +1124,10 @@ impl Sending {
 /// The directions of a stream or a listener, at the home.
 ///
 /// The order of the fields is stated: a local receive and a local send of the record of a stream
-/// read only the fields before `sender`, while `operated` is false, and the slot of the stream has
-/// them in its first two cache lines. `sender` and `unreported` are read only behind a flag. The
-/// state of the operations of the table comes after them.
+/// read only the fields before `head`, while `operated` is false, and the slot of the stream has
+/// them in its first two cache lines. A send of the send queue reads `head` too, in the third line,
+/// which the harvest loads with the first two. `sender` and `unreported` are read only behind a
+/// flag. The state of the operations of the table comes after them.
 #[derive(Debug, Default)]
 #[repr(C)]
 pub(super) struct Directions {
@@ -1131,6 +1160,8 @@ pub(super) struct Directions {
     reader: super::home::Waiter,
     #[cfg(all(feature = "local", unix))]
     sending: Sending,
+    /// The counts of the send queue, after the send of the record, in the third line of the slot.
+    head: QueueHead,
     /// The waiter of the future of the send of the record, while `sending.waits`.
     #[cfg(all(feature = "local", unix))]
     sender: super::home::Waiter,
@@ -1263,6 +1294,15 @@ impl Directions {
         }
     }
 
+    /// Whether the record of the stream holds a send that its send queue did not start: of a future,
+    /// or of a future that dropped.
+    const fn record_holds_other(&self) -> bool {
+        cfg_select! {
+            all(feature = "local", unix) => self.sending.lease.is_some() && !matches!(self.sending.taker, Taker::Queue),
+            _ => false,
+        }
+    }
+
     /// Whether the record of the stream holds a send: it runs, or no future took its result.
     const fn record_holds(&self) -> bool {
         cfg_select! {
@@ -1286,20 +1326,70 @@ impl Directions {
             let sending = &mut self.sending;
             sending.went = sending.went.saturating_add(went);
             result = 0;
+            // The send queue counts each byte that the kernel took at once, also before the rest
+            // of a short send.
+            if sending.taker == Taker::Queue {
+                self.head.accepted += went as u64;
+            }
             let len = sending.lease.as_ref().map_or(0, |lease| lease.initialized());
             if went > 0 && sending.went < len && !sending.cancelled {
                 return (self.send_again(), None);
             }
         }
-        let waiter = if self.sending.interest {
-            self.sending.result = Terminal::of(result);
-            self.take_sender()
-        } else {
-            self.abandon_record_send(result);
-            super::home::Waiter::None
+        let waiter = match self.sending.taker {
+            Taker::Future => {
+                self.sending.result = Terminal::of(result);
+                self.take_sender()
+            }
+            Taker::Abandoned => {
+                self.abandon_record_send(result);
+                super::home::Waiter::None
+            }
+            Taker::Queue => {
+                self.queue_sent(result);
+                // Regions wait for the next send of the queue, which the home starts.
+                let needs = if self.operated {
+                    self.needs_home()
+                } else {
+                    self.sent == Sent::Queued && !self.pending
+                };
+                self.pending |= needs;
+                return (needs, Some(super::home::Waiter::None));
+            }
         };
         // With no operation and no close, nothing waits for the send.
         (self.operated && self.needs_home(), Some(waiter))
+    }
+
+    /// The terminal event of a send of the send queue in the record ([`record_send`]),
+    /// with `result` after the bytes that went: the lease drops, and the queue runs no send. An
+    /// error fails the write direction, as [`Directions::queued`] does for a send of an operation.
+    #[cfg(all(feature = "local", unix))]
+    fn queue_sent(&mut self, result: i32) {
+        // `record_sent` counted each byte that went.
+        drop(core::mem::take(&mut self.sending));
+        let head = &mut self.head;
+        head.regions -= 1;
+        head.runs = false;
+        if result < 0 && result != -ECANCELED {
+            head.error = NonZeroI32::new(result.saturating_neg());
+            self.sent = Sent::Reported;
+        }
+        // With no send that runs, the regions of the queue wait.
+        if head.regions == 0 && self.sent == Sent::Queued {
+            self.sent = Sent::Ok;
+        }
+        self.wake_queue();
+    }
+
+    /// Wakes the wait of the send queue, if a wait set its waker. Else it reads no line of the
+    /// queue.
+    fn wake_queue(&mut self) {
+        if core::mem::take(&mut self.head.waits)
+            && let Some(queue) = self.queue.as_deref_mut()
+        {
+            queue.wake();
+        }
     }
 
     /// The abandoned rule for the send of the record, which ended with `result`: its lease drops,
@@ -1329,10 +1419,13 @@ impl Directions {
     /// abandoned rule now, and one that runs takes it at its terminal event.
     #[cfg(all(feature = "local", unix))]
     fn forgo_send(&mut self) {
+        if self.sending.taker != Taker::Future {
+            return;
+        }
         match self.sending.result.get() {
             Some(result) => self.abandon_record_send(result),
             None => {
-                self.sending.interest = false;
+                self.sending.taker = Taker::Abandoned;
                 drop(self.take_sender());
             }
         }
@@ -1446,7 +1539,7 @@ impl Directions {
             || self.closing.is_some()
             || (self.awaiting && self.armed == Armed::No)
             // The send queue holds regions and runs no send: the home starts the next one.
-            || self.sent == Sent::Queued && self.queue.as_deref().is_some_and(|queue| !queue.runs);
+            || self.sent == Sent::Queued && !self.head.runs;
         let needs = waits && !self.pending;
         self.pending |= needs;
         needs
@@ -1512,11 +1605,12 @@ impl Directions {
         let sent = usize::try_from(result).unwrap_or(0);
         let before = regions.leases.len();
         regions.advance(sent);
-        queue.regions -= before - regions.leases.len();
-        queue.accepted += sent as u64;
-        queue.runs = false;
+        let head = &mut self.head;
+        head.regions -= before - regions.leases.len();
+        head.accepted += sent as u64;
+        head.runs = false;
         if result < 0 && result != -ECANCELED {
-            queue.error = Some(result.saturating_neg());
+            head.error = NonZeroI32::new(result.saturating_neg());
             self.sent = Sent::Reported;
         }
         // The rest and the regions that wait fit in the capacity of the limit.
@@ -1525,7 +1619,7 @@ impl Directions {
         if queue.waiting.is_empty() && self.sent == Sent::Queued {
             self.sent = Sent::Ok;
         }
-        queue.wake();
+        self.wake_queue();
     }
 
     /// The abandoned rule for the result of an operation of `kind` whose consumer ended its
@@ -2235,13 +2329,14 @@ impl Driver {
         if owned.medium != Medium::Stream {
             return refuse(Reason::Unsupported);
         }
-        if owned.directions.queue.is_some() {
+        if owned.directions.head.limits.is_some() {
             return refuse(Reason::Busy);
         }
         owned.directions.queue = Some(SendQueue::new(limits, charge).ok_or(Refused {
             reason: Reason::Allocation,
             value: (),
         })?);
+        owned.directions.head.limits = Some(limits);
         Ok(())
     }
 
@@ -2270,37 +2365,56 @@ impl Driver {
             });
         };
         let directions = &mut owned.directions;
-        let other = directions.record_holds()
-            || directions.closing.is_some()
-            || directions.write.first.is_some()
-            || directions.sent == Sent::Ok && directions.write.current.is_some_and(|id| table.runs(id));
-        let sent = directions.sent;
-        let reason = match directions.queue.as_deref() {
+        // Before an operation or the close, the direction holds no operation and no close.
+        let other = directions.record_holds_other()
+            || directions.operated
+                && (directions.closing.is_some()
+                    || directions.write.first.is_some()
+                    || directions.sent == Sent::Ok && directions.write.current.is_some_and(|id| table.runs(id)));
+        let (sent, head) = (directions.sent, &mut directions.head);
+        let reason = match head.limits {
             None => Some(Reason::Unsupported),
             Some(_) if !matches!(sent, Sent::Ok | Sent::Queued) => Some(Reason::Failed),
             Some(_) if other => Some(Reason::Busy),
-            Some(queue) if !queue.room(lease.initialized()) => Some(Reason::Full),
+            Some(_) if !head.room(lease.initialized()) => Some(Reason::Full),
             Some(_) => None,
         };
         if let Some(reason) = reason {
             return Err(Refused { reason, value: lease });
         }
-        let Some(queue) = directions.queue.as_deref_mut() else {
-            return Err(Refused {
-                reason: Reason::Unsupported,
-                value: lease,
-            });
-        };
         let len = lease.initialized() as u64;
         if len == 0 {
-            return Ok(queue.admitted);
+            return Ok(head.admitted);
         }
-        // The capacity of the regions is the limit, which `room` checked.
-        queue.waiting.leases.push(lease);
-        queue.regions += 1;
-        queue.admitted += len;
-        let end = queue.admitted;
+        // An empty queue runs no send, and no region waits.
+        #[cfg(all(feature = "local", unix))]
+        let idle = head.regions == 0;
+        head.regions += 1;
+        head.admitted += len;
+        let end = head.admitted;
         directions.sent = Sent::Queued;
+        // A queue at rest sends the region at once, in the record of the stream on io_uring.
+        #[cfg(all(feature = "local", unix))]
+        let lease = if idle {
+            match record_send(&mut self.queue, owned, resource, lease, Kind::SendAll, Taker::Queue) {
+                Ok(()) => {
+                    owned.directions.head.runs = true;
+                    self.resources.in_flight += 1;
+                    return Ok(end);
+                }
+                Err(lease) => lease,
+            }
+        } else {
+            lease
+        };
+        // The capacity of the regions is the limit, which `room` checked.
+        if let Some(queue) = self
+            .resources
+            .get(resource)
+            .and_then(|owned| owned.directions.queue.as_deref_mut())
+        {
+            queue.waiting.leases.push(lease);
+        }
         self.drain(resource);
         Ok(end)
     }
@@ -2317,10 +2431,13 @@ impl Driver {
             .resources
             .get(writer.as_ref().resource)
             .ok_or(io::ErrorKind::NotFound)?;
-        let queue = owned.directions.queue.as_deref().ok_or(io::ErrorKind::Unsupported)?;
+        let head = &owned.directions.head;
+        if head.limits.is_none() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         Ok(Accepted {
-            bytes: queue.accepted,
-            error: queue.error.map(io::Error::from_raw_os_error),
+            bytes: head.accepted,
+            error: head.error.map(|error| io::Error::from_raw_os_error(error.get())),
         })
     }
 
@@ -2338,11 +2455,11 @@ impl Driver {
         len: usize,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        self.poll_queue(writer.as_mut().resource, cx, |queue| {
-            if len > queue.limits.bytes.get() {
+        self.poll_queue(writer.as_mut().resource, cx, |head, limits| {
+            if len > limits.bytes.get() {
                 Some(Err(io::ErrorKind::InvalidInput.into()))
             } else {
-                queue.room(len).then_some(Ok(()))
+                head.room(len).then_some(Ok(()))
             }
         })
     }
@@ -2361,10 +2478,10 @@ impl Driver {
         end: u64,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        self.poll_queue(writer.as_mut().resource, cx, |queue| {
-            if queue.accepted >= end {
+        self.poll_queue(writer.as_mut().resource, cx, |head, _| {
+            if head.accepted >= end {
                 Some(Ok(()))
-            } else if end > queue.admitted {
+            } else if end > head.admitted {
                 Some(Err(io::ErrorKind::InvalidInput.into()))
             } else {
                 None
@@ -2378,24 +2495,26 @@ impl Driver {
         &mut self,
         resource: Resource,
         cx: &mut Context<'_>,
-        ready: impl FnOnce(&SendQueue) -> Option<io::Result<()>>,
+        ready: impl FnOnce(&QueueHead, SendLimits) -> Option<io::Result<()>>,
     ) -> Poll<io::Result<()>> {
         let Some(owned) = self.resources.get(resource) else {
             return Poll::Ready(Err(io::ErrorKind::NotFound.into()));
         };
-        let Some(queue) = owned.directions.queue.as_deref_mut() else {
+        let directions = &mut owned.directions;
+        let (Some(limits), Some(queue)) = (directions.head.limits, directions.queue.as_deref_mut()) else {
             return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
         };
-        if let Some(output) = ready(queue) {
+        if let Some(output) = ready(&directions.head, limits) {
             return Poll::Ready(output);
         }
-        if let Some(error) = queue.error {
-            return Poll::Ready(Err(io::Error::from_raw_os_error(error)));
+        if let Some(error) = directions.head.error {
+            return Poll::Ready(Err(io::Error::from_raw_os_error(error.get())));
         }
         match &queue.waker {
             Some(waker) if waker.will_wake(cx.waker()) => {}
             _ => queue.waker = Some(cx.waker().clone()),
         }
+        directions.head.waits = true;
         Poll::Pending
     }
 
@@ -2403,6 +2522,10 @@ impl Driver {
     /// regions wait: one operation with no future, of the regions that wait, up to
     /// [`GATHER_MAX`]. With no room for it, the next turn tries again.
     fn drain(&mut self, resource: Resource) {
+        #[cfg(all(feature = "local", unix))]
+        if self.drain_in_record(resource) {
+            return;
+        }
         let Some(owned) = self.resources.get(resource) else {
             return;
         };
@@ -2413,7 +2536,7 @@ impl Driver {
         let Some(queue) = directions.queue.as_deref_mut() else {
             return;
         };
-        if queue.runs || queue.waiting.is_empty() {
+        if directions.head.runs || queue.waiting.is_empty() {
             return;
         }
         let mut later = core::mem::replace(&mut queue.spare, Regions::with_capacity(0));
@@ -2421,7 +2544,7 @@ impl Driver {
             later.leases.extend(queue.waiting.leases.drain(GATHER_MAX..));
         }
         let regions = core::mem::replace(&mut queue.waiting, later);
-        queue.runs = true;
+        directions.head.runs = true;
         let tag = Tag::new(Some(resource), Kind::Queued);
         let opened = self.open(tag, 1, regions, |regions| Held::with_payload(Payload::Regions(regions)));
         let id = match opened {
@@ -2433,7 +2556,7 @@ impl Driver {
                 {
                     regions.leases.append(&mut queue.waiting.leases);
                     queue.spare = core::mem::replace(&mut queue.waiting, regions);
-                    queue.runs = false;
+                    owned.directions.head.runs = false;
                     if !owned.directions.pending {
                         owned.directions.pending = true;
                         self.pending.push(resource);
@@ -2450,6 +2573,44 @@ impl Driver {
         }
         // No future owns the send: its end gives its count to the queue ([`Directions::queued`]).
         self.forgo(id);
+    }
+
+    /// Starts the next send of the send queue of `resource` in the record of the stream, when one
+    /// region waits and no send of the queue runs ([`record_send`]). Gives whether it
+    /// started.
+    #[cfg(all(feature = "local", unix))]
+    fn drain_in_record(&mut self, resource: Resource) -> bool {
+        let Some(owned) = self.resources.get(resource) else {
+            return false;
+        };
+        let directions = &mut owned.directions;
+        if directions.sent != Sent::Queued
+            || directions.head.runs
+            || directions.operated && directions.closing.is_some()
+        {
+            return false;
+        }
+        let Some(lease) = directions
+            .queue
+            .as_deref_mut()
+            .filter(|queue| queue.waiting.leases.len() == 1)
+            .and_then(|queue| queue.waiting.leases.pop())
+        else {
+            return false;
+        };
+        match record_send(&mut self.queue, owned, resource, lease, Kind::SendAll, Taker::Queue) {
+            Ok(()) => {
+                owned.directions.head.runs = true;
+                self.resources.in_flight += 1;
+                true
+            }
+            Err(lease) => {
+                if let Some(queue) = owned.directions.queue.as_deref_mut() {
+                    queue.waiting.leases.push(lease);
+                }
+                false
+            }
+        }
     }
 
     /// Sets each option of `options` that is not `None` on `socket`.
@@ -2811,7 +2972,7 @@ impl Driver {
         owned.directions.operated = true;
         // A send of the record whose future was forgotten ends its interest, as `forgo` does.
         #[cfg(all(feature = "local", unix))]
-        if kind.writes() && owned.directions.sending.interest {
+        if kind.writes() {
             owned.directions.forgo_send();
         }
         let has_result = owned.directions.has_result(kind);
@@ -3205,48 +3366,22 @@ impl Driver {
     #[cfg(all(feature = "local", unix))]
     pub(crate) fn send_record(&mut self, writer: &WriteHalf, lease: Lease, kind: Kind) -> Result<(), Lease> {
         let resource = writer.resource;
-        if !self.queue.is_ring() {
-            return Err(lease);
-        }
         let table = &self.table;
         let Some(owned) = self.resources.get(resource) else {
             return Err(lease);
         };
         let directions = &mut owned.directions;
         // Only a forgotten future can have interest here: the borrow of the half ended.
-        if directions.sending.interest {
-            directions.forgo_send();
-        }
-        let free = owned.medium == Medium::Stream
-            && directions.sent == Sent::Ok
-            && directions.sending.lease.is_none()
+        directions.forgo_send();
+        let free = directions.sent == Sent::Ok
             && (!directions.operated
                 || directions.closing.is_none()
                     && directions.write.first.is_none()
                     && directions.write.current.is_none_or(|current| !table.runs(current)));
-        let (Some(fd), place) = (owned.number(), owned.place(resource)) else {
-            return Err(lease);
-        };
-        if !free || !self.room(1) {
+        if !free {
             return Err(lease);
         }
-        let (bytes, len) = (lease.as_ptr(), u32::try_from(lease.initialized()).unwrap_or(u32::MAX));
-        let sqe = Sqe::send(fd, bytes, len).with_user_data(resource.record(super::Half::Write));
-        let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));
-        // SAFETY: the entry names the bytes of the lease, which the record keeps until the terminal
-        // event, also after the drop of the future, and the descriptor of `resource`, which stays
-        // open until its close, after that event. The queue has room.
-        #[expect(unsafe_code, reason = "the kernel reads the bytes of the lease")]
-        let pushed = unsafe { self.queue.push(&sqe, None) }.is_ok();
-        assert!(pushed, "the queue has room for the entry");
-        if let Some(owned) = self.resources.get(resource) {
-            owned.directions.sending = Sending {
-                lease: Some(lease),
-                interest: true,
-                all: matches!(kind, Kind::SendAll),
-                ..Sending::default()
-            };
-        }
+        record_send(&mut self.queue, owned, resource, lease, kind, Taker::Future)?;
         self.resources.in_flight += 1;
         Ok(())
     }
@@ -4074,6 +4209,47 @@ fn deliver(held: &mut Held, buffer: Backing, received: Received) -> i32 {
         *facts = Some(received);
     }
     len
+}
+
+/// Pushes the send of `lease`, of `kind` ([`Kind::Send`] or [`Kind::SendAll`]), on the stream of
+/// `owned`, the slot of `resource`, as the send of its record, with no operation: `taker` takes its
+/// terminal event. Gives `lease` back when the stream cannot send in its record: `queue` is no ring,
+/// the resource is no stream socket, its record holds a send, or the queue has no room after a
+/// submit. The caller counts the send in flight ([`Resources::in_flight`]).
+#[cfg(all(feature = "local", unix))]
+fn record_send(
+    queue: &mut super::queue::Queue,
+    owned: &mut super::Owned,
+    resource: Resource,
+    lease: Lease,
+    kind: Kind,
+    taker: Taker,
+) -> Result<(), Lease> {
+    let (Some(fd), place) = (owned.number(), owned.place(resource)) else {
+        return Err(lease);
+    };
+    if !queue.is_ring() || owned.medium != Medium::Stream || owned.directions.sending.lease.is_some() {
+        return Err(lease);
+    }
+    if queue.room() == 0 && (queue.submit(0).is_err() || queue.room() == 0) {
+        return Err(lease);
+    }
+    let (bytes, len) = (lease.as_ptr(), u32::try_from(lease.initialized()).unwrap_or(u32::MAX));
+    let sqe = Sqe::send(fd, bytes, len).with_user_data(resource.record(super::Half::Write));
+    let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));
+    // SAFETY: the entry names the bytes of the lease, which the record keeps until the terminal
+    // event, also after the drop of the future or of the stream, and the descriptor of `resource`,
+    // which stays open until its close, after that event. The queue has room.
+    #[expect(unsafe_code, reason = "the kernel reads the bytes of the lease")]
+    let pushed = unsafe { queue.push(&sqe, None) }.is_ok();
+    assert!(pushed, "the queue has room for the entry");
+    owned.directions.sending = Sending {
+        lease: Some(lease),
+        taker,
+        all: matches!(kind, Kind::SendAll),
+        ..Sending::default()
+    };
+    Ok(())
 }
 
 /// Whether operations of the file of `owned` run, which its close waits for.

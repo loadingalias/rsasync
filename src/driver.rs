@@ -1429,11 +1429,11 @@ impl Resources {
 
     /// The slot of `resource`, as [`Resources::get`] gives it, and the shelf of the buffers that
     /// its directions keep.
-    /// Asks the CPU to load the first two cache lines of the slot of `resource`, which hold the
-    /// record of a stream ([`Owned`]).
+    /// Asks the CPU to load the first three cache lines of the slot of `resource`, which hold the
+    /// record of a stream and the counts of its send queue ([`Owned`]).
     fn prefetch(&self, resource: Resource) {
         if let Some(slot) = self.slots.get(resource.index as usize) {
-            crate::prefetch::lines(slot, 128);
+            crate::prefetch::lines(slot, 192);
         }
     }
 
@@ -3253,7 +3253,7 @@ impl Driver {
             // waits wakes. The operation that waits takes it after the harvest, and a full shelf
             // ends the multishot receive there.
             let record = resources.of_record(cqe.user_data);
-            // Both lines of the record load together: the record reads the second line after the
+            // The lines of the record load together: the record reads the later lines after the
             // first.
             if let Some((resource, _)) = record {
                 resources.prefetch(resource);

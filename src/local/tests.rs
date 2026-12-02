@@ -5,7 +5,7 @@ use core::assert_matches;
 use core::cell::RefCell;
 use core::future::{Future as _, pending, poll_fn};
 use core::net::SocketAddr;
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
@@ -25,7 +25,7 @@ use super::{
     Child, Directory, File, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket, rename,
     signal, unlink,
 };
-use crate::buffer::{Backing, Buffer as _, Lease};
+use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::Budget;
 use crate::channel::oneshot;
 use crate::driver::{
@@ -249,6 +249,73 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backe
                 "the peer read other bytes"
             );
             assert_eq!(stream.accepted().unwrap().bytes, end);
+        })
+        .unwrap();
+}
+
+/// R328: a send of the send queue keeps its lease until the kernel took its last byte, also as the
+/// send of the record on io_uring. The lease is the one slot of a pool, and the peer reads nothing,
+/// so the kernel takes only a prefix: while the send runs, the pool has no free slot. After the
+/// peer reads each byte, the slot is free again, and the peer read the bytes of the lease in order.
+fn a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte(backend: Backend) {
+    const SIZE: usize = 16 << 20;
+    let numbered = (0..SIZE)
+        .map(|position| u8::try_from(position % 251).unwrap())
+        .collect::<Vec<_>>();
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            let budget = Budget::new(NonZeroU64::new(2 * SIZE as u64).unwrap());
+            let slot = core::alloc::Layout::from_size_align(SIZE, 64).unwrap();
+            let mut pool = Pool::new(&budget, NonZeroU32::MIN, slot).unwrap();
+            let mut loan = WriteLoan::new(pool.acquire().unwrap());
+            loan.fill_from(&numbered);
+            let lease = Lease::from(loan.into_inner());
+
+            let listener = std::net::TcpListener::bind(loopback()).unwrap();
+            let small = TcpOptions {
+                send_buffer: Some(64 << 10),
+                ..TcpOptions::default()
+            };
+            let connect = TcpStream::connect(listener.local_addr().unwrap(), small).unwrap();
+            let mut stream = connect.await.unwrap().unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let limits = SendLimits {
+                regions: core::num::NonZeroU16::new(8).unwrap(),
+                bytes: core::num::NonZeroUsize::new(2 * SIZE).unwrap(),
+            };
+            stream.set_send_limits(limits).unwrap();
+            let end = stream.admit(lease).unwrap();
+            for _ in 0..40 {
+                yield_once().await;
+                thread::sleep(Duration::from_millis(5));
+            }
+            let paused = stream.accepted().unwrap().bytes;
+            assert!(paused > 0 && paused < end, "the kernel took {paused} of {end} bytes");
+            assert!(
+                pool.acquire().is_err(),
+                "the slot came back while the kernel can read it"
+            );
+
+            let reader = thread::spawn(move || {
+                let mut bytes = vec![0; SIZE];
+                peer.read_exact(&mut bytes).map(|()| bytes)
+            });
+            let start = Instant::now();
+            let back = loop {
+                if let Ok(back) = pool.acquire() {
+                    break back;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "the slot never came back");
+                yield_once().await;
+            };
+            assert_eq!(stream.accepted().unwrap().bytes, end);
+            assert!(reader.join().unwrap().unwrap() == numbered, "the peer read other bytes");
+            drop(back);
         })
         .unwrap();
 }
@@ -1343,6 +1410,7 @@ backends! {
     the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection,
     a_local_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
     a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call,
+    a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte,
     bytes_cross_local_tcp_streams_and_their_halves,
     a_local_stream_receives_into_the_provided_buffers_of_its_owner,
     a_receive_that_another_task_awaits_wakes_that_task,

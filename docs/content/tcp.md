@@ -108,7 +108,9 @@ kernel as it takes, and the driver sends the rest itself. Its future gives the l
   send gives the count, as [A failed write direction](#a-failed-write-direction) tells.
 
 So a protocol can start the send of a response and receive the next request while the send runs.
-It then takes the result of the send, which has ended by then, with no wait. On a local stream:
+It then takes the result of the send, which has ended by then, with no wait. A response whose lease
+and count you do not need goes through the send queue instead, with no future for each send: see
+[Send in order through a queue](#send-in-order-through-a-queue). On a local stream:
 
 <!-- The same text as the doctest of `rsasync::local::TcpStream::send_all`. Edit both. -->
 ```rust
@@ -178,6 +180,11 @@ example the next response of a connection. A send queue takes owned regions in s
 no future for each one, and the driver sends them, also when the caller makes no call. The caller
 reads the exact count of the bytes that the kernel took, for example to count the plaintext of
 complete TLS records.
+
+A local stream has the same calls with no driver argument: `TcpStream::set_send_limits(limits)`
+charges the budget of its owner, and `TcpStream::admit(lease)`, `accepted`, `room`, and `settled`
+follow the steps below. On io_uring, the queue of a local stream sends one waiting region with no
+operation slot.
 
 1. Call `Driver::set_send_limits(&mut stream, limits, &budget)` one time. `SendLimits` holds the
    most regions and the most bytes that the queue holds: the regions that did not go in full, and
