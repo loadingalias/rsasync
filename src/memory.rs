@@ -41,12 +41,8 @@ pub(crate) fn push<T>(items: &mut Vec<T>, item: T) -> Result<(), AllocError> {
 /// Writes `value` into `memory`, a new `Arc` with one count, which an allocation before the value
 /// existed made, so that a refusal of the allocator could give the value back.
 #[cfg_attr(
-    not(all(
-        feature = "local",
-        any(target_os = "linux", target_os = "macos"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )),
-    expect(dead_code, reason = "only the owners of the runtime write a new `Arc`")
+    not(feature = "local"),
+    expect(dead_code, reason = "only the task owners and the movable types write a new `Arc`")
 )]
 #[expect(unsafe_code, reason = "the write initializes the value of the new `Arc`")]
 pub(crate) fn init<T>(mut memory: alloc::sync::Arc<core::mem::MaybeUninit<T>>, value: T) -> alloc::sync::Arc<T> {
