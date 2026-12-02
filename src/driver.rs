@@ -176,9 +176,9 @@ pub(crate) use file::{
 };
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use plain::{
-    Direction, PlainFd, QueueHandle, Room, Single, connection as plain_connection, ipc_peer as plain_ipc_peer,
-    local_addr as plain_local_addr, made as plain_made, opened_file as plain_opened_file, options as plain_options,
-    peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
+    Direction, PlainFd, QueueHandle, Room, Single, adopt_stream as adopt_plain_stream, connection as plain_connection,
+    ipc_peer as plain_ipc_peer, local_addr as plain_local_addr, made as plain_made, opened_file as plain_opened_file,
+    options as plain_options, peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
     udp_socket as plain_udp_socket, unroomed,
 };
 #[cfg(all(feature = "movable", unix))]

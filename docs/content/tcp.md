@@ -476,6 +476,7 @@ only its operations have a home:
 | `TcpListener::bind(address, options)`, `listener.local_addr()` | `Driver::bind`, `TcpListener::local_addr` |
 | `listener.accept()` | `Driver::accept` |
 | `TcpStream::connect(address, options)` | `Driver::connect` |
+| `TcpStream::adopt(fd)`: a connected TCP socket, for example of a `std::net::TcpStream` whose clone you keep | `Driver::adopt_stream`, with its refusal `Reason::NotTcp`, and `Reason::Budget` or `Reason::Allocation` for the memory of the stream. It sets `O_NONBLOCK` of the open file description, which each handle of the socket shares. The stream has no home, so the adoption registers nothing. A movable stream has no `into_fd` |
 | `stream.recv(backing)`, `stream.send(lease)`, `stream.send_vectored(regions)` | `Driver::recv`, `Driver::send`, `Driver::send_vectored` |
 | `stream.recv_selected()` | `Driver::recv_selected`, into the provided buffers of the driver of the worker |
 | `stream.shutdown_write()` | `Driver::shutdown_write` |

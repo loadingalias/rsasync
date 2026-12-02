@@ -2665,9 +2665,7 @@ impl Driver {
     /// connected TCP socket, [`Reason::Resources`], or [`Reason::Register`] on epoll and kqueue.
     #[cfg(unix)]
     pub fn adopt_stream(&mut self, fd: std::os::fd::OwnedFd) -> Result<TcpStream, Refused<std::os::fd::OwnedFd>> {
-        let stream = int(borrow(&fd), sys::SOL_SOCKET, sys::SO_TYPE).is_ok_and(|kind| kind == sys::SOCK_STREAM);
-        let tcp = local_address(&fd).is_some_and(|(address, len)| address.to_socket_addr(len).is_some());
-        if !(stream && tcp && peer_address(&fd).is_some() && super::pipe::set_nonblocking(borrow(&fd), true)) {
+        if !adoptable(&fd) {
             return Err(Refused {
                 reason: Reason::NotTcp,
                 value: fd,
@@ -4223,6 +4221,15 @@ pub(super) fn socket_addr(name: Option<(SockAddrStorage, u32)>) -> io::Result<So
 
 /// The local address of `socket`, and its length.
 #[cfg(unix)]
+/// Whether `fd` is a connected TCP socket that a driver or a movable stream can adopt. When it is,
+/// its open file description now has `O_NONBLOCK`, as each socket that a driver makes has.
+#[cfg(unix)]
+pub(super) fn adoptable(fd: &std::os::fd::OwnedFd) -> bool {
+    let stream = int(borrow(fd), sys::SOL_SOCKET, sys::SO_TYPE).is_ok_and(|kind| kind == sys::SOCK_STREAM);
+    let tcp = local_address(fd).is_some_and(|(address, len)| address.to_socket_addr(len).is_some());
+    stream && tcp && peer_address(fd).is_some() && super::pipe::set_nonblocking(borrow(fd), true)
+}
+
 pub(super) fn local_address(socket: impl std::os::fd::AsFd) -> Option<(SockAddrStorage, u32)> {
     address(socket, sys::getsockname)
 }

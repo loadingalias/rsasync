@@ -205,6 +205,28 @@ fn charged(fd: OwnedFd, lock: Option<OwnedFd>) -> io::Result<PlainFd> {
     Ok(room.fill(fd, Medium::Stream, lock))
 }
 
+/// Takes `fd`, a connected TCP socket, as the descriptor of a movable stream, with the checks of
+/// [`Driver::adopt_stream`], which set `O_NONBLOCK`. The descriptor is charged to the budget of the
+/// owner of this thread, before the checks, so a refusal of its memory leaves `fd` as it was.
+///
+/// # Errors
+///
+/// A refusal, with `fd`, that gives [`Reason::NotTcp`], [`Reason::Budget`], [`Reason::Allocation`],
+/// or [`Reason::NoDriver`] when the thread has no owner.
+pub(crate) fn adopt_stream(fd: OwnedFd) -> Result<PlainFd, Refused<OwnedFd>> {
+    let room = match Room::new() {
+        Ok(room) => room,
+        Err(reason) => return Err(Refused { reason, value: fd }),
+    };
+    if !tcp::adoptable(&fd) {
+        return Err(Refused {
+            reason: Reason::NotTcp,
+            value: fd,
+        });
+    }
+    Ok(room.fill(fd, Medium::Stream, None))
+}
+
 /// Reads each TCP option of `socket`.
 pub(crate) fn options(socket: &PlainFd) -> io::Result<TcpOptions> {
     TcpOptions::read(borrow(&socket.fd))

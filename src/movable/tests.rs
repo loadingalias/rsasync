@@ -10,9 +10,9 @@ use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
 use std::collections::HashSet;
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::net;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
@@ -178,6 +178,73 @@ fn a_task_that_another_worker_takes_during_its_receive_gets_the_bytes_on_that_wo
     };
     assert_eq!((received, bytes.as_slice()), (4, b"ping".as_slice()));
     assert!(elsewhere, "the other worker took the result");
+}
+
+/// R422: a movable task adopts a connected socket of the standard library while the test keeps a
+/// second handle of it, as the conformance suite of rsnetwork does. The receive starts at one
+/// worker and ends on the other one. The adoption sets `O_NONBLOCK`, which the second handle
+/// shares: its peek after the receive finds no bytes and does not wait. A send to a peer that does
+/// not read gives a short count, and it does not block the worker. A thread with no owner and a
+/// UDP socket each give their refusal with the descriptor.
+fn a_movable_task_adopts_a_connected_socket_that_the_caller_also_holds(backend: Backend) {
+    const SENT_MAX: usize = 1 << 25;
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let mut client = connect(listener.local_addr().unwrap());
+    let (accepted, _peer) = listener.accept().unwrap();
+    let second = accepted.try_clone().unwrap();
+    let fd = OwnedFd::from(accepted);
+    let raw = fd.as_raw_fd();
+    let refused = TcpStream::adopt(fd).expect_err("the thread has no owner");
+    let (reason, fd) = (refused.reason(), refused.into_inner());
+    assert_eq!((reason, fd.as_raw_fd()), (Reason::NoDriver, raw));
+
+    let runtime = runtime(backend);
+    let (steps, step) = mpsc::channel::<&'static str>();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let udp = OwnedFd::from(net::UdpSocket::bind(loopback()).unwrap());
+            let udp_raw = udp.as_raw_fd();
+            let refused = TcpStream::adopt(udp).expect_err("a UDP socket is no TCP stream");
+            assert_eq!(
+                (refused.reason(), refused.into_inner().as_raw_fd()),
+                (Reason::NotTcp, udp_raw)
+            );
+
+            let mut stream = TcpStream::adopt(fd).unwrap();
+            let home = thread::current().id();
+            let mut receive = stream.recv(buffer(64)).unwrap();
+            let blocked = leave().await;
+            assert!(poll_once(&mut receive).await.is_pending());
+            drop(blocked);
+            steps.send("receiving").unwrap();
+            let (output, _) = elsewhere(home, receive).await;
+            let (received, bytes) = output.unwrap();
+            assert_eq!((received.unwrap(), bytes.bytes()), (4, &b"ping"[..]));
+            steps.send("received").unwrap();
+
+            let (sent, _lease) = stream
+                .send(Lease::from(alloc::vec![7; SENT_MAX]))
+                .unwrap()
+                .await
+                .unwrap();
+            stream.close().unwrap().await.unwrap();
+            sent.unwrap()
+        })
+        .unwrap();
+    assert_eq!(step.recv().unwrap(), "receiving");
+    client.write_all(b"ping").unwrap();
+    assert_eq!(step.recv().unwrap(), "received");
+    assert_eq!(
+        second.peek(&mut [0; 4]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "the receive took the bytes"
+    );
+    let Outcome::Completed(sent) = task.join_blocking() else {
+        panic!("the task did not complete");
+    };
+    assert!((1..SENT_MAX).contains(&sent), "{sent} of {SENT_MAX} bytes");
 }
 
 /// A movable stream gives the addresses that an independent peer sees from its end: a stream
@@ -1584,6 +1651,7 @@ macro_rules! backends {
 
 backends! {
     a_task_that_another_worker_takes_during_its_receive_gets_the_bytes_on_that_worker,
+    a_movable_task_adopts_a_connected_socket_that_the_caller_also_holds,
     a_movable_stream_gives_the_addresses_that_its_peer_sees,
     the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection,
     a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,

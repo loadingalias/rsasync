@@ -216,6 +216,21 @@ impl TcpStream {
         }))
     }
 
+    /// Takes `fd`, a connected TCP socket, as a stream that moves with its task, with the checks of
+    /// [`local::TcpStream::adopt`](crate::local::TcpStream::adopt): for example the socket of a
+    /// `std::net::TcpStream` whose clone the caller keeps. The stream sets `O_NONBLOCK` of the open
+    /// file description, which each handle of the socket shares. The memory of the stream is
+    /// charged to the budget of the runtime.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `fd`, that gives `Reason::NotTcp` for a descriptor that is not a connected
+    /// TCP socket, `Reason::Budget` or `Reason::Allocation` for its memory, or `Reason::NoDriver`
+    /// when no driver runs on this thread.
+    pub fn adopt(fd: OwnedFd) -> Result<Self, Refused<OwnedFd>> {
+        driver::adopt_plain_stream(fd).map(Self::new)
+    }
+
     /// Receives into the capacity of `buffer` after its initialized bytes, as
     /// [`local::TcpStream::recv`](crate::local::TcpStream::recv) does. A drop of the future asks
     /// for a cancel.
