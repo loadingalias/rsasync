@@ -149,3 +149,27 @@ stream](tcp.md#use-tcp-from-a-task) does. A batch receive and a receive into a b
 kernel selects are not local calls yet: they need a pool on each worker.
 
 For one socket on each worker, see [Bind one socket on each worker](runtime.md#bind-one-socket-on-each-worker).
+
+## Use UDP from a movable task
+
+A movable task uses `rsasync::movable::UdpSocket`. The type is `Send`, so a socket moves with its
+task to each worker that polls it. `UdpSocket::bind(address, options)`, `local_addr()`,
+`send_to`, `send_batch`, `recv_from`, and `close` have the meaning and the output of the local
+calls. `socket.split()` gives a `rsasync::movable::udp::ReadHalf` and a `WriteHalf`, so a receive
+and a send run at one time.
+
+The socket owns its descriptor and takes no resource slot of a driver. Its memory is charged to the
+budget of the runtime, and with no room in the budget, the bind gives `OutOfMemory`. Each operation
+runs at the driver of the worker that starts it, which is its home until its end, as for
+[TCP from a movable task](tcp.md#use-tcp-from-a-movable-task):
+
+- When another worker takes the task, an operation stays at its home, and its future gives the
+  result on the new worker.
+- The next operation of a direction starts at the driver of its own worker, after the earlier one
+  ended. A datagram that a dropped receive took goes to the next receive, with its metadata and
+  its truncation result.
+- A dropped send runs on, and its result is lost. It fails no direction.
+- A batch is one operation at its home, with one linked entry for each datagram on io_uring.
+
+A batch receive and a receive into a buffer that the kernel selects are not movable calls, as
+they are not local calls.

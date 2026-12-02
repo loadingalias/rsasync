@@ -18,11 +18,11 @@ use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use super::{Child, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream};
+use super::{Child, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket};
 use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::driver::{
-    Backend, ChildOptions, Close, Config, ECANCELED, End, Escalation, Reason, Regions, SendCount, SendLimits, Signal,
-    SignalChildError, Stale, TcpOptions, Tree,
+    Backend, ChildOptions, Close, Config, Datagram, Datagrams, ECANCELED, End, Escalation, Reason, Regions, SendCount,
+    SendLimits, Signal, SignalChildError, Stale, TcpOptions, Tree, UdpOptions,
 };
 use crate::runtime::Runtime;
 use crate::sync::Arc;
@@ -950,6 +950,122 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     assert_eq!(rest, b"pong");
 }
 
+/// R412: each call of a movable UDP socket runs while its task moves, with the outcome of the local
+/// type. The receive starts at one worker and ends on the other one, with the source of the
+/// datagram, while the peer of the standard library sends only after the task moved. A send, a
+/// batch, and the halves then run on the other worker, and a datagram longer than its buffer gives
+/// its truncation.
+fn a_movable_udp_socket_runs_each_call_while_its_task_moves(backend: Backend) {
+    let runtime = runtime(backend);
+    let peer = net::UdpSocket::bind(loopback()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let peer_address = peer.local_addr().unwrap();
+    let (bound, address) = mpsc::channel::<SocketAddr>();
+    let (steps, step) = mpsc::channel::<&'static str>();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let options = UdpOptions {
+                metadata: true,
+                ..UdpOptions::default()
+            };
+            let mut socket = UdpSocket::bind(loopback(), options).unwrap().await.unwrap().unwrap();
+            let own = socket.local_addr();
+            bound.send(own).unwrap();
+            let home = thread::current().id();
+            let mut receive = socket.recv_from(buffer(64)).unwrap();
+            let blocked = leave().await;
+            assert!(poll_once(&mut receive).await.is_pending());
+            drop(blocked);
+            steps.send("receiving").unwrap();
+            let (output, _) = elsewhere(home, receive).await;
+            let (received, bytes) = output.unwrap();
+            let received = received.unwrap();
+            assert_eq!(
+                (received.len, received.source, received.truncated, bytes.bytes()),
+                (4, peer_address, false, &b"ping"[..])
+            );
+
+            let pong = Datagram::new(Lease::from(b"pong".to_vec()), peer_address);
+            assert_eq!(socket.send_to(pong).unwrap().await.unwrap().0.unwrap(), 1);
+            let mut batch = Datagrams::with_capacity(2);
+            batch.push(Datagram::new(Lease::from(b"one".to_vec()), peer_address));
+            batch.push(Datagram::new(Lease::from(b"two".to_vec()), peer_address));
+            assert_eq!(socket.send_batch(batch).unwrap().await.unwrap().0.unwrap(), 2);
+
+            let (mut read, mut write) = socket.split();
+            let echo = Datagram::new(Lease::from(b"self".to_vec()), own);
+            assert_eq!(write.send_to(echo).unwrap().await.unwrap().0.unwrap(), 1);
+            let (received, bytes) = read.recv_from(buffer(64)).unwrap().await.unwrap();
+            assert_eq!((received.unwrap().source, bytes.bytes()), (own, &b"self"[..]));
+
+            steps.send("truncating").unwrap();
+            let (received, bytes) = socket.recv_from(buffer(8)).unwrap().await.unwrap();
+            let received = received.unwrap();
+            assert_eq!(
+                (received.len, received.truncated, bytes.bytes()),
+                (8, true, &b"longer t"[..])
+            );
+            socket.close().unwrap().await.unwrap();
+        })
+        .unwrap();
+    let address = address.recv().unwrap();
+    assert_eq!(step.recv().unwrap(), "receiving");
+    peer.send_to(b"ping", address).unwrap();
+    let mut datagram = [0; 16];
+    for expected in [&b"pong"[..], b"one", b"two"] {
+        let (len, source) = peer.recv_from(&mut datagram).unwrap();
+        assert_eq!((&datagram[..len], source), (expected, address));
+    }
+    assert_eq!(step.recv().unwrap(), "truncating");
+    peer.send_to(b"longer than eight", address).unwrap();
+    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+}
+
+/// A datagram that a dropped receive took goes to the next receive on the other worker, with its
+/// source and with the truncation rule of the buffer of that receive. The end of the first receive
+/// is the only wake of the task, which does not take its result.
+fn a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker(backend: Backend) {
+    let runtime = runtime(backend);
+    let peer = net::UdpSocket::bind(loopback()).unwrap();
+    let peer_address = peer.local_addr().unwrap();
+    let (bound, address) = mpsc::channel::<SocketAddr>();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let mut socket = UdpSocket::bind(loopback(), UdpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let home = thread::current().id();
+            let own = socket.local_addr();
+            let mut first = socket.recv_from(buffer(64)).unwrap();
+            assert!(poll_once(&mut first).await.is_pending());
+            bound.send(own).unwrap();
+            next_wake().await;
+            drop(first);
+            let blocked = away_from(home).await;
+            let (received, bytes) = socket.recv_from(buffer(4)).unwrap().await.unwrap();
+            drop(blocked);
+            let received = received.unwrap();
+            (
+                received.len,
+                received.source,
+                received.truncated,
+                bytes.bytes().to_vec(),
+            )
+        })
+        .unwrap();
+    peer.send_to(b"datagram", address.recv().unwrap()).unwrap();
+    assert_matches!(
+        task.join_blocking(),
+        Outcome::Completed((4, source, true, bytes)) if source == peer_address && bytes == b"data"
+    );
+}
+
 // `kill` of the C library, and `syscall` on Linux, for `pidfd_open`.
 #[expect(unsafe_code, reason = "the C library gives these functions")]
 unsafe extern "C" {
@@ -1335,4 +1451,6 @@ backends! {
     movable_pipe_ends_run_each_call_while_their_task_moves,
     a_movable_child_runs_each_call_while_its_task_moves,
     a_movable_task_adopts_children_and_closes_one_by_its_end_policy,
+    a_movable_udp_socket_runs_each_call_while_its_task_moves,
+    a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker,
 }

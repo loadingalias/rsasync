@@ -1,6 +1,6 @@
-//! The I/O types of a movable task: TCP resources, IPC streams, pipe ends, and child processes
-//! that are `Send`, so that a task keeps them on each worker that polls it, and [`signal`]
-//! streams.
+//! The I/O types of a movable task: TCP resources, UDP sockets, IPC streams, pipe ends, and child
+//! processes that are `Send`, so that a task keeps them on each worker that polls it, and
+//! [`signal`] streams.
 //!
 //! A call of this module submits its operation to the driver of the owner of the thread that makes
 //! the call: a worker of a [`Runtime`](crate::runtime::Runtime), or the owner of
@@ -86,6 +86,10 @@ use crate::driver::{
     Regions, Room, SendLimits, Signal, SignalChildError, Stale, TcpOptions, Wait,
 };
 use crate::local::{rewrap, submit_any};
+
+pub mod udp;
+
+pub use udp::UdpSocket;
 
 /// A listening TCP socket that moves with its task.
 ///

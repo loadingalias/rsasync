@@ -44,6 +44,7 @@ use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use rsnetwork_udp::{SockAddrStorage, sys};
 
 use super::tcp::{self, Accepted, Directions, Regions, SendLimits, TcpOptions};
+use super::udp::{Datagram, Datagrams};
 use super::{Completion, Driver, ECANCELED, Held, Kind, Medium, Payload, Reason, Refused, Shared, Tag, borrow};
 use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use crate::capacity::Permit;
@@ -550,7 +551,7 @@ pub(crate) struct Direction {
 impl Direction {
     /// Starts a receive into `buffer` on `socket`, with `driver` as its home.
     pub(crate) fn recv(&mut self, driver: &mut Driver, fd: &PlainFd, buffer: Backing) -> Result<(), Refused<Backing>> {
-        self.begin(driver, fd, Kind::Recv, buffer, |buffer| Held {
+        self.begin(driver, fd, (Kind::Recv, 1), buffer, |buffer| Held {
             loan: Some(WriteLoan::new(buffer)),
             ..Held::default()
         })
@@ -558,7 +559,7 @@ impl Direction {
 
     /// Starts a send of `lease` on `socket`, with `driver` as its home.
     pub(crate) fn send(&mut self, driver: &mut Driver, fd: &PlainFd, lease: Lease) -> Result<(), Refused<Lease>> {
-        self.begin(driver, fd, Kind::Send, lease, |lease| Held {
+        self.begin(driver, fd, (Kind::Send, 1), lease, |lease| Held {
             payload: Payload::Lease(lease),
             ..Held::default()
         })
@@ -572,7 +573,7 @@ impl Direction {
         fd: &PlainFd,
         regions: Regions,
     ) -> Result<(), Refused<Regions>> {
-        self.begin(driver, fd, Kind::Vectored, regions, |regions| Held {
+        self.begin(driver, fd, (Kind::Vectored, 1), regions, |regions| Held {
             payload: Payload::Regions(regions),
             ..Held::default()
         })
@@ -581,7 +582,7 @@ impl Direction {
     /// Starts the end of the write side of the stream `socket`, after the sends before it, with
     /// `driver` as its home.
     pub(crate) fn shutdown_write(&mut self, driver: &mut Driver, fd: &PlainFd) -> Result<(), Refused<()>> {
-        self.begin(driver, fd, Kind::Shutdown, (), |()| Held::default())
+        self.begin(driver, fd, (Kind::Shutdown, 1), (), |()| Held::default())
     }
 
     /// Starts a receive on `socket` into a buffer that the kernel selects from the provided
@@ -601,24 +602,59 @@ impl Direction {
                 value: (),
             });
         }
-        self.begin(driver, fd, Kind::Selected, (), |()| Held::default())
+        self.begin(driver, fd, (Kind::Selected, 1), (), |()| Held::default())
     }
 
     /// Starts an accept on the listening `socket`, with `driver` as its home.
     pub(crate) fn accept(&mut self, driver: &mut Driver, fd: &PlainFd) -> Result<(), Refused<()>> {
-        self.begin(driver, fd, Kind::Accept, (), |()| {
+        self.begin(driver, fd, (Kind::Accept, 1), (), |()| {
             socket_held(SockAddrStorage::default(), SockAddrStorage::LEN)
         })
     }
 
-    /// Starts an operation of `kind` in this direction, with the resources that `held` makes from
-    /// `value`. The operation takes the state of the direction, and the earlier operation whose
-    /// result no future took. A refusal changes nothing.
+    /// Starts a receive of one datagram into `buffer` on the UDP socket `fd`, with `driver` as its
+    /// home.
+    pub(crate) fn recv_from(
+        &mut self,
+        driver: &mut Driver,
+        fd: &PlainFd,
+        buffer: Backing,
+    ) -> Result<(), Refused<Backing>> {
+        self.begin(driver, fd, (Kind::RecvFrom, 1), buffer, super::udp::receive_held)
+    }
+
+    /// Starts a send of `datagram` on the UDP socket `fd`, with `driver` as its home.
+    pub(crate) fn send_to(
+        &mut self,
+        driver: &mut Driver,
+        fd: &PlainFd,
+        datagram: Datagram,
+    ) -> Result<(), Refused<Datagram>> {
+        self.begin(driver, fd, (Kind::SendTo, 1), datagram, super::udp::send_held)
+    }
+
+    /// Starts a send of the datagrams of `datagrams` on the UDP socket `fd`, one linked entry for
+    /// each, with `driver` as its home.
+    pub(crate) fn send_batch(
+        &mut self,
+        driver: &mut Driver,
+        fd: &PlainFd,
+        datagrams: Datagrams,
+    ) -> Result<(), Refused<Datagrams>> {
+        let entries = super::udp::batch_entries(&datagrams);
+        self.begin(driver, fd, (Kind::SendBatch, entries), datagrams, |datagrams| {
+            super::udp::batch_held(datagrams, entries)
+        })
+    }
+
+    /// Starts an operation of `kind` in this direction, of `entries` entries of the queue, with the
+    /// resources that `held` makes from `value`. The operation takes the state of the direction,
+    /// and the earlier operation whose result no future took. A refusal changes nothing.
     fn begin<P>(
         &mut self,
         driver: &mut Driver,
         fd: &PlainFd,
-        kind: Kind,
+        (kind, entries): (Kind, u32),
         value: P,
         held: impl FnOnce(P) -> Held,
     ) -> Result<(), Refused<P>> {
@@ -631,7 +667,7 @@ impl Direction {
         } else {
             None
         };
-        let completion = driver.begin_plain(kind, value, |value| {
+        let completion = driver.begin_plain(kind, entries, value, |value| {
             let chain = self.chain.take().or(fresh).map(|mut chain| {
                 chain.before[0] = self.tail.take();
                 // A receive or an accept with no future gets a cancel, as at a drop of its future.
@@ -684,7 +720,7 @@ impl Direction {
             None
         };
         let parts = (fd, read, write, queue);
-        let completion = driver.begin_plain(Kind::Close, parts, |(fd, mut read, mut write, queue)| {
+        let completion = driver.begin_plain(Kind::Close, 0, parts, |(fd, mut read, mut write, queue)| {
             let mut chain = match (read.chain.take(), write.chain.take()) {
                 (Some(mut chain), Some(mut other)) => {
                     chain.flow.inherit(&mut other.flow, Kind::Send);
@@ -800,6 +836,16 @@ fn socket_held(peer: SockAddrStorage, len: u32) -> Held {
 /// driver owns, and the address that its resources hold. That is the peer of an accept, the target
 /// of a connect, or the local address of a bind.
 pub(crate) fn socket(result: i32, held: &mut Held) -> Option<io::Result<(PlainFd, SocketAddr)>> {
+    made_socket(result, held, Medium::Stream)
+}
+
+/// The output of a plain UDP bind: the socket, which no driver owns, and its local address.
+pub(crate) fn udp_socket(result: i32, held: &mut Held) -> Option<io::Result<(PlainFd, SocketAddr)>> {
+    made_socket(result, held, Medium::Udp)
+}
+
+/// The output of an operation that made a socket of `medium`, and the address of its resources.
+fn made_socket(result: i32, held: &mut Held, medium: Medium) -> Option<io::Result<(PlainFd, SocketAddr)>> {
     Some(tcp::count(result).and_then(|_| {
         let Payload::Socket {
             peer,
@@ -811,7 +857,8 @@ pub(crate) fn socket(result: i32, held: &mut Held) -> Option<io::Result<(PlainFd
         };
         let socket = connection.take().ok_or(io::ErrorKind::InvalidData)?;
         let address = peer.to_socket_addr(*peer_len).ok_or(io::ErrorKind::InvalidData)?;
-        Ok((charged(socket, None)?, address))
+        let room = Room::new().map_err(unroomed)?;
+        Ok((room.fill(socket, medium, None), address))
     }))
 }
 
@@ -897,7 +944,7 @@ impl Driver {
         socket: &PlainFd,
         (regions, queue): (Regions, Arc<Queue>),
     ) -> Result<Drain, Refused<(Regions, Arc<Queue>)>> {
-        let completion = self.begin_plain(Kind::Queued, (regions, queue), |(regions, queue)| Held {
+        let completion = self.begin_plain(Kind::Queued, 1, (regions, queue), |(regions, queue)| Held {
             plain: Some(Plain {
                 fd: PlainFd::clone(socket),
                 chain: None,
@@ -913,10 +960,16 @@ impl Driver {
     /// Records an operation of `kind` on a plain descriptor, with the resources that `held` makes
     /// from `value`, and starts it, or makes it wait for the earlier operations of its chain. This
     /// driver is its home. Refuses with `value`, before `held` runs, when the driver has no room.
-    fn begin_plain<P>(&mut self, kind: Kind, value: P, held: impl FnOnce(P) -> Held) -> Result<Completion, Refused<P>> {
+    fn begin_plain<P>(
+        &mut self,
+        kind: Kind,
+        entries: u32,
+        value: P,
+        held: impl FnOnce(P) -> Held,
+    ) -> Result<Completion, Refused<P>> {
         let tag = Tag::new(None, kind);
         let id = self
-            .open(tag, u32::from(kind != Kind::Close), value, held)
+            .open(tag, entries, value, held)
             .map_err(|(reason, value)| Refused { reason, value })?;
         if !self.advance(id) {
             // At most one entry for each operation, so the capacity of the list holds it.
@@ -950,21 +1003,8 @@ impl Driver {
                 true
             }
             Step::Submit(fd, medium) => {
-                if !self.room(1) {
-                    return false;
-                }
-                // A receive into a selected buffer takes it from the provided buffers of this home.
-                let group = self.selected.as_ref().map_or(0, |selected| selected.ring.group());
-                let slot_len = self.selected.as_ref().map_or(0, |selected| selected.len as usize);
                 let path = tcp::Path::of(medium, self.resources.waits_for_pipes());
-                // SAFETY: the entry names the loan, the lease, the regions, or the peer address in
-                // the resources of `id`, which the home keeps until its terminal event. Those
-                // resources hold the descriptor too, so it stays open. The queue has room.
-                #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
-                unsafe {
-                    self.push(id, |held| tcp::submission(held, kind, fd, path, group, slot_len));
-                }
-                true
+                self.submit_entry(id, kind, fd, path, None)
             }
         }
     }
@@ -1086,6 +1126,35 @@ impl Driver {
             .open(tag, 0, (), |()| socket_held(storage, len))
             .map_err(|(reason, value)| Refused { reason, value })?;
         match tcp::listening((storage, len), options) {
+            Ok((socket, (local, local_len))) => {
+                self.hold(id, |held| {
+                    held.payload = Payload::Socket {
+                        peer: local,
+                        peer_len: local_len,
+                        connection: Some(socket),
+                    };
+                });
+                self.complete_now(id, 0);
+            }
+            Err(error) => self.complete_now(id, tcp::errno(&error)),
+        }
+        Ok(Direction::of(self.completion(id, false), Kind::Bind))
+    }
+
+    /// Binds a new UDP socket that no driver owns to `address` with `options`, as
+    /// [`Driver::bind_udp`] does. The system calls end at once, so the operation is ready then.
+    /// [`udp_socket`] gives its output.
+    pub(crate) fn bind_udp_plain(
+        &mut self,
+        address: SocketAddr,
+        options: super::UdpOptions,
+    ) -> Result<Direction, Refused<()>> {
+        let (storage, len) = SockAddrStorage::new(address);
+        let tag = Tag::new(None, Kind::Bind);
+        let id = self
+            .open(tag, 0, (), |()| socket_held(storage, len))
+            .map_err(|(reason, value)| Refused { reason, value })?;
+        match super::udp::bound_now((storage, len), options) {
             Ok((socket, (local, local_len))) => {
                 self.hold(id, |held| {
                     held.payload = Payload::Socket {

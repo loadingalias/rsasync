@@ -3399,7 +3399,17 @@ impl Driver {
             }
             return true;
         }
-        // macOS has no segmentation offload: a send with a segment size ends with no call.
+        self.submit_entry(id, kind, fd, path, place)
+    }
+
+    /// Submits the operation `id` of `kind` on the descriptor `fd` by `path`, at `place` in the
+    /// file table of the ring: its entry, or an entry for each datagram of a batch. A send with a
+    /// segment size ends with no call on macOS, which has no segmentation offload. Gives `false`,
+    /// and changes nothing, when the queue has no room. Each start of an operation of a resource
+    /// calls it, so it is always inline: its second caller, the plain path of a movable resource,
+    /// keeps the code of that start as it was.
+    #[inline(always)]
+    pub(super) fn submit_entry(&mut self, id: OpId, kind: Kind, fd: i32, path: Path, place: Option<u32>) -> bool {
         #[cfg(target_os = "macos")]
         if kind == Kind::SendTo {
             let mut segmented = false;
@@ -3422,8 +3432,8 @@ impl Driver {
         let slot_len = self.selected.as_ref().map_or(0, |selected| selected.len as usize);
         // SAFETY: the entry names the loan, the lease, the regions, the message, or the peer
         // address in the resources of `id`, which the home keeps until its terminal event, and the
-        // descriptor of `resource`, which stays open until its close, after each of its operations
-        // ends. The queue has room.
+        // descriptor of its resource, which stays open until its close, after each of its
+        // operations ends, or the descriptor that those resources hold. The queue has room.
         #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
         unsafe {
             self.push(id, |held| {
@@ -4244,7 +4254,7 @@ fn address(
 /// with system calls.
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "the call reads the address, which lives during the call")]
-fn bind_now(socket: Borrowed<'_>, address: &SockAddrStorage, len: u32, listen: bool) -> io::Result<()> {
+pub(super) fn bind_now(socket: Borrowed<'_>, address: &SockAddrStorage, len: u32, listen: bool) -> io::Result<()> {
     // SAFETY: `address` holds an address of `len` bytes during the call.
     if unsafe { sys::bind(socket.as_raw_fd(), ptr::from_ref(address).cast(), len) } < 0 {
         return Err(io::Error::last_os_error());

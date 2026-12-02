@@ -717,23 +717,8 @@ impl Driver {
         writer: &'a mut W,
         datagram: Datagram,
     ) -> Result<Operation<'a, (io::Result<usize>, Datagram)>, Refused<Datagram>> {
-        let held = |datagram| Held {
-            payload: Payload::SendTo {
-                message: Message::default(),
-                datagram,
-            },
-            ..Held::default()
-        };
-        let completion = self.begin(writer.as_mut().resource, Kind::SendTo, datagram, held)?;
-        Ok(Operation::new(completion, |result, held| {
-            let Payload::SendTo { datagram, .. } = core::mem::take(&mut held.payload) else {
-                return None;
-            };
-            let sent = super::tcp::count(result)
-                .map(|_| datagram.datagrams())
-                .map_err(|error| rsnetwork_udp::Refused::of_send(error, datagram.segment_size.is_some()));
-            Some((sent, datagram))
-        }))
+        let completion = self.begin(writer.as_mut().resource, Kind::SendTo, datagram, send_held)?;
+        Ok(Operation::new(completion, sent_datagram))
     }
 
     /// Sends the datagrams of `datagrams`, each with its own metadata, in one kernel entry: one
@@ -753,34 +738,15 @@ impl Driver {
         writer: &'a mut W,
         datagrams: Datagrams,
     ) -> Result<Operation<'a, (io::Result<usize>, Datagrams)>, Refused<Datagrams>> {
-        let entries = u32::try_from(datagrams.sendable().unwrap_or(0)).unwrap_or(u32::MAX);
-        let held = |datagrams| Held {
-            payload: Payload::Batch {
-                batch: Batch::Send(datagrams),
-                progress: Progress {
-                    remaining: entries,
-                    ..Progress::default()
-                },
-            },
-            ..Held::default()
-        };
-        let completion = self.begin_entries(writer.as_mut().resource, Kind::SendBatch, entries, datagrams, held)?;
-        Ok(Operation::new(completion, |result, held| {
-            let Payload::Batch {
-                batch: Batch::Send(datagrams),
-                ..
-            } = core::mem::take(&mut held.payload)
-            else {
-                return None;
-            };
-            // A batch that sent no datagram gives the error of its first one.
-            let segmented = datagrams
-                .datagrams()
-                .first()
-                .is_some_and(|datagram| datagram.segment_size.is_some());
-            let sent = super::tcp::count(result).map_err(|error| rsnetwork_udp::Refused::of_send(error, segmented));
-            Some((sent, datagrams))
-        }))
+        let entries = batch_entries(&datagrams);
+        let completion = self.begin_entries(
+            writer.as_mut().resource,
+            Kind::SendBatch,
+            entries,
+            datagrams,
+            |datagrams| batch_held(datagrams, entries),
+        )?;
+        Ok(Operation::new(completion, sent_batch))
     }
 
     /// Receives one datagram into the capacity of `buffer` after its initialized bytes. The future
@@ -795,21 +761,8 @@ impl Driver {
         reader: &'a mut R,
         buffer: Backing,
     ) -> Result<Operation<'a, (io::Result<Received>, Backing)>, Refused<Backing>> {
-        let held = |buffer| Held {
-            payload: Payload::Receive {
-                message: Message::default(),
-                received: None,
-            },
-            loan: Some(WriteLoan::new(buffer)),
-            ..Held::default()
-        };
-        let completion = self.begin(reader.as_mut().resource, Kind::RecvFrom, buffer, held)?;
-        Ok(Operation::new(completion, |result, held| {
-            let Payload::Receive { received: facts, .. } = held.payload else {
-                return None;
-            };
-            Some((received(result, facts), held.loan.take()?.into_inner()))
-        }))
+        let completion = self.begin(reader.as_mut().resource, Kind::RecvFrom, buffer, receive_held)?;
+        Ok(Operation::new(completion, received_datagram))
     }
 
     /// Receives one datagram into a buffer that the kernel selects from the buffers of
@@ -913,6 +866,100 @@ impl Driver {
         let completion: Completion = self.close_resource(resource, socket)?;
         Ok(Operation::new(completion, |_, held| held.closed))
     }
+}
+
+/// The resources of a send of `datagram`.
+pub(super) fn send_held(datagram: Datagram) -> Held {
+    Held {
+        payload: Payload::SendTo {
+            message: Message::default(),
+            datagram,
+        },
+        ..Held::default()
+    }
+}
+
+/// The entries of a batch send of `datagrams`: one for each datagram that the batch can send.
+pub(super) fn batch_entries(datagrams: &Datagrams) -> u32 {
+    u32::try_from(datagrams.sendable().unwrap_or(0)).unwrap_or(u32::MAX)
+}
+
+/// The resources of a batch send of `datagrams` in `entries` entries.
+pub(super) fn batch_held(datagrams: Datagrams, entries: u32) -> Held {
+    Held {
+        payload: Payload::Batch {
+            batch: Batch::Send(datagrams),
+            progress: Progress {
+                remaining: entries,
+                ..Progress::default()
+            },
+        },
+        ..Held::default()
+    }
+}
+
+/// The resources of a receive of one datagram into `buffer`.
+pub(super) fn receive_held(buffer: Backing) -> Held {
+    Held {
+        payload: Payload::Receive {
+            message: Message::default(),
+            received: None,
+        },
+        loan: Some(WriteLoan::new(buffer)),
+        ..Held::default()
+    }
+}
+
+/// The output of a send of one datagram: the number of datagrams that went, all of them or none,
+/// or the refusal of the send, and the datagram.
+pub(crate) fn sent_datagram(result: i32, held: &mut Held) -> Option<(io::Result<usize>, Datagram)> {
+    let Payload::SendTo { datagram, .. } = core::mem::take(&mut held.payload) else {
+        return None;
+    };
+    let sent = super::tcp::count(result)
+        .map(|_| datagram.datagrams())
+        .map_err(|error| rsnetwork_udp::Refused::of_send(error, datagram.segment_size.is_some()));
+    Some((sent, datagram))
+}
+
+/// The output of a batch send: the number of datagrams that went, from the first, and the batch.
+pub(crate) fn sent_batch(result: i32, held: &mut Held) -> Option<(io::Result<usize>, Datagrams)> {
+    let Payload::Batch {
+        batch: Batch::Send(datagrams),
+        ..
+    } = core::mem::take(&mut held.payload)
+    else {
+        return None;
+    };
+    // A batch that sent no datagram gives the error of its first one.
+    let segmented = datagrams
+        .datagrams()
+        .first()
+        .is_some_and(|datagram| datagram.segment_size.is_some());
+    let sent = super::tcp::count(result).map_err(|error| rsnetwork_udp::Refused::of_send(error, segmented));
+    Some((sent, datagrams))
+}
+
+/// The output of a receive of one datagram: its facts, and the buffer with its bytes.
+pub(crate) fn received_datagram(result: i32, held: &mut Held) -> Option<(io::Result<Received>, Backing)> {
+    let Payload::Receive { received: facts, .. } = held.payload else {
+        return None;
+    };
+    Some((received(result, facts), held.loan.take()?.into_inner()))
+}
+
+/// Makes a UDP socket with `options`, and binds it to the address of `storage` at once. Gives the
+/// socket and its local address.
+#[cfg(all(feature = "movable", unix))]
+pub(super) fn bound_now(
+    (storage, len): (SockAddrStorage, u32),
+    options: UdpOptions,
+) -> io::Result<(super::Handle, (SockAddrStorage, u32))> {
+    let socket = super::tcp::new_socket(storage.ss_family, rsnetwork_udp::sys::SOCK_DGRAM)?;
+    options.apply(super::borrow(&socket))?;
+    super::tcp::bind_now(super::borrow(&socket), &storage, len, false)?;
+    let local = super::tcp::local_address(super::borrow(&socket)).ok_or_else(io::Error::last_os_error)?;
+    Ok((socket, local))
 }
 
 /// The result of a datagram receive: its facts, or the error of the kernel.

@@ -173,12 +173,14 @@ pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
 pub(crate) use plain::{
     Direction, PlainFd, QueueHandle, Room, connection as plain_connection, ipc_peer as plain_ipc_peer,
     local_addr as plain_local_addr, made as plain_made, options as plain_options, peer_addr as plain_peer_addr,
-    set_options as set_plain_options, socket as plain_socket, unroomed,
+    set_options as set_plain_options, socket as plain_socket, udp_socket as plain_udp_socket, unroomed,
 };
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use process::{Exit, MovableChild, Owner, Signals, spawned_movable};
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
+#[cfg(all(feature = "movable", unix))]
+pub(crate) use udp::{received_datagram, sent_batch, sent_datagram};
 
 /// The limits of a driver, each of which bounds memory that the driver allocates when it starts,
 /// and the features that it requires.
