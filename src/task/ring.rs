@@ -314,13 +314,19 @@ impl Park for Drive<'_> {
 }
 
 /// Sends a message from `driver` to each home in the outbox of `local`. The next submit of the
-/// driver sends them.
+/// driver sends them. Each drive and each wait calls it, mostly with an empty outbox, so the look
+/// at the outbox is inline.
+#[inline(always)]
 fn flush(local: &Local, driver: &mut Driver) {
-    let mut outbox = local.outbox.borrow_mut();
-    if outbox.is_empty() {
-        return;
+    if !local.outbox.borrow().is_empty() {
+        send_outbox(local, driver);
     }
-    for home in outbox.drain(..) {
+}
+
+/// The work of [`flush`] for an outbox with a home.
+#[inline(never)]
+fn send_outbox(local: &Local, driver: &mut Driver) {
+    for home in local.outbox.borrow_mut().drain(..) {
         if let Err(home) = driver.message(home) {
             home.interrupt();
         }
@@ -359,44 +365,50 @@ impl Local {
         let Ok(mut slot) = self.driver.try_borrow_mut() else {
             return Err(value);
         };
+        // The start is one call of its own: inline, each instance kept a stack frame for a driver.
         if slot.is_none() {
-            let Some(super::owner::Lazy {
-                config,
-                blocking,
-                buffers,
-            }) = self.lazy.take()
-            else {
-                return Err(value);
-            };
-            let started = Driver::new(config).and_then(|mut driver| {
-                // The budget charges the pool, and a refusal fails the owner as its driver would.
-                if let Some((buffers, budget)) = buffers {
-                    let pool = buffers
-                        .pool(&budget)
-                        .map_err(|refused| driver::Error::System(io::Error::other(refused)))?;
-                    driver.provide(pool).map_err(driver::Error::System)?;
-                }
-                Ok(driver)
-            });
-            match started {
-                Ok(mut driver) => {
-                    if let Some(submitter) = blocking {
-                        driver.use_blocking(submitter);
-                    }
-                    self.shared().set_ring(driver.home());
-                    self.sends.set(true);
-                    self.switched.set(true);
-                    *slot = Some(driver);
-                }
-                Err(error) => {
-                    self.failure.set(Some(error));
-                    return Err(value);
-                }
-            }
+            self.start_driver(&mut slot);
         }
         match slot.as_mut() {
             Some(driver) => Ok(f(driver, value)),
             None => Err(value),
+        }
+    }
+
+    /// Makes the driver of the owner of `block_on` in `slot`, at its first use, and gives its home
+    /// the ring. A driver that does not start stores its failure, and `slot` stays empty.
+    #[cold]
+    #[inline(never)]
+    fn start_driver(&self, slot: &mut Option<Driver>) {
+        let Some(super::owner::Lazy {
+            config,
+            blocking,
+            buffers,
+        }) = self.lazy.take()
+        else {
+            return;
+        };
+        let started = Driver::new(config).and_then(|mut driver| {
+            // The budget charges the pool, and a refusal fails the owner as its driver would.
+            if let Some((buffers, budget)) = buffers {
+                let pool = buffers
+                    .pool(&budget)
+                    .map_err(|refused| driver::Error::System(io::Error::other(refused)))?;
+                driver.provide(pool).map_err(driver::Error::System)?;
+            }
+            Ok(driver)
+        });
+        match started {
+            Ok(mut driver) => {
+                if let Some(submitter) = blocking {
+                    driver.use_blocking(submitter);
+                }
+                self.shared().set_ring(driver.home());
+                self.sends.set(true);
+                self.switched.set(true);
+                *slot = Some(driver);
+            }
+            Err(error) => self.failure.set(Some(error)),
         }
     }
 }

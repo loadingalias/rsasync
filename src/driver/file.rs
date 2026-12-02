@@ -1750,11 +1750,18 @@ impl Driver {
     }
 
     /// Polls the job of each operation that runs on the blocking service, and gives the result
-    /// of each job that ended to its operation as its terminal event.
+    /// of each job that ended to its operation as its terminal event. Each turn calls it, so the
+    /// look at the list is inline.
+    #[inline(always)]
     pub(super) fn poll_jobs(&mut self) {
-        if self.jobs.is_empty() {
-            return;
+        if !self.jobs.is_empty() {
+            self.poll_each_job();
         }
+    }
+
+    /// The work of [`poll_jobs`](Self::poll_jobs) for a list with a job.
+    #[inline(never)]
+    fn poll_each_job(&mut self) {
         let waker = self.waker.clone();
         let cx = Context::from_waker(&waker);
         let mut index = 0;

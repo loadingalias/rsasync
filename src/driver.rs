@@ -3008,19 +3008,12 @@ impl Driver {
 
     /// Applies the requests that other threads posted, and the closes that drops of local resources
     /// recorded.
+    #[inline(always)]
     fn take_requests(&mut self) {
         // A post that a wake announces happens before the turn that the wake starts, so this load
         // sees it. Another post waits for the next take.
         if !self.shared.requests.is_empty() {
-            let mut taken = mem::take(&mut self.taken);
-            self.table.take_requests(|request| taken.push(request));
-            for request in taken.drain(..) {
-                match request {
-                    Taken::Cancel(id) => self.cancel(id),
-                    Taken::Abandoned(id, ended) => self.claimed(id, ended),
-                }
-            }
-            self.taken = taken;
+            self.apply_requests();
         }
         #[cfg(all(feature = "local", unix))]
         self.take_closes();
@@ -3028,6 +3021,20 @@ impl Driver {
             self.recancel();
         }
         self.attend();
+    }
+
+    /// Applies the requests that other threads posted.
+    #[inline(never)]
+    fn apply_requests(&mut self) {
+        let mut taken = mem::take(&mut self.taken);
+        self.table.take_requests(|request| taken.push(request));
+        for request in taken.drain(..) {
+            match request {
+                Taken::Cancel(id) => self.cancel(id),
+                Taken::Abandoned(id, ended) => self.claimed(id, ended),
+            }
+        }
+        self.taken = taken;
     }
 
     /// The consumer of `id` ended its interest after the operation ended. If it took the result,
@@ -3184,7 +3191,21 @@ impl Driver {
     /// Gives up to `limit` ready completions to their operations. Gives their number. Under
     /// [`Delivery::Controlled`], they are the completions of earlier turns that no hold keeps, and
     /// the completions that the backend posted wait for the next turn.
+    #[inline(always)]
     fn harvest(&mut self, limit: u32) -> u32 {
+        // About half of the turns of an owner come before a wait, and they find no completion, so
+        // they pay no setup of the harvest.
+        if self.control.is_none() && !self.queue.ready() {
+            #[cfg(unix)]
+            self.poll_again();
+            return 0;
+        }
+        self.harvest_ready(limit)
+    }
+
+    /// The work of [`harvest`](Self::harvest) when a completion is ready, or under control.
+    #[inline(never)]
+    fn harvest_ready(&mut self, limit: u32) -> u32 {
         let mut completed = 0;
         let mut source = match &mut self.control {
             None => {

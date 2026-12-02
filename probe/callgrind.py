@@ -5,7 +5,8 @@ The batching of a run changes the turns of the driver for each request, and each
 instructions, so two runs of one tree can differ by more than a change does. To compare two trees,
 run each at three rates, for example 1,000, 2,500, and 5,000 requests each second, and give the three
 result directories of one tree to `--fit`: it fits the instructions of a request to its turns, and
-gives the instructions of a request at the turns that you name.
+gives the instructions of a request at the turns that you name. It fits each function the same way,
+and lists the functions by their instructions for each turn, with their instructions for each request.
 
 A run with `DUMP_INSTR=yes` also gives the code lines of 64 bytes and the code pages of 4 KiB that a
 request runs: an instruction counts when it runs at least 0.05 times for each request.
@@ -131,19 +132,30 @@ def report(out, rows, kind):
                 print(f'{each:9.2f}  ' + re.sub(r'::<.*', '', name)[:90])
         if rows:
             print(f'{atomics:9.2f}  all atomic helpers')
-    return per[0], turns
+    return per[0], turns, {name: values[0] for values, name in table}
+
+
+def fit(turns, costs):
+    """The least-squares line of `costs` over `turns`: the cost with no turn, and the cost of each turn."""
+    mean_turns, mean_cost = statistics.fmean(turns), statistics.fmean(costs)
+    slope = sum((t - mean_turns) * (c - mean_cost) for t, c in zip(turns, costs)) / sum(
+        (t - mean_turns) ** 2 for t in turns
+    )
+    return mean_cost - slope * mean_turns, slope
 
 
 if sys.argv[1] == '--fit':
     at = float(sys.argv[2])
     points = [report(pathlib.Path(directory), 0, 'self') for directory in sys.argv[3:]]
-    turns, costs = [point[1] for point in points], [point[0] for point in points]
-    mean_turns, mean_cost = statistics.fmean(turns), statistics.fmean(costs)
-    slope = sum((t - mean_turns) * (c - mean_cost) for t, c in zip(turns, costs)) / sum(
-        (t - mean_turns) ** 2 for t in turns
-    )
-    print(f'fit: {mean_cost - slope * mean_turns:.1f} + {slope:.1f} for each turn; '
-          f'at {at} turns, {mean_cost + slope * (at - mean_turns):.1f} instructions for each request')
+    turns = [point[1] for point in points]
+    fixed, slope = fit(turns, [point[0] for point in points])
+    print(f'fit: {fixed:.1f} + {slope:.1f} for each turn; '
+          f'at {at} turns, {fixed + slope * at:.1f} instructions for each request')
+    names = set().union(*(point[2] for point in points))
+    lines = [(*fit(turns, [point[2].get(name, 0.0) for point in points]), name) for name in names]
+    print('   request      turn  function (self)')
+    for fixed, slope, name in sorted(lines, key=lambda line: -line[1])[:40]:
+        print(f'{fixed:10.1f}{slope:10.1f}  ' + re.sub(r'::<.*', '', name)[:90])
 else:
     report(pathlib.Path(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 40,
            'inclusive' if len(sys.argv) > 3 else 'self')

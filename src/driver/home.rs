@@ -313,13 +313,18 @@ impl Driver {
 
     /// Starts each close that a drop recorded ([`Cleanup::post`]), and applies each mark of a future
     /// of a record ([`Cleanup::post_mark`]).
+    #[inline(always)]
     pub(super) fn take_closes(&mut self) {
         // A load first: a turn with no record changes no shared line.
-        if !self.shared.closes.posted.load(Ordering::Relaxed)
-            || !self.shared.closes.posted.swap(false, Ordering::Acquire)
+        if self.shared.closes.posted.load(Ordering::Relaxed) && self.shared.closes.posted.swap(false, Ordering::Acquire)
         {
-            return;
+            self.apply_closes();
         }
+    }
+
+    /// The work of [`take_closes`](Self::take_closes) after a record.
+    #[inline(never)]
+    fn apply_closes(&mut self) {
         for index in 0..self.resources.slots.len() {
             let word = self
                 .shared
@@ -370,12 +375,14 @@ impl Driver {
     /// Gives each local task that the completions of home operations woke since the last call to
     /// `wake`. Gives whether it gave one.
     pub(crate) fn take_woken(&mut self, mut wake: impl FnMut(LocalTask)) -> bool {
-        let mut woke = false;
+        // The turn before a wait wakes no task, and an empty list makes no drain.
+        if self.consumers.woken.is_empty() {
+            return false;
+        }
         for task in self.consumers.take() {
-            woke = true;
             wake(task);
         }
-        woke
+        true
     }
 
     /// Sends a wake message from this ring to `home`: the next submit sends it, and its completion

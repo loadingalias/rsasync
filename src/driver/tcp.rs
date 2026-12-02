@@ -3243,7 +3243,7 @@ impl Driver {
             owned.directions.sending = Sending {
                 lease: Some(lease),
                 interest: true,
-                all: kind == Kind::SendAll,
+                all: matches!(kind, Kind::SendAll),
                 ..Sending::default()
             };
         }
@@ -3704,8 +3704,18 @@ impl Driver {
     }
 
     /// Starts each operation that waits for an operation that ended, and ends each close whose
-    /// resource has no running operation.
+    /// resource has no running operation. A turn calls it three times, mostly with no resource,
+    /// so the look at the list is inline.
+    #[inline(always)]
     pub(super) fn attend(&mut self) {
+        if !self.pending.is_empty() {
+            self.attend_pending();
+        }
+    }
+
+    /// The work of [`attend`](Self::attend) for a list with a resource.
+    #[inline(never)]
+    fn attend_pending(&mut self) {
         while let Some(resource) = self.pending.pop() {
             let Some(owned) = self.resources.get(resource) else {
                 continue;
