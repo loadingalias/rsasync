@@ -37,6 +37,7 @@
 use alloc::boxed::Box;
 use core::mem::{self, MaybeUninit};
 use core::net::SocketAddr;
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Poll, ready};
 use std::io;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
@@ -52,6 +53,7 @@ use crate::completion::Gone;
 use crate::sync::Arc;
 use crate::table::OpId;
 use crate::uring::Sqe;
+use crate::wait::Waiter;
 
 /// A socket or a pipe end that no driver owns. Its resource and each of its operations hold it,
 /// so it closes after the resource dropped and each operation ended. It is not the `Arc` of the
@@ -61,20 +63,79 @@ pub(crate) type PlainFd = alloc::sync::Arc<Descriptor>;
 
 /// The descriptor of a movable resource, with the charge of its memory to the budget of the owner
 /// that made it, which ends when the last holder drops.
-#[derive(Debug)]
 pub(crate) struct Descriptor {
     fd: OwnedFd,
-    /// A socket or a pipe end: it picks the calls of the operations (`tcp::Path`).
+    /// A socket, a pipe end, or a file: it picks the calls of the operations (`tcp::Path`).
     medium: Medium,
+    /// The operations of a file that run, on each home, from their start to their terminal event.
+    /// Operations of a file run at one time, so no direction orders them.
+    operations: AtomicU32,
+    /// The close of a file, which waits until no operation of the file runs.
+    closer: Waiter,
+    /// The gate that each job of a file takes on macOS: exclusive for an operation that runs alone
+    /// on its file, and shared for each other one.
+    #[cfg(target_os = "macos")]
+    gate: std::sync::RwLock<()>,
     /// The lock of an IPC listener, which keeps the path of the listener while the socket lives.
     _lock: Option<OwnedFd>,
     _charge: Permit,
+}
+
+impl core::fmt::Debug for Descriptor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Descriptor")
+            .field("fd", &self.fd)
+            .field("medium", &self.medium)
+            .field("operations", &self.operations)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Descriptor {
     /// The number of the descriptor.
     pub(crate) fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
+    }
+
+    /// A duplicate of the descriptor, for a job of the blocking service, which owns it.
+    pub(crate) fn duplicate(&self) -> io::Result<OwnedFd> {
+        self.fd.try_clone()
+    }
+
+    /// Counts an operation of the file that starts. Its terminal event uncounts it
+    /// ([`file_ended`]).
+    pub(crate) fn start_operation(&self) {
+        // Ordering: `Relaxed`: the task that starts the operation starts the close later, and the
+        // runtime orders the two.
+        self.operations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Uncounts an operation of the file that reached its terminal event, and wakes the close of
+    /// the file after the last one.
+    fn end_operation(&self) {
+        // Ordering: `AcqRel` orders the end of each operation before the close that reads 0.
+        if self.operations.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.closer.wake();
+        }
+    }
+
+    /// Whether no operation of the file runs. Else the waker of `cx` is the waker of the close.
+    fn poll_idle(&self, cx: &Context<'_>) -> Poll<()> {
+        self.closer
+            .poll_wait(cx, || (self.operations.load(Ordering::Acquire) == 0).then_some(()))
+    }
+
+    /// Runs `f` under the gate of the file: exclusive when the operation runs `alone` on its
+    /// file, and else shared. The job of the blocking service waits for the gate.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn gated<T>(&self, alone: bool, f: impl FnOnce() -> T) -> T {
+        if alone {
+            let _alone = self.gate.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            f()
+        } else {
+            let _shared = self.gate.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            f()
+        }
     }
 }
 
@@ -112,6 +173,10 @@ impl Room {
         let descriptor = Descriptor {
             fd,
             medium,
+            operations: AtomicU32::new(0),
+            closer: Waiter::new(),
+            #[cfg(target_os = "macos")]
+            gate: std::sync::RwLock::new(()),
             _lock: lock,
             _charge: self.charge,
         };
@@ -182,6 +247,27 @@ pub(crate) struct Plain {
     fd: PlainFd,
     /// The state of the direction, and the earlier operations that the operation waits for.
     chain: Option<Box<Chain>>,
+}
+
+impl Plain {
+    /// What an operation of the movable file `fd` keeps: the file counts the operation until its
+    /// terminal event ([`file_ended`]).
+    pub(super) fn file(fd: &PlainFd) -> Self {
+        Self {
+            fd: PlainFd::clone(fd),
+            chain: None,
+        }
+    }
+}
+
+/// The terminal event of an operation of a movable file: the operation drops its hold of the
+/// descriptor, and the file counts it no more, so the close of the file can end. A future that
+/// was forgotten keeps its result, and still stops no close. An operation of the driver holds
+/// nothing here, and a second call finds nothing.
+pub(super) fn file_ended(held: &mut Held) {
+    if let Some(plain) = held.plain.take() {
+        plain.fd.end_operation();
+    }
 }
 
 /// The operation of a direction whose result no consumer took.
@@ -531,6 +617,39 @@ pub(super) fn drained(held: &mut Held, result: i32) -> bool {
         waker.wake();
     }
     again
+}
+
+/// An operation of a movable file or directory, or on a path, which no direction orders: its
+/// future owns it. A drop of the future ends the interest, and asks for a cancel when the
+/// operation asks for one at a drop, as for the driver: a read, or an open that changes nothing.
+#[derive(Debug)]
+pub(crate) struct Single(Completion);
+
+impl Single {
+    /// The identity of the operation.
+    pub(crate) fn id(&self) -> super::OperationId {
+        self.0.id()
+    }
+
+    /// Asks the home of the operation to cancel it.
+    pub(crate) fn cancel(&self) {
+        self.0.cancel();
+    }
+
+    /// Polls the operation: makes its output with `output` from its result and its resources.
+    pub(crate) fn poll<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: fn(i32, &mut Held) -> Option<T>,
+    ) -> Poll<Result<Option<T>, Gone>> {
+        self.0.poll_with(cx, |result, held, _| output(result, held))
+    }
+}
+
+impl From<Completion> for Single {
+    fn from(completion: Completion) -> Self {
+        Self(completion)
+    }
 }
 
 /// The parts of a movable stream that its close takes: its socket, its two directions, and its send
@@ -884,6 +1003,16 @@ pub(crate) fn made(result: i32, held: &mut Held) -> Option<io::Result<PlainFd>> 
     }))
 }
 
+/// The output of the open of a movable file or directory: its descriptor, which no driver owns,
+/// and the alignment of its direct I/O. Its memory comes from the budget of the owner of this
+/// thread, and a refusal closes the descriptor with the error of [`unroomed`].
+pub(crate) fn opened_file(result: i32, held: &mut Held) -> Option<io::Result<(PlainFd, Option<super::Alignment>)>> {
+    Some(super::file::movable_opened(result, held).and_then(|(fd, alignment)| {
+        let room = Room::new().map_err(unroomed)?;
+        Ok((room.fill(fd, Medium::File, None), alignment))
+    }))
+}
+
 /// What the home does next with an operation on a plain descriptor.
 enum Step {
     /// An earlier operation of its direction still runs.
@@ -900,6 +1029,10 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
     let Some(plain) = &mut held.plain else {
         return Step::End(-ECANCELED);
     };
+    // A movable file closes when each of its operations ended, at each home.
+    if kind == Kind::Close && plain.fd.medium == Medium::File && plain.fd.poll_idle(cx).is_pending() {
+        return Step::Wait;
+    }
     let (fd, medium) = (plain.fd.as_raw_fd(), plain.fd.medium);
     let mut chain = plain.chain.take();
     if let Some(waiting) = &mut chain
@@ -1092,6 +1225,16 @@ impl Driver {
             .resources(completion.op())
             .map_or(Kind::Other, |tag| tag.kind);
         Ok(Direction::of(completion, kind))
+    }
+
+    /// Starts the close of the movable file or directory `fd`, with this driver as its home. The
+    /// close ends when no operation of the file runs, at each home, and closes the descriptor
+    /// when the last operation dropped it.
+    pub(crate) fn close_plain_file(&mut self, fd: PlainFd) -> Result<Completion, Refused<PlainFd>> {
+        self.begin_plain(Kind::Close, 0, fd, |fd| Held {
+            plain: Some(Plain { fd, chain: None }),
+            ..Held::default()
+        })
     }
 
     /// Records an operation of `kind` whose system calls `make` ends at once, and ends it with the

@@ -18,11 +18,13 @@ use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use super::{Child, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket};
+use super::{
+    Child, Directory, File, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket,
+};
 use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::driver::{
-    Backend, ChildOptions, Close, Config, Datagram, Datagrams, ECANCELED, End, Escalation, Reason, Regions, SendCount,
-    SendLimits, Signal, SignalChildError, Stale, TcpOptions, Tree, UdpOptions,
+    Backend, ChildOptions, Close, Config, Datagram, Datagrams, ECANCELED, End, Escalation, Length, OpenOptions, Reason,
+    Regions, SendCount, SendLimits, Signal, SignalChildError, Stale, SyncMode, TcpOptions, Tree, UdpOptions, WriteMode,
 };
 use crate::runtime::Runtime;
 use crate::sync::Arc;
@@ -1066,6 +1068,160 @@ fn a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker(ba
     );
 }
 
+/// A directory beside the test binary, on the file system of the build, which the test removes.
+fn scratch(name: &str, backend: Backend) -> std::path::PathBuf {
+    let mut path = std::env::current_exe().unwrap();
+    path.pop();
+    path.push(alloc::format!(
+        "rsasync-movable-{name}-{}-{backend:?}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&path));
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+/// Gives the output of `future`, which must end within 10 s, also while another worker is blocked.
+async fn within<F: Future + Unpin>(mut future: F) -> F::Output {
+    let start = Instant::now();
+    loop {
+        if let Poll::Ready(output) = poll_once(&mut future).await {
+            return output;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the operation did not end at the driver of this worker"
+        );
+        next_wake_soon().await;
+    }
+}
+
+/// R412: each call of a movable file and directory runs while its task moves, with the outcome of
+/// the local types. A write starts at the worker of the open and ends on the other worker. The
+/// home test: while the worker of the open stays blocked, a write and a read of the file on the
+/// other worker end, because each operation runs at the driver of the worker that starts it. A
+/// file whose operations need the driver of its open fails it.
+fn a_movable_file_runs_each_call_while_its_task_moves(backend: Backend) {
+    let runtime = runtime(backend);
+    let directory = scratch("file", backend);
+    let path = directory.join("data");
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let options = OpenOptions::new().read(true).write(true).create(true);
+            let file = File::open(&path, options).unwrap().await.unwrap().unwrap();
+            let home = thread::current().id();
+            let mut write = file
+                .write_at(Lease::from(b"hello world".to_vec()), 0, WriteMode::Plain)
+                .unwrap();
+            let blocked = leave().await;
+            assert!(poll_once(&mut write).await.is_pending());
+            let moved = Lease::from(b"moved".to_vec());
+            let (written, _) = within(file.write_at(moved, 100, WriteMode::Plain).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(written.unwrap(), 5);
+            let (read, bytes) = within(file.read_at(buffer(5), 100).unwrap()).await.unwrap();
+            assert_eq!((read.unwrap(), bytes.bytes()), (5, &b"moved"[..]));
+            drop(blocked);
+            let (output, _) = elsewhere(home, write).await;
+            assert_eq!(output.unwrap().0.unwrap(), 11);
+
+            let (read, bytes) = file.read_exact_at(buffer(5), 0).unwrap().await.unwrap();
+            assert_eq!((read.is_ok(), bytes.bytes()), (true, &b"hello"[..]));
+            let mut buffers = crate::driver::Buffers::with_capacity(2);
+            buffers.push(buffer(5));
+            buffers.push(buffer(6));
+            let (read, buffers) = file.read_vectored_at(buffers, 0).unwrap().await.unwrap();
+            assert_eq!(read.unwrap(), 11);
+            let buffers = buffers.into_buffers();
+            assert_eq!(
+                (buffers[0].bytes(), buffers[1].bytes()),
+                (&b"hello"[..], &b" world"[..])
+            );
+            let mut regions = Regions::with_capacity(2);
+            regions.push(Lease::from(b"ab".to_vec()));
+            regions.push(Lease::from(b"cd".to_vec()));
+            let (written, _) = file
+                .write_vectored_at(regions, 200, WriteMode::Plain)
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(written.unwrap(), 4);
+            assert_eq!(file.len().unwrap().await.unwrap().unwrap(), 204);
+            file.set_len(300).unwrap().await.unwrap().unwrap();
+            file.allocate(0, 4096, Length::Keep).unwrap().await.unwrap().unwrap();
+            file.allocate(300, 4096, Length::Extend)
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(file.len().unwrap().await.unwrap().unwrap(), 4396);
+            file.punch_hole(0, 4096).unwrap().await.unwrap().unwrap();
+            file.sync(SyncMode::Data).unwrap().await.unwrap().unwrap();
+            file.close().unwrap().await.unwrap();
+
+            let renamed = path.with_file_name("renamed");
+            super::rename(&path, &renamed).unwrap().await.unwrap().unwrap();
+            let parent = Directory::open(renamed.parent().unwrap())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            parent.sync().unwrap().await.unwrap().unwrap();
+            parent.close().unwrap().await.unwrap();
+            super::unlink(&renamed).unwrap().await.unwrap().unwrap();
+            assert!(!renamed.exists(), "the unlink left the name");
+        })
+        .unwrap();
+    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// The close of a movable file on the other worker waits for a write whose future dropped at the
+/// worker of the open, and that worker is blocked, so the close waits until it runs again. A write
+/// whose future the task forgot does not stop the close: its terminal event ends its count. After
+/// the close, the file holds each byte of both writes.
+#[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
+fn the_close_of_a_movable_file_waits_for_the_operations_of_each_home(backend: Backend) {
+    const LEN: usize = 1 << 20;
+    let runtime = runtime(backend);
+    let directory = scratch("close", backend);
+    let path = directory.join("data");
+    let task_path = path.clone();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let options = OpenOptions::new().write(true).create(true);
+            let file = File::open(&task_path, options).unwrap().await.unwrap().unwrap();
+            drop(
+                file.write_at(Lease::from(alloc::vec![7; LEN]), 0, WriteMode::Plain)
+                    .unwrap(),
+            );
+            let blocked = leave().await;
+            let forgotten = Lease::from(alloc::vec![8; LEN]);
+            mem::forget(file.write_at(forgotten, LEN as u64, WriteMode::Plain).unwrap());
+            let mut close = file.close().unwrap();
+            assert!(
+                poll_once(&mut close).await.is_pending(),
+                "the close ended before the write of the blocked worker"
+            );
+            drop(blocked);
+            within(close).await.unwrap();
+        })
+        .unwrap();
+    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), 2 * LEN);
+    assert!(
+        bytes[..LEN].iter().all(|&byte| byte == 7) && bytes[LEN..].iter().all(|&byte| byte == 8),
+        "the close came before the end of a write"
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 // `kill` of the C library, and `syscall` on Linux, for `pidfd_open`.
 #[expect(unsafe_code, reason = "the C library gives these functions")]
 unsafe extern "C" {
@@ -1453,4 +1609,6 @@ backends! {
     a_movable_task_adopts_children_and_closes_one_by_its_end_policy,
     a_movable_udp_socket_runs_each_call_while_its_task_moves,
     a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker,
+    a_movable_file_runs_each_call_while_its_task_moves,
+    the_close_of_a_movable_file_waits_for_the_operations_of_each_home,
 }

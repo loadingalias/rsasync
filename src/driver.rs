@@ -170,17 +170,33 @@ pub(crate) use completion::Completion;
 pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
 // The operations of the movable I/O types, and their outputs.
 #[cfg(all(feature = "movable", unix))]
-pub(crate) use plain::{
-    Direction, PlainFd, QueueHandle, Room, connection as plain_connection, ipc_peer as plain_ipc_peer,
-    local_addr as plain_local_addr, made as plain_made, options as plain_options, peer_addr as plain_peer_addr,
-    set_options as set_plain_options, socket as plain_socket, udp_socket as plain_udp_socket, unroomed,
+pub(crate) use file::{
+    Target, finished, length_of, read as file_read, read_exact as file_read_exact, read_vectored as file_read_vectored,
+    written as file_written, written_regions as file_written_regions,
 };
 #[cfg(all(feature = "movable", unix))]
-pub(crate) use process::{Exit, MovableChild, Owner, Signals, spawned_movable};
+pub(crate) use plain::{
+    Direction, PlainFd, QueueHandle, Room, Single, connection as plain_connection, ipc_peer as plain_ipc_peer,
+    local_addr as plain_local_addr, made as plain_made, opened_file as plain_opened_file, options as plain_options,
+    peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
+    udp_socket as plain_udp_socket, unroomed,
+};
+#[cfg(all(feature = "movable", unix))]
+pub(crate) use process::{Exit, MovableChild, Signals, spawned_movable};
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use udp::{received_datagram, sent_batch, sent_datagram};
+
+/// The owner of what an operation makes: the caller of the driver or a local type, whose resources
+/// the driver owns, or a movable type, which owns its descriptor, such as a file or a child.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owner {
+    #[default]
+    Driver,
+    #[cfg(all(feature = "movable", unix))]
+    Movable,
+}
 
 /// The limits of a driver, each of which bounds memory that the driver allocates when it starts,
 /// and the features that it requires.
@@ -2957,6 +2973,15 @@ impl Driver {
             Outcome::Abandoned(Done { resources, .. }) => Some(*resources),
             _ => None,
         } {
+            // An operation of a movable file ends its count here, as in a harvest (`file::finish`).
+            #[cfg(all(feature = "movable", unix))]
+            if matches!(tag.kind, Kind::File(_)) {
+                slot.update(id, |held| {
+                    if let Some(held) = held {
+                        plain::file_ended(held);
+                    }
+                });
+            }
             file::ended(&mut self.resources, &mut self.pending, tag);
         }
         match outcome {

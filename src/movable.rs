@@ -1,6 +1,6 @@
-//! The I/O types of a movable task: TCP resources, UDP sockets, IPC streams, pipe ends, and child
-//! processes that are `Send`, so that a task keeps them on each worker that polls it, and
-//! [`signal`] streams.
+//! The I/O types of a movable task: TCP resources, UDP sockets, IPC streams, pipe ends, files and
+//! directories, and child processes that are `Send`, so that a task keeps them on each worker that
+//! polls it, and [`signal`] streams.
 //!
 //! A call of this module submits its operation to the driver of the owner of the thread that makes
 //! the call: a worker of a [`Runtime`](crate::runtime::Runtime), or the owner of
@@ -83,12 +83,14 @@ use std::process::Command;
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
     self, Accepted, ChildOptions, Closed, Direction, Ended, Held, MovableChild, Peer, PlainFd, QueueHandle, Refused,
-    Regions, Room, SendLimits, Signal, SignalChildError, Stale, TcpOptions, Wait,
+    Regions, Room, SendLimits, Signal, SignalChildError, Single, Stale, TcpOptions, Wait,
 };
 use crate::local::{rewrap, submit_any};
 
+pub mod file;
 pub mod udp;
 
+pub use file::{Directory, File, rename, unlink};
 pub use udp::UdpSocket;
 
 /// A listening TCP socket that moves with its task.
@@ -1154,11 +1156,13 @@ fn accepted(queue: Option<&QueueHandle>) -> io::Result<Accepted> {
         .ok_or_else(|| io::ErrorKind::Unsupported.into())
 }
 
-/// The place of the operation of a future: the direction that the future borrows, or its own
-/// place when the operation has no resource yet.
+/// The place of the operation of a future: the direction that the future borrows, its own place
+/// when the operation has no resource yet, or for an operation of a file, which no direction
+/// orders, the operation itself.
 enum Place<'a> {
     Borrowed(&'a mut Direction),
     Owned(Direction),
+    Single(Single),
 }
 
 /// The future of one operation of a movable resource. It is `Send`, and it gives the result on the
@@ -1190,12 +1194,29 @@ impl<'a, T> Operation<'a, T> {
         }
     }
 
+    /// The operation of a file or of a path, which the future owns.
+    const fn single(single: Single, output: fn(i32, &mut Held) -> Option<T>) -> Self {
+        Self {
+            place: Place::Single(single),
+            output,
+            done: false,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
     /// The identity of the operation that the future waits for, or `None` after the future gave
     /// its output. A selected receive that takes over the receive of a dropped future has the
     /// identity of that receive.
     #[must_use]
     pub fn id(&self) -> Option<driver::OperationId> {
-        if self.done { None } else { self.direction().id() }
+        if self.done {
+            return None;
+        }
+        match &self.place {
+            Place::Borrowed(direction) => direction.id(),
+            Place::Owned(direction) => direction.id(),
+            Place::Single(single) => Some(single.id()),
+        }
     }
 
     /// Asks the home of the operation to cancel it. The future keeps its interest: it later gives
@@ -1203,14 +1224,11 @@ impl<'a, T> Operation<'a, T> {
     pub fn cancel(&self) {
         if !self.done {
             self.cancelled.store(true, Ordering::Relaxed);
-            self.direction().cancel();
-        }
-    }
-
-    const fn direction(&self) -> &Direction {
-        match &self.place {
-            Place::Borrowed(direction) => direction,
-            Place::Owned(direction) => direction,
+            match &self.place {
+                Place::Borrowed(direction) => direction.cancel(),
+                Place::Owned(direction) => direction.cancel(),
+                Place::Single(single) => single.cancel(),
+            }
         }
     }
 }
@@ -1238,11 +1256,11 @@ impl<T> Future for Operation<'_, T> {
             panic!("an `Operation` was polled after it gave `Ready`");
         }
         let output = self.output;
-        let direction = match &mut self.place {
-            Place::Borrowed(direction) => &mut **direction,
-            Place::Owned(direction) => direction,
-        };
-        let taken = ready!(direction.poll(cx, output));
+        let taken = ready!(match &mut self.place {
+            Place::Borrowed(direction) => direction.poll(cx, output),
+            Place::Owned(direction) => direction.poll(cx, output),
+            Place::Single(single) => single.poll(cx, output),
+        });
         self.done = true;
         Poll::Ready(taken.ok().flatten().ok_or(Ended))
     }
@@ -1250,13 +1268,15 @@ impl<T> Future for Operation<'_, T> {
 
 impl<T> Drop for Operation<'_, T> {
     /// The direction keeps the operation. A selected receive with no cancel runs on for the next
-    /// selected receive. Each other receive, an accept, or a connect gets a cancel.
+    /// selected receive. Each other receive, an accept, or a connect gets a cancel. The operation
+    /// of a file ends its interest as an operation of the driver does.
     fn drop(&mut self) {
         if !self.done {
             let cancelled = *self.cancelled.get_mut();
             match &mut self.place {
                 Place::Borrowed(direction) => direction.forgo(cancelled),
                 Place::Owned(direction) => direction.forgo(cancelled),
+                Place::Single(_) => {}
             }
         }
     }
@@ -1264,9 +1284,13 @@ impl<T> Drop for Operation<'_, T> {
 
 impl<T> fmt::Debug for Operation<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Operation")
-            .field("direction", self.direction())
-            .finish_non_exhaustive()
+        let mut debug = f.debug_struct("Operation");
+        match &self.place {
+            Place::Borrowed(direction) => debug.field("direction", direction),
+            Place::Owned(direction) => debug.field("direction", direction),
+            Place::Single(single) => debug.field("operation", single),
+        };
+        debug.finish_non_exhaustive()
     }
 }
 

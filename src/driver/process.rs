@@ -40,7 +40,7 @@ pub(super) use sys::SigInfo;
 
 use super::tcp::{ReadHalf, WriteHalf};
 use super::{
-    Call, Completion, Driver, DriverId, ECANCELED, Ended, Held, Kind, Medium, Operation, Payload, PipeReader,
+    Call, Completion, Driver, DriverId, ECANCELED, Ended, Held, Kind, Medium, Operation, Owner, Payload, PipeReader,
     PipeWriter, Reason, Refused, Route, Signal, Tag,
 };
 use crate::blocking::{Failed, Job};
@@ -1105,19 +1105,9 @@ impl Streams for OwnedFd {
     }
 }
 
-/// The owner of a child: the caller of the driver or a local type, or a movable type.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Owner {
-    /// The pipe ends become resources of the driver, and only the home signals the child.
-    #[default]
-    Driver,
-    /// The pipe ends stay with the child, which signals from any thread ([`Signals`]).
-    #[cfg(feature = "movable")]
-    Movable,
-}
-
 impl Owner {
-    /// The resource slots that `streams` pipe ends of a child of this owner take.
+    /// The resource slots that `streams` pipe ends of a child of this owner take. The pipe ends of
+    /// a movable child stay with the child, which also signals it from any thread ([`Signals`]).
     const fn streams(self, streams: u32) -> u32 {
         match self {
             Self::Driver => streams,

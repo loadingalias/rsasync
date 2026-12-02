@@ -364,3 +364,33 @@ operation of the file ends.
 
 On an epoll worker, each file call runs on the [blocking service of the
 runtime](runtime.md#the-blocking-service).
+
+## Use files from a movable task
+
+A movable task uses `rsasync::movable::File` and `rsasync::movable::Directory`, with
+`rsasync::movable::rename` and `rsasync::movable::unlink` for names. The types are `Send`, so a file
+moves with its task to each worker that polls it. The calls have the names, the meaning, and the
+outputs of the local calls in [Use files from a task](#use-files-from-a-task).
+
+A movable file owns its descriptor and takes no resource slot of a driver. Its memory is charged to
+the budget of the runtime, and with no room in the budget, the open gives `OutOfMemory`. Each
+operation runs at the driver of the worker that starts it, which is its home until its end:
+
+- When another worker takes the task, an operation stays at its home, and its future gives the
+  result on the new worker. The next operation starts at the driver of the new worker, also while
+  the worker of the earlier operations runs a task that does not yield.
+- Several operations of one file run at one time, at one home or at several, each at its own
+  offset.
+- A drop of the future of a read asks for a cancel. A dropped write runs to its end, as on the
+  driver.
+- `close()` ends after each operation of the file ended, at each home, also each one whose future
+  dropped. A forgotten future does not stop the close: the count of an operation ends at its
+  terminal event. A drop of the file closes the descriptor after the same operations, with no
+  future.
+- On macOS, an allocation that extends the length runs alone on its file. While it runs, no other
+  operation of the file runs, at any home: each job of the file takes a gate of the file, shared,
+  and that allocation takes it alone. The job waits for the gate on its thread of the
+  [blocking service](runtime.md#the-blocking-service).
+
+On epoll and kqueue, each file call runs on the blocking service of the runtime, as for a local
+file.
