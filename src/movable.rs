@@ -1,5 +1,6 @@
-//! The I/O types of a movable task: TCP resources, IPC streams, and pipe ends that are `Send`, so
-//! that a task keeps them on each worker that polls it, and [`signal`] streams.
+//! The I/O types of a movable task: TCP resources, IPC streams, pipe ends, and child processes
+//! that are `Send`, so that a task keeps them on each worker that polls it, and [`signal`]
+//! streams.
 //!
 //! A call of this module submits its operation to the driver of the owner of the thread that makes
 //! the call: a worker of a [`Runtime`](crate::runtime::Runtime), or the owner of
@@ -77,11 +78,12 @@ use core::task::{Context, Poll, ready};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::process::Command;
 
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
-    self, Accepted, Closed, Direction, Ended, Held, Peer, PlainFd, QueueHandle, Refused, Regions, SendLimits, Stale,
-    TcpOptions,
+    self, Accepted, ChildOptions, Closed, Direction, Ended, Held, MovableChild, Peer, PlainFd, QueueHandle, Refused,
+    Regions, Room, SendLimits, Signal, SignalChildError, Stale, TcpOptions, Wait,
 };
 use crate::local::{rewrap, submit_any};
 
@@ -745,6 +747,194 @@ impl PipeWriter {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
             Err(refused) => Err(rewrap(refused, |(pipe, _, write, _)| Self { pipe, write })),
         }
+    }
+}
+
+/// A child process that moves with its task.
+///
+/// Its home is the driver of the worker that spawns or adopts it. That driver keeps its child
+/// slot, observes its exit, and reaps it once, for the life of the child, while the task moves. A
+/// wait polls on any worker, and a turn of the home wakes it. A signal or a kill runs at once on
+/// the worker of the call, under the lock that the home takes to reap the child. So the signal
+/// never reaches a reused process ID or group, and the call gives its outcome at once, as the call
+/// of [`local::Child`](crate::local::Child) does. The piped standard streams are movable pipe ends.
+///
+/// Its end policy applies at [`Child::close`] and at its drop, at its home: a child with `End::Kill`
+/// dies, and a child with `End::Keep` runs on, and its home still reaps it.
+#[derive(Debug)]
+pub struct Child {
+    /// The write end of the standard input, when the command piped it.
+    pub stdin: Option<PipeWriter>,
+    /// The read end of the standard output, when the command piped it.
+    pub stdout: Option<PipeReader>,
+    /// The read end of the standard error, when the command piped it.
+    pub stderr: Option<PipeReader>,
+    pid: u32,
+    exit: driver::Exit,
+    signals: driver::Signals,
+}
+
+/// The memory of each piped standard stream of a child, in the order input, output, error.
+type Rooms = [Option<Room>; 3];
+
+impl Child {
+    /// The memory of a pipe end for each stream that `piped` names.
+    fn rooms(piped: [bool; 3]) -> Result<Rooms, driver::Reason> {
+        let [stdin, stdout, stderr] = piped.map(|piped| piped.then(Room::new).transpose());
+        Ok([stdin?, stdout?, stderr?])
+    }
+
+    /// The child of `parts`, whose pipe ends take the memory of `rooms`.
+    fn with_rooms(parts: MovableChild, rooms: Rooms) -> Self {
+        let MovableChild {
+            pid,
+            exit,
+            signals,
+            stdin,
+            stdout,
+            stderr,
+        } = parts;
+        let [stdin_room, stdout_room, stderr_room] = rooms;
+        let pipe = |fd: Option<OwnedFd>, room: Option<Room>| fd.zip(room).map(|(fd, room)| room.pipe(fd));
+        let reader = |pipe| PipeReader {
+            pipe,
+            read: Direction::default(),
+        };
+        Self {
+            stdin: pipe(stdin, stdin_room).map(|pipe| PipeWriter {
+                pipe,
+                write: Direction::default(),
+            }),
+            stdout: pipe(stdout, stdout_room).map(reader),
+            stderr: pipe(stderr, stderr_room).map(reader),
+            pid,
+            exit,
+            signals,
+        }
+    }
+
+    /// The output of a spawn: the child, whose pipe ends take memory of the budget of the runtime
+    /// now. A refusal of that memory drops the child, so its end policy applies.
+    fn spawned(result: i32, held: &mut Held) -> Option<io::Result<Self>> {
+        driver::spawned_movable(result, held).map(|spawned| {
+            spawned.and_then(|parts| {
+                let piped = [parts.stdin.is_some(), parts.stdout.is_some(), parts.stderr.is_some()];
+                let rooms = Self::rooms(piped).map_err(driver::unroomed)?;
+                Ok(Self::with_rooms(parts, rooms))
+            })
+        })
+    }
+
+    /// Spawns `command` with `options`, as [`local::Child::spawn`](crate::local::Child::spawn)
+    /// does, with the driver of this worker as the home of the child. The spawn runs on the
+    /// blocking service of the runtime. A drop of the future ends only the interest: the child
+    /// starts, and its end policy applies as at a drop of the child.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `command`, with the reasons of `Driver::spawn` other than
+    /// `Reason::Resources`, `Reason::Blocking` when the runtime has no blocking service, or
+    /// `Reason::NoDriver` when no driver runs on this thread. The future gives an error of the
+    /// system, or `OutOfMemory` when the budget of the runtime refuses the memory of a pipe end.
+    #[expect(clippy::result_large_err, reason = "a refusal gives the caller its `Command` back")]
+    pub fn spawn(
+        command: Command,
+        options: ChildOptions,
+    ) -> Result<Operation<'static, io::Result<Self>>, Refused<Command>> {
+        let place = submit_any(command, |driver, command| driver.spawn_movable(command, options))?;
+        Ok(Operation::owned(place, Self::spawned))
+    }
+
+    /// Takes `child`, which you started, with `options`, as
+    /// [`local::Child::adopt`](crate::local::Child::adopt) does, with the driver of this worker as
+    /// the home of the child. The memory of its pipe ends comes first, so a refusal gives the
+    /// child back unchanged.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `child`, with the reasons of `Driver::adopt_child` other than
+    /// `Reason::Resources`, `Reason::Budget` or `Reason::Allocation` for the memory of a pipe end,
+    /// or `Reason::NoDriver` when no driver runs on this thread.
+    pub fn adopt(child: std::process::Child, options: ChildOptions) -> Result<Self, Refused<std::process::Child>> {
+        let rooms = match Self::rooms([child.stdin.is_some(), child.stdout.is_some(), child.stderr.is_some()]) {
+            Ok(rooms) => rooms,
+            Err(reason) => return Err(Refused::new(reason, child)),
+        };
+        let parts = submit_any(child, |driver, child| driver.adopt_movable(child, options))?;
+        Ok(Self::with_rooms(parts, rooms))
+    }
+
+    /// Takes the child of the process descriptor `process`, which you started with a spawn path of
+    /// your own, with `options`, as
+    /// [`local::Child::adopt_pidfd`](crate::local::Child::adopt_pidfd) does, with the driver of
+    /// this worker as the home of the child.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `process`, with the reasons of `Driver::adopt_pidfd`, or `Reason::NoDriver`
+    /// when no driver runs on this thread.
+    #[cfg(target_os = "linux")]
+    pub fn adopt_pidfd(process: OwnedFd, options: ChildOptions) -> Result<Self, Refused<OwnedFd>> {
+        let parts = submit_any(process, |driver, process| driver.adopt_pidfd_movable(process, options))?;
+        Ok(Self::with_rooms(parts, [None, None, None]))
+    }
+
+    /// The process ID of the child.
+    #[must_use]
+    pub const fn id(&self) -> u32 {
+        self.pid
+    }
+
+    /// Gives a future of the exit status of the child, as
+    /// [`local::Child::wait`](crate::local::Child::wait) does. It polls on any worker. A drop of the
+    /// future ends nothing: the home still reaps the child, and the next wait gives the status.
+    pub const fn wait(&mut self) -> Wait<'_> {
+        self.exit.wait()
+    }
+
+    /// Sends `signal` to the child, at once on this worker, as
+    /// [`local::Child::signal`](crate::local::Child::signal) does.
+    ///
+    /// # Errors
+    ///
+    /// `SignalChildError::Reaped` after the reap, also after a reap by another waiter of the
+    /// process, and `SignalChildError::System` when the system refuses the signal.
+    pub fn signal(&self, signal: Signal) -> Result<(), SignalChildError> {
+        self.signals.send(signal, false)
+    }
+
+    /// Kills the child (`SIGKILL`), as [`Child::signal`] signals it. The wait then gives the status.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Child::signal`].
+    pub fn kill(&self) -> Result<(), SignalChildError> {
+        self.signals.kill(false)
+    }
+
+    /// Sends `signal` to each process of the tree of the child, as
+    /// [`local::Child::signal_tree`](crate::local::Child::signal_tree) does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Child::signal`], and `SignalChildError::NoTree` for a child with no tree.
+    pub fn signal_tree(&self, signal: Signal) -> Result<(), SignalChildError> {
+        self.signals.send(signal, true)
+    }
+
+    /// Kills (`SIGKILL`) each process of the tree of the child, as [`Child::signal_tree`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Child::signal_tree`].
+    pub fn kill_tree(&self) -> Result<(), SignalChildError> {
+        self.signals.kill(true)
+    }
+
+    /// Closes the child by its end policy, at its home, as its drop does. Its pipe ends stay open
+    /// until their own close or drop.
+    pub fn close(self) {
+        drop(self);
     }
 }
 

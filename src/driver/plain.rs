@@ -35,7 +35,7 @@
 //! earlier operation in its chain, and its consumer takes that one over.
 
 use alloc::boxed::Box;
-use core::mem;
+use core::mem::{self, MaybeUninit};
 use core::net::SocketAddr;
 use core::task::{Context, Poll, ready};
 use std::io;
@@ -88,39 +88,55 @@ fn charge(size: usize) -> Result<Permit, Reason> {
     }
 }
 
-/// Moves `descriptor` into a new [`PlainFd`], or gives it back when the allocator refuses.
-#[expect(
-    unsafe_code,
-    reason = "the write initializes the new allocation before `assume_init`"
-)]
-fn shared(descriptor: Descriptor) -> Result<PlainFd, Descriptor> {
-    let Ok(mut place) = PlainFd::try_new_uninit() else {
-        return Err(descriptor);
-    };
-    // The new allocation has no other holder, so `get_mut` gives its place.
-    let Some(value) = alloc::sync::Arc::get_mut(&mut place) else {
-        return Err(descriptor);
-    };
-    value.write(descriptor);
-    // SAFETY: the write initialized the value.
-    Ok(unsafe { place.assume_init() })
+/// The memory of a movable descriptor: its charge to the budget of the owner of this thread, and
+/// its allocation. It comes before the descriptor, so a refusal changes nothing, and the
+/// descriptor then becomes a [`PlainFd`] with no refusal.
+#[derive(Debug)]
+pub(crate) struct Room {
+    charge: Permit,
+    memory: alloc::sync::Arc<MaybeUninit<Descriptor>>,
+}
+
+impl Room {
+    /// The memory of one descriptor, or the reason of its refusal: [`Reason::Budget`],
+    /// [`Reason::Allocation`], or [`Reason::NoDriver`] when the thread has no owner.
+    pub(crate) fn new() -> Result<Self, Reason> {
+        let charge = charge(crate::sync::arc_size::<Descriptor>())?;
+        let memory = alloc::sync::Arc::try_new_uninit().map_err(|_| Reason::Allocation)?;
+        Ok(Self { charge, memory })
+    }
+
+    /// The descriptor `fd` of `medium`, with the lock of an IPC listener, in this memory.
+    fn fill(self, fd: OwnedFd, medium: Medium, lock: Option<OwnedFd>) -> PlainFd {
+        let descriptor = Descriptor {
+            fd,
+            medium,
+            _lock: lock,
+            _charge: self.charge,
+        };
+        crate::memory::init(self.memory, descriptor)
+    }
+
+    /// The pipe end `fd`, whose `O_NONBLOCK` its home set as the backend needs it, in this memory.
+    pub(crate) fn pipe(self, fd: OwnedFd) -> PlainFd {
+        self.fill(fd, Medium::Pipe, None)
+    }
+}
+
+/// The error of the output of an operation whose movable descriptor got no memory: `NotFound` when
+/// the thread has no owner, and else `OutOfMemory`.
+pub(crate) fn unroomed(reason: Reason) -> io::Error {
+    match reason {
+        Reason::NoDriver => io::ErrorKind::NotFound.into(),
+        _ => io::ErrorKind::OutOfMemory.into(),
+    }
 }
 
 /// Makes the movable socket of `fd`, with the lock of an IPC listener, charged to the budget of
-/// the owner of this thread. A refusal closes `fd` and `lock`: `OutOfMemory` when the budget or
-/// the allocator refuses, and `NotFound` when the thread has no owner.
+/// the owner of this thread. A refusal closes `fd` and `lock`, with the error of [`unroomed`].
 fn charged(fd: OwnedFd, lock: Option<OwnedFd>) -> io::Result<PlainFd> {
-    let charge = charge(crate::sync::arc_size::<Descriptor>()).map_err(|reason| match reason {
-        Reason::NoDriver => io::Error::from(io::ErrorKind::NotFound),
-        _ => io::Error::from(io::ErrorKind::OutOfMemory),
-    })?;
-    shared(Descriptor {
-        fd,
-        medium: Medium::Stream,
-        _lock: lock,
-        _charge: charge,
-    })
-    .map_err(|_| io::ErrorKind::OutOfMemory.into())
+    let room = Room::new().map_err(unroomed)?;
+    Ok(room.fill(fd, Medium::Stream, lock))
 }
 
 /// Reads each TCP option of `socket`.
@@ -180,9 +196,10 @@ struct Tail {
 impl Drop for Tail {
     /// No consumer takes the result any more, because the resource dropped or its close takes each
     /// operation. The home cancels the operation, a send too, as a close does. A close ends by
-    /// itself.
+    /// itself, and a spawn runs on, as at the drop of the future of a local spawn: the end policy
+    /// of its child applies when the child drops at its home.
     fn drop(&mut self) {
-        if self.kind != Kind::Close {
+        if !matches!(self.kind, Kind::Close | Kind::Spawn(_)) {
             self.completion.cancel();
         }
     }
@@ -746,12 +763,12 @@ impl Direction {
 
     /// The future of the operation of the direction dropped, and it asked for a cancel when
     /// `cancelled` holds. A selected receive with no cancel runs on, and the next selected receive
-    /// takes it over. Each other receive, an accept, or a connect gets a cancel, and a send runs
-    /// on.
+    /// takes it over. Each other receive, an accept, or a connect gets a cancel, and a send or a
+    /// spawn runs on.
     pub(crate) fn forgo(&mut self, cancelled: bool) {
         if let Some(tail) = &mut self.tail
             && !tail.kind.writes()
-            && tail.kind != Kind::Close
+            && !matches!(tail.kind, Kind::Close | Kind::Spawn(_))
         {
             if tail.kind == Kind::Selected && !cancelled {
                 tail.kept = true;
@@ -999,32 +1016,42 @@ impl Driver {
             Ok(fd) => fd,
             Err((reason, fd)) => return refuse(reason, fd),
         };
+        let room = match Room::new() {
+            Ok(room) => room,
+            Err(reason) => return refuse(reason, fd),
+        };
         if !super::pipe::set_nonblocking(borrow(&fd), self.polls_pipes()) {
             return refuse(Reason::Unsupported, fd);
         }
-        let charge = match charge(crate::sync::arc_size::<Descriptor>()) {
-            Ok(charge) => charge,
-            Err(reason) => return refuse(reason, fd),
-        };
-        shared(Descriptor {
-            fd,
-            medium: Medium::Pipe,
-            _lock: None,
-            _charge: charge,
-        })
-        .or_else(|descriptor| refuse(Reason::Allocation, descriptor.fd))
+        Ok(room.pipe(fd))
     }
 
     /// Whether a read or a write of a pipe end runs after a poll of its readiness, so that the
     /// pipe end needs `O_NONBLOCK`: on a poller, and on a ring whose pipes have no wait of their
     /// own.
-    fn polls_pipes(&self) -> bool {
+    pub(super) fn polls_pipes(&self) -> bool {
         cfg_select! {
             target_os = "linux" => {
                 !matches!(self.queue, super::queue::Queue::Ring(_)) || self.resources.waits_for_pipes()
             }
             _ => true,
         }
+    }
+
+    /// Starts the spawn of `command` with `options` for a movable child, as [`Driver::spawn`] does.
+    /// Gives the place of the spawn, whose output `spawned_movable` gives.
+    #[expect(clippy::result_large_err, reason = "a refusal gives the caller its `Command` back")]
+    pub(crate) fn spawn_movable(
+        &mut self,
+        command: std::process::Command,
+        options: super::ChildOptions,
+    ) -> Result<Direction, Refused<std::process::Command>> {
+        let completion = self.start_spawn(command, options, super::Owner::Movable)?;
+        let kind = self
+            .table
+            .resources(completion.op())
+            .map_or(Kind::Other, |tag| tag.kind);
+        Ok(Direction::of(completion, kind))
     }
 
     /// Records an operation of `kind` whose system calls `make` ends at once, and ends it with the

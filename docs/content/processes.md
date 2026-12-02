@@ -259,3 +259,34 @@ the driver reaps it. A `wait` can run on any thread.
 The `process_supervision` example ([Run the examples](runtime.md#run-the-examples)) writes the
 input of two children while their outputs drain. Then it stops each one with `SIGTERM`, and with a
 kill at a deadline when the child ignores `SIGTERM`.
+
+## Use child processes from a movable task
+
+A movable task uses `rsasync::movable::Child`. The type is `Send`, so a child moves with its task
+to each worker that polls it. The calls have the names and the outputs of the local calls:
+`Child::spawn(command, options)`, `Child::adopt(child, options)`,
+`Child::adopt_pidfd(process, options)` (Linux), `wait()`, `signal(signal)`, `kill()`,
+`signal_tree(signal)`, `kill_tree()`, and `close()`.
+
+The home of a child is the driver of the worker that spawns or adopts it, for the life of the
+child. That driver keeps the child slot, observes the exit, and reaps the child once. When the task
+moves:
+
+- `wait()` polls on any worker, and a turn of the home wakes it.
+- A signal or a kill runs at once on the worker of the call, also while the worker of the home runs
+  a task that does not yield. It gives its outcome at once, as the local call does. The home reaps
+  the child under one lock with each signal, so a signal never reaches a reused process ID or
+  group.
+- The fields `stdin`, `stdout`, and `stderr` are movable
+  [pipe ends](pipes.md#use-pipes-from-a-movable-task), which move with the task.
+- `close()` and a drop of the `Child` apply the end policy at the home: a child with `End::Kill`
+  dies, and the home reaps it.
+
+A movable child waits for its exit with a poll and one nonblocking `waitid` at its home, also on
+io_uring with `Route::Ring` for `Call::WaitChild`. `IORING_OP_WAITID` reaps in the kernel, under no
+lock that a signal on another worker can take. The cost is one system call for each exit.
+
+A movable child takes no resource slot of a driver for its pipe ends. The memory of each pipe end
+is charged to the budget of the runtime. A spawn takes it when the spawn ends, and a refusal gives
+`OutOfMemory` from the future and drops the child, so its end policy applies. An adoption takes it
+first, and a refusal gives the child back with `Reason::Budget` or `Reason::Allocation`.

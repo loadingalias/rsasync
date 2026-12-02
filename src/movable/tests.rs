@@ -13,14 +13,16 @@ use std::collections::HashSet;
 use std::io::{Read as _, Write as _};
 use std::net;
 use std::os::fd::OwnedFd;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use super::{IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream};
+use super::{Child, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream};
 use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::driver::{
-    Backend, Close, Config, ECANCELED, Escalation, Reason, Regions, SendCount, SendLimits, Signal, Stale, TcpOptions,
+    Backend, ChildOptions, Close, Config, ECANCELED, End, Escalation, Reason, Regions, SendCount, SendLimits, Signal,
+    SignalChildError, Stale, TcpOptions, Tree,
 };
 use crate::runtime::Runtime;
 use crate::sync::Arc;
@@ -948,6 +950,153 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     assert_eq!(rest, b"pong");
 }
 
+// `kill` of the C library, and `syscall` on Linux, for `pidfd_open`.
+#[expect(unsafe_code, reason = "the C library gives these functions")]
+unsafe extern "C" {
+    fn kill(pid: core::ffi::c_int, signal: core::ffi::c_int) -> core::ffi::c_int;
+    #[cfg(target_os = "linux")]
+    fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
+}
+
+/// Whether the process `pid` exists, also as a zombie: `kill` with no signal.
+#[expect(unsafe_code, reason = "kill names no memory")]
+fn exists(pid: u32) -> bool {
+    // SAFETY: `kill` names no memory.
+    unsafe { kill(pid.cast_signed(), 0) == 0 }
+}
+
+/// R412: each call of a movable child runs while its task moves, with the outcome of the local
+/// type. The home of each child is the worker that spawns it. The wait starts there and gives the
+/// status on the other worker, while the pipe ends of the child move with the task. Each signal
+/// runs on the other worker while the home is blocked, so it needs no turn of the home.
+fn a_movable_child_runs_each_call_while_its_task_moves(backend: Backend) {
+    let runtime = runtime(backend);
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async {
+            let home = thread::current().id();
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "read line; echo \"$line\"; exit 3"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            let spawn = Child::spawn(command, ChildOptions::new()).unwrap();
+            let mut child = spawn.await.unwrap().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            let mut wait = child.wait();
+            let blocked = away_from(home).await;
+            assert!(poll_once(&mut wait).await.is_pending());
+            let (sent, _lease) = stdin.send(Lease::from(b"moved\n".to_vec())).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap(), 6);
+            let (received, bytes) = stdout.recv(buffer(64)).unwrap().await.unwrap();
+            assert_eq!((received.unwrap(), bytes.bytes()), (6, &b"moved\n"[..]));
+            drop(blocked);
+            let (status, _) = elsewhere(home, wait).await;
+            assert_eq!(status.unwrap().unwrap().code(), Some(3));
+            stdin.close().unwrap().await.unwrap();
+            stdout.close().unwrap().await.unwrap();
+
+            let home = thread::current().id();
+            let mut sleep = Command::new("sleep");
+            sleep.arg("30");
+            let mut alone = Child::spawn(sleep, ChildOptions::new())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let mut tree = Command::new("/bin/sh");
+            tree.args(["-c", "sleep 30 & wait"]);
+            let spawn = Child::spawn(tree, ChildOptions::new().tree(Tree::New)).unwrap();
+            let mut tree = spawn.await.unwrap().unwrap();
+            let blocked = away_from(home).await;
+            assert_matches!(alone.signal_tree(Signal::TERMINATE), Err(SignalChildError::NoTree));
+            alone.kill().unwrap();
+            tree.kill_tree().unwrap();
+            drop(blocked);
+            for child in [&mut alone, &mut tree] {
+                let status = child.wait().await.unwrap().unwrap();
+                assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(9));
+            }
+            assert_matches!(alone.signal(Signal::TERMINATE), Err(SignalChildError::Reaped));
+        })
+        .unwrap();
+    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+}
+
+/// R412: a movable task adopts a child that it started, and on Linux the process descriptor of
+/// one, and each one gives its status on the other worker. A close of a child with `End::Kill`
+/// kills it at its home, which then reaps it, also while the task runs on the other worker.
+fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Backend) {
+    let runtime = runtime(backend);
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async {
+            let home = thread::current().id();
+            let started = Command::new("/bin/sh")
+                .args(["-c", "read line; exit 5"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut adopted = Child::adopt(started, ChildOptions::new()).unwrap();
+            let stdin = adopted.stdin.take().unwrap();
+            let blocked = away_from(home).await;
+            // The close of the input ends the read of the child.
+            stdin.close().unwrap().await.unwrap();
+            drop(blocked);
+            let (status, _) = elsewhere(home, adopted.wait()).await;
+            assert_eq!(status.unwrap().unwrap().code(), Some(5));
+
+            #[cfg(target_os = "linux")]
+            {
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "the driver reaps the child through its process descriptor"
+                )]
+                let started = Command::new("sleep").arg("30").spawn().unwrap();
+                // SAFETY: `pidfd_open` names no memory.
+                #[expect(unsafe_code, reason = "pidfd_open names no memory")]
+                let fd = unsafe { syscall(434, started.id(), 0_u32) };
+                // SAFETY: the kernel gave a new descriptor that nothing else owns.
+                #[expect(unsafe_code, reason = "the descriptor is new")]
+                let process = unsafe { std::os::fd::FromRawFd::from_raw_fd(i32::try_from(fd).unwrap()) };
+                let home = thread::current().id();
+                let mut adopted = Child::adopt_pidfd(process, ChildOptions::new()).unwrap();
+                let blocked = away_from(home).await;
+                adopted.kill().unwrap();
+                drop(blocked);
+                let (status, _) = elsewhere(home, adopted.wait()).await;
+                let status = status.unwrap().unwrap();
+                assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(9));
+            }
+
+            let mut sleep = Command::new("sleep");
+            sleep.arg("30");
+            let options = ChildOptions::new().end(End::Kill);
+            let killed = Child::spawn(sleep, options).unwrap().await.unwrap().unwrap();
+            let pid = killed.id();
+            let blocked = away_from(thread::current().id()).await;
+            killed.close();
+            drop(blocked);
+            pid
+        })
+        .unwrap();
+    let Outcome::Completed(pid) = task.join_blocking() else {
+        panic!("the task did not complete");
+    };
+    // The home kills and reaps the child, so its process ID ends.
+    let start = Instant::now();
+    while exists(pid) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the closed child still exists"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 // `raise` of the C library.
 #[expect(unsafe_code, reason = "the C library gives this function")]
 unsafe extern "C" {
@@ -1184,4 +1333,6 @@ backends! {
     a_movable_ipc_stream_runs_each_call_while_its_task_moves,
     a_movable_signal_stream_reports_on_the_other_worker,
     movable_pipe_ends_run_each_call_while_their_task_moves,
+    a_movable_child_runs_each_call_while_its_task_moves,
+    a_movable_task_adopts_children_and_closes_one_by_its_end_policy,
 }

@@ -27,7 +27,7 @@ use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot::{self, Staged};
 use crate::clock::{NativeClock, Until};
 use crate::coop;
-use crate::memory::{items, room};
+use crate::memory::{init, items, room};
 use crate::sync::{
     Arc, arc_size,
     atomic::{AtomicU32, AtomicU64},
@@ -246,16 +246,6 @@ impl<F: Future> TaskMemory<F> {
 // owner, and the identity is `Send`. A move or a drop on a different thread moves or frees only
 // the memory.
 unsafe impl<F: Future> Send for TaskMemory<F> {}
-
-/// Writes `value` into `memory`, a new `Arc` with one count.
-#[expect(unsafe_code, reason = "the write initializes the value of the new `Arc`")]
-pub(super) fn init<T>(mut memory: alloc::sync::Arc<MaybeUninit<T>>, value: T) -> alloc::sync::Arc<T> {
-    alloc::sync::Arc::get_mut(&mut memory)
-        .expect("the memory of a task is a new `Arc`, with one count")
-        .write(value);
-    // SAFETY: the write above initialized the value.
-    unsafe { memory.assume_init() }
-}
 
 /// The settings of the driver that an owner makes at its first operation that needs a home
 /// (`RingOwner::lazy`): its limits, the blocking service, and the provided buffers, which the budget

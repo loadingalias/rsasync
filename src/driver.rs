@@ -171,10 +171,12 @@ pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
 // The operations of the movable I/O types, and their outputs.
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use plain::{
-    Direction, PlainFd, QueueHandle, connection as plain_connection, ipc_peer as plain_ipc_peer,
+    Direction, PlainFd, QueueHandle, Room, connection as plain_connection, ipc_peer as plain_ipc_peer,
     local_addr as plain_local_addr, made as plain_made, options as plain_options, peer_addr as plain_peer_addr,
-    set_options as set_plain_options, socket as plain_socket,
+    set_options as set_plain_options, socket as plain_socket, unroomed,
 };
+#[cfg(all(feature = "movable", unix))]
+pub(crate) use process::{Exit, MovableChild, Owner, Signals, spawned_movable};
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
 
@@ -577,7 +579,7 @@ pub(crate) enum Payload {
     #[cfg(unix)]
     Spawn {
         waiter: crate::blocking::Waiter<io::Result<process::Spawned>>,
-        child: Option<Child>,
+        child: Option<process::Registered>,
     },
     /// The status of a child, which a `waitid` of the exit operation writes.
     #[cfg(unix)]

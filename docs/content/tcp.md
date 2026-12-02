@@ -489,7 +489,8 @@ Each call gives a `rsasync::movable::Operation` future, with `cancel()` and the 
 on the driver. [IPC streams](ipc-streams.md#use-ipc-streams-from-a-movable-task) and
 [pipe ends](pipes.md#use-pipes-from-a-movable-task) are movable too.
 A movable task registers a [signal stream](signals.md#use-signals-from-a-task) with
-`rsasync::movable::signal`. UDP sockets, files, and children are not movable calls yet.
+`rsasync::movable::signal`, and it owns [child processes](processes.md#use-child-processes-from-a-movable-task)
+with `rsasync::movable::Child`. UDP sockets and files are not movable calls yet.
 
 A movable resource charges its memory to the one budget of the runtime, as each worker charges
 its tables there: the socket of each stream and listener, and the state that a direction keeps
@@ -557,7 +558,6 @@ The rules of this page apply, with these differences from the local types:
 - A drop of a listener or a stream cancels each of its operations, a dropped send too. It needs
   no driver, so it also works after the task moved or on a thread with no driver. The socket
   closes when each operation ended.
-- The memory of a movable resource has no charge to the budget of the runtime yet.
 
 A completion waits while the worker of its home is in a poll, also when other workers are idle:
 only the worker that owns a ring or a poller takes its completions. Keep each poll short, or give long work

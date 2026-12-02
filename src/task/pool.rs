@@ -60,11 +60,12 @@ use std::panic::catch_unwind;
 
 use super::deque::{self, Deque};
 use super::late::Late;
-use super::owner::{End, Task, TaskCell, discard, init};
+use super::owner::{End, Task, TaskCell, discard};
 use super::slot::{self, Shared as Home};
 use super::{CancelHandle, JoinHandle, Outcome, Reason, SpawnRefused, Target};
 use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot::{self, Staged};
+use crate::memory::init;
 use crate::memory::{items, room};
 use crate::sync::atomic::{self, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::sync::{Arc, arc_size, thread_local, try_arc};

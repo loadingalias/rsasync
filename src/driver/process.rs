@@ -5,8 +5,12 @@
 //!
 //! On Linux, the driver holds a process descriptor (pidfd) for each child. The exit is an operation
 //! with a home: on Linux 6.7 and later, `IORING_OP_WAITID` takes the status in the ring; before
-//! 6.7, and on epoll, the ring or the poller polls the descriptor, and when it becomes readable,
-//! the home takes the status with one nonblocking `waitid`.
+//! 6.7, on epoll, and for a child that a movable type owns, the ring or the poller polls the
+//! descriptor, and when it becomes readable, the home takes the status with one nonblocking
+//! `waitid`.
+//!
+//! The handle of each child is under a lock of its slot ([`Unreaped`]). The home reaps under it, and
+//! each signal looks and signals under it, so a movable child signals from any thread.
 //!
 //! macOS has no process descriptor, so there the driver holds the process ID of each child. The
 //! kqueue waits for the exit event of the process (`EVFILT_PROC` with `NOTE_EXIT`), and the home
@@ -30,6 +34,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Command, ExitStatus};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub(super) use sys::SigInfo;
 
@@ -285,12 +290,25 @@ pub struct Child {
     pub stderr: Option<PipeReader>,
     id: ChildId,
     pid: u32,
+    exit: Exit,
+}
+
+/// The exit of a child, which its home observes, and its status after the exit operation gave it.
+#[derive(Debug)]
+pub(crate) struct Exit {
     /// The exit operation of the child. Its drop asks for a cancel with [`End::Kill`], which kills
     /// the child.
-    exit: Completion,
+    operation: Completion,
     /// What the exit operation gave: the status or the `errno` of its error, or [`Ended`]. The
     /// operation gives it once, so each later wait takes it from here.
     status: Option<Result<Result<ExitStatus, i32>, Ended>>,
+}
+
+impl Exit {
+    /// Gives a future of the exit status, as [`Child::wait`] does.
+    pub(crate) const fn wait(&mut self) -> Wait<'_> {
+        Wait(self)
+    }
 }
 
 impl Child {
@@ -305,8 +323,8 @@ impl Child {
     /// Gives a future of the exit status of the child. A drop of the future ends nothing: the
     /// driver still reaps the child, and the next wait gives the status. A wait after the status
     /// gives it again at once.
-    pub fn wait(&mut self) -> Wait<'_> {
-        Wait(self)
+    pub const fn wait(&mut self) -> Wait<'_> {
+        self.exit.wait()
     }
 }
 
@@ -314,29 +332,29 @@ impl Child {
 /// status first (`ECHILD`), for example a `SIGCHLD` disposition of `SIG_IGN`, and [`Ended`] when
 /// the driver ended first.
 #[derive(Debug)]
-pub struct Wait<'a>(&'a mut Child);
+pub struct Wait<'a>(&'a mut Exit);
 
 impl Future for Wait<'_> {
     type Output = Result<io::Result<ExitStatus>, Ended>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let child = &mut *self.0;
-        let status = match child.status {
+        let exit = &mut *self.0;
+        let status = match exit.status {
             Some(status) => status,
             None => {
-                let Poll::Ready(taken) = child
-                    .exit
-                    .poll_with(cx, |result, held, _| match (result, &held.payload) {
-                        (0, Payload::Exit(info)) => Ok(Ok(status(info))),
-                        // Only teardown cancels an exit operation, and the driver then ends first.
-                        (result, _) if result == -ECANCELED => Err(Ended),
-                        (result, _) => Ok(Err(result.min(-1).saturating_neg())),
-                    })
+                let Poll::Ready(taken) =
+                    exit.operation
+                        .poll_with(cx, |result, held, _| match (result, &held.payload) {
+                            (0, Payload::Exit(info)) => Ok(Ok(status(info))),
+                            // Only teardown cancels an exit operation, and the driver then ends first.
+                            (result, _) if result == -ECANCELED => Err(Ended),
+                            (result, _) => Ok(Err(result.min(-1).saturating_neg())),
+                        })
                 else {
                     return Poll::Pending;
                 };
                 let status = taken.unwrap_or(Err(Ended));
-                *child.status.insert(status)
+                *exit.status.insert(status)
             }
         };
         Poll::Ready(status.map(|status| status.map_err(io::Error::from_raw_os_error)))
@@ -455,17 +473,17 @@ fn pid_of(process: &OwnedFd) -> Result<u32, Reason> {
         .ok_or(Reason::NotChild)
 }
 
-/// One child slot: a child from its spawn or adoption to its reap.
+/// One child slot: a child from its spawn or adoption to its reap. Its [`Unreaped`] is apart, under
+/// a lock that a movable child shares.
 #[derive(Debug, Default)]
 struct Slot {
-    generation: u32,
     /// The exit operation. A slot with none is free.
     exit: Option<OpId>,
-    /// The handle of the child, from the end of the spawn job to the reap.
-    process: Option<Process>,
-    pid: c_int,
-    tree: bool,
     end: End,
+    /// A movable child signals its child from any thread under the lock of its [`Unreaped`]. So
+    /// its exit waits with a poll, and the home reaps it under that lock, never in the ring
+    /// (`IORING_OP_WAITID`).
+    owner: Owner,
     /// The polls of the exit that found no status: the wait before the next one doubles.
     misses: u32,
     /// The time of the next poll of the exit, after a poll that found no status, on the clock of
@@ -474,12 +492,67 @@ struct Slot {
     due: Option<Instant>,
 }
 
+/// What a signal of the child of a slot needs, while the driver holds the child unreaped: its
+/// handle, its identity, and its tree. The home changes it, and reaps the child, under its lock. A
+/// signal looks at it and signals under the same lock, on the home or, for a movable child, on any
+/// thread. So no reap comes between the look that finds the child unreaped and the signal, and the
+/// signal never reaches a reused process ID or group.
+#[derive(Debug, Default)]
+pub(crate) struct Unreaped {
+    /// The generation of the slot. A handle of an earlier child of the slot has another one.
+    generation: u32,
+    /// The handle of the child, from the end of the spawn job to the reap.
+    process: Option<Process>,
+    pid: c_int,
+    tree: bool,
+}
+
+/// The [`Unreaped`] of each child slot of a driver, which the movable children of the driver share.
+pub(crate) type Locks = alloc::sync::Arc<Box<[Mutex<Unreaped>]>>;
+
+/// Takes the lock of `unreaped`. A poisoned lock is used as is: each change of it is one step.
+fn lock(unreaped: &Mutex<Unreaped>) -> MutexGuard<'_, Unreaped> {
+    unreaped.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sends `signal` to the child of `generation` whose handle `unreaped` holds, or to its process
+/// group when `tree` holds.
+fn send(unreaped: &Mutex<Unreaped>, generation: u32, signal: c_int, tree: bool) -> Result<(), SignalChildError> {
+    let unreaped = lock(unreaped);
+    let process = unreaped
+        .process
+        .as_ref()
+        .filter(|_| unreaped.generation == generation)
+        .ok_or(SignalChildError::Reaped)?;
+    if tree && !unreaped.tree {
+        return Err(SignalChildError::NoTree);
+    }
+    // The group ID names this group only while the driver holds its leader unreaped, and on macOS
+    // the process ID names the child only then. Another waiter of the process can take the status
+    // of a child, so the driver looks first, and the look reaps nothing. The home reaps under the
+    // lock that this call holds. On io_uring, the kernel reaps for `IORING_OP_WAITID` in an entry
+    // of the home to the ring, and only a child that no movable type owns waits so: only the home
+    // signals it, with no entry to the ring at the same time. So no reap of the driver comes
+    // between this look and the signal.
+    if (tree || cfg!(target_os = "macos")) && !unsafe_call::held(process) {
+        return Err(SignalChildError::Reaped);
+    }
+    if tree {
+        unsafe_call::kill_group(unreaped.pid, signal)
+    } else {
+        unsafe_call::send_signal(process, signal)
+    }
+    .map_err(refusal)
+}
+
 /// The child slots of a driver, in a slice that it allocates once.
 #[derive(Debug)]
 pub(super) struct Children {
     /// The driver of the children.
     driver: DriverId,
     slots: Box<[Slot]>,
+    /// The [`Unreaped`] of each slot, with the index of the slot.
+    unreaped: Locks,
     /// The kernel gives process descriptors, or the system needs none. The first spawn or adoption
     /// finds it.
     descriptors: Option<bool>,
@@ -516,6 +589,10 @@ impl Children {
         Ok(Self {
             driver,
             slots: items(children, |_| Slot::default()).map_err(out_of_memory)?,
+            unreaped: alloc::sync::Arc::try_new(
+                items(children, |_| Mutex::new(Unreaped::default())).map_err(out_of_memory)?,
+            )
+            .map_err(out_of_memory)?,
             descriptors: None,
             again: room(children as usize).map_err(out_of_memory)?,
             kept: 0,
@@ -552,25 +629,35 @@ impl Children {
         self.slots.get_mut(index as usize)
     }
 
-    /// The slot of `id`, while its child is not reaped.
-    fn get(&self, id: ChildId) -> Option<&Slot> {
-        self.slots
-            .get(id.index as usize)
-            .filter(|slot| id.driver == self.driver && slot.generation == id.generation && slot.process.is_some())
+    /// The lock of the [`Unreaped`] of the slot `index`.
+    fn unreaped(&self, index: u32) -> Option<&Mutex<Unreaped>> {
+        self.unreaped.get(index as usize)
     }
 
-    /// Ends the slot `index`: it closes the descriptor, and the identity is stale from now on.
+    /// Ends the slot `index`: it closes the handle, and the identity is stale from now on.
     fn release(&mut self, index: u32) {
-        if let Some(slot) = self.slot(index) {
-            slot.generation = slot.generation.wrapping_add(1);
-            slot.exit = None;
-            slot.process = None;
-            slot.misses = 0;
-            #[cfg(target_os = "linux")]
-            {
-                slot.due = None;
-            }
+        if let Some(unreaped) = self.unreaped(index) {
+            unregister(&mut lock(unreaped));
         }
+        if let Some(slot) = self.slot(index) {
+            *slot = Slot::default();
+        }
+    }
+
+    /// Claims the free slot `index` for a child of `owner` with `options`, whose exit operation is
+    /// `exit`.
+    fn claim(&mut self, index: u32, exit: OpId, options: ChildOptions, owner: Owner) {
+        if let Some(slot) = self.slot(index) {
+            (slot.exit, slot.end, slot.owner) = (Some(exit), options.end, owner);
+        }
+        if let Some(unreaped) = self.unreaped(index) {
+            lock(unreaped).tree = options.tree != Tree::Alone;
+        }
+    }
+
+    /// The owner of the child of the slot `index`.
+    fn owner(&self, index: u32) -> Owner {
+        self.slots.get(index as usize).map_or(Owner::Driver, |slot| slot.owner)
     }
 
     /// Whether the kernel gives process descriptors, or the system needs none. It opens one for
@@ -584,26 +671,8 @@ impl Children {
         if id.driver != self.driver {
             return Err(SignalChildError::OtherDriver);
         }
-        let slot = self.get(id).ok_or(SignalChildError::Reaped)?;
-        let process = slot.process.as_ref().ok_or(SignalChildError::Reaped)?;
-        if tree && !slot.tree {
-            return Err(SignalChildError::NoTree);
-        }
-        // The group ID names this group only while the driver holds its leader unreaped, and on
-        // macOS the process ID names the child only then. Another waiter of the process can take
-        // the status of a child, so the driver looks first, and the look reaps nothing. Only this
-        // thread reaps for the driver: on io_uring, the kernel reaps for `IORING_OP_WAITID` only in
-        // an entry of this thread to the ring. So no reap of the driver comes between this look
-        // and the signal.
-        if (tree || cfg!(target_os = "macos")) && !unsafe_call::held(process) {
-            return Err(SignalChildError::Reaped);
-        }
-        if tree {
-            unsafe_call::kill_group(slot.pid, signal)
-        } else {
-            unsafe_call::send_signal(process, signal)
-        }
-        .map_err(refusal)
+        let unreaped = self.unreaped(id.index).ok_or(SignalChildError::Reaped)?;
+        send(unreaped, id.generation, signal, tree)
     }
 
     /// Whether the child of the slot `index` has [`End::Kill`].
@@ -614,16 +683,15 @@ impl Children {
     /// Applies [`End::Kill`] to the child of the slot `index`: a kill of the child, or of each
     /// process of its tree. A child with [`End::Keep`], or one that ended already, changes nothing.
     pub(super) fn kill(&self, index: u32) {
-        let Some(slot) = self.slots.get(index as usize) else {
-            return;
-        };
-        if slot.end == End::Kill {
-            let id = ChildId {
-                driver: self.driver,
-                index,
-                generation: slot.generation,
+        if self.kills(index)
+            && let Some(unreaped) = self.unreaped(index)
+        {
+            let (generation, tree) = {
+                let unreaped = lock(unreaped);
+                (unreaped.generation, unreaped.tree)
             };
-            drop(self.signal(id, SIGKILL, slot.tree));
+            // Only the home changes the generation, so it still names this child.
+            drop(send(unreaped, generation, SIGKILL, tree));
         }
     }
 
@@ -639,53 +707,78 @@ impl Children {
         ring: bool,
         info: &mut sys::SigInfo,
     ) -> Option<i32> {
-        // An exit operation has its entry only while its slot has the handle.
-        let Some(process) = self.slots.get(index as usize).and_then(|slot| slot.process.as_ref()) else {
-            return Some(res);
+        // The ring reaps for a child that no movable child owns.
+        let ring = ring && self.owner(index) == Owner::Driver;
+        let keeps = self.ending && !self.kills(index);
+        // The home reaps under the lock of the child, and the handle ends in the same hold. So a
+        // signal of a movable child on another thread comes before the reap, or finds no handle.
+        let ended = {
+            let Some(unreaped) = self.unreaped.get(index as usize) else {
+                return Some(res);
+            };
+            let mut unreaped = lock(unreaped);
+            // An exit operation has its entry only while its slot has the handle.
+            let Some(process) = unreaped.process.as_ref() else {
+                return Some(res);
+            };
+            let reaped = (res == -ECANCELED || (res >= 0 && !ring)).then(|| unsafe_call::reap(process, info));
+            let ended = match (res, reaped) {
+                (res, None) => Some((res, Kept::No)),
+                (_, Some(Ok(true))) => Some((0, Kept::No)),
+                // Only teardown cancels an exit operation, for a child with `End::Keep`. The home
+                // reaps a child that ended just then, and it counts a child that runs.
+                (res, Some(_)) if res == -ECANCELED => Some((-ECANCELED, Kept::Yes)),
+                // The descriptor is readable, or the exit event of the process came: the child
+                // ended. A child that another process traces shows its status to that process
+                // first, and on macOS the exit event can come before the status, so the poll
+                // repeats until the status is ready.
+                (_, Some(Ok(false))) if keeps => Some((-ECANCELED, Kept::Yes)),
+                (_, Some(Ok(false))) => None,
+                (_, Some(Err(errno))) => Some((-errno, Kept::No)),
+            };
+            if ended.is_some() {
+                unregister(&mut unreaped);
+            }
+            ended
         };
-        let result = match res {
-            // Only teardown cancels an exit operation, for a child with `End::Keep`. The home
-            // reaps a child that ended just then, and it counts a child that runs.
-            res if res == -ECANCELED => match unsafe_call::reap(process, info) {
-                Ok(true) => 0,
-                _ => {
-                    self.kept = self.kept.saturating_add(1);
-                    -ECANCELED
+        let Some((result, kept)) = ended else {
+            // At most one entry for each child, so the capacity of the list holds it.
+            self.again.push(id);
+            #[cfg(target_os = "linux")]
+            let now = self.clock.now();
+            if let Some(slot) = self.slot(index) {
+                slot.misses = slot.misses.saturating_add(1);
+                #[cfg(target_os = "linux")]
+                {
+                    let delay = core::time::Duration::from_micros(delay_us(slot.misses));
+                    // A due time past the last instant of the clock never comes.
+                    slot.due = now.checked_add(delay).ok();
                 }
-            },
-            res if res < 0 || ring => res,
-            // The descriptor is readable, or the exit event of the process came: the child ended.
-            // A child that another process traces shows its status to that process first, and
-            // on macOS the exit event can come before the status, so the poll repeats until the
-            // status is ready.
-            _ => match unsafe_call::reap(process, info) {
-                Ok(true) => 0,
-                Ok(false) if self.ending && !self.kills(index) => {
-                    self.kept = self.kept.saturating_add(1);
-                    -ECANCELED
-                }
-                Ok(false) => {
-                    // At most one entry for each child, so the capacity of the list holds it.
-                    self.again.push(id);
-                    #[cfg(target_os = "linux")]
-                    let now = self.clock.now();
-                    if let Some(slot) = self.slot(index) {
-                        slot.misses = slot.misses.saturating_add(1);
-                        #[cfg(target_os = "linux")]
-                        {
-                            let delay = core::time::Duration::from_micros(delay_us(slot.misses));
-                            // A due time past the last instant of the clock never comes.
-                            slot.due = now.checked_add(delay).ok();
-                        }
-                    }
-                    return None;
-                }
-                Err(errno) => -errno,
-            },
+            }
+            return None;
         };
-        self.release(index);
+        if kept == Kept::Yes {
+            self.kept = self.kept.saturating_add(1);
+        }
+        if let Some(slot) = self.slot(index) {
+            *slot = Slot::default();
+        }
         Some(result)
     }
+}
+
+/// Whether teardown left a child unreaped, because it still ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    Yes,
+    No,
+}
+
+/// Ends the handle of `unreaped`: it closes the handle, and the identity of the child is stale
+/// from now on.
+fn unregister(unreaped: &mut Unreaped) {
+    unreaped.generation = unreaped.generation.wrapping_add(1);
+    unreaped.process = None;
 }
 
 /// The error of a signal that the system refused. A child that ended and that the kernel reaped
@@ -888,39 +981,244 @@ fn exit_poll(child: c_int) -> Sqe {
     }
 }
 
-/// The poll of the exit of the child of `slot` after a poll that found no status, at its due
-/// time. On Linux, the process descriptor stays readable after the exit, also while a tracer holds
-/// the status, so the driver waits for the due time with the timer of the children first.
+/// The poll of the exit of the child of `slot`, whose handle is `process`, after a poll that found
+/// no status, at its due time. On Linux, the process descriptor stays readable after the exit, also
+/// while a tracer holds the status, so the driver waits for the due time with the timer of the
+/// children first.
 #[cfg(target_os = "linux")]
-fn again_poll(slot: &Slot) -> Option<Sqe> {
-    slot.process.as_ref().map(|process| exit_poll(number(process)))
+fn again_poll(_slot: &Slot, process: &Process) -> Sqe {
+    exit_poll(number(process))
 }
 
-/// The poll of the exit of the child of `slot` after a poll that found no status. On macOS, the
-/// exit event can come before the status: on macOS 27.2.1, the status was not ready at the event
-/// in 16 % to 56 % of the exits, in four runs of 2000. The exit event came already, so the kqueue
-/// waits the time of [`delay_us`] in a timer entry.
+/// The poll of the exit of the child of `slot`, whose handle is `process`, after a poll that found
+/// no status. On macOS, the exit event can come before the status: on macOS 27.2.1, the status was
+/// not ready at the event in 16 % to 56 % of the exits, in four runs of 2000. The exit event came
+/// already, so the kqueue waits the time of [`delay_us`] in a timer entry.
 #[cfg(target_os = "macos")]
-fn again_poll(slot: &Slot) -> Option<Sqe> {
-    let process = slot.process.as_ref()?;
-    Some(Sqe {
+fn again_poll(slot: &Slot, process: &Process) -> Sqe {
+    Sqe {
         rw_flags: super::poller::ELAPSED,
         off: delay_us(slot.misses),
         ..Sqe::poll_readable(number(process))
-    })
+    }
+}
+
+#[cfg(feature = "movable")]
+impl Driver {
+    /// Takes `child` for a movable child, with `options`, as [`Driver::adopt_child`] does, with no
+    /// resource slot for its pipe ends.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Driver::adopt_child`], with no [`Reason::Resources`].
+    pub(crate) fn adopt_movable(
+        &mut self,
+        child: std::process::Child,
+        options: ChildOptions,
+    ) -> Result<MovableChild, Refused<std::process::Child>> {
+        let registration = self.adopt_into_slot(child, options, Owner::Movable, adopted)?;
+        Ok(self.movable_child(registration))
+    }
+
+    /// Takes the child of the process descriptor `process` for a movable child, with `options`, as
+    /// [`Driver::adopt_pidfd`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Driver::adopt_pidfd`].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn adopt_pidfd_movable(
+        &mut self,
+        process: OwnedFd,
+        options: ChildOptions,
+    ) -> Result<MovableChild, Refused<OwnedFd>> {
+        let registration = self.adopt_into_slot(process, options, Owner::Movable, adopted_pidfd)?;
+        Ok(self.movable_child(registration))
+    }
+}
+
+/// Takes the handle of `child`, which the caller started and holds unreaped, with the tree `tree`,
+/// and its piped standard streams. A refusal gives the child back.
+fn adopted(mut child: std::process::Child, tree: Tree) -> Result<Spawned, (Reason, std::process::Child)> {
+    // The standard library keeps the status that its own wait took. Such a child is reaped, and
+    // its process ID can name another process now, so the driver opens no handle for it. A child
+    // that is not reaped keeps its process ID, so the handle names it.
+    let opened = match child.try_wait() {
+        Ok(None) => {
+            grouped(tree, child.id()).and_then(|()| unsafe_call::open(child.id()).map_err(|_| Reason::Unsupported))
+        }
+        Ok(Some(_)) | Err(_) => Err(Reason::Exited),
+    };
+    match opened {
+        Ok(process) => Ok(Spawned {
+            process,
+            pid: child.id(),
+            stdin: child.stdin.take().map(OwnedFd::from),
+            stdout: child.stdout.take().map(OwnedFd::from),
+            stderr: child.stderr.take().map(OwnedFd::from),
+        }),
+        Err(reason) => Err((reason, child)),
+    }
+}
+
+/// Takes the child of the process descriptor `process`, with the tree `tree`. A refusal gives the
+/// descriptor back.
+#[cfg(target_os = "linux")]
+fn adopted_pidfd(process: OwnedFd, tree: Tree) -> Result<Spawned, (Reason, OwnedFd)> {
+    // A descriptor of no unreaped child of this process gives `ECHILD`, and one that is no
+    // process descriptor gives `EINVAL`.
+    let pid = if unsafe_call::held(&process) {
+        pid_of(&process)
+    } else {
+        Err(Reason::NotChild)
+    };
+    match pid.and_then(|pid| grouped(tree, pid).map(|()| pid)) {
+        Ok(pid) => Ok(Spawned {
+            process,
+            pid,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+        }),
+        Err(reason) => Err((reason, process)),
+    }
+}
+
+/// What a caller gives for an adoption: the count of its piped standard streams.
+pub(crate) trait Streams {
+    fn streams(&self) -> u32;
+}
+
+impl Streams for std::process::Child {
+    fn streams(&self) -> u32 {
+        [self.stdin.is_some(), self.stdout.is_some(), self.stderr.is_some()]
+            .into_iter()
+            .map(u32::from)
+            .sum()
+    }
+}
+
+/// A process descriptor has no standard streams for the driver.
+impl Streams for OwnedFd {
+    fn streams(&self) -> u32 {
+        0
+    }
+}
+
+/// The owner of a child: the caller of the driver or a local type, or a movable type.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owner {
+    /// The pipe ends become resources of the driver, and only the home signals the child.
+    #[default]
+    Driver,
+    /// The pipe ends stay with the child, which signals from any thread ([`Signals`]).
+    #[cfg(feature = "movable")]
+    Movable,
+}
+
+impl Owner {
+    /// The resource slots that `streams` pipe ends of a child of this owner take.
+    const fn streams(self, streams: u32) -> u32 {
+        match self {
+            Self::Driver => streams,
+            #[cfg(feature = "movable")]
+            Self::Movable => 0,
+        }
+    }
+}
+
+/// A child that its home registered: its identity, its exit, and the parent ends of its piped
+/// standard streams, which its owner takes.
+#[derive(Debug)]
+pub(crate) struct Registration {
+    id: ChildId,
+    pid: u32,
+    exit: Exit,
+    pipes: [Option<OwnedFd>; 3],
+}
+
+/// The child that the end of a spawn gives: a child of the driver, or a movable child.
+#[derive(Debug)]
+pub(crate) enum Registered {
+    Driver(Child),
+    #[cfg(feature = "movable")]
+    Movable(MovableChild),
+}
+
+/// The parts of a child that a movable type owns: its exit, which its home observes, the lock
+/// through which a signal reaches it from any thread, and the parent ends of its piped standard
+/// streams, which no driver owns. Each pipe end has `O_NONBLOCK` as each worker of the backend
+/// needs it.
+#[cfg(feature = "movable")]
+#[derive(Debug)]
+pub(crate) struct MovableChild {
+    pub(crate) pid: u32,
+    pub(crate) exit: Exit,
+    pub(crate) signals: Signals,
+    pub(crate) stdin: Option<OwnedFd>,
+    pub(crate) stdout: Option<OwnedFd>,
+    pub(crate) stderr: Option<OwnedFd>,
+}
+
+/// The lock of the slot of a movable child at its home, through which a signal reaches the child
+/// from any thread ([`Unreaped`]).
+#[cfg(feature = "movable")]
+#[derive(Debug)]
+pub(crate) struct Signals {
+    locks: Locks,
+    index: u32,
+    generation: u32,
+}
+
+#[cfg(feature = "movable")]
+impl Signals {
+    /// Sends `signal` to the child, or to each process of its tree when `tree` holds, as
+    /// [`Driver::signal_child`] and [`Driver::signal_tree`] do.
+    pub(crate) fn send(&self, signal: Signal, tree: bool) -> Result<(), SignalChildError> {
+        self.raw(signal.as_raw(), tree)
+    }
+
+    /// Kills the child, or each process of its tree when `tree` holds.
+    pub(crate) fn kill(&self, tree: bool) -> Result<(), SignalChildError> {
+        self.raw(SIGKILL, tree)
+    }
+
+    fn raw(&self, signal: c_int, tree: bool) -> Result<(), SignalChildError> {
+        let unreaped = self.locks.get(self.index as usize).ok_or(SignalChildError::Reaped)?;
+        send(unreaped, self.generation, signal, tree)
+    }
 }
 
 /// The output of a spawn: the child, or the error of the spawn.
 pub(crate) fn spawned_child(result: i32, held: &mut Held) -> Option<io::Result<Child>> {
+    Some(match registered(result, held) {
+        Ok(Registered::Driver(child)) => Ok(child),
+        #[cfg(feature = "movable")]
+        Ok(Registered::Movable(_)) => Err(io::Error::from_raw_os_error(EIO)),
+        Err(error) => Err(error),
+    })
+}
+
+/// The output of the spawn of a movable child: its parts, or the error of the spawn.
+#[cfg(feature = "movable")]
+pub(crate) fn spawned_movable(result: i32, held: &mut Held) -> Option<io::Result<MovableChild>> {
+    Some(registered(result, held).and_then(|registered| match registered {
+        Registered::Movable(child) => Ok(child),
+        Registered::Driver(_) => Err(io::Error::from_raw_os_error(EIO)),
+    }))
+}
+
+/// The child that the end of a spawn registered, or the error of the spawn.
+fn registered(result: i32, held: &mut Held) -> io::Result<Registered> {
     if result >= 0
         && let Payload::Spawn { child, .. } = &mut held.payload
         && let Some(child) = child.take()
     {
-        return Some(Ok(child));
+        return Ok(child);
     }
-    Some(Err(io::Error::from_raw_os_error(
+    Err(io::Error::from_raw_os_error(
         result.checked_neg().filter(|errno| *errno > 0).unwrap_or(EIO),
-    )))
+    ))
 }
 
 impl Driver {
@@ -953,6 +1251,22 @@ impl Driver {
         command: Command,
         options: ChildOptions,
     ) -> Result<Operation<'static, io::Result<Child>>, Refused<Command>> {
+        let completion = self.start_spawn(command, options, Owner::Driver)?;
+        Ok(Operation::new(completion, spawned_child))
+    }
+
+    /// Starts the spawn of `command` with `options` for a child of `owner`, as [`Driver::spawn`]
+    /// does. A movable child takes no resource slot for its pipe ends.
+    #[expect(
+        clippy::result_large_err,
+        reason = "a refusal gives the caller its `Command` back, which the design requires, and a refusal ends the call"
+    )]
+    pub(crate) fn start_spawn(
+        &mut self,
+        command: Command,
+        options: ChildOptions,
+        owner: Owner,
+    ) -> Result<Completion, Refused<Command>> {
         #[expect(clippy::result_large_err, reason = "the refusal gives the command back")]
         let refuse = |reason, value| Err(Refused { reason, value });
         let Some(index) = self.children.free() else {
@@ -964,14 +1278,15 @@ impl Driver {
         let Some(submitter) = self.blocking.clone() else {
             return refuse(Reason::Blocking, command);
         };
-        if !self.resources.reserve(STREAMS) {
+        let streams = owner.streams(STREAMS);
+        if !self.resources.reserve(streams) {
             return refuse(Reason::Resources, command);
         }
         // The exit operation starts with the spawn, so the end of the job always has its slot.
         let exit = match self.open_exit(index, 0) {
             Ok(exit) => exit,
             Err(reason) => {
-                self.resources.unreserve(STREAMS);
+                self.resources.unreserve(streams);
                 return refuse(reason, command);
             }
         };
@@ -990,17 +1305,14 @@ impl Driver {
         };
         match self.open_with(tag, 0, job, held) {
             Ok(id) => {
-                if let Some(slot) = self.children.slot(index) {
-                    (slot.exit, slot.tree, slot.end) = (Some(exit), options.tree != Tree::Alone, options.end);
-                }
+                self.children.claim(index, exit, options, owner);
                 // At most one entry for each operation, so the capacity of the list holds it.
                 self.jobs.push(id);
-                let completion = self.completion(id, false);
-                Ok(Operation::new(completion, spawned_child))
+                Ok(self.completion(id, false))
             }
             Err((reason, job)) => {
                 self.end_exit(exit);
-                self.resources.unreserve(STREAMS);
+                self.resources.unreserve(streams);
                 refuse(reason, job.command)
             }
         }
@@ -1024,31 +1336,9 @@ impl Driver {
         child: std::process::Child,
         options: ChildOptions,
     ) -> Result<Child, Refused<std::process::Child>> {
-        let streams = [child.stdin.is_some(), child.stdout.is_some(), child.stderr.is_some()]
-            .into_iter()
-            .map(u32::from)
-            .sum();
-        self.adopt_into_slot(child, streams, options, |mut child| {
-            // The standard library keeps the status that its own wait took. Such a child is
-            // reaped, and its process ID can name another process now, so the driver opens no
-            // handle for it. A child that is not reaped keeps its process ID, so the handle names
-            // it.
-            let opened = match child.try_wait() {
-                Ok(None) => grouped(options.tree, child.id())
-                    .and_then(|()| unsafe_call::open(child.id()).map_err(|_| Reason::Unsupported)),
-                Ok(Some(_)) | Err(_) => Err(Reason::Exited),
-            };
-            match opened {
-                Ok(process) => Ok(Spawned {
-                    process,
-                    pid: child.id(),
-                    stdin: child.stdin.take().map(OwnedFd::from),
-                    stdout: child.stdout.take().map(OwnedFd::from),
-                    stderr: child.stderr.take().map(OwnedFd::from),
-                }),
-                Err(reason) => Err((reason, child)),
-            }
-        })
+        let streams = child.streams();
+        let registration = self.adopt_into_slot(child, options, Owner::Driver, adopted)?;
+        Ok(self.driver_child(registration, streams))
     }
 
     /// Takes the child of the process descriptor `process` (pidfd), with `options`: a child of
@@ -1072,36 +1362,20 @@ impl Driver {
     /// or [`Reason::Operations`] or [`Reason::Queue`] when the driver has no room for the operation.
     #[cfg(target_os = "linux")]
     pub fn adopt_pidfd(&mut self, process: OwnedFd, options: ChildOptions) -> Result<Child, Refused<OwnedFd>> {
-        self.adopt_into_slot(process, 0, options, |process| {
-            // A descriptor of no unreaped child of this process gives `ECHILD`, and one that is no
-            // process descriptor gives `EINVAL`.
-            let pid = if unsafe_call::held(&process) {
-                pid_of(&process)
-            } else {
-                Err(Reason::NotChild)
-            };
-            match pid.and_then(|pid| grouped(options.tree, pid).map(|()| pid)) {
-                Ok(pid) => Ok(Spawned {
-                    process,
-                    pid,
-                    stdin: None,
-                    stdout: None,
-                    stderr: None,
-                }),
-                Err(reason) => Err((reason, process)),
-            }
-        })
+        let registration = self.adopt_into_slot(process, options, Owner::Driver, adopted_pidfd)?;
+        Ok(self.driver_child(registration, 0))
     }
 
-    /// Takes the child that `take` gives from `value`, with `streams` piped standard streams, into
-    /// a free child slot, with `options`. A refusal of `take` gives `value` back with its reason.
-    fn adopt_into_slot<T>(
+    /// Takes the child that `take` gives from `value` and the tree of `options`, with each of its
+    /// piped standard streams, into a free child slot, for `owner`. A child of the driver reserves
+    /// a resource slot for each stream. A refusal of `take` gives `value` back with its reason.
+    pub(crate) fn adopt_into_slot<T: Streams>(
         &mut self,
         value: T,
-        streams: u32,
         options: ChildOptions,
-        take: impl FnOnce(T) -> Result<Spawned, (Reason, T)>,
-    ) -> Result<Child, Refused<T>> {
+        owner: Owner,
+        take: impl FnOnce(T, Tree) -> Result<Spawned, (Reason, T)>,
+    ) -> Result<Registration, Refused<T>> {
         let refuse = |reason, value| Err(Refused { reason, value });
         let Some(index) = self.children.free() else {
             return refuse(Reason::Children, value);
@@ -1109,6 +1383,7 @@ impl Driver {
         if !self.children.descriptors() {
             return refuse(Reason::Unsupported, value);
         }
+        let streams = owner.streams(value.streams());
         if !self.resources.reserve(streams) {
             return refuse(Reason::Resources, value);
         }
@@ -1119,7 +1394,7 @@ impl Driver {
                 return refuse(reason, value);
             }
         };
-        let spawned = match take(value) {
+        let spawned = match take(value, options.tree) {
             Ok(spawned) => spawned,
             Err((reason, value)) => {
                 self.end_exit(exit);
@@ -1127,10 +1402,8 @@ impl Driver {
                 return refuse(reason, value);
             }
         };
-        if let Some(slot) = self.children.slot(index) {
-            (slot.exit, slot.tree, slot.end) = (Some(exit), options.tree != Tree::Alone, options.end);
-        }
-        Ok(self.register(index, exit, spawned, streams))
+        self.children.claim(index, exit, options, owner);
+        Ok(self.register(index, exit, spawned))
     }
 
     /// Sends `signal` to `child`, so that a reused process ID is never the target: on Linux through
@@ -1214,19 +1487,59 @@ impl Driver {
         self.complete_now(exit, -ECANCELED);
     }
 
-    /// Registers the child of `spawned` in the slot `index`: its handle, its pipe ends, which take
-    /// `reserved` reserved resource slots, and the entry of its exit operation `exit`. The queue
-    /// has room for the entry.
+    /// Registers the child of `spawned` in the slot `index`: its handle, which goes under the lock
+    /// of the slot, and the entry of its exit operation `exit`. A child that a movable type owns
+    /// waits for its exit with a poll, so that the home reaps it under that lock. The queue has
+    /// room for the entry. Gives the child with the parent ends of its piped standard streams.
     #[expect(unsafe_code, reason = "the entry of the exit operation names its own payload")]
-    fn register(&mut self, index: u32, exit: OpId, spawned: Spawned, reserved: u32) -> Child {
-        let child = number(&spawned.process);
-        let (generation, end) = match self.children.slot(index) {
-            Some(slot) => {
-                (slot.process, slot.pid) = (Some(spawned.process), spawned.pid.cast_signed());
-                (slot.generation, slot.end)
-            }
-            None => (0, End::Keep),
-        };
+    fn register(&mut self, index: u32, exit: OpId, spawned: Spawned) -> Registration {
+        let Spawned {
+            process,
+            pid,
+            stdin,
+            stdout,
+            stderr,
+        } = spawned;
+        let child = number(&process);
+        let (end, owner) = self
+            .children
+            .slots
+            .get(index as usize)
+            .map_or((End::Keep, Owner::Driver), |slot| (slot.end, slot.owner));
+        let generation = self.children.unreaped(index).map_or(0, |unreaped| {
+            let mut unreaped = lock(unreaped);
+            (unreaped.process, unreaped.pid) = (Some(process), pid.cast_signed());
+            unreaped.generation
+        });
+        let ring = self.report.route(Call::WaitChild) == Route::Ring && owner == Owner::Driver;
+        // SAFETY: the entry names the status structure in the payload of `exit`, which stays in
+        // its slot until the terminal event, and the descriptor, which the child slot keeps open
+        // until that event. The caller made room in the queue.
+        unsafe { self.push(exit, |held| exit_entry(ring, child, held)) };
+        Registration {
+            id: ChildId {
+                driver: self.children.driver,
+                index,
+                generation,
+            },
+            pid,
+            exit: Exit {
+                operation: self.completion(exit, end == End::Kill),
+                status: None,
+            },
+            pipes: [stdin, stdout, stderr],
+        }
+    }
+
+    /// The child of the driver of `registration`: each pipe end becomes a resource of the driver,
+    /// in one of the `reserved` resource slots, and the slots that no pipe end takes return.
+    fn driver_child(&mut self, registration: Registration, reserved: u32) -> Child {
+        let Registration {
+            id,
+            pid,
+            exit,
+            pipes: [stdin, stdout, stderr],
+        } = registration;
         let mut used = 0;
         let mut pipe = |fd: Option<OwnedFd>| {
             // A pipe end that a caller made nonblocking ends each read and write at once.
@@ -1235,33 +1548,66 @@ impl Driver {
             used += 1;
             Some(resource)
         };
-        let stdin = pipe(spawned.stdin).map(|resource| PipeWriter {
+        let stdin = pipe(stdin).map(|resource| PipeWriter {
             write: WriteHalf { resource },
         });
-        let stdout = pipe(spawned.stdout).map(|resource| PipeReader {
+        let stdout = pipe(stdout).map(|resource| PipeReader {
             read: ReadHalf { resource },
         });
-        let stderr = pipe(spawned.stderr).map(|resource| PipeReader {
+        let stderr = pipe(stderr).map(|resource| PipeReader {
             read: ReadHalf { resource },
         });
         self.resources.unreserve(reserved.saturating_sub(used));
-        let ring = self.report.route(Call::WaitChild) == Route::Ring;
-        // SAFETY: the entry names the status structure in the payload of `exit`, which stays in
-        // its slot until the terminal event, and the descriptor, which the child slot keeps open
-        // until that event. The caller made room in the queue.
-        unsafe { self.push(exit, |held| exit_entry(ring, child, held)) };
         Child {
             stdin,
             stdout,
             stderr,
-            id: ChildId {
-                driver: self.children.driver,
-                index,
-                generation,
+            id,
+            pid,
+            exit,
+        }
+    }
+
+    /// The parts of the movable child of `registration`: each pipe end gets `O_NONBLOCK` as each
+    /// worker of the backend needs it, and the lock of its slot lets a signal reach it from any
+    /// thread.
+    #[cfg(feature = "movable")]
+    fn movable_child(&self, registration: Registration) -> MovableChild {
+        let Registration {
+            id,
+            pid,
+            exit,
+            pipes: [stdin, stdout, stderr],
+        } = registration;
+        let nonblocking = self.polls_pipes();
+        // A pipe end whose flag does not change closes: no worker can wait on it.
+        let flagged = |fd: Option<OwnedFd>| {
+            fd.filter(|fd| super::pipe::set_nonblocking(std::os::fd::AsFd::as_fd(fd), nonblocking))
+        };
+        MovableChild {
+            pid,
+            exit,
+            signals: Signals {
+                locks: alloc::sync::Arc::clone(&self.children.unreaped),
+                index: id.index,
+                generation: id.generation,
             },
-            pid: spawned.pid,
-            exit: self.completion(exit, end == End::Kill),
-            status: None,
+            stdin: flagged(stdin),
+            stdout: flagged(stdout),
+            stderr: flagged(stderr),
+        }
+    }
+
+    /// The child of `registration` for the owner that its slot names: a child of the driver, or a
+    /// movable child. The pipe ends of the child took `reserved` resource slots.
+    fn registered(&mut self, registration: Registration, reserved: u32) -> Registered {
+        match self.children.owner(registration.id.index) {
+            Owner::Driver => Registered::Driver(self.driver_child(registration, reserved)),
+            #[cfg(feature = "movable")]
+            Owner::Movable => {
+                self.resources.unreserve(reserved);
+                Registered::Movable(self.movable_child(registration))
+            }
         }
     }
 
@@ -1277,14 +1623,17 @@ impl Driver {
                     Ok(Err(error)) => error.raw_os_error().unwrap_or(EIO),
                     _ => EIO,
                 };
+                let streams = self.children.owner(index).streams(STREAMS);
                 self.children.release(index);
                 self.end_exit(exit);
-                self.resources.unreserve(STREAMS);
+                self.resources.unreserve(streams);
                 self.complete_now(id, -errno);
                 return;
             }
         };
-        let child = self.register(index, exit, spawned, STREAMS);
+        let reserved = self.children.owner(index).streams(STREAMS);
+        let registration = self.register(index, exit, spawned);
+        let child = self.registered(registration, reserved);
         if let Some(slot) = self.shared.entries.get(id.index() as usize) {
             slot.update(id, |held| {
                 if let Some(Held {
@@ -1341,12 +1690,12 @@ impl Driver {
         // Each step takes an entry out of the list or passes it, so the loop ends after at most
         // two steps for each entry.
         while let Some(&id) = self.children.again.get(index) {
-            let slot = match self.table.resources(id) {
+            let (slot, unreaped) = match self.table.resources(id) {
                 Some(&Tag {
                     kind: Kind::Exit(child),
                     ..
-                }) => self.children.slots.get(child as usize),
-                _ => None,
+                }) => (self.children.slots.get(child as usize), self.children.unreaped(child)),
+                _ => (None, None),
             };
             // One clock gives each instant of the children, so their nanoseconds compare.
             #[cfg(target_os = "linux")]
@@ -1364,7 +1713,11 @@ impl Driver {
                 index += 1;
                 continue;
             }
-            if let Some(poll) = slot.and_then(again_poll) {
+            let poll = slot.zip(unreaped).and_then(|(slot, unreaped)| {
+                let unreaped = lock(unreaped);
+                unreaped.process.as_ref().map(|process| again_poll(slot, process))
+            });
+            if let Some(poll) = poll {
                 let entry = poll.with_user_data(id.user_data());
                 // SAFETY: a poll names no memory.
                 if unsafe { super::push_now(&mut self.queue, &entry) }.is_err() {
