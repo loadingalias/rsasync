@@ -9,9 +9,7 @@ nextest-run = ["nextest", "run"]
 [target.wasm32-wasip1]
 runner = "wasmtime"
 
-# The Linux tests of this Mac: `cargo xtask test --target aarch64-unknown-linux-musl`
-# runs each test binary in the Docker VM (`probe/linux-runner.sh`). On a Linux host,
-# the runner runs the binary itself.
+# A host that is not Linux links the Linux build with the LLD of the toolchain, to
+# read its machine code and its stack frames. The Linux tests run on a Linux host.
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
-runner = "probe/linux-runner.sh"
