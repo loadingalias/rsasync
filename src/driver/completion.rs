@@ -134,8 +134,8 @@ impl Completion {
         take: impl FnOnce(i32, &mut Held, &Self) -> T,
     ) -> Poll<Result<T, Gone>> {
         let this = &*self;
-        let polled = crate::task::with_driver_task(cx.waker(), take, |driver, task, take| {
-            driver.poll_home(&this.shared, this.id, task, cx.waker(), |result, held| {
+        let polled = crate::task::with_driver_task(cx.waker(), take, |driver, polled, take| {
+            driver.poll_home(&this.shared, this.id, polled.task(), polled.waker(), |result, held| {
                 take(result, held, this)
             })
         });

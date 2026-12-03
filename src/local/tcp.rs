@@ -386,8 +386,7 @@ impl TcpStream {
     /// A refusal, with the lease, with the reason of `Driver::admit`, for example `Reason::Full`
     /// when the queue has no room: wait with [`TcpStream::room`], then admit it again.
     pub fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
-        let write: &mut driver::WriteHalf = self.inner.resource.as_mut();
-        submit(lease, |driver, lease| driver.admit(write, lease))
+        super::admit(self.inner.resource.as_mut(), lease)
     }
 
     /// The progress of the send queue, with no system call, as

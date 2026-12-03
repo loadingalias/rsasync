@@ -360,7 +360,9 @@ pub(super) fn post(home: &Arc<driver::Home>) -> bool {
 impl Local {
     /// Calls `f` with the driver of this owner and `value`, or gives `value` back. The owner of
     /// `block_on` makes its driver here the first time, and its home gets its ring. A driver that
-    /// does not start fails the owner: the next turn gives its error (`Drive`).
+    /// does not start fails the owner: the next turn gives its error (`Drive`). It is inline in each
+    /// call of the driver: the access is a few loads, and a call costs a frame.
+    #[inline(always)]
     pub(super) fn with_driver<V, R>(&self, value: V, f: impl FnOnce(&mut Driver, V) -> R) -> Result<R, V> {
         let Ok(mut slot) = self.driver.try_borrow_mut() else {
             return Err(value);

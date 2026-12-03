@@ -1013,6 +1013,43 @@ fn the_next_receive_gets_the_bytes_that_the_multishot_receive_took_after_a_dropp
     assert_eq!((kept.bytes(), kept.as_ptr()), (&b"kept"[..], slot));
 }
 
+/// A stream that closes gives the buffers that its multishot receive kept to the ring again, so the
+/// next stream receives into each slot of the pool at one time.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_stream_that_closes_gives_the_buffers_that_it_kept_to_the_ring_again() {
+    let budget = pool_budget();
+    let slot = Layout::from_size_align(64, 64).unwrap();
+    let mut driver = driver(Config::new().receives(Shot::Multi));
+    driver
+        .provide(Pool::new(&budget, NonZeroU32::new(KEPT_BUFFERS).unwrap(), slot).unwrap())
+        .unwrap();
+    // The bytes of each stream fill each slot of the pool: they are in the socket before the
+    // first receive, so each slot gets 64 of them.
+    let sent = numbered(0, 64 * KEPT_BUFFERS as usize);
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    peer.write_all(&sent).unwrap();
+    let receive = driver.recv_selected(&mut stream).unwrap();
+    let held = drive(&mut driver, receive).unwrap().unwrap();
+    // No receive waits: the multishot receive fills the other slots, and the stream keeps them.
+    for _ in 0..64 {
+        driver.turn().unwrap();
+    }
+    let close = driver.close(stream).unwrap();
+    drive(&mut driver, close).unwrap();
+    drop(held);
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    peer.write_all(&sent).unwrap();
+    let (mut buffers, mut received) = (Vec::new(), Vec::new());
+    while received.len() < sent.len() {
+        let receive = driver.recv_selected(&mut stream).unwrap();
+        let buffer = drive(&mut driver, receive).unwrap().unwrap();
+        received.extend_from_slice(buffer.bytes());
+        buffers.push(buffer);
+    }
+    assert_eq!(received, sent);
+}
+
 /// The kernel never writes a buffer that a caller holds: the multishot receive fills only the
 /// buffers of the ring, and a held buffer goes back to the ring only after its drop.
 #[test]

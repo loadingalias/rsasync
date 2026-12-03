@@ -436,9 +436,19 @@ fn a_receive_that_another_task_awaits_wakes_that_task(backend: Backend) {
         .unwrap();
 }
 
-/// A selected receive of a local stream that drops while it waits loses no byte, and a cancel ends
-/// the wait of a receive that has no bytes with `ECANCELED`. The next receives get the later bytes
-/// in order.
+/// Counts its wakes.
+#[derive(Default)]
+struct Wakes(core::sync::atomic::AtomicUsize);
+
+impl alloc::task::Wake for Wakes {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A selected receive of a local stream that drops while it waits loses no byte, also when a
+/// completion woke it before the drop, and a cancel ends the wait of a receive that has no bytes
+/// with `ECANCELED`. The next receives get the later bytes in order.
 fn a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -458,12 +468,34 @@ fn a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte(backe
             receive.cancel();
             let cancelled = receive.await.unwrap().unwrap_err();
             assert_eq!(cancelled.raw_os_error(), Some(crate::driver::ECANCELED));
+            // A completion wakes the receive, and it drops before its next poll, as the receive
+            // of a race that a timer wins.
+            let wakes = std::sync::Arc::new(Wakes::default());
+            let waker = core::task::Waker::from(std::sync::Arc::clone(&wakes));
+            let mut receive = read.recv_selected().unwrap();
+            let polled = Pin::new(&mut receive).poll(&mut core::task::Context::from_waker(&waker));
+            assert!(polled.is_pending(), "no byte came before the send");
+            let (sent, _lease) = client.send(Lease::from(b"kept".to_vec())).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap(), 4);
+            while wakes.0.load(core::sync::atomic::Ordering::SeqCst) == 0 {
+                yield_once().await;
+            }
+            drop(receive);
             for bytes in [&b"first"[..], b"second"] {
                 let (sent, _lease) = client.send(Lease::from(bytes.to_vec())).unwrap().await.unwrap();
                 assert_eq!(sent.unwrap(), bytes.len());
-                let received = read.recv_selected().unwrap().await.unwrap().unwrap();
-                assert_eq!(received.bytes(), bytes);
             }
+            // The next receive gets the bytes that woke the dropped receive, and the later receives
+            // get the rest in order.
+            let mut received = Vec::new();
+            while received.len() < b"keptfirstsecond".len() {
+                let buffer = read.recv_selected().unwrap().await.unwrap().unwrap();
+                if received.is_empty() {
+                    assert_eq!(buffer.bytes(), b"kept");
+                }
+                received.extend_from_slice(buffer.bytes());
+            }
+            assert_eq!(received, b"keptfirstsecond");
         })
         .unwrap();
 }

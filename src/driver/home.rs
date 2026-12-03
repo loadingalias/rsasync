@@ -80,6 +80,7 @@ pub(crate) enum Waiter {
 impl Waiter {
     /// Records `task` when the waker of the poll is the task's own waker, and else a clone of
     /// `waker`, unless the waiter wakes it already.
+    #[inline]
     pub(super) fn set(&mut self, task: Option<LocalTask>, waker: &core::task::Waker) {
         match (task, &*self) {
             (Some(task), _) => *self = Self::Task(task),

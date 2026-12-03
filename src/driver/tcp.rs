@@ -859,75 +859,113 @@ struct Direction {
     last: Option<OpId>,
 }
 
-/// No place of the [`Shelf`]: the end of a list.
+/// No identifier: the end of a list of the [`Shelf`].
 const NO_PLACE: u32 = u32::MAX;
 
-/// The filled buffers that the multishot receives of the streams of a driver keep for their next
-/// receives ([`Shot::Multi`](super::Shot::Multi)), as a list for the read direction of each
-/// stream. Each place holds one buffer, and the shelf has one place for each slot of the provided
-/// pool and one for each resource slot: the buffers of the pool, and one buffer of a caller that a
-/// receive copied into and dropped. So each kept buffer has a place, and a push allocates nothing.
-#[derive(Debug)]
+/// The buffers of the provided ring of a driver ([`Driver::provide`]), by their identifiers. The
+/// buffer of an identifier is in the kernel ring, or it is a filled buffer that the multishot
+/// receive of a stream keeps for its next receive ([`Shot::Multi`](super::Shot::Multi)), or the
+/// identifier is free. The kept buffers of the read direction of each stream are a list, oldest
+/// first. A buffer stays in the place of its identifier until a receive takes it, so a list moves
+/// no buffer, and a push allocates nothing.
+#[derive(Debug, Default)]
 pub(super) struct Shelf {
     places: Box<[Place]>,
-    /// The first free place, or `NO_PLACE`.
-    free: u32,
+    /// The identifiers with no buffer, which a refill fills from the pool, the last one first.
+    free: Vec<u16>,
 }
 
-/// One place of the [`Shelf`].
+/// The place of one identifier of the [`Shelf`].
 #[derive(Debug)]
 struct Place {
     buffer: Option<Backing>,
-    /// The next place of its list, or of the free places.
+    /// The next identifier of its list.
     next: u32,
 }
 
-impl Default for Shelf {
-    fn default() -> Self {
-        Self {
-            places: Box::default(),
-            free: NO_PLACE,
-        }
-    }
-}
-
 impl Shelf {
-    /// A shelf of `places` free places. It allocates here, one time, or refuses.
-    pub(super) fn new(places: u32) -> Result<Self, core::alloc::AllocError> {
+    /// A shelf of `buffers`, the buffer of each identifier, with no identifier free. It allocates
+    /// here, one time, or refuses.
+    pub(super) fn new(buffers: Vec<Option<Backing>>) -> Result<Self, core::alloc::AllocError> {
+        let mut places = Vec::new();
+        places
+            .try_reserve_exact(buffers.len())
+            .map_err(|_| core::alloc::AllocError)?;
+        places.extend(buffers.into_iter().map(|buffer| Place { buffer, next: NO_PLACE }));
         Ok(Self {
-            places: crate::memory::items(places, |index| Place {
-                buffer: None,
-                next: if index + 1 < places { index + 1 } else { NO_PLACE },
-            })?,
-            free: if places > 0 { 0 } else { NO_PLACE },
+            free: crate::memory::room(places.len())?,
+            places: places.into_boxed_slice(),
         })
     }
 
-    /// Puts `buffer` at the end of `list`, or at its start when `first`.
-    fn put(&mut self, list: &mut Shelved, buffer: Backing, first: bool) {
-        let place = self.free;
-        // Each kept buffer is a slot of the pool, or the one buffer of a caller of its stream.
-        let slot = self
-            .places
-            .get_mut(place as usize)
-            .expect("the shelf has a place for each kept buffer");
-        self.free = slot.next;
-        slot.buffer = Some(buffer);
-        if first || list.first == NO_PLACE {
-            slot.next = list.first;
-            if list.first == NO_PLACE {
-                list.last = place;
-            }
-            list.first = place;
-            list.start = 0;
-        } else {
-            slot.next = NO_PLACE;
-            if let Some(last) = self.places.get_mut(list.last as usize) {
-                last.next = place;
-            }
-            list.last = place;
+    /// The buffer of `bid`, while the identifier has one.
+    pub(super) fn buffer(&mut self, bid: u16) -> Option<&mut Backing> {
+        self.places.get_mut(usize::from(bid))?.buffer.as_mut()
+    }
+
+    /// Frees `bid` and drops its buffer, which goes back to its pool.
+    pub(super) fn free(&mut self, bid: u16) {
+        if let Some(place) = self.places.get_mut(usize::from(bid)) {
+            place.buffer = None;
+            // The free list has room for each identifier.
+            self.free.push(bid);
         }
+    }
+
+    /// The last free identifier, which the next [`provide`](Self::provide) fills. The refill of
+    /// each turn calls it and `provide` inline.
+    #[inline(always)]
+    pub(super) fn next_free(&self) -> Option<u16> {
+        self.free.last().copied()
+    }
+
+    /// Gives `buffer` to the last free identifier, and gives the identifier.
+    #[inline(always)]
+    pub(super) fn provide(&mut self, buffer: Backing) -> Option<u16> {
+        let bid = self.free.pop()?;
+        if let Some(place) = self.places.get_mut(usize::from(bid)) {
+            place.buffer = Some(buffer);
+        }
+        Some(bid)
+    }
+
+    /// Takes the buffer of `bid`, which the kernel filled for an operation, and frees the
+    /// identifier.
+    pub(super) fn take_filled(&mut self, bid: u16) -> Option<Backing> {
+        let buffer = self.places.get_mut(usize::from(bid))?.buffer.take()?;
+        self.free.push(bid);
+        Some(buffer)
+    }
+
+    /// Puts the buffer of `bid`, which the kernel filled with the `result` bytes that a result of a
+    /// receive counts, at the end of `list`. Gives whether it put it: a result with no byte frees
+    /// the identifier.
+    #[expect(unsafe_code, reason = "the kernel initialized the bytes that the result counts")]
+    fn put(&mut self, list: &mut Shelved, bid: u16, result: i32) -> bool {
+        let count = usize::try_from(result).unwrap_or(0);
+        let place = u32::from(bid);
+        let Some(buffer) = self
+            .places
+            .get_mut(usize::from(bid))
+            .and_then(|slot| slot.buffer.as_mut())
+            .filter(|_| count > 0)
+        else {
+            self.free(bid);
+            return false;
+        };
+        // SAFETY: a buffer of the pool has no initialized bytes when the ring gets it, and the
+        // kernel wrote the `count` bytes that its result counts at its start, at most the slot
+        // capacity that the ring names. The kernel does not write it again: the identifier is not
+        // in the ring until a take frees it.
+        unsafe { buffer.set_initialized(count) };
+        if list.first == NO_PLACE {
+            list.first = place;
+        } else if let Some(last) = self.places.get_mut(list.last as usize) {
+            last.next = place;
+        }
+        list.last = place;
         list.len += 1;
+        true
     }
 
     /// The first buffer of `list`, with the bytes that a receive took from its start.
@@ -936,24 +974,28 @@ impl Shelf {
         Some((buffer, list.start as usize))
     }
 
-    /// Takes the first buffer of `list`, with the bytes that a receive took from its start.
+    /// Takes the first buffer of `list`, with the bytes that a receive took from its start, and
+    /// frees its identifier. It is inline in the poll of a local receive.
+    #[inline(always)]
     fn take(&mut self, list: &mut Shelved) -> Option<(Backing, usize)> {
-        let place = list.first;
-        let slot = self.places.get_mut(place as usize)?;
-        let buffer = slot.buffer.take()?;
+        let bid = u16::try_from(list.first).ok()?;
+        let place = self.places.get_mut(usize::from(bid))?;
+        let buffer = place.buffer.take()?;
         let start = list.start as usize;
-        list.first = slot.next;
-        if list.first == NO_PLACE {
+        list.first = if list.first == list.last {
             list.last = NO_PLACE;
-        }
+            NO_PLACE
+        } else {
+            core::mem::replace(&mut place.next, NO_PLACE)
+        };
         list.start = 0;
         list.len -= 1;
-        slot.next = self.free;
-        self.free = place;
+        // The free list has room for each identifier.
+        self.free.push(bid);
         Some((buffer, start))
     }
 
-    /// Drops each buffer of `list`, whose slots go back to their pool.
+    /// Frees each identifier of `list`, whose buffers go back to their pool.
     pub(super) fn clear(&mut self, list: &mut Shelved) {
         while self.take(list).is_some() {}
     }
@@ -1219,16 +1261,13 @@ impl Directions {
         }
     }
 
-    /// Takes a completion of the multishot receive of the read direction, with `buffer` when it
-    /// filled one, which goes after the shelved buffers. A completion with no `more` ends the
-    /// receive with `result`. Gives whether the resource now needs the home, because a receive
-    /// waits, the receive ended, or the direction keeps its most buffers, and it is not in the
-    /// pending list yet. A `true` puts it there: the caller pushes it.
-    pub(super) fn received(&mut self, buffer: Option<Backing>, result: i32, more: bool, shelf: &mut Shelf) -> bool {
-        let filled = buffer.is_some();
-        if let Some(buffer) = buffer {
-            shelf.put(&mut self.shelved, buffer, false);
-        }
+    /// Takes a completion of the multishot receive of the read direction, with the identifier
+    /// `bid` of the buffer that it filled, which goes after the shelved buffers. A completion with
+    /// no `more` ends the receive with `result`. Gives whether the resource now needs the home,
+    /// because a receive waits, the receive ended, or the direction keeps its most buffers, and it
+    /// is not in the pending list yet. A `true` puts it there: the caller pushes it.
+    pub(super) fn received(&mut self, bid: Option<u16>, result: i32, more: bool, shelf: &mut Shelf) -> bool {
+        let filled = bid.is_some_and(|bid| shelf.put(&mut self.shelved, bid, result));
         // The end of the stream or the error follows the buffers that the direction keeps. An
         // empty ring ends no stream: a receive that waits then waits for a returned slot, and the
         // home arms again when one returns ([`Directions::starves`]). A cancel, at the bound or at
@@ -1366,8 +1405,9 @@ impl Directions {
     /// error fails the write direction, as [`Directions::queued`] does for a send of an operation.
     #[cfg(all(feature = "local", unix))]
     fn queue_sent(&mut self, result: i32) {
-        // `record_sent` counted each byte that went.
-        drop(core::mem::take(&mut self.sending));
+        // `record_sent` counted each byte that went. A record with no lease holds no send, so the
+        // other fields stay until the next start writes them.
+        drop(self.sending.lease.take());
         let head = &mut self.head;
         head.regions -= 1;
         head.runs = false;
@@ -2355,6 +2395,7 @@ impl Driver {
     /// [`Reason::Failed`] when the write direction failed, [`Reason::Busy`] while another send of
     /// the direction runs or waits or the close of the stream started, [`Reason::Unsupported`]
     /// for a stream with no send queue, or [`Reason::Resource`] for a stream of another driver.
+    #[inline]
     pub fn admit<W: AsMut<WriteHalf>>(&mut self, writer: &mut W, lease: Lease) -> Result<u64, Refused<Lease>> {
         let resource = writer.as_mut().resource;
         let table = &self.table;
@@ -3269,39 +3310,43 @@ impl Driver {
     ///
     /// As for [`Driver::recv_selected`].
     #[cfg(all(feature = "local", unix))]
+    #[inline(always)]
     pub(crate) fn by_record(&mut self, reader: &ReadHalf) -> Result<bool, Refused<()>> {
-        let resource = reader.resource;
-        self.own(resource, ())?;
-        if self.selected.is_none() {
-            return Err(Refused {
-                reason: Reason::Buffers,
-                value: (),
-            });
-        }
-        let (multi, table) = (self.report.receives() == Shot::Multi, &self.table);
-        Ok(multi
-            && self.resources.get(resource).is_some_and(|owned| {
+        let (multi, provided, table) = (
+            self.report.receives() == Shot::Multi,
+            self.selected.is_some(),
+            &self.table,
+        );
+        let reason = match self.resources.get(reader.resource) {
+            None => Reason::Resource,
+            Some(_) if !provided => Reason::Buffers,
+            Some(owned) => {
                 let directions = &owned.directions;
-                owned.medium == Medium::Stream
+                return Ok(multi
+                    && owned.medium == Medium::Stream
                     && (!directions.operated
                         || directions.read.first.is_none()
                             && directions.read.current.is_none_or(|current| !table.runs(current))
-                            && directions.kept.is_none())
-            }))
+                            && directions.kept.is_none()));
+            }
+        };
+        Err(Refused { reason, value: () })
     }
 
     /// The poll of a local receive of `resource` that takes the buffers of its multishot receive
     /// ([`Driver::by_record`]). It takes the first shelved buffer, the end of the stream or the
     /// error of the multishot receive, or `ECANCELED` when it is `cancelled`. Else the receive
-    /// waits: the record of the stream keeps the waiter, `task` or `waker`, which the next
-    /// completion wakes, and the multishot receive arms when it does not run. Gives `None` for a
-    /// resource that this driver does not own.
+    /// waits: the record of the stream keeps the waiter, the polling task that `task` gives or
+    /// `waker`, which the next completion wakes, and the multishot receive arms when it does not
+    /// run. Gives `None` for a resource that this driver does not own. It is inline in the poll of
+    /// its one future, which then makes no call to take a buffer.
     #[cfg(all(feature = "local", unix))]
+    #[inline(always)]
     pub(crate) fn poll_record(
         &mut self,
         resource: Resource,
         cancelled: bool,
-        task: Option<super::home::LocalTask>,
+        task: impl FnOnce() -> Option<super::home::LocalTask>,
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<io::Result<Backing>>> {
         use core::task::Poll;
@@ -3325,7 +3370,7 @@ impl Driver {
             return Some(Poll::Ready(output));
         }
         directions.reading = true;
-        directions.reader.set(task, waker);
+        directions.reader.set(task(), waker);
         if directions.armed == Armed::No {
             let (fd, place) = (owned.number(), owned.place(resource));
             // With a full queue, the next poll arms it, after the turn submits.
@@ -4164,10 +4209,19 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
 
 /// `buffer` with its bytes from `start` moved to its start, and the count of the bytes that moved:
 /// none when `start` is 0. A receive into the caller's buffer copied the bytes before `start`.
-fn from_start(mut buffer: Backing, start: usize) -> (Backing, usize) {
+/// The test of `start` is inline in the poll of a receive, and the move is not.
+#[inline(always)]
+fn from_start(buffer: Backing, start: usize) -> (Backing, usize) {
     if start == 0 {
         return (buffer, 0);
     }
+    moved(buffer, start)
+}
+
+/// [`from_start`] with bytes before `start`.
+#[cold]
+#[inline(never)]
+fn moved(mut buffer: Backing, start: usize) -> (Backing, usize) {
     let len = buffer.initialized() - start;
     buffer.bytes_mut().copy_within(start.., 0);
     buffer.truncate(len);
@@ -4243,12 +4297,15 @@ fn record_send(
     #[expect(unsafe_code, reason = "the kernel reads the bytes of the lease")]
     let pushed = unsafe { queue.push(&sqe, None) }.is_ok();
     assert!(pushed, "the queue has room for the entry");
-    owned.directions.sending = Sending {
-        lease: Some(lease),
-        taker,
-        all: matches!(kind, Kind::SendAll),
-        ..Sending::default()
-    };
+    // The record holds no send, so the start writes each field in place.
+    let sending = &mut owned.directions.sending;
+    sending.lease = Some(lease);
+    sending.went = 0;
+    sending.result = Terminal::NONE;
+    sending.taker = taker;
+    sending.cancelled = false;
+    sending.all = matches!(kind, Kind::SendAll);
+    sending.waits = false;
     Ok(())
 }
 

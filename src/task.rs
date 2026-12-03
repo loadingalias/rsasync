@@ -509,6 +509,7 @@ impl core::error::Error for TimerRefused {
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[inline(always)]
 pub(crate) fn with_driver<V, R>(value: V, f: impl FnOnce(&mut crate::driver::Driver, V) -> R) -> Result<R, V> {
     with_owner(value, |local, value| local.with_driver(value, f)).unwrap_or_else(Err)
 }
@@ -534,6 +535,7 @@ pub(crate) fn reserve(amount: u64) -> Option<Result<crate::capacity::Permit, Exh
     unsafe_code,
     reason = "the `Enter` that set the pointer keeps the owner alive while it is set"
 )]
+#[inline(always)]
 fn with_owner<V, R>(value: V, f: impl FnOnce(&Local, V) -> R) -> Result<R, V> {
     // A destructor of another thread-local value can run after the end of this one at the exit of
     // the thread, which then has no owner.
@@ -558,22 +560,51 @@ pub(crate) fn wake_local(task: crate::driver::LocalTask) {
     with_owner(task, |local, task| local.wake_local(task)).unwrap_or(());
 }
 
-/// [`with_driver`], which also gives `f` the task that the owner polls when `waker` is that task's
-/// own waker, so a home operation can wake the task with no clone of the waker.
+/// [`with_driver`] for the poll of a home consumer with `waker`, which also gives `f` the waiter of
+/// the poll. It is inline in each poll, which then makes no call to reach the driver.
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(crate) fn with_driver_task<V, R>(
-    waker: &core::task::Waker,
+#[inline(always)]
+pub(crate) fn with_driver_task<'w, V, R>(
+    waker: &'w core::task::Waker,
     value: V,
-    f: impl FnOnce(&mut crate::driver::Driver, Option<crate::driver::LocalTask>, V) -> R,
+    f: impl FnOnce(&mut crate::driver::Driver, Polled<'_, 'w>, V) -> R,
 ) -> Result<R, V> {
     with_owner(value, |local, value| {
-        let task = local.polling_task(waker);
-        local.with_driver(value, |driver, value| f(driver, task, value))
+        local.with_driver(value, |driver, value| f(driver, Polled { local, waker }, value))
     })
     .unwrap_or_else(Err)
+}
+
+/// The waker of the poll of a home consumer, and the owner that polls it ([`with_driver_task`]).
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[derive(Clone, Copy)]
+pub(crate) struct Polled<'l, 'w> {
+    local: &'l Local,
+    waker: &'w core::task::Waker,
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl<'w> Polled<'_, 'w> {
+    /// The task that the owner polls when the waker is that task's own waker, so a completion can
+    /// wake the task with no clone of the waker. A poll that gives a result needs no waiter, so
+    /// only a poll that waits looks.
+    pub(crate) fn task(self) -> Option<crate::driver::LocalTask> {
+        self.local.polling_task(self.waker)
+    }
+
+    /// The waker of the poll.
+    pub(crate) const fn waker(self) -> &'w core::task::Waker {
+        self.waker
+    }
 }
 
 /// Gives a new generator that the caller owns: a child of the generator of the owner of this

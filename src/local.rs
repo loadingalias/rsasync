@@ -239,9 +239,11 @@ enum Form<'a> {
 }
 
 impl<'a> Receive<'a> {
-    /// A receive of `reader`, the read half of the stream of `home`.
+    /// A receive of `reader`, the read half of the stream of `home`. A receive of the record starts
+    /// no operation, so only an operation starts in the mode of a home call.
+    #[inline(always)]
     fn start(reader: &'a mut driver::ReadHalf, home: &'a Cleanup) -> Result<Self, Refused<()>> {
-        let form = submit((), |driver, ()| {
+        let form = submit_any((), |driver, ()| {
             if driver.by_record(reader)? {
                 return Ok(Form::Record {
                     home,
@@ -250,7 +252,9 @@ impl<'a> Receive<'a> {
                     done: false,
                 });
             }
-            driver.recv_selected(reader).map(Form::Operation)
+            driver
+                .home_call(|driver| driver.recv_selected(reader))
+                .map(Form::Operation)
         })?;
         Ok(Self {
             form,
@@ -290,8 +294,8 @@ impl Future for Receive<'_> {
                 assert!(!*done, "a `Receive` was polled after it gave `Ready`");
                 let (resource, cancelled) = (home.resource(), cancelled.get());
                 crate::coop::poll(cx, |cx| {
-                    let polled = with_driver_task(cx.waker(), (), |driver, task, ()| {
-                        driver.poll_record(resource, cancelled, task, cx.waker())
+                    let polled = with_driver_task(cx.waker(), (), |driver, polled, ()| {
+                        driver.poll_record(resource, cancelled, || polled.task(), polled.waker())
                     });
                     match polled {
                         Ok(Some(Poll::Pending)) => {
@@ -408,8 +412,8 @@ impl Future for Transmit<'_> {
                 assert!(!*done, "a `Transmit` was polled after it gave `Ready`");
                 let resource = home.resource();
                 crate::coop::poll(cx, |cx| {
-                    let polled = with_driver_task(cx.waker(), (), |driver, task, ()| {
-                        driver.poll_send(resource, task, cx.waker())
+                    let polled = with_driver_task(cx.waker(), (), |driver, polled, ()| {
+                        driver.poll_send(resource, polled.task(), polled.waker())
                     });
                     match polled {
                         Ok(Some(Poll::Pending)) => Poll::Pending,
@@ -544,8 +548,7 @@ impl WriteHalf<'_> {
     ///
     /// As for [`TcpStream::admit`].
     pub fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
-        let write = &mut *self.write;
-        submit(lease, |driver, lease| driver.admit(write, lease))
+        admit(self.write, lease)
     }
 
     /// The progress of the send queue, as [`TcpStream::accepted`] gives it.
@@ -568,6 +571,12 @@ impl WriteHalf<'_> {
     pub fn settled(&mut self, end: u64) -> SendWait<'_> {
         SendWait::new(self.write, Want::Settled(end))
     }
+}
+
+/// Admits `lease` to the send queue of `write`. An admission starts no future, so it needs no
+/// home call, and the driver call is inline.
+fn admit(write: &mut driver::WriteHalf, lease: Lease) -> Result<u64, Refused<Lease>> {
+    submit_any(lease, |driver, lease| driver.admit(write, lease))
 }
 
 /// Gives `write` a send queue of `limits`, charged to the budget of the owner of this thread.
@@ -646,7 +655,8 @@ pub(crate) fn submit<V, T>(value: V, f: impl FnOnce(&mut Driver, V) -> Result<T,
 }
 
 /// [`submit`] for an operation whose consumer can move to another thread: a type of
-/// [`movable`](crate::movable).
+/// [`movable`](crate::movable), or a call that starts no operation.
+#[inline(always)]
 pub(crate) fn submit_any<V, T>(
     value: V,
     f: impl FnOnce(&mut Driver, V) -> Result<T, Refused<V>>,

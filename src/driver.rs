@@ -1184,7 +1184,9 @@ struct Resources {
     registrar: Registrar,
     /// The next registration fails ([`Control::fail_next_registration`]).
     fail_registration: bool,
-    /// The buffers that the multishot receives of the streams keep for their next receives.
+    /// The buffers of the provided ring by identifier, and the buffers that the multishot receives
+    /// of the streams keep for their next receives. A release of a stream gives its buffers back
+    /// here.
     shelf: tcp::Shelf,
     /// The multishot receives and the sends of the records of the streams that run: a completion
     /// of each one can still come.
@@ -1585,10 +1587,9 @@ const CHILD_TIMER: u64 = CONTROL | 1;
 struct Selected {
     pool: Pool,
     ring: BufferRing,
-    /// The buffer of each buffer identifier that the kernel ring holds.
-    buffers: Vec<Option<Backing>>,
-    /// The identifiers with no buffer, which a refill fills from the pool, the last one first.
-    free: Vec<u16>,
+    /// The number of buffer identifiers. The shelf of the resources holds the buffer of each one
+    /// ([`tcp::Shelf`]).
+    identifiers: u32,
     /// The capacity of each slot.
     len: u32,
     /// The buffers that the kernel ring holds.
@@ -1628,26 +1629,16 @@ const RING_TURNS: u32 = 4;
 const RING_MIN: u32 = 256;
 
 impl Selected {
-    /// Takes each slot of `pool`, up to 32768, and gives each to a new provided ring of `ring`.
-    /// It counts the other slots, which a refill gives to the ring. The shelf of the multishot
-    /// receives has a place for each slot of the pool, and one for a buffer of a caller of each of
-    /// the `streams` resource slots.
-    fn new(queue: &mut Queue, mut pool: Pool, streams: u32, per_turn: u32) -> io::Result<(Self, tcp::Shelf)> {
+    /// Takes each slot of `pool`, up to 32768, and gives each to a new provided ring of `ring`. The
+    /// shelf holds the buffer of each identifier, and the other slots stay in the pool, for the
+    /// refills.
+    fn new(queue: &mut Queue, mut pool: Pool, per_turn: u32) -> io::Result<(Self, tcp::Shelf)> {
         let mut buffers = Vec::new();
         while buffers.len() < 1 << 15 {
             let Ok(backing) = pool.acquire() else { break };
             buffers.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
             buffers.push(Some(backing));
         }
-        let mut slots = u32::try_from(buffers.len()).unwrap_or(u32::MAX);
-        let mut more = Vec::new();
-        while let Ok(backing) = pool.acquire() {
-            more.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
-            more.push(backing);
-            slots = slots.saturating_add(1);
-        }
-        // The other slots go back to the pool, for the refills.
-        drop(more);
         let count = u16::try_from(buffers.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
         let len = buffers
             .first()
@@ -1655,72 +1646,57 @@ impl Selected {
             .and_then(|buffer| u32::try_from(buffer.capacity()).ok())
             .ok_or(io::ErrorKind::InvalidInput)?;
         // The memory comes before the buffer ring, so a refusal of the allocator provides nothing.
-        let free = room(usize::from(count)).map_err(out_of_memory)?;
-        let shelf = tcp::Shelf::new(slots.saturating_add(streams)).map_err(out_of_memory)?;
+        let mut shelf = tcp::Shelf::new(buffers).map_err(out_of_memory)?;
         let depth = per_turn.saturating_mul(RING_TURNS).max(RING_MIN).min(u32::from(count));
         let mut selected = Self {
             ring: queue.provide(count.next_power_of_two(), GROUP)?,
             pool,
-            buffers,
-            free,
+            identifiers: u32::from(count),
             len,
             provided: depth,
             depth,
         };
-        for (bid, slot) in (0..).zip(selected.buffers.iter_mut()) {
-            if u32::from(bid) >= depth {
-                // The slot goes back to the pool, and the identifier waits for a refill. The free
-                // list has room for each identifier.
-                drop(slot.take());
-                selected.free.push(bid);
-            } else if let Some(buffer) = slot {
+        for bid in 0..count {
+            if u32::from(bid) < depth
+                && let Some(buffer) = shelf.buffer(bid)
+            {
                 selected.ring.add(bid, buffer.as_mut_ptr(), len);
             }
         }
-        // The lowest free identifiers come first.
-        selected.free.reverse();
+        // The slots of the other identifiers go back to the pool, and the identifiers wait for a
+        // refill, the lowest one last in the free list, so first.
+        for bid in (0..count).rev() {
+            if u32::from(bid) >= depth {
+                shelf.free(bid);
+            }
+        }
         selected.ring.publish();
         Ok((selected, shelf))
     }
 
-    /// Takes the buffer that the kernel selected as `bid` and filled with the `result` bytes that
-    /// the result of its receive counts. `None` for a failed receive.
-    #[expect(unsafe_code, reason = "the kernel initialized the bytes that the result counts")]
-    fn filled(&mut self, bid: u16, result: i32) -> Option<Backing> {
-        let count = usize::try_from(result).ok()?;
-        let mut loan = WriteLoan::new(self.take(bid)?);
-        // SAFETY: a slot of the pool has no initialized bytes, so the loan starts at the start of
-        // the buffer. The kernel wrote the bytes that the result counts there, at most the slot
-        // capacity that the ring names.
-        unsafe { loan.set_filled(count) };
-        Some(loan.into_inner())
-    }
-
-    /// Takes the buffer that the kernel selected as `bid`.
-    fn take(&mut self, bid: u16) -> Option<Backing> {
-        let buffer = self.buffers.get_mut(usize::from(bid))?.take()?;
-        self.free.push(bid);
+    /// Takes the buffer that the kernel selected as `bid` for an operation from `shelf`.
+    fn take(&mut self, shelf: &mut tcp::Shelf, bid: u16) -> Option<Backing> {
+        let buffer = shelf.take_filled(bid)?;
         self.provided -= 1;
         Some(buffer)
     }
 
     /// Gives slots that came back to the pool to the kernel ring again, up to `depth` in the ring,
-    /// the last free identifier and the last returned slot first. Each turn calls it, so it is
-    /// always inline: with its second caller, `restart_starved`, `#[inline]` gave a call in each turn.
+    /// the last free identifier of `shelf` and the last returned slot first. Each turn calls it, so
+    /// it is always inline: with its second caller, `restart_starved`, `#[inline]` gave a call in
+    /// each turn.
     #[inline(always)]
-    fn refill(&mut self) {
+    fn refill(&mut self, shelf: &mut tcp::Shelf) {
         let mut added = false;
-        while self.provided < self.depth
-            && let Some(&bid) = self.free.last()
-        {
+        while self.provided < self.depth && shelf.next_free().is_some() {
             let Ok(mut buffer) = self.pool.acquire() else {
                 break;
             };
-            self.free.pop();
-            self.ring.add(bid, buffer.as_mut_ptr(), self.len);
-            if let Some(slot) = self.buffers.get_mut(usize::from(bid)) {
-                *slot = Some(buffer);
-            }
+            let address = buffer.as_mut_ptr();
+            let Some(bid) = shelf.provide(buffer) else {
+                break;
+            };
+            self.ring.add(bid, address, self.len);
             self.provided += 1;
             added = true;
         }
@@ -1732,8 +1708,7 @@ impl Selected {
     /// A receive found the kernel ring empty: the ring holds two times more buffers from now on,
     /// up to the whole pool.
     fn grow(&mut self) {
-        let identifiers = u32::try_from(self.buffers.len()).unwrap_or(u32::MAX);
-        self.depth = self.depth.saturating_mul(2).min(identifiers);
+        self.depth = self.depth.saturating_mul(2).min(self.identifiers);
     }
 }
 
@@ -2341,13 +2316,12 @@ impl Driver {
         if self.selected.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let streams = u32::try_from(self.resources.slots.len()).unwrap_or(u32::MAX);
         // The memory comes before the buffer ring, so a refusal of the allocator provides nothing.
         let mut starved = VecDeque::new();
         starved
-            .try_reserve_exact(streams as usize)
+            .try_reserve_exact(self.resources.slots.len())
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        let (selected, shelf) = Selected::new(&mut self.queue, pool, streams, self.completions_per_turn)?;
+        let (selected, shelf) = Selected::new(&mut self.queue, pool, self.completions_per_turn)?;
         self.resources.shelf = shelf;
         self.selected = Some(selected);
         self.starved = starved;
@@ -2388,7 +2362,7 @@ impl Driver {
         #[cfg(target_os = "windows")]
         self.poll_jobs();
         if let Some(selected) = &mut self.selected {
-            selected.refill();
+            selected.refill(&mut self.resources.shelf);
         }
         let mut more = false;
         let now = enter == Enter::Now;
@@ -3063,7 +3037,7 @@ impl Driver {
         let Some(selected) = self.selected.as_mut() else {
             return false;
         };
-        selected.refill();
+        selected.refill(&mut self.resources.shelf);
         let mut room = selected.provided;
         while room > 0
             && let Some(starved) = self.starved.pop_front()
@@ -3259,23 +3233,32 @@ impl Driver {
                 resources.prefetch(resource);
             }
             if let Some((resource, Half::Read)) = record {
-                let buffer = cqe
-                    .buffer()
-                    .zip(selected.as_mut())
-                    .and_then(|(bid, selected)| selected.filled(bid, cqe.res));
-                if let Some((owned, shelf)) = resources.with_shelf(resource) {
-                    if owned.directions.received(buffer, cqe.res, event.more, shelf) {
-                        pending.push(resource);
-                    } else if owned.directions.starves(cqe.res, event.more) {
-                        // The receive that waits waits on for a returned slot, and the home arms
-                        // the multishot receive again then.
-                        starve(&mut self.starved, Starved::Multishot(resource), |_| true);
+                let bid = match (cqe.buffer(), selected.as_mut()) {
+                    (Some(bid), Some(selected)) => {
+                        // The kernel took the buffer of `bid` from the ring.
+                        selected.provided -= 1;
+                        Some(bid)
                     }
-                    #[cfg(all(feature = "local", unix))]
-                    consumers.wake_waiter(owned.directions.take_reader());
-                    if !event.more {
-                        resources.in_flight -= 1;
+                    _ => None,
+                };
+                let Some((owned, shelf)) = resources.with_shelf(resource) else {
+                    // The stream ended, and its buffer goes back to its pool.
+                    if let Some(bid) = bid {
+                        resources.shelf.free(bid);
                     }
+                    continue;
+                };
+                if owned.directions.received(bid, cqe.res, event.more, shelf) {
+                    pending.push(resource);
+                } else if owned.directions.starves(cqe.res, event.more) {
+                    // The receive that waits waits on for a returned slot, and the home arms the
+                    // multishot receive again then.
+                    starve(&mut self.starved, Starved::Multishot(resource), |_| true);
+                }
+                #[cfg(all(feature = "local", unix))]
+                consumers.wake_waiter(owned.directions.take_reader());
+                if !event.more {
+                    resources.in_flight -= 1;
                 }
                 continue;
             }
@@ -3337,7 +3320,7 @@ impl Driver {
                         let buffer = cqe
                             .buffer()
                             .zip(selected.as_mut())
-                            .and_then(|(bid, selected)| selected.take(bid));
+                            .and_then(|(bid, selected)| selected.take(&mut resources.shelf, bid));
                         slot.update(id, |held| {
                             if let Some(held) = held {
                                 (event.more, event.result) = udp::batch_completion(held, cqe.res, buffer);
@@ -3616,7 +3599,7 @@ fn finish(
                 count,
                 cqe.buffer()
                     .zip(selected)
-                    .and_then(|(bid, selected)| selected.take(bid)),
+                    .and_then(|(bid, selected)| selected.take(&mut resources.shelf, bid)),
             ) {
                 let mut loan = WriteLoan::new(buffer);
                 // SAFETY: a slot of the pool has no initialized bytes, so the loan starts at the
@@ -3665,7 +3648,7 @@ fn finish(
             if let Some(buffer) = cqe
                 .buffer()
                 .zip(selected)
-                .and_then(|(bid, selected)| selected.take(bid))
+                .and_then(|(bid, selected)| selected.take(&mut resources.shelf, bid))
             {
                 let mut loan = WriteLoan::new(buffer);
                 // SAFETY: a slot of the pool has no initialized bytes, so the loan starts at the
@@ -3811,7 +3794,13 @@ impl Drop for Driver {
         signal::end(&self.signals);
         if let Some(selected) = self.selected.take() {
             if busy {
-                let _leaked = ManuallyDrop::new(selected);
+                // The kernel can still write the buffers of the ring, so they leak. The buffers that
+                // the streams keep go back to their pool.
+                let mut shelf = mem::take(&mut self.resources.shelf);
+                for owned in &mut self.resources.slots {
+                    owned.directions.unshelve(&mut shelf);
+                }
+                let _leaked = ManuallyDrop::new((selected, shelf));
             } else {
                 // A failure leaves the ring registered, and then its memory leaks.
                 drop(self.queue.release(selected.ring));

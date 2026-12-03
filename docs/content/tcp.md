@@ -376,8 +376,9 @@ The future of `recv_selected()` is a `rsasync::local::Receive`, with `cancel()` 
 holds no operation slot. Its poll takes the next buffer that the multishot receive of the stream
 filled. When no buffer waits, the driver keeps the waker of the poll with the stream:
 
-- A drop of the future loses no byte. The next `recv_selected()` takes the buffers that came after
-  the drop.
+- A drop of the future loses no byte. The next `recv_selected()` takes each buffer that no receive
+  took: also the buffer that woke the future before the drop, for example when a timer wins a race
+  with the receive.
 - `cancel()` ends the wait. The future then gives a buffer or the end of the stream that came
   before the cancel, or the error `ECANCELED` (`io::Error::raw_os_error`).
 - With `Shot::Single`, or after an earlier receive of the stream that still runs or left a

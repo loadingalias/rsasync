@@ -11,7 +11,8 @@
 # (8 workers, the build of the first tree) on CPUs 4-11, and perf on CPUs 14-15. `GUARD_PERF`
 # selects the counters of each window (`stat`, the default), a profile of the user cycles by
 # symbol (`record`), or by symbol and line, from builds with line tables (`lines`). In those two
-# modes, the count follows the profile in each window, so give a window of 20 s (`GUARD_WINDOW`).
+# modes, the count follows the profile in each window, so a window is 20 s (`GUARD_WINDOW`), and
+# else 10 s.
 # `GUARD_EVENTS` replaces the counters, for example with the stalls of the front end and the back
 # end. On the c8g.4xlarge guest, perf multiplexed each event of the core already with 4 of them
 # (2026-11-30). `GUARD_SAMPLE` replaces the event of the profile, for example `l1i_cache_refill:u`
@@ -29,6 +30,8 @@ evidence="${GUARD_EVIDENCE:?the evidence directory}"
 trees="${GUARD_TREES:?the trees, as name:commit}"
 repo="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 perf="${GUARD_PERF:-stat}"
+# A profile takes the first 8 s of each window, and the counters the next 8 s.
+seconds="${GUARD_WINDOW:-$([ "$perf" = stat ] && echo 10 || echo 20)}"
 cells="${GUARD_CELLS:-10000:100000:4 1000:100000:1}"
 order="${GUARD_ORDER:?the order of the trees in each cell}"
 started="$(date +%s)"
@@ -39,6 +42,7 @@ on() {
     ~/dev-machines/ssh-bin/ssh "ubuntu@$host" "PATH=\$HOME/.cargo/bin:\$PATH; $1"
 }
 
+mkdir -p "$evidence"
 echo "== host"
 on 'uname -rv; nproc; lscpu | grep -m1 "Model name"' | tee "$evidence/host.txt"
 on 'cloud-init status --wait > /dev/null 2>&1 || true; sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades > /dev/null 2>&1 || true'
@@ -79,7 +83,7 @@ serve() { # binary, workers
         grep -q listening /tmp/server.log"
 }
 drive() { # connections, rate
-    on "ulimit -n 65536; taskset -c 4-11 ~/bin/$first client --target 127.0.0.1:7000 --connections $1 --rate $2 --workers 8 --warmup 4 --window ${GUARD_WINDOW:-10} --seed 1"
+    on "ulimit -n 65536; taskset -c 4-11 ~/bin/$first client --target 127.0.0.1:7000 --connections $1 --rate $2 --workers 8 --warmup 4 --window $seconds --seed 1"
 }
 
 # The hot functions of a tree are the user symbols of 0.05% or more in a profile of its build at
