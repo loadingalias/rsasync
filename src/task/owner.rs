@@ -171,6 +171,13 @@ impl<F: Future> TaskCell<F> {
             (&raw mut (*cell).waker).write(waker);
             (&raw mut (*cell)._charge).write(charge);
             (&raw mut (*cell).sender).write(Some(sender));
+            // A cell with a field that no write above names does not compile here.
+            let Self {
+                future: _,
+                waker: _,
+                _charge: _,
+                sender: _,
+            } = &*cell;
             Box::into_pin(memory.assume_init())
         }
     }
