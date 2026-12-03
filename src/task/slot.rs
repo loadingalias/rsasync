@@ -1,19 +1,45 @@
-//! The part of a local owner that each thread can change: the word of each task slot, the
-//! remote-ready list, and the flag of the root future.
+//! The part of a local owner that each thread can change: the remote word of each task slot, the
+//! remote-ready list, and the flag of the root future. The slot word of the movable pool, which
+//! `pool` keeps, is here too.
 //!
-//! # The slot word
+//! # The remote word of a local slot
 //!
-//! The word of a slot holds the generation of its task above `GENERATION_SHIFT`, and four bits:
-//! `SCHEDULED` (the task has one entry in a ready queue), `RUNNING` (the owner polls it), `NOTIFIED`
-//! (a wake came during the poll), and `CANCEL` (a cancel was requested). Each change of the word is
-//! a read-modify-write, so the changes have one total order:
+//! The owner keeps the state of each local task in cells that only its thread changes
+//! (`owner::Local`), so a wake on the home thread, a poll, and the end of a poll change no atomic
+//! word. Another thread changes only the remote word of the slot. It holds the generation of the
+//! task above `GENERATION_SHIFT`, and three bits: `LISTED` (the slot has one entry in the
+//! remote-ready list, or the wake that set the bit pushes it next), `WOKEN` (a wake from another
+//! thread waits for the harvest of the owner), and `CANCEL` (a cancel waits for that harvest).
+//! Only the owner changes the generation. Each change of the word is a read-modify-write, so the
+//! changes have one total order:
+//!
+//! - A wake from another thread, and a cancel from any thread, is one compare-exchange, which also
+//!   checks the generation. It sets `WOKEN`, and `CANCEL` for a cancel. If `LISTED` was clear, it
+//!   sets it, and the waker then pushes the slot. A waker of an ended task changes nothing.
+//! - The harvest of the owner takes the list. For each slot, it reads the link, and then clears
+//!   the three bits and reads them in one read-modify-write. A slot with `WOKEN` gets the wake of
+//!   its home, with its cancel. A wake after the clear lists the slot again, so it can write the
+//!   link only after the harvest read it.
+//! - The end of a task gives the word the next generation, and clears `WOKEN` and `CANCEL`, in one
+//!   read-modify-write. It keeps `LISTED`: the entry of the slot can still be in the list, or its
+//!   push can follow. A wake of the next task in the slot then sets only `WOKEN`, and the harvest of
+//!   that entry wakes the next task. An entry with no `WOKEN` changes no task.
+//!
+//! The design model checks this protocol (`models/task-lifecycle`).
+//!
+//! # The slot word of the movable pool
+//!
+//! The word of a slot of the pool holds the generation of its task above `GENERATION_SHIFT`, and
+//! four bits: `SCHEDULED` (the task has one entry in a ready queue), `RUNNING` (a worker polls it),
+//! `NOTIFIED` (a wake came during the poll), and `CANCEL` (a cancel was requested). Each change of
+//! the word is a read-modify-write, so the changes have one total order:
 //!
 //! - A wake or a cancel from any thread is one compare-exchange, which also checks the generation.
 //!   A waker of an ended task, whose slot holds a later generation, changes nothing. A wake of an
 //!   idle task sets `SCHEDULED`, and the waker that set it pushes the one queue entry. A wake during
 //!   a poll sets `NOTIFIED`, and the end of the poll schedules the task again.
 //! - The start of a poll changes `SCHEDULED` to `RUNNING` in one change, with `Acquire`, so the
-//!   owner sees the state that the last poll left. It reads `CANCEL` in the same change: a
+//!   poller sees the state that the last poll left. It reads `CANCEL` in the same change: a
 //!   cancelled task is dropped there, before its poll.
 //! - The end of a poll clears `RUNNING`, with `Release`, and reads `NOTIFIED` and `CANCEL` in the
 //!   same change. If either is set, it sets `SCHEDULED` again. Thus a wake or a cancel that comes
@@ -22,12 +48,12 @@
 //!
 //! A load and a separate store would let a compare-exchange of another thread come between them.
 //! A stale waker could then change the word of the next task, so each change is one
-//! read-modify-write, as the design model requires (`models/task-lifecycle`).
+//! read-modify-write, as the design model requires.
 //!
 //! # The remote-ready list
 //!
-//! The list is a stack of slots, linked by one `next` index for each slot. The bit `SCHEDULED`
-//! gives each slot at most one entry, so the list needs no allocation and has a fixed bound. A push
+//! The list is a stack of slots, linked by one `next` index for each slot. The bit `LISTED` gives
+//! each slot at most one entry, so the list needs no allocation and has a fixed bound. A push
 //! is a compare-exchange of the head with `Release`, and the pusher signals the home when the list
 //! was empty: one signal for each batch. The owner takes the whole list with one swap with
 //! `Acquire`. A push after that swap finds the list empty, so it signals the home. A signal stays
@@ -82,14 +108,42 @@ use crate::sync::{
     thread,
 };
 
-/// In a slot word: the task has one entry in a ready queue.
+/// In a slot word of the pool: the task has one entry in a ready queue.
+#[cfg(any(
+    all(test, loom),
+    all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 const SCHEDULED: u64 = 1;
-/// In a slot word: the owner polls the task.
+/// In a slot word of the pool: a worker polls the task.
+#[cfg(any(
+    all(test, loom),
+    all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 const RUNNING: u64 = 1 << 1;
-/// In a slot word: a wake came during the poll.
+/// In a slot word of the pool: a wake came during the poll.
+#[cfg(any(
+    all(test, loom),
+    all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 const NOTIFIED: u64 = 1 << 2;
-/// In a slot word: a cancel of the task was requested.
+/// In a slot word of the pool and in a remote word: a cancel of the task was requested.
 const CANCEL: u64 = 1 << 3;
+/// In a remote word: the slot has one entry in the remote-ready list, or its push follows.
+const LISTED: u64 = 1;
+/// In a remote word: a wake from another thread waits for the harvest.
+const WOKEN: u64 = 1 << 1;
 /// In a slot word of the movable pool: a task holds the slot. The close of the pool cancels each
 /// such task, whatever its generation.
 #[cfg(any(
@@ -111,8 +165,9 @@ const LIVE: u64 = 1 << 4;
     )
 ))]
 const CLOSING: u64 = 1 << 5;
-/// The generation is above these bits.
-const GENERATION_SHIFT: u32 = 8;
+/// The generation is above these bits, in a slot word, a remote word, and the state of a local
+/// slot.
+pub(super) const GENERATION_SHIFT: u32 = 8;
 
 /// The link of a slot that ends the remote-ready list.
 const END: u32 = u32::MAX;
@@ -152,6 +207,7 @@ impl Home {
 }
 
 pub(super) struct Shared {
+    /// The remote word of each slot.
     words: Box<[AtomicU64]>,
     /// The next slot in the remote-ready list, for each slot in it.
     next: Box<[AtomicU32]>,
@@ -234,35 +290,35 @@ impl Shared {
         self.home.ring.detach();
     }
 
-    /// The generation of the task in `slot`, or of its next task if the slot is free. Only the
-    /// owner calls it.
-    pub(super) fn generation(&self, slot: u32) -> u64 {
-        generation(&self.words[slot as usize])
-    }
-
-    /// Starts a new task in the free `slot`. The owner pushes its first entry to the local queue.
-    pub(super) fn start(&self, slot: u32) {
-        start(&self.words[slot as usize]);
-    }
-
-    /// Wakes the task of `generation` in `slot`, and requests its cancel if `cancel` is true. A
-    /// task of another generation does not change.
+    /// Wakes the task of `generation` in `slot` from another thread, and requests its cancel if
+    /// `cancel` is true: the next harvest of the owner gives the wake to the task. A task of another
+    /// generation does not change. A cancel on the home thread comes here too.
     pub(super) fn wake(&self, slot: u32, generation: u64, cancel: bool) {
-        if wake(&self.words[slot as usize], generation, cancel) {
+        let Some(word) = self.words.get(slot as usize) else {
+            return;
+        };
+        let flag = if cancel { WOKEN | CANCEL } else { WOKEN };
+        // Ordering: `Relaxed` for the first load: the compare-exchange below reads the latest word.
+        let mut current = word.load(Ordering::Relaxed);
+        loop {
+            if current >> GENERATION_SHIFT != generation {
+                return;
+            }
+            let next = current | flag | LISTED;
+            if next == current {
+                return;
+            }
+            // Ordering: `AcqRel`. `Release` orders the event of the wake before the harvest, which
+            // clears the bits with `Acquire`. `Acquire` reads the release of that clear, so the link
+            // that the push below writes comes after the read of the link by the harvest.
+            match word.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        if current & LISTED == 0 {
             self.push(slot);
         }
-    }
-
-    /// Wakes the task of `generation` in `slot` on the thread of the owner. Gives `true` if the task
-    /// was idle: the owner then pushes its one entry to its local queue.
-    #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(super) fn wake_idle(&self, slot: u32, generation: u64) -> bool {
-        self.words
-            .get(slot as usize)
-            .is_some_and(|word| wake(word, generation, false))
     }
 
     /// Pushes `slot` to the remote-ready list, and signals the home if the list was empty.
@@ -272,8 +328,8 @@ impl Shared {
         loop {
             // Ordering: `Relaxed`: the release of the change of the head publishes the link.
             self.next[slot as usize].store(head, Ordering::Relaxed);
-            // Ordering: `AcqRel`. `Release` publishes the link and the change of the slot word to
-            // the owner, which takes the list with `Acquire`. `Acquire` reads the release of
+            // Ordering: `AcqRel`. `Release` publishes the link and the change of the remote word
+            // to the owner, which takes the list with `Acquire`. `Acquire` reads the release of
             // `set_ring` in the release sequence of the list, so the push sees the ring.
             match self
                 .remote
@@ -321,42 +377,58 @@ impl Shared {
         self.remote.load(Ordering::Relaxed) != END
     }
 
-    /// Takes each slot of the remote-ready list, and gives it to `each`. Only the owner calls it.
-    pub(super) fn harvest(&self, mut each: impl FnMut(u32)) {
+    /// Takes each slot of the remote-ready list, clears its remote word, and gives each slot with
+    /// a wake to `each`, with whether a cancel came. Only the owner calls it, at each turn, so the
+    /// look at an empty list is inline.
+    #[inline(always)]
+    pub(super) fn harvest(&self, each: impl FnMut(u32, bool)) {
         // An empty list needs no read-modify-write, which waits for each earlier store of this
         // thread. A push that the look misses found the list empty, so it signals the home, and
         // the next turn takes it.
-        if !self.has_remote() {
-            return;
+        if self.has_remote() {
+            self.take_list(each);
         }
+    }
+
+    /// The work of [`Shared::harvest`] for a list with a slot.
+    #[inline(never)]
+    fn take_list(&self, mut each: impl FnMut(u32, bool)) {
         // Ordering: `Acquire` reads the release of each push. `set_ring` publishes the ring.
         let mut slot = self.remote.swap(END, Ordering::Acquire);
-        while slot != END {
+        while let (Some(link), Some(word)) = (self.next.get(slot as usize), self.words.get(slot as usize)) {
             // Ordering: `Relaxed`: the swap above read the release of the push of this link. The
-            // slot stays scheduled, so no push changes the link before its poll.
-            let next = self.next[slot as usize].load(Ordering::Relaxed);
-            each(slot);
+            // slot stays listed until the clear below, so no push changes the link before it.
+            let next = link.load(Ordering::Relaxed);
+            // Ordering: `AcqRel`. `Acquire` reads the release of each wake that set a bit, so the
+            // poll of the task sees its event. `Release` orders the read of the link above before
+            // the push of a later wake, which reads this clear with `Acquire`.
+            let old = word.fetch_and(!(LISTED | WOKEN | CANCEL), Ordering::AcqRel);
+            if old & WOKEN != 0 {
+                each(slot, old & CANCEL != 0);
+            }
             slot = next;
         }
     }
 
-    /// Starts a poll of the scheduled task in `slot`. Gives `true` if a cancel was requested: the
-    /// owner then drops the future, and does not poll it.
-    pub(super) fn poll_start(&self, slot: u32) -> bool {
-        poll_start(&self.words[slot as usize])
-    }
-
-    /// Ends a poll of the task in `slot` that gave `Pending`. Gives `true` if a wake or a cancel
-    /// came during the poll: the task is then scheduled again, and the owner pushes its entry to
-    /// the local queue.
-    pub(super) fn poll_end(&self, slot: u32) -> bool {
-        poll_end(&self.words[slot as usize])
-    }
-
-    /// Ends the task in `slot`: the slot is free, with the next generation. Each waker of the
+    /// Ends the task in `slot`: its remote word gets the next generation, `generation`, and no
+    /// wake or cancel. It keeps `LISTED`, which the harvest of its entry clears. Each waker of the
     /// ended task then changes nothing.
-    pub(super) fn end(&self, slot: u32) {
-        end(&self.words[slot as usize]);
+    pub(super) fn end(&self, slot: u32, generation: u64) {
+        let Some(word) = self.words.get(slot as usize) else {
+            return;
+        };
+        // Ordering: `Relaxed` for the first load: the compare-exchange below reads the latest word.
+        let mut current = word.load(Ordering::Relaxed);
+        loop {
+            let next = (generation << GENERATION_SHIFT) | (current & LISTED);
+            // Ordering: `Relaxed`: the end publishes no data. The change is a read-modify-write: a
+            // wake between a load and a store would be lost in the order of the word, and its
+            // listing with it.
+            match word.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Wakes the root future of `block_on`. Only the wake that sets the flag signals the home.
@@ -384,19 +456,19 @@ impl Shared {
     }
 }
 
+#[cfg(any(
+    all(test, loom),
+    all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 /// The generation of the task of a slot word, or of its next task if the slot is free. Only the
 /// thread that ends the tasks of the slot calls it.
 pub(super) fn generation(word: &AtomicU64) -> u64 {
     // Ordering: `Relaxed`: only the caller changes the generation.
     word.load(Ordering::Relaxed) >> GENERATION_SHIFT
-}
-
-/// Starts a new task in a free slot word: it is scheduled, and its spawn pushes its first entry.
-pub(super) fn start(word: &AtomicU64) {
-    // Ordering: `Relaxed`: the spawn gives the waker of the new task, with its generation, to
-    // other threads only after this change, through its own synchronization. The change is a
-    // read-modify-write, so it keeps the order of the word with each stale wake.
-    word.fetch_or(SCHEDULED, Ordering::Relaxed);
 }
 
 #[cfg(any(
@@ -407,11 +479,14 @@ pub(super) fn start(word: &AtomicU64) {
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-/// Starts a new task in a free slot word of the movable pool, as `start` does, and marks the slot
-/// live.
+/// Starts a new task in a free slot word of the movable pool: it is scheduled and live, and its
+/// spawn pushes its first entry.
 pub(super) fn start_live(word: &AtomicU64) {
-    // Ordering: `Relaxed`, as in `start`. The spawn then orders this change before its second
-    // read-modify-write of the admission of the pool, which the close reads (`pool`).
+    // Ordering: `Relaxed`: the spawn gives the waker of the new task, with its generation, to
+    // other threads only after this change, through its own synchronization. The change is a
+    // read-modify-write, so it keeps the order of the word with each stale wake. The spawn then
+    // orders it before its second read-modify-write of the admission of the pool, which the close
+    // reads (`pool`).
     word.fetch_or(SCHEDULED | LIVE, Ordering::Relaxed);
 }
 
@@ -463,6 +538,14 @@ pub(super) fn closing(word: &AtomicU64) -> bool {
     word.load(Ordering::Relaxed) & CLOSING != 0
 }
 
+#[cfg(any(
+    all(test, loom),
+    all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 /// The word change of a wake of the task of `generation`, with a cancel request if `cancel` is
 /// true. Gives `true` if the task was idle: the caller then pushes its one entry to a queue. A task
 /// of another generation does not change.
@@ -491,6 +574,14 @@ pub(super) fn wake(word: &AtomicU64, generation: u64, cancel: bool) -> bool {
     }
 }
 
+#[cfg(any(
+    all(test, loom),
+    all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 /// Starts a poll of the scheduled task of a slot word. Gives `true` if a cancel was requested: the
 /// poller then drops the future, and does not poll it.
 pub(super) fn poll_start(word: &AtomicU64) -> bool {
@@ -500,6 +591,14 @@ pub(super) fn poll_start(word: &AtomicU64) -> bool {
     old & CANCEL != 0
 }
 
+#[cfg(any(
+    all(test, loom),
+    all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 /// Ends a poll that gave `Pending`. Gives `true` if a wake or a cancel came during the poll: the
 /// task is then scheduled again, and the poller pushes its entry to a queue.
 pub(super) fn poll_end(word: &AtomicU64) -> bool {
@@ -519,6 +618,14 @@ pub(super) fn poll_end(word: &AtomicU64) -> bool {
     }
 }
 
+#[cfg(any(
+    all(test, loom),
+    all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 /// Ends the task of a slot word: the slot is free, with the next generation. Each waker of the
 /// ended task then changes nothing.
 pub(super) fn end(word: &AtomicU64) {
@@ -551,7 +658,7 @@ impl alloc::task::Wake for TaskRef {
     }
 
     fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
-        self.shared.wake(self.slot, self.generation, false);
+        super::wake_task(&self.shared, self.slot, self.generation);
     }
 }
 

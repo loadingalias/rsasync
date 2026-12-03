@@ -1,15 +1,17 @@
 # Task admission, wakes, and shutdown
 
 This is the design model of task R100. It checks the rules that the shared wait handshake (R102)
-and task scheduling (R301, R302, R303, R305, R312, R401, R404) build on. R102, R301, R302, R303,
-and R312 exist, and the [correspondence](#correspondence) maps each action to their code. The
+and task scheduling (R301, R302, R303, R305, R312, R330, R401, R404) build on. R102, R301, R302,
+R303, R312, and R330 exist, and the [correspondence](#correspondence) maps each action to their
+code. R330 split the slot word of a local task: the owner keeps the state of the task in cells
+that only its thread changes, and another thread changes only the remote word of the slot. The
 sources are in the local design `docs/specs/dual-async-runtime.md`: Future and Wake Contract, Local
 and Movable Work, Time, Hardware, and Backends (the timers), Startup, Shutdown, and Failures, and
 Capacity and Progress. The Design Models section of `docs/specs/family-policy.md` sets the
 acceptance.
 
-**Status (2026-11-17): all 31 profiles pass at the current inputs.** The declared profile and
-the three raise-by-one profiles complete with no violation. All 16 known-bad variants and 11
+**Status (2026-12-03): all 35 profiles pass at the current inputs.** The declared profile and
+the three raise-by-one profiles complete with no violation. All 19 known-bad variants and 12
 witnesses give their required violations. See [Evidence record](#evidence-record).
 
 ## The promise and a concrete failure
@@ -24,7 +26,7 @@ earlier generation changes no task. Cancellation drops a future at a poll bounda
 cancels the tasks that remain on its owner and waits for them. Shutdown ends each task, and a
 worker exits only after the last task ends.
 
-Six concrete failures:
+Nine concrete failures:
 
 - A future checks its event, and then registers its waker. A publish between the two finds no
   waker, so the task waits forever with its event set (`NoRecheck_bad`).
@@ -38,6 +40,13 @@ Six concrete failures:
   the woken task stays in its list (`NoFlush_bad`).
 - A home parks with no deadline while a task waits for its timer. The timer never fires
   (`NoDeadline_bad`).
+- A wake from another thread comes during the poll of a local task. The poll end takes the wake
+  from the remote word as if the poll had seen it, and the harvest then finds no wake
+  (`PollEndTakesRemote_bad`).
+- The end of a local task keeps the woken bit of its remote word. A wake that came before the end
+  then wakes the next task in the slot (`EndKeepsWoken_bad`).
+- The end of a local task clears the listed bit while its slot is still in the remote-ready list.
+  A later wake then lists the slot a second time (`EndClearsListed_bad`).
 
 ## Run it
 
@@ -68,9 +77,10 @@ where the output goes, and what a failure means.
 | Slots | `NSlots = 2` task slots, each with `MaxGen = 2` generations. `ss[s]` is `free`, `rsv` (reserved), `idle`, `sched` (in exactly one queue), or `run`. `gen[s]` names the task in slot `s`; `MaxGen + 1` retires the slot |
 | Tasks | `kind[s]` is `local` or `movable`. `home[s]` is the home of a local task, or the location of a movable task: the worker that last polled it. A movable spawn reserves a slot and then admits the task at a worker. A local spawn runs on its owner |
 | Queues | `rq[o]`, the run queue of each owner. `rr`, the remote-ready list of the signal home. A push that finds `rr` empty signals the signal home |
-| Senders | Each push to `rr` has a sender. Only a parked home gets a signal (reduction 18). `Ext` writes the descriptor `sig` at once. It is a thread with no ring, the block_on owner (a thread home, whose outbox has no room), or a worker with a full outbox. A worker other than `SH` puts the signal in its outbox. `SH` sends itself no signal |
+| Remote word | The remote word of the slot of a local task: `ls[s]` (listed), `wr[s]` (woken), and `cr[s]` (cancel). A wake of a local task from another thread, and each cancel of a local task, sets them (`RemoteWake`). The wake that set `ls[s]` pushes the slot later (`RemotePush`). `lp[s]` is the entry of the slot: `none`, `owed` (the push follows), `in` the list of the local owner `lo[s]`, or `twice` (only a known-bad variant). The local owner takes its list (`Harvest`). `wg[s]` is a ghost: the generation of the wake that set `wr[s]` |
+| Senders | Each push to `rr` has a sender. Only a parked home gets a signal (reduction 18). `Ext` writes the descriptor `sig` at once. It is a thread with no ring, the block_on owner (a thread home, whose outbox has no room), or a worker with a full outbox. A worker other than `SH` puts the signal in its outbox. `SH` sends itself no signal. A publish of a local task on its home (`B`, or the worker that is its home) takes the local path, with no remote word |
 | Outbox | `ob[w]`: the outbox of worker `w` holds a signal of `SH`. The next drive turn or wait of `w` sends it (`Flush`), and then `sig` is readable. The exit of `w` also sends it. A step that ends the park of `SH` empties each outbox (reduction 18) |
-| Polls | `cur[o]`, the task that `o` polls. A poll can return Ready (`Finish`), register its waker and recheck its event (`Register`), or arm its timer (`TimerArm`). It can return Pending with its registration, or after a wake during the poll (`Keep`). It can wake itself and return Pending when its poll budget is spent (`Yield`) |
+| Polls | `cur[o]`, the task that `o` polls. A poll can return Ready (`Finish`), register its waker and recheck its event (`Register`), or arm its timer (`TimerArm`). It can return Pending with its registration, or after a wake during the poll, on the home or from another thread (`Keep`). It can wake itself and return Pending when its poll budget is spent (`Yield`) |
 | Events | `ev[s]`, the event of the task in slot `s`, and `reg[s]`, its registered waker. A publish from any thread sets the event, takes the waker, and wakes it. `nt[s]` records a wake during a poll; `cx[s]` records a cancel request |
 | Timers | `tm[s]`: the task in slot `s` waits for its timer in the storage of `SH`, and the timer is its event. A turn of `SH` fires the timer (`TimerFire`). While a timer waits, the park of `SH` has a deadline (reduction 13) |
 | Signal | The handler sets `sf` and writes the descriptor of the signal home. A turn of the signal home takes the flag and publishes the event of the task that waits for the signal |
@@ -89,6 +99,8 @@ The model gives fairness only to a step that the design promises to take, or to 
 | The clock passes each deadline, a timed park ends at its deadline, and the next drive turn of the signal home fires each due timer | The design: "A deadline already in the past fires on the next drive turn". The due timers above the bound of a turn "fire in deadline order in the turns that follow" (Time, Hardware, and Backends). A timed park ends with `thread::park_timeout`, or with `IORING_ENTER_EXT_ARG`, which gives `-ETIME` | Weak fairness on `TimerFire(s)`, which also ends a park and can come at any step while the home runs (reductions 13 and 15) |
 | The sender's worker keeps turning: it sends its outbox at its next drive turn or wait. The kernel posts each message at its home | R302: `ring::flush` runs in `Drive::drive` and in `Drive::park`, and the next submit sends each message. The kernel: Linux 6.1 posts the completion of a cross-ring message directly. Later kernels run it as task work on the thread of the target ring, and the wait of that ring runs it. A failed message writes the interrupt descriptor of its home at a later turn of the sender (`Wakes::complete`) | Weak fairness on `Flush(w)` for each worker other than `SH`, which can come at any step while `w` runs (reduction 15) |
 | The grace timer fires, and the cancellation of each task follows; the end of block_on cancels each task that remains on its owner | The design: "Grace expiry escalates task cancellation" (Startup, Shutdown, and Failures); "After the root completes, block_on cancels each task that is still on that owner" | Weak fairness on `Doom(s)` for each slot |
+| A local owner harvests its list of local tasks at each turn, before it polls or steals | R330: `Local::turn` takes the list (`Shared::harvest`) before its polls, and each loop iteration of a worker turns before its root future runs the pool | Weak fairness on `Harvest(o)` for each local owner. A local owner starts no poll and no steal while its list holds a slot, so the step stays enabled until it is taken (reduction 19) |
+| The thread of a wake that listed a slot pushes it | R330: `Shared::wake` pushes the slot right after its compare-exchange, with no wait between | Weak fairness on `RemotePush(s)` for each slot |
 | A worker exits, and block_on returns, when no task remains | The design: "A worker exits after the last task ends"; block_on "returns" after terminal release | Weak fairness on `Exit(w)` and `BlockOnEnd` |
 | Spawns, publishes, signals, timers, old wakers and cancel handles, the root, the shutdown request, and steals are free | The design gives the caller no obligation; a steal is an optimization | None |
 
@@ -114,6 +126,7 @@ failure still fails under it:
 | `SigHandle` | A signal flag that the home never takes | `ParkWithFlag_bad` (`OwedWakeDelivered`) |
 | `TimerFire(s)` | A timer that its home never fires, for example because the home parks with no deadline | `NoDeadline_bad` (`OwedWakeDelivered`) |
 | `Flush(w)` | A signal that stays in an outbox | `NoFlush_bad` (`OwedWakeDelivered`) |
+| `Harvest(o)`, `RemotePush(s)` | A wake from another thread that stays in the remote word of its slot | `PollEndTakesRemote_bad` (`OwedWakeDelivered`) |
 | `Doom(s)` | A cancel that never schedules its task | `NoGraceWake_bad` (`ShutdownJoins`), `BlockOnNoCancel_bad` (`BlockOnReturns`) |
 | `Exit(w)`, `BlockOnEnd` | A worker or a block_on call that waits for a task that never ends | `NoGraceWake_bad`, `BlockOnNoCancel_bad` |
 
@@ -122,14 +135,17 @@ failure still fails under it:
 Each reduction removes states or steps that no property can tell apart, or adds behaviors. After
 all of them, each known-bad variant still fails its own property (see the evidence record).
 
-1. Each wake pushes its task to the remote-ready list of its home, also a wake on the home thread,
-   as `Shared::wake` and `Shared::push` do. In the code, the compare-exchange of the slot word and
-   the push of the list are two atomic steps. In the model, they are one step. Between them, the
-   task is scheduled and in no list. Another wake or cancel then only sets bits of the word, and
-   the owner cannot take the task. A park of the home finds the list empty, so the push signals
+1. Each wake of a movable task pushes it to a remote-ready list of its location, also a wake on
+   that thread, as `pool::Shared::wake` does. In the code, the compare-exchange of the slot word
+   and the push of the list are two atomic steps. In the model, they are one step. Between them,
+   the task is scheduled and in no list. Another wake or cancel then only sets bits of the word,
+   and no worker can take the task. A park of the home finds the list empty, so the push signals
    it. So each step between the two gives the same state before or after the push. The model
-   gives the run queue of an owner other than `SH` each push (reduction 3). Known-bad:
-   `DoublePush_bad`.
+   gives the run queue of an owner other than `SH` each push (reduction 3). A wake of a local
+   task on its home is one step too (reduction 20). A wake of a local task from another thread
+   keeps its two code steps, `RemoteWake` and `RemotePush`: between them, the owner can end the
+   task and reuse its slot, and the listing that the end left then reaches the next task (R330).
+   Known-bad: `DoublePush_bad`, `EndKeepsWoken_bad`.
 2. Only the signal home parks. A worker that does not park only takes steps sooner. The park
    protocol is the same for each owner. The signal home checks it with each kind of signal: an
    immediate signal, a signal in an outbox, the signal flag, and the deadline of a timer. The
@@ -138,9 +154,10 @@ all of them, each known-bad variant still fails its own property (see the eviden
    sender holds no signal. Known-bad: `ParkBeforeDrain_bad`, `ParkWithFlag_bad`, `NoFlush_bad`,
    `NoDeadline_bad`.
 3. An owner that does not park (`B` and each worker other than the signal home) gets each remote
-   push in its run queue. Its harvest at each turn only changes the order of a first-in,
-   first-out queue, and no property reads the order. A steal can then take a task that the real
-   victim has not harvested yet; this only adds behaviors.
+   push of a movable task in its run queue. Its harvest at each turn only changes the order of a
+   first-in, first-out queue, and no property reads the order. A steal can then take a task that
+   the real victim has not harvested yet; this only adds behaviors. A local task from another
+   thread goes through the remote word of its slot and the list of its owner (reduction 19).
 4. The harvest of the remote-ready list and the start of the next poll are one step. A push
    between the two lands in the list for the next turn, which is the same as a push just after
    the step.
@@ -282,20 +299,53 @@ all of them, each known-bad variant still fails its own property (see the eviden
     also when a signal came before it: the full model let that signal end the park. Witnesses:
     `SignalWake_reach`, `DeferredSignal_reach`, and `TimerWake_reach` are still reached.
 
+19. A local owner takes its whole list of local tasks in one step (`Harvest`), before it starts
+    a poll or a steal, and the model keeps no order of the list (R330, 2026-12-02). In the code, a
+    turn takes the list with one swap, and then clears the remote word of each slot with its own
+    read-modify-write, before the polls of the turn. Three parts give the same behaviors:
+    - The order: a harvest only appends the woken idle tasks to the end of the first-in,
+      first-out run queue, and no property reads the order. The model appends them in the order
+      of their slot numbers.
+    - One step: a wake of a slot between the swap and the clear of that slot finds it listed, and
+      sets only bits that the clear then reads. That is the state of the same wake just before
+      the swap.
+    - The harvest before the polls: in the code, a push that lands during the polls of a turn
+      waits for the next turn. Place the step `RemotePush` of the model at the swap that takes the
+      slot. Between the push of the code and that swap, no step of the owner reads the list (a
+      local owner does not park in the model, reduction 2), and another wake of the slot finds it
+      listed in both. So each behavior of the code is a behavior of the model.
+
+    The two last parts remove states that differ only in an order of steps, and the first
+    removes only orders. On the declared profile, the order of the list and the harvest of one
+    slot for each step gave 454,139 distinct states, and this reduction gives 438,549. Known-bad:
+    `PollEndTakesRemote_bad`, `EndKeepsWoken_bad`, and `EndClearsListed_bad` still fail.
+    Witness: `StaleListing_reach` is still reached.
+20. A publish on the home of a local task takes the local path, as the waker of a task does on its
+    home thread (`task::wake_task`): `B` and each worker other than `SH` publish to their own
+    local tasks with no remote word. `B` publishes only to its own local tasks: a wake of another
+    task from the thread of `B` is a remote wake with an immediate signal, as the wake of `Ext`
+    is. A cancel of a local task takes the remote word, also on its home (`CancelHandle`,
+    `Local::cancel_all`). On a target with no driver, a waker on the home thread takes the remote
+    word, which a wake from `Ext` gives.
+
 The declared bounds are argued, not proven: two workers, two slots, and two generations. Each one
 has a raise-by-one profile.
 
 ## Memory-order assumptions
 
-Each action is one atomic step, or two code steps that reductions 1 and 14 join. The code proofs
-of R102, R301, R302, and R401 must show that the production code gives each step below its
+Each action is one atomic step, or code steps that reductions 1, 14, and 19 join. The code proofs
+of R102, R301, R302, R330, and R401 must show that the production code gives each step below its
 atomicity:
 
 | Step | Assumption |
 | --- | --- |
-| `Wake`, `WakeEffect`, `Doom` | The slot word holds the generation and the scheduling bits (scheduled, running, notified, cancelled). A wake or a cancel is one compare-exchange on it (acquire-release), so the generation check and the state change are one step (`Shared::wake`). The push of a task that was idle follows (reduction 1) |
-| `Take` (in `PollStart`, `Steal`) | The poll start is one read-modify-write from scheduled to running (acquire), and it also reads the cancel bit (`slot::poll_start`). So the poller sees the task state that the last poll wrote. A steal (R401) claims the older half of the victim's run queue with one compare-exchange of its head (`Deque::steal_into`), or takes its whole remote-ready list with one swap (`Shared::take_list` in `task/pool.rs`) |
-| `EndPending` | The poll end is one compare-exchange (release) that reads the notified and cancel bits in the same change to idle or scheduled (`Shared::poll_end`) |
+| `Wake`, `WakeEffect`, `Doom` of a movable task | The slot word of the pool holds the generation and the scheduling bits (scheduled, running, notified, cancelled). A wake or a cancel is one compare-exchange on it (acquire-release), so the generation check and the state change are one step (`slot::wake`). The push of a task that was idle follows (reduction 1) |
+| `Take`, `EndPending` of a movable task | The poll start is one read-modify-write from scheduled to running (acquire), and it also reads the cancel bit (`slot::poll_start`). The poll end is one compare-exchange (release) that reads the notified and cancel bits in the same change to idle or scheduled (`slot::poll_end`). A steal (R401) claims the older half of the victim's run queue with one compare-exchange of its head (`Deque::steal_into`), or takes its whole remote-ready list with one swap (`Shared::take_list` in `task/pool.rs`) |
+| `Schedule` on the home, `Take`, `EndPending`, `EndSlot` of a local task | The state of a local task is in cells that only the thread of its owner changes (`Local::state`): the generation, and the bits queued, running, notified, and cancelled. The owner thread takes one step at a time, so each step is atomic with no atomic operation (`Local::wake_local`, `Local::schedule`, `Local::poll_slot`) |
+| `RemoteWake`, `Doom` of a local task | The remote word of the slot holds the generation and the bits listed, woken, and cancel. A wake from another thread, and each cancel, is one compare-exchange on it (acquire-release) that checks the generation, sets woken, and sets listed if it was clear (`Shared::wake`). `Release` publishes the event of the wake to the harvest |
+| `RemotePush` | The waker that set listed pushes the slot (`Shared::push`), with the release of `Push` below. The acquire of its compare-exchange reads the release of the clear of the last harvest, so its write of the link comes after the read of the link by that harvest |
+| `Harvest` | The owner swaps the list (acquire). For each slot, it reads the link, and then clears listed, woken, and cancel and reads them with one read-modify-write (acquire-release, `Shared::take_list`). Its acquire reads the release of each wake that set a bit, so the poll sees the event |
+| `EndSlot` of a local task | One read-modify-write gives the remote word the next generation, clears woken and cancel, and keeps listed (`Shared::end`). It continues the release sequence of the last clear of the harvest |
 | `Push` | The remote-ready push is one compare-exchange on the list head (release) that also tells whether the list was empty, then the signal (`Shared::push`, `Shared::signal`). The harvest looks at the head with no order, and swaps it (acquire) only when the list is not empty (`Shared::harvest`). A look that reads an empty list comes before the push in the order of the head, and that push found the list empty, so it signals the home: the step is a harvest before the push. The take of the root flag is the same (`Shared::take_root`) |
 | `Flush` | The outbox belongs to the owner's thread: only that thread puts a home in it (`ring::post`) and drains it (`ring::flush`). Each message is one `IORING_OP_MSG_RING` entry, which the next submit of the sender's driver sends |
 | `Park`, `Unpark` | The signal is sticky: the eventfd counter, the completion of a message, and the token of `Thread::unpark` stay until the home takes them. The owner harvests its list, takes the signal flag, and then reads the list head again (`Shared::has_remote`) before it parks. A push after the harvest found the list empty and signals |
@@ -313,12 +363,13 @@ it. A change to either side reopens the check. All paths are in `src/`.
 | Action | Design rule | Atomicity | Production transition |
 | --- | --- | --- | --- |
 | `Reserve`, `Admit`, `Refuse` | Local and Movable Work: spawning reserves a task slot before it accepts the future; a refused spawn returns the future with a typed reason. Startup, Shutdown, and Failures: closing ingress refuses admission | The reservation; the admission or refusal | R401 (movable spawn), not built |
-| `SpawnLocal` | Local and Movable Work: spawn on the current local owner keeps polling and destruction there | One step on the owner's thread | `Local::spawn` (`task/owner.rs`), through `spawn_local` (`task.rs`), with `Shared::start` (`task/slot.rs`) |
+| `SpawnLocal` | Local and Movable Work: spawn on the current local owner keeps polling and destruction there | One step on the owner's thread | `Local::spawn` (`task/owner.rs`), through `spawn_local` (`task.rs`), with `Local::place`, which queues the task in the cells of the owner |
 | `Publish`, `Register`, `Keep`, `Finish` | Channels and Synchronization: a wait registers interest, rechecks the condition, and parks | One poll step | R102, in `wait.rs`: `Publish` is the change of the condition and then `Waiter::wake`. `Register` is `Waiter::register` and the recheck in `Waiter::poll_wait` (the model's one step is two changes of the state word and a load; reduction 10). `Keep` is `Waiter::poll_wait` that gives `Pending` with its registration. `Finish` is the `Ready` of the future, then `Local::finish` and `Shared::end` |
-| `Yield` | Future and Wake Contract: the poll budget returns Pending once and schedules its task again | One poll step | R303: `coop::poll` (`coop.rs`) calls `wake_by_ref` when no unit is left, so `Shared::wake` sets the notified bit of the running task, and `Shared::poll_end` schedules it again |
+| `Yield` | Future and Wake Contract: the poll budget returns Pending once and schedules its task again | One poll step | R303: `coop::poll` (`coop.rs`) calls `wake_by_ref` when no unit is left, so the wake on the home thread sets the notified bit of the running task (`Local::schedule`), and the end of its poll in `Local::poll_slot` queues it again. A movable task: `slot::wake` and `slot::poll_end` |
 | `TimerArm`, `TimerFire` | Time, Hardware, and Backends: a timer never fires before its deadline; a deadline in the past fires on the next drive turn | One poll step; one step of a turn | R312: `task::timer` (`task.rs`) and `Timer::poll` (`timer.rs`, through `Waiter::poll_wait`); `Local::fire_timers` (`task/owner.rs`) through `Timers::turn` (`timer.rs`) |
-| `Wake`, `WakeEffect` | Future and Wake Contract: every waker is `Send + Sync`; a wake from another thread publishes the task to its home's remote-ready list; a wake after the task ended or its slot was reused has no effect | One compare-exchange of the slot word, then the push (reduction 1) | `Shared::wake` and `Shared::push` (`task/slot.rs`), through the waker of `TaskRef` and `CancelHandle` |
-| `PollStart`, `Take`, `EndPending` | Local and Movable Work: cancellation drops the future at a poll boundary, never during a poll. Future and Wake Contract: coalescing avoids duplicate scheduling without losing progress | One step at the owner | `Local::turn` (`task/owner.rs`: `Shared::harvest`, then the polls of the turn) and `Local::poll_slot`, with `Shared::poll_start` and `Shared::poll_end`. A cancelled task ends in `Local::finish` |
+| `Wake`, `WakeEffect`, `Schedule` | Future and Wake Contract: every waker is `Send + Sync`; a wake from another thread publishes the task to its home's remote-ready list; a wake after the task ended or its slot was reused has no effect | A movable task: one compare-exchange of the slot word, then the push (reduction 1). A local task on its home: one step of the owner thread | A movable task: `pool::Shared::wake` (`task/pool.rs`) with `slot::wake`, through the waker of `MovableRef`. A local task on its home: `task::wake_task` (`task.rs`) and the completion of a home operation (`driver::home::Waiter::wake`), then `Local::wake_local` and `Local::schedule` (`task/owner.rs`) |
+| `RemoteWake`, `RemotePush`, `Harvest` | Future and Wake Contract: a wake from another thread publishes the task to its home's remote-ready list, which holds at most one entry for each slot | One compare-exchange of the remote word, then the push; the harvest of a whole list (reduction 19) | `Shared::wake` and `Shared::push` (`task/slot.rs`), through the waker of `TaskRef` on another thread and `CancelHandle`; `Shared::harvest` in `Local::turn` (`task/owner.rs`) |
+| `PollStart`, `Take`, `EndPending` | Local and Movable Work: cancellation drops the future at a poll boundary, never during a poll. Future and Wake Contract: coalescing avoids duplicate scheduling without losing progress | One step at the owner | A local task: `Local::turn` (`task/owner.rs`: `Shared::harvest`, then the polls of the turn) and `Local::poll_slot`, which change the cells of the owner. A cancelled task ends in `Local::finish`, and `Local::end` gives the slot its next generation (`Shared::end`). A movable task: `Pool::run` (`task/pool.rs`) with `slot::poll_start` and `slot::poll_end` |
 | `Steal` | Local and Movable Work: movable work moves; a local task stays on its home | One step at the idle worker | `Pool::steal` and `Pool::steal_from` (`task/pool.rs`), with `Deque::steal_into` (`task/deque.rs`); `Pool::run` starts the poll and records the location |
 | `Push`, `Flush` | Future and Wake Contract: one unpark of the home for each batch, through its native signal. A thread that owns a ring sends a cross-ring message. A thread that owns no ring writes an event descriptor | One step each (reduction 14) | `Shared::push` and `Shared::signal` (`task/slot.rs`). `ring::post` (`task/ring.rs`) puts the home in the outbox, and `ring::flush` sends it in `Drive::drive` and `Drive::park` with `Driver::message` (`driver/home.rs`). `Enter::drop` (`task/owner.rs`) writes the interrupt descriptor of each home that is still in the outbox |
 | `Park`, `Unpark` | Future and Wake Contract: the home parks until its native signal; Time, Hardware, and Backends: the owner parks at most until its next timer | One step each | The park condition in `Local::settle`, which the loop of `Local::block_on` calls (`task/owner.rs`). It parks only when no timer is due, the local queue is empty, and a look after the drive finds the list empty and the root flag clear (`Shared::has_remote`, `Shared::root_woken`): the drive clears the wake descriptor, so a look before it could miss a push, the deadline from `Local::until`, and `Park::park`: `Thread::park` (`task/owner.rs`) and `Drive::park` (`task/ring.rs`) |
@@ -332,16 +383,17 @@ it. A change to either side reopens the check. All paths are in `src/`.
 | Property | Acceptance text | Kind |
 | --- | --- | --- |
 | `OnePollOwner` | One poll owner: at most one owner polls a task, and a task in the run state has exactly that owner | Invariant |
-| `HomeOnly` | Home-only local poll and drop: a local task is polled, queued, and dropped only on its home | Invariant |
+| `HomeOnly` | Home-only local poll and drop: a local task is polled, queued, listed, and dropped only on its home | Invariant |
 | `BoundedReservations` | Bounded reservations: each queue entry is a reserved task in the scheduled state, and each such task has exactly one entry | Invariant |
+| `ListedOnce` | Bounded remote-ready lists: each slot has at most one entry in the lists of the local owners, done or owed, and it has one exactly when its listed bit is set | Invariant |
 | `ExitAfterWork` | No worker exits while a task of the runtime remains | Invariant |
 | `BlockOnJoins` | block_on returns only after each task on its owner ended | Invariant |
 | `ParkedHasSignal` | The parked signal home has a readable descriptor or a signal in an outbox when its remote-ready list holds work or the signal flag is set | Invariant |
 | `RunningHasNoSignal` | The form of reduction 18: the signal home that runs has no readable descriptor and no signal in an outbox | Invariant |
-| `StaleWakeRejected` | Stale-wake rejection: a wake or a cancel of an earlier generation changes no task | Action property |
+| `StaleWakeRejected` | Stale-wake rejection: a wake or a cancel of an earlier generation changes no task, and a harvest changes the task of a slot only for a wake of its generation | Action property |
 | `NoAdmissionAfterClose` | No admission after ingress closure | Action property |
 | `StablePhases` | The side condition of the arguments below | Action property |
-| `OwedWakeDelivered` | Eventual owed wake delivery: each task whose event happened, whose cancel was requested, or that waits for its timer, is polled. The signal flag is taken while the signal home runs | `[]<>`, equal to `Owed(s) ~> ~Owed(s)` and to `sf ~> (~sf \/ wk[SH] = "exit")` |
+| `OwedWakeDelivered` | Eventual owed wake delivery: each task whose event happened, whose cancel was requested (in the cells of its owner or in its remote word), or that waits for its timer, is polled. The signal flag is taken while the signal home runs | `[]<>`, equal to `Owed(s) ~> ~Owed(s)` and to `sf ~> (~sf \/ wk[SH] = "exit")` |
 | `ShutdownJoins` | Shutdown: every worker exits | `[]<>`, equal to `ing = "closed" ~> Done` |
 | `BlockOnReturns` | block_on returns | `[]<>`, equal to `bo = "ending" ~> bo = "off"` |
 | Deadlock | No state deadlocks | TLC deadlock check, on |
@@ -400,6 +452,9 @@ of reduction 12.
 | `BlockOnNoWait_bad` | block_on returns before its cancelled tasks end | `BlockOnJoins` |
 | `NoFlush_bad` | A worker never sends the signal in its outbox while it runs | `OwedWakeDelivered` |
 | `NoDeadline_bad` | The signal home parks with no deadline while a task waits for its timer | `OwedWakeDelivered` |
+| `PollEndTakesRemote_bad` | The poll end of a local task clears the woken bit of its remote word | `OwedWakeDelivered` |
+| `EndKeepsWoken_bad` | The end of a local task keeps the woken bit of its remote word | `StaleWakeRejected` |
+| `EndClearsListed_bad` | The end of a local task clears the listed bit of its remote word | `ListedOnce` |
 
 The counterexamples of the evidence run, as actions:
 
@@ -425,6 +480,16 @@ The counterexamples of the evidence run, as actions:
   block_on calls, signals, and parks with no deadline, again and again. The task waits for its
   timer. Each park disables `TimerFire`, so weak fairness does not make the timer fire. In the
   correct model, `TimerFire` also ends a park.
+- `PollEndTakesRemote_bad`: `BlockOnStart`; `SpawnLocal(b)`; `SigRaise`; `PollStart(b)`;
+  `Register(b)`; `Publish(1, w2)`, a wake from another thread during the poll; `RemotePush(1)`;
+  `Keep(b)`, whose poll end clears the woken bit; `Harvest(b)`, which finds no wake; then signals
+  and turns of the signal home, again and again. The task is idle with its event set.
+- `EndKeepsWoken_bad`: `BlockOnStart`; `SpawnLocal(b)`; `PollStart(b)`; `Register(b)`;
+  `Publish(1, w2)`, whose push is owed; `Finish(b)`, which keeps the woken bit; `SpawnLocal(b)`
+  in the same slot; `PollStart(b)`; `RemotePush(1)`; `Keep(b)`; `Harvest(b)`, which wakes the new
+  task for the wake of the task before.
+- `EndClearsListed_bad`: `BlockOnStart`; `SpawnLocal(b)`; `PollStart(b)`; `Register(b)`;
+  `Publish(1, w2)`, whose push is owed; `Finish(b)`, which clears the listed bit of the slot.
 - Each current trace is retained in `target/model/task-lifecycle/<profile>/<run>/trace.json`.
 
 ## Reachability
@@ -442,6 +507,7 @@ The counterexamples of the evidence run, as actions:
 | `BlockOnCancel_reach` | The end of block_on cancels a task that still waits on its owner | block_on cancels its remaining tasks |
 | `DeferredSignal_reach` | The signal home is parked, its list holds a task, and the signal of that batch waits in the outbox of another worker | The outbox path; `ParkedHasSignal` uses its new term |
 | `TimerWake_reach` | The deadline of its park wakes the signal home, whose descriptor is not readable, while a task waits for its timer | The timed park |
+| `StaleListing_reach` | A harvest takes a listing that the task before left, while a later task holds the slot | The listing of an ended task; the harvest part of `StaleWakeRejected` is not vacuous |
 
 ## Limits
 
@@ -465,10 +531,44 @@ The model does not cover these items. Each one is outside the task, or a later t
   timer after its deadline are steps with no duration. R312 tests the coarsening of a timer.
 - Mixed mode: each worker polls local and movable tasks. A worker of one mode has a subset of
   these behaviors.
-- The model proves no Rust code. The loom models of R301 and R302 explore the slot word and the
-  remote-ready list, and the correspondence table maps each action to its code.
+- The model proves no Rust code. The loom models of R301, R302, and R330 explore the remote word
+  of a local slot, the slot word of the pool, and the remote-ready lists, and the correspondence
+  table maps each action to its code. Only the thread of an owner changes its cells, so loom has
+  no order of them to explore.
 
 ## Evidence record
+
+The split word of R330 (2026-12-02), at the inputs
+`sha256:c2bfafe34f6a59dba46b81999261ddaf8caf586115c2fdd39498455324d74482` (36 files). The checkers
+were TLC 1.8.0+faafd1753ce5 and Apalache 0.63.0 on each host. On a Mac (10 cores, 16 GiB, Darwin
+27.2.0, Temurin JRE 21.0.13.1+2), the 34 profiles other than `Slots3` pass in 475 seconds of
+checker time:
+
+| Profile | Distinct states | Before R330 | Seconds |
+| --- | --- | --- | --- |
+| `TaskLifecycle.cfg` | 438,549 | 168,895 | 63.3 |
+| `TaskLifecycle.Gens3.cfg` | 1,337,451 | 411,771 | 179.1 |
+| `TaskLifecycle.Workers3.cfg` | 1,491,275 | 703,666 | 207.7 |
+
+All 19 known-bad variants violate their named property, and all 12 witnesses reach their named
+target. The remote word and its lists make about three times the states. A sample of `Slots3` on
+that Mac found 8,650,784 distinct states at depth 19 in 10 minutes, with a queue of 3,003,238 that
+still grew, so the full search needs more than the one hour of a large profile. The user set its
+limit to three hours on a host with 64 GiB (2026-12-02: "Longer run").
+
+`Slots3` passes on one EC2 m8g.4xlarge (16 vCPUs, 64 GiB) of the target
+`aws-linux-arm64-ubuntu2604-memory`: Ubuntu 26.04, Linux 7.0.0-1018-aws, aarch64, dev-machines run
+`20261203T043017Z-57191` (2026-12-03), from a Git bundle of the scratch commit `8e2f2e2`, whose
+model files have the inputs above. The search found 86,287,353 distinct states (966,489,145
+generated) at depth 46, with 0 states left on the queue and no error, in about 91 minutes. Its
+check of the progress properties took 69 minutes. `cargo xtask model` gave `ok in 9769.38s`: 2
+hours 43 minutes, inside the limit of three hours. The JRE was Temurin 21.0.13+9, the Linux aarch64
+build, which matched its published SHA-256. The record of the run names the profile closure
+`sha256:240f804c51810034957c92da941772b8910b3aa1122de8e3371ab2f7a0c0a611`. After the run,
+`dev-machine status rsasync aws-linux-arm64-ubuntu2604-memory` reports no AWS instance or EBS
+volume.
+
+The record of the model before R330 follows.
 
 All 31 profiles pass for reductions 17 and 18 of R409, at Git revision `49d1ec5`
 (`sha256:260207786690f103472b8486d51d354b0635ab27006bb48e50b0f2068ce6a54a`, 32 files). The

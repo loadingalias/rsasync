@@ -560,6 +560,26 @@ pub(crate) fn wake_local(task: crate::driver::LocalTask) {
     with_owner(task, |local, task| local.wake_local(task)).unwrap_or(());
 }
 
+/// Wakes the task of `generation` in `slot` of the owner of `shared`: on the home thread through
+/// the cells of the owner, and from another thread through the remote word of the slot.
+fn wake_task(shared: &slot::Shared, slot: u32, generation: u64) {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if ptr::eq(HOME.with(Cell::get), shared)
+        && with_owner((), |local, ()| {
+            ptr::eq(&raw const **local.shared(), shared) && {
+                local.wake_local(crate::driver::LocalTask { slot, generation });
+                true
+            }
+        }) == Ok(true)
+    {
+        return;
+    }
+    shared.wake(slot, generation, false);
+}
+
 /// [`with_driver`] for the poll of a home consumer with `waker`, which also gives `f` the waiter of
 /// the poll. It is inline in each poll, which then makes no call to reach the driver.
 #[cfg(all(
@@ -597,6 +617,7 @@ impl<'w> Polled<'_, 'w> {
     /// The task that the owner polls when the waker is that task's own waker, so a completion can
     /// wake the task with no clone of the waker. A poll that gives a result needs no waiter, so
     /// only a poll that waits looks.
+    #[inline]
     pub(crate) fn task(self) -> Option<crate::driver::LocalTask> {
         self.local.polling_task(self.waker)
     }

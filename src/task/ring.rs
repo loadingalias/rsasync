@@ -286,9 +286,8 @@ impl Park for Drive<'_> {
             Next::Wait => driver.turn_before_wait(),
         };
         let more = turn.map_err(Failure::Driver)?.more();
-        // A task that a home operation woke is in the local queue, so the owner turns again.
-        let woke = driver.take_woken(|task| local.wake_local(task));
-        Ok(more || woke)
+        // A completion of the turn woke its task into the local queue, so the owner turns again.
+        Ok(more || local.has_ready())
     }
 
     fn check(&mut self, local: &Local) -> Result<(), Failure> {

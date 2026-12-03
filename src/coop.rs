@@ -56,7 +56,9 @@ pub(crate) fn poll<T>(cx: &mut Context<'_>, poll: impl FnOnce(&mut Context<'_>) 
 /// before it, also when `f` panics.
 #[cfg(feature = "local")]
 pub(crate) fn with_budget<R>(units: u32, f: impl FnOnce() -> R) -> R {
-    let before = LEFT.with(|left| left.replace(Some(units)));
-    let _restore = DropGuard::new(before, |before| LEFT.with(|left| left.set(before)));
-    f()
+    // One access to the thread-local value sets the budget and restores it.
+    LEFT.with(|left| {
+        let _restore = DropGuard::new(left.replace(Some(units)), |before| left.set(before));
+        f()
+    })
 }

@@ -55,7 +55,7 @@ use core::future::Future;
 use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
 use core::ptr;
-use core::task::{Context, Poll, Waker};
+use core::task::{Poll, Waker};
 use std::panic::catch_unwind;
 
 use super::deque::{self, Deque};
@@ -115,11 +115,8 @@ thread_local! {
     static WOKE: Cell<bool> = Cell::new(false);
 }
 
-/// A live task in its slot: the task and its waker.
-struct Movable {
-    task: Pin<Box<dyn Task + Send>>,
-    waker: Waker,
-}
+/// A live task in its slot: its cell, which holds its waker.
+type Movable = Pin<Box<dyn Task + Send>>;
 
 mod cells {
     use alloc::boxed::Box;
@@ -626,11 +623,11 @@ impl Pool {
                 _charge: identity_charge,
             },
         );
-        let waker = Waker::from(alloc::sync::Arc::clone(&identity));
-        let task: Pin<Box<dyn Task + Send>> = Box::into_pin(Box::write(
+        let task: Movable = Box::into_pin(Box::write(
             cell,
             TaskCell {
                 future: Some(future),
+                waker: Waker::from(alloc::sync::Arc::clone(&identity)),
                 sender: Some(sender),
                 _charge: charge,
             },
@@ -639,7 +636,7 @@ impl Pool {
         // SAFETY: the slot was free, and this spawn popped it, so it is the one accessor of the
         // cell until its start publishes the task.
         unsafe {
-            self.cells.put(slot, Movable { task, waker });
+            self.cells.put(slot, task);
         }
         let lane = self.shared.lane_of_thread();
         let target = lane.unwrap_or_else(|| {
@@ -920,12 +917,11 @@ impl Pool {
                 // Ordering: `Relaxed`: a count, which the join of the worker publishes.
                 self.cancelled.fetch_add(1, Ordering::Relaxed);
             }
-            let outcome = movable.task.as_mut().end(End::Cancelled);
+            let outcome = movable.as_mut().end(End::Cancelled);
             return self.finish(slot, movable, outcome);
         }
-        let Movable { task, waker } = &mut movable;
         let polled = catch_unwind(AssertUnwindSafe(|| {
-            crate::coop::with_budget(self.poll_budget, || task.as_mut().poll(&mut Context::from_waker(waker)))
+            crate::coop::with_budget(self.poll_budget, || movable.as_mut().poll())
         }));
         match polled {
             Ok(Poll::Pending) => {
@@ -940,7 +936,7 @@ impl Pool {
             }
             Ok(Poll::Ready(outcome)) => self.finish(slot, movable, outcome),
             Err(payload) => {
-                let outcome = movable.task.as_mut().end(End::Panicked(payload));
+                let outcome = movable.as_mut().end(End::Panicked(payload));
                 self.finish(slot, movable, outcome);
             }
         }

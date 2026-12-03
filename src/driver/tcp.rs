@@ -3817,7 +3817,7 @@ impl Driver {
         if record && owned.directions.sending.cancelled {
             let (needs, waiter) = owned.directions.record_sent(-ECANCELED);
             if let Some(waiter) = waiter {
-                self.consumers.wake_waiter(waiter);
+                waiter.wake();
                 self.resources.in_flight -= 1;
             }
             if needs {

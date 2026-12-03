@@ -2057,7 +2057,7 @@ impl Driver {
             #[cfg(feature = "movable")]
             following: room(config.operations as usize).map_err(refused)?,
             #[cfg(feature = "local")]
-            consumers: home::Consumers::new(config.operations, config.resources).map_err(refused)?,
+            consumers: home::Consumers::new(config.operations).map_err(refused)?,
             control: None,
             #[cfg(feature = "local")]
             dropped_sent: 0,
@@ -2197,7 +2197,7 @@ impl Driver {
             following: room(config.operations as usize).map_err(refused)?,
             stepping: room(config.operations as usize).map_err(refused)?,
             #[cfg(feature = "local")]
-            consumers: home::Consumers::new(config.operations, config.resources).map_err(refused)?,
+            consumers: home::Consumers::new(config.operations).map_err(refused)?,
             control: None,
             #[cfg(all(feature = "local", unix))]
             dropped_sent: 0,
@@ -3256,7 +3256,7 @@ impl Driver {
                     starve(&mut self.starved, Starved::Multishot(resource), |_| true);
                 }
                 #[cfg(all(feature = "local", unix))]
-                consumers.wake_waiter(owned.directions.take_reader());
+                owned.directions.take_reader().wake();
                 if !event.more {
                     resources.in_flight -= 1;
                 }
@@ -3272,7 +3272,7 @@ impl Driver {
                         pending.push(resource);
                     }
                     if let Some(waiter) = waiter {
-                        consumers.wake_waiter(waiter);
+                        waiter.wake();
                         resources.in_flight -= 1;
                     }
                 }

@@ -111,7 +111,7 @@ largest profiles have these results on quiet EC2 hosts with 16 vCPUs and 32 GiB 
 The [model evidence record](../../models/operation-ownership/README.md#evidence-record)
 gives every positive profile, its host, and its retained evidence.
 Each profile must finish within one hour on a 16-vCPU host, so that a run of every profile after a
-change stays short. Before you run a new large profile in full, run it for 10 minutes, and estimate
+change stays short. The user set one exception, `TaskLifecycle.Slots3.cfg`, below. Before you run a new large profile in full, run it for 10 minutes, and estimate
 its full size from the growth of the distinct states and the queue. An interrupted sample gives no result. The full profile must finish within one hour;
 a larger host does not change that limit. Make the model smaller
 only in a way that keeps the result sound: symmetry over identical processes, a bound that the
@@ -119,19 +119,19 @@ model proves, or an inductive proof. Each such change needs a known-bad variant 
 under it. A smaller bound must still reach each failure that the model names, and it needs a
 profile with that bound raised by one.
 
-The task-lifecycle gate has 31 profiles. Its 30 profiles other than `Slots3` take about 156
-seconds of checker time on a Mac with 10 cores. Its largest profile has this result on a quiet EC2
-c8g.4xlarge (16 vCPUs, 32 GiB, 2026-11-25):
+The task-lifecycle gate has 35 profiles. Its 34 profiles other than `Slots3` take about 475
+seconds of checker time on a Mac with 10 cores. Its largest profile has this result on an EC2
+m8g.4xlarge (16 vCPUs, 64 GiB, 2026-12-03):
 
 | Profile | Distinct states | Time |
 | --- | --- | --- |
-| `TaskLifecycle.Slots3.cfg` | 17,655,206 | 27.9 minutes |
+| `TaskLifecycle.Slots3.cfg` | 86,287,353 | 2 hours 43 minutes |
 
-Before two reductions of the model, this profile had 47,785,001 distinct states and took 81.7
-minutes. The model README gives each reduction with its soundness argument. A host with 32 GiB
-has enough memory for the check of its progress properties: TLC takes a quarter of the memory of
-the host for its heap by default. A dev-machines run of it needs a lease of about one hour,
-because setup and collection come on top of the check. The [model evidence record](../../models/task-lifecycle/README.md#evidence-record)
+The split word of a local task (R330) made the model about three times larger, so `Slots3` has a
+limit of three hours on a host with 64 GiB, in place of the one hour above (the user, 2026-12-02).
+Run it on the target `aws-linux-arm64-ubuntu2604-memory` with a lease of 180 minutes. The model
+README gives each reduction with its soundness argument. TLC takes a quarter of the memory of the
+host for its heap by default. The [model evidence record](../../models/task-lifecycle/README.md#evidence-record)
 gives every positive profile and its host. The model does not check a shutdown request during
 block_on, join handles and their outcomes, a task with more than one event, operations and I/O,
 or durations. Its [limits](../../models/task-lifecycle/README.md#limits) give the full list.

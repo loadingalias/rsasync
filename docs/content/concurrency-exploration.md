@@ -58,7 +58,9 @@ The search finds seven exceptions:
   the one `Mutex`, and the handler never takes it.
 - The `alloc::sync::Arc` of the waker of a task and of the root future in `src/task`, and of a
   `CancelHandle`. `Waker::from` takes only that `Arc`. Its count only drops the identity of the
-  task: the slot word and the remote-ready list, which loom explores, use the items of the module.
+  task: the remote word of a local slot, the slot word of the movable pool, and the remote-ready
+  lists, which loom explores, use the items of the module. The state of a local task is in
+  cells that only the thread of its owner changes, so loom has no order of them to explore.
 - The `alloc::sync::Arc` of the waker of the blocking jobs of the driver in `src/driver/file.rs`.
   `Waker::from` takes only that `Arc`, and its count only drops a wake handle of the driver.
 

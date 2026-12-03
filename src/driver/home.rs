@@ -11,7 +11,7 @@ use std::os::fd::{AsRawFd as _, OwnedFd};
 use super::queue::Queue;
 use super::{Completion, Driver, Resource, Shared};
 use crate::driver::out_of_memory;
-use crate::memory::{items, room};
+use crate::memory::items;
 use crate::sync::{Arc, try_arc};
 use crate::table::OpId;
 use crate::uring::Sqe;
@@ -56,8 +56,8 @@ impl Closes {
     }
 }
 
-/// A task of the local owner of a driver: its slot and its generation. The owner wakes it after a
-/// turn of the driver ([`Driver::take_woken`]).
+/// A task of the local owner of a driver: its slot and its generation. A completion wakes it in the
+/// cells of the owner of this thread ([`Waiter::wake`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LocalTask {
     pub(crate) slot: u32,
@@ -89,8 +89,8 @@ impl Waiter {
         }
     }
 
-    /// Wakes the waiter now, outside a turn of its driver: a task goes to the ready queue of the
-    /// owner of this thread.
+    /// Wakes the waiter now: a task goes to the ready queue of the owner of this thread, with no
+    /// atomic change, also during a turn of its driver.
     pub(crate) fn wake(self) {
         match self {
             Self::Task(task) => crate::task::wake_local(task),
@@ -100,24 +100,20 @@ impl Waiter {
     }
 }
 
-/// The consumers of the home operations of a driver: a waiter for each operation slot, and the
-/// tasks that the completions of a turn woke, which the owner takes after the turn. The driver
-/// makes both at its start, so a wake needs no allocation: an operation, and the local receive of a
-/// stream, each wake at most one task.
+/// The consumers of the home operations of a driver: a waiter for each operation slot, which the
+/// driver makes at its start, so a wake needs no allocation.
 pub(super) struct Consumers {
     /// A local type calls the driver: each operation that starts has its consumer at the home.
     pub(super) calls: bool,
     waiters: Box<[Waiter]>,
-    woken: alloc::vec::Vec<LocalTask>,
 }
 
 impl Consumers {
-    /// No waiter, for `operations` operation slots and `resources` resource slots.
-    pub(super) fn new(operations: u32, resources: u32) -> Result<Self, AllocError> {
+    /// No waiter, for `operations` operation slots.
+    pub(super) fn new(operations: u32) -> Result<Self, AllocError> {
         Ok(Self {
             calls: false,
             waiters: items(operations, |_| Waiter::None)?,
-            woken: room(operations as usize + resources as usize)?,
         })
     }
 
@@ -131,18 +127,7 @@ impl Consumers {
     /// Wakes the waiter of the home operation `id`, which ended.
     pub(super) fn wake(&mut self, id: OpId) {
         if let Some(waiter) = self.waiters.get_mut(id.index() as usize).map(core::mem::take) {
-            self.wake_waiter(waiter);
-        }
-    }
-
-    /// Wakes `waiter`: a task goes to the list that the owner takes, and another waker wakes now.
-    pub(super) fn wake_waiter(&mut self, waiter: Waiter) {
-        match waiter {
-            // The list has room for each operation slot and each resource slot, and each one has
-            // one waiter.
-            Waiter::Task(task) if self.woken.len() < self.woken.capacity() => self.woken.push(task),
-            Waiter::Waker(waker) => waker.wake(),
-            _ => {}
+            waiter.wake();
         }
     }
 
@@ -151,11 +136,6 @@ impl Consumers {
         if let Some(waiter) = self.waiters.get_mut(id.index() as usize) {
             *waiter = Waiter::None;
         }
-    }
-
-    /// Gives each task that a completion woke since the last take, and empties the list.
-    pub(super) fn take(&mut self) -> alloc::vec::Drain<'_, LocalTask> {
-        self.woken.drain(..)
     }
 
     /// Wakes each waker that waits, at the end of the driver: its consumer then gets `Gone`.
@@ -344,8 +324,7 @@ impl Driver {
                 continue;
             }
             if word & Mark::Reader as u64 != 0 {
-                let waiter = self.end_reading(resource);
-                self.consumers.wake_waiter(waiter);
+                self.end_reading(resource).wake();
             }
             // A full queue asks again at the next turn.
             if word & Mark::SendCancelled as u64 != 0
@@ -371,19 +350,6 @@ impl Driver {
         let output = f(self);
         self.consumers.calls = before;
         output
-    }
-
-    /// Gives each local task that the completions of home operations woke since the last call to
-    /// `wake`. Gives whether it gave one.
-    pub(crate) fn take_woken(&mut self, mut wake: impl FnMut(LocalTask)) -> bool {
-        // The turn before a wait wakes no task, and an empty list makes no drain.
-        if self.consumers.woken.is_empty() {
-            return false;
-        }
-        for task in self.consumers.take() {
-            wake(task);
-        }
-        true
     }
 
     /// Sends a wake message from this ring to `home`: the next submit sends it, and its completion
