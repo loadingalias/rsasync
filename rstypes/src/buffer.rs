@@ -50,7 +50,6 @@ use core::ptr::{self, NonNull};
 use core::slice::{self, SliceIndex};
 
 use crate::sync::Arc;
-use crate::sync::atomic::{AtomicPtr, Ordering};
 
 /// Bytes whose address stays the same when the value that owns them moves.
 ///
@@ -338,6 +337,7 @@ impl Backing {
         unsafe_code,
         reason = "the caller gives the region and the hook that the backing owns"
     )]
+    #[inline]
     pub const unsafe fn from_raw_parts(
         ptr: NonNull<u8>,
         capacity: usize,
@@ -419,7 +419,7 @@ impl Backing {
         // The backing that owned it is now `shared`, which writes nothing, so only the new backing
         // uses the rest.
         let tail = unsafe { shared.tail(start, capacity - len, rest) };
-        Ok((Lease::of(shared, ptr.as_ptr(), len), tail))
+        Ok((Lease::of(shared, ptr, len), tail))
     }
 }
 
@@ -435,28 +435,29 @@ enum Shared {
 impl From<Backing> for Shared {
     /// Takes the count that `backing` holds of a slot or of the `Arc` of a split. Another backing
     /// moves into a new `Arc`, the one allocation.
-    #[expect(unsafe_code, reason = "the count moves out of a backing that does not drop")]
     fn from(backing: Backing) -> Self {
+        Self::take(backing).unwrap_or_else(|backing| Self::Heap(Arc::new(backing)))
+    }
+}
+
+impl Shared {
+    /// Takes the count that `backing` holds of a slot or of the `Arc` of a split, or gives
+    /// `backing` back when it holds neither.
+    #[inline]
+    #[expect(unsafe_code, reason = "the count moves out of a backing that does not drop")]
+    fn take(backing: Backing) -> Result<Self, Backing> {
         // The count moves to the result, so the backing does not drop.
         let backing = ManuallyDrop::new(backing);
         // SAFETY: the backing does not drop, so the read hook is the one owner of its count.
         match unsafe { ptr::read(&raw const backing.release.0) } {
-            Hook::Shared(shared) => shared,
+            Hook::Shared(shared) => Ok(shared),
             // The read hook of the caller is two plain values, so the backing keeps its hook.
-            Hook::Caller { .. } => Self::Heap(Arc::new(ManuallyDrop::into_inner(backing))),
+            Hook::Caller { .. } => Err(ManuallyDrop::into_inner(backing)),
         }
     }
 }
 
 impl Shared {
-    /// The address of the first byte of the owner.
-    fn base(&self) -> *const u8 {
-        match self {
-            Self::Slot(slot) => slot.as_ptr(),
-            Self::Heap(backing) => backing.as_ptr(),
-        }
-    }
-
     /// The size of the allocation that the owner keeps.
     fn allocation_size(&self) -> usize {
         match self {
@@ -658,8 +659,8 @@ impl fmt::Debug for Backing {
 #[derive(Clone, Debug)]
 pub struct Lease {
     owner: Owner,
-    /// The position of the first byte, from the first byte of the owner.
-    offset: usize,
+    /// The first byte, in the region of the owner, which keeps it alive and in place.
+    ptr: NonNull<u8>,
     len: usize,
 }
 
@@ -673,33 +674,22 @@ enum Owner {
     /// only drops the owner.
     Foreign(alloc::sync::Arc<dyn ForeignBytes>),
     /// A static region, which nothing releases.
-    Static(&'static [u8]),
+    Static,
 }
 
 /// The bytes of an owner from [`Lease::from_owner`], without the type of the owner.
 trait ForeignBytes: Send + Sync {
-    /// The address that `as_ref` gave one time, when the owner was at its final address.
-    fn as_ptr(&self) -> *const u8;
-
     /// The allocation size that the caller gave.
     fn allocation_size(&self) -> usize;
 }
 
 /// An owner from [`Lease::from_owner`], and the facts of its bytes.
 struct Foreign<T> {
-    /// Set one time, after the owner is in its `Arc`. It is atomic so that `from_owner` can set it
-    /// through a shared reference: a `&mut` would assert unique access to the bytes of an owner
-    /// that holds them inline.
-    ptr: AtomicPtr<u8>,
     allocation_size: usize,
     owner: T,
 }
 
 impl<T: Send + Sync> ForeignBytes for Foreign<T> {
-    fn as_ptr(&self) -> *const u8 {
-        self.ptr.load(Ordering::Relaxed).cast_const()
-    }
-
     fn allocation_size(&self) -> usize {
         self.allocation_size
     }
@@ -718,10 +708,10 @@ impl Lease {
     /// It keeps the whole backing alive. Gives `None` if `range` is not in this lease.
     pub fn view<R: SliceIndex<[u8], Output = [u8]>>(&self, range: R) -> Option<Self> {
         let view = self.bytes().get(range)?;
-        let offset = self.offset + (view.as_ptr().addr() - self.as_ptr().addr());
         Some(Self {
             owner: self.owner.clone(),
-            offset,
+            // The view keeps the provenance of the lease.
+            ptr: self.ptr.with_addr(NonNull::from(view).addr()),
             len: view.len(),
         })
     }
@@ -755,21 +745,14 @@ impl Lease {
         T: AsRef<[u8]> + Send + Sync + 'static,
     {
         // The one allocation, whose layout `owner_layout` gives.
-        let foreign = alloc::sync::Arc::new(Foreign {
-            ptr: AtomicPtr::new(ptr::null_mut()),
-            allocation_size,
-            owner,
-        });
+        let foreign = alloc::sync::Arc::new(Foreign { allocation_size, owner });
         // The owner is at its final address: the `Arc` does not move it, and only its last drop
         // borrows it mutably. Thus `as_ref` runs one time, here, and the lease keeps its address.
         let bytes = foreign.owner.as_ref();
-        foreign
-            .ptr
-            .store(ptr::from_ref(bytes).cast::<u8>().cast_mut(), Ordering::Relaxed);
         Self {
+            ptr: NonNull::from(bytes).cast(),
             len: bytes.len(),
             owner: Owner::Foreign(foreign),
-            offset: 0,
         }
     }
 
@@ -829,22 +812,45 @@ impl From<Backing> for Lease {
     /// This is the one allocation of a lease: its reference count. Views and clones add none. A
     /// backing from a [`Pool`] needs no allocation, because its slot counts the leases. The rest of
     /// a split backing needs none either: it shares the count of its first split.
+    #[inline]
     fn from(backing: Backing) -> Self {
-        let (ptr, len) = (backing.as_ptr(), backing.initialized());
-        Self::of(Shared::from(backing), ptr, len)
+        let (ptr, len) = (backing.ptr, backing.initialized);
+        match Shared::take(backing) {
+            Ok(shared) => Self::of(shared, ptr, len),
+            Err(backing) => Self::heap(backing),
+        }
     }
 }
 
 impl Lease {
+    /// A lease of `backing`, which moves into a new `Arc`. It is out of line, and `from` ends with
+    /// its call, so the lease of a pool slot or a split keeps no stack frame.
+    #[inline(never)]
+    fn heap(backing: Backing) -> Self {
+        let (ptr, len) = (backing.ptr, backing.initialized);
+        Self::of(Shared::Heap(Arc::new(backing)), ptr, len)
+    }
+
     /// A lease of the `len` bytes at `ptr`, in the region of `shared`.
-    fn of(shared: Shared, ptr: *const u8, len: usize) -> Self {
+    #[inline]
+    fn of(shared: Shared, ptr: NonNull<u8>, len: usize) -> Self {
         Self {
-            offset: ptr.addr() - shared.base().addr(),
             owner: Owner::Shared(shared),
+            ptr,
             len,
         }
     }
 }
+
+#[expect(unsafe_code, reason = "a lease gives only reads of bytes that its owner keeps")]
+// SAFETY: the pointer of a lease is in the region of its owner, which is `Send` and `Sync`: a pool
+// slot, a shared backing, a foreign owner that is `Send + Sync`, or a static region. The lease
+// gives only reads of bytes that nothing writes while it lives (see `Buffer`).
+unsafe impl Send for Lease {}
+
+#[expect(unsafe_code, reason = "a lease gives only reads of bytes that its owner keeps")]
+// SAFETY: see `Send`. A shared lease gives only reads.
+unsafe impl Sync for Lease {}
 
 impl From<Vec<u8>> for Lease {
     /// Freezes the initialized bytes of `vec`, with no copy, through [`Backing::from`].
@@ -857,8 +863,8 @@ impl From<&'static [u8]> for Lease {
     /// Lends a static region. It has no reference count and no release.
     fn from(region: &'static [u8]) -> Self {
         Self {
-            owner: Owner::Static(region),
-            offset: 0,
+            owner: Owner::Static,
+            ptr: NonNull::from(region).cast(),
             len: region.len(),
         }
     }
@@ -882,20 +888,17 @@ impl From<&'static [u8]> for Lease {
 // lease and the rests of its splits, and each writes only bytes that no lease covers until it froze
 // them. A writable rest can hold the last count of the slot, and then the slot returns only after
 // the rest drops. So nothing writes the bytes that a lease covers while it lives, and a rest
-// writes only its own bytes. Each lease covers `len` bytes from `offset`, in bytes of its owner
+// writes only its own bytes. Each lease covers `len` bytes from `ptr`, in bytes of its owner
 // that a backing froze: `From` and `Backing::freeze_prefix` take them, and `view` takes a
 // sub-slice of them. A move of a lease copies the `Arc` pointer, the raw pointer of the pool and
-// the index of the slot, or the shared reference, so the region does not move.
+// the index of the slot, or nothing for a static region, so the region does not move.
 unsafe impl Buffer for Lease {
+    #[inline]
     fn as_ptr(&self) -> *const u8 {
-        let base = match &self.owner {
-            Owner::Shared(shared) => shared.base(),
-            Owner::Foreign(foreign) => foreign.as_ptr(),
-            Owner::Static(region) => region.as_ptr(),
-        };
-        base.wrapping_add(self.offset)
+        self.ptr.as_ptr().cast_const()
     }
 
+    #[inline]
     fn initialized(&self) -> usize {
         self.len
     }
@@ -904,7 +907,7 @@ unsafe impl Buffer for Lease {
         match &self.owner {
             Owner::Shared(shared) => shared.allocation_size(),
             Owner::Foreign(foreign) => foreign.allocation_size(),
-            Owner::Static(_) => 0,
+            Owner::Static => 0,
         }
     }
 }
@@ -1025,6 +1028,8 @@ impl<B: BufferMut> WriteLoan<B> {
 
 mod pool;
 
+#[cfg(feature = "std")]
+pub use pool::LocalPool;
 pub use pool::{Arm, Pool, PoolEmpty, PoolRefused};
 
 #[cfg(test)]

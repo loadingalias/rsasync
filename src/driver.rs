@@ -124,7 +124,7 @@ use std::os::windows::io::{BorrowedSocket as Borrowed, OwnedSocket as Handle};
 
 use rsnetwork_udp::SockAddrStorage;
 
-use crate::buffer::{Arm, Backing, BufferMut as _, Lease, Pool, WriteLoan};
+use crate::buffer::{Arm, Backing, BufferMut as _, Lease, LocalPool, WriteLoan};
 use crate::memory::{items, room};
 use crate::sync::{Arc, try_arc};
 use crate::table::{CONTROL, Ended as Done, Event, MAX_SLOTS, OpId, Outcome, Request, Requests, Shape, Table, Taken};
@@ -1585,7 +1585,7 @@ const CHILD_TIMER: u64 = CONTROL | 1;
 /// in the kernel ring, or in a lease of a consumer, or back in the pool.
 #[derive(Debug)]
 struct Selected {
-    pool: Pool,
+    pool: LocalPool,
     ring: BufferRing,
     /// The number of buffer identifiers. The shelf of the resources holds the buffer of each one
     /// ([`tcp::Shelf`]).
@@ -1632,7 +1632,7 @@ impl Selected {
     /// Takes each slot of `pool`, up to 32768, and gives each to a new provided ring of `ring`. The
     /// shelf holds the buffer of each identifier, and the other slots stay in the pool, for the
     /// refills.
-    fn new(queue: &mut Queue, mut pool: Pool, per_turn: u32) -> io::Result<(Self, tcp::Shelf)> {
+    fn new(queue: &mut Queue, mut pool: LocalPool, per_turn: u32) -> io::Result<(Self, tcp::Shelf)> {
         let mut buffers = Vec::new();
         while buffers.len() < 1 << 15 {
             let Ok(backing) = pool.acquire() else { break };
@@ -2294,13 +2294,13 @@ impl Driver {
     /// use core::alloc::Layout;
     /// use core::num::{NonZeroU32, NonZeroU64};
     ///
-    /// use rsasync::buffer::Pool;
+    /// use rsasync::buffer::LocalPool;
     /// use rsasync::capacity::Budget;
     ///
     /// // The pool charges its memory to a budget: 64 slots of 4096 bytes.
     /// let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
     /// let slot = Layout::from_size_align(4096, 4096)?;
-    /// driver.provide(Pool::new(&budget, NonZeroU32::new(64).unwrap(), slot)?)?;
+    /// driver.provide(LocalPool::new(&budget, NonZeroU32::new(64).unwrap(), slot)?)?;
     /// let receive = driver.recv_selected(&mut stream)?;
     /// let request = run(&mut driver, receive)???;
     /// # Ok(())
@@ -2312,7 +2312,7 @@ impl Driver {
     /// `AlreadyExists` when the driver has its buffers, `InvalidInput` for a pool with no free slot
     /// or a slot above `u32::MAX` bytes, `OutOfMemory` when the allocator refuses, and an error of
     /// the registration.
-    pub fn provide(&mut self, pool: Pool) -> io::Result<()> {
+    pub fn provide(&mut self, pool: LocalPool) -> io::Result<()> {
         if self.selected.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -3029,8 +3029,8 @@ impl Driver {
 
     /// Starts the selected receives that wait for a free buffer again, first in first, one for
     /// each buffer that the ring holds after a refill. While receives still wait, the pool wakes
-    /// this driver at the next return of a slot, on any thread. Gives whether a return is under
-    /// way, so the turn reports more work and the owner turns again before it waits.
+    /// this driver when a slot returns, on any thread. Gives whether a slot is free, so the turn
+    /// reports more work and the owner turns again before it waits.
     #[cold]
     #[inline(never)]
     fn restart_starved(&mut self) -> bool {

@@ -5,36 +5,44 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::{Allocator, Layout};
 use core::fmt;
+#[cfg(feature = "std")]
+use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 use core::task::Waker;
 
 use super::{Backing, Hook, Release};
 use crate::capacity::{Budget, Exhausted, Permit};
+use crate::sync::UnsafeCell;
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
-use crate::sync::{Arc, UnsafeCell, arc_size, try_arc};
 
-/// The bit of a cell of the return ring that holds the lap of the return that wrote it. A pool has
-/// fewer slots, so no slot index has this bit.
-const LAP: u32 = 1 << 31;
+/// The index of no slot: the end of a list of slots. A pool has at most `u32::MAX` slots, so no
+/// slot has this index.
+const NONE: u32 = u32::MAX;
 
-/// The bit of the return counter that a wait of the home sets: the next return wakes the waker of
-/// the pool. A return reads it in the result of its `fetch_add`, so a return with no wait does no
-/// more work.
+/// The bits of the head word of the return stack that hold the index of its first slot.
+const FIRST: u64 = 0xFFFF_FFFF;
+
+/// The mark of the head word that a wait of the home sets: the next return clears it in its
+/// compare-exchange, and wakes the waker of the pool. A return with no wait does no more work.
 const ARMED: u64 = 1 << 63;
 
-/// The bit of the return counter that tells that the waker cell holds a waker: the home sets it
-/// with [`ARMED`], and the return that clears `ARMED` takes the waker and then clears it. The cell
-/// is the home's only while the bit is clear.
+/// The mark of the head word that tells that the waker cell holds a waker: the home sets it with
+/// [`ARMED`], and the return that clears `ARMED` takes the waker and then clears it. The cell is
+/// the home's only while the mark is clear.
 const HELD: u64 = 1 << 62;
 
-/// The bits of the return counter that count the returns. 62 bits do not wrap.
-const COUNT: u64 = HELD - 1;
+/// The mark of the head word that the drop of the pool sets. A later return pushes nothing: it
+/// ends its use of the pool.
+const CLOSED: u64 = 1 << 61;
+
+/// The home of a pool that is not a [`LocalPool`]: no thread has this identity.
+const MOVES: usize = 0;
 
 /// A bounded pool of slots of one size, which it charges to a budget for its whole life.
 ///
 /// The pool takes its memory and its charge when it is made. The charge is each allocation of the
-/// pool: its slots, an entry of 16 bytes for each slot, and its shared state. The slots take the
+/// pool: its slots, an entry of 12 bytes for each slot, and its shared state. The slots take the
 /// slot count times the rounded slot size, which is the slot size rounded up to the slot
 /// alignment. The charge includes the idle slots. The budget gets it back when the memory of the
 /// pool is freed, after the pool and each slot drop.
@@ -46,9 +54,12 @@ const COUNT: u64 = HELD - 1;
 /// lock, and a later `acquire` can give it again. No slot waits for an epoch.
 ///
 /// The owner of the pool is the home of its slots: only it acquires, through `&mut self`. A slot
-/// that drops, on any thread, goes into the return ring of the pool, which has one cell for each
-/// slot. Each acquire takes the returned slots, and gives the slot that came back last first, so
-/// a busy pool reuses slots whose memory is still in the cache.
+/// that drops, on any thread, goes onto the return stack of the pool with one compare-exchange.
+/// When the home has no free slot, an acquire takes the whole stack with one read-modify-write. It
+/// gives the slot that came back last first, so a busy pool reuses slots whose memory is still in
+/// the cache. A pool can move to another thread with its owner. A pool that stays on one thread,
+/// such as the pool of a thread-per-core worker, is a [`LocalPool`]: its returns on that thread
+/// use no atomic operation.
 ///
 /// A home that finds no free slot can wait for a return: [`arm`](Self::arm) gives the next
 /// return, on any thread, a waker to wake one time. A return with no armed wait does no more work.
@@ -86,16 +97,12 @@ const COUNT: u64 = HELD - 1;
 /// # drop((other, again));
 /// ```
 pub struct Pool {
-    shared: Arc<Shared>,
-    /// The free slots of the home: the first `top` entries, the last one first.
-    free: Box<[u32]>,
-    top: u32,
-    /// The next cell of the return ring that the home reads, and the lap bit of its next return.
-    cell: u32,
-    lap: u32,
+    /// The shared state. The pool keeps it until its drop, which frees it when no slot is in use.
+    shared: NonNull<Shared>,
 }
 
-/// The memory and the slots of a pool. The pool and each slot in use keep it alive.
+/// The memory and the slots of a pool. Its pool frees it, or the last slot that returns after the
+/// drop of the pool ([`end`]). No slot holds a count of it.
 struct Shared {
     arena: NonNull<u8>,
     arena_layout: Layout,
@@ -103,8 +110,31 @@ struct Shared {
     stride: usize,
     /// The slot size that the caller asked for: the capacity of each backing.
     capacity: usize,
-    slots: Box<[Slot]>,
-    returned: ReturnRing,
+    /// The count of the owners of each slot that a clone made.
+    ///
+    /// The first owner of a slot, the backing that `acquire` gives, counts nothing while it has no
+    /// clone ([`SlotRef::alone`]), so its drop reads no count. Its first clone counts it and itself.
+    /// Thus a free slot counts 0, and `acquire` writes nothing here.
+    counts: Box<[AtomicU64]>,
+    /// The next slot after each slot on the return stack or on the free list of the home, or
+    /// [`NONE`] at the end. A slot is on one list at most, so a link has one writer at a time.
+    links: Box<[AtomicU32]>,
+    /// The return stack: the index of its first slot in the [`FIRST`] bits, or [`NONE`], and the
+    /// marks [`ARMED`], [`HELD`], and [`CLOSED`]. Each change of it is a read-modify-write, so the
+    /// home that reads it with `Acquire` reads each return in the stack.
+    head: AtomicU64,
+    /// The waker of the wait of the home, while [`HELD`] is set.
+    waker: UnsafeCell<Option<Waker>>,
+    /// The first free slot of the home, or [`NONE`]. The link of each free slot names the next one.
+    /// Only the home uses it: through `&mut Pool`, and in a return on the thread of a [`LocalPool`].
+    free: UnsafeCell<u32>,
+    /// The thread of a [`LocalPool`] (`crate::sync::thread`), or [`MOVES`].
+    #[cfg(feature = "std")]
+    home: usize,
+    /// After the drop of the pool: the uses of the pool that the drop counted, less the uses that
+    /// ended, modulo 2^64. An end can come before the count, so the sum is 0 only after the last
+    /// use.
+    uses: AtomicU64,
     /// The allocator of the arena, which gets the arena back in `Drop::drop`.
     allocator: Box<dyn Allocator + Send>,
     /// The charge of the pool. Fields drop after `Drop::drop` and in order, so the charge ends
@@ -112,84 +142,179 @@ struct Shared {
     _charge: Permit,
 }
 
-/// One slot: the count of the owners of the slot that a clone made.
-///
-/// The first owner of a slot, the backing that `acquire` gives, counts nothing while it has no
-/// clone ([`SlotRef::alone`]), so its drop reads no count. Its first clone counts it and itself.
-/// Thus a free slot counts 0, and `acquire` writes nothing here.
-struct Slot {
-    count: AtomicU64,
+impl Shared {
+    /// The number of slots on the list that starts at `slot`.
+    fn list_len(&self, mut slot: u32) -> usize {
+        let mut len = 0;
+        while slot != NONE {
+            // The pool puts a slot on a list only when the slot is on no list.
+            assert!(len < self.links.len(), "a list of the slots of a pool has a cycle");
+            len += 1;
+            // Ordering: `Relaxed`: the home took each slot of the list with `Acquire`.
+            slot = self.links[slot as usize].load(Ordering::Relaxed);
+        }
+        len
+    }
 }
 
-/// The slots that their owners returned on any thread, in the order of their returns: a ring of
-/// one cell for each slot.
-///
-/// A slot is in the ring at most one time: only its last owner returns it, and the home takes it
-/// out before it gives the slot again. So the returns that the home did not take fill at most each
-/// cell, and a return needs no allocation and no lock. Each cell holds the lap of the return that
-/// wrote it (`LAP`), so the home reads a cell of the next lap as not written, and writes no cell.
-struct ReturnRing {
-    cells: Box<[AtomicU32]>,
-    /// The returns so far in the [`COUNT`] bits, and the [`ARMED`] and [`HELD`] marks of a wait.
-    /// Return `n` writes cell `n % cells` in lap `n / cells`.
-    tail: AtomicU64,
-    /// The waker of the wait of the home, while [`HELD`] is set.
-    waker: UnsafeCell<Option<Waker>>,
+/// The slot that the head word `head` names first.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the first slot is the low 32 bits of the head word"
+)]
+#[inline]
+const fn first(head: u64) -> u32 {
+    head as u32
 }
 
-impl ReturnRing {
-    /// Adds slot `index`, on any thread, with no lock and no allocation.
-    fn push(&self, index: u32) {
-        // Ordering: `Relaxed`: the count gives each return its own cell, and the store below
-        // publishes the slot.
-        let marked = self.tail.fetch_add(1, Ordering::Relaxed);
-        let tail = marked & COUNT;
-        let len = self.cells.len() as u64;
-        let lap = if (tail / len) % 2 == 1 { LAP } else { 0 };
-        // The remainder is less than the cell count, a `u32`.
-        let cell = (tail % len) as usize;
-        // Ordering: `Release` publishes each use of the slot before its return to the `Acquire` of
-        // the home that reads the cell.
-        self.cells[cell].store(index | lap, Ordering::Release);
-        if marked & ARMED != 0 {
-            self.wake();
+/// Returns slot `index` of the pool at `pool`, on any thread, with no lock and no allocation. On
+/// the thread of a [`LocalPool`], it pushes the slot onto the free list of the home with no atomic
+/// operation. Else it pushes the slot onto the return stack ([`push`]).
+///
+/// # Safety
+///
+/// The caller is the last owner of the slot, which is in use, and nothing uses the slot after
+/// this call.
+#[expect(
+    unsafe_code,
+    reason = "a slot in use keeps its pool: the drop of the pool counts it, so the pool lives until it ends"
+)]
+#[inline(always)]
+unsafe fn give_back(pool: NonNull<Shared>, index: u32) {
+    #[cfg(feature = "std")]
+    {
+        // SAFETY: the slot is in use, so the pool is not freed. The reference is not used after
+        // this return.
+        let shared = unsafe { pool.as_ref() };
+        if shared.home != MOVES
+            // Ordering: `Relaxed`: on the thread of a `LocalPool`, the home set `ARMED` and
+            // `CLOSED` itself, so the load sees them. On another thread, the identity differs.
+            && shared.head.load(Ordering::Relaxed) & (ARMED | CLOSED) == 0
+            && shared.home == crate::sync::thread()
+        {
+            let link = &shared.links[index as usize];
+            // SAFETY: this is the thread of a `LocalPool`, which stays on it, and only that thread
+            // uses the free list. Each other use of the list is a short access that runs no other
+            // code. A thread with the identity of an ended home finds the pool closed, or a leaked
+            // pool that no other thread uses.
+            return shared.free.with_mut(|free| unsafe {
+                // Ordering: `Relaxed`: only this thread reads the free list.
+                link.store(*free, Ordering::Relaxed);
+                *free = index;
+            });
         }
     }
+    // SAFETY: as for this call.
+    unsafe { push(pool, index) }
+}
 
-    /// Wakes the waker of the home one time, after a return, if no other return or disarm cleared
-    /// the mark first.
-    #[expect(
-        unsafe_code,
-        reason = "the return that clears `ARMED` owns the waker until it clears `HELD`"
-    )]
-    #[cold]
-    fn wake(&self) {
-        // Ordering: `Acquire` reads the waker that the `Release` of the arm wrote. `Release` orders
-        // the return before the `Acquire` of the home that sees the mark clear.
-        if self.tail.fetch_and(!ARMED, Ordering::AcqRel) & ARMED == 0 {
-            return;
+/// Pushes slot `index` onto the return stack of the pool at `pool`, with one compare-exchange,
+/// which is its last access to the pool, unless it wakes the home or the pool closed. It is out
+/// of line, so a return on the thread of a `LocalPool` keeps no stack frame.
+///
+/// # Safety
+///
+/// As for [`give_back`].
+#[expect(
+    unsafe_code,
+    reason = "a slot in use keeps its pool: the drop of the pool counts it, so the pool lives until it ends"
+)]
+#[inline(never)]
+unsafe fn push(pool: NonNull<Shared>, index: u32) {
+    // SAFETY: the slot is in use, so the pool is not freed: the drop of the pool counts the slot.
+    // The references cover only the head and the links, and none is used after the last access.
+    let (head, link) = unsafe { (&(*pool.as_ptr()).head, &(&(*pool.as_ptr()).links)[index as usize]) };
+    let mut seen = head.load(Ordering::Relaxed);
+    loop {
+        if seen & CLOSED != 0 {
+            // SAFETY: the drop of the pool counted this slot in use, which ends here.
+            return unsafe { end(pool) };
         }
-        // SAFETY: this return cleared `ARMED` while `HELD` was set, so only it uses the cell until
-        // it clears `HELD`: the home writes the cell only while `HELD` is clear.
-        let waker = self.waker.with_mut(|waker| unsafe { (*waker).take() });
-        // Ordering: `Release` orders the take before the next write of the home.
-        self.tail.fetch_and(!HELD, Ordering::Release);
-        if let Some(waker) = waker {
-            waker.wake();
+        // Ordering: `Relaxed`: the compare-exchange publishes it.
+        link.store(first(seen), Ordering::Relaxed);
+        // The push keeps `HELD`, clears `ARMED`, and replaces the first slot. `CLOSED` is clear.
+        let pushed = (seen & HELD) | u64::from(index);
+        // Ordering: `Release` publishes each use of the slot, and its link, to the `Acquire` of the
+        // home that takes the stack.
+        match head.compare_exchange_weak(seen, pushed, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(now) => seen = now,
         }
     }
+    if seen & ARMED != 0 {
+        // SAFETY: this return cleared `ARMED` while `HELD` was set, so it holds the waker.
+        unsafe { wake(pool) };
+    }
+}
+
+/// Wakes the waker of the home one time, from the return that cleared [`ARMED`].
+///
+/// # Safety
+///
+/// The caller cleared `ARMED` while [`HELD`] was set, and holds the waker cell: the drop of the
+/// pool counts it, so the pool lives until it clears `HELD`.
+#[expect(
+    unsafe_code,
+    reason = "the return that clears `ARMED` holds the waker until it clears `HELD`"
+)]
+#[cold]
+unsafe fn wake(pool: NonNull<Shared>) {
+    // Ordering: `Acquire` reads the waker that the `Release` of the arm wrote, which the
+    // compare-exchange read.
+    fence(Ordering::Acquire);
+    // SAFETY: the caller holds the waker cell, which keeps the pool, and the home writes the cell
+    // only while `HELD` is clear. The references are not used after the clear of `HELD`.
+    let (cell, head) = unsafe { (&(*pool.as_ptr()).waker, &(*pool.as_ptr()).head) };
+    // SAFETY: only this return uses the cell until it clears `HELD`.
+    let waker = cell.with_mut(|waker| unsafe { (*waker).take() });
+    // Ordering: `Release` orders the take before the next write of the home, and before the free of
+    // a closed pool.
+    if head.fetch_and(!HELD, Ordering::Release) & CLOSED != 0 {
+        // SAFETY: the drop of the pool counted the held waker, whose use ends here.
+        unsafe { end(pool) };
+    }
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+/// Ends one use of the pool at `pool` that its drop counted. The last end frees the pool.
+///
+/// # Safety
+///
+/// The drop of the pool counted the use, and the caller uses the pool no more.
+#[expect(unsafe_code, reason = "the last use of a closed pool frees it")]
+unsafe fn end(pool: NonNull<Shared>) {
+    // SAFETY: this use keeps the pool until its subtraction, after which the reference is not used.
+    let uses = unsafe { &(*pool.as_ptr()).uses };
+    // Ordering: as for an `Arc`. `Release` orders each use of the pool before its free, and the
+    // `Acquire` fence of the last end orders all of them before the free.
+    if uses.fetch_sub(1, Ordering::Release) == 1 {
+        fence(Ordering::Acquire);
+        // SAFETY: this was the last use of the closed pool.
+        unsafe { free(pool) };
+    }
+}
+
+/// Frees the pool at `pool`: its arena, its entries, its allocator, and its charge.
+///
+/// # Safety
+///
+/// The pool is closed, and nothing uses it after this call.
+#[expect(unsafe_code, reason = "`Pool::new_in` leaked the box of the shared state")]
+unsafe fn free(pool: NonNull<Shared>) {
+    // SAFETY: `Pool::new_in` gave the pointer from `Box::leak`, and the caller is its last user.
+    drop(unsafe { Box::from_raw(pool.as_ptr()) });
 }
 
 /// The result of [`Pool::arm`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum Arm {
-    /// No slot is free or on its way back. The next return of a slot, on any thread, wakes the
-    /// waker one time.
+    /// No slot is free. The pool wakes the waker one time: at the next return of a slot, on any
+    /// thread, or at once when a return still holds the waker of an earlier wait.
     Armed,
-    /// A slot is free, or a return is under way: acquire again. The pool keeps no waker. A return
-    /// can take its place in the return ring a moment before it writes the slot there, so an
-    /// acquire can still refuse: then arm again, or try again a moment later.
+    /// A slot is free: the next acquire gives it. The pool keeps no waker.
     Returned,
 }
 
@@ -250,9 +375,23 @@ impl Pool {
         slot: Layout,
         allocator: A,
     ) -> Result<Self, PoolRefused> {
+        Self::make(budget, slots, slot, allocator, MOVES)
+    }
+
+    /// Makes a pool as [`new_in`](Self::new_in) does, for the home thread `home`.
+    fn make<A: Allocator + Send + 'static>(
+        budget: &Budget,
+        slots: NonZeroU32,
+        slot: Layout,
+        allocator: A,
+        #[cfg_attr(
+            not(feature = "std"),
+            expect(unused_variables, reason = "without `std`, no pool knows its thread")
+        )]
+        home: usize,
+    ) -> Result<Self, PoolRefused> {
         let count = slots.get();
-        // Each slot index is below `LAP`, the lap bit of a cell of the return ring.
-        if slot.size() == 0 || count > LAP {
+        if slot.size() == 0 {
             return Err(PoolRefused::Layout);
         }
         // Each slot takes its rounded size, also the last slot. `repeat` adds no padding after its
@@ -261,12 +400,10 @@ impl Pool {
             .pad_to_align()
             .repeat(count as usize)
             .map_err(|_| PoolRefused::Layout)?;
-        // The entries of the slots: a count, a cell of the return ring, and a place on the free
-        // list of the home, 16 bytes for each slot.
+        // The entries of the slots: a count and a link, 12 bytes for each slot.
         let entries = [
-            Layout::array::<Slot>(count as usize),
+            Layout::array::<AtomicU64>(count as usize),
             Layout::array::<AtomicU32>(count as usize),
-            Layout::array::<u32>(count as usize),
         ];
         let charge = entries
             .iter()
@@ -275,106 +412,132 @@ impl Pool {
             })
             .and_then(|entries| entries.checked_add(arena_layout.size()))
             .and_then(|size| size.checked_add(size_of::<A>()))
-            .and_then(|size| size.checked_add(arc_size::<Shared>()))
+            .and_then(|size| size.checked_add(size_of::<Shared>()))
             .and_then(|size| u64::try_from(size).ok())
             .ok_or(PoolRefused::Layout)?;
         let charge = budget.reserve(charge).map_err(PoolRefused::Budget)?;
 
         let allocator: Box<dyn Allocator + Send> = Box::try_new(allocator).map_err(|_| PoolRefused::Allocation)?;
-        let slots = filled(count, |_| Slot {
-            count: AtomicU64::new(0),
+        let counts = filled(count, |_| AtomicU64::new(0))?;
+        // At first, each slot is free at the home, and the first slot comes first. No index is
+        // `NONE`, so the next index of each slot but the last is a slot.
+        let links = filled(count, |index| {
+            AtomicU32::new(if index + 1 < count { index + 1 } else { NONE })
         })?;
-        // No cell is written in the first lap.
-        let cells = filled(count, |_| AtomicU32::new(LAP))?;
-        // At first, each slot is free at the home, and the first slot comes first.
-        let free = filled(count, |place| count - 1 - place)?;
         let arena = allocator
             .allocate(arena_layout)
             .map_err(|_| PoolRefused::Allocation)?
             .cast();
 
         // A refusal drops the shared state, which frees the arena and ends the charge.
-        let shared = try_arc(Shared {
+        let shared = Box::try_new(Shared {
             arena,
             arena_layout,
             stride,
             capacity: slot.size(),
-            slots,
-            returned: ReturnRing {
-                cells,
-                tail: AtomicU64::new(0),
-                waker: UnsafeCell::new(None),
-            },
+            counts,
+            links,
+            head: AtomicU64::new(FIRST),
+            waker: UnsafeCell::new(None),
+            free: UnsafeCell::new(0),
+            #[cfg(feature = "std")]
+            home,
+            uses: AtomicU64::new(0),
             allocator,
             _charge: charge,
         })
         .map_err(|_| PoolRefused::Allocation)?;
         Ok(Self {
-            shared,
-            free,
-            top: count,
-            cell: 0,
-            lap: 0,
+            shared: NonNull::from(Box::leak(shared)),
         })
+    }
+
+    /// The shared state, which the pool keeps until its drop.
+    #[inline]
+    #[expect(unsafe_code, reason = "the pool frees its shared state only in its drop")]
+    fn shared(&self) -> &Shared {
+        // SAFETY: the pool frees its shared state, or lets the last slot free it, only in its drop.
+        unsafe { self.shared.as_ref() }
+    }
+
+    /// The first free slot of the home, or [`NONE`].
+    #[inline]
+    #[expect(unsafe_code, reason = "only the home uses its free list")]
+    fn free(&mut self) -> u32 {
+        // SAFETY: only the home uses the list: the owner of `&mut Pool`, and a return on the thread
+        // of a `LocalPool`. Each use is a short access that runs no other code.
+        self.shared().free.with_mut(|free| unsafe { *free })
+    }
+
+    /// Makes `slot` the first free slot of the home.
+    #[inline]
+    #[expect(unsafe_code, reason = "only the home uses its free list")]
+    fn set_free(&mut self, slot: u32) {
+        // SAFETY: as in `free`.
+        self.shared().free.with_mut(|free| unsafe { *free = slot });
     }
 
     /// Gives a free slot as an exclusive backing, with no allocation, or refuses if no slot is free.
     ///
     /// The backing has the capacity of the slot size, and the allocation size of the rounded slot
     /// size. None of its bytes are initialized.
-    #[expect(unsafe_code, reason = "the backing owns its slot until its last count drops")]
+    ///
+    /// It is inline: a receive path, also in another crate, writes the backing in place.
+    #[inline]
     pub fn acquire(&mut self) -> Result<Backing, PoolEmpty> {
-        self.take_returns();
-        let top = self.top.checked_sub(1).ok_or(PoolEmpty)?;
-        let index = self.free[top as usize];
-        self.top = top;
+        if self.free() == NONE {
+            return self.acquire_returned();
+        }
+        Ok(self.pop())
+    }
 
-        // The reference of the slot to its pool, which the drop of the last count of the slot gives
-        // back.
-        let pool = Arc::into_raw(Arc::clone(&self.shared));
-        // SAFETY: the slot is in the arena: its index is less than the slot count.
-        let ptr = unsafe { self.shared.arena.add(index as usize * self.shared.stride) };
+    /// Takes the return stack as the free list of the home, and gives its first slot, or refuses
+    /// when the stack is empty. It is out of line, and `acquire` ends with its call, so `acquire`
+    /// keeps no stack frame.
+    #[inline(never)]
+    fn acquire_returned(&mut self) -> Result<Backing, PoolEmpty> {
+        let head = &self.shared().head;
+        // Ordering: `Relaxed`: an empty stack gives nothing to read.
+        if first(head.load(Ordering::Relaxed)) == NONE {
+            return Err(PoolEmpty);
+        }
+        // Ordering: `Acquire` reads the `Release` of each return in the stack: each change of the
+        // head is a read-modify-write, so the returns form one release sequence.
+        let taken = first(head.fetch_or(FIRST, Ordering::Acquire));
+        self.set_free(taken);
+        Ok(self.pop())
+    }
+
+    /// Gives the first free slot of the home as an exclusive backing. The home has a free slot.
+    #[expect(unsafe_code, reason = "the backing owns its slot until its last count drops")]
+    #[inline(always)]
+    fn pop(&mut self) -> Backing {
+        let index = self.free();
+        let shared = self.shared();
+        // Ordering: `Relaxed`: the home wrote the link, or took it from the stack with `Acquire`.
+        let next = shared.links[index as usize].load(Ordering::Relaxed);
+        // SAFETY: the slot is in the arena: its index is less than the slot count, and
+        // `Layout::repeat` made the arena of the slot count times the stride, so the product fits.
+        let ptr = unsafe { shared.arena.add((index as usize).unchecked_mul(shared.stride)) };
+        let (capacity, stride) = (shared.capacity, shared.stride);
+        self.set_free(next);
         let count = SlotRef {
-            // SAFETY: `Arc::into_raw` gives a pointer that is not null.
-            pool: unsafe { NonNull::new_unchecked(pool.cast_mut()) },
+            pool: self.shared,
             index,
             alone: AtomicBool::new(true),
         };
         let release = Release(Hook::Shared(super::Shared::Slot(count)));
-        // SAFETY: the slot is `capacity` bytes in the arena, which its reference to the pool keeps
-        // allocated. The pool gives a slot again only after its last count drops, so only this
-        // backing uses it. The count of the backing drops on any thread: the count and the return
-        // list are atomic.
-        Ok(unsafe { Backing::from_raw_parts(ptr, self.shared.capacity, 0, self.shared.stride, release) })
-    }
-
-    /// Moves each returned slot onto the free list of the home, in the order of the returns, so
-    /// the slot that came back last is on top.
-    fn take_returns(&mut self) {
-        let cells = &self.shared.returned.cells;
-        // Each pass takes one return, and the ring holds at most one return for each cell.
-        for _ in 0..cells.len() {
-            // Ordering: `Acquire` reads the `Release` of the return, and each use of the slot
-            // before it.
-            let value = cells[self.cell as usize].load(Ordering::Acquire);
-            if value & LAP != self.lap {
-                return;
-            }
-            // The free list has a place for each slot, and the returned slot is not on it.
-            self.free[self.top as usize] = value & !LAP;
-            self.top += 1;
-            self.cell += 1;
-            if self.cell as usize == cells.len() {
-                self.cell = 0;
-                self.lap ^= LAP;
-            }
-        }
+        // SAFETY: the slot is `capacity` bytes in the arena, which stays allocated while the slot is
+        // in use: the drop of the pool counts it. The pool gives a slot again only after its last
+        // count drops, so only this backing uses it. The count of the backing drops on any thread:
+        // the count and the return stack are atomic.
+        unsafe { Backing::from_raw_parts(ptr, capacity, 0, stride, release) }
     }
 
     /// Asks the next return of a slot, on any thread, to wake `waker` one time, when the home
-    /// finds no free slot. Gives [`Arm::Returned`] when a slot is free or a return is under way:
-    /// then acquire again. A later arm replaces the waker, and [`disarm`](Self::disarm) or a drop
-    /// of the pool ends the wait. A return with no armed wait does no more work.
+    /// finds no free slot. Gives [`Arm::Returned`] when a slot is free: then the next acquire
+    /// gives it. A later arm replaces the waker, and [`disarm`](Self::disarm) or a drop of the
+    /// pool ends the wait. A return with no armed wait does no more work.
     ///
     /// ```
     /// # extern crate rstypes as rsasync;
@@ -407,25 +570,27 @@ impl Pool {
     /// ```
     #[expect(unsafe_code, reason = "the home writes the waker cell only while `HELD` is clear")]
     pub fn arm(&mut self, waker: &Waker) -> Arm {
-        let (held, earlier) = self.unarm();
-        self.take_returns();
-        // A return that holds the waker of an earlier arm wrote its slot before it took the waker.
-        if self.top > 0 || held {
+        let (head, earlier) = self.unarm();
+        if self.free() != NONE || first(head) != NONE {
             return Arm::Returned;
+        }
+        // A return holds the waker of an earlier wait, so the cell is not free. That return can
+        // come before this arm, so the pool wakes the new waker at once.
+        if head & (ARMED | HELD) == HELD {
+            waker.wake_by_ref();
+            return Arm::Armed;
         }
         let waker = earlier
             .filter(|earlier| earlier.will_wake(waker))
             .unwrap_or_else(|| waker.clone());
-        let returned = &self.shared.returned;
+        let shared = self.shared();
         // SAFETY: `HELD` is clear, so no return uses the cell.
-        returned.waker.with_mut(|cell| unsafe { *cell = Some(waker) });
+        shared.waker.with_mut(|cell| unsafe { *cell = Some(waker) });
         // Ordering: `Release` publishes the waker to the `Acquire` of the return that clears the
         // mark.
-        let tail = returned.tail.fetch_or(ARMED | HELD, Ordering::Release);
-        // Each return that took its cell before the mark wakes nothing. Its slot is in the ring, or
-        // it comes a moment later.
-        let laps = 2 * returned.cells.len() as u64;
-        if (tail & COUNT) % laps != self.taken() {
+        let head = shared.head.fetch_or(ARMED | HELD, Ordering::Release);
+        // A return before the mark wakes nothing, and its slot is on the stack.
+        if first(head) != NONE {
             self.disarm();
             return Arm::Returned;
         }
@@ -438,32 +603,22 @@ impl Pool {
         drop(self.unarm());
     }
 
-    /// Ends the wait of the home. Gives whether a return holds the waker, which it then wakes, and
-    /// the waker that the home took back.
+    /// Ends the wait of the home. Gives the head word before the end, and the waker that the home
+    /// took back. A head word with [`HELD`] and no [`ARMED`] tells that a return holds the waker.
     #[expect(unsafe_code, reason = "the home that clears `ARMED` owns the waker cell again")]
-    fn unarm(&mut self) -> (bool, Option<Waker>) {
-        let returned = &self.shared.returned;
-        // Ordering: `Acquire` reads the slot of the return that cleared the mark, and its take of
-        // the waker, before the home reads the ring or writes the cell.
-        let tail = returned.tail.fetch_and(!ARMED, Ordering::Acquire);
-        if tail & ARMED == 0 {
-            return (tail & HELD != 0, None);
+    fn unarm(&mut self) -> (u64, Option<Waker>) {
+        let shared = self.shared();
+        // Ordering: `Acquire` reads the take of the waker by the return that cleared the mark,
+        // before the home writes the cell.
+        let head = shared.head.fetch_and(!ARMED, Ordering::Acquire);
+        if head & ARMED == 0 {
+            return (head, None);
         }
         // SAFETY: the home cleared `ARMED` while `HELD` was set, so no return uses the cell.
-        let waker = returned.waker.with_mut(|cell| unsafe { (*cell).take() });
+        let waker = shared.waker.with_mut(|cell| unsafe { (*cell).take() });
         // Ordering: `Relaxed`: only the home uses the cell from now on.
-        returned.tail.fetch_and(!HELD, Ordering::Relaxed);
-        (false, waker)
-    }
-
-    /// The returns that the home took, modulo two laps of the return ring.
-    fn taken(&self) -> u64 {
-        let lap = if self.lap == LAP {
-            self.shared.returned.cells.len() as u64
-        } else {
-            0
-        };
-        u64::from(self.cell) + lap
+        shared.head.fetch_and(!HELD, Ordering::Relaxed);
+        (head, waker)
     }
 }
 
@@ -478,47 +633,157 @@ fn filled<T>(count: u32, make: impl FnMut(u32) -> T) -> Result<Box<[T]>, PoolRef
 }
 
 impl Drop for Pool {
+    /// Closes the pool, and counts the uses that still keep it: each slot in use, and a return
+    /// that holds the waker. The last use frees the pool, also when it is this drop.
+    #[expect(unsafe_code, reason = "the drop frees the pool when no slot uses it")]
     fn drop(&mut self) {
         self.disarm();
+        // Ordering: `Acquire` reads each return in the stack, and the take of the waker by a return
+        // that cleared `HELD`. The drop takes the stack, so its slots are not in use. After the mark,
+        // a return on the thread of a `LocalPool` pushes nothing, so the free list stays as it is.
+        let head = self.shared().head.fetch_or(CLOSED | FIRST, Ordering::Acquire);
+        let home = self.free();
+        let shared = self.shared();
+        let idle = shared.list_len(home) + shared.list_len(first(head));
+        // The disarm cleared `ARMED`, so a `HELD` mark is a return that holds the waker.
+        let used = (shared.links.len() - idle) as u64 + u64::from(head & HELD != 0);
+        // Ordering: `AcqRel`: `Release` orders the use of the pool by the drop before the free by
+        // the last end, and `Acquire` orders each end before the free by the drop.
+        if shared.uses.fetch_add(used, Ordering::AcqRel).wrapping_add(used) == 0 {
+            // SAFETY: no slot and no return uses the closed pool.
+            unsafe { free(self.shared) };
+        }
     }
 }
 
 impl fmt::Debug for Pool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shared = self.shared();
         f.debug_struct("Pool")
-            .field("slots", &self.shared.slots.len())
-            .field("capacity", &self.shared.capacity)
-            .field("allocation_size", &self.shared.stride)
+            .field("slots", &shared.links.len())
+            .field("capacity", &shared.capacity)
+            .field("allocation_size", &shared.stride)
             .finish_non_exhaustive()
     }
 }
 
+/// A pool that stays on the thread that made it, such as the home of a thread-per-core worker.
+///
+/// It is a [`Pool`] in each other way: its charge, its slots, and its wait are the same. A slot
+/// that returns on the thread of the pool goes onto the free list of the home with no atomic
+/// operation, so the next acquire gives it at once. A slot that returns on another thread goes
+/// onto the return stack with one compare-exchange, as for a `Pool`. A return while the home waits
+/// ([`arm`](Self::arm)), or after the drop of the pool, also takes that path.
+///
+/// The pool is neither `Send` nor `Sync`, so its thread never changes. Its slots are `Send`, as
+/// each slot of a `Pool` is. Make a `Pool` for an owner that moves to other threads, for example
+/// a connection on a work-stealing runtime.
+///
+/// ```
+/// # extern crate rstypes as rsasync;
+/// use core::alloc::Layout;
+/// use core::num::{NonZeroU32, NonZeroU64};
+///
+/// use rsasync::buffer::{Buffer, LocalPool, PoolEmpty};
+/// use rsasync::capacity::Budget;
+///
+/// let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+/// let mut pool = LocalPool::new(&budget, NonZeroU32::new(2).unwrap(), Layout::new::<[u8; 1024]>()).unwrap();
+/// let (first, second) = (pool.acquire().unwrap(), pool.acquire().unwrap());
+/// assert_eq!(pool.acquire().unwrap_err(), PoolEmpty);
+///
+/// // A slot that drops on the thread of the pool returns with no atomic operation.
+/// let address = first.as_ptr();
+/// drop(first);
+/// assert_eq!(pool.acquire().unwrap().as_ptr(), address);
+///
+/// // A slot can also drop on another thread.
+/// std::thread::spawn(move || drop(second)).join().unwrap();
+/// assert!(pool.acquire().is_ok());
+/// ```
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub struct LocalPool {
+    /// The pool, which never leaves this type: a `Pool` can move to another thread.
+    pool: Pool,
+    /// The pool stays on its thread, so it is neither `Send` nor `Sync`.
+    _home: PhantomData<*const ()>,
+}
+
+#[cfg(feature = "std")]
+impl LocalPool {
+    /// Makes a pool of the current thread, as [`Pool::new`] does.
+    pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolRefused> {
+        Self::new_in(budget, slots, slot, Global)
+    }
+
+    /// Makes a pool of the current thread, as [`Pool::new_in`] does.
+    pub fn new_in<A: Allocator + Send + 'static>(
+        budget: &Budget,
+        slots: NonZeroU32,
+        slot: Layout,
+        allocator: A,
+    ) -> Result<Self, PoolRefused> {
+        Ok(Self {
+            pool: Pool::make(budget, slots, slot, allocator, crate::sync::thread())?,
+            _home: PhantomData,
+        })
+    }
+
+    /// Gives a free slot as an exclusive backing, as [`Pool::acquire`] does.
+    #[inline]
+    pub fn acquire(&mut self) -> Result<Backing, PoolEmpty> {
+        self.pool.acquire()
+    }
+
+    /// Asks the next return of a slot to wake `waker` one time, as [`Pool::arm`] does.
+    #[inline]
+    pub fn arm(&mut self, waker: &Waker) -> Arm {
+        self.pool.arm(waker)
+    }
+
+    /// Ends the wait of [`arm`](Self::arm), as [`Pool::disarm`] does.
+    #[inline]
+    pub fn disarm(&mut self) {
+        self.pool.disarm();
+    }
+}
+
 impl Drop for Shared {
-    #[expect(unsafe_code, reason = "the pool frees its arena when no slot is in use")]
+    #[expect(unsafe_code, reason = "the pool frees its arena after its last use")]
     fn drop(&mut self) {
-        // SAFETY: `Pool::new_in` allocated the arena from `allocator` with `arena_layout`. Each slot
-        // in use keeps a reference to the pool, so no slot is in use now.
+        // SAFETY: `Pool::new_in` allocated the arena from `allocator` with `arena_layout`. The last
+        // use of the pool frees it, so no slot is in use now.
         unsafe { self.allocator.deallocate(self.arena, self.arena_layout) };
     }
 }
 
 #[expect(unsafe_code, reason = "the arena pointer of a pool is for each thread")]
-// SAFETY: the pool itself uses its arena only to free it. Each slot of the arena is for the owners
+// SAFETY: the shared state uses its arena only to free it. Each slot of the arena is for the owners
 // of that slot, which `Backing` and `Lease` make safe on each thread. The allocator and a `Waker`
 // are `Send`. The other fields are atomic, immutable, or a `Permit`, which each thread can use.
 unsafe impl Send for Shared {}
 
 #[expect(unsafe_code, reason = "the arena pointer of a pool is for each thread")]
 // SAFETY: see `Send`. A shared `Shared` gives only atomic operations, immutable facts, and the waker
-// cell, which one thread at a time uses: the owner of the `HELD` mark of the return counter. Only
+// cell, which one thread at a time uses: the owner of the `HELD` mark of the head word. Only
 // `Drop::drop`, which has the only reference, uses the allocator, so the allocator needs no `Sync`.
 unsafe impl Sync for Shared {}
+
+#[expect(unsafe_code, reason = "a pool is for each thread")]
+// SAFETY: the pool holds a pointer to its `Shared`, which is `Send` and `Sync`, and its own free
+// list. Only `&mut Pool` changes either, and the free of the shared state is atomic with each slot.
+unsafe impl Send for Pool {}
+
+#[expect(unsafe_code, reason = "a pool is for each thread")]
+// SAFETY: see `Send`. A shared `Pool` gives only `Debug`, which reads immutable facts.
+unsafe impl Sync for Pool {}
 
 /// One count of a slot in use, which each backing, lease, and view of the slot holds. The index,
 /// not the address of a region, names the slot, so each part of a split keeps the slot.
 #[derive(Debug)]
 pub(super) struct SlotRef {
-    /// The pool, from `Arc::into_raw`. The slot holds one strong count of it while it is in use.
+    /// The shared state of the pool, which the slot keeps while it is in use.
     pool: NonNull<Shared>,
     index: u32,
     /// This is the first owner of the slot, which `acquire` gave, and no clone of it was made: it is
@@ -527,20 +792,10 @@ pub(super) struct SlotRef {
 }
 
 impl SlotRef {
-    #[expect(unsafe_code, reason = "the count of a slot keeps its pool alive")]
+    #[expect(unsafe_code, reason = "a slot in use keeps its pool")]
     fn shared(&self) -> &Shared {
-        // SAFETY: this count keeps the slot in use, and the slot keeps its pool alive.
+        // SAFETY: this count keeps the slot in use, and the pool lives while a slot is in use.
         unsafe { self.pool.as_ref() }
-    }
-
-    /// The address of the first byte of the slot.
-    pub(super) fn as_ptr(&self) -> *const u8 {
-        let shared = self.shared();
-        shared
-            .arena
-            .as_ptr()
-            .cast_const()
-            .wrapping_add(self.index as usize * shared.stride)
     }
 
     /// The rounded slot size, which the slot keeps.
@@ -551,7 +806,7 @@ impl SlotRef {
 
 impl Clone for SlotRef {
     fn clone(&self) -> Self {
-        let count = &self.shared().slots[self.index as usize].count;
+        let count = &self.shared().counts[self.index as usize];
         // Ordering: as for an `Arc`. `self` keeps the slot in use, so a new count needs no order.
         // The clone counts itself first, and then the first owner when this is its first clone. A
         // clone that returned thus counted the first owner, so the count does not fall to 0 while
@@ -573,36 +828,50 @@ impl Clone for SlotRef {
 }
 
 impl Drop for SlotRef {
-    /// Drops this count. The last count returns the slot to its home, and then drops the reference
-    /// of the slot to its pool.
-    #[expect(unsafe_code, reason = "the last count of a slot drops its reference to the pool")]
+    /// Drops this count. The last count returns the slot to its home.
+    #[expect(unsafe_code, reason = "the last count of a slot returns it")]
     fn drop(&mut self) {
-        {
-            let shared = self.shared();
-            // A first owner with no clone is the only owner: it returns the slot with no access to
-            // the cold line of the count, which is 0. Each clone of it came before this drop.
-            if !self.alone.load(Ordering::Relaxed) {
-                // Ordering: as for an `Arc`. `Release` orders each use of the slot by this owner
-                // before the drop of its count, and the `Acquire` fence of the last owner orders all
-                // of them before the return. A load could not stand in for the read-modify-write: a
-                // clone on another thread adds with no order, so a load can miss it.
-                if shared.slots[self.index as usize].count.fetch_sub(1, Ordering::Release) != 1 {
-                    return;
-                }
-                fence(Ordering::Acquire);
-            }
-            shared.returned.push(self.index);
+        // A first owner with no clone is the only owner: it returns the slot with no access to the
+        // cold line of the count, which is 0. Each clone of it came before this drop.
+        if self.alone.load(Ordering::Relaxed) {
+            // SAFETY: this is the last owner of the slot, which is in use, and the slot is not used
+            // after its return.
+            unsafe { give_back(self.pool, self.index) };
+        } else {
+            // SAFETY: this owner holds one count of the slot, which is in use.
+            unsafe { drop_count(self.pool, self.index) };
         }
-        // SAFETY: `Pool::acquire` took this reference with `Arc::into_raw`, and the slot kept it
-        // until its last count, which is gone now. Nothing uses `pool` after this.
-        unsafe { Arc::decrement_strong_count(self.pool.as_ptr().cast_const()) };
     }
+}
+
+/// Drops one count of slot `index` of the pool at `pool`. The last count returns the slot. It is
+/// out of line, so the drop of a first owner with no clone keeps no stack frame.
+///
+/// # Safety
+///
+/// The caller holds one count of the slot, which is in use, and does not use it after this call.
+#[expect(unsafe_code, reason = "the last count of a slot returns it")]
+#[inline(never)]
+unsafe fn drop_count(pool: NonNull<Shared>, index: u32) {
+    // SAFETY: the count keeps the slot in use, so the pool is not freed. The reference is not used
+    // after the subtraction.
+    let count = unsafe { &(&(*pool.as_ptr()).counts)[index as usize] };
+    // Ordering: as for an `Arc`. `Release` orders each use of the slot by this owner before the drop
+    // of its count, and the `Acquire` fence of the last owner orders all of them before the return.
+    // A load could not stand in for the read-modify-write: a clone on another thread adds with no
+    // order, so a load can miss it.
+    if count.fetch_sub(1, Ordering::Release) != 1 {
+        return;
+    }
+    fence(Ordering::Acquire);
+    // SAFETY: this was the last count of the slot, and the slot is not used after its return.
+    unsafe { give_back(pool, index) };
 }
 
 #[expect(unsafe_code, reason = "a count of a slot is for each thread")]
 // SAFETY: a `SlotRef` gives reads of a slot that nothing writes while it is leased, and its clone
-// and its drop use only the atomic count, the atomic `alone`, and the atomic return ring. The pool
-// is `Sync`.
+// and its drop use only the atomic count, the atomic `alone`, and the atomic return stack. The
+// shared state is `Sync`.
 unsafe impl Send for SlotRef {}
 
 #[expect(unsafe_code, reason = "a count of a slot is for each thread")]

@@ -11,7 +11,7 @@ use super::super::suite::{self, Backend};
 use super::super::tests::{drive, driver, hold, numbered, pool_budget, posted};
 use super::super::{Config, Delivery, Driver, Reason, SendCount};
 use super::{PipeReader, PipeWriter, sys};
-use crate::buffer::{Backing, Buffer as _, Lease, Pool};
+use crate::buffer::{Backing, Buffer as _, Lease, LocalPool};
 
 /// A pipe whose two ends the driver owns.
 fn adopted(driver: &mut Driver) -> (PipeReader, PipeWriter) {
@@ -165,7 +165,7 @@ pub(in crate::driver) fn idle_read_ends_with_a_waiting_selecting_receive_hold_no
     let slot = Layout::from_size_align(64, 64).unwrap();
     let mut driver = suite::driver(Config::new(), backend);
     driver
-        .provide(Pool::new(&budget, NonZeroU32::MIN, slot).unwrap())
+        .provide(LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap())
         .unwrap();
     let mut readers = Vec::new();
     let mut writers = Vec::new();

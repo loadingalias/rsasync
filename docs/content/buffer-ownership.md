@@ -218,7 +218,7 @@ receive.
 
 - `Pool::new(&budget, slots, layout)` charges each allocation of the pool to the budget before it
   allocates. The slots take the slot count times the rounded slot size, which is the slot size
-  rounded up to its alignment. Each slot also has an entry of 16 bytes, and the pool has one shared
+  rounded up to its alignment. Each slot also has an entry of 12 bytes, and the pool has one shared
   state. Idle slots stay charged. The charge ends when the memory is freed, after the pool and each
   of its slots drop. It refuses with a `PoolRefused` value: `Layout` for a slot size of zero or a
   size that is too large, `Budget` when the budget has too few free units, and `Allocation` when
@@ -239,17 +239,26 @@ receive.
 - The last backing, lease, or view of a slot returns the slot, on any thread, with no allocation
   and no lock, so the drop never blocks or fails. A slot never waits for an epoch or a reclaimer.
 - The owner of the pool is the home of its slots: only it acquires, through `&mut Pool`. A slot
-  that drops, on any thread, goes into the return ring of the pool, which has one cell for each
-  slot. Each acquire takes the returned slots and gives the slot that came back last first, so a
-  busy pool reuses slots whose memory is still in the cache.
+  that drops, on any thread, goes onto the return stack of the pool with one compare-exchange. When
+  the home has no free slot, an acquire takes the whole stack with one read-modify-write. It gives
+  the slot that came back last first, so a busy pool reuses slots whose memory is still in the
+  cache. A slot holds no count of the pool: the drop of the pool counts the slots that are still in
+  use, and the last of them frees the pool.
 - A backing from `acquire`, and a lease of it, count nothing in the slot until their first clone
   or view. So their drop returns the slot with no read of the count, and only a lease with views
   pays for the count.
-- `Pool::arm(&waker)` lets the home wait for a slot when it finds none free. `Arm::Armed`: the next
-  return, on any thread, wakes the waker one time. `Arm::Returned`: a slot is free or a return is
-  under way, so acquire again. A return takes its place in the ring a moment before it writes the
-  slot there, so an acquire after `Returned` can still refuse: then arm again. `Pool::disarm`, and
-  a drop of the pool, end the wait. A return with no armed wait adds no atomic operation.
+- `Pool::arm(&waker)` lets the home wait for a slot when it finds none free. `Arm::Returned`: a
+  slot is free, and the next acquire gives it. `Arm::Armed`: no slot is free, and the pool wakes the
+  waker one time. The wake comes at the next return, on any thread. It comes at once when a return
+  still holds the waker of an earlier wait. Then the home acquires again, and arms again if the
+  acquire refuses. `Pool::disarm`, and a drop of the pool, end the wait. A return with no armed
+  wait does no work after its compare-exchange.
+- `LocalPool` is a pool that stays on the thread that made it, such as the home of a
+  thread-per-core worker. It has the same methods, charge, and wait as a `Pool`. A slot that
+  returns on that thread goes onto the free list of the home with no atomic operation. A slot that
+  returns on another thread takes the return stack, as for a `Pool`. A `LocalPool` is not `Send`,
+  but its slots are. Use a `Pool` for an owner that moves to other threads, for example a
+  connection on a work-stealing runtime. `Driver::provide` takes a `LocalPool`.
 
 ```rust
 use core::alloc::Layout;

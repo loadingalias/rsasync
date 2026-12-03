@@ -44,7 +44,7 @@ use super::{
 use super::{Call, Error, Feature, Features, Files, KEPT_BUFFERS, Route, Shot, eventfd, probe, sys};
 #[cfg(unix)]
 use super::{Ended, PipeReader};
-use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, Release, WriteLoan};
+use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, LocalPool, Release, WriteLoan};
 use crate::capacity::Budget;
 #[cfg(target_os = "linux")]
 use crate::uring::Ring;
@@ -689,7 +689,7 @@ pub(in crate::driver) fn a_selected_buffer_is_decrypted_in_place_and_returns_to_
 ) {
     let budget = pool_budget();
     let slot = Layout::from_size_align(64, 64).unwrap();
-    let mut pool = Pool::new(&budget, NonZeroU32::MIN, slot).unwrap();
+    let mut pool = LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap();
     // Zero the slot, so that the check of the bytes in place reads initialized memory.
     let mut zeroed = WriteLoan::new(pool.acquire().unwrap());
     zeroed.fill_from(&[0; 64]);
@@ -761,7 +761,7 @@ fn a_host_reactor_wakes_for_two_selecting_receives_that_wait_for_data() {
     let slot = Layout::from_size_align(64, 64).unwrap();
     let mut driver = driver(Config::new());
     driver
-        .provide(Pool::new(&budget, NonZeroU32::MIN, slot).unwrap())
+        .provide(LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap())
         .unwrap();
     let mut listener = listen(&mut driver, "127.0.0.1:0");
     let address = listener.local_addr();
@@ -954,7 +954,7 @@ fn the_bytes_of_a_stream_cross_its_multishot_receive_in_order_through_its_bound_
     let slot = Layout::from_size_align(64, 64).unwrap();
     let mut driver = driver(Config::new().receives(Shot::Multi));
     driver
-        .provide(Pool::new(&budget, NonZeroU32::new(KEPT_BUFFERS * 2).unwrap(), slot).unwrap())
+        .provide(LocalPool::new(&budget, NonZeroU32::new(KEPT_BUFFERS * 2).unwrap(), slot).unwrap())
         .unwrap();
     let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
     let sent = numbered(0, 64 * 48);
@@ -995,7 +995,7 @@ fn the_bytes_of_a_stream_cross_its_multishot_receive_in_order_through_its_bound_
 fn the_next_receive_gets_the_bytes_that_the_multishot_receive_took_after_a_dropped_receive() {
     let budget = pool_budget();
     let slot = Layout::from_size_align(64, 64).unwrap();
-    let mut pool = Pool::new(&budget, NonZeroU32::MIN, slot).unwrap();
+    let mut pool = LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap();
     let mut zeroed = WriteLoan::new(pool.acquire().unwrap());
     zeroed.fill_from(&[0; 64]);
     let slot = zeroed.into_inner().as_ptr();
@@ -1022,7 +1022,7 @@ fn a_stream_that_closes_gives_the_buffers_that_it_kept_to_the_ring_again() {
     let slot = Layout::from_size_align(64, 64).unwrap();
     let mut driver = driver(Config::new().receives(Shot::Multi));
     driver
-        .provide(Pool::new(&budget, NonZeroU32::new(KEPT_BUFFERS).unwrap(), slot).unwrap())
+        .provide(LocalPool::new(&budget, NonZeroU32::new(KEPT_BUFFERS).unwrap(), slot).unwrap())
         .unwrap();
     // The bytes of each stream fill each slot of the pool: they are in the socket before the
     // first receive, so each slot gets 64 of them.
@@ -1059,7 +1059,7 @@ fn the_multishot_receive_never_writes_a_buffer_that_a_caller_holds() {
     let slot = Layout::from_size_align(64, 64).unwrap();
     let mut driver = driver(Config::new().receives(Shot::Multi));
     driver
-        .provide(Pool::new(&budget, NonZeroU32::new(2).unwrap(), slot).unwrap())
+        .provide(LocalPool::new(&budget, NonZeroU32::new(2).unwrap(), slot).unwrap())
         .unwrap();
     let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
     peer.write_all(&[1; 64]).unwrap();
@@ -1827,7 +1827,7 @@ pub(in crate::driver) fn idle_connections_with_a_waiting_selecting_receive_hold_
     let slot = Layout::from_size_align(64, 64).unwrap();
     let mut driver = suite::driver(Config::new(), backend);
     driver
-        .provide(Pool::new(&budget, NonZeroU32::MIN, slot).unwrap())
+        .provide(LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap())
         .unwrap();
     let charged = budget.available();
     let (mut streams, mut peers): (Vec<_>, Vec<_>) = (0..8).map(|_| connected(&mut driver, "127.0.0.1:0")).unzip();
@@ -2494,7 +2494,7 @@ fn starved_pool(backend: Backend) -> (Driver, Vec<(TcpStream, std::net::TcpStrea
     let slot = Layout::from_size_align(64, 64).unwrap();
     let mut driver = suite::driver(Config::new(), backend);
     driver
-        .provide(Pool::new(&budget, NonZeroU32::new(4).unwrap(), slot).unwrap())
+        .provide(LocalPool::new(&budget, NonZeroU32::new(4).unwrap(), slot).unwrap())
         .unwrap();
     let mut holders = Vec::new();
     for _ in 0..4 {
@@ -3070,7 +3070,7 @@ pub(in crate::driver) fn a_batch_receive_returns_several_datagrams_each_with_its
     let mut driver = suite::driver(Config::new(), backend);
     let slot = Layout::from_size_align(64, 64).unwrap();
     driver
-        .provide(Pool::new(&budget, NonZeroU32::new(1).unwrap().saturating_add(3), slot).unwrap())
+        .provide(LocalPool::new(&budget, NonZeroU32::new(1).unwrap().saturating_add(3), slot).unwrap())
         .unwrap();
     let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let mut receiver = udp(&mut driver, "127.0.0.1:0", METADATA);
@@ -3096,7 +3096,7 @@ pub(in crate::driver) fn a_batch_receive_returns_several_datagrams_each_with_its
     // batch refuses it.
     let mut small = suite::driver(Config::new().submissions(2), backend);
     small
-        .provide(Pool::new(&budget, NonZeroU32::MIN, slot).unwrap())
+        .provide(LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap())
         .unwrap();
     let mut other = udp(&mut small, "127.0.0.1:0", UdpOptions::default());
     let Err(refused) = small.recv_batch(&mut other, arrivals) else {
@@ -3154,7 +3154,7 @@ pub(in crate::driver) fn a_selected_datagram_arrives_in_the_slot_of_the_pool_whi
     backend: Backend,
 ) {
     let budget = pool_budget();
-    let mut pool = Pool::new(&budget, NonZeroU32::MIN, Layout::from_size_align(64, 64).unwrap()).unwrap();
+    let mut pool = LocalPool::new(&budget, NonZeroU32::MIN, Layout::from_size_align(64, 64).unwrap()).unwrap();
     let slot = pool.acquire().unwrap().as_ptr();
     let mut driver = suite::driver(Config::new(), backend);
     driver.provide(pool).unwrap();
@@ -3285,12 +3285,12 @@ fn a_driver_that_the_allocator_refuses_keeps_no_memory() {
     let slot = Layout::from_size_align(64, 64).unwrap();
     // The bytes and the units of one pool.
     let (bytes, units) = (held(), budget.available());
-    let probe = Pool::new(&budget, NonZeroU32::MIN, slot).unwrap();
+    let probe = LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap();
     let (bytes, units) = (held() - bytes, units - budget.available());
     drop(probe);
     // A pool for each run, made before the allocator refuses.
     let mut pools: Vec<_> = (0..16)
-        .map(|_| Pool::new(&budget, NonZeroU32::MIN, slot).unwrap())
+        .map(|_| LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap())
         .collect();
     let refusals = each_refusal(|| {
         let available = budget.available();

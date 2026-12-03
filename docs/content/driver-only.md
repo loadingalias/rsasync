@@ -354,13 +354,13 @@ thread, the slot goes back to the pool, and the next turn gives it to the kernel
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64};
 
-use rsasync::buffer::Pool;
+use rsasync::buffer::LocalPool;
 use rsasync::capacity::Budget;
 
 // The pool charges its memory to a budget: 64 slots of 4096 bytes.
 let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
 let slot = Layout::from_size_align(4096, 4096)?;
-driver.provide(Pool::new(&budget, NonZeroU32::new(64).unwrap(), slot)?)?;
+driver.provide(LocalPool::new(&budget, NonZeroU32::new(64).unwrap(), slot)?)?;
 let receive = driver.recv_selected(&mut stream)?;
 let request = run(&mut driver, receive)???;
 ```

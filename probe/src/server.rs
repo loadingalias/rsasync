@@ -25,7 +25,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use rsasync::buffer::{Backing, Buffer as _, Lease, Pool};
+use rsasync::buffer::{Backing, Buffer as _, Lease, LocalPool};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Config, Files, Reason, SendLimits, Shot, TcpOptions};
 use rsasync::local::{ReadHalf, TcpListener, TcpStream, WriteHalf};
@@ -218,7 +218,7 @@ async fn serve(_worker: WorkerId, mut listener: TcpListener, selected: bool) -> 
     let layout = core::alloc::Layout::from_size_align(BUFFER, 64).map_err(|error| error.to_string())?;
     let slots = NonZeroU32::new(CONNECTIONS).ok_or("slots")?;
     let pool = Rc::new(RefCell::new(
-        Pool::new(&budget, slots, layout).map_err(|error| format!("pool: {error:?}"))?,
+        LocalPool::new(&budget, slots, layout).map_err(|error| format!("pool: {error:?}"))?,
     ));
     loop {
         let accept = listener.accept().map_err(|error| format!("accept: {error:?}"))?;
@@ -294,7 +294,7 @@ async fn receive_selected(read: &mut ReadHalf<'_>) -> Option<Backing> {
 const ENOBUFS: i32 = 105;
 
 /// Sends back each byte that `stream` receives, until the end of its stream.
-async fn echo(mut stream: TcpStream, pool: Rc<RefCell<Pool>>) {
+async fn echo(mut stream: TcpStream, pool: Rc<RefCell<LocalPool>>) {
     let (mut read, mut write) = stream.split();
     loop {
         // A pool with no free buffer gives way to one allocation.

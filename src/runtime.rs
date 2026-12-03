@@ -163,8 +163,8 @@ impl ReceiveBuffers {
     }
 
     /// The pool of these buffers, charged to `budget`.
-    pub(crate) fn pool(self, budget: &Budget) -> Result<crate::buffer::Pool, PoolRefused> {
-        crate::buffer::Pool::new(budget, self.slots, self.slot)
+    pub(crate) fn pool(self, budget: &Budget) -> Result<crate::buffer::LocalPool, PoolRefused> {
+        crate::buffer::LocalPool::new(budget, self.slots, self.slot)
     }
 }
 

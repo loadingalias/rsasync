@@ -72,3 +72,52 @@ pub(crate) const fn arc_size<T>() -> usize {
         Err(_) => usize::MAX,
     }
 }
+
+/// The identity of the current thread: not zero, and no two live threads have the same one. A
+/// thread that starts after another thread ended can have the identity of that thread.
+///
+/// On Linux on AArch64 and x86_64, it is the thread pointer, one read of a register. Elsewhere it
+/// is the address of a value of the thread, which can be a call.
+#[cfg(any(feature = "std", all(test, loom)))]
+pub(crate) fn thread() -> usize {
+    cfg_select! {
+        all(test, loom) => {
+            loom::thread_local! {
+                static THREAD: u8 = 0;
+            }
+            THREAD.with(|thread| core::ptr::from_ref(thread).addr())
+        }
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")) => thread_pointer(),
+        _ => {
+            std::thread_local! {
+                static THREAD: u8 = const { 0 };
+            }
+            THREAD.with(|thread| core::ptr::from_ref(thread).addr())
+        }
+    }
+}
+
+/// The thread pointer of the current thread: the address of its thread control block, which the
+/// C library of Linux keeps in `TPIDR_EL0` on AArch64 and at `fs:0` on x86_64.
+#[cfg(all(
+    not(all(test, loom)),
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[expect(unsafe_code, reason = "the read of the thread pointer has no effect")]
+fn thread_pointer() -> usize {
+    let pointer: usize;
+    // SAFETY: the instruction reads the thread pointer, which each Linux thread has, and changes
+    // no memory, no stack, and no flag.
+    unsafe {
+        cfg_select! {
+            target_arch = "aarch64" => {
+                core::arch::asm!("mrs {}, tpidr_el0", out(reg) pointer, options(pure, nomem, nostack, preserves_flags));
+            }
+            _ => {
+                core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) pointer, options(pure, readonly, nostack, preserves_flags));
+            }
+        }
+    }
+    pointer
+}

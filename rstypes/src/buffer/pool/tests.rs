@@ -9,6 +9,8 @@ use core::task::Waker;
 use std::alloc::System;
 use std::task::Wake;
 
+#[cfg(feature = "std")]
+use super::LocalPool;
 use super::{Arm, Pool, PoolEmpty, PoolRefused};
 use alloc::alloc::Global;
 use alloc::sync::Arc;
@@ -478,4 +480,40 @@ fn an_arm_after_a_return_gives_returned() {
     drop(waker);
     assert_eq!(Arc::strong_count(&wakes), 1);
     pool.acquire().unwrap();
+}
+
+#[cfg(feature = "std")]
+fn local_pool(budget: &Budget, slots: u32) -> LocalPool {
+    LocalPool::new(budget, NonZeroU32::new(slots).unwrap(), slot()).unwrap()
+}
+
+#[cfg(feature = "std")]
+/// A slot that returns on the thread of a local pool while the home waits wakes the home one time,
+/// and the next acquire gives that slot.
+#[test]
+fn a_local_pool_that_waits_wakes_at_a_return_on_its_own_thread() {
+    let budget = budget();
+    let mut pool = local_pool(&budget, 1);
+    let slot = pool.acquire().unwrap();
+    let address = slot.as_ptr().addr();
+    let (wakes, waker) = wakes();
+    assert_eq!(pool.arm(&waker), Arm::Armed);
+    drop(slot);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.acquire().unwrap().as_ptr().addr(), address);
+}
+
+#[cfg(feature = "std")]
+/// A slot that returns on the thread of a local pool after the drop of the pool frees the pool:
+/// the budget gets its whole charge back.
+#[test]
+fn a_slot_that_returns_on_the_thread_of_a_dropped_local_pool_frees_it() {
+    let budget = budget();
+    let mut pool = local_pool(&budget, 2);
+    let (first, second) = (pool.acquire().unwrap(), pool.acquire().unwrap());
+    drop(first);
+    drop(pool);
+    assert!(budget.available() < MIB);
+    drop(second);
+    assert_eq!(budget.available(), MIB);
 }
