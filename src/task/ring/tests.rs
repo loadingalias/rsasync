@@ -6,6 +6,7 @@ use core::cell::Cell;
 use core::ffi::c_int;
 use core::future::{Future, poll_fn};
 use core::num::NonZeroU64;
+use core::pin::pin;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Poll, Waker};
 use core::time::Duration;
@@ -83,7 +84,7 @@ fn a_burst_of_wakes_from_threads_with_no_ring_signals_once_for_each_batch() {
     let owner = owner(TASKS);
     let interrupts = interrupts(&driver(&owner));
     owner
-        .block_on(async move {
+        .block_on(pin!(async move {
             for _batch in 0..2 {
                 let (sender, receiver) = mpsc::channel();
                 let tasks: Vec<_> = (0..TASKS)
@@ -113,7 +114,7 @@ fn a_burst_of_wakes_from_threads_with_no_ring_signals_once_for_each_batch() {
                     assert_matches!(task.join().await, Outcome::Completed(()));
                 }
             }
-        })
+        }))
         .unwrap();
 }
 
@@ -129,7 +130,7 @@ fn a_wake_from_a_thread_with_a_ring_ends_the_wait_of_its_home_by_a_message() {
         let owner = owner(TASKS);
         let interrupts = interrupts(&driver(&owner));
         owner
-            .block_on(async move {
+            .block_on(pin!(async move {
                 let (sender, receiver) = mpsc::channel();
                 let tasks: Vec<_> = (0..TASKS)
                     .map(|_| spawn_local(pend_once(sender.clone())).unwrap())
@@ -141,7 +142,7 @@ fn a_wake_from_a_thread_with_a_ring_ends_the_wait_of_its_home_by_a_message() {
                     assert_matches!(task.join().await, Outcome::Completed(()));
                 }
                 take(&interrupts)
-            })
+            }))
             .unwrap()
     });
     let wakers = received.recv().unwrap();
@@ -151,13 +152,13 @@ fn a_wake_from_a_thread_with_a_ring_ends_the_wait_of_its_home_by_a_message() {
     thread::sleep(Duration::from_millis(50));
     let sender = owner(1);
     let allocations = sender
-        .block_on(async move {
+        .block_on(pin!(async move {
             let before = allocations::count();
             wakers.iter().for_each(Waker::wake_by_ref);
             // The owner sends the message before its next turn of the driver.
             yield_once().await;
             allocations::count() - before
-        })
+        }))
         .unwrap();
     assert_eq!(allocations, 0);
     assert_eq!(target.join().unwrap(), 0);
@@ -173,7 +174,7 @@ fn a_wake_from_a_blocking_service_thread_reaches_its_home() {
     let submitter = service.submitter();
     let owner = owner(1);
     let outcome = owner
-        .block_on(async move {
+        .block_on(pin!(async move {
             let task = spawn_local(async move {
                 let mut waiter = submitter
                     .submit(|| {
@@ -186,7 +187,7 @@ fn a_wake_from_a_blocking_service_thread_reaches_its_home() {
             })
             .unwrap();
             task.join().await
-        })
+        }))
         .unwrap();
     assert_matches!(outcome, Outcome::Completed(Ok(5)));
     service.teardown();
@@ -216,7 +217,7 @@ fn a_busy_owner_completes_a_burst_and_a_close_while_its_task_runs() {
     let (burst, mut burst_writer) = receive(&mut owner);
     let (close, close_writer) = receive(&mut owner);
     let (received, busy_rounds) = owner
-        .block_on(async move {
+        .block_on(pin!(async move {
             let (done, rounds) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
             let busy = spawn_local({
                 let (done, rounds) = (Rc::clone(&done), Rc::clone(&rounds));
@@ -237,7 +238,7 @@ fn a_busy_owner_completes_a_burst_and_a_close_while_its_task_runs() {
             done.set(true);
             assert_matches!(busy.join().await, Outcome::Completed(()));
             ((burst.0.unwrap(), burst.1.bytes().to_vec(), close.0.unwrap()), at)
-        })
+        }))
         .unwrap();
     assert_eq!(received, (3, b"abc".to_vec(), 0));
     // The receives completed while the task still ran.
@@ -255,7 +256,11 @@ fn a_timer_never_fires_early_and_wakes_its_owner_from_its_ring() {
     let mut owner = owner(1);
     owner.use_timers(timers, clock).unwrap();
     let lateness = owner
-        .block_on(crate::task::tests::wake_for_timers(clock, resolution, Rc::default()))
+        .block_on(pin!(crate::task::tests::wake_for_timers(
+            clock,
+            resolution,
+            Rc::default()
+        )))
         .unwrap();
     for late in lateness {
         assert!(late < core::time::Duration::from_secs(1), "{late:?}");
@@ -300,7 +305,7 @@ fn signals_do_not_delay_the_timer_of_a_parked_owner(backend: Backend) {
         owner.use_timers(timers, clock).unwrap();
         ready.send(()).unwrap();
         let late = owner
-            .block_on(async move {
+            .block_on(pin!(async move {
                 let deadline = clock.now().checked_add(TIMEOUT).unwrap();
                 crate::task::timer(crate::time::Deadline::at(deadline))
                     .unwrap()
@@ -310,7 +315,7 @@ fn signals_do_not_delay_the_timer_of_a_parked_owner(backend: Backend) {
                     .now()
                     .duration_since(deadline)
                     .expect("a timer never fires before its deadline")
-            })
+            }))
             .unwrap();
         (late, coarsening)
     });

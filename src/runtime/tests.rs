@@ -7,6 +7,7 @@ use core::assert_matches;
 use core::ffi::c_int;
 use core::future::pending;
 use core::num::NonZeroU64;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::sync::{Barrier, Mutex, mpsc};
@@ -1367,4 +1368,78 @@ fn the_plan_counts_the_compute_threads_with_the_workers_and_reports_them() {
             "a compute thread can run on each CPU of the worker"
         );
     }
+}
+
+/// The size of the future of the stack test.
+const LARGE: usize = 256 << 10;
+
+/// A future of `LARGE` bytes, which is ready at its first poll. The poll reads its bytes, so no
+/// build removes a copy of the future as unused.
+struct Large([u8; LARGE]);
+
+impl Future for Large {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        core::hint::black_box(&self.0);
+        Poll::Ready(())
+    }
+}
+
+/// A `Large` on the heap, so that its caller moves it one time.
+fn large() -> Box<Large> {
+    Box::new(Large([0; LARGE]))
+}
+
+/// Runs `call` on a thread named `entry`, whose stack has the room that one call of that entry
+/// with a `Large` can use: `copies` times the future for the entry, two times the future for its
+/// caller, which holds the future and the result that can give it back, and 192 KiB for the frames
+/// that do not grow with the future, such as the start of the thread, the root that polls the
+/// caller, and the start of a driver. Less than one future of that room stays free. So a call that
+/// holds one more copy overflows the stack, and the process of the test aborts with the name of the
+/// thread.
+fn on_stack_of<T: Send + 'static>(entry: &str, copies: usize, call: impl FnOnce() -> T + Send + 'static) -> T {
+    thread::Builder::new()
+        .name(entry.into())
+        .stack_size((copies + 2) * LARGE + (192 << 10))
+        .spawn(call)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// R423: `block_on` and each spawn hold few copies of their future on the stack, also in a debug
+/// build, in which each use of a value by value is one more copy in a frame. Below its caller,
+/// `block_on` holds its root one time, a movable spawn holds its future four times, and a local
+/// spawn five times. Each entry takes a future of 256 KiB on a thread whose stack has that room.
+#[test]
+fn block_on_and_each_spawn_hold_few_copies_of_a_large_future_on_the_stack() {
+    let runtime = Box::new(Runtime::builder().movable_workers(1).build().unwrap());
+    let handle = runtime.handle().unwrap();
+    let future = large();
+    let task = on_stack_of("Handle::spawn_movable", 4, move || handle.spawn_movable(*future).ok());
+    assert_matches!(task.unwrap().join_blocking(), TaskOutcome::Completed(()));
+
+    let future = large();
+    let (runtime, ran) = on_stack_of("Runtime::block_on", 1, move || {
+        let ran = runtime.block_on(*future).is_ok();
+        (runtime, ran)
+    });
+    assert!(ran, "the root ran");
+
+    let future = large();
+    let (runtime, spawned) = on_stack_of("spawn_local", 5, move || {
+        let spawned = runtime.block_on(async move { spawn_local(*future).is_ok() });
+        (runtime, spawned.ok())
+    });
+    assert_eq!(spawned, Some(true));
+
+    let future = large();
+    let task = on_stack_of("spawn_movable", 4, move || {
+        runtime
+            .block_on(async move { crate::task::spawn_movable(*future).ok() })
+            .ok()
+            .flatten()
+    });
+    assert_matches!(task.unwrap().join_blocking(), TaskOutcome::Completed(()));
 }

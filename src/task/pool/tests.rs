@@ -233,7 +233,7 @@ fn a_worker_drains_a_full_remote_list_in_publication_order_at_close() {
                 dropped: Arc::clone(&dropped),
             };
             drop(
-                pool.spawn(async move {
+                Pool::spawn(Some(&pool), async move {
                     pending::<()>().await;
                     drop(waiting);
                 })
@@ -259,7 +259,7 @@ fn a_thief_can_finish_a_remote_burst_after_its_owner_stops_polling() {
     let pool = Pool::new(&budget, slots, &[None, None], crate::task::DEFAULT_POLL_BUDGET.get()).unwrap();
     assert_eq!(pool.turn(0, 0), Turn::Idle);
     for _ in 0..slots {
-        drop(pool.spawn(pending::<()>()).unwrap());
+        drop(Pool::spawn(Some(&pool), pending::<()>()).unwrap());
     }
     assert_eq!(drain(&pool, 0), Some(Turn::Idle));
     std::thread::scope(|scope| scope.spawn(|| pool.close()).join().unwrap());

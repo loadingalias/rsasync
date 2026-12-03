@@ -20,6 +20,7 @@
 
 use alloc::rc::Rc;
 use core::future::Future;
+use core::pin::{Pin, pin};
 use std::io;
 
 use super::Refused;
@@ -121,7 +122,7 @@ impl RingOwner {
             worker: self.pool.as_ref().map(|(pool, lane)| (&**pool, *lane)),
             _pool: core::marker::PhantomData,
         };
-        let output = self.local.block_on(root, &mut drive);
+        let output = self.local.block_on(pin!(root), &mut drive);
         enter.ended = output.is_ok();
         let (drain, sent) = output?;
         let cancelled = self.local.cancelled.get();
@@ -171,7 +172,7 @@ impl RingOwner {
     ///
     /// A failure of the driver, or of its start. If it ends the loop, each live task ends with
     /// `OwnerFailed`. If the teardown fails, the output of `root` drops.
-    pub(crate) fn block_on<F: Future>(self, root: F) -> Result<F::Output, Failure> {
+    pub(crate) fn block_on<F: Future>(self, root: Pin<&mut F>) -> Result<F::Output, Failure> {
         let mut enter = Enter::new(&self.local);
         let output = self.local.block_on(
             root,

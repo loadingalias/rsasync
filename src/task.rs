@@ -122,7 +122,7 @@ use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::future::Future;
 use core::num::NonZeroU32;
-use core::pin::Pin;
+use core::pin::{Pin, pin};
 use core::ptr;
 use core::task::{Context, Poll};
 
@@ -279,13 +279,7 @@ where
     F::Output: Send + 'static,
 {
     let pool = POOL.try_with(|current| current.borrow().clone()).ok().flatten();
-    match pool {
-        Some(pool) => pool.spawn(future),
-        None => Err(SpawnRefused {
-            future,
-            reason: Reason::NoPool,
-        }),
-    }
+    pool::Pool::spawn(pool.as_deref(), future)
 }
 
 /// A refusal to make an owner. A refusal keeps no charge and no memory.
@@ -382,7 +376,7 @@ impl LocalOwner {
     /// [`Outcome::OwnerFailed`], and the panic continues.
     pub fn block_on<F: Future>(&mut self, root: F) -> F::Output {
         let mut enter = Enter::new(&self.local);
-        let Ok(output) = self.local.block_on(root, &mut owner::Thread);
+        let Ok(output) = self.local.block_on(pin!(root), &mut owner::Thread);
         enter.ended = true;
         output
     }
@@ -404,13 +398,7 @@ pub fn spawn_local<F>(future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F
 where
     F: Future + 'static,
 {
-    match current() {
-        Some(local) => local.spawn(future),
-        None => Err(SpawnRefused {
-            future,
-            reason: Reason::NoOwner,
-        }),
-    }
+    Local::spawn(current().as_deref(), future)
 }
 
 /// Gives a future that waits for a free slot of the owner of this thread, and then spawns `future`.
@@ -726,13 +714,11 @@ pub struct SpawnRefused<F> {
 }
 
 impl<F> SpawnRefused<F> {
-    /// A refusal of the spawn of `future`.
-    #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(crate) const fn new(future: F, reason: Reason) -> Self {
-        Self { future, reason }
+    /// The refusal of the spawn of `future`, as the result of that spawn. A spawn gives its future
+    /// to this call, and to no literal of its own: in a debug build, the literal after another
+    /// call holds two copies of the future in the frame of the spawn, and this call one.
+    pub(crate) fn err<T>(future: F, reason: Reason) -> Result<T, Self> {
+        Err(Self { future, reason })
     }
 
     /// Why the spawn was refused.
@@ -796,14 +782,11 @@ impl<F: Future + 'static> Future for WaitSpawn<F> {
         let Some(future) = this.future.take() else {
             return Poll::Pending;
         };
-        let Some(local) = &this.local else {
-            return Poll::Ready(Err(SpawnRefused {
-                future,
-                reason: Reason::NoOwner,
-            }));
+        let Some(local) = this.local.as_deref() else {
+            return Poll::Ready(SpawnRefused::err(future, Reason::NoOwner));
         };
         let woken = local.waiting.remove(&this.node);
-        match local.spawn(future) {
+        match Local::spawn(Some(local), future) {
             Err(refused) if refused.reason == Reason::NoSlot => {
                 this.future = Some(refused.future);
                 // SAFETY: the node is pinned with this future, and its drop unlinks it.

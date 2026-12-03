@@ -154,6 +154,11 @@ failed. The kernel can then still own buffers of that driver, and they leak.
   driver until each one reaches its terminal event, and closes each resource that remains. Then it
   returns.
 
+`block_on` polls `root` in the place where the call put it, with no copy, also in a debug build:
+see [the stack that a spawn and block_on need](tasks.md#the-stack-that-a-spawn-and-block_on-need).
+The value of `root` drops at the return of the call, after the teardown of the owner. An `async`
+block drops what it holds when it gives its output, before that teardown.
+
 So no buffer of an operation of the call is in the kernel after `block_on` returns. Work that must
 outlive the root belongs on a worker. Each call gets its own owner, with its own task slots,
 timers, driver, and generator. A waker of the call that you keep after the return holds no

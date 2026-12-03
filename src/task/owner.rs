@@ -15,7 +15,7 @@ use core::cell::{Cell, RefCell};
 use core::future::Future;
 use core::mem::MaybeUninit;
 use core::panic::AssertUnwindSafe;
-use core::pin::{Pin, pin};
+use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use std::panic::catch_unwind;
 
@@ -144,6 +144,37 @@ pub(super) struct TaskCell<F: Future> {
 }
 
 impl<F: Future> TaskCell<F> {
+    /// Writes the cell of a task into `memory`, each field in its place, and gives the pinned cell.
+    /// A write of the whole cell by value holds four more copies of the future on the stack in a
+    /// debug build.
+    #[expect(
+        unsafe_code,
+        reason = "each field of the cell gets its value one time, before the cell is a value"
+    )]
+    pub(super) fn write(
+        mut memory: Box<MaybeUninit<Self>>,
+        future: F,
+        waker: Waker,
+        sender: oneshot::Sender<Outcome<F::Output>>,
+        charge: Permit,
+    ) -> Pin<Box<Self>> {
+        #[expect(
+            clippy::ptr_as_ptr,
+            reason = "`cast` is a call, and after a call a debug build holds one more copy of the future in this frame"
+        )]
+        let cell = (&raw mut *memory) as *mut Self;
+        // SAFETY: `cell` is the memory of one cell, which the box owns and no other code reads.
+        // Each write names one field of that memory and reads nothing, and no write panics. After
+        // the four writes each field holds a value, so the cell is initialized.
+        unsafe {
+            (&raw mut (*cell).future).write(Some(future));
+            (&raw mut (*cell).waker).write(waker);
+            (&raw mut (*cell)._charge).write(charge);
+            (&raw mut (*cell).sender).write(Some(sender));
+            Box::into_pin(memory.assume_init())
+        }
+    }
+
     /// The pinned future, for a pinned cell.
     fn future(self: Pin<&mut Self>) -> Pin<&mut Option<F>> {
         self.parts().0
@@ -312,6 +343,17 @@ pub(super) fn task_size<F: Future>() -> u64 {
         .saturating_add(oneshot::size::<Outcome<F::Output>>() as u64)
         .saturating_add(IDENTITY as u64)
 }
+
+/// What a spawn reserves before it takes its future: the two ends of the channel of the outcome, the
+/// charge of the task, and its memory.
+type Reserved<F> = (
+    (
+        oneshot::Sender<Outcome<<F as Future>::Output>>,
+        oneshot::Receiver<Outcome<<F as Future>::Output>>,
+    ),
+    Permit,
+    TaskMemory<F>,
+);
 
 /// The memory of the cell and the identity of a task of `F`. A spawn allocates it before the
 /// future moves, so that a refusal of the allocator can give the future back. Neither holds a
@@ -559,54 +601,47 @@ impl Local {
         })
     }
 
-    /// Spawns `future` in a free slot. A refusal gives the future back. Only a refusal of the
-    /// allocator comes after an allocation, and it frees it.
-    pub(super) fn spawn<F>(&self, future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F>>
-    where
-        F: Future + 'static,
-    {
+    /// Reserves what a task of `F` needs before it takes its future: the charge, a free slot, and
+    /// the memory, with the channel of its outcome. Only a refusal of the allocator comes after an
+    /// allocation, and it frees it. A refusal keeps no reservation.
+    fn reserve<F: Future>(&self) -> Result<Reserved<F>, Reason> {
         if self.closed.get() {
-            return Err(SpawnRefused {
-                future,
-                reason: Reason::Closed,
-            });
+            return Err(Reason::Closed);
         }
-        let outcome = oneshot::size::<Outcome<F::Output>>() as u64;
-        let reserved = self.budget.reserve(task_size::<F>()).and_then(|mut charge| {
-            let outcome = charge.split(outcome)?;
-            Ok((charge, outcome))
-        });
-        let (charge, outcome) = match reserved {
-            Ok(charges) => charges,
-            Err(exhausted) => {
-                return Err(SpawnRefused {
-                    future,
-                    reason: Reason::Budget(exhausted),
-                });
-            }
-        };
+        let mut charge = self.budget.reserve(task_size::<F>()).map_err(Reason::Budget)?;
+        let outcome = charge
+            .split(oneshot::size::<Outcome<F::Output>>() as u64)
+            .map_err(Reason::Budget)?;
         if !self.shared.reserve_slot() {
-            return Err(SpawnRefused {
-                future,
-                reason: Reason::NoSlot,
-            });
+            return Err(Reason::NoSlot);
         }
         // The memory comes after the slot, so a refusal for a slot or a charge allocates nothing.
         // This thread is the home, so it can give the slot back to a waiting spawn.
-        let Ok(((sender, receiver), memory)) =
-            oneshot::with_charge(outcome).and_then(|ends| Ok((ends, TaskMemory::try_new()?)))
-        else {
-            self.release_slot();
-            return Err(SpawnRefused {
-                future,
-                reason: Reason::Allocation,
-            });
-        };
-        let identity = self.place(future, sender, charge, memory);
-        Ok(JoinHandle {
-            receiver,
-            cancel: CancelHandle(Target::Local(identity)),
-        })
+        oneshot::with_charge(outcome)
+            .and_then(|ends| Ok((ends, charge, TaskMemory::try_new()?)))
+            .map_err(|_| {
+                self.release_slot();
+                Reason::Allocation
+            })
+    }
+
+    /// Spawns `future` in a free slot of `local`, the owner of this thread. A refusal gives the
+    /// future back, also on a thread with no owner. The future moves one time on each path: a debug
+    /// build keeps each use of it by value as one more copy in the frame.
+    pub(super) fn spawn<F>(local: Option<&Self>, future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F>>
+    where
+        F: Future + 'static,
+    {
+        let reserved = local
+            .ok_or(Reason::NoOwner)
+            .and_then(|local| Ok((local, local.reserve::<F>()?)));
+        match reserved {
+            Ok((local, ((sender, receiver), charge, memory))) => Ok(JoinHandle {
+                receiver,
+                cancel: CancelHandle(Target::Local(local.place(future, sender, charge, memory))),
+            }),
+            Err(reason) => SpawnRefused::err(future, reason),
+        }
     }
 
     /// Puts `future` in a free slot, after a spawn reserved the slot (`Shared::reserve_slot`),
@@ -649,15 +684,7 @@ impl Local {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         let waker_identity = (waker.data(), core::ptr::from_ref(waker.vtable()));
-        let task: Entry = Box::into_pin(Box::write(
-            cell,
-            TaskCell {
-                future: Some(future),
-                waker,
-                sender: Some(sender),
-                _charge: charge,
-            },
-        ));
+        let task: Entry = TaskCell::write(cell, future, waker, sender, charge);
         self.memory[slot as usize].set(Memory {
             start: (&raw const *task).cast(),
             prefetch: prefetch_cell::<F>,
@@ -980,8 +1007,11 @@ impl Local {
     /// Then it cancels each task that is still live, and returns after they ended. `home` does the
     /// other work of the home in each turn, and it waits when no work is ready. A failure of `home`
     /// ends the loop.
-    pub(super) fn block_on<F: Future, P: Park>(&self, root: F, home: &mut P) -> Result<F::Output, P::Error> {
-        let mut root = pin!(root);
+    pub(super) fn block_on<F: Future, P: Park>(
+        &self,
+        mut root: Pin<&mut F>,
+        home: &mut P,
+    ) -> Result<F::Output, P::Error> {
         let mut cx = Context::from_waker(&self.root);
         let mut poll_root = true;
         // A poll or a drive since the last drive can leave work for the home, such as a close that

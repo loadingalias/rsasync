@@ -76,6 +76,7 @@ use core::cell::Cell;
 use core::fmt;
 use core::future::Future;
 use core::num::{NonZeroU32, NonZeroU64};
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::io;
@@ -701,38 +702,54 @@ impl Runtime {
     /// returns. Work that outlives the root belongs on a worker. A waker of the call that the caller
     /// keeps holds no descriptor of the driver after the return, and a wake through it does nothing.
     ///
+    /// The owner polls `root` in the place where the call put it, so the call holds no copy of it
+    /// on the stack, also in a debug build. The value of `root` drops at the return, after that
+    /// teardown.
+    ///
     /// # Errors
     ///
     /// [`BlockOnError`] when the owner gets no tables or timers, which gives `root` back, unpolled
     /// ([`BlockOnError::into_root`]), or when its driver fails. A driver failure during the loop
     /// ends each live task with [`OwnerFailed`](crate::task::Outcome::OwnerFailed). A failure of
     /// the final teardown drops the output of `root`.
-    pub fn block_on<F: Future>(&self, root: F) -> Result<F::Output, BlockOnError<F>> {
-        let call = self.calls.get();
-        self.calls.set(call.wrapping_add(1));
-        let blocking = self.blocking.as_ref().map(Service::submitter);
-        let mut owner = match RingOwner::lazy(&self.budget, self.slots, self.driver, blocking, self.receive_buffers) {
+    pub fn block_on<F: Future>(&self, mut root: F) -> Result<F::Output, BlockOnError<F>> {
+        let owner = match self.owner() {
             Ok(owner) => owner,
-            Err(refused) => return Err(BlockOnError::Owner(refused, root)),
+            Err(refusal) => return refusal.with(root),
         };
-        let (timers, clock) = match worker::timers(&self.budget, self.timers) {
-            Ok(timers) => timers,
-            Err(error) => return Err(BlockOnError::Timers(error, root)),
-        };
-        if let Err(error) = owner.use_timers(timers, clock) {
-            return Err(BlockOnError::Time(error, root));
-        }
-        owner.use_generator(self.generator.child(b"block_on", call));
+        // The owner polls the root in its place, with no copy: `pin!` moves it, and in a debug
+        // build that move holds two more copies of the root in this frame.
+        // SAFETY: this call owns `root`, and it names it no more after this pin. So the root does
+        // not move again, and it drops in its place at the return of the call or at a panic.
+        #[expect(unsafe_code, reason = "the root stays in its place until its drop")]
+        let root = unsafe { Pin::new_unchecked(&mut root) };
         // The pool of the thread comes back also when the root panics.
         #[cfg(feature = "movable")]
         let _restore = core::mem::DropGuard::new(task::use_pool(self.handle.pool.clone()), |before| {
             task::use_pool(before);
         });
-        let output = owner.block_on(root);
-        output.map_err(|failure| match failure {
-            task::Failure::Start(error) => BlockOnError::Start(error),
-            task::Failure::Driver(error) => BlockOnError::Driver(error),
-        })
+        // Only a failure makes an error, which has the size of the root, in a call of its own.
+        match owner.block_on(root) {
+            Ok(output) => Ok(output),
+            Err(failure) => BlockOnError::failed(failure),
+        }
+    }
+
+    /// Makes the owner of one call of `block_on`, with its timers and its generator. A refusal
+    /// holds no root.
+    fn owner(&self) -> Result<RingOwner, BlockOnError<()>> {
+        let call = self.calls.get();
+        self.calls.set(call.wrapping_add(1));
+        let blocking = self.blocking.as_ref().map(Service::submitter);
+        let mut owner = RingOwner::lazy(&self.budget, self.slots, self.driver, blocking, self.receive_buffers)
+            .map_err(|refused| BlockOnError::Owner(refused, ()))?;
+        let (timers, clock) =
+            worker::timers(&self.budget, self.timers).map_err(|error| BlockOnError::Timers(error, ()))?;
+        owner
+            .use_timers(timers, clock)
+            .map_err(|error| BlockOnError::Time(error, ()))?;
+        owner.use_generator(self.generator.child(b"block_on", call));
+        Ok(owner)
     }
 }
 
@@ -899,11 +916,11 @@ impl Handle {
     {
         // Acquire: a spawn after the start of a shutdown sees it and refuses.
         if self.closed.load(Ordering::Acquire) {
-            return Err(SpawnRefused::new(factory, task::Reason::Closed));
+            return SpawnRefused::err(factory, task::Reason::Closed);
         }
         let index = worker.0 as usize;
         let Some(Route { sender, placer }) = self.routes.get_mut(index) else {
-            return Err(SpawnRefused::new(factory, task::Reason::NoWorker));
+            return SpawnRefused::err(factory, task::Reason::NoWorker);
         };
         let (job, handle) = placer.prepare(factory)?;
         let (closed, message) = match sender.try_send(Message::Job(job)) {
@@ -913,7 +930,7 @@ impl Handle {
         };
         assert!(closed, "the inbox has a place for each reserved slot");
         let job = message.into_job().expect("the handle sent a job");
-        Err(SpawnRefused::new(job.into_factory::<Fa, F>(), task::Reason::Closed))
+        SpawnRefused::err(job.into_factory::<Fa, F>(), task::Reason::Closed)
     }
 
     /// Spawns `future` in the movable pool of the runtime, from any thread, as
@@ -930,10 +947,7 @@ impl Handle {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        match &self.pool {
-            Some(pool) => pool.spawn(future),
-            None => Err(SpawnRefused::new(future, task::Reason::NoPool)),
-        }
+        task::Pool::spawn(self.pool.as_deref(), future)
     }
 
     /// Gives another handle of the same runtime.
@@ -1421,7 +1435,28 @@ pub enum BlockOnError<F> {
     Driver(io::Error),
 }
 
+impl BlockOnError<()> {
+    /// The refusal of a call of `block_on` with `root`, which it gives back.
+    fn with<T, F>(self, root: F) -> Result<T, BlockOnError<F>> {
+        Err(match self {
+            Self::Owner(refused, ()) => BlockOnError::Owner(refused, root),
+            Self::Timers(error, ()) => BlockOnError::Timers(error, root),
+            Self::Time(error, ()) => BlockOnError::Time(error, root),
+            Self::Start(error) => BlockOnError::Start(error),
+            Self::Driver(error) => BlockOnError::Driver(error),
+        })
+    }
+}
+
 impl<F> BlockOnError<F> {
+    /// The failure of the owner of a call of `block_on`, as the result of that call.
+    fn failed<T>(failure: task::Failure) -> Result<T, Self> {
+        Err(match failure {
+            task::Failure::Start(error) => Self::Start(error),
+            task::Failure::Driver(error) => Self::Driver(error),
+        })
+    }
+
     /// The root of a refusal before its first poll, or `None` after a failure of the driver or of
     /// its start.
     pub fn into_root(self) -> Option<F> {

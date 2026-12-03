@@ -91,6 +91,28 @@ let sum = owner.block_on(async {
 assert_eq!(sum, 4);
 ```
 
+## The stack that a spawn and block_on need
+
+A spawn and `block_on` take their future by value, so the size of the future counts on the stack
+of the thread that calls them. In a debug build, the compiler keeps each use of a value by value
+as one more copy in a frame. rsasync keeps these copies few, in each build profile:
+
+| Call | Copies of the future on the stack, below the caller |
+| --- | --- |
+| `runtime.block_on(root)` | 1. The owner polls `root` in the place where the call put it, with no copy of its own |
+| `owner.block_on(root)` of a `LocalOwner` | 2 |
+| `spawn_movable(future)`, `handle.spawn_movable(future)` | At most 4, until the future is in its task |
+| `spawn_local(future)` | At most 5, until the future is in its task |
+
+No frame of rsasync holds more than two copies of the future and 16 KiB. The caller holds the
+future, and the result of the call, which can give the future back: these are two more copies in
+a debug build. The stack that the runtime needs for its own work does not grow with the future.
+
+So a thread with the usual 2 MiB of stack spawns a future of 100 KiB in a debug build. For a
+future above about 200 KiB, spawn `Box::pin(future)`: the spawn then moves one pointer.
+
+To read the size of a future, use `core::mem::size_of_val(&future)` before the spawn.
+
 ## Join and cancel
 
 A `JoinHandle` observes the outcome of its task:

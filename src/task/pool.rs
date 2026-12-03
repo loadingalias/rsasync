@@ -52,6 +52,7 @@ use alloc::task::Wake;
 use core::alloc::AllocError;
 use core::cell::Cell;
 use core::future::Future;
+use core::mem::MaybeUninit;
 use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
 use core::ptr;
@@ -117,6 +118,18 @@ thread_local! {
 
 /// A live task in its slot: its cell, which holds its waker.
 type Movable = Pin<Box<dyn Task + Send>>;
+
+/// What a spawn reserves before it takes its future: the two ends of the channel of the outcome, the
+/// charge of the task, and the memory of its cell and of its identity.
+type Reserved<F> = (
+    (
+        oneshot::Sender<Outcome<<F as Future>::Output>>,
+        oneshot::Receiver<Outcome<<F as Future>::Output>>,
+    ),
+    Permit,
+    Box<MaybeUninit<TaskCell<F>>>,
+    alloc::sync::Arc<MaybeUninit<MovableRef>>,
+);
 
 mod cells {
     use alloc::boxed::Box;
@@ -567,95 +580,90 @@ impl Pool {
         self.shared.lanes[lane as usize].owner.detach();
     }
 
-    /// Spawns `future` in the pool, from any thread: on the worker of this thread if it is one,
-    /// else on the next worker in turn.
+    /// Reserves what a task of `F` needs before it takes its future: the charge, a slot, and the
+    /// memory of its cell and its identity, with the channel of its outcome. A refusal keeps no
+    /// charge and no reservation.
+    fn reserve<F: Future>(&self) -> Result<Reserved<F>, Reason> {
+        let mut charge = self.budget.reserve(task_size::<F>()).map_err(Reason::Budget)?;
+        let outcome = charge
+            .split(oneshot::size::<Outcome<F::Output>>() as u64)
+            .map_err(Reason::Budget)?;
+        self.admit()?;
+        oneshot::with_charge(outcome)
+            .and_then(|ends| {
+                Ok((
+                    ends,
+                    charge,
+                    Box::try_new_uninit()?,
+                    alloc::sync::Arc::try_new_uninit()?,
+                ))
+            })
+            .map_err(|_| {
+                self.release();
+                Reason::Allocation
+            })
+    }
+
+    /// Spawns `future` in `pool`, from any thread: on the worker of this thread if it is one, else
+    /// on the next worker in turn. The future moves one time on each path: a debug build keeps each
+    /// use of it by value as one more copy in the frame.
     ///
     /// # Errors
     ///
-    /// [`SpawnRefused`] with the future and the [`Reason`]: `Budget`, `Closed`, `NoSlot`, or
-    /// `Allocation`. A refusal keeps no charge and no reservation.
-    pub(crate) fn spawn<F>(&self, future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F>>
+    /// [`SpawnRefused`] with the future and the [`Reason`]: `NoPool` with no pool, `Budget`,
+    /// `Closed`, `NoSlot`, or `Allocation`. A refusal keeps no charge and no reservation.
+    pub(crate) fn spawn<F>(pool: Option<&Self>, future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F>>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let outcome = oneshot::size::<Outcome<F::Output>>() as u64;
-        let reserved = self.budget.reserve(task_size::<F>()).and_then(|mut charge| {
-            let outcome = charge.split(outcome)?;
-            Ok((charge, outcome))
-        });
-        let (mut charge, outcome) = match reserved {
-            Ok(charges) => charges,
-            Err(exhausted) => {
-                return Err(SpawnRefused {
-                    future,
-                    reason: Reason::Budget(exhausted),
-                });
-            }
+        let reserved = pool
+            .ok_or(Reason::NoPool)
+            .and_then(|pool| Ok((pool, pool.reserve::<F>()?)));
+        let (pool, ((sender, receiver), mut charge, cell, identity)) = match reserved {
+            Ok(reserved) => reserved,
+            Err(reason) => return SpawnRefused::err(future, reason),
         };
-        if let Err(reason) = self.admit() {
-            return Err(SpawnRefused { future, reason });
-        }
-        let Ok(((sender, receiver), cell, identity)) = oneshot::with_charge(outcome).and_then(|ends| {
-            Ok((
-                ends,
-                Box::<TaskCell<F>>::try_new_uninit()?,
-                alloc::sync::Arc::<MovableRef>::try_new_uninit()?,
-            ))
-        }) else {
-            self.release();
-            return Err(SpawnRefused {
-                future,
-                reason: Reason::Allocation,
-            });
-        };
-        let slot = self.pop_free();
+        let slot = pool.pop_free();
         let identity_charge = charge
             .split(IDENTITY as u64)
             .expect("the charge of a task holds its identity");
-        let word = &self.shared.words[slot as usize];
+        let word = &pool.shared.words[slot as usize];
         let identity = init(
             identity,
             MovableRef {
-                shared: Arc::clone(&self.shared),
+                shared: Arc::clone(&pool.shared),
                 slot,
                 generation: slot::generation(word),
                 _charge: identity_charge,
             },
         );
-        let task: Movable = Box::into_pin(Box::write(
-            cell,
-            TaskCell {
-                future: Some(future),
-                waker: Waker::from(alloc::sync::Arc::clone(&identity)),
-                sender: Some(sender),
-                _charge: charge,
-            },
-        ));
+        let waker = Waker::from(alloc::sync::Arc::clone(&identity));
+        let task: Movable = TaskCell::write(cell, future, waker, sender, charge);
         #[expect(unsafe_code, reason = "the spawn holds the free slot that it popped")]
         // SAFETY: the slot was free, and this spawn popped it, so it is the one accessor of the
         // cell until its start publishes the task.
         unsafe {
-            self.cells.put(slot, task);
+            pool.cells.put(slot, task);
         }
-        let lane = self.shared.lane_of_thread();
+        let lane = pool.shared.lane_of_thread();
         let target = lane.unwrap_or_else(|| {
             // Ordering: `Relaxed`: the counter only spreads the spawns.
-            self.shared.spread.fetch_add(1, Ordering::Relaxed) % self.lanes()
+            pool.shared.spread.fetch_add(1, Ordering::Relaxed) % pool.lanes()
         });
         // Ordering: `Relaxed`: the start below publishes it with the task.
-        self.shared.location[slot as usize].store(target, Ordering::Relaxed);
+        pool.shared.location[slot as usize].store(target, Ordering::Relaxed);
         slot::start_live(word);
         // Ordering: `AcqRel`: a close whose read-modify-write comes after this one reads the
         // start above, and cancels the task. Else this read finds the closed bit.
-        if self.admission.fetch_or(0, Ordering::AcqRel) & CLOSED != 0 {
+        if pool.admission.fetch_or(0, Ordering::AcqRel) & CLOSED != 0 {
             let _requested = slot::cancel_live(word);
         }
         match lane {
-            Some(lane) => self.shared.push_local(lane, slot),
+            Some(lane) => pool.shared.push_local(lane, slot),
             None => {
-                self.shared.push_list(target, slot, true);
-                self.shared.balance();
+                pool.shared.push_list(target, slot, true);
+                pool.shared.balance();
             }
         }
         Ok(JoinHandle {

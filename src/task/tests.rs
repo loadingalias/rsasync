@@ -613,7 +613,7 @@ fn the_owner_parks_at_most_until_the_deadline_and_the_coarsening_of_the_next_tim
         parks: Vec::new(),
     };
     let mut enter = super::owner::Enter::new(&local);
-    let Ok(_lateness) = local.block_on(wake_for_timers(clock, resolution, waiting), &mut home);
+    let Ok(_lateness) = local.block_on(core::pin::pin!(wake_for_timers(clock, resolution, waiting)), &mut home);
     enter.ended = true;
     drop(enter);
     // A timer that is due at the turn of the owner fires with no park, for example after a late
