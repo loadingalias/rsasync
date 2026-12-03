@@ -119,9 +119,11 @@ A release that contains the change has a new version of `rstypes`. This path cov
 
 `cargo xtask check` and `cargo xtask fix`, with no arguments, lint `rstypes` and `rsasync` without
 `std`: the library for `wasm32v1-none`, and all targets, the tests too, for the host. That target
-has no `std`, so each use of `std` outside the `std` feature fails the check; the host lint compiles
-the tests without the feature, so a test that uses `std` with no gate fails it.
-`rust-toolchain.toml` names the target. To run only this build, from the repository root:
+has no `std`, so each use of `std` outside the `std` feature fails the check. The host lint compiles
+the tests without the feature, so a test that uses `std` with no gate fails it. With
+`--target <tuple>`, the second lint is for that target and not for the host, so one host also finds
+code that only another platform compiles and that nothing uses without `std`.
+`rust-toolchain.toml` names `wasm32v1-none`. To run only this build, from the repository root:
 
 ```sh
 rustup target add wasm32v1-none   # when rustup did not install it with the toolchain

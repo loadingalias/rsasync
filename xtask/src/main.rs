@@ -43,8 +43,9 @@ packages that have exploration tests (rstypes and rsasync), unless their
 arguments select packages with -p or --package. With the whole workspace, fix
 and check also lint each crate that builds without `std` with no default
 feature: its library on wasm32v1-none, a target with no `std`, and all of its
-targets, the tests too, on the host. They also lint the driver-only example
-alone on the host, so its build of rsasync has no scheduler.
+targets, the tests too, on the host or on the --target of the caller. They also
+lint the driver-only example alone there, so its build of rsasync has no
+scheduler.
 
 An exploration test is a unit test in a module named `explore`. The explore
 command builds the unit tests with `--cfg loom`, in target/loom/, and runs only
@@ -222,11 +223,11 @@ impl Repo {
     }
 
     /// Lints each package in `NO_STD_PACKAGES` with no default feature: its
-    /// library on `NO_STD_TARGET`, and all of its targets on the host, so that
-    /// a test that uses `std` outside the `std` feature also fails. It runs
-    /// only when `scope` is the whole workspace, and it says when it does not
-    /// run. It takes no argument of the caller: a feature or target argument
-    /// applies to the other steps.
+    /// library on `NO_STD_TARGET`, and all of its targets on the host or on
+    /// the `--target` of the caller, so that a test that uses `std` outside
+    /// the `std` feature also fails. It runs only when `scope` is the whole
+    /// workspace, and it says when it does not run. It takes no other
+    /// argument of the caller: a feature argument applies to the other steps.
     fn clippy_no_std(&self, scope: &[&str]) -> Result<(), Failure> {
         if !scope.contains(&"--workspace") {
             eprintln!("── clippy without std\n   not run: the arguments select packages; run with no -p or --package");
@@ -253,7 +254,7 @@ impl Repo {
             tests.args(["--package", package]);
         }
         step("clippy without std", &mut command)?;
-        step("clippy tests without std", &mut tests)
+        step("clippy tests without std", tests.args(target(scope)))
     }
 
     /// Lints each build of rsasync with fewer features, alone, on the host or on the `--target` of

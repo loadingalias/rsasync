@@ -100,6 +100,7 @@ pub(crate) fn thread() -> usize {
 /// The thread pointer of the current thread: the address of its thread control block, which the
 /// C library of Linux keeps in `TPIDR_EL0` on AArch64 and at `fs:0` on x86_64.
 #[cfg(all(
+    feature = "std",
     not(all(test, loom)),
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")

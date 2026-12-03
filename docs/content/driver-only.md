@@ -101,7 +101,7 @@ Windows, `cargo tree -p rsasync --no-default-features --features driver -e norma
 `rsnetwork-udp`.
 A build of the whole workspace unifies the features of its packages, so the build with no scheduler
 is the build of the package alone: `cargo build -p driver_only` or `cargo run -p driver_only`.
-`cargo xtask check` lints that build alone, on the host.
+`cargo xtask check` lints that build alone, for the host or for its `--target`.
 
 ## The contract
 
