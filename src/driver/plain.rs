@@ -726,17 +726,19 @@ impl Direction {
         self.begin(driver, fd, (Kind::Shutdown, 1), (), |()| Held::default())
     }
 
+    /// Takes over the selected receive whose future dropped with no cancel, at its own home, with
+    /// no submission and no driver: the next future of the direction, or the next poll of its poll
+    /// form, is its consumer. Gives `false` when the direction keeps no such receive.
+    pub(crate) fn resume_selected(&mut self) -> bool {
+        self.tail
+            .as_mut()
+            .is_some_and(|tail| mem::replace(&mut tail.kept, false))
+    }
+
     /// Starts a receive on `socket` into a buffer that the kernel selects from the provided
     /// buffers of `driver`, its home. Refuses with [`Reason::Buffers`] when that driver has none.
-    /// A selected receive whose future dropped with no cancel is the receive: the new future takes
-    /// it over at its own home, with no submission.
+    /// The caller first asks [`Direction::resume_selected`].
     pub(crate) fn recv_selected(&mut self, driver: &mut Driver, fd: &PlainFd) -> Result<(), Refused<()>> {
-        if let Some(tail) = &mut self.tail
-            && tail.kept
-        {
-            tail.kept = false;
-            return Ok(());
-        }
         if driver.selected.is_none() {
             return Err(Refused {
                 reason: Reason::Buffers,

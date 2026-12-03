@@ -261,6 +261,31 @@ impl TcpStream {
         recv_selected(&self.socket, &mut self.read)
     }
 
+    /// Polls a receive into a buffer that the kernel selects, as
+    /// [`local::TcpStream::poll_recv_selected`](crate::local::TcpStream::poll_recv_selected) does,
+    /// with no future: the stream keeps the receive and its waiter between two polls. So the tasks
+    /// that share one stream, for example in an `Arc<Mutex<TcpStream>>`, each borrow it only for a
+    /// call. One task waits for bytes, and the others send with [`TcpStream::admit`] while it
+    /// waits.
+    ///
+    /// The home of the receive is the driver of the worker whose poll started it. A poll on any
+    /// worker takes its result, and the waker of the latest poll wakes when the receive has one.
+    /// `Ready` ends the receive, and the next poll starts a new one. [`TcpStream::recv_selected`]
+    /// takes over a receive that waits, and [`TcpStream::recv`] cancels it, so no byte is lost.
+    ///
+    /// # Errors
+    ///
+    /// A refusal as for [`TcpStream::recv_selected`], at each poll that starts the receive.
+    /// `Reason::Resource` says that the driver of the receive ended before it gave its result.
+    pub fn poll_recv_selected(&mut self, cx: &mut Context<'_>) -> Poll<Result<io::Result<Backing>, Refused<()>>> {
+        // The drop of the future with no cancel leaves the receive, and its waiter, with the
+        // direction, and the next poll takes it over.
+        let mut receive = recv_selected(&self.socket, &mut self.read)?;
+        Pin::new(&mut receive)
+            .poll(cx)
+            .map_err(|Ended| Refused::new(driver::Reason::Resource, ()))
+    }
+
     /// Sends the bytes of `lease`, as [`local::TcpStream::send`](crate::local::TcpStream::send)
     /// does. A drop of the future does not cancel the send.
     ///
@@ -1114,7 +1139,10 @@ fn recv_selected<'a>(
     socket: &PlainFd,
     read: &'a mut Direction,
 ) -> Result<Operation<'a, io::Result<Backing>>, Refused<()>> {
-    submit_any((), |driver, ()| read.recv_selected(driver, socket))?;
+    // A receive that the direction kept needs no driver.
+    if !read.resume_selected() {
+        submit_any((), |driver, ()| read.recv_selected(driver, socket))?;
+    }
     Ok(Operation::borrowed(read, driver::received_selected))
 }
 

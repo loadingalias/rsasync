@@ -623,6 +623,64 @@ fn a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_futu
     assert!(elsewhere, "the other worker took the result");
 }
 
+/// R424: a task waits in the poll form of a selected receive of a stream that it shares, and it
+/// locks the stream only in each poll. While it waits, another task admits a region to the send
+/// queue of the same stream, and the peer reads it. The bytes of the peer then wake the task that
+/// waits, which takes them in its second poll: the stream kept the receive and its waiter. A poll
+/// form that asks for a cancel at each `Pending` wakes and starts again each time, with more polls.
+fn a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backend: Backend) {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let runtime = runtime(backend);
+    let (address, addressed) = mpsc::channel();
+    let (admits, admitted) = mpsc::channel();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let (_listener, mut stream) = accepted(address).await;
+            let limits = SendLimits {
+                regions: core::num::NonZeroU16::new(8).unwrap(),
+                bytes: core::num::NonZeroUsize::new(1 << 20).unwrap(),
+            };
+            stream.set_send_limits(limits).unwrap();
+            let stream = Arc::new(Mutex::new(stream));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let waiter = {
+                let (stream, polls) = (Arc::clone(&stream), Arc::clone(&polls));
+                let receive = poll_fn(move |cx| {
+                    polls.fetch_add(1, Ordering::Relaxed);
+                    stream.lock().unwrap().poll_recv_selected(cx)
+                });
+                task::spawn_movable(receive).unwrap()
+            };
+            let start = Instant::now();
+            while polls.load(Ordering::Relaxed) == 0 {
+                assert!(start.elapsed() < Duration::from_secs(20), "the receive did not start");
+                next_wake_soon().await;
+            }
+            // The other task waits, and it holds no lock of the stream.
+            let end = stream.lock().unwrap().admit(Lease::from(b"response".to_vec())).unwrap();
+            admits.send(()).unwrap();
+            let Outcome::Completed(received) = waiter.join().await else {
+                panic!("the task that waits in the receive completes");
+            };
+            let received = received.unwrap().unwrap().bytes().to_vec();
+            (received, polls.load(Ordering::Relaxed), end)
+        })
+        .unwrap();
+    let mut client = client(&addressed);
+    admitted.recv().unwrap();
+    let mut response = [0; 8];
+    client.read_exact(&mut response).unwrap();
+    assert_eq!(&response, b"response");
+    client.write_all(b"request").unwrap();
+    let Outcome::Completed((received, polls, end)) = task.join_blocking() else {
+        panic!("the task ended with no output");
+    };
+    assert_eq!((received.as_slice(), end), (b"request".as_slice(), 8));
+    assert_eq!(polls, 2, "one poll waits, and one takes the bytes");
+}
+
 /// The bytes that a dropped receive took stay with the stream. The next receives start on the
 /// other worker, whose driver takes the bytes from the home of the dropped receive: they come in
 /// order, and none is lost.
@@ -1661,6 +1719,7 @@ backends! {
     a_cancel_on_another_worker_ends_the_receive_at_its_home,
     a_close_on_another_worker_ends_the_receive_at_its_home_and_closes_the_socket,
     a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_future,
+    a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive,
     the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_order,
     a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction,
     a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_one,

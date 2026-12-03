@@ -974,6 +974,17 @@ impl<'a, T> Operation<'a, T> {
         }
     }
 
+    /// The same future with no borrow of its direction, for a local stream that keeps its receive
+    /// between two polls. That stream ends the future before it starts another receive.
+    #[cfg(all(feature = "local", unix))]
+    pub(crate) fn detached(self) -> Operation<'static, T> {
+        Operation {
+            completion: self.completion,
+            output: self.output,
+            marker: PhantomData,
+        }
+    }
+
     /// The identity of the operation, which the [`Control`] of its driver takes.
     #[must_use]
     pub fn id(&self) -> OperationId {

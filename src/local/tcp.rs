@@ -3,16 +3,24 @@
 //! Each call has the meaning of the [`Driver`] call of the same name. A
 //! direction of a stream runs one operation at a time: a receive borrows the read half, and a send
 //! the write half. [`TcpStream::split`] gives both halves, so a receive and a send run at one time.
+//! [`TcpStream::poll_recv_selected`] receives with no borrow between two polls, for the tasks that
+//! share one stream.
 
+use core::future::Future as _;
+use core::mem;
 use core::net::SocketAddr;
+use core::pin::Pin;
+use core::task::{Context, Poll, ready};
 use std::io;
 use std::os::fd::OwnedFd;
 
 use super::{
-    Each, Home, Homed, Operation, ReadHalf, Receive, SendWait, Transmit, Want, WriteHalf, call, rewrap, submit,
+    Each, Home, Homed, Operation, ReadHalf, Receive, SendWait, Transmit, Want, WriteHalf, call, end_wait, rewrap,
+    submit,
 };
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Accepted, Closed, Completion, Driver, Refused, Regions, SendLimits, TcpOptions};
+use crate::driver::{self, Accepted, Closed, Completion, Driver, Reason, Refused, Regions, SendLimits, TcpOptions};
+use crate::task::with_driver_task;
 
 /// A listening TCP socket whose home is the driver of the owner of this thread.
 ///
@@ -109,15 +117,46 @@ impl TcpListener {
 /// does, with no future.
 #[derive(Debug)]
 pub struct TcpStream {
+    /// The receive of [`TcpStream::poll_recv_selected`] that waits. It ends before the stream
+    /// closes.
+    kept: Kept,
     inner: Homed<driver::TcpStream>,
 }
 
+/// The receive of [`TcpStream::poll_recv_selected`] that waits, which its stream keeps between two
+/// polls.
+#[derive(Debug, Default)]
+enum Kept {
+    /// No receive waits.
+    #[default]
+    None,
+    /// The record of the stream keeps the waiter of the receive ([`Driver::poll_record`]).
+    Record,
+    /// The receive is an operation of the driver.
+    Operation(driver::Operation<'static, io::Result<Backing>>),
+}
+
 impl TcpStream {
+    /// The stream of `inner`, with no receive that waits.
+    const fn of(inner: Homed<driver::TcpStream>) -> Self {
+        Self {
+            kept: Kept::None,
+            inner,
+        }
+    }
+
     /// The stream that `operation` made.
     fn new(stream: driver::TcpStream, operation: &Completion) -> Self {
         let cleanup = operation.cleanup(stream.resource());
-        Self {
-            inner: Homed::new(stream, cleanup),
+        Self::of(Homed::new(stream, cleanup))
+    }
+
+    /// Ends the receive of [`TcpStream::poll_recv_selected`] that waits, as the drop of the future
+    /// of [`TcpStream::recv_selected`] does: each other receive of the stream calls it first.
+    fn end_polled(&mut self) {
+        // An operation ends at its drop.
+        if matches!(mem::take(&mut self.kept), Kept::Record) {
+            end_wait(&self.inner.cleanup, false);
         }
     }
 
@@ -150,9 +189,7 @@ impl TcpStream {
         submit(fd, |driver, fd| {
             let stream = driver.adopt_stream(fd)?;
             let cleanup = driver.cleanup(stream.resource());
-            Ok(Self {
-                inner: Homed::new(stream, cleanup),
-            })
+            Ok(Self::of(Homed::new(stream, cleanup)))
         })
     }
 
@@ -200,14 +237,16 @@ impl TcpStream {
     ///
     /// A refusal, with the stream, with the reason of [`Driver::release_stream`], or
     /// `Reason::NoDriver` when no driver runs on this thread.
-    pub fn into_fd(self) -> Result<OwnedFd, Refused<Self>> {
+    pub fn into_fd(mut self) -> Result<OwnedFd, Refused<Self>> {
+        self.end_polled();
         self.inner
             .end(Driver::release_stream)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+            .map_err(|refused| rewrap(refused, Self::of))
     }
 
     /// The read half and the write half, so that a receive and a send run at one time.
     pub fn split(&mut self) -> (ReadHalf<'_>, WriteHalf<'_>) {
+        self.end_polled();
         let (read, write) = self.inner.resource.split();
         (
             ReadHalf {
@@ -231,6 +270,7 @@ impl TcpStream {
     /// A refusal, with the buffer, when the driver has no room for the operation, when no driver
     /// runs on this thread, or with `Reason::Resource` when the stream has another home.
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
+        self.end_polled();
         let stream = &mut self.inner.resource;
         submit(buffer, |driver, buffer| driver.recv(stream, buffer)).map(Operation::home)
     }
@@ -245,7 +285,106 @@ impl TcpStream {
     ///
     /// As for [`TcpStream::recv`], and `Reason::Buffers` when the worker has no provided buffers.
     pub fn recv_selected(&mut self) -> Result<Receive<'_>, Refused<()>> {
+        self.end_polled();
         Receive::start(self.inner.resource.as_mut(), &self.inner.cleanup)
+    }
+
+    /// Polls a receive into a buffer that the kernel selects, as [`TcpStream::recv_selected`]
+    /// receives, with no future: the stream keeps the receive and its waiter between two polls.
+    /// So the tasks that share one stream each borrow it only for a call. One task waits for
+    /// bytes, and the others send with [`TcpStream::admit`] while it waits:
+    ///
+    /// ```
+    /// use core::num::{NonZeroU16, NonZeroUsize};
+    /// use std::cell::RefCell;
+    /// use std::future::poll_fn;
+    /// use std::rc::Rc;
+    ///
+    /// use rsasync::buffer::{Backing, Buffer as _, Lease};
+    /// use rsasync::driver::{SendLimits, TcpOptions};
+    /// use rsasync::local::{TcpListener, TcpStream};
+    /// use rsasync::runtime::Runtime;
+    /// use rsasync::task::{self, Outcome};
+    ///
+    /// let runtime = Runtime::builder().build()?;
+    /// runtime.block_on(async {
+    ///     let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+    ///     let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
+    ///     let (mut server, _peer) = listener.accept()?.await??;
+    ///     let mut client = connect.await??;
+    ///     let limits = SendLimits {
+    ///         regions: NonZeroU16::new(64).unwrap(),
+    ///         bytes: NonZeroUsize::new(1 << 20).unwrap(),
+    ///     };
+    ///     server.set_send_limits(limits)?;
+    ///     let server = Rc::new(RefCell::new(server));
+    ///
+    ///     // This task waits for the request. It borrows the stream only in each poll.
+    ///     let reader = Rc::clone(&server);
+    ///     let request = task::spawn_local(async move {
+    ///         poll_fn(|cx| reader.borrow_mut().poll_recv_selected(cx)).await
+    ///     })?;
+    ///
+    ///     // While it waits, the root sends on the same stream.
+    ///     server.borrow_mut().admit(Lease::from(b"hello".to_vec()))?;
+    ///     let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+    ///     assert_eq!(&buffer.bytes()[..received?], b"hello");
+    ///
+    ///     client.send_all(Lease::from(b"ping".to_vec()))?.await?.0?;
+    ///     let Outcome::Completed(request) = request.join().await else {
+    ///         return Err("the task ended with no output".into());
+    ///     };
+    ///     assert_eq!(request??.bytes(), b"ping");
+    ///     Ok::<(), Box<dyn std::error::Error>>(())
+    /// })??;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// `Pending` says that the receive waits. The waker of the latest poll wakes when the receive
+    /// has a buffer, the end of the stream, or an error: poll again to take it. No other event of
+    /// the stream wakes it. `Ready` ends the receive, and the next poll starts a new one.
+    /// [`TcpStream::recv`], [`TcpStream::recv_selected`], and [`TcpStream::split`] end a receive
+    /// that waits, as the drop of the future of `recv_selected` does, so no byte is lost.
+    ///
+    /// # Errors
+    ///
+    /// A refusal as for [`TcpStream::recv_selected`], at each poll that starts or takes the
+    /// receive. `Reason::Resource` also says that the driver ended before the receive gave its
+    /// result.
+    pub fn poll_recv_selected(&mut self, cx: &mut Context<'_>) -> Poll<Result<io::Result<Backing>, Refused<()>>> {
+        let Self { kept, inner } = self;
+        let record = match *kept {
+            Kept::Operation(_) => Poll::Pending,
+            Kept::None | Kept::Record => {
+                let (reader, resource) = (inner.resource.as_mut(), inner.cleanup.resource());
+                // One call of the driver polls the record of the stream, or starts the operation.
+                crate::coop::poll(cx, |cx| {
+                    let polled = with_driver_task(cx.waker(), (), |driver, polled, ()| {
+                        if !driver.by_record(reader)? {
+                            let receive = driver.home_call(|driver| driver.recv_selected(reader))?;
+                            *kept = Kept::Operation(receive.detached());
+                            return Ok(Poll::Pending);
+                        }
+                        let poll = driver.poll_record(resource, false, || polled.task(), polled.waker());
+                        *kept = match poll {
+                            Some(Poll::Pending) => Kept::Record,
+                            _ => Kept::None,
+                        };
+                        poll.ok_or(Refused::new(Reason::Resource, ()))
+                    });
+                    match polled.unwrap_or_else(|()| Err(Refused::new(Reason::NoDriver, ()))) {
+                        Ok(poll) => poll.map(Ok),
+                        Err(refused) => Poll::Ready(Err(refused)),
+                    }
+                })
+            }
+        };
+        let Kept::Operation(receive) = kept else {
+            return record;
+        };
+        let output = ready!(Pin::new(receive).poll(cx));
+        *kept = Kept::None;
+        Poll::Ready(output.map_err(|driver::Ended| Refused::new(Reason::Resource, ())))
     }
 
     /// Sends the bytes of `lease`, as [`Driver::send`](crate::driver::Driver::send) does.
@@ -466,9 +605,10 @@ impl TcpStream {
     ///
     /// A refusal, with the stream, when the driver has no room for the operation or when no driver
     /// runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
+    pub fn close(mut self) -> Result<Operation<'static, Closed>, Refused<Self>> {
+        self.end_polled();
         self.inner
             .close(Driver::close)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+            .map_err(|refused| rewrap(refused, Self::of))
     }
 }

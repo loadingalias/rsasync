@@ -1,15 +1,16 @@
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::assert_matches;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::future::{Future as _, pending, poll_fn};
 use core::net::SocketAddr;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::sync::mpsc;
 use std::thread::{self, ThreadId};
 use std::thread_local;
@@ -498,6 +499,86 @@ fn a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte(backe
             assert_eq!(received, b"keptfirstsecond");
         })
         .unwrap();
+}
+
+/// R424: a task waits in the poll form of a selected receive of a stream that it shares, and it
+/// borrows the stream only in each poll. While it waits, the root admits a region to the send queue
+/// of the same stream, and the peer reads it. The bytes of the peer then wake the task, which takes
+/// them in its second poll: the stream kept the receive and its waiter, and the admission did not
+/// wake it. Then a receive future of the stream takes the place of a polled receive that waits,
+/// and each later byte comes one time, in order, to the future and then to the poll form.
+fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backend: Backend) {
+    for shot in [Shot::Single, Shot::Multi] {
+        let runtime = Runtime::builder()
+            .driver(Config::new().backend(backend).receives(shot))
+            .build()
+            .unwrap();
+        runtime
+            .block_on(async {
+                let listener = std::net::TcpListener::bind(loopback()).unwrap();
+                let connect = TcpStream::connect(listener.local_addr().unwrap(), TcpOptions::default()).unwrap();
+                let mut stream = connect.await.unwrap().unwrap();
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let limits = SendLimits {
+                    regions: core::num::NonZeroU16::new(8).unwrap(),
+                    bytes: core::num::NonZeroUsize::new(1 << 20).unwrap(),
+                };
+                stream.set_send_limits(limits).unwrap();
+                let stream = Rc::new(RefCell::new(stream));
+                let polls = Rc::new(Cell::new(0));
+                let waiter = {
+                    let (stream, polls) = (Rc::clone(&stream), Rc::clone(&polls));
+                    let receive = poll_fn(move |cx| {
+                        polls.update(|polls| polls + 1);
+                        stream.borrow_mut().poll_recv_selected(cx)
+                    });
+                    task::spawn_local(receive).unwrap()
+                };
+                while polls.get() == 0 {
+                    yield_once().await;
+                }
+
+                // The task waits, and it holds no borrow of the stream.
+                let end = stream.borrow_mut().admit(Lease::from(b"response".to_vec())).unwrap();
+                poll_fn(|cx| Pin::new(&mut stream.borrow_mut().settled(end)).poll(cx))
+                    .await
+                    .unwrap();
+                let mut response = [0; 8];
+                peer.read_exact(&mut response).unwrap();
+                assert_eq!(&response, b"response");
+
+                peer.write_all(b"request").unwrap();
+                let mut join = waiter.join();
+                let start = Instant::now();
+                let outcome = loop {
+                    if let Poll::Ready(outcome) = poll_fn(|cx| Poll::Ready(Pin::new(&mut join).poll(cx))).await {
+                        break outcome;
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_secs(10),
+                        "the bytes of the peer did not wake the receive"
+                    );
+                    yield_once().await;
+                };
+                let task::Outcome::Completed(received) = outcome else {
+                    panic!("the task that waits in the receive completes");
+                };
+                assert_eq!(received.unwrap().unwrap().bytes(), b"request");
+                assert_eq!(polls.get(), 2, "one poll waits, and one takes the bytes");
+
+                let mut stream = Rc::into_inner(stream).unwrap().into_inner();
+                let polled = poll_fn(|cx| Poll::Ready(stream.poll_recv_selected(cx))).await;
+                assert!(polled.is_pending(), "no byte came before the send");
+                peer.write_all(b"second").unwrap();
+                let (received, bytes) = stream.recv(buffer()).unwrap().await.unwrap();
+                assert_eq!(&bytes.bytes()[..received.unwrap()], b"second");
+                peer.write_all(b"third").unwrap();
+                let third = poll_fn(|cx| stream.poll_recv_selected(cx)).await;
+                assert_eq!(third.unwrap().unwrap().bytes(), b"third");
+            })
+            .unwrap();
+    }
 }
 
 /// The local UDP socket sends and receives whole datagrams with their source, also both at one
@@ -1447,6 +1528,7 @@ backends! {
     a_local_stream_receives_into_the_provided_buffers_of_its_owner,
     a_receive_that_another_task_awaits_wakes_that_task,
     a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte,
+    a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive,
     datagrams_cross_local_udp_sockets_and_their_halves,
     a_close_cancels_a_dropped_send_to_a_peer_that_never_reads_and_ends,
     a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream,

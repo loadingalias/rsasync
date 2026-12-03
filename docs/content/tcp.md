@@ -247,6 +247,10 @@ it waits behind it, and the sends run in the order that you started them. Each w
 holds its own operation slot, so the operation table (`Config::operations`) bounds the waiting
 operations. A full table gives `Reason::Operations`, and no other refusal comes from this rule.
 
+The poll form of a selected receive, `poll_recv_selected` of a local or a movable stream, has no
+future. The stream holds that receive, and each other receive of the stream ends it first. See
+[Share one stream among tasks](#share-one-stream-among-tasks).
+
 ## Dropped, forgotten, and cancelled operations
 
 No byte and no connection is lost. These rules apply:
@@ -356,6 +360,7 @@ same as on the driver.
 | `stream.recv(backing)`, `stream.send_vectored(regions)` | `Driver::recv`, `Driver::send_vectored` |
 | `stream.send(lease)`, `stream.send_all(lease)` | `Driver::send`, `Driver::send_all`. The future is a `rsasync::local::Transmit` |
 | `stream.recv_selected()` | `Driver::recv_selected`, into the provided buffers of the owner. The future is a `rsasync::local::Receive` |
+| `stream.poll_recv_selected(cx)` | The same receive with no future: see [Share one stream among tasks](#share-one-stream-among-tasks) |
 | `stream.shutdown_write()` | `Driver::shutdown_write` |
 | `options()`, `set_options(options)` | `Driver::options`, `Driver::set_options` |
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr` |
@@ -443,6 +448,93 @@ The local types differ from the driver types in two points:
 
 For one listener on each worker, see [Bind one socket on each worker](runtime.md#bind-one-socket-on-each-worker).
 
+## Share one stream among tasks
+
+Several tasks can use one stream, for example the streams of an HTTP/2 connection, each in a task
+of its own. The future of `recv_selected()` borrows the stream while it waits, so no other task
+can send then. `stream.poll_recv_selected(cx)` receives into a selected buffer with no future. The
+stream keeps the receive and its waiter between two polls, so each task borrows the stream only
+for one call. It adds no allocation.
+
+1. Give the stream a [send queue](#send-in-order-through-a-queue) with `set_send_limits`.
+2. Put the stream in a cell that the tasks share: an `Rc<RefCell<TcpStream>>` on a local worker,
+   or an `Arc<Mutex<TcpStream>>` for [movable tasks](#use-tcp-from-a-movable-task).
+3. In the task that waits for bytes, call `poll_recv_selected(cx)` in each poll, for example in
+   `std::future::poll_fn`. Release the cell before the poll returns.
+4. In each other task, call `admit(lease)` at any time. It returns at once.
+5. To wait for the queue, make `room(len)` or `settled(end)`, poll it one time, and drop it in the
+   same poll. The queue keeps the waker of the latest poll of a wait, so let one task wait for the
+   queue.
+
+<!-- The same text as the doctest of `rsasync::local::TcpStream::poll_recv_selected`. Edit both. -->
+```rust
+use core::num::{NonZeroU16, NonZeroUsize};
+use std::cell::RefCell;
+use std::future::poll_fn;
+use std::rc::Rc;
+
+use rsasync::buffer::{Backing, Buffer as _, Lease};
+use rsasync::driver::{SendLimits, TcpOptions};
+use rsasync::local::{TcpListener, TcpStream};
+use rsasync::runtime::Runtime;
+use rsasync::task::{self, Outcome};
+
+let runtime = Runtime::builder().build()?;
+runtime.block_on(async {
+    let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+    let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
+    let (mut server, _peer) = listener.accept()?.await??;
+    let mut client = connect.await??;
+    let limits = SendLimits {
+        regions: NonZeroU16::new(64).unwrap(),
+        bytes: NonZeroUsize::new(1 << 20).unwrap(),
+    };
+    server.set_send_limits(limits)?;
+    let server = Rc::new(RefCell::new(server));
+
+    // This task waits for the request. It borrows the stream only in each poll.
+    let reader = Rc::clone(&server);
+    let request = task::spawn_local(async move {
+        poll_fn(|cx| reader.borrow_mut().poll_recv_selected(cx)).await
+    })?;
+
+    // While it waits, the root sends on the same stream.
+    server.borrow_mut().admit(Lease::from(b"hello".to_vec()))?;
+    let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+    assert_eq!(&buffer.bytes()[..received?], b"hello");
+
+    client.send_all(Lease::from(b"ping".to_vec()))?.await?.0?;
+    let Outcome::Completed(request) = request.join().await else {
+        return Err("the task ended with no output".into());
+    };
+    assert_eq!(request??.bytes(), b"ping");
+    Ok::<(), Box<dyn std::error::Error>>(())
+})??;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`poll_recv_selected(cx)` gives `Poll<Result<io::Result<Backing>, Refused<()>>>`:
+
+| Result | Meaning | What you do |
+| --- | --- | --- |
+| `Pending` | The receive waits. The waker of the latest poll wakes when the receive has a buffer, the end of the stream, or an error. No other event of the stream wakes it, so an admission of another task costs the task that waits no poll | Poll again after the wake |
+| `Ready(Ok(Ok(buffer)))` | The buffer with the bytes, or an empty buffer at the end of the stream. The receive ended | The next poll starts a new receive |
+| `Ready(Ok(Err(error)))` | An error of the system. The receive ended | Close the stream |
+| `Ready(Err(refused))` | The driver refused the poll, with the reasons of `recv_selected()`: for example `Reason::Operations` when each operation slot is in use, or `Reason::Buffers` when the worker has no provided buffers. `Reason::Resource` also says that the driver of the receive ended before the receive gave its result | For `Reason::Operations` and `Reason::Queue`, poll again later. Else correct the cause, or close the stream |
+
+These rules apply:
+
+- The stream has one receive at a time. `stream.recv(backing)`, `stream.recv_selected()`, and
+  `stream.split()` first end a polled receive that waits, as the drop of the future of
+  `recv_selected()` does. No byte is lost: the next receive gives the bytes.
+- A close or a drop of the stream ends a polled receive that waits.
+- On a local stream, poll in a task of the owner of the stream. A poll with no driver on its
+  thread, or in a turn of the driver, refuses with `Reason::NoDriver` or `Reason::Resource`, and
+  it ends a receive that waits.
+- On a movable stream, the home of the receive is the driver of the worker whose poll started it.
+  A poll on any worker takes its result.
+- A receive that waits holds no buffer, as each `recv_selected()` does.
+
 ## Give a connection to another worker
 
 One acceptor can give each connection to another worker, for example on a platform with no
@@ -487,6 +579,7 @@ only its operations have a home:
 | `TcpStream::adopt(fd)`: a connected TCP socket, for example of a `std::net::TcpStream` whose clone you keep | `Driver::adopt_stream`, with its refusal `Reason::NotTcp`, and `Reason::Budget` or `Reason::Allocation` for the memory of the stream. It sets `O_NONBLOCK` of the open file description, which each handle of the socket shares. The stream has no home, so the adoption registers nothing. A movable stream has no `into_fd` |
 | `stream.recv(backing)`, `stream.send(lease)`, `stream.send_vectored(regions)` | `Driver::recv`, `Driver::send`, `Driver::send_vectored` |
 | `stream.recv_selected()` | `Driver::recv_selected`, into the provided buffers of the driver of the worker |
+| `stream.poll_recv_selected(cx)` | The same receive with no future: see [Share one stream among tasks](#share-one-stream-among-tasks) |
 | `stream.shutdown_write()` | `Driver::shutdown_write` |
 | `stream.split()` | `TcpStream::split`: a `movable::ReadHalf` (`recv`, `recv_selected`) and a `movable::WriteHalf` (`send`, `send_vectored`, `shutdown_write`) |
 | `stream.options()`, `stream.set_options(options)` | `Driver::options`, `Driver::set_options`, with no driver |
@@ -550,7 +643,8 @@ The rules of this page apply, with these differences from the local types:
 - A dropped `recv_selected` future that called no `cancel()` does not cancel its receive. The
   receive runs on at its home, and the next `recv_selected` of the stream, on any worker, takes
   it over with no submission: `Operation::id` gives the identity of that receive. A plain `recv`
-  or the close cancels it.
+  or the close cancels it. `poll_recv_selected(cx)` uses this rule: the stream keeps its receive
+  between two polls, and a `recv_selected()` takes it over.
 - Each direction still runs one operation at a time, and a dropped receive leaves its bytes to
   the next receive. The stream keeps a dropped operation, not a driver. An operation that starts
   while a dropped one of its direction still runs gets its slot at once, at the driver of its own
