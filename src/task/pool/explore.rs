@@ -1,13 +1,14 @@
 //! The named risks: a worker steals a task while another worker polls it, or the location of a
 //! task is not the worker that polls it; a close that races a spawn leaves the task uncancelled, or
-//! the pool does not end; a cancel from another thread that races the turns of two workers is lost.
+//! the pool does not end; a cancel from another thread that races the turns of two workers is lost;
+//! the watcher parks with no deadline while a worker runs, and no worker wakes it (R425).
 
 use core::cell::Cell;
 use core::future::{Future as _, pending, poll_fn};
 use core::num::NonZeroU64;
 use core::task::Poll;
 
-use super::{Pool, Target, Turn};
+use super::{IDLE, IDLE_WATCHES, Look, Pool, Target, Turn, Wait};
 use crate::capacity::Budget;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU32, Ordering};
@@ -149,6 +150,41 @@ fn a_cancel_from_another_thread_that_races_a_steal_ends_the_task_once_and_the_po
         assert!(
             matches!(join.as_mut().poll(&mut cx), Poll::Ready(Outcome::Cancelled)),
             "the cancel was lost"
+        );
+    });
+}
+
+/// The watcher marks the pool idle while the other worker comes back from its park. The worker ends
+/// the mark and wakes the watcher that set it, or the watcher sees the worker run and keeps its
+/// deadline. So the watcher never waits with no deadline while a worker runs and the mark stays.
+#[test]
+fn a_worker_that_runs_while_the_watcher_marks_the_pool_idle_ends_the_mark_or_the_watcher_keeps_its_deadline() {
+    let mut model = loom::model::Builder::new();
+    // Three threads: 2 preemptions, as the other models with three threads.
+    model.preemption_bound = Some(2);
+    model.check(|| {
+        let pool = pool(1);
+        // Lane 1 watches, and lane 0 waits for a signal. The watcher is one look from the mark.
+        assert!(matches!(pool.park(1), Wait::Watch));
+        assert!(matches!(pool.park(0), Wait::Signal));
+        for _ in 1..IDLE_WATCHES {
+            assert!(matches!(pool.look(1), Look::Watch));
+        }
+        let watcher = {
+            let pool = Arc::clone(&pool);
+            loom::thread::spawn(move || matches!(pool.look(1), Look::Idle))
+        };
+        let runner = {
+            let pool = Arc::clone(&pool);
+            loom::thread::spawn(move || pool.unpark(0))
+        };
+        runner.join().unwrap();
+        let idle = watcher.join().unwrap();
+        // Ordering: `Relaxed`: both threads ended.
+        let marked = pool.shared.watch.load(Ordering::Relaxed) & IDLE != 0;
+        assert!(
+            !(idle && marked),
+            "the watcher waits with no deadline while a worker runs, and the mark stayed"
         );
     });
 }

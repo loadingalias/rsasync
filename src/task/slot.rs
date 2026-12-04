@@ -346,6 +346,20 @@ impl Shared {
 
     /// Ends the park or the wait of the home, after a push to an empty list or a wake of the root.
     fn signal(&self) {
+        self.signal_by(true);
+    }
+
+    /// Ends the park or the wait of the home. With `post`, a thread whose owner has a ring puts the
+    /// home in its outbox, and its next drive sends the message. Without it, the thread writes the
+    /// wake descriptor at once.
+    #[cfg_attr(
+        not(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )),
+        expect(unused_variables, reason = "a home with no ring unparks its thread at each signal")
+    )]
+    fn signal_by(&self, post: bool) {
         let current = super::HOME.with(Cell::get);
         if ptr::eq(current, self) {
             return;
@@ -355,7 +369,7 @@ impl Shared {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         match self.home.ring.with(|home| {
-            if current.is_null() || !super::ring::post(home) {
+            if current.is_null() || !post || !super::ring::post(home) {
                 home.interrupt();
             }
         }) {
@@ -438,6 +452,20 @@ impl Shared {
         // does, so the wake sees the ring.
         if !self.root.swap(true, Ordering::AcqRel) {
             self.signal();
+        }
+    }
+
+    /// Wakes the root future as `wake_root` does, and ends a park of the home at once: the waker
+    /// does not wait for the next drive of its own owner.
+    #[cfg(all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn wake_root_now(&self) {
+        // Ordering: as `wake_root`.
+        if !self.root.swap(true, Ordering::AcqRel) {
+            self.signal_by(false);
         }
     }
 

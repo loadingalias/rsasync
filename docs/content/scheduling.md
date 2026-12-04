@@ -49,6 +49,27 @@ when the data of several streams came. The second task that it queues wakes an i
 next turn of the pool then ends after its first task, so the idle worker gets its wake and takes a
 part of the tasks.
 
+## A task that waits for a busy worker
+
+A movable task that becomes ready on a worker goes to the queue of that worker, which polls it
+next. When that worker holds its thread in a long poll, the task does not wait for that poll while
+another worker of the pool is parked. One parked worker, the watcher, wakes each millisecond while a
+worker of the pool runs. When the head of a queue stayed for a whole millisecond while the queue held
+a task, the watcher takes the older half of that queue. So a ready task waits at most about 2 ms for
+a busy worker, plus the wake delay of the operating system. A queue whose head moved in the last
+millisecond stays with its worker, which runs its tasks next, so the watcher moves tasks only from
+a worker that is held in one poll.
+
+The watcher costs nothing for each request and nothing in an idle pool. When no worker came back
+from its park for 4 ms, it waits with no deadline, and the first worker that comes back wakes it.
+On an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0.0-1018-aws, each wake of the watcher took
+about 15 to 19 µs of CPU, so the watcher used at most about 0.02 cores while the pool was partly
+busy. The latency of the requests of a movable echo server did not change.
+
+One wait stays: a completion waits while the worker of its home is in a poll, because only that
+worker takes the completions of its ring or poller. Keep each poll short, or give long work to the
+[blocking service](blocking-service.md).
+
 ## Poll budget
 
 Each poll of a task, and of the root future, has a budget of runtime leaves. A runtime leaf is a
@@ -74,8 +95,9 @@ The owner cannot preempt a poll. The budget is not a guarantee of fairness:
 
 - Code that uses no runtime leaf runs until its poll returns. A loop that computes, or that waits
   on a future of another library, keeps the thread until it gives `Pending` or ends.
-- A blocking call blocks the owner and each of its tasks. Run blocking host work on the bounded
-  blocking service (see [Blocking service](blocking-service.md)).
+- A blocking call blocks the owner and each of its local tasks. A ready movable task goes to a
+  parked worker within about 2 ms ([a task that waits for a busy worker](#a-task-that-waits-for-a-busy-worker)).
+  Run blocking host work on the bounded blocking service (see [Blocking service](blocking-service.md)).
 
 A long computation that must share the thread gives `Pending` itself from time to time: it wakes
 its own waker, and then returns `Pending`.

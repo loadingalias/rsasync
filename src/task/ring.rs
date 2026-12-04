@@ -296,20 +296,86 @@ impl Park for Drive<'_> {
     }
 
     fn park(&mut self, local: &Local, until: Option<Until>) -> Result<(), Failure> {
-        // A worker of a pool counts itself parked only for this wait, so a balance wake of the
-        // pool goes to a worker that waits, not to one that runs a local task. A queue of the
-        // pool that holds a task ends the park before the wait, and the root future turns again.
         #[cfg(feature = "movable")]
         if let Some((pool, lane)) = self.worker {
-            if !pool.park(lane) {
-                local.shared().wake_root();
-                return Ok(());
-            }
-            let waited = Self::wait(local, until);
-            pool.unpark(lane);
-            return waited;
+            return self.park_worker(pool, lane, local, until);
         }
         Self::wait(local, until)
+    }
+}
+
+#[cfg(feature = "movable")]
+impl Drive<'_> {
+    /// The park of worker `lane` of `pool`. A worker of a pool counts itself parked only for this
+    /// wait, so a balance wake of the pool goes to a worker that waits, not to one that runs a
+    /// local task. A queue of the pool that holds a task ends the park before the wait, and the
+    /// root future turns again. It is out of line, so the park of a local worker stays short.
+    #[inline(never)]
+    fn park_worker(
+        &mut self,
+        pool: &super::Pool,
+        lane: u32,
+        local: &Local,
+        until: Option<Until>,
+    ) -> Result<(), Failure> {
+        match pool.park(lane) {
+            super::pool::Wait::No => {
+                local.shared().wake_root();
+                Ok(())
+            }
+            super::pool::Wait::Signal => {
+                let waited = Self::wait(local, until);
+                pool.unpark(lane);
+                waited
+            }
+            super::pool::Wait::Watch => {
+                let watched = self.watch(pool, lane, local, until);
+                pool.unpark(lane);
+                pool.watched(lane);
+                watched
+            }
+        }
+    }
+
+    /// The park of the watcher `lane`: it waits at most `WATCH` at a time, and at each deadline
+    /// with no other work it looks at the queues of the busy workers (`Pool::look`). A signal, a
+    /// completion, a ready task, or a due timer ends it, as each park ends. In an idle pool, it
+    /// waits with no deadline.
+    fn watch(&mut self, pool: &super::Pool, lane: u32, local: &Local, until: Option<Until>) -> Result<(), Failure> {
+        let mut idle = false;
+        loop {
+            let deadline = if idle || until.is_some_and(|until| until.remaining() <= super::pool::WATCH) {
+                until
+            } else {
+                local
+                    .clock()
+                    .and_then(|clock| Until::checked(clock.now().checked_add(super::pool::WATCH).ok()?, clock))
+                    .or(until)
+            };
+            Self::wait(local, deadline)?;
+            // A signal or a completion ended the wait before its deadline, or the idle pool has no
+            // deadline: the owner drives, as after each park.
+            if deadline.is_none_or(|deadline| !deadline.remaining().is_zero()) {
+                return Ok(());
+            }
+            let shared = local.shared();
+            if self.drive(local, Next::Wait)?
+                || local.has_ready()
+                || shared.root_woken()
+                || shared.has_remote()
+                || until.is_some_and(|until| until.remaining().is_zero())
+            {
+                return Ok(());
+            }
+            match pool.look(lane) {
+                super::pool::Look::Took => {
+                    shared.wake_root();
+                    return Ok(());
+                }
+                super::pool::Look::Watch => idle = false,
+                super::pool::Look::Idle => idle = true,
+            }
+        }
     }
 }
 

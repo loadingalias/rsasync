@@ -665,4 +665,5 @@ The rules of this page apply, with these differences from the local types:
 
 A completion waits while the worker of its home is in a poll, also when other workers are idle:
 only the worker that owns a ring or a poller takes its completions. Keep each poll short, or give long work
-to the blocking service.
+to the blocking service. A task that is ready waits at most about 2 ms for a busy worker while another
+worker is parked ([a task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker)).

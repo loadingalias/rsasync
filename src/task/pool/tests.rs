@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::assert_matches;
 use core::future::{pending, poll_fn};
 use core::num::NonZeroU64;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
 use core::time::Duration;
 use std::io::Write as _;
@@ -14,8 +14,9 @@ use std::time::Instant;
 
 use super::{Pool, Target, Turn};
 use crate::capacity::Budget;
+use crate::driver::{Backend, Config};
 use crate::runtime::{Outcome as WorkerOutcome, Runtime};
-use crate::task::{JoinHandle, Outcome, POOL, Reason, spawn_movable};
+use crate::task::{JoinHandle, Outcome, POOL, Reason, spawn_local, spawn_movable};
 
 /// The pool of this thread: a worker of a runtime with movable workers.
 fn current() -> Arc<Pool> {
@@ -267,4 +268,155 @@ fn a_thief_can_finish_a_remote_burst_after_its_owner_stops_polling() {
     let stolen = std::thread::scope(|scope| scope.spawn(|| drain(&pool, 1)).join().unwrap());
     assert_eq!(stolen, Some(Turn::Ended));
     assert_eq!(pool.cancelled(), slots);
+}
+
+/// The longest poll that a test of a busy worker lets run. A ready task that waits that long did
+/// not move: on a working pool it runs within microseconds.
+const STALL: Duration = Duration::from_secs(5);
+
+/// Holds this thread in the poll that calls it, with no runtime leaf, until `ran` is set or
+/// `STALL` passed. Gives whether `ran` came during the hold.
+fn hold_until(ran: &AtomicBool) -> bool {
+    let end = Instant::now() + STALL;
+    while Instant::now() < end {
+        if ran.load(Ordering::Acquire) {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Waits in the poll that calls it until each other worker of the pool of this thread is parked,
+/// so that only a wake can bring one of them to a task. A worker that still searches after an
+/// earlier wake would take the task with no wake.
+fn others_parked() {
+    let pool = current();
+    let others = pool.lanes() - 1;
+    let end = Instant::now() + STALL;
+    // Ordering: `Relaxed`: the count only tells when the others parked.
+    while pool.shared.parked.load(Ordering::Relaxed) != others {
+        assert!(Instant::now() < end, "the other workers did not park");
+        core::hint::spin_loop();
+    }
+}
+
+/// The backends of the driver of this target. The watcher waits with its deadline in the driver.
+const BACKENDS: &[Backend] = cfg_select! {
+    target_os = "linux" => &[Backend::IoUring, Backend::Epoll],
+    _ => &[Backend::Kqueue],
+};
+
+/// A runtime with two movable workers on `backend`.
+fn pair(backend: Backend) -> Runtime {
+    Runtime::builder()
+        .movable_workers(2)
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap()
+}
+
+/// A movable task that sets `ran` at its first poll.
+async fn marker(ran: Arc<AtomicBool>) {
+    ran.store(true, Ordering::Release)
+}
+
+/// A local task makes a movable task ready on its worker, and the next local task of the same turn
+/// holds that worker. The other worker is idle, so the movable task runs during the hold, not after
+/// it (R425, case i).
+#[test]
+fn a_movable_task_that_a_local_task_makes_ready_runs_while_the_next_local_task_holds_the_worker() {
+    for &backend in BACKENDS {
+        let runtime = pair(backend);
+        let handle = runtime.handle().unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let (held, result) = mpsc::channel();
+        let start = {
+            let ran = Arc::clone(&ran);
+            handle.spawn_movable(async move {
+                others_parked();
+                // Both local tasks stay on this worker, and its next local turn polls them in this order.
+                let made = Arc::clone(&ran);
+                drop(spawn_local(async move { drop(spawn_movable(marker(made)).unwrap()) }).unwrap());
+                drop(spawn_local(async move { held.send(hold_until(&ran)).unwrap() }).unwrap());
+            })
+        };
+        assert_matches!(start.unwrap().join_blocking(), Outcome::Completed(()));
+        assert!(
+            result.recv().unwrap(),
+            "on {backend:?}, the ready movable task waited for the whole hold of its worker, with an idle worker"
+        );
+        drop(handle);
+        drop(runtime.shutdown());
+    }
+}
+
+/// A movable task makes another movable task ready on its worker, and then holds that worker in the
+/// same poll. The other worker is idle, so the ready task runs during the hold, not after it
+/// (R425, case ii).
+#[test]
+fn a_movable_task_that_a_poll_makes_ready_runs_while_that_poll_holds_the_worker() {
+    for &backend in BACKENDS {
+        let runtime = pair(backend);
+        let handle = runtime.handle().unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let holder = {
+            let ran = Arc::clone(&ran);
+            handle.spawn_movable(async move {
+                others_parked();
+                drop(spawn_movable(marker(Arc::clone(&ran))).unwrap());
+                hold_until(&ran)
+            })
+        };
+        assert_matches!(
+            holder.unwrap().join_blocking(),
+            Outcome::Completed(true),
+            "on {backend:?}, the ready movable task waited for the whole poll that made it ready, with an idle worker"
+        );
+        drop(handle);
+        drop(runtime.shutdown());
+    }
+}
+
+/// The pool was idle long enough that its watcher parked with no deadline. Then a worker runs, makes
+/// a movable task ready, and holds its thread in the same poll. The worker that runs woke the
+/// watcher, which watches with its deadline again, so the ready task runs during the hold (R425).
+#[test]
+fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_that_poll_holds_the_worker() {
+    for &backend in BACKENDS {
+        let runtime = pair(backend);
+        let handle = runtime.handle().unwrap();
+        let pool = {
+            let (pool, given) = mpsc::channel();
+            let task = handle.spawn_movable(async move { pool.send(current()).unwrap() });
+            assert_matches!(task.unwrap().join_blocking(), Outcome::Completed(()));
+            given.recv().unwrap()
+        };
+        let end = Instant::now() + STALL;
+        // Ordering: `Relaxed`: the mark only tells when the pool became idle.
+        while pool.shared.watch.load(Ordering::Relaxed) & super::IDLE == 0 {
+            assert!(
+                Instant::now() < end,
+                "on {backend:?}, the watcher of the idle pool did not park with no deadline"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ran = Arc::new(AtomicBool::new(false));
+        let holder = {
+            let ran = Arc::clone(&ran);
+            handle.spawn_movable(async move {
+                others_parked();
+                drop(spawn_movable(marker(Arc::clone(&ran))).unwrap());
+                hold_until(&ran)
+            })
+        };
+        assert_matches!(
+            holder.unwrap().join_blocking(),
+            Outcome::Completed(true),
+            "on {backend:?}, the ready movable task waited for the whole poll that made it ready, after the pool was idle"
+        );
+        drop(pool);
+        drop(handle);
+        drop(runtime.shutdown());
+    }
 }

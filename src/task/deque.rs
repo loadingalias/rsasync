@@ -44,6 +44,15 @@ fn pack(steal: u32, real: u32) -> u64 {
     (u64::from(steal) << 32) | u64::from(real)
 }
 
+/// Whether the entry at the head of a queue stayed there from the look `seen` to the look `now`
+/// (`Deque::ends`): the queue held it at `seen`, and no take moved the head since. The queue takes
+/// first in, first out, so it is the same entry.
+pub(super) fn waited(seen: u64, now: u64) -> bool {
+    let (seen_head, seen_tail) = unpack(seen);
+    let (head, tail) = unpack(now);
+    seen_head != seen_tail && head == seen_head && tail != head
+}
+
 impl Deque {
     pub(super) fn new() -> Result<Self, AllocError> {
         Ok(Self {
@@ -99,6 +108,13 @@ impl Deque {
                 Err(actual) => head = actual,
             }
         }
+    }
+
+    /// The head and the tail of the queue at one time, for a later look of the watcher (`waited`).
+    pub(super) fn ends(&self) -> u64 {
+        // Ordering: `Relaxed`: a hint, as `len`, and each take reads `head` again.
+        let (_, real) = unpack(self.head.load(Ordering::Relaxed));
+        pack(real, self.tail.load(Ordering::Relaxed))
     }
 
     /// The entries in the queue, at one time. A thief and an idle worker use it as a hint.

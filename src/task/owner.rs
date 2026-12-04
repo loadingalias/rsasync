@@ -935,6 +935,16 @@ impl Local {
         Ok(())
     }
 
+    /// The clock of the timers of this owner, if it has a timer storage.
+    #[cfg(all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn clock(&self) -> Option<NativeClock> {
+        self.timers.borrow().as_ref().map(|(_, clock)| *clock)
+    }
+
     /// Fires the due timers, at most `TIMERS_PER_TURN`. Gives `true` if more timers are due.
     fn fire_timers(&self) -> bool {
         // The turn wakes the tasks of the timers, and the storage stays borrowed in its place
