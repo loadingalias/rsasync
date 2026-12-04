@@ -13,6 +13,11 @@
 //! bursts of 100 ms, with 100 ms between two bursts: tasks that use the CPU, tasks that send
 //! 128 KiB blocks over loopback TCP to other movable tasks, or both. The echo path stays on the
 //! local workers, so a client measures what the bursts cost it.
+//!
+//! `--echo movable` serves the echo from the movable workers instead: one movable listener, and one
+//! movable task for each connection, with a buffer pool of its own. `--stall MICROS:EVERY` holds
+//! the worker of an echo task for `MICROS` microseconds before every `EVERY`-th response of the
+//! task, with no yield, so the other tasks that wait for that worker show what the hold costs them.
 
 use core::cell::RefCell;
 use core::future::poll_fn;
@@ -25,7 +30,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use rsasync::buffer::{Backing, Buffer as _, Lease, LocalPool};
+use rsasync::buffer::{Backing, Buffer as _, Lease, LocalPool, Pool};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Config, Files, Reason, SendLimits, Shot, TcpOptions};
 use rsasync::local::{ReadHalf, TcpListener, TcpStream, WriteHalf};
@@ -70,6 +75,20 @@ enum Bursts {
     Both,
 }
 
+/// The workers that serve the echo connections.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Echo {
+    Local,
+    Movable,
+}
+
+/// A hold of the worker of a movable echo task, with no yield, before every `every`-th response.
+#[derive(Clone, Copy)]
+struct Stall {
+    time: Duration,
+    every: NonZeroU32,
+}
+
 /// The settings of a server.
 pub(crate) struct Plan {
     workers: u32,
@@ -81,12 +100,15 @@ pub(crate) struct Plan {
     bursts: Bursts,
     files: Files,
     receive: Receive,
+    echo: Echo,
+    stall: Option<Stall>,
 }
 
 impl Plan {
     /// The plan of `--workers`, `--port`, and `--completions`, of `--files plain|registered` and
     /// `--receives pool|single|multi` (plain and pool when absent), and of `--movable N --bursts
-    /// none|cpu|io|both` for a server with movable workers (none when absent).
+    /// none|cpu|io|both` for a server with movable workers (none when absent), and of
+    /// `--echo local|movable` and `--stall MICROS:EVERY` (local and none when absent).
     pub(crate) fn parse(arguments: &[String]) -> Result<Self, String> {
         let given = |name: &str| arguments.iter().any(|argument| argument == name);
         let files = if given("--files") {
@@ -127,6 +149,33 @@ impl Plan {
         if bursts != Bursts::None && movable == 0 {
             return Err("--bursts: the bursts need --movable with at least one worker".to_owned());
         }
+        let echo = if given("--echo") {
+            match value::<String>(arguments, "echo")?.as_str() {
+                "local" => Echo::Local,
+                "movable" => Echo::Movable,
+                other => return Err(format!("--echo: {other:?} is not local or movable")),
+            }
+        } else {
+            Echo::Local
+        };
+        if echo == Echo::Movable && (movable == 0 || bursts != Bursts::None) {
+            return Err("--echo movable: it needs --movable with at least one worker, and no --bursts".to_owned());
+        }
+        let stall = if given("--stall") {
+            let stall = value::<String>(arguments, "stall")?;
+            let (micros, every) = stall.split_once(':').ok_or("--stall: the form is MICROS:EVERY")?;
+            let micros = micros.parse().map_err(|error| format!("--stall: {error}"))?;
+            let every = every.parse().map_err(|error| format!("--stall: {error}"))?;
+            Some(Stall {
+                time: Duration::from_micros(micros),
+                every,
+            })
+        } else {
+            None
+        };
+        if stall.is_some() && echo != Echo::Movable {
+            return Err("--stall: the stalls need --echo movable".to_owned());
+        }
         Ok(Self {
             workers: value(arguments, "workers")?,
             port: value(arguments, "port")?,
@@ -135,6 +184,8 @@ impl Plan {
             bursts,
             files,
             receive,
+            echo,
+            stall,
         })
     }
 }
@@ -187,6 +238,19 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         no_delay: Some(true),
         ..TcpOptions::default()
     };
+    if plan.echo == Echo::Movable {
+        let (addressed, listening) = mpsc::channel();
+        let acceptor = handle
+            .spawn_movable(serve_movable(address, options, plan.stall, addressed))
+            .map_err(|refused| format!("spawn: {:?}", refused.reason()))?;
+        let local = listening.recv().map_err(|_| "the listener did not start")??;
+        writeln!(output, "listening on {local}").map_err(|error| format!("output: {error}"))?;
+        drop(output);
+        return match acceptor.join_blocking() {
+            Outcome::Completed(result) => result,
+            other => Err(format!("the listener ended: {other:?}")),
+        };
+    }
     let selected = plan.receive != Receive::Pool;
     let group = runtime
         .block_on(async move {
@@ -433,6 +497,94 @@ async fn flood(address: SocketAddr, until: Instant) {
         match send.await {
             Ok((Ok(_), sent)) => lease = sent,
             _ => break,
+        }
+    }
+    if let Ok(close) = stream.close() {
+        let _closed = close.await;
+    }
+}
+
+/// Accepts each connection on a movable listener at `address`, whose address it gives first, and
+/// spawns a movable echo task for it with a pool of one buffer. A connection that gets no pool or no
+/// task closes.
+async fn serve_movable(
+    address: SocketAddr,
+    options: TcpOptions,
+    stall: Option<Stall>,
+    addressed: mpsc::Sender<Result<SocketAddr, String>>,
+) -> Result<(), String> {
+    let bound = async {
+        movable::TcpListener::bind(address, options)
+            .map_err(|refused| format!("bind: {:?}", refused.reason()))?
+            .await
+            .map_err(|_| "the bind ended".to_owned())?
+            .map_err(|error| format!("bind: {error}"))
+    };
+    let mut listener = match bound.await {
+        Ok(listener) => listener,
+        Err(error) => {
+            drop(addressed.send(Err(error.clone())));
+            return Err(error);
+        }
+    };
+    addressed
+        .send(Ok(listener.local_addr()))
+        .map_err(|_| "the server stopped")?;
+    let budget = Budget::new(NonZeroU64::new(256 << 20).ok_or("budget")?);
+    let layout = core::alloc::Layout::from_size_align(BUFFER, 64).map_err(|error| error.to_string())?;
+    let mut accepted = 0_u32;
+    loop {
+        let accept = listener.accept().map_err(|error| format!("accept: {error:?}"))?;
+        let (stream, _peer) = accept
+            .await
+            .map_err(|error| format!("accept: {error:?}"))?
+            .map_err(|error| format!("accept: {error}"))?;
+        let Ok(pool) = Pool::new(&budget, NonZeroU32::MIN, layout) else {
+            continue;
+        };
+        // The offset spreads the stalls of the connections over their responses.
+        drop(task::spawn_movable(echo_movable(stream, pool, stall, accepted)));
+        accepted = accepted.wrapping_add(1);
+    }
+}
+
+/// Sends back each byte that `stream` receives, until the end of its stream, with each buffer from
+/// `pool`. Before every `every`-th response of `stall`, from `offset`, it holds its worker.
+async fn echo_movable(mut stream: movable::TcpStream, mut pool: Pool, stall: Option<Stall>, offset: u32) {
+    let mut responses = offset;
+    loop {
+        // The send of the last response gave its buffer back. A slow give-back gets one allocation.
+        let buffer = pool
+            .acquire()
+            .unwrap_or_else(|_| Backing::from(Vec::with_capacity(BUFFER)));
+        let Ok(receive) = stream.recv(buffer) else { break };
+        let Ok((Ok(count), buffer)) = receive.await else { break };
+        if count == 0 {
+            break;
+        }
+        if let Some(stall) = stall {
+            responses = responses.wrapping_add(1);
+            if responses % stall.every == 0 {
+                let end = Instant::now() + stall.time;
+                while Instant::now() < end {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+        // The drop of the lease at the end of this response gives its buffer back to the pool.
+        let lease = Lease::from(buffer);
+        let mut sent = 0;
+        while sent < lease.initialized() {
+            let Some(rest) = lease.view(sent..) else { break };
+            let Ok(send) = stream.send(rest) else { break };
+            let Ok((Ok(count), _)) = send.await else { break };
+            if count == 0 {
+                break;
+            }
+            sent += count;
+        }
+        if sent < lease.initialized() {
+            break;
         }
     }
     if let Ok(close) = stream.close() {

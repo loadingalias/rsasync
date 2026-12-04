@@ -22,6 +22,10 @@
 # it: one tree moved 3.4% between four layouts of its link (R418). A third field `plain` keeps the
 # link as it is, and `aligned` puts each function at 64 bytes, for a study of the layout.
 # `probe/compare-guard.py` gives the numbers.
+#
+# `GUARD_ECHO=movable` serves the echo from movable workers: the workers of each cell are movable
+# workers, and no local worker runs. With it, `GUARD_STALL=<micros>:<every>` holds the worker of
+# each echo task for that time before every `every`-th response (R425).
 set -euo pipefail
 
 target=aws-linux-arm64-ubuntu2604
@@ -78,7 +82,9 @@ done | tee "$evidence/binaries.txt"
 echo "built after $(( $(date +%s) - started )) s"
 
 serve() { # binary, workers
-    on "ulimit -n 65536; nohup taskset -c 0-3 ~/bin/$1 server --workers $2 --port 7000 --completions 64 --receives multi > /tmp/server.log 2>&1 & echo \$! > /tmp/server.pid
+    local workers="--workers $2 --receives multi"
+    [ "${GUARD_ECHO:-local}" = movable ] && workers="--workers 0 --movable $2 --echo movable${GUARD_STALL:+ --stall $GUARD_STALL}"
+    on "ulimit -n 65536; nohup taskset -c 0-3 ~/bin/$1 server $workers --port 7000 --completions 64 > /tmp/server.log 2>&1 & echo \$! > /tmp/server.pid
         for i in \$(seq 1 100); do grep -q listening /tmp/server.log && break; sleep 0.1; done
         grep -q listening /tmp/server.log"
 }
