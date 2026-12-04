@@ -136,7 +136,12 @@ mod uring;
 pub use rstypes::{buffer, capacity, time};
 
 // The datagram types of the UDP operations of the driver, and datagram I/O on any socket with no
-// driver, so that their users add no dependency on `rssocket`.
-#[cfg(feature = "driver")]
+// driver, so that their users add no dependency on `rssocket`. They have the targets of the driver,
+// which are the targets of `rssocket::udp`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "driver"
+))]
 #[doc(inline)]
 pub use rssocket::udp;
