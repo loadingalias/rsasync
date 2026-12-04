@@ -208,7 +208,7 @@ version = "0.1.0-alpha.2"
 dependencies = [
  "loom",
  "rscrypto",
- "rsnetwork-udp",
+ "rssocket",
  "rstypes",
 ]
 
@@ -219,7 +219,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e104be3abddebfbeb6b789e869de2cfa8c9129ded62b076f3b9bfc7f0e8314bd"
 
 [[package]]
-name = "rsnetwork-udp"
+name = "rssocket"
 version = "0.1.0-alpha.2"
 dependencies = [
  "tokio",

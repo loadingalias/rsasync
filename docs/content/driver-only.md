@@ -98,7 +98,7 @@ output with this text.
 On Linux, `cargo tree -p driver_only -e features` shows `rsasync feature "driver"` and
 `rsasync feature "std"`, and no `local` feature. On Linux, macOS, and
 Windows, `cargo tree -p rsasync --no-default-features --features driver -e normal` shows only `rstypes` and
-`rsnetwork-udp`.
+`rssocket`.
 A build of the whole workspace unifies the features of its packages, so the build with no scheduler
 is the build of the package alone: `cargo build -p driver_only` or `cargo run -p driver_only`.
 `cargo xtask check` lints that build alone, for the host or for its `--target`.

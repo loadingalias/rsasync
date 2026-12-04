@@ -12,8 +12,8 @@ use std::io;
 
 use super::{Operation, rewrap, submit_any};
 use crate::buffer::Backing;
-use crate::datagram::Received;
 use crate::driver::{self, Closed, Datagram, Datagrams, Direction, PlainFd, Refused, UdpOptions};
+use crate::udp::Received;
 
 /// A UDP socket that moves with its task.
 ///

@@ -11,7 +11,7 @@ use super::sys::{
     IPV6_RECVTCLASS, IPV6_V6ONLY, IoVec, MSG_DONTWAIT, MSG_TRUNC, MsgHdr,
 };
 use crate::addr::{AF_INET, AF_INET6, SockAddrInet, SockAddrStorage};
-use crate::datagram::{Received, Refused, Transmit};
+use crate::udp::{Received, Refused, Transmit};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -275,7 +275,7 @@ pub(crate) fn set(socket: BorrowedFd<'_>, level: c_int, name: c_int, value: c_in
     Ok(())
 }
 
-/// A length of at most [`BATCH`](crate::BATCH) or a small structure, as a `c_uint`.
+/// A length of at most [`BATCH`](crate::udp::BATCH) or a small structure, as a `c_uint`.
 fn c_uint_len(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }

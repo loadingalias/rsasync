@@ -6,7 +6,7 @@ use core::ffi::c_int;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZeroU32;
 
-use crate::datagram::{Ecn, Metadata, ScopedIp, Transmit};
+use crate::udp::{Ecn, Metadata, ScopedIp, Transmit};
 
 use super::sys::{CMSG_HEADER, IP_PKTINFO, IP_TOS, IPPROTO_IP, IPPROTO_IPV6, IPV6_PKTINFO, IPV6_TCLASS};
 #[cfg(target_os = "linux")]

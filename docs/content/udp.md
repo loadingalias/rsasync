@@ -25,7 +25,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 `UdpSocket::split` gives the read half and the write half, so that a receive and a send can run at
 one time. Each direction runs one operation at a time, as on a TCP stream.
 
-`rsasync::datagram` is the `rsnetwork-udp` crate, whose types the UDP operations use: `Ecn`,
+`rsasync::udp` is the `udp` module of `rssocket`, whose types the UDP operations use: `Ecn`,
 `Received`, `Metadata`, `ScopedIp`, and `Refused`. `Received` gives `len`, the peer address
 `source`, `truncated`, and `metadata` with the ECN codepoint, the local destination address, and
 the segment size of a coalesced receive. The local destination address of a link-local datagram
@@ -37,7 +37,7 @@ A datagram with its ECN codepoint, from one socket to another, with the `run` he
 <!-- The same text as the doctest of `rsasync::driver::UdpSocket`. Edit both. -->
 ```rust
 use rsasync::buffer::{Backing, Buffer as _, Lease};
-use rsasync::datagram::Ecn;
+use rsasync::udp::Ecn;
 use rsasync::driver::{Config, Datagram, Driver, UdpOptions};
 
 let mut driver = Driver::new(Config::new())?;

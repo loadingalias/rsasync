@@ -18,7 +18,7 @@ use core::num::NonZeroUsize;
 use core::ptr;
 use std::os::fd::RawFd;
 
-use rsnetwork_udp::sys::{IoVec, MSG_DONTWAIT, MsgHdr, SOCK_STREAM, SOL_SOCKET, getsockopt, sendmsg, setsockopt};
+use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr, SOCK_STREAM, SOL_SOCKET, getsockopt, sendmsg, setsockopt};
 
 use super::{counted, errno, pointer};
 use crate::uring::Sqe;

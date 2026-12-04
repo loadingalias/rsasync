@@ -12,7 +12,7 @@ mod each {
     use std::io;
     use std::os::fd::BorrowedFd;
 
-    use crate::{BATCH, Received, Transmit, recv, send};
+    use crate::udp::{BATCH, Received, Transmit, recv, send};
 
     /// Sends up to [`BATCH`] datagrams in turn, each with its own metadata, with no wait: one
     /// `sendmsg` for each datagram. Gives the number of `transmits` that the kernel sent, from the
@@ -21,7 +21,7 @@ mod each {
     ///
     /// # Errors
     ///
-    /// As for [`send`](crate::send), when the kernel sent none of them.
+    /// As for [`send`](crate::udp::send), when the kernel sent none of them.
     pub fn send_batch(socket: BorrowedFd<'_>, transmits: &[Transmit<'_>]) -> io::Result<usize> {
         let transmits = &transmits[..transmits.len().min(BATCH)];
         for (sent, transmit) in transmits.iter().enumerate() {
@@ -65,8 +65,9 @@ mod private {
     use std::os::fd::{AsRawFd as _, BorrowedFd};
 
     use crate::sys::{self, EINTR, IoVec, MSG_DONTWAIT, MSG_TRUNC, MsgHdr, MsgHdrX};
+    use crate::udp::{BATCH, Received, Refused, Transmit};
     use crate::unix::io::{c_uint_len, header, name, region};
-    use crate::{BATCH, Control, Received, Refused, SockAddrInet, Transmit};
+    use crate::{Control, SockAddrInet};
 
     /// Sends up to [`BATCH`] datagrams in one call (`sendmsg_x`), each with its own metadata, with
     /// no wait. Gives the number of `transmits` that the kernel sent, from the first. The kernel
@@ -74,7 +75,7 @@ mod private {
     ///
     /// # Errors
     ///
-    /// As for [`send`](crate::send), when the kernel sent none of them.
+    /// As for [`send`](crate::udp::send), when the kernel sent none of them.
     #[expect(unsafe_code, reason = "the message headers name memory that lives during the call")]
     pub fn send_batch(socket: BorrowedFd<'_>, transmits: &[Transmit<'_>]) -> io::Result<usize> {
         // The batch has no segment size either: it ends before the first transmit with one.

@@ -124,7 +124,7 @@ selection is not a pass.
 
 With no `-p` or `--package` argument, the command selects only `rstypes` and `rsasync`, the two
 crates with a `sync` module. `--cfg loom` applies to each crate of the build, and another crate can
-give it a different meaning. For example, tokio, a dev-dependency of `rsnetwork-udp`, does not
+give it a different meaning. For example, tokio, a dev-dependency of `rssocket`, does not
 compile with it.
 
 The command removes `LOOM_MAX_DURATION`, `LOOM_MAX_PERMUTATIONS`, and `LOOM_CHECKPOINT_FILE` from

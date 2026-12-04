@@ -91,7 +91,7 @@ use std::os::windows::io::{
 };
 use std::sync::OnceLock;
 
-use rsnetwork_udp::{AF_INET, AF_INET6, SaFamily, SockAddrStorage};
+use rssocket::{AF_INET, AF_INET6, SaFamily, SockAddrStorage};
 use sys::{Overlapped, OverlappedEntry};
 
 use crate::blocking::Waiter;
@@ -960,7 +960,7 @@ impl Port {
             self.post(index, -super::tcp::ENOBUFS, 0);
             return;
         };
-        let message = pointer::<rsnetwork_udp::sys::WsaMsg>(sqe.addr);
+        let message = pointer::<rssocket::sys::WsaMsg>(sqe.addr);
         let returned = if sqe.opcode == ring::IORING_OP_RECVMSG {
             // SAFETY: the driver keeps the message and its storage until the completion, and the
             // buffer is free in the ring until the port takes it, with `len` bytes.
@@ -980,7 +980,7 @@ impl Port {
             Returned::Failed(sys::WSAEMSGSIZE) if sqe.opcode == ring::IORING_OP_RECVMSG => {
                 // SAFETY: as above.
                 unsafe {
-                    (*message).flags |= rsnetwork_udp::sys::MSG_TRUNC;
+                    (*message).flags |= rssocket::sys::MSG_TRUNC;
                     Some((*(*message).buffers).len)
                 }
             }
@@ -1020,7 +1020,7 @@ impl Port {
             && !selects(&slot.sqe)
         {
             // SAFETY: the driver keeps the message until the completion of the receive.
-            unsafe { (*pointer::<rsnetwork_udp::sys::WsaMsg>(slot.sqe.addr)).flags |= rsnetwork_udp::sys::MSG_TRUNC };
+            unsafe { (*pointer::<rssocket::sys::WsaMsg>(slot.sqe.addr)).flags |= rssocket::sys::MSG_TRUNC };
         }
     }
 
@@ -1474,7 +1474,7 @@ unsafe fn peek(fd: i32, overlapped: *mut Overlapped) -> Returned {
         len: 0,
         buf: ptr::null_mut(),
     };
-    let (mut received, mut flags) = (0, rsnetwork_udp::sys::MSG_PEEK);
+    let (mut received, mut flags) = (0, rssocket::sys::MSG_PEEK);
     // SAFETY: the caller's contract, and the call copies the `WSABUF` before it returns.
     let result = unsafe {
         sys::WSARecv(
@@ -1498,9 +1498,8 @@ unsafe fn peek(fd: i32, overlapped: *mut Overlapped) -> Returned {
 /// The message, its region, and its storage stay valid until the terminal event of the call, and
 /// `overlapped` stays in place until then.
 #[expect(unsafe_code, reason = "the caller keeps the message and the OVERLAPPED")]
-unsafe fn receive_message(fd: i32, message: *mut rsnetwork_udp::sys::WsaMsg, overlapped: *mut Overlapped) -> Returned {
-    let Some(receive) =
-        extension::<rsnetwork_udp::sys::WsaRecvMsg>(socket(fd), &RECV_MSG, rsnetwork_udp::sys::WSAID_WSARECVMSG)
+unsafe fn receive_message(fd: i32, message: *mut rssocket::sys::WsaMsg, overlapped: *mut Overlapped) -> Returned {
+    let Some(receive) = extension::<rssocket::sys::WsaRecvMsg>(socket(fd), &RECV_MSG, rssocket::sys::WSAID_WSARECVMSG)
     else {
         return Returned::Failed(sys::WSAEINVAL);
     };
@@ -1525,11 +1524,11 @@ unsafe fn receive_message(fd: i32, message: *mut rsnetwork_udp::sys::WsaMsg, ove
 /// The message, its region, and its storage stay valid until the terminal event of the call, and
 /// `overlapped` stays in place until then.
 #[expect(unsafe_code, reason = "the caller keeps the message and the OVERLAPPED")]
-unsafe fn send_message(fd: i32, message: *const rsnetwork_udp::sys::WsaMsg, overlapped: *mut Overlapped) -> Returned {
+unsafe fn send_message(fd: i32, message: *const rssocket::sys::WsaMsg, overlapped: *mut Overlapped) -> Returned {
     let mut sent = 0;
     // SAFETY: the caller's contract.
     let result = unsafe {
-        rsnetwork_udp::sys::WSASendMsg(
+        rssocket::sys::WSASendMsg(
             socket(fd),
             message,
             0,
@@ -1731,7 +1730,7 @@ fn u32_len(len: usize) -> u32 {
 /// The pointers of `AcceptEx` and `ConnectEx`, the same for each socket of the base provider.
 static ACCEPT_EX: OnceLock<sys::AcceptEx> = OnceLock::new();
 static CONNECT_EX: OnceLock<sys::ConnectEx> = OnceLock::new();
-static RECV_MSG: OnceLock<rsnetwork_udp::sys::WsaRecvMsg> = OnceLock::new();
+static RECV_MSG: OnceLock<rssocket::sys::WsaRecvMsg> = OnceLock::new();
 
 /// The extension function `id`, which `ws2_32.dll` gives only as a pointer, through `socket`. The
 /// first call keeps it in `cell`.

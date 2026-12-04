@@ -1,10 +1,11 @@
 # Datagram I/O on any socket
 
-`rsnetwork-udp` sends and receives UDP datagrams on a socket that you own, with no wait, and with
+`rssocket::udp` sends and receives UDP datagrams on a socket that you own, with no wait, and with
 no scheduler, driver, or runtime. It works on a socket of Tokio, of another runtime, or of your own
-event loop. Each call is one system call. It is the datagram layer that the rsasync runtime and
-the networking family share, and it takes the place of quinn-udp. With its `driver` feature, which is on by
-default, rsasync gives this crate as `rsasync::datagram`, so a user of rsasync adds no dependency. The io_uring driver of rsasync gives
+event loop. Each call is one system call. The `rssocket` crate holds the kernel calls on a socket
+that you own, which the rsasync runtime and the networking family share. Its `udp` module takes the
+place of quinn-udp. With its `driver` feature, which is on by default, rsasync gives this module as
+`rsasync::udp`, so a user of rsasync adds no dependency. The io_uring driver of rsasync gives
 the same datagrams, metadata, and control messages as operations: see [UDP on the driver](udp.md).
 
 The crate is in development, and the calls on this page are not in a published release yet. It
@@ -89,7 +90,7 @@ example runs on Linux and macOS:
 use std::net::UdpSocket;
 use std::os::fd::AsFd;
 
-use rsnetwork_udp::{Transmit, configure, recv, send};
+use rssocket::udp::{Transmit, configure, recv, send};
 
 let server = UdpSocket::bind("[::]:0")?;
 let port = server.local_addr()?.port();
@@ -142,7 +143,7 @@ datagrams in one batch, and receives them with their ECN codepoint. It runs on L
 use std::io;
 use std::os::fd::AsFd;
 
-use rsnetwork_udp::{Ecn, Transmit, configure, recv, send_batch};
+use rssocket::udp::{Ecn, Transmit, configure, recv, send_batch};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
@@ -190,10 +191,10 @@ runtime.block_on(async {
 ```
 
 On Windows, import `std::os::windows::io::AsSocket` and call `as_socket()` in place of `as_fd()`.
-The example is also the example of the crate documentation, which `cargo xtask test` runs.
+The example is also the example of the `rssocket::udp` documentation, which `cargo xtask test` runs.
 
-The crate depends on no other crate: `cargo tree -p rsnetwork-udp -e normal,build` shows only
-`rsnetwork-udp`. Tokio is only a development dependency of its tests, so a plain `cargo tree` in
+The crate depends on no other crate: `cargo tree -p rssocket -e normal,build` shows only
+`rssocket`. Tokio is only a development dependency of its tests, so a plain `cargo tree` in
 this repository also lists it.
 
 ## macOS
@@ -216,7 +217,7 @@ received length. The table gives the mean time inside each operation per datagra
 | Send | 4,026 ns | 3,532 ns |
 | Receive | 1,888 ns | 1,315 ns |
 
-The benchmark is `rsnetwork-udp/benches/macos_batch.rs`.
+The benchmark is `rssocket/benches/macos_batch.rs`.
 
 With the feature, these limits also apply:
 
@@ -279,7 +280,7 @@ fallback.
 
 ## Declarations for other backends
 
-`rsnetwork_udp::sys` declares the message headers (`MsgHdr` and `IoVec`, with `MmsgHdr` on Linux,
+`rssocket::sys` declares the message headers (`MsgHdr` and `IoVec`, with `MmsgHdr` on Linux,
 and `MsgHdrX` on macOS with the `macos-private-batch` feature, or `WsaMsg` and `WsaBuf` on
 Windows), the packet information, and the
 constants of the calls and of the control messages, each with the values and the layout of the
@@ -287,10 +288,10 @@ target system. With the `std` feature, it also declares the socket calls that th
 family and its runtimes share: `setsockopt`, `getsockopt`, and `getsockname`; on Linux and macOS
 `socket`, `bind`, `listen`, `sendmsg`, and `recvmsg`, with the TCP socket options, and on Linux also
 `sendmmsg` and `recvmmsg`; and on Windows `bind`, `getpeername`, `WSAIoctl`, `WSASendMsg`, and
-`WSAPROTOCOL_INFOW`. The drivers of rsasync make their sockets with them. `Control` is the one
+`WSAPROTOCOL_INFOW`. The drivers of rsasync make their sockets with them. `rssocket::Control` is the one
 encoding of the control messages: `Control::encode` writes those of a `Transmit`, and
-`Control::decode` reads those of a received datagram. `SockAddrInet` is the 28 bytes of the peer
-address of a datagram message (`SOCKADDR_INET` on Windows), and `Received::from_message` reads a
+`Control::decode` reads those of a received datagram. `rssocket::SockAddrInet` is the 28 bytes of the peer
+address of a datagram message (`SOCKADDR_INET` on Windows), and `udp::Received::from_message` reads a
 received message from it. They need only `core`, except `Received`, so a completion backend, such
 as the io_uring driver of rsasync, builds its messages with them. The calls need the `std` feature,
 which is on by default.
@@ -316,3 +317,15 @@ which is on by default.
 - A path that loses offloaded datagrams, or that coalesces with no segment size, cannot be made
   on a test host. The `Probe` checks its verdict for each fault with built receives, and over
   loopback it checks a healthy path. The faults on a real path have no run evidence.
+
+## Migrate from rsnetwork-udp
+
+Before 2026-12-03, the crate had the name `rsnetwork-udp`, and its datagram calls and types were at
+its root. The calls and their behavior did not change. Change each path:
+
+| Before | Now |
+| --- | --- |
+| `rsnetwork-udp` in `Cargo.toml` | `rssocket` |
+| `rsnetwork_udp::send`, and each other datagram call and type | `rssocket::udp::send` |
+| `rsnetwork_udp::sys`, `rsnetwork_udp::Control`, and the socket addresses | `rssocket::sys`, `rssocket::Control`, and `rssocket::SockAddrStorage` |
+| `rsasync::datagram` | `rsasync::udp` |

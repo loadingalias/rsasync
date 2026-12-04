@@ -33,7 +33,7 @@ use std::vec::Vec;
 
 use core::net::IpAddr;
 
-use rsnetwork_udp::{Ecn, Received};
+use rssocket::udp::{Ecn, Received};
 
 use super::suite::{self, Backend};
 use super::{
@@ -2324,7 +2324,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
     backend: Backend,
 ) {
     let mut driver = suite::driver(Config::new(), backend);
-    let no_segmentation = |error: std::io::Error| rsnetwork_udp::Refused::of(&error);
+    let no_segmentation = |error: std::io::Error| rssocket::udp::Refused::of(&error);
     for address in ["127.0.0.1:0", "[::1]:0"] {
         let gro = UdpOptions {
             gro: true,
@@ -2347,7 +2347,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
         let (sent, _) = drive(&mut driver, send).unwrap();
         assert_eq!(
             sent.map_err(no_segmentation).unwrap_err(),
-            Some(rsnetwork_udp::Refused::NoSegmentation)
+            Some(rssocket::udp::Refused::NoSegmentation)
         );
 
         let mut batch = Datagrams::with_capacity(3);
@@ -2362,7 +2362,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
         let (sent, rest) = drive(&mut driver, send).unwrap();
         assert_eq!(
             sent.map_err(no_segmentation).unwrap_err(),
-            Some(rsnetwork_udp::Refused::NoSegmentation)
+            Some(rssocket::udp::Refused::NoSegmentation)
         );
         assert_eq!(rest.len(), 2);
 
@@ -2405,13 +2405,13 @@ fn a_batch_that_fails_at_its_first_segmented_datagram_gives_no_segmentation() {
     driver
         .control()
         .unwrap()
-        .fail(send.id(), &io::Error::from_raw_os_error(rsnetwork_udp::sys::EIO))
+        .fail(send.id(), &io::Error::from_raw_os_error(rssocket::sys::EIO))
         .unwrap();
     let (sent, rest) = drive(&mut driver, send).unwrap();
     let refused = sent.unwrap_err();
     assert_eq!(
-        rsnetwork_udp::Refused::of(&refused),
-        Some(rsnetwork_udp::Refused::NoSegmentation),
+        rssocket::udp::Refused::of(&refused),
+        Some(rssocket::udp::Refused::NoSegmentation),
         "{refused}"
     );
     assert_eq!(rest.len(), 2);
@@ -2456,7 +2456,7 @@ pub(in crate::driver) fn a_link_local_destination_keeps_the_index_of_its_interfa
     let mut server = udp(&mut driver, "[::]:0", METADATA);
     let mut client = udp(&mut driver, "[::1]:0", UdpOptions::default());
     // `fe80::1` on the loopback interface: `lo0` of macOS has it, and Linux and Windows need it
-    // added (`rsnetwork-udp/src/tests.rs`, `loopback_link_local`).
+    // added (`rssocket/src/udp/tests.rs`, `loopback_link_local`).
     let name = if cfg!(target_os = "macos") {
         "fe80::1%lo0"
     } else if cfg!(target_os = "linux") {
@@ -3130,9 +3130,9 @@ fn wait_datagrams(driver: &mut Driver, socket: &mut UdpSocket, count: core::ffi:
         let (mut waiting, mut len): (core::ffi::c_int, u32) = (0, 4);
         // SAFETY: `waiting` is an `int` that lives during the call, and `len` is its size.
         let result = unsafe {
-            rsnetwork_udp::sys::getsockopt(
+            rssocket::sys::getsockopt(
                 fd,
-                rsnetwork_udp::sys::SOL_SOCKET,
+                rssocket::sys::SOL_SOCKET,
                 SO_NUMRCVPKT,
                 (&raw mut waiting).cast(),
                 &raw mut len,

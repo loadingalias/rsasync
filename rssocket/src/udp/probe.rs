@@ -5,7 +5,7 @@ use core::num::{NonZeroU8, NonZeroU16};
 use std::vec;
 use std::vec::Vec;
 
-use crate::datagram::{Received, Transmit};
+use super::{Received, Transmit};
 
 /// A probe of the segmentation offload of one socket path: a send with a segment size (GSO, USO)
 /// and a receive that can coalesce (GRO, URO).

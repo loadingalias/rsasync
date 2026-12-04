@@ -42,7 +42,7 @@ use core::task::{Context, Poll, ready};
 use std::io;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 
-use rsnetwork_udp::{SockAddrStorage, sys};
+use rssocket::{SockAddrStorage, sys};
 
 use super::tcp::{self, Accepted, Directions, Regions, SendLimits, TcpOptions};
 use super::udp::{Datagram, Datagrams};

@@ -13,7 +13,7 @@ use super::sys::{
     CMSG_HEADER, IP_ECN, IP_PKTINFO, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, IPV6_ECN, IPV6_PKTINFO, UDP_COALESCED_INFO,
     UDP_SEND_MSG_SIZE,
 };
-use crate::datagram::{Ecn, Metadata, ScopedIp, Transmit};
+use crate::udp::{Ecn, Metadata, ScopedIp, Transmit};
 
 /// Storage for the control messages of one datagram, with the alignment of a `WSACMSGHDR`. It has
 /// room for each control message of this crate.
@@ -42,7 +42,7 @@ impl Control {
     /// source address. Gives their length, for the control buffer. An IPv4 destination, also an
     /// IPv4-mapped one, takes the IPv4 ECN message, and an IPv6 destination the IPv6 one. With no
     /// destination, the ECN codepoint goes in both messages, which the stack refuses
-    /// (`WSAEINVAL`): [`send`](crate::send) gives the peer of a connected socket as the
+    /// (`WSAEINVAL`): [`send`](crate::udp::send) gives the peer of a connected socket as the
     /// destination. The source address takes the message of its own family, and the zone of an
     /// IPv6 source is its interface.
     pub fn encode(&mut self, transmit: &Transmit<'_>) -> usize {

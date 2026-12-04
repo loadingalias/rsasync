@@ -21,7 +21,7 @@ use core::ffi::{c_long, c_uint};
 #[cfg(target_os = "macos")]
 use core::mem::{offset_of, size_of};
 
-use rsnetwork_udp::sys::IoVec;
+use rssocket::sys::IoVec;
 
 #[expect(unsafe_code, reason = "the C library of each target gives these functions")]
 unsafe extern "C" {

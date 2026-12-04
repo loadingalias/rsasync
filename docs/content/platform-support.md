@@ -2,8 +2,9 @@
 
 rsasync is in development, and its alpha releases are on crates.io. This page gives the Linux C
 libraries that rsasync supports, the hosts of the io_uring driver, the macOS, iOS, and Windows
-parts of the driver and of `rsnetwork-udp`, the WebAssembly targets of its portable subset, and
-the evidence that its tests give today.
+parts of the driver and of `rssocket`, the WebAssembly targets of its portable subset, and
+the evidence that its tests give today. Before 2026-12-03, the crate `rssocket` had the name
+`rsnetwork-udp`. The runs before that date ran it under that name.
 
 ## Linux C libraries
 
@@ -15,7 +16,7 @@ Linux support includes two C libraries, glibc and musl, on x86_64 and aarch64:
 | musl | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` |
 
 The pinned toolchain in `rust-toolchain.toml` includes the two musl targets. The datagram calls of
-`rsnetwork-udp` support the same four targets: see [Datagram I/O on any socket](datagram-io.md).
+`rssocket` support the same four targets: see [Datagram I/O on any socket](datagram-io.md).
 
 ## The io_uring driver on Linux
 
@@ -86,13 +87,13 @@ that the driver installs no `SIGCHLD` handler and never reaps a child that the t
 The receive into an owned buffer and the send from a lease keep the addresses of their buffers and
 allocate nothing for each operation. The tests also check the
 [blocking service](blocking-service.md): its bound of jobs, its refusals, its teardown, and the
-charges of its threads. Only the driver, the blocking service, the local tasks, and `rsnetwork-udp`
+charges of its threads. Only the driver, the blocking service, the local tasks, and `rssocket`
 make system calls: the io_uring ring and its waits in the kernel, its two event descriptors, the
 socket, option, and bind calls of a socket, the listen call of a TCP socket, the `statx` call of a
 direct-I/O open, the threads that the blocking service starts through `std` and their length changes
 of a file and spawns of a child, the process descriptor, `waitid`, and `kill` calls of a child, the
 park and unpark of the thread of a local owner through `std`, and the datagram calls of
-`rsnetwork-udp`. Thus a pass shows that the build links and runs on musl, and that these calls work
+`rssocket`. Thus a pass shows that the build links and runs on musl, and that these calls work
 through the system calls of musl.
 
 Each stage exit also runs the tests on x86_64 and aarch64 Linux hosts with both C libraries, as
@@ -193,7 +194,7 @@ The driver runs TCP, UDP, IPC streams, [pipes](pipes.md), [child processes](proc
 [signal streams](signals.md), and files on macOS on aarch64 (`aarch64-apple-darwin`), on
 [kqueue](kqueue.md), in driver-only use and from the tasks of the [runtime](runtime.md), whose
 local and movable workers run there too. The files run on your blocking service, with the macOS
-calls of [Files](kqueue.md#files). The datagram calls of `rsnetwork-udp` also support macOS on aarch64:
+calls of [Files](kqueue.md#files). The datagram calls of `rssocket` also support macOS on aarch64:
 see [Datagram I/O on any socket](datagram-io.md). CI does not run on macOS.
 
 On 2026-11-17, these runs passed on an aarch64 Mac (MacBookPro18,3, Apple M1 Pro) with macOS 27.2.1
@@ -201,11 +202,11 @@ On 2026-11-17, these runs passed on an aarch64 Mac (MacBookPro18,3, Apple M1 Pro
 
 - At revision `b5f0d71`, `cargo xtask test -j 2` ran the 197 tests of the whole workspace, and
   `cargo test --locked --doc --workspace` ran the 25, 1, and 9 doctests. The tests include the TCP,
-  UDP, and ownership cases of the driver suites on kqueue, and the tests of `rsnetwork-udp` through
+  UDP, and ownership cases of the driver suites on kqueue, and the tests of `rssocket` through
   Tokio sockets.
 - In the same tree, a C build of the macOS 27.2 SDK headers showed that the 57 checked values and
   layouts and the 18 checked signatures of the new macOS declarations of the driver and
-  `rsnetwork-udp` match them.
+  `rssocket` match them.
 - At revision `9a90403`, `cargo xtask test -j 2` ran the 208 tests of the whole workspace, and
   `cargo test --locked --doc --workspace` ran the 27, 1, and 9 doctests. The tests include the file
   cases of the driver suites on kqueue, on APFS: reads, writes, direct I/O, length, preallocation,
@@ -239,11 +240,11 @@ On 2026-11-29, on the same Mac with the same macOS build, the runtime ran on kqu
   layouts and the 2 checked signatures of the new macOS declarations of the runtime and its tests
   match them.
 
-On the same Mac, the tests of `rsnetwork-udp` pass with each of these commands:
+On the same Mac, the tests of `rssocket` pass with each of these commands:
 
 ```sh
-cargo xtask test -p rsnetwork-udp
-cargo xtask test -p rsnetwork-udp --features macos-private-batch
+cargo xtask test -p rssocket
+cargo xtask test -p rssocket --features macos-private-batch
 ```
 
 ## iOS
@@ -274,12 +275,12 @@ The Windows driver has no API for pipes, processes, or signals yet. CI checks th
 
 On 2026-11-15, these runs passed on an AWS EC2 c8i.2xlarge instance with
 Windows Server 2025, OS build 10.0.26100.33822. The tests use Tokio sockets. Revision `285cc44` has
-the same `rsnetwork-udp` files and the same datagram page as the two trees that ran:
+the same `rssocket` files and the same datagram page as the two trees that ran:
 
 - Run `20261115T062154Z-19708`: `cargo xtask test` ran the 153 tests of the whole workspace and
   the doctests. In the same run, an MSVC build of the Windows SDK 10.0.28000.0 headers showed that
-  the 40 checked `ws2_32` declarations of `rsnetwork-udp` match them.
-- Run `20261115T063750Z-50670`: `cargo xtask test -p rsnetwork-udp` ran the 13 tests of the
+  the 40 checked `ws2_32` declarations of `rssocket` match them.
+- Run `20261115T063750Z-50670`: `cargo xtask test -p rssocket` ran the 13 tests of the
   crate.
 
 On the same instance type and OS build, run `20261115T092057Z-52931` of revision `ac235f2` ran
@@ -315,7 +316,7 @@ The `Standard_D8ps_v6` host ran Windows 11 Enterprise build `10.0.26300.9974` fr
 `MicrosoftWindowsDesktop:windows11preview-arm64:win11-26h2-ent:26300.9974.261109`.
 At revision `d85222f`, 319 tests and 43 doctests passed. Nextest skipped four tests.
 
-The run passed 54 IOCP cases, 15 IoRing file cases, and all 14 tests of `rsnetwork-udp`.
+The run passed 54 IOCP cases, 15 IoRing file cases, and all 14 tests of `rssocket`.
 The backend selection test also checked the route for each file call. The system reported
 IoRing version 4 as its maximum. The driver used version 3.
 

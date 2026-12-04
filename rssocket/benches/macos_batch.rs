@@ -3,8 +3,8 @@
 //! feature selects. Run it on a quiet host, once for each build:
 //!
 //! ```text
-//! cargo bench --locked -p rsnetwork-udp --bench macos_batch
-//! cargo bench --locked -p rsnetwork-udp --bench macos_batch --features macos-private-batch
+//! cargo bench --locked -p rssocket --bench macos_batch
+//! cargo bench --locked -p rssocket --bench macos_batch --features macos-private-batch
 //! ```
 //!
 //! Each run sends 50,000 rounds of 32 datagrams of 1200 bytes between two IPv4 loopback sockets,
@@ -20,7 +20,7 @@ fn main() -> std::io::Result<()> {
     use std::os::fd::AsFd as _;
     use std::time::Instant;
 
-    use rsnetwork_udp::{BATCH, Received, Transmit, recv_batch, send_batch};
+    use rssocket::udp::{BATCH, Received, Transmit, recv_batch, send_batch};
 
     const ROUNDS: usize = 50_000;
     const SIZE: usize = 1200;

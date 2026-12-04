@@ -20,8 +20,9 @@ use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
 #[cfg(unix)]
-use rsnetwork_udp::sys::{self, IoVec, IoVec as Region, MsgHdr};
-use rsnetwork_udp::{AF_INET6, Received, SaFamily, SockAddrStorage};
+use rssocket::sys::{self, IoVec, IoVec as Region, MsgHdr};
+use rssocket::udp::Received;
+use rssocket::{AF_INET6, SaFamily, SockAddrStorage};
 
 #[cfg(target_os = "windows")]
 use super::iocp::sys::{self, WsaBuf as Region};
@@ -3764,11 +3765,7 @@ impl Driver {
                         // On Windows, the port takes the receives after the first of a chain with
                         // no wait.
                         #[cfg(unix)]
-                        let flags = if index == 0 {
-                            0
-                        } else {
-                            rsnetwork_udp::sys::MSG_DONTWAIT
-                        };
+                        let flags = if index == 0 { 0 } else { rssocket::sys::MSG_DONTWAIT };
                         #[cfg(target_os = "windows")]
                         let flags = 0;
                         arrivals.message(index, slot_len).map_or_else(Sqe::nop, |message| {

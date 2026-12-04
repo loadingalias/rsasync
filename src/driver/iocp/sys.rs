@@ -25,12 +25,12 @@
 //! `minwinbase.h` (`SECURITY_ATTRIBUTES`). `kernel32.dll`, `ws2_32.dll`, `advapi32.dll`, and
 //! `cfgmgr32.dll` give the functions; `AcceptEx` and `ConnectEx` come only as
 //! pointers from `WSAIoctl`. The datagram declarations and the shared socket calls are in
-//! `rsnetwork_udp::sys`.
+//! `rssocket::sys`.
 
 use core::ffi::{c_char, c_int, c_void};
 use core::mem::{offset_of, size_of};
 
-pub(crate) use rsnetwork_udp::sys::{
+pub(crate) use rssocket::sys::{
     Guid, IPPROTO_IPV6, IPV6_V6ONLY, SIO_GET_EXTENSION_FUNCTION_POINTER, SO_PROTOCOL_INFOW, SOCK_DGRAM, SOCKET_ERROR,
     SOL_SOCKET, Socket, WSAIoctl, WsaBuf, WsaProtocolInfoW, bind, getpeername, getsockname, getsockopt, setsockopt,
 };

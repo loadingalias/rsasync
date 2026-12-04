@@ -10,9 +10,10 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 #[cfg(target_os = "linux")]
-use crate::set_gro;
+use super::set_gro;
 #[cfg(windows)]
-use crate::set_uro;
+use super::set_uro;
+use super::{Ecn, Received, Refused, Transmit, configure, recv, recv_batch, send, send_batch, set_dont_fragment};
 #[cfg(windows)]
 use crate::sys::IPPROTO_IP;
 #[cfg(any(target_os = "linux", windows))]
@@ -23,7 +24,6 @@ use crate::sys::IPV6_MTU;
 use crate::unix::io::set;
 #[cfg(windows)]
 use crate::windows::io::set;
-use crate::{Ecn, Received, Refused, Transmit, configure, recv, recv_batch, send, send_batch, set_dont_fragment};
 
 /// The Winsock items that only these tests use, so the crate declares none of them. They agree with
 /// `winsock2.h` and `ws2ipdef.h` of the SDK that `windows/sys.rs` names.
@@ -647,7 +647,7 @@ fn a_batch_reports_the_datagrams_before_a_refused_one() {
 fn a_segment_size_is_refused_and_sends_nothing() {
     use core::num::{NonZeroU8, NonZeroU16};
 
-    use crate::Probe;
+    use crate::udp::Probe;
 
     tokio(async {
         let (sender, receiver) = (bind("127.0.0.1:0").await, bind("127.0.0.1:0").await);
@@ -686,7 +686,7 @@ fn a_segment_size_is_refused_and_sends_nothing() {
 fn a_probe_over_loopback_finds_the_offload_valid() {
     use core::num::{NonZeroU8, NonZeroU16};
 
-    use crate::{Probe, Verdict};
+    use crate::udp::{Probe, Verdict};
 
     tokio(async {
         for family in ["127.0.0.1:0", "[::1]:0"] {

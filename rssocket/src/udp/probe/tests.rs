@@ -3,7 +3,7 @@ use core::num::{NonZeroU8, NonZeroU16};
 use std::vec::Vec;
 
 use super::{Probe, Reason, Verdict};
-use crate::{Metadata, Received};
+use crate::udp::{Metadata, Received};
 
 const SIZE: usize = 100;
 

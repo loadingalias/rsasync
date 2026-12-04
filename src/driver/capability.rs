@@ -31,8 +31,8 @@ pub enum Backend {
     /// kqueue, on macOS: the driver runs each socket and pipe operation as one nonblocking call on
     /// its own thread when kqueue reports its descriptor ready, as on epoll. UDP has no segmentation
     /// offload and no coalesced receive: a send with a segment size gives
-    /// `datagram::Refused::NoSegmentation` with no call, and the `gro` option of a UDP socket gives
-    /// `Unsupported`. A caller learns it as on each system, from the send of a `datagram::Probe`.
+    /// `udp::Refused::NoSegmentation` with no call, and the `gro` option of a UDP socket gives
+    /// `Unsupported`. A caller learns it as on each system, from the send of a `udp::Probe`.
     /// Each file operation runs on the blocking service ([`Route::BlockingService`]), as on epoll.
     Kqueue,
 }

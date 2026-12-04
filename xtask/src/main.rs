@@ -70,12 +70,12 @@ target/model/.
 const NO_STD_TARGET: &str = "wasm32v1-none";
 
 /// The packages whose library builds without `std`.
-const NO_STD_PACKAGES: &[&str] = &["rstypes", "rsasync", "rsnetwork-udp"];
+const NO_STD_PACKAGES: &[&str] = &["rstypes", "rsasync", "rssocket"];
 
 /// The packages that have exploration tests: each has a `sync` module with a
 /// loom form. `--cfg loom` applies to each crate of the build, and another
 /// crate can give it a different meaning. For example, tokio, a
-/// dev-dependency of rsnetwork-udp, does not compile with it.
+/// dev-dependency of rssocket, does not compile with it.
 const LOOM_PACKAGES: &[&str] = &["--package", "rstypes", "--package", "rsasync"];
 
 /// The selection of the whole workspace.

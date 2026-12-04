@@ -16,7 +16,7 @@ use core::ffi::c_int;
 #[cfg(target_os = "linux")]
 use core::ffi::c_uint;
 
-use rsnetwork_udp::SaFamily;
+use rssocket::SaFamily;
 
 #[cfg(target_os = "macos")]
 pub(super) use super::super::poller::sys::{connect, fcntl};

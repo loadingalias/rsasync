@@ -135,7 +135,8 @@ mod uring;
 #[doc(inline)]
 pub use rstypes::{buffer, capacity, time};
 
-/// The datagram types of the UDP operations of the driver, and datagram I/O on any socket, with
-/// no driver: the `rsnetwork-udp` crate, so that its users add no dependency.
+// The datagram types of the UDP operations of the driver, and datagram I/O on any socket with no
+// driver, so that their users add no dependency on `rssocket`.
 #[cfg(feature = "driver")]
-pub use rsnetwork_udp as datagram;
+#[doc(inline)]
+pub use rssocket::udp;

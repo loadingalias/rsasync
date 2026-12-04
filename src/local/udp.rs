@@ -9,8 +9,8 @@ use std::io;
 
 use super::{Home, Homed, Operation, rewrap, submit};
 use crate::buffer::Backing;
-use crate::datagram::Received;
 use crate::driver::{self, Closed, Completion, Datagram, Datagrams, Driver, Refused, UdpOptions};
+use crate::udp::Received;
 
 /// A UDP socket whose home is the driver of the owner of this thread.
 ///

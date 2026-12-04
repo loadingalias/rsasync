@@ -15,7 +15,7 @@
 //! a time on macOS have one-shot registrations too ([`EXITED`] and [`ELAPSED`]).
 //! A linked chain of datagram sends or receives, the batch of the driver, is one `sendmmsg` or
 //! `recvmmsg` on Linux, and one `sendmsg` or `recvmsg` for each datagram on macOS, through
-//! `rsnetwork-udp`.
+//! `rssocket`.
 //!
 //! The terminal event of each readiness operation is the return of its nonblocking call. After
 //! that return, the kernel keeps no reference to the buffer. Files have no readiness, so their
@@ -44,8 +44,8 @@ use epoll::{Event, OneShots, Selector};
 use kqueue::{Event, OneShots, Selector};
 
 #[cfg(target_os = "linux")]
-use rsnetwork_udp::sys::MmsgHdr;
-use rsnetwork_udp::sys::{IoVec, MSG_DONTWAIT, MsgHdr};
+use rssocket::sys::MmsgHdr;
+use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr};
 
 use crate::blocking::Waiter;
 use crate::driver::{filled, out_of_memory};
@@ -1151,9 +1151,9 @@ fn pending_error(fd: RawFd) -> i32 {
     let mut len = u32::try_from(size_of::<c_int>()).unwrap_or(4);
     // SAFETY: `error` and `len` are valid for writes during the call, and `len` is its size.
     let result = unsafe {
-        rsnetwork_udp::sys::getsockopt(
+        rssocket::sys::getsockopt(
             fd,
-            rsnetwork_udp::sys::SOL_SOCKET,
+            rssocket::sys::SOL_SOCKET,
             sys::SO_ERROR,
             (&raw mut error).cast(),
             &raw mut len,
@@ -1173,7 +1173,7 @@ fn pending_error(fd: RawFd) -> i32 {
 unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
     let len = u32::try_from(batch.len()).unwrap_or(u32::MAX);
     // SAFETY: the caller's contract, and the array has `len` headers.
-    let count = unsafe { rsnetwork_udp::sys::sendmmsg(fd, batch.as_mut_ptr(), len, flags | MSG_DONTWAIT) };
+    let count = unsafe { rssocket::sys::sendmmsg(fd, batch.as_mut_ptr(), len, flags | MSG_DONTWAIT) };
     usize::try_from(count).map_err(|_| errno())
 }
 
@@ -1188,9 +1188,8 @@ unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Resul
 unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
     let len = u32::try_from(batch.len()).unwrap_or(u32::MAX);
     // SAFETY: the caller's contract, and the array has `len` headers.
-    let count = unsafe {
-        rsnetwork_udp::sys::recvmmsg(fd, batch.as_mut_ptr(), len, flags | MSG_DONTWAIT, core::ptr::null_mut())
-    };
+    let count =
+        unsafe { rssocket::sys::recvmmsg(fd, batch.as_mut_ptr(), len, flags | MSG_DONTWAIT, core::ptr::null_mut()) };
     usize::try_from(count).map_err(|_| errno())
 }
 
@@ -1215,7 +1214,7 @@ struct MmsgHdr {
 unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
     for (sent, message) in batch.iter_mut().enumerate() {
         // SAFETY: the caller's contract.
-        match counted(unsafe { rsnetwork_udp::sys::sendmsg(fd, &raw const message.msg_hdr, flags | MSG_DONTWAIT) }) {
+        match counted(unsafe { rssocket::sys::sendmsg(fd, &raw const message.msg_hdr, flags | MSG_DONTWAIT) }) {
             Ok(len) => message.msg_len = len.cast_unsigned(),
             Err(errno) if sent == 0 => return Err(errno),
             Err(_) => return Ok(sent),
@@ -1235,7 +1234,7 @@ unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Resul
 unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
     for (received, message) in batch.iter_mut().enumerate() {
         // SAFETY: the caller's contract.
-        match counted(unsafe { rsnetwork_udp::sys::recvmsg(fd, &raw mut message.msg_hdr, flags | MSG_DONTWAIT) }) {
+        match counted(unsafe { rssocket::sys::recvmsg(fd, &raw mut message.msg_hdr, flags | MSG_DONTWAIT) }) {
             Ok(len) => message.msg_len = len.cast_unsigned(),
             Err(errno) if received == 0 => return Err(errno),
             Err(_) => return Ok(received),
@@ -1276,7 +1275,7 @@ fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i32> {
             ring::IORING_OP_WRITEV if sqe.off == u64::MAX => counted(sys::writev(fd, memory.cast(), count)),
             ring::IORING_OP_RECV => counted(sys::recv(fd, region, len, flags)),
             ring::IORING_OP_SEND => counted(sys::send(fd, memory, len, flags)),
-            ring::IORING_OP_SENDMSG => counted(rsnetwork_udp::sys::sendmsg(fd, memory.cast(), flags)),
+            ring::IORING_OP_SENDMSG => counted(rssocket::sys::sendmsg(fd, memory.cast(), flags)),
             ring::IORING_OP_RECVMSG => {
                 let header = memory.cast::<MsgHdr>();
                 if let Some((address, capacity, _)) = buffer {
@@ -1286,7 +1285,7 @@ fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i32> {
                     (*vector).iov_base = pointer(address);
                     (*vector).iov_len = (*vector).iov_len.min(capacity as usize);
                 }
-                counted(rsnetwork_udp::sys::recvmsg(fd, header, flags))
+                counted(rssocket::sys::recvmsg(fd, header, flags))
             }
             #[cfg(target_os = "linux")]
             ring::IORING_OP_ACCEPT => status(sys::accept4(fd, memory, pointer(sqe.off), sqe.rw_flags.cast_signed())),
@@ -1297,8 +1296,8 @@ fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i32> {
             #[cfg(target_os = "macos")]
             ring::IORING_OP_CONNECT => status(sys::connect(fd, memory, size)),
             ring::IORING_OP_SHUTDOWN => status(sys::shutdown(fd, sqe.len.cast_signed())),
-            ring::IORING_OP_BIND => status(rsnetwork_udp::sys::bind(fd, memory, size)),
-            ring::IORING_OP_LISTEN => status(rsnetwork_udp::sys::listen(fd, sqe.len.cast_signed())),
+            ring::IORING_OP_BIND => status(rssocket::sys::bind(fd, memory, size)),
+            ring::IORING_OP_LISTEN => status(rssocket::sys::listen(fd, sqe.len.cast_signed())),
             // A cross-ring message has no ring here, as for a descriptor that is not a ring.
             #[cfg(target_os = "linux")]
             ring::IORING_OP_MSG_RING => Err(sys::EBADFD),

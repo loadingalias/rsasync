@@ -27,9 +27,9 @@ use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(unix)]
-use rsnetwork_udp::SockAddrStorage;
+use rssocket::SockAddrStorage;
 #[cfg(unix)]
-use rsnetwork_udp::sys::SOCK_STREAM;
+use rssocket::sys::SOCK_STREAM;
 #[cfg(unix)]
 use sys::{EADDRINUSE, EAGAIN, EBUSY, ECONNREFUSED, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, EPERM};
 
@@ -583,9 +583,9 @@ pub(super) fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
     // SAFETY: the kernel writes at most `len` bytes into `credentials`, which is a `struct ucred`
     // that lives during the call, and the length into `len`.
     let result = unsafe {
-        rsnetwork_udp::sys::getsockopt(
+        rssocket::sys::getsockopt(
             fd.as_raw_fd(),
-            rsnetwork_udp::sys::SOL_SOCKET,
+            rssocket::sys::SOL_SOCKET,
             sys::SO_PEERCRED,
             (&raw mut credentials).cast(),
             &raw mut len,
@@ -616,7 +616,7 @@ pub(super) fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
     // SAFETY: the kernel writes at most `len` bytes into `process`, which is a `pid_t` that lives
     // during the call, and the length into `len`.
     let result = unsafe {
-        rsnetwork_udp::sys::getsockopt(
+        rssocket::sys::getsockopt(
             fd.as_raw_fd(),
             sys::SOL_LOCAL,
             sys::LOCAL_PEERPID,
@@ -711,7 +711,7 @@ fn listen(
         return Err(last_errno());
     }
     // SAFETY: `storage` holds an address of `len` bytes during the call.
-    if unsafe { rsnetwork_udp::sys::bind(socket.as_raw_fd(), ptr::from_ref(&storage).cast(), len) } < 0 {
+    if unsafe { rssocket::sys::bind(socket.as_raw_fd(), ptr::from_ref(&storage).cast(), len) } < 0 {
         return Err(last_errno());
     }
     // macOS makes the socket file with mode 0777 less the umask, and refuses a mode of a socket.
@@ -726,7 +726,7 @@ fn listen(
         }
     }
     // SAFETY: the call takes no pointer.
-    if unsafe { rsnetwork_udp::sys::listen(socket.as_raw_fd(), tcp::BACKLOG) } < 0 {
+    if unsafe { rssocket::sys::listen(socket.as_raw_fd(), tcp::BACKLOG) } < 0 {
         return Err(last_errno());
     }
     Ok((socket, Some(lock)))

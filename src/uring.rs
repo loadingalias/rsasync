@@ -43,9 +43,9 @@ type RawFd = i32;
 /// One region of a vectored entry, and the message header of a message entry: `struct iovec` and
 /// `struct msghdr` on Linux and macOS, `WSABUF` and `WSAMSG` on Windows.
 #[cfg(unix)]
-use rsnetwork_udp::sys::{IoVec as Region, MsgHdr as Message};
+use rssocket::sys::{IoVec as Region, MsgHdr as Message};
 #[cfg(target_os = "windows")]
-use rsnetwork_udp::sys::{WsaBuf as Region, WsaMsg as Message};
+use rssocket::sys::{WsaBuf as Region, WsaMsg as Message};
 
 pub(crate) use buffers::{BufferRing, Group};
 pub(crate) use sys::{Cqe, Sqe};

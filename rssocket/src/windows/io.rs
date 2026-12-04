@@ -14,7 +14,7 @@ use super::sys::{
     UDP_RECV_MAX_COALESCED_SIZE, WSAEINVAL, WSAEMSGSIZE, WSAEOPNOTSUPP, WSAID_WSARECVMSG, WsaBuf, WsaMsg, WsaRecvMsg,
 };
 use crate::addr::{AF_INET, AF_INET6, SaFamily, SockAddrInet, SockAddrStorage};
-use crate::datagram::{BATCH, Received, Refused, Transmit};
+use crate::udp::{BATCH, Received, Refused, Transmit};
 
 /// The most bytes of a coalesced receive that [`set_uro`] asks for.
 const COALESCED: u32 = 65_535;
@@ -48,8 +48,8 @@ pub fn set_dont_fragment(socket: BorrowedSocket<'_>) -> io::Result<()> {
 }
 
 /// Turns coalesced receive (URO) on or off. A coalesced receive gives several datagrams of one
-/// peer in one buffer, with their segment size in [`Metadata::segment_size`](crate::Metadata::segment_size).
-/// A path whose coalesced data comes with no segment size fails a [`Probe`](crate::Probe): turn
+/// peer in one buffer, with their segment size in [`Metadata::segment_size`](crate::udp::Metadata::segment_size).
+/// A path whose coalesced data comes with no segment size fails a [`Probe`](crate::udp::Probe): turn
 /// URO off there.
 pub fn set_uro(socket: BorrowedSocket<'_>, on: bool) -> io::Result<()> {
     let bytes = if on { COALESCED } else { 0 };

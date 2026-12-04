@@ -8,10 +8,11 @@ use std::os::fd::{AsRawFd as _, BorrowedFd};
 
 use super::{c_uint_len, header, name, region, set};
 use crate::sys::{self, EINTR, MSG_DONTWAIT, MmsgHdr, MsgHdr, SOL_UDP, UDP_GRO};
-use crate::{BATCH, Control, Received, Refused, SockAddrInet, Transmit};
+use crate::udp::{BATCH, Received, Refused, Transmit};
+use crate::{Control, SockAddrInet};
 
 /// Turns coalesced receive (GRO) on or off. A coalesced receive gives several datagrams of one
-/// peer in one buffer, with their segment size in [`Metadata::segment_size`](crate::Metadata::segment_size).
+/// peer in one buffer, with their segment size in [`Metadata::segment_size`](crate::udp::Metadata::segment_size).
 pub fn set_gro(socket: BorrowedFd<'_>, on: bool) -> io::Result<()> {
     set(socket, SOL_UDP, UDP_GRO, c_int::from(on))
 }
@@ -22,7 +23,7 @@ pub fn set_gro(socket: BorrowedFd<'_>, on: bool) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// As for [`send`](crate::send), when the kernel sent none of them.
+/// As for [`send`](crate::udp::send), when the kernel sent none of them.
 #[expect(unsafe_code, reason = "the message headers name memory that lives during the call")]
 pub fn send_batch(socket: BorrowedFd<'_>, transmits: &[Transmit<'_>]) -> io::Result<usize> {
     let transmits = &transmits[..transmits.len().min(BATCH)];

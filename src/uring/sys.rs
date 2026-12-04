@@ -21,7 +21,7 @@ unsafe extern "C" {
     #[cfg(target_os = "linux")]
     pub(super) fn preadv2(
         fd: c_int,
-        iov: *const rsnetwork_udp::sys::IoVec,
+        iov: *const rssocket::sys::IoVec,
         iovcnt: c_int,
         offset: i64,
         flags: c_int,
@@ -160,12 +160,12 @@ pub(super) const RWF_NOWAIT: c_int = 0x8;
 pub(super) const MSG_NOSIGNAL: u32 = 0x4000;
 #[cfg(target_os = "macos")]
 pub(super) const MSG_NOSIGNAL: u32 = 0x8_0000;
-/// The flags of a new descriptor, from their declarations in `rsnetwork_udp::sys`, as the `u32`
+/// The flags of a new descriptor, from their declarations in `rssocket::sys`, as the `u32`
 /// flags of an entry.
 #[cfg(target_os = "linux")]
-pub(super) const SOCK_NONBLOCK: u32 = rsnetwork_udp::sys::SOCK_NONBLOCK.cast_unsigned();
+pub(super) const SOCK_NONBLOCK: u32 = rssocket::sys::SOCK_NONBLOCK.cast_unsigned();
 #[cfg(target_os = "linux")]
-pub(super) const SOCK_CLOEXEC: u32 = rsnetwork_udp::sys::SOCK_CLOEXEC.cast_unsigned();
+pub(super) const SOCK_CLOEXEC: u32 = rssocket::sys::SOCK_CLOEXEC.cast_unsigned();
 
 /// `IORING_FSYNC_DATASYNC`: the sync of `IORING_OP_FSYNC` is `fdatasync`, not `fsync`.
 pub(crate) const IORING_FSYNC_DATASYNC: u32 = 1 << 0;

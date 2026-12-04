@@ -2,8 +2,8 @@
 //! and coalesced receives (GRO), batches of datagrams, truncation, and close.
 //!
 //! Each datagram goes to the kernel as one message (`IORING_OP_SENDMSG` and `IORING_OP_RECVMSG`),
-//! whose control messages `rsnetwork_udp::Control` writes and reads, so the driver and the
-//! driver-free calls of `rsnetwork-udp` give the same metadata. A socket has the directions of a
+//! whose control messages `rssocket::Control` writes and reads, so the driver and the
+//! driver-free calls of `rssocket` give the same metadata. A socket has the directions of a
 //! stream ([`ReadHalf`] and [`WriteHalf`]) and the rules for a dropped or forgotten receive, in their
 //! datagram form.
 
@@ -17,10 +17,11 @@ use std::io;
 // The message header of one datagram and its region: `struct msghdr` and `struct iovec` on Linux
 // and macOS, `WSAMSG` and `WSABUF` on Windows.
 #[cfg(unix)]
-use rsnetwork_udp::sys::{IoVec as Region, MsgHdr as Header};
+use rssocket::sys::{IoVec as Region, MsgHdr as Header};
 #[cfg(target_os = "windows")]
-use rsnetwork_udp::sys::{WsaBuf as Region, WsaMsg as Header};
-use rsnetwork_udp::{Control, Ecn, Received, ScopedIp, SockAddrInet, SockAddrStorage, Transmit};
+use rssocket::sys::{WsaBuf as Region, WsaMsg as Header};
+use rssocket::udp::{Ecn, Received, ScopedIp, Transmit};
+use rssocket::{Control, SockAddrInet, SockAddrStorage};
 
 use super::tcp::{ReadHalf, TcpOptions, WriteHalf};
 use super::{Borrowed, Completion, Driver, Held, Kind, Operation, Payload, Reason, Refused, Resource};
@@ -57,7 +58,7 @@ use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 /// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use rsasync::buffer::{Backing, Buffer as _, Lease};
-/// use rsasync::datagram::Ecn;
+/// use rsasync::udp::Ecn;
 /// use rsasync::driver::{Config, Datagram, Driver, UdpOptions};
 ///
 /// let mut driver = Driver::new(Config::new())?;
@@ -135,10 +136,10 @@ pub struct UdpOptions {
     /// Sockets of one user can bind the same address (`SO_REUSEPORT`).
     pub reuse_port: Option<bool>,
     /// Deliver the ECN codepoint and the local destination address of each received datagram
-    /// (`datagram::configure`).
+    /// (`udp::configure`).
     pub metadata: bool,
     /// Refuse a datagram above the path MTU, which path MTU discovery needs
-    /// (`datagram::set_dont_fragment`). Such a send gives `Refused::TooLarge`.
+    /// (`udp::set_dont_fragment`). Such a send gives `Refused::TooLarge`.
     pub dont_fragment: bool,
     /// Deliver coalesced datagrams of one peer in one receive, with their segment size (GRO, and
     /// URO on Windows). macOS has no coalesced receive, so there the bind gives `Unsupported`
@@ -151,7 +152,7 @@ pub struct UdpOptions {
 const ENOTSUP: i32 = 45;
 
 /// The result of a send that the system refuses before its call, because the datagram has a
-/// segment size: macOS has no segmentation offload. `datagram::Refused::of_send` gives
+/// segment size: macOS has no segmentation offload. `udp::Refused::of_send` gives
 /// `Refused::NoSegmentation` for it.
 #[cfg(target_os = "macos")]
 pub(super) const UNSEGMENTED: i32 = -ENOTSUP;
@@ -168,18 +169,18 @@ impl UdpOptions {
         }
         .apply(socket)?;
         if self.metadata {
-            rsnetwork_udp::configure(socket)?;
+            rssocket::udp::configure(socket)?;
         }
         if self.dont_fragment {
-            rsnetwork_udp::set_dont_fragment(socket)?;
+            rssocket::udp::set_dont_fragment(socket)?;
         }
         #[cfg(target_os = "linux")]
         if self.gro {
-            rsnetwork_udp::set_gro(socket, true)?;
+            rssocket::udp::set_gro(socket, true)?;
         }
         #[cfg(target_os = "windows")]
         if self.gro {
-            rsnetwork_udp::set_uro(socket, true)?;
+            rssocket::udp::set_uro(socket, true)?;
         }
         #[cfg(target_os = "macos")]
         if self.gro {
@@ -705,7 +706,7 @@ impl Driver {
 
     /// Sends `datagram`. The future gives the number of datagrams that went, all of them or none,
     /// and the datagram. The kernel reads its bytes in place. A refused send gives an error with
-    /// `datagram::Refused`: `TooLarge` above the path MTU with the don't-fragment option,
+    /// `udp::Refused`: `TooLarge` above the path MTU with the don't-fragment option,
     /// or `NoSegmentation` when the path cannot segment it; then send its segments with
     /// [`Driver::send_batch`].
     ///
@@ -726,7 +727,7 @@ impl Driver {
     /// after it do not go. The future gives the number of datagrams that went, from the first, and
     /// the batch: [`Datagrams::advance`] then keeps the rest, which never joins another datagram.
     /// On macOS, a batch ends before its first datagram with a segment size, and a batch that
-    /// starts with one gives `datagram::Refused::NoSegmentation`.
+    /// starts with one gives `udp::Refused::NoSegmentation`.
     ///
     /// # Errors
     ///
@@ -918,7 +919,7 @@ pub(crate) fn sent_datagram(result: i32, held: &mut Held) -> Option<(io::Result<
     };
     let sent = super::tcp::count(result)
         .map(|_| datagram.datagrams())
-        .map_err(|error| rsnetwork_udp::Refused::of_send(error, datagram.segment_size.is_some()));
+        .map_err(|error| rssocket::udp::Refused::of_send(error, datagram.segment_size.is_some()));
     Some((sent, datagram))
 }
 
@@ -936,7 +937,7 @@ pub(crate) fn sent_batch(result: i32, held: &mut Held) -> Option<(io::Result<usi
         .datagrams()
         .first()
         .is_some_and(|datagram| datagram.segment_size.is_some());
-    let sent = super::tcp::count(result).map_err(|error| rsnetwork_udp::Refused::of_send(error, segmented));
+    let sent = super::tcp::count(result).map_err(|error| rssocket::udp::Refused::of_send(error, segmented));
     Some((sent, datagrams))
 }
 
@@ -955,7 +956,7 @@ pub(super) fn bound_now(
     (storage, len): (SockAddrStorage, u32),
     options: UdpOptions,
 ) -> io::Result<(super::Handle, (SockAddrStorage, u32))> {
-    let socket = super::tcp::new_socket(storage.ss_family, rsnetwork_udp::sys::SOCK_DGRAM)?;
+    let socket = super::tcp::new_socket(storage.ss_family, rssocket::sys::SOCK_DGRAM)?;
     options.apply(super::borrow(&socket))?;
     super::tcp::bind_now(super::borrow(&socket), &storage, len, false)?;
     let local = super::tcp::local_address(super::borrow(&socket)).ok_or_else(io::Error::last_os_error)?;

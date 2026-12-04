@@ -1,7 +1,7 @@
 [package]
-name = "rsnetwork-udp"
+name = "rssocket"
 version = "0.1.0-alpha.2"
-description = "Datagram I/O on any socket that the caller owns, with segmentation offload, ECN, packet information, and truncation, and the system declarations that the networking family and its runtimes share."
+description = "Kernel calls on a socket that the caller owns, for any runtime: datagram I/O with segmentation offload, ECN, packet information, and truncation, and the socket declarations that the runtime family shares."
 repository = "https://github.com/loadingalias/rsasync"
 edition.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ default = ["std"]
 # The datagram calls on a socket. Without `std`, the crate has only its
 # declarations and its control-message encoding, which need only `core`.
 std = []
-# On macOS, `send_batch` and `recv_batch` use one system call for the batch: the private calls
+# On macOS, `udp::send_batch` and `udp::recv_batch` use one system call for the batch: the private calls
 # `sendmsg_x` and `recvmsg_x`. It has no effect on another target, so iOS never builds them.
 macos-private-batch = ["std"]
 

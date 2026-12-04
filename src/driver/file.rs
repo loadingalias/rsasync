@@ -32,7 +32,7 @@ use std::path::Path;
 
 // One region of a vectored read: `struct iovec` on Linux and macOS, and `WSABUF` on Windows.
 #[cfg(unix)]
-use rsnetwork_udp::sys::IoVec as Region;
+use rssocket::sys::IoVec as Region;
 
 // The open flags and the structures of the file calls: the declarations of the driver on Linux,
 // those of the poller on macOS, where only the file jobs of the poller make file calls, and those

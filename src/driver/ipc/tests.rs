@@ -220,16 +220,15 @@ pub(in crate::driver) fn a_bind_does_not_replace_the_socket_file_of_a_live_liste
 fn small_listener(path: &Path) -> OwnedFd {
     let (address, len) = super::unix_address(path).unwrap();
     // SAFETY: the call takes no pointer.
-    let fd =
-        unsafe { rsnetwork_udp::sys::socket(c_int::from(super::sys::AF_UNIX), rsnetwork_udp::sys::SOCK_STREAM, 0) };
+    let fd = unsafe { rssocket::sys::socket(c_int::from(super::sys::AF_UNIX), rssocket::sys::SOCK_STREAM, 0) };
     assert!(fd >= 0);
     // SAFETY: the C library gave a new descriptor that nothing else owns.
     let socket = unsafe { OwnedFd::from_raw_fd(fd) };
     // SAFETY: `address` holds an address of `len` bytes during the call.
-    let bound = unsafe { rsnetwork_udp::sys::bind(fd, ptr::from_ref(&address).cast(), len) };
+    let bound = unsafe { rssocket::sys::bind(fd, ptr::from_ref(&address).cast(), len) };
     assert_eq!(bound, 0);
     // SAFETY: the call takes no pointer.
-    assert_eq!(unsafe { rsnetwork_udp::sys::listen(fd, 1) }, 0);
+    assert_eq!(unsafe { rssocket::sys::listen(fd, 1) }, 0);
     socket
 }
 
@@ -409,7 +408,7 @@ fn connect_as_nobody(path: &Path) -> io::Result<Connected> {
     // no close-on-exec flag, so `sleep` keeps the connection.
     unsafe {
         command.pre_exec(move || {
-            let fd = rsnetwork_udp::sys::socket(c_int::from(super::sys::AF_UNIX), rsnetwork_udp::sys::SOCK_STREAM, 0);
+            let fd = rssocket::sys::socket(c_int::from(super::sys::AF_UNIX), rssocket::sys::SOCK_STREAM, 0);
             if fd < 0 || super::sys::connect(fd, core::ptr::from_ref(&address).cast(), len) < 0 {
                 return Err(io::Error::last_os_error());
             }

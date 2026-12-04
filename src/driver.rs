@@ -122,7 +122,7 @@ use std::os::fd::{BorrowedFd as Borrowed, OwnedFd as Handle};
 #[cfg(target_os = "windows")]
 use std::os::windows::io::{BorrowedSocket as Borrowed, OwnedSocket as Handle};
 
-use rsnetwork_udp::SockAddrStorage;
+use rssocket::SockAddrStorage;
 
 use crate::buffer::{Arm, Backing, BufferMut as _, Lease, LocalPool, WriteLoan};
 use crate::memory::{items, room};
@@ -571,7 +571,7 @@ pub(crate) enum Payload {
     /// The message of a datagram receive, which the kernel writes, and the facts of the datagram.
     Receive {
         message: udp::Message,
-        received: Option<rsnetwork_udp::Received>,
+        received: Option<rssocket::udp::Received>,
     },
     /// The datagram of a send, and its message, which the kernel reads.
     SendTo { message: udp::Message, datagram: Datagram },
