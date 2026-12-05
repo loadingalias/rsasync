@@ -24,8 +24,9 @@
 # `probe/compare-guard.py` gives the numbers.
 #
 # `GUARD_ECHO=movable` serves the echo from movable workers: the workers of each cell are movable
-# workers, and no local worker runs. With it, `GUARD_STALL=<micros>:<every>` holds the worker of
-# each echo task for that time before every `every`-th response (R425).
+# workers, and no local worker runs. With it, a cell `<connections>:<rate>:<workers>:<micros>:<every>`
+# holds the worker of each echo task for `micros` before every `every`-th response (R425), so one
+# session can run a cell with stalls and a cell without them (R519).
 set -euo pipefail
 
 target=aws-linux-arm64-ubuntu2604
@@ -81,9 +82,9 @@ for tree in $trees; do
 done | tee "$evidence/binaries.txt"
 echo "built after $(( $(date +%s) - started )) s"
 
-serve() { # binary, workers
+serve() { # binary, workers, stall
     local workers="--workers $2 --receives multi"
-    [ "${GUARD_ECHO:-local}" = movable ] && workers="--workers 0 --movable $2 --echo movable${GUARD_STALL:+ --stall $GUARD_STALL}"
+    [ "${GUARD_ECHO:-local}" = movable ] && workers="--workers 0 --movable $2 --echo movable${3:+ --stall $3}"
     on "ulimit -n 65536; nohup taskset -c 0-3 ~/bin/$1 server $workers --port 7000 --completions 64 > /tmp/server.log 2>&1 & echo \$! > /tmp/server.pid
         for i in \$(seq 1 100); do grep -q listening /tmp/server.log && break; sleep 0.1; done
         grep -q listening /tmp/server.log"
@@ -116,13 +117,14 @@ for tree in $trees; do
 done | tee -a "$evidence/binaries.txt"
 
 for cell in $cells; do
-    IFS=: read -r connections rate workers <<<"$cell"
+    IFS=: read -r connections rate workers micros every <<<"$cell"
+    stall="${micros:+$micros:$every}"
     window=0
     for tree in $order; do
         window=$((window + 1))
-        name="c$connections-r$rate-w$window-$tree"
+        name="c$connections-r$rate${micros:+-s${micros}x$every}-w$window-$tree"
         echo "== $name"
-        serve "$tree" "$workers"
+        serve "$tree" "$workers" "$stall"
         drive "$connections" "$rate" > "$evidence/$name.client.json" &
         client=$!
         sleep 5

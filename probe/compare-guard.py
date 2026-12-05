@@ -10,6 +10,9 @@ of one binary, so the guard gives the bootstrap 95% interval of the ratio of the
 Verdict, for each cell: the mean user instructions of the candidate are at most 1% above those of
 `base`, and the interval of the cycles does not lie wholly above 1.
 
+For each candidate, it also gives the interval of the task clock of a request, which counts the
+kernel time of the server too, and of the p99 latency of the client (R519).
+
 The cycles of one binary differ by up to 23% between two hosts of one type, so the windows of two
 sessions do not mix. With more than one evidence directory, each ratio is the mean of the ratios of
 the sessions, and the bootstrap draws the windows of each session from that session.
@@ -37,6 +40,7 @@ for session, directory in enumerate(sys.argv[1:]):
                 values[parts[2]] = float(parts[0])
         requests = achieved * 8
         per = {name: value / requests for name, value in values.items()}
+        per['p99'] = json.loads(client[-1])['latency_ns']['p99']
         cells.setdefault(cell, []).append((session, window, tree, per))
 
 
@@ -59,7 +63,10 @@ for cell, windows in cells.items():
     print(f'== {cell}')
     for session, window, tree, per in windows:
         other = ' '.join(f'{name}={value:.2f}' for name, value in sorted(per.items()) if any(part in name for part in ('refill', 'mis_pred', 'stall', 'walk')))
-        print(f"s{session} {window:>3} {tree:5} cycles:u={per['cycles:u']:8.1f} instructions:u={per['instructions:u']:8.1f} {other}")
+        print(
+            f"s{session} {window:>3} {tree:5} cycles:u={per['cycles:u']:8.1f} instructions:u={per['instructions:u']:8.1f}"
+            f" task-clock={per['task-clock'] * 1e3:.2f}us p99={per['p99'] / 1e3:.0f}us {other}"
+        )
     trees = {}
     for session, _, tree, per in windows:
         trees.setdefault(tree, {}).setdefault(session, []).append(per)
@@ -81,4 +88,8 @@ for cell, windows in cells.items():
             f'{name}: instructions {work:.4f} of base; cycles {ratio(cycles):.4f} of base, 95% interval {low:.4f} to {high:.4f}; '
             f'{means}: {"pass" if passed else "FAIL"}'
         )
+        for metric in ('task-clock', 'p99'):
+            pairs = [([p[metric] for p in base[s]], [p[metric] for p in cand[s]]) for s in sessions]
+            low, high = interval(pairs)
+            print(f'{name}: {metric} {ratio(pairs):.4f} of base, 95% interval {low:.4f} to {high:.4f}')
 print('verdict:', 'pass' if verdict else 'fail')
