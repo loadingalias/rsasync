@@ -191,7 +191,7 @@ pub(crate) use owner::MAX_SLOTS;
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(crate) use pool::{Pool, serve as serve_pool};
+pub(crate) use pool::{Place, Pool, serve as serve_pool};
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -259,7 +259,9 @@ pub(crate) fn use_pool(pool: Option<crate::sync::Arc<pool::Pool>>) -> Option<cra
 
 /// Spawns `future` in the movable pool of the runtime of this thread. Any worker of the pool polls
 /// it, and an idle worker can steal it, so the future and its output are `Send`. On a worker of
-/// the pool, the task starts on that worker; on another thread, on the next worker in turn.
+/// the pool, the task starts on that worker after its current poll, and the spawn wakes no other
+/// worker. [`spawn_movable_spread`] starts it on a parked worker. On another thread, the task starts
+/// on the next worker in turn.
 ///
 /// The spawn reserves a slot of the pool and the charge of the task before it accepts the future.
 ///
@@ -279,7 +281,36 @@ where
     F::Output: Send + 'static,
 {
     let pool = POOL.try_with(|current| current.borrow().clone()).ok().flatten();
-    pool::Pool::spawn(pool.as_deref(), future)
+    pool::Pool::spawn(pool.as_deref(), future, Place::Here)
+}
+
+/// Spawns `future` as [`spawn_movable`] does, and on a worker of the pool gives its first poll to a
+/// parked worker when one is parked. The spawn wakes that worker at once. So the task starts its
+/// first operations at the driver of that worker, and each operation stays at that driver until it
+/// ends. With no parked worker, the task starts on this worker. On another thread, it starts on the
+/// next worker in turn.
+///
+/// Use it for a task that keeps operations for a long time, such as the task of each connection of
+/// an accept loop. With [`spawn_movable`], each connection of the loop starts at the driver of the
+/// loop while the other workers are parked. For a short task that this worker can poll next, such
+/// as the handler of one request, use [`spawn_movable`]: a spread costs a wake of another worker,
+/// and the task moves to another core.
+///
+/// # Errors
+///
+/// [`SpawnRefused`] with the future and the [`Reason`], as [`spawn_movable`] gives.
+#[cfg(all(
+    feature = "movable",
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn spawn_movable_spread<F>(future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F>>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let pool = POOL.try_with(|current| current.borrow().clone()).ok().flatten();
+    pool::Pool::spawn(pool.as_deref(), future, Place::Spread)
 }
 
 /// A refusal to make an owner. A refusal keeps no charge and no memory.

@@ -542,8 +542,9 @@ async fn serve_movable(
         let Ok(pool) = Pool::new(&budget, NonZeroU32::MIN, layout) else {
             continue;
         };
-        // The offset spreads the stalls of the connections over their responses.
-        drop(task::spawn_movable(echo_movable(stream, pool, stall, accepted)));
+        // The offset spreads the stalls of the connections over their responses. A parked worker
+        // makes the first poll, so the operations of the connection start at its driver.
+        drop(task::spawn_movable_spread(echo_movable(stream, pool, stall, accepted)));
         accepted = accepted.wrapping_add(1);
     }
 }

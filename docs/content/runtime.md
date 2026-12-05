@@ -226,10 +226,13 @@ does not give the memory of the handle.
 those of the local workers. Each one has its own driver, timers, and generator, as a local worker
 has. Together they poll the tasks of one pool:
 
-- In a task on a worker, or in the root of `block_on`, call `task::spawn_movable(future)`. From any
-  thread, call `handle.spawn_movable(future)`. The future and its output are `Send`.
-- A spawn on a movable worker starts on that worker. A spawn on another thread starts on the next
-  movable worker in turn.
+- In a task on a worker, or in the root of `block_on`, call `task::spawn_movable(future)` or
+  `task::spawn_movable_spread(future)`. From any thread, call `handle.spawn_movable(future)`. The
+  future and its output are `Send`.
+- `spawn_movable` on a movable worker starts the task on that worker. `spawn_movable_spread` on a
+  movable worker starts it on a parked worker when one is parked: use it for the task of each
+  connection of an accept loop ([where a spawned task starts](scheduling.md#where-a-spawned-task-starts)).
+  A spawn on another thread starts on the next movable worker in turn.
 - A wake on a movable worker queues the task on that worker. A wake on another thread queues it on
   the worker that polled it last, its location, and wakes that worker if it waits.
 - An idle movable worker searches its cache domain first, then the other domains. It takes the older half of another worker's run queue.

@@ -947,7 +947,7 @@ impl Handle {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        task::Pool::spawn(self.pool.as_deref(), future)
+        task::Pool::spawn(self.pool.as_deref(), future, task::Place::Here)
     }
 
     /// Gives another handle of the same runtime.

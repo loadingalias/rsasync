@@ -8,7 +8,7 @@ use core::future::{Future as _, pending, poll_fn};
 use core::num::NonZeroU64;
 use core::task::Poll;
 
-use super::{IDLE, IDLE_WATCHES, Look, Pool, Target, Turn, Wait};
+use super::{IDLE, IDLE_WATCHES, Look, Place, Pool, Target, Turn, Wait};
 use crate::capacity::Budget;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU32, Ordering};
@@ -69,7 +69,7 @@ fn a_task_is_polled_by_one_worker_at_a_time_and_its_location_is_that_worker() {
                 }
             })
         };
-        let handle = Pool::spawn(Some(&pool), task).unwrap();
+        let handle = Pool::spawn(Some(&pool), task, Place::Here).unwrap();
         slot.store(slot_of(&handle), Ordering::Relaxed);
         let (first, second) = (worker(&pool, 0), worker(&pool, 1));
         first.join().unwrap();
@@ -92,7 +92,7 @@ fn a_close_that_races_a_spawn_cancels_its_task_and_the_pool_ends() {
         let pool = pool(1);
         let spawner = {
             let pool = Arc::clone(&pool);
-            loom::thread::spawn(move || Pool::spawn(Some(&pool), pending::<()>()).ok())
+            loom::thread::spawn(move || Pool::spawn(Some(&pool), pending::<()>(), Place::Here).ok())
         };
         let worker = worker(&pool, 0);
         pool.close();
@@ -134,7 +134,7 @@ fn a_cancel_from_another_thread_that_races_a_steal_ends_the_task_once_and_the_po
                 Poll::<()>::Pending
             })
         };
-        let handle = Pool::spawn(Some(&pool), task).unwrap();
+        let handle = Pool::spawn(Some(&pool), task, Place::Here).unwrap();
         // The cancel comes from this thread while both workers turn.
         let (first, second) = (worker(&pool, 0), worker(&pool, 1));
         handle.cancel_handle().cancel();

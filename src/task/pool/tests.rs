@@ -6,17 +6,17 @@ use core::assert_matches;
 use core::future::{pending, poll_fn};
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use core::task::Poll;
+use core::task::{Poll, Waker};
 use core::time::Duration;
 use std::io::Write as _;
 use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
-use super::{Pool, Target, Turn};
+use super::{Place, Pool, Target, Turn};
 use crate::capacity::Budget;
 use crate::driver::{Backend, Config};
 use crate::runtime::{Outcome as WorkerOutcome, Runtime};
-use crate::task::{JoinHandle, Outcome, POOL, Reason, spawn_local, spawn_movable};
+use crate::task::{JoinHandle, Outcome, POOL, Reason, spawn_local, spawn_movable, spawn_movable_spread};
 
 /// The pool of this thread: a worker of a runtime with movable workers.
 fn current() -> Arc<Pool> {
@@ -30,6 +30,15 @@ fn slot_of<T>(handle: &JoinHandle<T>) -> u32 {
         Target::Movable(task) => task.slot,
         _ => panic!("a movable spawn gives a movable task"),
     }
+}
+
+/// The lane of the worker of this thread, from the name that the runtime gives its thread.
+fn lane() -> u32 {
+    std::thread::current()
+        .name()
+        .and_then(|name| name.strip_prefix("rsasync-movable-"))
+        .and_then(|lane| lane.parse().ok())
+        .expect("a worker of the pool polls")
 }
 
 /// Work of `micros` microseconds on this thread with no runtime leaf: the work that a steal moves.
@@ -86,12 +95,7 @@ fn idle_workers_steal_an_imbalanced_load_and_each_poll_runs_at_the_location_of_i
                     let mut polls = 0;
                     let task = poll_fn(move |cx| {
                         let pool = current();
-                        // The lane of the thread from the name that the runtime gives it.
-                        let lane: u32 = std::thread::current()
-                            .name()
-                            .and_then(|name| name.strip_prefix("rsasync-movable-"))
-                            .and_then(|lane| lane.parse().ok())
-                            .expect("a worker of the pool polls");
+                        let lane = lane();
                         // A poll before the spawn stored the slot has no check.
                         let slot = own.load(Ordering::Relaxed);
                         if slot != u32::MAX {
@@ -234,10 +238,14 @@ fn a_worker_drains_a_full_remote_list_in_publication_order_at_close() {
                 dropped: Arc::clone(&dropped),
             };
             drop(
-                Pool::spawn(Some(&pool), async move {
-                    pending::<()>().await;
-                    drop(waiting);
-                })
+                Pool::spawn(
+                    Some(&pool),
+                    async move {
+                        pending::<()>().await;
+                        drop(waiting);
+                    },
+                    Place::Here,
+                )
                 .unwrap(),
             );
         }
@@ -260,7 +268,7 @@ fn a_thief_can_finish_a_remote_burst_after_its_owner_stops_polling() {
     let pool = Pool::new(&budget, slots, &[None, None], crate::task::DEFAULT_POLL_BUDGET.get()).unwrap();
     assert_eq!(pool.turn(0, 0), Turn::Idle);
     for _ in 0..slots {
-        drop(Pool::spawn(Some(&pool), pending::<()>()).unwrap());
+        drop(Pool::spawn(Some(&pool), pending::<()>(), Place::Here).unwrap());
     }
     assert_eq!(drain(&pool, 0), Some(Turn::Idle));
     std::thread::scope(|scope| scope.spawn(|| pool.close()).join().unwrap());
@@ -287,18 +295,29 @@ fn hold_until(ran: &AtomicBool) -> bool {
     false
 }
 
-/// Waits in the poll that calls it until each other worker of the pool of this thread is parked,
-/// so that only a wake can bring one of them to a task. A worker that still searches after an
-/// earlier wake would take the task with no wake.
-fn others_parked() {
+/// Waits until each other worker of the pool of this thread is parked, so that only a wake can
+/// bring one of them to a task. A worker that still searches after an earlier wake would take the
+/// task with no wake. It yields at each look: a balance wake of this worker waits in its outbox
+/// until its next drive, and the worker that the wake took counts itself parked again only after
+/// that wake.
+async fn others_parked() {
     let pool = current();
     let others = pool.lanes() - 1;
     let end = Instant::now() + STALL;
-    // Ordering: `Relaxed`: the count only tells when the others parked.
-    while pool.shared.parked.load(Ordering::Relaxed) != others {
-        assert!(Instant::now() < end, "the other workers did not park");
-        core::hint::spin_loop();
-    }
+    poll_fn(|cx| {
+        // Ordering: `Relaxed`: the count only tells when the others parked.
+        let parked = pool.shared.parked.load(Ordering::Relaxed);
+        if parked == others {
+            return Poll::Ready(());
+        }
+        assert!(
+            Instant::now() < end,
+            "the other workers did not park: {parked} of {others} count themselves parked"
+        );
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 /// The backends of the driver of this target. The watcher waits with its deadline in the driver.
@@ -334,7 +353,7 @@ fn a_movable_task_that_a_local_task_makes_ready_runs_while_the_next_local_task_h
         let start = {
             let ran = Arc::clone(&ran);
             handle.spawn_movable(async move {
-                others_parked();
+                others_parked().await;
                 // Both local tasks stay on this worker, and its next local turn polls them in this order.
                 let made = Arc::clone(&ran);
                 drop(spawn_local(async move { drop(spawn_movable(marker(made)).unwrap()) }).unwrap());
@@ -363,7 +382,7 @@ fn a_movable_task_that_a_poll_makes_ready_runs_while_that_poll_holds_the_worker(
         let holder = {
             let ran = Arc::clone(&ran);
             handle.spawn_movable(async move {
-                others_parked();
+                others_parked().await;
                 drop(spawn_movable(marker(Arc::clone(&ran))).unwrap());
                 hold_until(&ran)
             })
@@ -405,7 +424,7 @@ fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_tha
         let holder = {
             let ran = Arc::clone(&ran);
             handle.spawn_movable(async move {
-                others_parked();
+                others_parked().await;
                 drop(spawn_movable(marker(Arc::clone(&ran))).unwrap());
                 hold_until(&ran)
             })
@@ -416,6 +435,95 @@ fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_tha
             "on {backend:?}, the ready movable task waited for the whole poll that made it ready, after the pool was idle"
         );
         drop(pool);
+        drop(handle);
+        drop(runtime.shutdown());
+    }
+}
+
+/// R426: a movable task spawns 64 tasks one at a time, as an accept loop does: after each spawn, it
+/// waits until that task made its first poll. Before each spawn, the three other workers of the
+/// pool are parked. A spread spawn gives each first poll to a parked worker, also when the worker of
+/// the spawn is idle before that worker wakes, so the first polls run on at least three workers. A
+/// spawn keeps its first poll on the worker of the spawn, and wakes no worker. Only the watcher can
+/// move such a task, after it waited a whole interval while the system held that worker.
+#[test]
+fn a_spread_spawn_makes_its_first_poll_on_a_parked_worker_and_a_spawn_on_the_worker_of_the_spawn() {
+    const WORKERS: u32 = 4;
+    const TASKS: usize = 64;
+    for &backend in BACKENDS {
+        let runtime = Runtime::builder()
+            .movable_workers(WORKERS)
+            .driver(Config::new().backend(backend))
+            .build()
+            .unwrap();
+        let handle = runtime.handle().unwrap();
+        for place in [Place::Spread, Place::Here] {
+            let (sent, polls) = mpsc::channel();
+            let accepts = handle
+                .spawn_movable(async move {
+                    for _ in 0..TASKS {
+                        others_parked().await;
+                        // The worker of the first poll, and the waker of the loop.
+                        let first = Arc::new((AtomicU32::new(u32::MAX), Mutex::new(None::<Waker>)));
+                        let task = {
+                            let first = Arc::clone(&first);
+                            async move {
+                                first.0.store(lane(), Ordering::Release);
+                                let waker = first.1.lock().unwrap().take();
+                                if let Some(waker) = waker {
+                                    waker.wake();
+                                }
+                            }
+                        };
+                        let spawner = lane();
+                        let spawned = match place {
+                            Place::Here => spawn_movable(task),
+                            Place::Spread => spawn_movable_spread(task),
+                        };
+                        drop(spawned.unwrap());
+                        let worker = poll_fn(|cx| {
+                            *first.1.lock().unwrap() = Some(cx.waker().clone());
+                            match first.0.load(Ordering::Acquire) {
+                                u32::MAX => Poll::Pending,
+                                worker => Poll::Ready(worker),
+                            }
+                        })
+                        .await;
+                        sent.send((spawner, worker)).unwrap();
+                    }
+                })
+                .unwrap();
+            let polls: Vec<(u32, u32)> = (0..TASKS)
+                .map(|_| {
+                    polls
+                        .recv_timeout(STALL)
+                        .unwrap_or_else(|_| panic!("on {backend:?}, a {place:?} task made no first poll"))
+                })
+                .collect();
+            assert_matches!(accepts.join_blocking(), Outcome::Completed(()));
+            match place {
+                Place::Spread => {
+                    assert!(
+                        polls.iter().all(|&(spawner, polled)| spawner != polled),
+                        "on {backend:?}, a spread spawn made its first poll on the worker of the spawn, with each other worker parked: {polls:?}"
+                    );
+                    let workers = (0..WORKERS)
+                        .filter(|&worker| polls.iter().any(|&(_, polled)| polled == worker))
+                        .count();
+                    assert!(
+                        workers >= 3,
+                        "on {backend:?}, the first polls of the spread spawns ran on {workers} workers: {polls:?}"
+                    );
+                }
+                Place::Here => {
+                    let moved = polls.iter().filter(|&&(spawner, polled)| spawner != polled).count();
+                    assert!(
+                        moved < TASKS / 2,
+                        "on {backend:?}, {moved} of {TASKS} spawns made their first poll on another worker: {polls:?}"
+                    );
+                }
+            }
+        }
         drop(handle);
         drop(runtime.shutdown());
     }

@@ -22,6 +22,7 @@ its worker, also when its future is `Send`. Only a movable task moves between wo
 | `spawn_local(future)` | The owner of this thread, for the life of the task | Any, also `!Send` | Any |
 | `handle.spawn_on(worker, factory)` | Local worker `worker`, for the life of the task. The `Send` factory makes the future there | Any, also `!Send` | `Send` |
 | `spawn_movable(future)`, `handle.spawn_movable(future)` | Each movable worker can poll it, one at a time. An idle worker can steal it | `Send` | `Send` |
+| `spawn_movable_spread(future)` | As `spawn_movable`. On a movable worker, a parked worker makes the first poll ([where a spawned task starts](scheduling.md#where-a-spawned-task-starts)) | `Send` | `Send` |
 
 Each spawn gives a `JoinHandle` with the same [outcomes](#join-and-cancel), and each refusal gives
 the future back. [Spawn movable work](runtime.md#spawn-movable-work) gives the movable spawn, its
@@ -101,7 +102,7 @@ as one more copy in a frame. rsasync keeps these copies few, in each build profi
 | --- | --- |
 | `runtime.block_on(root)` | 1. The owner polls `root` in the place where the call put it, with no copy of its own |
 | `owner.block_on(root)` of a `LocalOwner` | 2 |
-| `spawn_movable(future)`, `handle.spawn_movable(future)` | At most 4, until the future is in its task |
+| `spawn_movable(future)`, `spawn_movable_spread(future)`, `handle.spawn_movable(future)` | At most 4, until the future is in its task |
 | `spawn_local(future)` | At most 5, until the future is in its task |
 
 No frame of rsasync holds more than two copies of the future and 16 KiB. The caller holds the

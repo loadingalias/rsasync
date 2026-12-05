@@ -667,3 +667,8 @@ A completion waits while the worker of its home is in a poll, also when other wo
 only the worker that owns a ring or a poller takes its completions. Keep each poll short, or give long work
 to the blocking service. A task that is ready waits at most about 2 ms for a busy worker while another
 worker is parked ([a task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker)).
+
+In an accept loop, spawn the task of each connection with `task::spawn_movable_spread`. A parked
+worker then polls the task first, so the operations of the connection start at its driver. With
+`task::spawn_movable`, each connection starts at the driver of the loop while the other workers are
+parked ([where a spawned task starts](scheduling.md#where-a-spawned-task-starts)).

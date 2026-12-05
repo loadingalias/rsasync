@@ -49,6 +49,33 @@ when the data of several streams came. The second task that it queues wakes an i
 next turn of the pool then ends after its first task, so the idle worker gets its wake and takes a
 part of the tasks.
 
+## Where a spawned task starts
+
+Each operation of a movable task runs at the driver of the worker that starts it, until the
+operation ends. So the worker that polls a task first also takes the completions of its first
+operations. A spawn on a movable worker selects that worker:
+
+| Call | The first poll |
+| --- | --- |
+| `task::spawn_movable(future)` | On this worker, after its current poll. The spawn wakes no worker |
+| `task::spawn_movable_spread(future)` | On a parked worker, which the spawn wakes at once. With no parked worker, on this worker |
+
+A spawn on a thread that is not a movable worker starts its task on the next movable worker in
+turn, with both calls.
+
+Use `spawn_movable_spread` for a task that keeps operations for a long time, such as the task of
+each connection of an accept loop. With `spawn_movable`, each connection of the loop starts at the
+driver of the loop while the other workers are parked. That driver then holds the operations of
+each connection in its bounded table (`Config::operations`). Use `spawn_movable` for a short task
+that this worker can poll next, such as the handler of one request. A spread costs a write of the
+wake descriptor of another worker and the wake of that worker, and the task moves to another core.
+
+No other worker takes the task from the worker that the spread selected, until that worker
+runs. This matters in an accept loop: after its spawn, the worker of the loop is idle, and
+it would otherwise take the task back before the parked worker wakes. A spread selects the
+[watcher](#a-task-that-waits-for-a-busy-worker) last, so it keeps watching while another worker is
+parked.
+
 ## A task that waits for a busy worker
 
 A movable task that becomes ready on a worker goes to the queue of that worker, which polls it

@@ -1436,8 +1436,15 @@ fn block_on_and_each_spawn_hold_few_copies_of_a_large_future_on_the_stack() {
 
     let future = large();
     // The runtime lives until the join: its drop cancels a task that the worker did not poll yet.
-    let (_runtime, task) = on_stack_of("spawn_movable", 4, move || {
+    let (runtime, task) = on_stack_of("spawn_movable", 4, move || {
         let task = runtime.block_on(async move { crate::task::spawn_movable(*future).ok() });
+        (runtime, task.ok().flatten())
+    });
+    assert_matches!(task.unwrap().join_blocking(), TaskOutcome::Completed(()));
+
+    let future = large();
+    let (_runtime, task) = on_stack_of("spawn_movable_spread", 4, move || {
+        let task = runtime.block_on(async move { crate::task::spawn_movable_spread(*future).ok() });
         (runtime, task.ok().flatten())
     });
     assert_matches!(task.unwrap().join_blocking(), TaskOutcome::Completed(()));

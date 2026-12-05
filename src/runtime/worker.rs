@@ -121,7 +121,7 @@ pub(super) fn run(start: Start, inbox: mpsc::Receiver<Message>, ready: oneshot::
                     let served = owner.serve(serve_movable(Arc::clone(&pool), lane, inbox, steal));
                     // The tasks of this worker wait in its queue and its list for a thief.
                     if served.is_err() {
-                        pool.worker_failed();
+                        pool.worker_failed(lane);
                     }
                     served
                 }
