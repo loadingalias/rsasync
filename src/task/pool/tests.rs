@@ -297,9 +297,8 @@ fn hold_until(ran: &AtomicBool) -> bool {
 
 /// Waits until each other worker of the pool of this thread is parked, so that only a wake can
 /// bring one of them to a task. A worker that still searches after an earlier wake would take the
-/// task with no wake. It yields at each look: a balance wake of this worker waits in its outbox
-/// until its next drive, and the worker that the wake took counts itself parked again only after
-/// that wake.
+/// task with no wake. It yields at each look, so that this worker turns its driver and sends the
+/// wakes of its outbox between the looks.
 async fn others_parked() {
     let pool = current();
     let others = pool.lanes() - 1;
@@ -435,6 +434,46 @@ fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_tha
             "on {backend:?}, the ready movable task waited for the whole poll that made it ready, after the pool was idle"
         );
         drop(pool);
+        drop(handle);
+        drop(runtime.shutdown());
+    }
+}
+
+/// A worker holds its thread after it made two movable tasks ready. The second one wakes the
+/// parked worker that does not watch, at once: a wake that waits for the next drive of the worker
+/// that holds its thread never comes, and the claim took the mark of that worker. The watcher takes
+/// the first task, which holds its worker until the second task ran, so only the woken worker can
+/// run both (R425).
+#[test]
+fn a_balance_wake_reaches_a_parked_worker_while_the_worker_that_sent_it_holds_its_thread() {
+    for &backend in BACKENDS {
+        let runtime = Runtime::builder()
+            .movable_workers(3)
+            .driver(Config::new().backend(backend))
+            .build()
+            .unwrap();
+        let handle = runtime.handle().unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let (held, result) = mpsc::channel();
+        let holder = {
+            let ran = Arc::clone(&ran);
+            handle.spawn_movable(async move {
+                others_parked().await;
+                let first = Arc::clone(&ran);
+                drop(spawn_movable(async move { held.send(hold_until(&first)).unwrap() }).unwrap());
+                drop(spawn_movable(marker(Arc::clone(&ran))).unwrap());
+                hold_until(&ran)
+            })
+        };
+        assert_matches!(
+            holder.unwrap().join_blocking(),
+            Outcome::Completed(true),
+            "on {backend:?}, the second ready task waited for the whole poll of the worker that made it ready"
+        );
+        assert!(
+            result.recv().unwrap(),
+            "on {backend:?}, the second ready task waited for the whole hold of the first one"
+        );
         drop(handle);
         drop(runtime.shutdown());
     }

@@ -143,18 +143,6 @@ thread_local! {
         )
     )]
     static TURNING: Cell<bool> = Cell::new(false);
-
-    /// The worker of this thread woke a parked worker. The wake waits in the outbox of the owner of
-    /// this thread until the root future returns, so the turn that runs, or the next one, ends
-    /// after its task.
-    #[cfg_attr(
-        not(all(test, loom)),
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "the loom form of the macro takes no `const` block, and both forms take this one"
-        )
-    )]
-    static WOKE: Cell<bool> = Cell::new(false);
 }
 
 /// A live task in its slot: its cell, which holds its waker.
@@ -441,15 +429,12 @@ impl Shared {
         }
     }
 
-    /// Wakes one parked worker, as `claim_parked` selects it.
+    /// Wakes one parked worker, as `claim_parked` selects it. The wake ends its park at once: a
+    /// wake in the outbox of this worker would wait for its next drive, after a long poll or a local
+    /// task that blocks, and the claim took the mark that another wake would find.
     fn unpark_one(&self) {
         if let Some(lane) = self.claim_parked(AWAKE) {
-            let _ = self.lanes[lane as usize].owner.with(|home| home.wake_root());
-            // Also outside a turn, for a wake from the driver: the next turn then ends after its
-            // first task.
-            if self.lane_of_thread().is_some() {
-                WOKE.with(|woke| woke.set(true));
-            }
+            let _ = self.lanes[lane as usize].owner.with(|home| home.wake_root_now());
         }
     }
 
@@ -1108,10 +1093,6 @@ impl Pool {
                 return if self.ended() { Turn::Ended } else { Turn::Idle };
             };
             self.run(lane, slot);
-            // A parked worker that this turn woke steals only after the flush of the wake.
-            if WOKE.with(|woke| woke.replace(false)) {
-                return Turn::Busy;
-            }
         }
         Turn::Busy
     }

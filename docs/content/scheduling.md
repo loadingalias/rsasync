@@ -94,7 +94,8 @@ about 15 to 19 µs of CPU, so the watcher used at most about 0.02 cores while th
 busy. The latency of the requests of a movable echo server did not change.
 
 One wait stays: a completion waits while the worker of its home is in a poll, because only that
-worker takes the completions of its ring or poller. Keep each poll short, or give long work to the
+worker takes the completions of its ring or poller. Keep each poll short: give CPU work that cannot
+yield to the [compute service](blocking-service.md#the-compute-service), and a blocking call to the
 [blocking service](blocking-service.md).
 
 ## Poll budget
