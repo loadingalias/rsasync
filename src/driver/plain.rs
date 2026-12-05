@@ -292,6 +292,27 @@ pub(super) fn file_ended(held: &mut Held) {
     }
 }
 
+/// The abandoned rule at the home of an operation of `kind` of a movable resource that dropped, with
+/// its `result` and its resources `held`. No direction takes the state that the operation leaves,
+/// so the home applies the rule to the state that its chain carried. Gives the bytes that the
+/// dropped sends of the direction sent, which no close reports, as a drop of a stream of the driver
+/// gives them ([`Driver::dropped_sent`]).
+pub(super) fn dropped_sent(kind: Kind, result: i32, mut held: Held) -> usize {
+    let mut flow = held
+        .plain
+        .as_mut()
+        .and_then(|plain| plain.chain.take())
+        .map(|mut chain| mem::take(&mut chain.flow))
+        .unwrap_or_default();
+    if matches!(kind, Kind::Send | Kind::SendAll | Kind::Vectored) {
+        flow.abandon(kind, result, held);
+    }
+    match flow.count() {
+        tcp::SendCount::Sent(sent) => sent,
+        _ => 0,
+    }
+}
+
 /// The operation of a direction whose result no consumer took.
 #[derive(Debug)]
 struct Tail {

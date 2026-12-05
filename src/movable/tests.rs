@@ -28,6 +28,7 @@ use crate::driver::{
 };
 use crate::runtime::Runtime;
 use crate::sync::Arc;
+use crate::task::tests::{next_wake, wake_after};
 use crate::task::{self, JoinHandle, Outcome};
 
 fn loopback() -> SocketAddr {
@@ -116,20 +117,6 @@ async fn away_from(home: ThreadId) -> Option<Blocked> {
 /// Polls `future` one time.
 async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
     poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
-}
-
-/// Waits for the next wake of the task.
-async fn next_wake() {
-    let mut waited = false;
-    poll_fn(|_| {
-        if waited {
-            Poll::Ready(())
-        } else {
-            waited = true;
-            Poll::Pending
-        }
-    })
-    .await;
 }
 
 /// Gives the output of `future`, and the thread of the poll that gave it, which is never `home`:
@@ -428,7 +415,7 @@ fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves(backend:
                     break accepted;
                 }
                 assert!(start.elapsed() < Duration::from_secs(20), "the drain sent nothing");
-                next_wake_soon().await;
+                wake_after(Duration::from_millis(10)).await;
             };
             // The peer does not read, so the socket buffers hold only a part of the bytes.
             assert!(paused < end, "the kernel took {paused} of {end} bytes");
@@ -438,7 +425,7 @@ fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves(backend:
             let start = std::time::Instant::now();
             while stream.accepted().unwrap().bytes < end {
                 assert!(start.elapsed() < Duration::from_secs(20), "the queue did not drain");
-                next_wake_soon().await;
+                wake_after(Duration::from_millis(10)).await;
             }
             (end, stream.accepted().unwrap().bytes)
         })
@@ -491,16 +478,6 @@ fn a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once(back
     let _client = client(&addressed);
     assert!(matches!(task.join_blocking(), Outcome::Completed(())));
     assert_eq!(crate::driver::tests::taken(&log), ["released"; 3]);
-}
-
-/// Yields to the pool for about 10 ms, so the task polls again later with no call on a stream.
-async fn next_wake_soon() {
-    let waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(10));
-        waker.wake();
-    });
-    next_wake().await;
 }
 
 /// R411: a worker counts itself parked only while its home waits. So one wake from a thread that
@@ -656,7 +633,7 @@ fn a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_recei
             let start = Instant::now();
             while polls.load(Ordering::Relaxed) == 0 {
                 assert!(start.elapsed() < Duration::from_secs(20), "the receive did not start");
-                next_wake_soon().await;
+                wake_after(Duration::from_millis(10)).await;
             }
             // The other task waits, and it holds no lock of the stream.
             let end = stream.lock().unwrap().admit(Lease::from(b"response".to_vec())).unwrap();
@@ -1217,7 +1194,7 @@ async fn within<F: Future + Unpin>(mut future: F) -> F::Output {
             start.elapsed() < Duration::from_secs(10),
             "the operation did not end at the driver of this worker"
         );
-        next_wake_soon().await;
+        wake_after(Duration::from_millis(10)).await;
     }
 }
 
@@ -1739,3 +1716,5 @@ backends! {
     a_movable_file_runs_each_call_while_its_task_moves,
     the_close_of_a_movable_file_waits_for_the_operations_of_each_home,
 }
+
+mod surfaces;

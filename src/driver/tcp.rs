@@ -1233,7 +1233,7 @@ enum Closing {
 
 impl Directions {
     /// The count that the write direction owes.
-    const fn count(&self) -> SendCount {
+    pub(super) const fn count(&self) -> SendCount {
         match self.sent {
             Sent::Ok | Sent::Queued | Sent::Reported => SendCount::Settled,
             Sent::Owe => SendCount::Sent(self.unreported),
@@ -1935,8 +1935,11 @@ pub(super) fn count(result: i32) -> io::Result<usize> {
 
 /// The abandoned rule: the home applies it to the result of an operation of `tag` whose consumer
 /// ended its interest. It closes the socket or the file that the operation made, and the
-/// directions of the resource of `tag` take the rest ([`Directions::abandon`]).
-pub(super) fn abandon(resources: &mut Resources, tag: Tag, result: i32, mut held: Held) {
+/// directions of the resource of `tag` take the rest ([`Directions::abandon`]). An operation of a
+/// movable resource has no resource of the driver: its consumer is its direction, so the resource
+/// dropped. Gives the bytes that the dropped sends of that resource sent, for the shutdown report,
+/// and 0 for each other operation: a resource of the driver gives them at its close.
+pub(super) fn abandon(resources: &mut Resources, tag: Tag, result: i32, mut held: Held) -> usize {
     #[cfg(unix)]
     let closes = matches!(tag.kind, Kind::Connect | Kind::Bind | Kind::File(_));
     #[cfg(target_os = "windows")]
@@ -1947,10 +1950,13 @@ pub(super) fn abandon(resources: &mut Resources, tag: Tag, result: i32, mut held
         if let Some(socket) = held.accepted {
             drop(resources.release(socket));
         }
-        return;
+        return 0;
     }
     let Some(resource) = tag.resource else {
-        return;
+        return cfg_select! {
+            all(feature = "movable", unix) => super::plain::dropped_sent(tag.kind, result, held),
+            _ => 0,
+        };
     };
     // A stream that the home gave to a future that dropped before it took it goes back to a
     // descriptor.
@@ -1963,6 +1969,7 @@ pub(super) fn abandon(resources: &mut Resources, tag: Tag, result: i32, mut held
     if let Some(owned) = resources.get(resource) {
         owned.directions.abandon(tag.kind, result, held);
     }
+    0
 }
 
 /// The consumer of the operation `id` of `tag` took its result ([`Directions::taken`]).
@@ -4097,8 +4104,7 @@ impl Driver {
             #[cfg(all(feature = "local", unix))]
             Closing::Dropped => {
                 if let SendCount::Sent(sent) = closed.sent {
-                    let sent = u64::try_from(sent).unwrap_or(u64::MAX);
-                    self.dropped_sent = self.dropped_sent.saturating_add(sent);
+                    self.shared.add_dropped_sent(sent);
                 }
             }
         }

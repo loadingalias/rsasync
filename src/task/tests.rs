@@ -37,6 +37,42 @@ pub(crate) async fn yield_once() {
     .await;
 }
 
+/// Waits for the next wake of the task.
+#[cfg(all(
+    not(loom),
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) async fn next_wake() {
+    let mut waited = false;
+    poll_fn(|_| {
+        if waited {
+            Poll::Ready(())
+        } else {
+            waited = true;
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Yields to the owner for about `time`, so it turns its driver, and the task polls again later.
+/// A wake of its own can poll the task again before the driver turns: a worker of the movable pool
+/// polls up to a full queue of tasks in one turn.
+#[cfg(all(
+    not(loom),
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) async fn wake_after(time: core::time::Duration) {
+    let waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+    std::thread::spawn(move || {
+        std::thread::sleep(time);
+        waker.wake();
+    });
+    next_wake().await;
+}
+
 /// Polls `future` one time, and gives the result of that poll.
 async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     poll_fn(|cx: &mut Context<'_>| Poll::Ready(future.as_mut().poll(cx))).await

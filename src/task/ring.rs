@@ -108,14 +108,14 @@ impl RingOwner {
     }
 
     /// Runs `root`, the loop of a worker, as [`RingOwner::block_on`] does. `root` gives the drain
-    /// of the end and the count of [`Driver::dropped_sent`] at its end. After the tasks ended, the
-    /// driver runs until no operation runs or until the end of the drain. Then the teardown cancels
-    /// each operation that still runs, and it waits for each terminal event, with no deadline.
+    /// of the end. After the tasks ended, the driver runs until no operation runs or until the end
+    /// of the drain. Then the teardown cancels each operation that still runs, and it waits for
+    /// each terminal event, with no deadline.
     ///
     /// # Errors
     ///
     /// As for [`RingOwner::block_on`].
-    pub(crate) fn serve<F: Future<Output = (Drain, u64)>>(self, root: F) -> Result<Ended, Failure> {
+    pub(crate) fn serve<F: Future<Output = Drain>>(self, root: F) -> Result<Ended, Failure> {
         let mut enter = Enter::new(&self.local);
         let mut drive = Drive {
             #[cfg(feature = "movable")]
@@ -124,7 +124,7 @@ impl RingOwner {
         };
         let output = self.local.block_on(pin!(root), &mut drive);
         enter.ended = output.is_ok();
-        let (drain, sent) = output?;
+        let drain = output?;
         let cancelled = self.local.cancelled.get();
         self.local.lazy.set(None);
         let mut slot = self.local.driver.borrow_mut();
@@ -152,12 +152,10 @@ impl RingOwner {
                 .map_err(Failure::Driver)?;
             }
         }
-        let sent = driver.dropped_sent().saturating_sub(sent);
         let teardown = driver.teardown().map_err(Failure::Driver)?;
         Ok(Ended {
             cancelled,
             debt: teardown.cancelled(),
-            sent,
             kept: teardown.kept(),
             expired,
         })
@@ -215,8 +213,6 @@ pub(crate) struct Ended {
     pub(crate) cancelled: u32,
     /// The operations that still ran at the deadline, which the teardown cancelled.
     pub(crate) debt: u32,
-    /// The bytes that dropped sends had sent when the closes of their resources ended them.
-    pub(crate) sent: u64,
     /// The children with `End::Keep` that still ran at the teardown.
     pub(crate) kept: u32,
     /// The deadline came while an operation still ran.

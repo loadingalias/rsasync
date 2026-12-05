@@ -92,7 +92,7 @@ use crate::buffer::PoolRefused;
 use crate::capacity::Budget;
 use crate::channel::{self, TrySendError, mpsc};
 use crate::clock::{self, NativeClock, Until};
-use crate::driver::{self, Config};
+use crate::driver::{self, Config, DroppedSent};
 use crate::memory::room;
 use crate::sync::{Arc, try_arc};
 #[cfg(feature = "movable")]
@@ -466,10 +466,12 @@ impl Builder {
             routes,
             stops,
             reports,
+            sent,
             ..
         } = started;
         Ok(Runtime {
             workers: workers.into_boxed_slice(),
+            sent: sent.into_boxed_slice(),
             handle: Handle {
                 routes: routes.into_boxed_slice(),
                 blocking: submitter,
@@ -527,6 +529,8 @@ struct Started {
     /// The inbox of each movable worker, which gets only its stop.
     stops: Vec<mpsc::Sender<Message>>,
     reports: Vec<WorkerReport>,
+    /// The count of the dropped sends of the driver of each worker, in the order of `workers`.
+    sent: Vec<DroppedSent>,
     cleanup: Vec<Cleanup>,
 }
 
@@ -543,6 +547,7 @@ impl Started {
             routes: table(workers)?,
             stops: table(workers)?,
             reports: table(workers)?,
+            sent: table(workers)?,
             cleanup: table(workers)?,
         })
     }
@@ -568,8 +573,9 @@ impl Started {
             .spawn(move || worker::run(start, inbox, ready))
             .map_err(|error| failed(WorkerError::Thread(error)))?;
         match ready_wait.recv_blocking() {
-            Ok(Ok((report, placer))) => {
+            Ok(Ok((report, placer, sent))) => {
                 self.workers.push(thread);
+                self.sent.push(sent);
                 if movable {
                     self.stops.push(sender);
                 } else {
@@ -643,6 +649,8 @@ fn finish(thread: Thread<io::Result<Ended>>) -> (Outcome, Ended) {
 /// returns from its poll stops the drop.
 pub struct Runtime {
     workers: Box<[Thread<io::Result<Ended>>]>,
+    /// The count of the dropped sends of the driver of each worker, in the order of `workers`.
+    sent: Box<[DroppedSent]>,
     handle: Handle,
     /// The inbox of each movable worker, which gets only its stop.
     stops: Box<[mpsc::Sender<Message>]>,
@@ -794,16 +802,27 @@ impl Runtime {
             .map_or(Drain::Unbounded, |deadline| {
                 Drain::Until(Until::new(deadline, self.clock))
             });
+        // The report counts the bytes of the sends that the shutdown drops, from here: the close
+        // of the pool cancels the movable tasks, and their sends end at their homes, on any worker.
+        for sent in &mut self.sent {
+            sent.mark();
+        }
         self.close(drain);
         let workers = core::mem::take(&mut self.workers)
             .into_iter()
+            .zip(&self.sent)
             .zip(0..)
-            .map(|(thread, index)| {
+            .map(|((thread, sent), index)| {
                 let (outcome, ended) = finish(thread);
+                let sent = match outcome {
+                    Outcome::Joined => sent.since_mark(),
+                    _ => 0,
+                };
                 WorkerShutdown {
                     worker: WorkerId(index),
                     outcome,
                     ended,
+                    sent,
                 }
             })
             .collect();
@@ -1250,6 +1269,7 @@ pub struct WorkerShutdown {
     worker: WorkerId,
     outcome: Outcome,
     ended: Ended,
+    sent: u64,
 }
 
 impl WorkerShutdown {
@@ -1278,10 +1298,12 @@ impl WorkerShutdown {
         self.ended.debt
     }
 
-    /// The bytes that dropped sends had sent when the shutdown closed their resources.
+    /// The bytes that dropped sends had sent when the shutdown closed their resources: of the
+    /// resources of the tasks of this worker, and of the movable resources whose sends this worker
+    /// started.
     #[must_use]
     pub const fn sent(&self) -> u64 {
-        self.ended.sent
+        self.sent
     }
 
     /// The children with `End::Keep` that still ran. They run on, and nothing reaps them now.

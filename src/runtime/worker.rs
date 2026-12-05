@@ -13,12 +13,12 @@ use crate::blocking::Submitter;
 use crate::capacity::Budget;
 use crate::channel::{mpsc, oneshot};
 use crate::clock::NativeClock;
-use crate::driver::{self, Config, Driver};
+use crate::driver::{self, Config, Driver, DroppedSent};
 #[cfg(feature = "movable")]
 use crate::sync::Arc;
 #[cfg(feature = "movable")]
 use crate::task::{self, Pool};
-use crate::task::{Drain, Ended, Failure, Job, Placer, RingOwner, with_driver};
+use crate::task::{Drain, Ended, Failure, Job, Placer, RingOwner};
 use crate::time::Suspend;
 use crate::timer::Timers;
 
@@ -74,8 +74,9 @@ pub(super) struct Start {
     pub(super) shared: CpuSet,
 }
 
-/// The ready report of a worker, or why it did not start.
-pub(super) type Ready = Result<(WorkerReport, Placer), WorkerError>;
+/// The ready report of a worker, with the count of the dropped sends of its driver, or why it did
+/// not start.
+pub(super) type Ready = Result<(WorkerReport, Placer, DroppedSent), WorkerError>;
 
 /// The timer storage of an owner, and the native clock that pauses while the system is
 /// suspended, which drives it.
@@ -98,7 +99,7 @@ pub(super) fn run(start: Start, inbox: mpsc::Receiver<Message>, ready: oneshot::
         Role::Movable(lane) => (Some(lane), start.pool.clone()),
     };
     match prepare(start) {
-        Ok((owner, report, steal)) => {
+        Ok((owner, report, steal, sent)) => {
             #[cfg(feature = "movable")]
             let mut owner = owner;
             #[cfg(feature = "movable")]
@@ -110,7 +111,7 @@ pub(super) fn run(start: Start, inbox: mpsc::Receiver<Message>, ready: oneshot::
             }
             let placer = owner.placer(&budget);
             // The start waits for the report, so only a start that ended can refuse it.
-            if ready.send(Ok((report, placer))).is_err() {
+            if ready.send(Ok((report, placer, sent))).is_err() {
                 return Ok(Ended::default());
             }
             #[cfg(not(feature = "movable"))]
@@ -143,7 +144,7 @@ pub(super) fn run(start: Start, inbox: mpsc::Receiver<Message>, ready: oneshot::
 /// Applies the placement of the worker, and makes its driver, its tables, and its timers on this
 /// thread, so that their memory is local to its node. Gives the owner, the report, and the
 /// generator of the steals of a movable worker.
-fn prepare(start: Start) -> Result<(RingOwner, WorkerReport, ChaCha20Rng), WorkerError> {
+fn prepare(start: Start) -> Result<(RingOwner, WorkerReport, ChaCha20Rng, DroppedSent), WorkerError> {
     let Start {
         role,
         #[cfg(feature = "movable")]
@@ -180,6 +181,7 @@ fn prepare(start: Start) -> Result<(RingOwner, WorkerReport, ChaCha20Rng), Worke
             .map_err(|error| WorkerError::Driver(driver::Error::System(error)))?;
     }
     let report = driver.report();
+    let sent = driver.dropped_sent();
     let mut owner = RingOwner::new(&budget, slots, driver).map_err(WorkerError::Owner)?;
     let (timers, clock) = timers(&budget, limits).map_err(WorkerError::Timers)?;
     owner
@@ -197,19 +199,19 @@ fn prepare(start: Start) -> Result<(RingOwner, WorkerReport, ChaCha20Rng), Worke
         shared,
         driver: report,
     };
-    Ok((owner, report, steal))
+    Ok((owner, report, steal, sent))
 }
 
 /// The root of a movable worker: it runs the turns of `lane` of `pool` until the pool closed and
 /// its last task ended. Each steal starts at a value of `steal`. Then it takes the stop, which the
-/// close sends, and gives its drain, and the count of `Driver::dropped_sent` at that time.
+/// close sends, and gives its drain.
 #[cfg(feature = "movable")]
 async fn serve_movable(
     pool: Arc<Pool>,
     lane: u32,
     mut inbox: mpsc::Receiver<Message>,
     mut steal: ChaCha20Rng,
-) -> (Drain, u64) {
+) -> Drain {
     task::serve_pool(&pool, lane, || steal.next_u32()).await;
     pool.detach(lane);
     // A movable worker gets no factory spawn, only its stop.
@@ -221,15 +223,13 @@ async fn serve_movable(
         }
     };
     inbox.close();
-    let sent = with_driver((), |driver, ()| driver.dropped_sent()).unwrap_or(0);
-    (drain, sent)
+    drain
 }
 
 /// The root of a worker: it runs each job of the inbox until the stop. Then it closes the inbox,
-/// and each job that waits there drops, so its task ends with `Cancelled`.
-/// Gives the drain of the stop, and the count of `Driver::dropped_sent` at the stop, so the end
-/// counts only what the stop ended.
-async fn serve(mut inbox: mpsc::Receiver<Message>) -> (Drain, u64) {
+/// and each job that waits there drops, so its task ends with `Cancelled`. Gives the drain of the
+/// stop.
+async fn serve(mut inbox: mpsc::Receiver<Message>) -> Drain {
     let drain = loop {
         match inbox.recv().await {
             Ok(Message::Job(job)) => job.run(),
@@ -242,6 +242,5 @@ async fn serve(mut inbox: mpsc::Receiver<Message>) -> (Drain, u64) {
     while let Ok(message) = inbox.try_recv() {
         drop(message);
     }
-    let sent = with_driver((), |driver, ()| driver.dropped_sent()).unwrap_or(0);
-    (drain, sent)
+    drain
 }

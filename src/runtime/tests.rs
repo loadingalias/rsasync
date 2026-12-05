@@ -1050,42 +1050,6 @@ fn a_spawn_after_the_start_of_a_shutdown_refuses_with_closed() {
     );
 }
 
-/// A send of a cancelled task to a peer that never reads ends at the close of its stream, and the
-/// report gives the bytes that it had sent: the peer reads exactly that many before the end of the
-/// stream. The task never polls the send, so the send is still its operation when the shutdown
-/// cancels the task: a send that fills the buffer of the socket ends with its partial count, and a
-/// task that took that count would end before the shutdown.
-#[test]
-fn the_report_gives_the_count_of_a_send_that_a_peer_never_read() {
-    use std::io::Read as _;
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let runtime = Runtime::builder().local_workers(1).build().unwrap();
-    let mut handle = runtime.handle().unwrap();
-    let _task = handle
-        .spawn_on(WorkerId::new(0), move || async move {
-            let mut stream = crate::local::TcpStream::connect(address, driver::TcpOptions::default())
-                .unwrap()
-                .await
-                .unwrap()
-                .unwrap();
-            let lease = crate::buffer::Lease::from(alloc::vec![7; 64 << 20]);
-            let _send = stream.send(lease).unwrap();
-            pending::<()>().await;
-        })
-        .unwrap();
-    let mut peer = listener.accept().unwrap().0;
-    // The send is in the kernel once bytes reach the peer.
-    while peer.peek(&mut [0; 1]).unwrap() == 0 {}
-    let report = runtime.shutdown();
-    let sent = report.workers()[0].sent();
-    assert!(sent > 0, "the report gives no count");
-    let mut received = Vec::new();
-    peer.read_to_end(&mut received).unwrap();
-    assert_eq!(u64::try_from(received.len()).unwrap(), sent);
-}
-
 /// Whether the process `pid` is a zombie, or `None` when no process has the ID: from `/proc` on
 /// Linux, and from `ps` on macOS.
 fn zombie(pid: u32) -> Option<bool> {

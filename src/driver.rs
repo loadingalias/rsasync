@@ -1748,9 +1748,57 @@ struct Shared {
     /// The wake of the port: a packet that another thread posts, which ends a wait.
     #[cfg(target_os = "windows")]
     wake: iocp::Wake,
+    /// The bytes that dropped sends had sent when the closes of their dropped resources ended
+    /// them: of a resource of this driver, and at the home of a send of a movable resource. Only
+    /// the thread of the driver adds, and the shutdown of a runtime reads it ([`DroppedSent`]).
+    #[cfg(all(feature = "local", unix))]
+    dropped_sent: AtomicU64,
+}
+
+/// The count of the bytes that the dropped sends of one driver had sent ([`Shared::dropped_sent`]),
+/// which the shutdown of a runtime reads on its own thread: a mark at its start, and the count after
+/// the join of the worker of the driver.
+#[cfg(all(feature = "local", unix))]
+#[derive(Debug)]
+pub(crate) struct DroppedSent {
+    shared: Arc<Shared>,
+    mark: u64,
+}
+
+#[cfg(all(feature = "local", unix))]
+impl DroppedSent {
+    /// Marks the count now: the shutdown counts from here.
+    pub(crate) fn mark(&mut self) {
+        self.mark = self.count();
+    }
+
+    /// The bytes that the count got after the mark.
+    pub(crate) fn since_mark(&self) -> u64 {
+        self.count().saturating_sub(self.mark)
+    }
+
+    fn count(&self) -> u64 {
+        // Ordering: `Relaxed`: the join of the thread of the driver orders each add before the
+        // read at the end, and the mark is a read of a count that the driver changes meanwhile.
+        self.shared.dropped_sent.load(Ordering::Relaxed)
+    }
 }
 
 impl Shared {
+    /// Adds `sent`, the bytes that the dropped sends of a dropped resource sent, to the count of
+    /// the shutdown report. A driver of no runtime counts nothing.
+    fn add_dropped_sent(&self, sent: usize) {
+        #[cfg(all(feature = "local", unix))]
+        {
+            let sent = u64::try_from(sent).unwrap_or(u64::MAX);
+            // Ordering: `Relaxed`: only the thread of the driver adds, as `DroppedSent::get` says.
+            let total = self.dropped_sent.load(Ordering::Relaxed).saturating_add(sent);
+            self.dropped_sent.store(total, Ordering::Relaxed);
+        }
+        #[cfg(not(all(feature = "local", unix)))]
+        let _uncounted = sent;
+    }
+
     #[cfg(unix)]
     fn wake(&self) {
         // A full counter or a full pipe is a pending wake already. A pipe takes the 8 bytes whole
@@ -1874,10 +1922,6 @@ pub struct Driver {
     consumers: home::Consumers,
     /// The state of [`Delivery::Controlled`].
     control: Option<control::Controlled>,
-    /// The bytes that dropped sends had sent when the closes of their dropped resources ended
-    /// them, for the shutdown report of a runtime.
-    #[cfg(all(feature = "local", unix))]
-    dropped_sent: u64,
 }
 
 impl fmt::Debug for Driver {
@@ -2039,6 +2083,8 @@ impl Driver {
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
             wake_read,
+            #[cfg(feature = "local")]
+            dropped_sent: AtomicU64::new(0),
         })
         .map_err(refused)?;
         let waker = file::driver_waker(&shared).map_err(refused)?;
@@ -2070,8 +2116,6 @@ impl Driver {
             #[cfg(feature = "local")]
             consumers: home::Consumers::new(config.operations).map_err(refused)?,
             control: None,
-            #[cfg(feature = "local")]
-            dropped_sent: 0,
         })
     }
 
@@ -2174,6 +2218,8 @@ impl Driver {
             #[cfg(all(feature = "local", unix))]
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
+            #[cfg(all(feature = "local", unix))]
+            dropped_sent: AtomicU64::new(0),
         })
         .map_err(refused)?;
         let waker = file::driver_waker(&shared).map_err(refused)?;
@@ -2210,8 +2256,6 @@ impl Driver {
             #[cfg(feature = "local")]
             consumers: home::Consumers::new(config.operations).map_err(refused)?,
             control: None,
-            #[cfg(all(feature = "local", unix))]
-            dropped_sent: 0,
         })
     }
 
@@ -2232,11 +2276,14 @@ impl Driver {
         self.copied
     }
 
-    /// The bytes that dropped sends had sent when the closes of their dropped resources ended
-    /// them, in total.
+    /// The count of the bytes that the dropped sends of this driver had sent, for the shutdown of
+    /// a runtime.
     #[cfg(all(feature = "local", unix))]
-    pub(crate) const fn dropped_sent(&self) -> u64 {
-        self.dropped_sent
+    pub(crate) fn dropped_sent(&self) -> DroppedSent {
+        DroppedSent {
+            shared: Arc::clone(&self.shared),
+            mark: 0,
+        }
     }
 
     /// Whether an operation of the driver or the multishot receive of a stream runs, so that a
@@ -2983,7 +3030,8 @@ impl Driver {
             Outcome::Ready => slot.publish(id, result),
             Outcome::Abandoned(Done { resources: tag, .. }) => {
                 if let Some(held) = slot.reclaim(id) {
-                    tcp::abandon(&mut self.resources, tag, result, held);
+                    self.shared
+                        .add_dropped_sent(tcp::abandon(&mut self.resources, tag, result, held));
                 }
                 tcp::after(&mut self.resources, &mut self.pending, tag);
             }
@@ -3032,7 +3080,9 @@ impl Driver {
             .and_then(|slot| slot.reclaim(id));
         let tag = ended.resources;
         match held {
-            Some(held) => tcp::abandon(&mut self.resources, tag, ended.result, held),
+            Some(held) => self
+                .shared
+                .add_dropped_sent(tcp::abandon(&mut self.resources, tag, ended.result, held)),
             None => tcp::taken(&mut self.resources, tag, id),
         }
         tcp::after(&mut self.resources, &mut self.pending, tag);
@@ -3441,7 +3491,7 @@ impl Driver {
             file::ended(resources, pending, tag);
             if abandoned {
                 if let Some(held) = slot.reclaim(id) {
-                    tcp::abandon(resources, tag, event.result, held);
+                    shared.add_dropped_sent(tcp::abandon(resources, tag, event.result, held));
                 }
                 tcp::after(resources, pending, tag);
             } else {

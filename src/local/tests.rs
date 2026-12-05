@@ -29,6 +29,7 @@ use super::{
 use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::Budget;
 use crate::channel::oneshot;
+use crate::driver::tests::{FILL, until_window_closes};
 use crate::driver::{
     Backend, ChildOptions, Close, Config, Datagram, End, Escalation, OpenOptions, Reason, SendCount, SendLimits, Shot,
     Signal, Stale, SyncMode, TcpOptions, UdpOptions, WriteFailed, WriteMode,
@@ -625,73 +626,6 @@ fn datagrams_cross_local_udp_sockets_and_their_halves(backend: Backend) {
             second.close().unwrap().await.unwrap();
         })
         .unwrap();
-}
-
-/// The bytes of one send that fills the socket buffers.
-const FILL: usize = 64 << 20;
-
-/// Waits until the bytes that wait at `peer` stay the same for 100 ms, while the owner turns: the
-/// receive window of the peer is closed, so no acknowledgment frees room in the send buffer.
-async fn until_window_closes(peer: &std::net::TcpStream) {
-    let mut probe = vec![0; FILL];
-    let mut before = None;
-    loop {
-        // A turn of the owner submits a new send, and its bytes then reach the peer.
-        yield_once().await;
-        thread::sleep(Duration::from_millis(100));
-        let waiting = peer.peek(&mut probe).unwrap();
-        if before == Some(waiting) {
-            return;
-        }
-        before = Some(waiting);
-    }
-}
-
-/// A close of a stream whose peer neither reads nor sends cancels a dropped receive and a dropped
-/// send that waits in the kernel. A send waits there when the send buffer is full and the receive
-/// window of the peer is closed, so each send before it took only what fit. The future of the close
-/// ends after the terminal events, and its report gives the count of the dropped send: 0.
-fn a_close_cancels_a_dropped_send_to_a_peer_that_never_reads_and_ends(backend: Backend) {
-    /// The sends that can end before one waits: each one fills the room that the last one left.
-    const FILLS: usize = 16;
-    let runtime = Runtime::builder()
-        .driver(Config::new().backend(backend))
-        .build()
-        .unwrap();
-    let sent = runtime
-        .block_on(async {
-            let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
-                .unwrap()
-                .await
-                .unwrap()
-                .unwrap();
-            let peer = std::net::TcpStream::connect(listener.local_addr()).unwrap();
-            peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let (mut stream, _peer) = listener.accept().unwrap().await.unwrap().unwrap();
-            let (mut read, mut write) = stream.split();
-            let mut waits = None;
-            for _ in 0..FILLS {
-                let mut send = write.send(Lease::from(vec![7; FILL])).unwrap();
-                until_window_closes(&peer).await;
-                if poll_fn(|cx| Poll::Ready(Pin::new(&mut send).poll(cx)))
-                    .await
-                    .is_pending()
-                {
-                    waits = Some(send);
-                    break;
-                }
-            }
-            let send = waits.expect("a send waits in the kernel");
-            let receive = read.recv(buffer()).unwrap();
-            // A turn of the owner submits the receive, and the kernel holds both.
-            yield_once().await;
-            drop((receive, send));
-            let closed = stream.close().unwrap().await.unwrap();
-            drop(peer);
-            closed.sent()
-        })
-        .unwrap();
-    assert_eq!(sent, SendCount::Sent(0));
 }
 
 /// Reads from `peer` on a new thread until the end of the stream or `until` bytes, and gives the
@@ -1530,7 +1464,6 @@ backends! {
     a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte,
     a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive,
     datagrams_cross_local_udp_sockets_and_their_halves,
-    a_close_cancels_a_dropped_send_to_a_peer_that_never_reads_and_ends,
     a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream,
     a_local_send_of_each_byte_sends_each_byte_also_after_its_drop,
     a_dropped_partial_local_send_fails_the_write_direction_with_its_count,

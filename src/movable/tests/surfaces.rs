@@ -1,0 +1,324 @@
+//! R413: the close cases of the driver suites (`driver::suite`) through the stream types of a task,
+//! written once and run on two surfaces, on each backend: the local types in the root of
+//! `block_on`, and the movable types in a movable task. Both surfaces have the same calls, so one
+//! body serves both, as Tokio runs one test body on each scheduler. On the movable surface, the task
+//! goes to the other worker before it closes (`away`), so the close ends each operation at its home
+//! on the worker that it left: the path where a movable resource differs from a resource of a
+//! driver. Its law code is that of the driver (`tcp::Directions`).
+
+use alloc::vec::Vec;
+use core::future::{Future, pending, poll_fn};
+use core::net::SocketAddr;
+use core::pin::Pin;
+use core::task::Poll;
+use core::time::Duration;
+use std::io::{Read as _, Write as _};
+use std::net;
+use std::thread;
+
+use crate::buffer::{Backing, Lease};
+use crate::driver::tests::{FILL, Log, recorded, taken, until_window_closes};
+use crate::driver::{Backend, Config, Delivery, OperationId, SendCount, TcpOptions};
+use crate::runtime::{Runtime, Shutdown};
+use crate::task::tests::wake_after;
+use crate::task::with_driver;
+
+fn loopback() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+fn buffer(capacity: usize) -> Backing {
+    Backing::from(Vec::with_capacity(capacity))
+}
+
+/// The sends that can end before one waits in the kernel: each one fills the room that the last
+/// one left.
+const FILLS: usize = 16;
+
+/// Runs `change` on the control of the driver of this thread, under `Delivery::Controlled`, for the
+/// operation `id`: on the movable surface, the worker that is its home.
+fn control(id: OperationId, change: fn(&mut crate::driver::Control<'_>, OperationId)) {
+    with_driver(id, |driver, id| change(&mut driver.control().unwrap(), id)).unwrap();
+}
+
+/// Waits while the worker turns until the control holds the completion of `id`, and gives its
+/// result.
+async fn held(id: OperationId) -> i64 {
+    loop {
+        wake_after(Duration::from_millis(1)).await;
+        let result = with_driver(id, |driver, id| driver.control().unwrap().posted(id).unwrap().next()).unwrap();
+        if let Some(result) = result {
+            return i64::from(result.unwrap());
+        }
+    }
+}
+
+/// The bytes that dropped sends had sent, in the report of each worker.
+fn sent(report: &Shutdown) -> u64 {
+    report.workers().iter().map(|worker| worker.sent()).sum()
+}
+
+/// Gives the cases of `$case`, with their bodies `$body`, a module for each surface, and in each one
+/// a test for each backend of the target.
+macro_rules! surfaces {
+    ([$($case:ident),* $(,)?] $($body:item)*) => {
+        /// The local types, in the root of `block_on` on the thread of the test, or on a local
+        /// worker.
+        mod local {
+            use super::*;
+            use crate::local::{TcpListener, TcpStream};
+            use crate::runtime::WorkerId;
+
+            /// A local task stays on its worker.
+            struct Stay;
+
+            async fn away() -> Stay {
+                Stay
+            }
+
+            /// The identity of `operation`, for the control of its driver.
+            fn operation_id<T>(operation: &crate::local::Operation<'_, T>) -> OperationId {
+                operation.id()
+            }
+
+            /// Runs the future of `make` in the root of `block_on` of a runtime of `config`.
+            fn run<F: Future>(config: Config, make: impl FnOnce() -> F) -> F::Output {
+                let runtime = Runtime::builder().driver(config).build().unwrap();
+                runtime.block_on(make()).unwrap()
+            }
+
+            /// A runtime of `config` whose one local worker runs the future of `make`.
+            fn start<F>(config: Config, make: impl FnOnce() -> F + Send + 'static) -> Runtime
+            where
+                F: Future<Output = ()> + 'static,
+            {
+                let runtime = Runtime::builder().local_workers(1).driver(config).build().unwrap();
+                drop(runtime.handle().unwrap().spawn_on(WorkerId::new(0), make).unwrap());
+                runtime
+            }
+
+            $($body)*
+
+            backends! { $($case),* }
+        }
+
+        /// The movable types, in a movable task of a runtime with two movable workers.
+        mod movable {
+            use super::*;
+            use crate::movable::{TcpListener, TcpStream};
+            use crate::task::Outcome;
+
+            /// The task goes to the other worker, and the worker that it left stays blocked until
+            /// the result drops: the operations that the task started there wait at their home.
+            async fn away() -> super::super::Blocked {
+                super::super::leave().await
+            }
+
+            /// The identity of `operation`, which runs, for the control of its driver.
+            fn operation_id<T>(operation: &crate::movable::Operation<'_, T>) -> OperationId {
+                operation.id().unwrap()
+            }
+
+            /// A runtime of `config` with two movable workers.
+            fn runtime(config: Config) -> Runtime {
+                Runtime::builder().movable_workers(2).driver(config).build().unwrap()
+            }
+
+            /// Runs the future of `make` in a movable task of a runtime of `config`, and gives its
+            /// output. A case that does not end in 20 s fails with a message: a close that waits
+            /// for an operation that nothing ends would wait until the time limit of the test.
+            fn run<F>(config: Config, make: impl FnOnce() -> F) -> F::Output
+            where
+                F: Future + Send + 'static,
+                F::Output: Send + 'static,
+            {
+                let runtime = runtime(config);
+                let task = runtime.handle().unwrap().spawn_movable(make()).unwrap();
+                let (joined, join) = std::sync::mpsc::channel();
+                thread::spawn(move || joined.send(task.join_blocking()));
+                match join.recv_timeout(Duration::from_secs(20)) {
+                    Ok(Outcome::Completed(output)) => output,
+                    Ok(_) => panic!("the case did not complete"),
+                    Err(_) => panic!("the case did not end in 20 s"),
+                }
+            }
+
+            /// A runtime of `config` with two movable workers, one of which runs the future of
+            /// `make`.
+            fn start<F>(config: Config, make: impl FnOnce() -> F + Send + 'static) -> Runtime
+            where
+                F: Future<Output = ()> + Send + 'static,
+            {
+                let runtime = runtime(config);
+                drop(runtime.handle().unwrap().spawn_movable(make()).unwrap());
+                runtime
+            }
+
+            $($body)*
+
+            backends! { $($case),* }
+        }
+    };
+}
+
+surfaces! {
+    [
+        a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send,
+        a_close_releases_the_bytes_and_the_connection_that_no_operation_took,
+        a_close_ends_a_send_that_waits_behind_a_dropped_send_unsent_and_releases_its_lease_once,
+        a_shutdown_reports_the_bytes_that_a_dropped_send_of_a_dropped_stream_sent,
+    ]
+
+    /// A listener, the stream of its first connection, and the peer of that stream, a client of the
+    /// standard library whose reads end after 10 s.
+    async fn connected() -> (TcpListener, TcpStream, net::TcpStream) {
+        let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        let peer = net::TcpStream::connect(listener.local_addr()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (stream, _address) = listener.accept().unwrap().await.unwrap().unwrap();
+        (listener, stream, peer)
+    }
+
+    /// Leaves `stream` with a dropped send that waits in the kernel: `peer` never reads, so each
+    /// send before it took only what fit, until the send buffer was full and the receive window of
+    /// the peer closed.
+    async fn stalled(stream: &mut TcpStream, peer: &net::TcpStream) {
+        for _ in 0..FILLS {
+            let mut send = stream.send(Lease::from(alloc::vec![7; FILL])).unwrap();
+            until_window_closes(peer).await;
+            if poll_fn(|cx| Poll::Ready(Pin::new(&mut send).poll(cx))).await.is_pending() {
+                return;
+            }
+        }
+        panic!("no send waits in the kernel")
+    }
+
+    /// A close of a stream whose peer neither reads nor sends cancels a forgotten receive, which
+    /// only the close can cancel, and a dropped send that waits in the kernel, each at its home. It
+    /// ends after their terminal events, and its report gives the count of the send: 0, because the
+    /// receive window of the peer was closed (`driver::suite`:
+    /// `close_cancels_each_dropped_operation_by_its_own_request_and_reports_the_send`).
+    #[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
+    fn a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send(
+        backend: Backend,
+    ) {
+        let sent = run(Config::new().backend(backend), || async {
+            let (_listener, mut stream, peer) = connected().await;
+            stalled(&mut stream, &peer).await;
+            core::mem::forget(stream.recv(buffer(64)).unwrap());
+            let close = {
+                let _away = away().await;
+                stream.close().unwrap()
+            };
+            close.await.unwrap().sent()
+        });
+        assert_eq!(sent, SendCount::Sent(0));
+    }
+
+    /// A close releases the bytes that a dropped receive took, through the release hook of their
+    /// buffer, one time, and a close of a listener closes the connection that a dropped accept
+    /// took: its client reads the end of the stream (`driver::suite`:
+    /// `close_releases_the_bytes_and_the_connection_that_no_operation_took`).
+    fn a_close_releases_the_bytes_and_the_connection_that_no_operation_took(backend: Backend) {
+        let log = Log::default();
+        let released = log.clone();
+        let config = Config::new().backend(backend).delivery(Delivery::Controlled);
+        let (received, kept, client) = run(config, move || async move {
+            let (mut listener, mut stream, mut peer) = connected().await;
+            peer.write_all(b"unread").unwrap();
+            let receive = stream.recv(recorded(&log, 64)).unwrap();
+            let id = operation_id(&receive);
+            control(id, |control, id| control.hold(id).unwrap());
+            let received = held(id).await;
+            control(id, |control, id| control.deliver(id).unwrap());
+            drop(receive);
+            wake_after(Duration::from_millis(1)).await;
+            let kept = taken(&log).is_empty();
+
+            let address = listener.local_addr();
+            let accept = listener.accept().unwrap();
+            let id = operation_id(&accept);
+            control(id, |control, id| control.hold(id).unwrap());
+            let client = net::TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            held(id).await;
+            control(id, |control, id| control.deliver(id).unwrap());
+            drop(accept);
+            wake_after(Duration::from_millis(1)).await;
+
+            let (close, close_listener) = {
+                let _away = away().await;
+                (stream.close().unwrap(), listener.close().unwrap())
+            };
+            close.await.unwrap();
+            close_listener.await.unwrap();
+            (received, kept, client)
+        });
+        assert_eq!(received, 6, "the receive took the bytes of the peer");
+        assert!(kept, "the stream did not keep the bytes");
+        assert_eq!(taken(&released), ["released"]);
+        let mut client = client;
+        assert_eq!(client.read(&mut [0]).unwrap(), 0, "the connection that no accept took is open");
+    }
+
+    /// A close of a stream with a dropped send that waits in the kernel, and a dropped send that
+    /// waits behind it, ends the second one unsent: its lease returns one time, through its release
+    /// hook, before the close returns, and the peer reads none of its bytes (`driver::suite`:
+    /// `close_ends_a_waiting_send_unsent_and_releases_its_lease_once`). On the movable surface, the
+    /// second send starts on the other worker and waits there for the first.
+    fn a_close_ends_a_send_that_waits_behind_a_dropped_send_unsent_and_releases_its_lease_once(backend: Backend) {
+        let log = Log::default();
+        let released = log.clone();
+        let (sent, at_close, peer) = run(Config::new().backend(backend), move || async move {
+            let (_listener, mut stream, peer) = connected().await;
+            stalled(&mut stream, &peer).await;
+            let close = {
+                let _away = away().await;
+                let mut lease = crate::buffer::WriteLoan::new(recorded(&log, 4096));
+                assert_eq!(lease.fill_from(&[9; 4096]), 4096);
+                drop(stream.send(Lease::from(lease.into_inner())).unwrap());
+                stream.close().unwrap()
+            };
+            let sent = close.await.unwrap().sent();
+            (sent, taken(&log), peer)
+        });
+        assert_eq!(sent, SendCount::Sent(0));
+        assert_eq!(at_close, ["released"], "the lease of the waiting send did not return once at the close");
+        assert!(taken(&released).is_empty());
+        let mut received = Vec::new();
+        let mut peer = peer;
+        peer.read_to_end(&mut received).unwrap();
+        assert!(!received.contains(&9), "the waiting send sent bytes");
+    }
+
+    /// A shutdown cancels a task whose stream has a send that a peer never read, and whose future
+    /// the task never polled. The stream drops with the send, and the report gives the bytes that
+    /// the send had sent: the peer reads exactly that many before the end of the stream. On the
+    /// movable surface, the home of the send counts them.
+    fn a_shutdown_reports_the_bytes_that_a_dropped_send_of_a_dropped_stream_sent(backend: Backend) {
+        let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let runtime = start(Config::new().backend(backend), move || async move {
+            let mut stream = TcpStream::connect(address, TcpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let _send = stream.send(Lease::from(alloc::vec![7; FILL])).unwrap();
+            pending::<()>().await;
+        });
+        let mut peer = listener.accept().unwrap().0;
+        // The send is in the kernel once bytes reach the peer.
+        while peer.peek(&mut [0; 1]).unwrap() == 0 {}
+        let report = runtime.shutdown();
+        let sent = sent(&report);
+        assert!(sent > 0, "the report gives no count");
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert_eq!(u64::try_from(received.len()).unwrap(), sent);
+    }
+}

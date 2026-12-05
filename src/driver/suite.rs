@@ -39,8 +39,9 @@
 //! is in the driver core, and a waiting operation reaches no backend.
 //!
 //! The suites run on the driver-only surface. The local and the movable I/O types have their own
-//! cases on each backend (`local::tests` and `movable::tests`), and R413 runs both suites through
-//! the movable surface.
+//! cases on each backend (`local::tests` and `movable::tests`). The close cases also run through
+//! the stream types of a task, one body on each of the two surfaces (`movable::tests::surfaces`):
+//! on the movable surface, the close ends each operation at its home on another worker.
 //!
 //! # Forms of a case
 //!

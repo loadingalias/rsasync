@@ -125,6 +125,34 @@ pub(crate) fn interrupts(driver: &Driver) -> File {
 /// The order of the events of a test, from any thread.
 pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
 
+/// The bytes of one send that fills the socket buffers.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) const FILL: usize = 64 << 20;
+
+/// Waits until the bytes that wait at `peer` stay the same for 100 ms, while the owner of the task
+/// turns: the receive window of the peer is closed, so no acknowledgment frees room in the send
+/// buffer.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) async fn until_window_closes(peer: &std::net::TcpStream) {
+    let mut probe = alloc::vec![0; FILL];
+    let mut before = None;
+    loop {
+        // A turn of the owner submits a new send, and its bytes then reach the peer.
+        crate::task::tests::wake_after(core::time::Duration::from_millis(100)).await;
+        let waiting = peer.peek(&mut probe).unwrap();
+        if before == Some(waiting) {
+            return;
+        }
+        before = Some(waiting);
+    }
+}
+
 pub(super) fn note(log: &Log, what: &'static str) {
     log.lock().expect("no test thread panics with the log").push(what);
 }
