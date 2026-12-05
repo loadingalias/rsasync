@@ -664,8 +664,9 @@ The rules of this page apply, with these differences from the local types:
   closes when each operation ended.
 
 A completion waits while the worker of its home is in a poll, also when other workers are idle:
-only the worker that owns a ring or a poller takes its completions. Keep each poll short, or give long work
-to the blocking service. A task that is ready waits at most about 2 ms for a busy worker while another
+only the worker that owns a ring or a poller takes its completions. Keep each poll short: give CPU work that
+cannot yield to the [compute service](blocking-service.md#the-compute-service), and a blocking call to the
+blocking service. A task that is ready waits at most about 2 ms for a busy worker while another
 worker is parked ([a task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker)).
 
 In an accept loop, spawn the task of each connection with `task::spawn_movable_spread`. A parked
