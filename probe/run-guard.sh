@@ -42,6 +42,9 @@ order="${GUARD_ORDER:?the order of the trees in each cell}"
 # `GUARD_FEATURES=waits` builds each tree with the ready waits of `probe/src/waits.rs`, which the
 # server prints each second: its log keeps the last line.
 features="${GUARD_FEATURES:+--features $GUARD_FEATURES}"
+# The CPUs of the server. Its workers pin to the first of them. `0-3,12` gives the threads of the
+# runtime that are not workers, such as the monitor of the pool, a CPU of their own.
+server_cpus="${GUARD_SERVER_CPUS:-0-3}"
 started="$(date +%s)"
 
 host="$(~/dev-machines/dev-machine nodes rsasync "$target" --live | sed -n 's/^[0-9][0-9]*=//p' | sed -n 1p)"
@@ -88,7 +91,7 @@ echo "built after $(( $(date +%s) - started )) s"
 serve() { # binary, workers, stall
     local workers="--workers $2 --receives multi"
     [ "${GUARD_ECHO:-local}" = movable ] && workers="--workers 0 --movable $2 --echo movable${3:+ --stall $3}"
-    on "ulimit -n 65536; nohup taskset -c 0-3 ~/bin/$1 server $workers --port 7000 --completions 64 > /tmp/server.log 2>&1 & echo \$! > /tmp/server.pid
+    on "ulimit -n 65536; nohup taskset -c $server_cpus ~/bin/$1 server $workers --port 7000 --completions 64 > /tmp/server.log 2>&1 & echo \$! > /tmp/server.pid
         for i in \$(seq 1 100); do grep -q listening /tmp/server.log && break; sleep 0.1; done
         grep -q listening /tmp/server.log"
 }
