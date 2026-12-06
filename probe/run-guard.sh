@@ -39,6 +39,9 @@ perf="${GUARD_PERF:-stat}"
 seconds="${GUARD_WINDOW:-$([ "$perf" = stat ] && echo 10 || echo 20)}"
 cells="${GUARD_CELLS:-10000:100000:4 1000:100000:1}"
 order="${GUARD_ORDER:?the order of the trees in each cell}"
+# `GUARD_FEATURES=waits` builds each tree with the ready waits of `probe/src/waits.rs`, which the
+# server prints each second: its log keeps the last line.
+features="${GUARD_FEATURES:+--features $GUARD_FEATURES}"
 started="$(date +%s)"
 
 host="$(~/dev-machines/dev-machine nodes rsasync "$target" --live | sed -n 's/^[0-9][0-9]*=//p' | sed -n 1p)"
@@ -72,7 +75,7 @@ for tree in $trees; do
     debug=""
     [ "$perf" = lines ] && debug="CARGO_PROFILE_RELEASE_DEBUG=line-tables-only"
     git -C "$repo" archive "$commit" | on "rm -rf ~/t-$name && mkdir ~/t-$name && tar -C ~/t-$name -xf -"
-    on "cd ~/t-$name && $debug RUSTFLAGS='$flags' cargo build --quiet --release --locked -p probe" &
+    on "cd ~/t-$name && $debug RUSTFLAGS='$flags' cargo build --quiet --release --locked -p probe $features" &
     builds="$builds $!"
 done
 for build in $builds; do wait "$build"; done
@@ -111,7 +114,7 @@ for tree in $trees; do
     debug=""
     [ "$perf" = lines ] && debug="CARGO_PROFILE_RELEASE_DEBUG=line-tables-only"
     on "cd ~/t-$name && lld=\$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld \
-        && $debug cargo rustc --quiet --release --locked -p probe --bin probe -- -C link-arg=-fuse-ld=lld -C link-arg=-B\$lld \
+        && $debug cargo rustc --quiet --release --locked -p probe --bin probe $features -- -C link-arg=-fuse-ld=lld -C link-arg=-B\$lld \
             -C link-arg=-Wl,--symbol-ordering-file=\$HOME/t-$name/order.txt -C link-arg=-Wl,--no-warn-symbol-ordering \
         && cp target/release/probe ~/bin/$name && echo $name $commit ordered \$(wc -l < order.txt) symbols \$(sha256sum ~/bin/$name)"
 done | tee -a "$evidence/binaries.txt"

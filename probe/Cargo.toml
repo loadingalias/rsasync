@@ -10,5 +10,10 @@ publish = false
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 rsasync = { path = ".." }
 
+# The ready waits of the tasks of the server, from the instrumentation hook (`probe/src/waits.rs`).
+# A guard session selects it with `GUARD_FEATURES=waits`.
+[features]
+waits = ["rsasync/hook"]
+
 [lints]
 workspace = true

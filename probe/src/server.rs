@@ -216,6 +216,8 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         let slots = NonZeroU32::new(PROVIDED).ok_or("slots")?;
         builder = builder.receive_buffers(Some(ReceiveBuffers::new(slots, provided)));
     }
+    #[cfg(feature = "waits")]
+    crate::waits::start()?;
     let runtime = builder.build().map_err(|failure| format!("start: {failure:?}"))?;
     let mut output = std::io::stdout().lock();
     let interrupts = runtime.report().host().network_interrupts();

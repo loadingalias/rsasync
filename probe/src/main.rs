@@ -35,6 +35,12 @@ mod histogram;
 mod server;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod time;
+#[cfg(all(
+    feature = "waits",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod waits;
 
 /// The bytes of each request, and of its response.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
