@@ -31,9 +31,11 @@ movable = ["local"]
 [dependencies]
 # The shared types. Users reach them through this crate and never name it.
 rstypes = { path = "rstypes", version = "=0.1.0-alpha.2", default-features = false }
+
 # The kernel calls on a socket that the caller owns, which the runtime family shares: the datagram
-# calls of `rsasync::udp`, and the socket declarations of the driver. The crate selects its items
-# for each target.
+# calls of `rsasync::udp`, and the socket declarations of the driver. Only the targets of the driver
+# use it.
+[target.'cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 rssocket = { path = "rssocket", version = "=0.1.0-alpha.2", optional = true }
 
 # The seeded generator of the runtime and the nonces of the NTP publisher: the family's only
