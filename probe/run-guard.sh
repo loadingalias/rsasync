@@ -23,6 +23,11 @@
 # link as it is, and `aligned` puts each function at 64 bytes, for a study of the layout.
 # `probe/compare-guard.py` gives the numbers.
 #
+# A tree named `tokio`, with no commit (`tokio:-`), is a Tokio echo server on one work-stealing
+# runtime with the workers of the cell, and with the stalls of `--stall`: the rival of the movable
+# echo (R537). The script builds it outside the repository, as `probe/run-pair.sh` builds its
+# Tokio server. Put another tree first: the first tree builds the client.
+#
 # `GUARD_ECHO=movable` serves the echo from movable workers: the workers of each cell are movable
 # workers, and no local worker runs. With it, a cell `<connections>:<rate>:<workers>:<micros>:<every>`
 # holds the worker of each echo task for `micros` before every `every`-th response (R425), so one
@@ -64,6 +69,76 @@ extra="$(on "sudo perf list 2>/dev/null | grep -owE 'l1i_cache_refill|l1d_cache_
 events="${GUARD_EVENTS:-task-clock,cycles:u,instructions:u,cycles:k,instructions:k${extra:+,$extra}}"
 echo "events: $events" | tee "$evidence/events.txt"
 
+# The Tokio echo of the tree `tokio`, with the toolchain of the first tree.
+build_tokio() {
+    on "mkdir -p ~/tokio-echo/src && cp ~/t-$first/rust-toolchain.toml ~/tokio-echo/ && cat > ~/tokio-echo/Cargo.toml" <<'EOF'
+[package]
+name = "tokio-echo"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread"] }
+
+[profile.release]
+codegen-units = 1
+EOF
+    on "cat > ~/tokio-echo/src/main.rs" <<'EOF'
+//! A Tokio echo server on one work-stealing runtime of `workers` threads, with one task for each
+//! connection, as the movable echo of `probe server --echo movable`. Before every `every`-th
+//! response of a connection, from the count of its accept, it holds its worker for `micros`.
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn main() {
+    let mut arguments = std::env::args().skip(1).map(|argument| argument.parse::<u64>().unwrap());
+    let (workers, port, micros, every) = (
+        arguments.next().unwrap(),
+        arguments.next().unwrap(),
+        arguments.next().unwrap(),
+        arguments.next().unwrap(),
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers as usize)
+        .enable_io()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(("0.0.0.0", port as u16)).await.unwrap();
+        println!("listening on 0.0.0.0:{port}");
+        let mut accepted = 0_u64;
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut responses = accepted;
+            accepted += 1;
+            tokio::spawn(async move {
+                let mut buffer = vec![0_u8; 16 << 10];
+                loop {
+                    let count = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => count,
+                    };
+                    responses += 1;
+                    if every > 0 && responses % every == 0 {
+                        let end = Instant::now() + Duration::from_micros(micros);
+                        while Instant::now() < end {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    if stream.write_all(&buffer[..count]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+EOF
+    on "cd ~/tokio-echo && cargo build --quiet --release"
+}
+
 echo "== builds"
 builds=""
 first=""
@@ -77,6 +152,11 @@ for tree in $trees; do
     # Line tables change no code, so the windows of `lines` count the same binaries.
     debug=""
     [ "$perf" = lines ] && debug="CARGO_PROFILE_RELEASE_DEBUG=line-tables-only"
+    if [ "$name" = tokio ]; then
+        build_tokio &
+        builds="$builds $!"
+        continue
+    fi
     git -C "$repo" archive "$commit" | on "rm -rf ~/t-$name && mkdir ~/t-$name && tar -C ~/t-$name -xf -"
     on "cd ~/t-$name && $debug RUSTFLAGS='$flags' cargo build --quiet --release --locked -p probe $features" &
     builds="$builds $!"
@@ -84,14 +164,18 @@ done
 for build in $builds; do wait "$build"; done
 for tree in $trees; do
     IFS=: read -r name commit layout <<<"$tree"
-    on "mkdir -p ~/bin && cp ~/t-$name/target/release/probe ~/bin/$name && echo $name $commit ${layout:-unordered} \$(sha256sum ~/bin/$name)"
+    built="t-$name/target/release/probe"
+    [ "$name" = tokio ] && built="tokio-echo/target/release/tokio-echo"
+    on "mkdir -p ~/bin && cp ~/$built ~/bin/$name && echo $name $commit ${layout:-unordered} \$(sha256sum ~/bin/$name)"
 done | tee "$evidence/binaries.txt"
 echo "built after $(( $(date +%s) - started )) s"
 
 serve() { # binary, workers, stall
     local workers="--workers $2 --receives multi"
     [ "${GUARD_ECHO:-local}" = movable ] && workers="--workers 0 --movable $2 --echo movable${3:+ --stall $3}"
-    on "ulimit -n 65536; nohup taskset -c $server_cpus ~/bin/$1 server $workers --port 7000 --completions 64 > /tmp/server.log 2>&1 & echo \$! > /tmp/server.pid
+    local command="server $workers --port 7000 --completions 64"
+    [ "$1" = tokio ] && command="$2 7000 ${3:-0:0}" && command="${command%:*} ${command##*:}"
+    on "ulimit -n 65536; nohup taskset -c $server_cpus ~/bin/$1 $command > /tmp/server.log 2>&1 & echo \$! > /tmp/server.pid
         for i in \$(seq 1 100); do grep -q listening /tmp/server.log && break; sleep 0.1; done
         grep -q listening /tmp/server.log"
 }
@@ -103,7 +187,7 @@ drive() { # connections, rate
 # 1,000 connections, and `lld` links them first.
 for tree in $trees; do
     IFS=: read -r name commit layout <<<"$tree"
-    [ -z "$layout" ] || continue
+    [ -z "$layout" ] && [ "$name" != tokio ] || continue
     serve "$name" 1
     drive 1000 100000 > /dev/null &
     client=$!
