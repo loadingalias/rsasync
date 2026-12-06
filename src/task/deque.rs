@@ -110,7 +110,7 @@ impl Deque {
         }
     }
 
-    /// The head and the tail of the queue at one time, for a later look of the watcher (`waited`).
+    /// The head and the tail of the queue at one time, for a later look of the monitor (`waited`).
     pub(super) fn ends(&self) -> u64 {
         // Ordering: `Relaxed`: a hint, as `len`, and each take reads `head` again.
         let (_, real) = unpack(self.head.load(Ordering::Relaxed));

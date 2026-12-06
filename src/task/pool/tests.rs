@@ -13,8 +13,9 @@ use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 use super::{Place, Pool, Target, Turn};
+use crate::buffer::Backing;
 use crate::capacity::Budget;
-use crate::driver::{Backend, Config};
+use crate::driver::{Backend, Config, TcpOptions};
 use crate::runtime::{Outcome as WorkerOutcome, Runtime};
 use crate::task::{JoinHandle, Outcome, POOL, Reason, spawn_local, spawn_movable, spawn_movable_spread};
 
@@ -319,7 +320,8 @@ async fn others_parked() {
     .await;
 }
 
-/// The backends of the driver of this target. The watcher waits with its deadline in the driver.
+/// The backends of the driver of this target. A parked worker waits in its driver, and a wake ends
+/// that wait.
 const BACKENDS: &[Backend] = cfg_select! {
     target_os = "linux" => &[Backend::IoUring, Backend::Epoll],
     _ => &[Backend::Kqueue],
@@ -396,9 +398,22 @@ fn a_movable_task_that_a_poll_makes_ready_runs_while_that_poll_holds_the_worker(
     }
 }
 
-/// The pool was idle long enough that its watcher parked with no deadline. Then a worker runs, makes
-/// a movable task ready, and holds its thread in the same poll. The worker that runs woke the
-/// watcher, which watches with its deadline again, so the ready task runs during the hold (R425).
+/// Waits until the monitor marks the pool idle, after which it waits with no deadline.
+fn wait_idle(pool: &Pool, backend: Backend) {
+    let end = Instant::now() + STALL;
+    // Ordering: `Relaxed`: the mark only tells when the pool became idle.
+    while !pool.shared.idle.load(Ordering::Relaxed) {
+        assert!(
+            Instant::now() < end,
+            "on {backend:?}, the monitor of the idle pool did not wait with no deadline"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The pool was idle long enough that its monitor waits with no deadline. Then a spawn from another
+/// thread wakes a worker, which makes a movable task ready and holds its thread in the same poll.
+/// The worker that came back woke the monitor, so the ready task runs during the hold (R425).
 #[test]
 fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_that_poll_holds_the_worker() {
     for &backend in BACKENDS {
@@ -410,15 +425,7 @@ fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_tha
             assert_matches!(task.unwrap().join_blocking(), Outcome::Completed(()));
             given.recv().unwrap()
         };
-        let end = Instant::now() + STALL;
-        // Ordering: `Relaxed`: the mark only tells when the pool became idle.
-        while pool.shared.watch.load(Ordering::Relaxed) & super::IDLE == 0 {
-            assert!(
-                Instant::now() < end,
-                "on {backend:?}, the watcher of the idle pool did not park with no deadline"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_idle(&pool, backend);
         let ran = Arc::new(AtomicBool::new(false));
         let holder = {
             let ran = Arc::clone(&ran);
@@ -439,11 +446,54 @@ fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_tha
     }
 }
 
-/// A worker holds its thread after it made two movable tasks ready. The second one wakes the
-/// parked worker that does not watch, at once: a wake that waits for the next drive of the worker
-/// that holds its thread never comes, and the claim took the mark of that worker. The watcher takes
-/// the first task, which holds its worker until the second task ran, so only the woken worker can
-/// run both (R425).
+/// The pool was idle long enough that its monitor waits with no deadline. Then a receive on the
+/// driver of a worker ends the park of that worker, with no wake from another thread, and its task
+/// makes a movable task ready and holds that worker. The worker that came back woke the monitor, so
+/// the ready task runs on the other worker during the hold (R427: before it, the worker that
+/// watched last left its park, and no worker watched).
+#[test]
+fn a_movable_task_that_a_poll_makes_ready_after_a_completion_of_its_worker_runs_while_that_poll_holds_the_worker() {
+    for &backend in BACKENDS {
+        let runtime = pair(backend);
+        let handle = runtime.handle().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (given, pool) = mpsc::channel();
+        let ran = Arc::new(AtomicBool::new(false));
+        let holder = {
+            let ran = Arc::clone(&ran);
+            handle.spawn_movable(async move {
+                given.send(current()).unwrap();
+                let mut stream = crate::movable::TcpStream::connect(address, TcpOptions::default())
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _received = stream.recv(Backing::from(Vec::with_capacity(1))).unwrap().await;
+                drop(spawn_movable(marker(Arc::clone(&ran))).unwrap());
+                hold_until(&ran)
+            })
+        };
+        let pool = pool.recv().unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        wait_idle(&pool, backend);
+        peer.write_all(&[1]).unwrap();
+        assert_matches!(
+            holder.unwrap().join_blocking(),
+            Outcome::Completed(true),
+            "on {backend:?}, the ready movable task waited for the whole poll that made it ready, after a completion of its worker"
+        );
+        drop(pool);
+        drop(handle);
+        drop(runtime.shutdown());
+    }
+}
+
+/// A worker holds its thread after it made two movable tasks ready. The second one wakes a parked
+/// worker at once, and the monitor wakes the other parked worker for the task that stayed. The first
+/// task holds its worker until the second task ran. A balance wake that waits for the next drive of
+/// the worker that holds its thread never comes, and the claim took the mark of its worker, so the
+/// monitor finds one parked worker for two tasks (R425).
 #[test]
 fn a_balance_wake_reaches_a_parked_worker_while_the_worker_that_sent_it_holds_its_thread() {
     for &backend in BACKENDS {
@@ -483,7 +533,7 @@ fn a_balance_wake_reaches_a_parked_worker_while_the_worker_that_sent_it_holds_it
 /// waits until that task made its first poll. Before each spawn, the three other workers of the
 /// pool are parked. A spread spawn gives each first poll to a parked worker, also when the worker of
 /// the spawn is idle before that worker wakes, so the first polls run on at least three workers. A
-/// spawn keeps its first poll on the worker of the spawn, and wakes no worker. Only the watcher can
+/// spawn keeps its first poll on the worker of the spawn, and wakes no worker. Only the monitor can
 /// move such a task, after it waited a whole interval while the system held that worker.
 #[test]
 fn a_spread_spawn_makes_its_first_poll_on_a_parked_worker_and_a_spawn_on_the_worker_of_the_spawn() {

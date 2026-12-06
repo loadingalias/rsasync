@@ -72,26 +72,25 @@ wake descriptor of another worker and the wake of that worker, and the task move
 
 No other worker takes the task from the worker that the spread selected, until that worker
 runs. This matters in an accept loop: after its spawn, the worker of the loop is idle, and
-it would otherwise take the task back before the parked worker wakes. A spread selects the
-[watcher](#a-task-that-waits-for-a-busy-worker) last, so it keeps watching while another worker is
-parked.
+it would otherwise take the task back before the parked worker wakes.
 
 ## A task that waits for a busy worker
 
 A movable task that becomes ready on a worker goes to the queue of that worker, which polls it
 next. When that worker holds its thread in a long poll, the task does not wait for that poll while
-another worker of the pool is parked. One parked worker, the watcher, wakes each millisecond while a
-worker of the pool runs. When the head of a queue stayed for a whole millisecond while the queue held
-a task, the watcher takes the older half of that queue. So a ready task waits at most about 2 ms for
-a busy worker, plus the wake delay of the operating system. A queue whose head moved in the last
-millisecond stays with its worker, which runs its tasks next, so the watcher moves tasks only from
-a worker that is held in one poll.
+another worker of the pool is parked. A pool of two or more movable workers has one more thread,
+the [monitor](runtime.md#the-pool-monitor). While a worker of the pool runs, the monitor wakes each
+millisecond and looks at the head of each queue. When the head of a queue stayed for a whole
+millisecond while the queue held a task, the monitor wakes a parked worker at once. That worker
+takes the older half of the queue. So a ready task waits at most about 2 ms for a busy worker, plus
+the wake delay of the operating system. A queue whose head moved in the last millisecond stays with
+its worker, which runs its tasks next. So tasks move only from a worker that is held in one poll.
 
-The watcher costs nothing for each request and nothing in an idle pool. When no worker came back
-from its park for 4 ms, it waits with no deadline, and the first worker that comes back wakes it.
-On an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0.0-1018-aws, each wake of the watcher took
-about 15 to 19 µs of CPU, so the watcher used at most about 0.02 cores while the pool was partly
-busy. The latency of the requests of a movable echo server did not change.
+The monitor costs nothing for each request. Its wakes cost about 2.5 ms of CPU each second while
+a worker of the pool runs, measured on an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0. When no
+worker came back from its park for 4 ms, it waits with no deadline, so an idle pool uses no CPU for
+it. The first worker that comes back wakes it. A pool of one movable worker has no monitor, because
+no other worker can take its tasks.
 
 One wait stays: a completion waits while the worker of its home is in a poll, because only that
 worker takes the completions of its ring or poller. Keep each poll short: give CPU work that cannot

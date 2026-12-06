@@ -69,19 +69,35 @@ fn threads() -> Vec<(String, String)> {
         .collect()
 }
 
-/// The threads of this process: each thread ID with its name, from `proc_pidinfo` of `libproc.h`
-/// and `sys/proc_info.h` of the macOS 27.2 SDK.
+/// The CPU time of the thread of this process named `name`: the first field of its `schedstat`,
+/// its time on a CPU in nanoseconds.
+#[cfg(target_os = "linux")]
+fn cpu_time(name: &str) -> Duration {
+    let (id, _) = threads()
+        .into_iter()
+        .find(|(_, thread)| thread == name)
+        .expect("the thread runs");
+    let stat = std::fs::read_to_string(alloc::format!("/proc/self/task/{id}/schedstat")).unwrap();
+    Duration::from_nanos(stat.split_whitespace().next().unwrap().parse().unwrap())
+}
+
+/// `sizeof(struct proc_threadinfo)` of `sys/proc_info.h` of the macOS 27.2 SDK. Its first two
+/// fields are `pth_user_time` and `pth_system_time`, in nanoseconds, and its last field, `pth_name`,
+/// of `MAXTHREADNAMESIZE` (64) bytes, starts at `NAME_OFFSET`.
+#[cfg(target_os = "macos")]
+const INFO_BYTES: usize = 112;
+#[cfg(target_os = "macos")]
+const NAME_OFFSET: usize = 48;
+
+/// The handle and the `struct proc_threadinfo` of each thread of this process, from `proc_pidinfo`
+/// of `libproc.h`. A thread that ended after the list is not in it.
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code, reason = "the kernel writes at most the buffer that each call names")]
-fn threads() -> Vec<(String, String)> {
+fn thread_infos() -> Vec<(u64, [u8; INFO_BYTES])> {
     /// `PROC_PIDTHREADINFO`: a `struct proc_threadinfo` of one thread.
     const THREAD_INFO: c_int = 5;
     /// `PROC_PIDLISTTHREADS`: the `uint64_t` handle of each thread.
     const LIST_THREADS: c_int = 6;
-    /// `sizeof(struct proc_threadinfo)`, and the offset of its last field, `pth_name`, of
-    /// `MAXTHREADNAMESIZE` (64) bytes.
-    const INFO_BYTES: usize = 112;
-    const NAME_OFFSET: usize = 48;
     unsafe extern "C" {
         /// `int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize)`.
         fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut core::ffi::c_void, size: c_int) -> c_int;
@@ -95,18 +111,41 @@ fn threads() -> Vec<(String, String)> {
     let count = usize::try_from(listed).unwrap() / size_of::<u64>();
     handles[..count]
         .iter()
-        .map(|&handle| {
+        .filter_map(|&handle| {
             let mut info = [0_u8; INFO_BYTES];
             let size = c_int::try_from(INFO_BYTES).unwrap();
             // SAFETY: the buffer is `size` writable bytes. A thread that ended gives 0 bytes.
             let wrote = unsafe { proc_pidinfo(pid, THREAD_INFO, handle, info.as_mut_ptr().cast(), size) };
-            let name = (wrote == size)
-                .then(|| core::ffi::CStr::from_bytes_until_nul(&info[NAME_OFFSET..]).ok())
-                .flatten()
-                .map_or_else(String::new, |name| String::from(name.to_str().unwrap()));
-            (alloc::format!("{handle}"), name)
+            (wrote == size).then_some((handle, info))
         })
         .collect()
+}
+
+/// The name in a `struct proc_threadinfo`.
+#[cfg(target_os = "macos")]
+fn thread_name(info: &[u8; INFO_BYTES]) -> String {
+    core::ffi::CStr::from_bytes_until_nul(&info[NAME_OFFSET..])
+        .map_or_else(|_| String::new(), |name| String::from(name.to_str().unwrap()))
+}
+
+/// The threads of this process: each thread ID with its name.
+#[cfg(target_os = "macos")]
+fn threads() -> Vec<(String, String)> {
+    thread_infos()
+        .iter()
+        .map(|(handle, info)| (alloc::format!("{handle}"), thread_name(info)))
+        .collect()
+}
+
+/// The CPU time of the thread of this process named `name`: its user and its system time.
+#[cfg(target_os = "macos")]
+fn cpu_time(name: &str) -> Duration {
+    let (_, info) = thread_infos()
+        .into_iter()
+        .find(|(_, info)| thread_name(info) == name)
+        .expect("the thread runs");
+    let field = |at: usize| Duration::from_nanos(u64::from_ne_bytes(info[at..at + 8].try_into().unwrap()));
+    field(0).saturating_add(field(8))
 }
 
 /// Waits until this process has no thread that `before` does not have. A joined thread can stay in
@@ -200,7 +239,8 @@ fn a_lazy_driver_that_does_not_start_fails_block_on_and_each_live_task() {
 }
 
 /// A worker that the descriptor limit leaves no room for its driver fails the start. The start
-/// stops and joins each worker before it, reports the cleanup of each one, and leaves no thread.
+/// stops and joins each worker before it, reports the cleanup of each one, and leaves no thread,
+/// also no monitor of the movable pool. The failed worker is the first movable worker.
 #[test]
 fn a_failure_at_worker_k_stops_and_joins_each_worker_before_it() {
     const WORKERS: u32 = 4;
@@ -214,7 +254,13 @@ fn a_failure_at_worker_k_stops_and_joins_each_worker_before_it() {
     // Worker FAILED gets one descriptor fewer than a worker holds. Each worker before it gets at
     // least twice that while it starts, which covers the pipe of the probe of its driver.
     let limit = limit_for(&descriptors(), held * FAILED as usize + held - 1);
-    let failure = with_descriptor_limit(limit, || Runtime::builder().local_workers(WORKERS).build()).unwrap_err();
+    let failure = with_descriptor_limit(limit, || {
+        Runtime::builder()
+            .local_workers(FAILED)
+            .movable_workers(WORKERS - FAILED)
+            .build()
+    })
+    .unwrap_err();
     assert_matches!(
         failure.cause(),
         Cause::Worker {
@@ -1154,6 +1200,39 @@ fn a_plan_with_more_workers_than_cpus_refuses_unless_the_builder_allows_oversubs
     assert!(failure.cleanup().is_empty(), "no worker started");
     let runtime = builder().oversubscription(Oversubscription::Allow).build().unwrap();
     assert_eq!(runtime.report().workers().len(), cpus as usize + 1);
+}
+
+/// The monitor of an idle movable pool waits with no deadline: after the last task ended, its CPU
+/// time stops growing, and then it does not grow in 100 ms (R427).
+#[test]
+fn the_monitor_of_an_idle_movable_pool_uses_no_cpu() {
+    const MONITOR: &str = "rsasync-monitor";
+    let runtime = Runtime::builder().movable_workers(2).build().unwrap();
+    let handle = runtime.handle().unwrap();
+    assert_matches!(
+        handle.spawn_movable(async {}).unwrap().join_blocking(),
+        TaskOutcome::Completed(())
+    );
+    // The monitor looks a few more times after the last return of a worker from its park, and it
+    // can wait for a CPU on a busy host.
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let mut idle = cpu_time(MONITOR);
+    loop {
+        thread::sleep(Duration::from_millis(10));
+        let now = cpu_time(MONITOR);
+        if now == idle {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "the monitor of the idle pool ran in each interval"
+        );
+        idle = now;
+    }
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(cpu_time(MONITOR), idle, "the monitor of the idle pool ran");
+    drop(handle);
+    drop(runtime.shutdown());
 }
 
 /// A local task and a movable task hand typed values to each other through bounded channels: the

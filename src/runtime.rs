@@ -212,7 +212,8 @@ impl Builder {
     /// steals ([`spawn_movable`](crate::task::spawn_movable)). A build with no `movable` feature
     /// has none. They start after the local workers,
     /// so their [`WorkerId`]s follow those of the local workers. The local and the movable workers
-    /// together are at most [`MAX_WORKERS`].
+    /// together are at most [`MAX_WORKERS`]. Two or more movable workers also start the monitor
+    /// of the pool, one more thread ([`Startup::monitor`]).
     #[must_use]
     #[cfg(feature = "movable")]
     pub fn movable_workers(self, workers: u32) -> Self {
@@ -425,6 +426,13 @@ impl Builder {
                 Some(try_arc(pool).map_err(|_| fail(Cause::Allocation))?)
             }
         };
+        // The monitor of a pool with two or more workers. It starts before them, so each worker
+        // that comes back from its park can wake it.
+        #[cfg(feature = "movable")]
+        let monitor = match &pool {
+            Some(pool) if pool.lanes() > 1 => Some(Monitor::start(pool).map_err(fail)?),
+            _ => None,
+        };
         for ((index, plan), shared) in (0_u32..).zip(plans).zip(shared) {
             let role = match index.checked_sub(self.local_workers) {
                 #[cfg(feature = "movable")]
@@ -454,7 +462,8 @@ impl Builder {
                 }
                 let mut cleanup = started.stop();
                 cleanup.extend(failed);
-                // No thread of the start remains, also no thread of a service.
+                // No thread of the start remains, also no thread of a service. The return drops the
+                // monitor, which joins its thread.
                 for service in [compute, service].into_iter().flatten() {
                     let _teardown = service.teardown();
                 }
@@ -496,7 +505,13 @@ impl Builder {
                 host,
                 workers: reports.into_boxed_slice(),
                 compute_threads,
+                #[cfg(feature = "movable")]
+                monitor: monitor.is_some(),
+                #[cfg(not(feature = "movable"))]
+                monitor: false,
             },
+            #[cfg(feature = "movable")]
+            _monitor: monitor,
         })
     }
 }
@@ -672,6 +687,53 @@ pub struct Runtime {
     grace: Duration,
     /// The clock that measures the grace period.
     clock: NativeClock,
+    /// The monitor of the movable pool, which the drop joins after the workers.
+    #[cfg(feature = "movable")]
+    _monitor: Option<Monitor>,
+}
+
+/// The monitor thread of the movable pool ([`Pool::monitor`]). Its drop closes the pool, which ends
+/// the monitor, and joins its thread, so a failed start and a runtime that ended leave no thread.
+#[cfg(feature = "movable")]
+struct Monitor {
+    pool: Arc<Pool>,
+    /// The thread, until the drop joins it. It is of the `sync` shims, as the thread that the pool
+    /// wakes.
+    thread: Option<crate::sync::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "movable")]
+impl Monitor {
+    /// Starts the monitor of `pool`, and gives the pool its thread.
+    fn start(pool: &Arc<Pool>) -> Result<Self, Cause> {
+        let thread = crate::sync::thread::Builder::new()
+            .name(alloc::string::String::from("rsasync-monitor"))
+            .spawn({
+                let pool = Arc::clone(pool);
+                move || pool.monitor()
+            })
+            .map_err(Cause::Monitor)?;
+        let handle = try_arc(thread.thread().clone());
+        let monitor = Self {
+            pool: Arc::clone(pool),
+            thread: Some(thread),
+        };
+        // A refusal drops the monitor, which joins its thread.
+        pool.attach_monitor(handle.map_err(|_| Cause::Allocation)?);
+        Ok(monitor)
+    }
+}
+
+#[cfg(feature = "movable")]
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.pool.close();
+        if let Some(thread) = self.thread.take() {
+            // The monitor polls no task, so the close ends it. A panic of it is a defect, which
+            // the panic hook of the process reports.
+            let _ended = thread.join();
+        }
+    }
 }
 
 impl Runtime {
@@ -1043,6 +1105,7 @@ pub struct Startup {
     host: Host,
     workers: Box<[WorkerReport]>,
     compute_threads: u32,
+    monitor: bool,
 }
 
 impl Startup {
@@ -1064,6 +1127,17 @@ impl Startup {
     #[must_use]
     pub const fn compute_threads(&self) -> u32 {
         self.compute_threads
+    }
+
+    /// Whether the runtime runs the monitor of its movable pool: one more thread, named
+    /// `rsasync-monitor`, in a runtime with two or more movable workers
+    /// ([`Builder::movable_workers`]). While a movable worker runs, it wakes each millisecond and
+    /// gives a task that waited a whole millisecond at a busy worker to a parked worker. In an idle
+    /// pool it waits with no deadline. It runs unpinned, and the plan does not count it with the
+    /// workers ([`Builder::oversubscription`]), because it uses only a small part of one CPU.
+    #[must_use]
+    pub const fn monitor(&self) -> bool {
+        self.monitor
     }
 }
 
@@ -1185,6 +1259,9 @@ pub enum Cause {
     /// The movable pool did not start: the budget or the allocator refused its tables. No worker
     /// started.
     Pool(task::Refused),
+    /// The system did not start the monitor thread of the movable pool ([`Startup::monitor`]). No
+    /// worker started.
+    Monitor(io::Error),
 }
 
 impl fmt::Display for Cause {
@@ -1198,6 +1275,7 @@ impl fmt::Display for Cause {
             Self::Compute(error) => write!(f, "the compute service did not start: {error}"),
             Self::Clock(error) => write!(f, "no native clock: {error}"),
             Self::Pool(refused) => write!(f, "the movable pool did not start: {refused}"),
+            Self::Monitor(error) => write!(f, "the monitor of the movable pool did not start: {error}"),
         }
     }
 }
@@ -1206,7 +1284,7 @@ impl core::error::Error for Cause {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Plan(error) => Some(error),
-            Self::Seed(error) => Some(error),
+            Self::Seed(error) | Self::Monitor(error) => Some(error),
             Self::Allocation => None,
             Self::Worker { error, .. } => Some(error),
             Self::Blocking(error) | Self::Compute(error) => Some(error),

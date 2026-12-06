@@ -46,7 +46,7 @@ Each setting has a default:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `local_workers(n)` | 0 | The local workers. With no worker, the runtime gives only `block_on` |
-| `movable_workers(n)` | 0 | The movable workers, which poll the tasks of one pool. See [Spawn movable work](#spawn-movable-work). The local and the movable workers together are at most `MAX_WORKERS` (4096) |
+| `movable_workers(n)` | 0 | The movable workers, which poll the tasks of one pool. See [Spawn movable work](#spawn-movable-work). The local and the movable workers together are at most `MAX_WORKERS` (4096). Two or more also start the [pool monitor](#the-pool-monitor) |
 | `task_slots(n)` | 1024 | The task slots of each owner: each worker, and each call of `block_on`. From 1 to 2^16. The pool has this number of slots for each movable worker |
 | `budget(budget)` | 256 MiB | The [budget](capacity.md) that each owner charges its tables, its timers, and each task to |
 | `driver(config)` | `Config::new()` | The limits and the requirements of the driver of each owner |
@@ -57,7 +57,7 @@ Each setting has a default:
 | `blocking(config)` | `Some(blocking::Config::new())`: at most 4 threads, which start when jobs come, 64 jobs, 2 MiB of stack each | The blocking service of the runtime, or `None` for no service. See [The blocking service](#the-blocking-service) |
 | `compute(config)` | `None` | The compute service of the runtime, for CPU work that cannot yield. The plan counts its threads. See [The compute service](blocking-service.md#the-compute-service) |
 | `grace_period(duration)` | 5 s (`DEFAULT_GRACE`) | The grace period of `shutdown()`. See [Stop a runtime](#stop-a-runtime) |
-| `oversubscription(choice)` | `Oversubscription::Refuse` | Whether the local and the movable workers together can outnumber the CPUs of the process. See [Share CPUs](#share-cpus) |
+| `oversubscription(choice)` | `Oversubscription::Refuse` | Whether the workers and the compute threads together can outnumber the CPUs of the process. See [Share CPUs](#share-cpus) |
 | `receive_buffers(buffers)` | `Some(DEFAULT_RECEIVE_BUFFERS)`: 128 slots of 4096 bytes, 512 KiB | The provided buffers of the driver of each worker and each `block_on`, which `recv_selected` takes when its bytes come. The budget charges them. `None` gives no buffers, and `recv_selected` then refuses with `Reason::Buffers`. A pool that the budget refuses fails the start with `WorkerError::Buffers` |
 
 ## How a start works
@@ -71,7 +71,10 @@ Each setting has a default:
 4. It makes the blocking service, unless `blocking(None)` turns it off, and starts the threads of
    its `blocking::Config::started`, none by default. A failure gives `Cause::Blocking` with the
    `blocking::Error`, and no worker starts.
-5. It starts the workers one at a time. Each worker binds its thread, makes its driver, its task
+5. With movable workers, it makes the movable pool. With two or more, it also starts the thread of
+   the [pool monitor](#the-pool-monitor). A failure gives `Cause::Pool` or `Cause::Monitor`, and no
+   worker starts.
+6. It starts the workers one at a time. Each worker binds its thread, makes its driver, its task
    tables, and its timers on that thread, and then reports that it is ready. The next worker
    starts only after that report.
 
@@ -122,6 +125,7 @@ match Runtime::builder().local_workers(4).build() {
 | `Seed(io::Error)` | The kernel gave no seed. No worker started | Give a seed with `seed`, or start again |
 | `Allocation` | The allocator did not give the memory of the start: the default budget, the facts of the host, the plans, or the tables of the workers. No worker started | Start fewer workers, or start again when memory is free |
 | `Pool(Refused)` | The budget (`Refused::Budget`) or the allocator (`Refused::Allocation`) refused the tables of the movable pool. No worker started | Give a larger budget, or fewer movable workers or task slots |
+| `Monitor(io::Error)` | The system did not start the thread of the [pool monitor](#the-pool-monitor). No worker started | Raise the thread limit of the process, or start again |
 | `Blocking(blocking::Error)` | The blocking service did not start: a limit of its `Config` is 0 or too large, the budget refused it, or the system did not start a thread of `Config::started`. No worker started | Correct the `Config`, give a larger budget, or start fewer threads |
 | `Compute(blocking::Error)` | The compute service did not start, for the same reasons. No worker started | As for `Blocking` |
 | `Clock(clock::Unsupported)` | The target has no native clock that pauses while the system is suspended, which measures the grace period. No worker started | Use a target of [Native clock of each target](clocks.md#native-clock-of-each-target) |
@@ -264,6 +268,23 @@ the task: see [TCP](tcp.md#use-tcp-from-a-movable-task), [UDP](udp.md#use-udp-fr
 [signals](signals.md#use-signals-from-a-task) from a movable task. The types of `rsasync::local` are not `Send`, so a movable task cannot keep
 one across an `await`.
 
+### The pool monitor
+
+A runtime with two or more movable workers runs one more thread, the monitor of the pool. Its name
+is `rsasync-monitor`. While a movable worker runs, the monitor wakes each millisecond. When a task
+waited a whole millisecond in the queue of a busy worker, the monitor wakes a parked worker, which
+takes the task. So a ready task waits at most about 2 ms for a worker that a long poll holds. See
+[A task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker).
+
+- In an idle pool, the monitor waits with no deadline and uses no CPU. The first worker that comes
+  back from its park wakes it.
+- `runtime.report().monitor()` is `true` when the runtime runs the monitor. A pool of one movable
+  worker has no monitor, because no other worker can take its tasks.
+- The monitor runs unpinned. The CPU check of the plan does not count it, because it uses only a
+  small part of one CPU. See [Share CPUs](#share-cpus).
+- The monitor starts before the movable workers. The end of the runtime joins it after them, and a
+  failed start leaves no monitor.
+
 ## Bind one socket on each worker
 
 `handle.tcp_group(address, options, serve)` binds one TCP listener on each local worker, in one
@@ -386,9 +407,10 @@ host facts give only `online()`, the online CPUs. Each other fact is `None` or `
 One plan places the local and the movable workers together. A worker that waits for its CPU adds
 that wait to the latency of each of its tasks, so a sharing of CPUs is always your choice:
 
-- A plan with more workers than the CPUs that the process can use refuses with
-  `PlanError::Oversubscribed { workers, cpus }`, before a worker starts. The CPUs are the CPUs of the
-  CPU set of the process, and at most the CPU quota of its cgroup, rounded up.
+- A plan whose workers and compute threads outnumber the CPUs that the process can use refuses
+  with `PlanError::Oversubscribed { threads, cpus }`, before a worker starts. The CPUs are the CPUs
+  of the CPU set of the process, and at most the CPU quota of its cgroup, rounded up. The plan does
+  not count the [pool monitor](#the-pool-monitor) or the threads of the blocking service.
 - `oversubscription(Oversubscription::Allow)` starts such a plan. The kernel then divides the time
   of the CPUs among the workers.
 - A host that gives no CPU set, such as macOS, gives no count, so no plan refuses there.
@@ -569,7 +591,8 @@ Call `runtime.shutdown()`. It stops the runtime in one bounded lifecycle, and it
    [clock of the runtime](clocks.md#the-clock-of-the-runtime).
 5. Each worker waits until each operation reaches its terminal event, with no deadline. No deadline
    frees a buffer that the kernel can still use, so a shutdown can outlast its grace period.
-6. The shutdown joins each worker, and then it tears the blocking service down.
+6. The shutdown joins each worker. Then it tears the compute service and the blocking service
+   down, and it joins the [pool monitor](#the-pool-monitor).
 
 A graceful drain of work in flight is your work: end your tasks, for example with a message on a
 channel, before you call `shutdown()`. The 5 s default fits inside the 10 s stop timeout of
@@ -591,7 +614,7 @@ channel, before you call `shutdown()`. The 5 s default fits inside the 10 s stop
 A drop of the runtime is a backstop, not a bounded or reported stop. A drop stops each worker with
 no grace period. The worker closes its inbox, ends each factory that waits there with
 `Outcome::Cancelled`, cancels each of its tasks, waits until each one ended, tears its driver down,
-and ends its thread. The drop then joins each thread. Then it tears the blocking
-service down: a job of its queue drops with no run, and the drop waits for each running job. So a
-task that never returns from its poll, or a job that never returns, stops the drop. The drop gives
-no report.
+and ends its thread. The drop then joins each thread. Then it tears the compute service and the
+blocking service down: a job of a queue drops with no run, and the drop waits for each running job.
+Then it joins the pool monitor. So a task that never returns from its poll, or a job that never
+returns, stops the drop. The drop gives no report.

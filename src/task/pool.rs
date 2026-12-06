@@ -46,17 +46,17 @@
 //! the task back before the woken worker runs. So the first poll, and the first operations of the
 //! task, run at the driver of that worker (R426).
 //!
-//! # The watcher
+//! # The monitor
 //!
 //! A worker that holds its thread in a long poll wakes nobody, and a parked worker takes a task only
-//! after a wake. So while a worker runs, one parked worker, the watcher, parks with a deadline of
-//! `WATCH`. At each deadline with no other work, it looks at the head of each queue: a queue whose
-//! head stayed since the last look while it held a task made that task wait a whole interval, and
-//! the watcher takes the older half of that queue. A task that came after the last look stays with
-//! its worker, which can run it next. So a ready task waits at most two intervals for a busy worker
-//! while a worker is parked (R425). A balance wake takes the watcher last. When no worker came back
-//! from its park for `IDLE_WATCHES` intervals, the watcher waits with no deadline, and the first
-//! worker that comes back wakes it. One word holds the lane of the watcher and that mark.
+//! after a wake. So a pool of two or more workers has one more thread, the monitor
+//! ([`Pool::monitor`]). While a worker runs, it looks at the head of each queue at each `INTERVAL`:
+//! a queue whose head stayed since the last look while it held a task made that task wait a whole
+//! interval, and the monitor wakes a parked worker at once, which steals it. A task that came after
+//! the last look stays with its worker, which can run it next. So a ready task waits at most two
+//! intervals for a busy worker while a worker is parked (R425, R427). When no worker came back from
+//! its park for `IDLE_LOOKS` intervals, the monitor marks the pool idle and waits with no deadline,
+//! and the first worker that comes back ends the mark and wakes it.
 //!
 //! # Admission and close
 //!
@@ -88,8 +88,8 @@ use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot::{self, Staged};
 use crate::memory::init;
 use crate::memory::{items, room};
-use crate::sync::atomic::{self, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use crate::sync::{Arc, arc_size, thread_local, try_arc};
+use crate::sync::atomic::{self, AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use crate::sync::{Arc, arc_size, thread, thread_local, try_arc};
 
 /// The link that ends a list of slots.
 const END: u32 = u32::MAX;
@@ -99,19 +99,19 @@ const TAKING: u64 = u64::MAX;
 const CLOSED: u64 = 1 << 63;
 /// The tasks that one turn of a worker polls at most, before its driver turns: one full run queue.
 const TURN_TASKS: u32 = deque::CAPACITY;
-/// The deadline of each look of the watcher while another worker runs. A task that stays at the
-/// head of the queue of a busy worker from one look to the next goes to the watcher, so it waits
-/// at most two of them.
-pub(crate) const WATCH: core::time::Duration = core::time::Duration::from_millis(1);
-/// The intervals of `WATCH` in a row in which no worker came back from its park, after which the
-/// watcher waits with no deadline until a worker runs again.
-const IDLE_WATCHES: u32 = 4;
-/// In the watch word: no worker watches. The lane of the watcher is in the low bits.
-const NO_WATCHER: u32 = IDLE - 1;
-/// In the watch word: no worker came back from its park for `IDLE_WATCHES` intervals. The watcher
-/// waits with no deadline, and the next worker that runs clears the mark and wakes it. One word
-/// holds the mark and the watcher, so the worker that clears the mark sees the watcher that set it.
-const IDLE: u32 = 1 << 31;
+/// The interval of the looks of the monitor while a worker runs. A task that stays at the head of
+/// the queue of a busy worker from one look to the next goes to a parked worker, so it waits at
+/// most two of them.
+#[cfg(all(
+    not(all(test, loom)),
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const INTERVAL: core::time::Duration = core::time::Duration::from_millis(1);
+/// The intervals in a row in which no worker came back from its park, after which the monitor
+/// waits with no deadline until a worker runs again. Fewer let a light load that parks each worker
+/// between its requests pay a wake of the monitor for each request (R425).
+const IDLE_LOOKS: u32 = 4;
 /// The park word of a worker: it runs.
 const AWAKE: u8 = 0;
 /// The park word of a worker: it counts itself parked ([`Pool::park`]).
@@ -222,12 +222,12 @@ struct Lane {
     parked: AtomicU8,
     /// The cache domain of the worker: its first place in `Shared::order`, and its length.
     group: (u32, u32),
-    /// The head and the tail of the queue at the last look of the watcher. Only the watcher
+    /// The head and the tail of the queue at the last look of the monitor. Only the monitor
     /// writes it.
     seen: AtomicU64,
     /// The returns of the worker from its park. Only the worker writes it.
     runs: AtomicU32,
-    /// `runs` at the last look of the watcher. Only the watcher writes it.
+    /// `runs` at the last look of the monitor. Only the monitor writes it.
     runs_seen: AtomicU32,
 }
 
@@ -248,12 +248,13 @@ pub(super) struct Shared {
     searching: AtomicU32,
     /// The next lane for a spawn or a wake of a parked worker from another thread.
     spread: AtomicU32,
-    /// The lane of the watcher, the one parked worker that parks with a deadline (`WATCH`), or
-    /// `NO_WATCHER`, with the `IDLE` mark.
-    watch: AtomicU32,
-    /// The looks of the watchers in a row after an interval in which no worker came back from its
-    /// park. Only a watcher changes it.
-    idle_watches: AtomicU32,
+    /// The mark of an idle pool: the monitor waits with no deadline, and the next worker that comes
+    /// back from its park ends the mark and wakes it.
+    idle: AtomicBool,
+    /// The thread of the monitor, which the start of the runtime sets before the first worker
+    /// starts. The monitor marks the pool idle only while each worker is parked, so each worker
+    /// that ends the mark finds the thread.
+    monitor: Late<thread::Thread>,
     /// The charge of this part, which a waker can keep after the pool.
     _charge: Permit,
 }
@@ -438,23 +439,18 @@ impl Shared {
         }
     }
 
-    /// Takes the mark of one parked worker, from the next lane in turn, and the watcher last, so
-    /// that it keeps its deadline while another worker is parked. The park word of the worker
+    /// Takes the mark of one parked worker, from the next lane in turn. The park word of the worker
     /// becomes `word`. Gives its lane, which the caller wakes.
     fn claim_parked(&self, word: u8) -> Option<u32> {
-        // Ordering: `Relaxed`: the counts are hints, the counter only spreads the wakes, and the
-        // watcher is a hint. The wake of the root future orders the work before the next turn of
-        // the worker.
+        // Ordering: `Relaxed`: the counts are hints, and the counter only spreads the wakes. The
+        // wake of the root future orders the work before the next turn of the worker.
         if self.parked.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let count = self.count;
         let start = self.spread.fetch_add(1, Ordering::Relaxed);
-        let watcher = self.watch.load(Ordering::Relaxed) & NO_WATCHER;
         let claimed = (0..count)
             .map(|index| start.wrapping_add(index) % count)
-            .filter(|&lane| lane != watcher)
-            .chain((watcher != NO_WATCHER).then_some(watcher))
             .find(|&lane| {
                 self.lanes[lane as usize]
                     .parked
@@ -488,24 +484,19 @@ impl Shared {
         })
     }
 
-    /// Ends the mark of an idle pool, after a fence, and wakes the watcher that set it, if it is not
-    /// `lane`: a worker runs, so the watcher waits with its deadline again.
+    /// Ends the mark of an idle pool, after a fence, and wakes the monitor: a worker runs, so the
+    /// monitor looks at each interval again.
     #[cfg(all(
         any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    fn end_idle(&self, lane: u32) {
+    fn end_idle(&self) {
         // Ordering: `Relaxed`: the fence before this look orders it, and one read-modify-write takes
-        // the mark with the watcher that it names.
-        let watch = self.watch.load(Ordering::Relaxed);
-        if watch & IDLE == 0 {
-            return;
-        }
-        let watch = self.watch.fetch_and(!IDLE, Ordering::Relaxed);
-        let watcher = watch & NO_WATCHER;
-        if watch & IDLE != 0 && watcher != NO_WATCHER && watcher != lane {
-            // At once: the worker of this thread can hold it in a long poll before its next drive.
-            let _ = self.lanes[watcher as usize].owner.with(|home| home.wake_root_now());
+        // the mark, so one worker wakes the monitor for it.
+        if self.idle.load(Ordering::Relaxed) && self.idle.swap(false, Ordering::Relaxed) {
+            // The unpark of a thread is a system call at once, not a message of the outbox: the
+            // worker of this thread can hold it in a long poll before its next drive.
+            let _ = self.monitor.with(|monitor| monitor.unpark());
         }
     }
 }
@@ -520,23 +511,19 @@ pub(crate) enum Wait {
     No,
     /// The worker waits for a signal.
     Signal,
-    /// The worker is the watcher: it calls [`Pool::look`] at each `WATCH` with no other work, and
-    /// [`Pool::watched`] at the end of its park.
-    Watch,
 }
 
-/// The result of a look of the watcher ([`Pool::look`]).
+/// How the monitor waits after a look ([`Pool::look`]).
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Look {
-    /// The watcher took a task that waited, into its queue: its park ends.
-    Took,
-    /// The watcher waits for a signal or for the next `WATCH`.
-    Watch,
-    /// No worker came back from its park for `IDLE_WATCHES` intervals: the watcher waits for a
-    /// signal, which the next worker that runs sends.
+    /// A worker runs: the monitor looks again after `INTERVAL`.
+    Busy,
+    /// No worker came back from its park for `IDLE_LOOKS` intervals, and the pool is marked idle:
+    /// the monitor waits with no deadline, until the next worker that runs wakes it.
     Idle,
 }
 
@@ -659,8 +646,8 @@ impl Pool {
             parked: AtomicU32::new(0),
             searching: AtomicU32::new(0),
             spread: AtomicU32::new(0),
-            watch: AtomicU32::new(NO_WATCHER),
-            idle_watches: AtomicU32::new(0),
+            idle: AtomicBool::new(false),
+            monitor: Late::new(None),
             _charge: shared_charge,
         })
         .map_err(refused)?;
@@ -699,6 +686,12 @@ impl Pool {
     ))]
     pub(crate) fn detach(&self, lane: u32) {
         self.shared.lanes[lane as usize].owner.detach();
+    }
+
+    /// Gives the pool the thread of its monitor, which runs [`Pool::monitor`]. Call it before the
+    /// first worker starts.
+    pub(crate) fn attach_monitor(&self, monitor: Arc<thread::Thread>) {
+        self.shared.monitor.set(monitor);
     }
 
     /// Reserves what a task of `F` needs before it takes its future: the charge, a slot, and the
@@ -792,7 +785,7 @@ impl Pool {
             (Some(claimed), _) => {
                 pool.shared.push_list(claimed, slot, false);
                 // At once: this thread can hold its worker in a long poll before its next drive,
-                // and the watcher looks at no list.
+                // and the monitor looks at no list.
                 let _ = pool.shared.lanes[claimed as usize]
                     .owner
                     .with(|home| home.wake_root_now());
@@ -895,8 +888,9 @@ impl Pool {
             }
         }
         // Each worker looks again, also one that parked while the tasks of a worker that failed
-        // wait for a thief.
+        // wait for a thief. The monitor ends.
         self.shared.wake_all();
+        let _ = self.shared.monitor.with(|monitor| monitor.unpark());
     }
 
     /// Worker `lane` of the pool ended with an error: each other worker wakes and looks at the
@@ -936,8 +930,7 @@ impl Pool {
 
     /// Worker `lane` counts itself parked, at the park of its home, and then looks one last time at
     /// each queue. Gives `Wait::No`, with the worker not parked, when a queue holds a task or the
-    /// pool ended: the worker then turns again and does not wait. The first worker that parks while
-    /// no other one watches becomes the watcher.
+    /// pool ended: the worker then turns again and does not wait.
     #[cfg(all(
         any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -953,93 +946,86 @@ impl Pool {
             self.unpark(lane);
             return Wait::No;
         }
-        // Ordering: `Relaxed`: one worker takes the role. A word with no watcher has no mark.
-        if shared
-            .watch
-            .compare_exchange(NO_WATCHER, lane, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return Wait::Signal;
-        }
-        self.record(lane);
-        Wait::Watch
+        Wait::Signal
     }
 
-    /// Records the head and the tail of the queue of each other worker, and the returns of each
-    /// worker from its park, for the next look of the watcher `lane`.
+    /// The loop of the monitor thread of the pool, until the pool closes. While a worker runs, it
+    /// looks at the queues at each `INTERVAL` ([`Pool::look`]). In an idle pool it waits with no
+    /// deadline, and the first worker that comes back from its park wakes it. It polls no task and
+    /// turns no driver.
     #[cfg(all(
         any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    fn record(&self, lane: u32) {
-        for (index, other) in (0..).zip(self.shared.lanes.iter()) {
-            if index != lane {
-                // Ordering: `Relaxed`: only the watcher reads them again.
-                other.seen.store(other.queue.ends(), Ordering::Relaxed);
-                other
-                    .runs_seen
-                    .store(other.runs.load(Ordering::Relaxed), Ordering::Relaxed);
+    pub(crate) fn monitor(&self) {
+        let mut quiet = 0;
+        let mut look = Look::Busy;
+        loop {
+            match look {
+                // The verification form has no timed park, and its models run no monitor loop.
+                #[cfg(not(all(test, loom)))]
+                Look::Busy => thread::park_timeout(INTERVAL),
+                _ => thread::park(),
             }
+            // Ordering: `Acquire` reads the close, which unparks this thread after it.
+            if self.admission.load(Ordering::Acquire) & CLOSED != 0 {
+                return;
+            }
+            look = self.look(&mut quiet);
         }
     }
 
-    /// A look of the watcher `lane` at a deadline of its park with no other work. It takes the
-    /// older half of each queue whose head stayed since the last look while it held a task: that
-    /// task waited for the whole interval at a busy worker. A task that came after the last look
-    /// stays with its worker, which can run it next. After `IDLE_WATCHES` intervals in a row in which
-    /// no worker came back from its park, with each one parked at the look, it marks the pool idle.
+    /// A look of the monitor. For each queue whose head stayed since the last look while it held a
+    /// task, that task waited for the whole interval at a busy worker, and the look wakes a parked
+    /// worker at once, which steals it. A task that came after the last look stays with its worker,
+    /// which can run it next. `quiet` counts the looks in a row in which no worker came back from
+    /// its park, with each one parked at the look. At `IDLE_LOOKS` of them, the look marks the pool
+    /// idle.
     #[cfg(all(
         any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    pub(crate) fn look(&self, lane: u32) -> Look {
+    pub(crate) fn look(&self, quiet: &mut u32) -> Look {
         let shared = &*self.shared;
-        let mut took = false;
         let mut ran = false;
-        for (victim, other) in (0..).zip(shared.lanes.iter()) {
-            // Ordering: `Relaxed`: the watcher wrote them, and a steal claims each entry again.
-            ran |= victim != lane && other.runs.load(Ordering::Relaxed) != other.runs_seen.load(Ordering::Relaxed);
-            let seen = other.seen.load(Ordering::Relaxed);
-            let now = other.queue.ends();
-            if victim != lane
-                && deque::waited(seen, now)
-                && let Some(slot) = self.steal_from(lane, victim)
-            {
-                shared.queue(lane, slot);
-                took = true;
+        for lane in &shared.lanes {
+            // Ordering: `Relaxed`: hints. Only the monitor writes `seen` and `runs_seen`, and a steal
+            // claims each entry again.
+            let runs = lane.runs.load(Ordering::Relaxed);
+            ran |= lane.runs_seen.swap(runs, Ordering::Relaxed) != runs;
+            let now = lane.queue.ends();
+            if deque::waited(lane.seen.swap(now, Ordering::Relaxed), now) {
+                shared.unpark_one();
             }
         }
-        if took {
-            return Look::Took;
-        }
-        self.record(lane);
-        // Ordering: `Relaxed`: the count is a hint, and the fence below orders the mark. The
-        // watcher counts itself parked.
+        // Ordering: `Relaxed`: the count is a hint.
         if ran || shared.parked.load(Ordering::Relaxed) < shared.count {
-            shared.idle_watches.store(0, Ordering::Relaxed);
-            return Look::Watch;
+            *quiet = 0;
+            return Look::Busy;
         }
-        let watches = shared.idle_watches.load(Ordering::Relaxed).saturating_add(1);
-        shared.idle_watches.store(watches, Ordering::Relaxed);
-        if watches < IDLE_WATCHES {
-            return Look::Watch;
+        *quiet = quiet.saturating_add(1);
+        if *quiet < IDLE_LOOKS {
+            return Look::Busy;
         }
-        // Ordering: `Relaxed`: the watcher holds the word, and the fence below orders the mark.
-        shared.watch.fetch_or(IDLE, Ordering::Relaxed);
+        // Ordering: `Relaxed`: the fence below orders the mark before the look at the workers.
+        shared.idle.store(true, Ordering::Relaxed);
         // Ordering: see `unpark`.
         atomic::fence(Ordering::SeqCst);
-        if shared.parked.load(Ordering::Relaxed) < shared.count {
-            // A worker runs, and it may not have seen the mark.
-            shared.idle_watches.store(0, Ordering::Relaxed);
-            shared.end_idle(lane);
-            return Look::Watch;
+        if shared.lanes.iter().any(|lane| {
+            // Ordering: `Relaxed`: the fence orders it.
+            lane.runs.load(Ordering::Relaxed) != lane.runs_seen.load(Ordering::Relaxed)
+        }) {
+            // A worker came back, and it may not have seen the mark.
+            *quiet = 0;
+            shared.idle.store(false, Ordering::Relaxed);
+            return Look::Busy;
         }
         Look::Idle
     }
 
     /// The park of worker `lane` ended, or did not start. A balance wake that selected the worker
-    /// took its mark already. A worker that runs after the pool was idle wakes the watcher, which
-    /// then waits with its deadline again.
+    /// took its mark already. A worker that runs after the pool was idle wakes the monitor, which
+    /// then looks at each interval again.
     #[cfg(all(
         any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -1056,25 +1042,14 @@ impl Pool {
         {
             shared.parked.fetch_sub(1, Ordering::Relaxed);
         }
-        // Ordering: `Relaxed`: only this worker writes it, and the watcher reads it as a hint.
+        // Ordering: `Relaxed`: only this worker writes it, and the fence below orders it.
         mine.runs
             .store(mine.runs.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
         // Ordering: this `SeqCst` fence after the count, and the one of `look` after the mark of an
-        // idle pool, order the two: the watcher sees this worker run, or this worker sees the mark.
+        // idle pool, order the two: the monitor sees this worker come back, or this worker sees the
+        // mark.
         atomic::fence(Ordering::SeqCst);
-        shared.end_idle(lane);
-    }
-
-    /// The park of the watcher `lane` ended, after its `unpark`: it gives up the role, so the next
-    /// worker that parks takes it.
-    #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(crate) fn watched(&self, lane: u32) {
-        // Ordering: `Relaxed`: only the watcher gives the role up, and its `unpark` ended the mark.
-        let watch = self.shared.watch.swap(NO_WATCHER, Ordering::Relaxed);
-        assert_eq!(watch, lane, "only the watcher ends a watch");
+        shared.end_idle();
     }
 
     /// One turn of worker `lane` on this thread: it polls at most `TURN_TASKS` tasks of its queue,
