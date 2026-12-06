@@ -30,6 +30,38 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+/// Runs a call of `crate::hook`, binds its value to a name, or runs a block, in a build that selects
+/// the instrumentation hook, and does nothing in another build: the hook exists with the feature
+/// `hook` on the targets of the runtime.
+macro_rules! hook {
+    ({ $($block:tt)* }) => {
+        #[cfg(all(
+            feature = "hook",
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            $($block)*
+        }
+    };
+    (let $name:ident = $($call:tt)*) => {
+        #[cfg(all(
+            feature = "hook",
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let $name = crate::hook::$($call)*;
+    };
+    ($($call:tt)*) => {
+        #[cfg(all(
+            feature = "hook",
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        crate::hook::$($call)*
+    };
+}
+
 pub mod acquire;
 // The blocking service needs the threads of `std`.
 #[cfg(feature = "std")]
@@ -80,6 +112,13 @@ mod table;
 mod wait;
 
 pub mod clock;
+/// The instrumentation hook: the events of the runtime for one consumer of the process.
+#[cfg(all(
+    feature = "hook",
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod hook;
 /// The I/O types of a local owner, on Linux and macOS, where the runtime has its workers.
 #[cfg(all(
     feature = "local",

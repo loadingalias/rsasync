@@ -185,6 +185,13 @@ struct Entry {
 struct Shared {
     entries: Box<[Entry]>,
     released: AtomicU32,
+    /// The number of the storage in the identity of each of its timers for the hook.
+    #[cfg(all(
+        feature = "hook",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    number: u64,
     /// The memory of the storage. It releases when the last timer and the storage have dropped.
     _charge: Permit,
 }
@@ -232,6 +239,12 @@ impl Timers {
         let shared = try_arc(Shared {
             entries: entries.map_err(refused)?,
             released: AtomicU32::new(NIL),
+            #[cfg(all(
+                feature = "hook",
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            number: crate::hook::home(),
             _charge: charge,
         })
         .map_err(refused)?;
@@ -326,6 +339,13 @@ impl Timers {
             }
         };
         self.wheel.insert(index, tick);
+        hook!(emit(crate::hook::Event::Arm {
+            timer: crate::hook::TimerId {
+                home: self.shared.number,
+                index
+            },
+            deadline
+        }));
         Ok(Timer {
             shared: Arc::clone(&self.shared),
             index,
@@ -353,9 +373,15 @@ impl Timers {
         }
         self.reclaim();
         self.now = self.now.max(now.as_nanos());
-        let entries = &self.shared.entries;
+        let shared = &*self.shared;
         Ok(self.wheel.advance(self.now / self.resolution, limit, |index| {
-            end(&entries[index as usize], EXPIRED);
+            end(&shared.entries[index as usize], EXPIRED);
+            hook!(emit(crate::hook::Event::Fire {
+                timer: crate::hook::TimerId {
+                    home: shared.number,
+                    index
+                }
+            }));
         }))
     }
 
@@ -470,6 +496,17 @@ impl Future for Timer {
 impl Drop for Timer {
     fn drop(&mut self) {
         let entry = self.entry();
+        hook!({
+            // Ordering: `Relaxed`: the state only tells whether the timer fired.
+            if entry.state.load(Ordering::Relaxed) == ARMED {
+                crate::hook::emit(crate::hook::Event::Cancel {
+                    timer: crate::hook::TimerId {
+                        home: self.shared.number,
+                        index: self.index,
+                    },
+                });
+            }
+        });
         // A wake that the home gives at this time takes the waker itself.
         entry.waiter.cancel();
         let released = &self.shared.released;

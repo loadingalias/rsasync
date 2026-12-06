@@ -478,6 +478,7 @@ impl Builder {
             sent,
             ..
         } = started;
+        hook!(emit(crate::hook::Event::Started));
         Ok(Runtime {
             workers: workers.into_boxed_slice(),
             sent: sent.into_boxed_slice(),
@@ -511,7 +512,7 @@ impl Builder {
                 monitor: false,
             },
             #[cfg(feature = "movable")]
-            _monitor: monitor,
+            monitor,
         })
     }
 }
@@ -689,7 +690,7 @@ pub struct Runtime {
     clock: NativeClock,
     /// The monitor of the movable pool, which the drop joins after the workers.
     #[cfg(feature = "movable")]
-    _monitor: Option<Monitor>,
+    monitor: Option<Monitor>,
 }
 
 /// The monitor thread of the movable pool ([`Pool::monitor`]). Its drop closes the pool, which ends
@@ -827,6 +828,11 @@ impl Runtime {
     /// The stop of the runtime: each spawn refuses from now, the pool cancels each of its tasks, and
     /// each worker stops with `drain`.
     fn close(&mut self, drain: Drain) {
+        hook!({
+            if !self.handle.closed.load(Ordering::Relaxed) {
+                crate::hook::emit(crate::hook::Event::Stopping);
+            }
+        });
         self.handle.closed.store(true, Ordering::Release);
         #[cfg(feature = "movable")]
         if let Some(pool) = &self.handle.pool {
@@ -917,6 +923,9 @@ impl Drop for Runtime {
         for service in [self.compute.take(), self.blocking.take()].into_iter().flatten() {
             let _teardown = service.teardown();
         }
+        #[cfg(feature = "movable")]
+        drop(self.monitor.take());
+        hook!(emit(crate::hook::Event::Stopped));
     }
 }
 

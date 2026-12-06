@@ -12,7 +12,8 @@ runtime is on Linux and macOS, on x86_64 and aarch64. On Linux, a worker runs it
 io_uring, or on epoll when the kernel refuses io_uring (see
 [Capability report](capability-report.md)). On macOS, it runs its driver on [kqueue](kqueue.md).
 Windows gets local workers later. Until then, use [`LocalOwner`](tasks.md) or
-[driver-only use](driver-only.md) there.
+[driver-only use](driver-only.md) there. The `hook` feature, off by default, gives the events of the
+runtime to a tracing or telemetry consumer: see [Instrumentation hook](hook.md).
 
 ## Start a runtime
 

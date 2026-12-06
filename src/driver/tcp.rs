@@ -3130,6 +3130,12 @@ impl Driver {
         direction.current = Some(id);
         let group = selected.as_ref().map_or(0, |selected| selected.ring.group());
         let slot_len = selected.as_ref().map_or(0, |selected| selected.len as usize);
+        hook!(emit(crate::hook::Event::Submit {
+            operation: super::OperationId {
+                driver: shared.driver,
+                op: id
+            }
+        }));
         slot.start(id, held(value), |held| {
             let sqe = submission(held, kind, fd, path, group, slot_len).with_user_data(id.user_data());
             let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));

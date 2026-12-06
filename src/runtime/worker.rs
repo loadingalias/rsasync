@@ -92,6 +92,7 @@ pub(super) fn timers(
 /// The body of the thread of a worker. It gives the cleanup outcome: what its end did, or the
 /// failure of the teardown of its driver, or `Ok` with nothing if it did not start.
 pub(super) fn run(start: Start, inbox: mpsc::Receiver<Message>, ready: oneshot::Sender<Ready>) -> io::Result<Ended> {
+    hook!(set_worker(super::WorkerId(start.index)));
     let budget = start.budget.clone();
     #[cfg(feature = "movable")]
     let (lane, pool) = match start.role {

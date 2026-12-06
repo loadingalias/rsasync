@@ -255,6 +255,13 @@ pub(super) struct Shared {
     /// starts. The monitor marks the pool idle only while each worker is parked, so each worker
     /// that ends the mark finds the thread.
     monitor: Late<thread::Thread>,
+    /// The number of the pool in the identity of each of its tasks for the hook.
+    #[cfg(all(
+        feature = "hook",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    number: u64,
     /// The charge of this part, which a waker can keep after the pool.
     _charge: Permit,
 }
@@ -303,6 +310,15 @@ impl Shared {
 
     /// Wakes the task of `generation` in `slot`, and requests its cancel if `cancel` is true.
     fn wake(&self, slot: u32, generation: u64, cancel: bool) {
+        hook!({
+            if !cancel {
+                crate::hook::wake(crate::hook::TaskId {
+                    home: self.number,
+                    slot,
+                    generation,
+                });
+            }
+        });
         if slot::wake(&self.words[slot as usize], generation, cancel) {
             self.schedule(slot);
         }
@@ -648,6 +664,12 @@ impl Pool {
             spread: AtomicU32::new(0),
             idle: AtomicBool::new(false),
             monitor: Late::new(None),
+            #[cfg(all(
+                feature = "hook",
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            number: crate::hook::home(),
             _charge: shared_charge,
         })
         .map_err(refused)?;
@@ -776,6 +798,11 @@ impl Pool {
         // Ordering: `Relaxed`: the start below publishes it with the task.
         pool.shared.location[slot as usize].store(target, Ordering::Relaxed);
         slot::start_live(word);
+        hook!(spawn(crate::hook::TaskId {
+            home: pool.shared.number,
+            slot,
+            generation: identity.generation
+        }));
         // Ordering: `AcqRel`: a close whose read-modify-write comes after this one reads the
         // start above, and cancels the task. Else this read finds the closed bit.
         if pool.admission.fetch_or(0, Ordering::AcqRel) & CLOSED != 0 {
@@ -1149,6 +1176,17 @@ impl Pool {
         let shared = &*self.shared;
         let word = &shared.words[slot as usize];
         let cancel = slot::poll_start(word);
+        hook!(let id = TaskId {
+            home: shared.number,
+            slot,
+            generation: slot::generation(word),
+        });
+        // Ordering: `Relaxed`: the poll start read the release of the end of the last poll, or of
+        // the spawn, which stored the location before it.
+        hook!(transfer(
+            id,
+            shared.location[slot as usize].load(Ordering::Relaxed) != lane
+        ));
         // Ordering: `Relaxed`: a wake reads it as a hint, and this thread reads its own store.
         shared.location[slot as usize].store(lane, Ordering::Relaxed);
         #[expect(unsafe_code, reason = "the poll start made this worker the holder of the slot")]
@@ -1161,11 +1199,14 @@ impl Pool {
                 self.cancelled.fetch_add(1, Ordering::Relaxed);
             }
             let outcome = movable.as_mut().end(End::Cancelled);
+            hook!(end(id, crate::hook::Ended::Cancelled));
             return self.finish(slot, movable, outcome);
         }
+        hook!(let outer = poll(id));
         let polled = catch_unwind(AssertUnwindSafe(|| {
             crate::coop::with_budget(self.poll_budget, || movable.as_mut().poll())
         }));
+        hook!(polled(id, outer));
         match polled {
             Ok(Poll::Pending) => {
                 #[expect(unsafe_code, reason = "the poll end has not come, so this worker holds the slot")]
@@ -1177,9 +1218,13 @@ impl Pool {
                     shared.queue(lane, slot);
                 }
             }
-            Ok(Poll::Ready(outcome)) => self.finish(slot, movable, outcome),
+            Ok(Poll::Ready(outcome)) => {
+                hook!(end(id, crate::hook::Ended::Completed));
+                self.finish(slot, movable, outcome);
+            }
             Err(payload) => {
                 let outcome = movable.as_mut().end(End::Panicked(payload));
+                hook!(end(id, crate::hook::Ended::Panicked));
                 self.finish(slot, movable, outcome);
             }
         }

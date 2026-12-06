@@ -152,3 +152,59 @@ fn a_refusal_report_completes_under_an_allocator_that_refuses_each_request() {
         assert_eq!(written, Some(Ok(())));
     });
 }
+
+/// A selected hook adds no allocation: one workload of spawns, polls, wakes, and ends on this
+/// thread allocates as much after the install of a consumer as before it. An event that allocates
+/// fails this test.
+#[cfg(all(
+    feature = "hook",
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_selected_hook_adds_no_allocation() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use rsasync::hook::{self, Event, Hook};
+
+    struct Events(AtomicU64);
+    impl Hook for Events {
+        fn event(&self, _event: Event) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    static EVENTS: Events = Events(AtomicU64::new(0));
+
+    let workload = || {
+        let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+        let mut owner = LocalOwner::new(&budget, 4).unwrap();
+        let before = ALLOCATIONS.get();
+        owner.block_on(async {
+            for value in 0..3 {
+                let task = spawn_local(async move {
+                    // One wake of its own, so the task polls two times.
+                    let mut woke = false;
+                    poll_fn(|cx| {
+                        if woke {
+                            return Poll::Ready(());
+                        }
+                        woke = true;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    })
+                    .await;
+                    value
+                })
+                .unwrap();
+                assert_matches!(task.join().await, Outcome::Completed(_));
+            }
+        });
+        ALLOCATIONS.get() - before
+    };
+    let _first = workload();
+    let without = workload();
+    hook::install(&EVENTS).unwrap();
+    let with = workload();
+    assert!(EVENTS.0.load(Ordering::Relaxed) > 0, "the workload gave no event");
+    assert_eq!(with, without, "the events allocated");
+}

@@ -596,6 +596,11 @@ fn wake_task(shared: &slot::Shared, slot: u32, generation: u64) {
     {
         return;
     }
+    hook!(wake(crate::hook::TaskId {
+        home: shared.number,
+        slot,
+        generation
+    }));
     shared.wake(slot, generation, false);
 }
 

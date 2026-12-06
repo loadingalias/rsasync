@@ -27,6 +27,9 @@ local = ["driver", "dep:rscrypto"]
 # `rsasync::movable`. A movable worker is an owner of `local`, as `block_on` is. Without it, a
 # build has no pool and no movable code.
 movable = ["local"]
+# The instrumentation hook of `rsasync::hook`: the events of the runtime for one consumer of the
+# process. Without it, the runtime has no hook code.
+hook = ["local"]
 
 [dependencies]
 # The shared types. Users reach them through this crate and never name it.
@@ -55,6 +58,12 @@ name = "poll_budget"
 harness = false
 required-features = ["local"]
 
+# The cost of the instrumentation hook for each task, with and without the feature `hook`.
+[[bench]]
+name = "hook"
+harness = false
+required-features = ["local"]
+
 # The cost of a read of measured physical time against one raw-clock read, with no other crate.
 [[bench]]
 name = "measured_read"
@@ -66,7 +75,7 @@ workspace = true
 
 [workspace]
 resolver = "3"
-members = [".", "examples/driver_only", "examples/local_only", "examples/mixed_mode", "examples/movable_only", "examples/process_supervision", "examples/standard_futures", "probe", "rssocket", "rstypes", "xtask"]
+members = [".", "examples/driver_only", "examples/hook", "examples/local_only", "examples/mixed_mode", "examples/movable_only", "examples/process_supervision", "examples/standard_futures", "probe", "rssocket", "rstypes", "xtask"]
 
 # `rust-version` is the release number of the nightly that rust-toolchain.toml pins. Cargo then
 # refuses an older toolchain with one message. A crate that turns on an unstable feature also needs

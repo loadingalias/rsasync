@@ -705,6 +705,11 @@ impl Local {
         self.live.update(|live| live + 1);
         state.set((generation << GENERATION_SHIFT) | QUEUED);
         self.ready.push(slot);
+        hook!(spawn(crate::hook::TaskId {
+            home: self.shared.number,
+            slot,
+            generation
+        }));
         identity
     }
 
@@ -748,6 +753,11 @@ impl Local {
     ))]
     #[inline]
     pub(super) fn wake_local(&self, task: crate::driver::LocalTask) {
+        hook!(wake(crate::hook::TaskId {
+            home: self.shared.number,
+            slot: task.slot,
+            generation: task.generation
+        }));
         if let Some(state) = self.state.get(task.slot as usize)
             && state.get() >> GENERATION_SHIFT == task.generation
         {
@@ -813,8 +823,14 @@ impl Local {
         let current = state.get();
         // The task leaves the queue, and its poll starts.
         state.set(current ^ (QUEUED | RUNNING));
+        hook!(let id = TaskId {
+            home: self.shared.number,
+            slot,
+            generation: current >> GENERATION_SHIFT,
+        });
         if current & CANCELLED != 0 {
             let outcome = task.as_mut().end(End::Cancelled);
+            hook!(end(id, crate::hook::Ended::Cancelled));
             return self.finish(slot, task, outcome);
         }
         #[cfg(all(
@@ -822,9 +838,11 @@ impl Local {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         self.polling.set(Some(slot));
+        hook!(let outer = poll(id));
         let polled = catch_unwind(AssertUnwindSafe(|| {
             coop::with_budget(self.poll_budget.get(), || task.as_mut().poll())
         }));
+        hook!(polled(id, outer));
         #[cfg(all(
             any(target_os = "linux", target_os = "macos"),
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -843,9 +861,13 @@ impl Local {
                     self.ready.push(slot);
                 }
             }
-            Ok(Poll::Ready(outcome)) => self.finish(slot, task, outcome),
+            Ok(Poll::Ready(outcome)) => {
+                hook!(end(id, crate::hook::Ended::Completed));
+                self.finish(slot, task, outcome);
+            }
             Err(payload) => {
                 let outcome = task.as_mut().end(End::Panicked(payload));
+                hook!(end(id, crate::hook::Ended::Panicked));
                 self.finish(slot, task, outcome);
             }
         }

@@ -2852,6 +2852,12 @@ impl Driver {
         match held(value) {
             Ok(held) => {
                 slot.start(id, held, |_| ());
+                hook!(emit(crate::hook::Event::Submit {
+                    operation: OperationId {
+                        driver: self.shared.driver,
+                        op: id
+                    }
+                }));
                 Ok(id)
             }
             Err(refused) => {
@@ -3000,6 +3006,16 @@ impl Driver {
         let Some(slot) = self.shared.entries.get(id.index() as usize) else {
             return;
         };
+        hook!({
+            if matches!(outcome, Outcome::Ready | Outcome::Abandoned(_)) {
+                crate::hook::emit(crate::hook::Event::Complete {
+                    operation: OperationId {
+                        driver: self.shared.driver,
+                        op: id,
+                    },
+                });
+            }
+        });
         if let Some(tag) = match &outcome {
             Outcome::Ready => self.table.resources(id).copied(),
             Outcome::Abandoned(Done { resources, .. }) => Some(*resources),
@@ -3480,6 +3496,12 @@ impl Driver {
                 // cancel of a multishot receive (`RECORD_CANCEL`), change nothing.
                 _ => continue,
             };
+            hook!(emit(crate::hook::Event::Complete {
+                operation: OperationId {
+                    driver: shared.driver,
+                    op: id
+                }
+            }));
             let Some(slot) = shared.entries.get(id.index() as usize) else {
                 continue;
             };

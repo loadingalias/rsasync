@@ -219,6 +219,13 @@ pub(super) struct Shared {
     vacant: AtomicU32,
     /// The signal of the home, which a push to an empty list sends.
     home: Home,
+    /// The number of the owner in the identity of each of its tasks for the hook.
+    #[cfg(all(
+        feature = "hook",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) number: u64,
     /// The charge of this part of the owner, which a waker can keep after the owner drops.
     _charge: Permit,
 }
@@ -233,6 +240,12 @@ impl Shared {
             root: AtomicBool::new(false),
             vacant: AtomicU32::new(slots),
             home,
+            #[cfg(all(
+                feature = "hook",
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            number: crate::hook::home(),
             _charge: charge,
         }
     }
