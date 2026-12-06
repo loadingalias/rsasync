@@ -11,7 +11,7 @@ const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
 
 fn ring() -> Ring {
-    Ring::new(ENTRIES, 2 * ENTRIES).unwrap()
+    Ring::new(ENTRIES, 2 * ENTRIES, crate::driver::Issuers::Owner).unwrap()
 }
 
 /// Single issuer and deferred task running are in effect: the kernel refuses a wait from another
@@ -104,7 +104,7 @@ fn the_probe_reads_the_opcode_table_and_leaves_the_ring_empty() {
 /// refuses a ring with no entries with `EINVAL`.
 #[test]
 fn an_invalid_ring_is_a_failure_and_not_a_refusal() {
-    let result = Ring::new(0, 0);
+    let result = Ring::new(0, 0, crate::driver::Issuers::Owner);
     assert_matches!(&result, Err(SetupError::Failed(error)) if error.raw_os_error() == Some(EINVAL));
 }
 
@@ -115,6 +115,6 @@ fn an_invalid_ring_is_a_failure_and_not_a_refusal() {
 fn a_disabled_kernel_refuses_creation() {
     let setting = std::fs::read_to_string("/proc/sys/kernel/io_uring_disabled").unwrap();
     assert_eq!(setting.trim(), "2", "run this test with kernel.io_uring_disabled=2");
-    let result = Ring::new(ENTRIES, 2 * ENTRIES);
+    let result = Ring::new(ENTRIES, 2 * ENTRIES, crate::driver::Issuers::Owner);
     assert_matches!(&result, Err(SetupError::Refused(error)) if error.raw_os_error() == Some(sys::EPERM));
 }

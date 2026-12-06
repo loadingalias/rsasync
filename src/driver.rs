@@ -213,6 +213,22 @@ pub struct Config {
     delivery: Delivery,
     files: Files,
     receives: Shot,
+    /// The threads that can turn a ring of the driver.
+    #[cfg(target_os = "linux")]
+    issuers: Issuers,
+}
+
+/// The threads that can turn a ring of a driver.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Issuers {
+    /// Only the thread that made it, which runs the deferred task work of the kernel: a local
+    /// worker and `block_on`.
+    Owner,
+    /// Each thread, one at a time: a movable worker, whose driver a parked worker harvests while
+    /// the worker runs a long poll (R537). The kernel posts a completion while the owner runs.
+    #[cfg(feature = "movable")]
+    Any,
 }
 
 impl Config {
@@ -233,7 +249,15 @@ impl Config {
             delivery: Delivery::Native,
             files: Files::Plain,
             receives: Shot::Multi,
+            #[cfg(target_os = "linux")]
+            issuers: Issuers::Owner,
         }
+    }
+
+    /// The threads that can turn a ring of the driver.
+    #[cfg(all(target_os = "linux", feature = "movable"))]
+    pub(crate) const fn issuers(self, issuers: Issuers) -> Self {
+        Self { issuers, ..self }
     }
 
     /// Gives the completions of the backend by `delivery`. With [`Delivery::Controlled`],
@@ -2139,7 +2163,7 @@ impl Driver {
         };
         let ring = match config.backend {
             Some(Backend::Epoll) => None,
-            requested => match Ring::new(config.submissions, completions) {
+            requested => match Ring::new(config.submissions, completions, config.issuers) {
                 Ok(ring) => Some(ring),
                 // The permissive selection runs epoll where the kernel refuses io_uring.
                 Err(SetupError::Refused(error)) if requested.is_none() => {

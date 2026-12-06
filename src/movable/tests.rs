@@ -77,11 +77,21 @@ struct Blocked(#[expect(dead_code, reason = "the drop of the sender ends the blo
 /// left blocked until the result drops. A worker that is blocked turns no driver, so an operation
 /// that it homes makes no progress.
 ///
+/// Blocks the thread of the local task that calls it until the drop of the sender of `blocked`,
+/// in a use of the driver of its worker: no other worker harvests that driver meanwhile (R537), so
+/// each operation there waits for its home.
+fn hold_home(blocked: &mpsc::Receiver<()>) {
+    // The drop of the sender ends the wait, with an error.
+    let waited = task::with_driver(blocked, |_driver, blocked| blocked.recv().is_err());
+    assert_matches!(waited, Ok(true), "the blocker holds the driver of its worker");
+}
+
 /// The task spawns a local task, which stays on the worker of this poll. That worker polls it
-/// after its movable tasks: it starts a thread and then blocks the worker. The thread wakes the
-/// movable task. The wake comes from no worker, so it queues the task at its last worker, which is
-/// blocked, and it wakes one parked worker. The blocked worker does not wait in its home, so it
-/// is not parked (R411), and the other worker takes the task.
+/// after its movable tasks: it starts a thread and then blocks the worker, in a use of its driver
+/// ([`hold_home`]). The thread wakes the movable task. The wake comes from no worker, so it queues
+/// the task at its last worker, which is blocked, and it wakes one parked worker. The blocked
+/// worker does not wait in its home, so it is not parked (R411), and the other worker takes the
+/// task.
 async fn leave() -> Blocked {
     let from = thread::current().id();
     let (release, blocked) = mpsc::channel::<()>();
@@ -94,14 +104,22 @@ async fn leave() -> Blocked {
             let waker = cx.waker().clone();
             let blocker = task::spawn_local(async move {
                 thread::spawn(move || waker.wake());
-                // The drop of the sender ends the wait, with an error.
-                assert!(blocked.recv().is_err());
+                hold_home(&blocked);
             });
             drop(blocker.unwrap());
         }
         Poll::Pending
     })
     .await;
+    Blocked(release)
+}
+
+/// Blocks the worker of this thread with a local task, after the poll that calls it, until the
+/// drop of the result, in a use of its driver ([`hold_home`]).
+fn block() -> Blocked {
+    let (release, blocked) = mpsc::channel::<()>();
+    let blocker = task::spawn_local(async move { hold_home(&blocked) });
+    drop(blocker.unwrap());
     Blocked(release)
 }
 
@@ -694,8 +712,9 @@ fn the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_o
 }
 
 /// A dropped send runs on at its home. A send that starts on the other worker waits for it, so
-/// the bytes of the stream keep their order when the two sends have different homes. The home of
-/// the first send is blocked, so that send is not in the kernel when the second one starts.
+/// the bytes of the stream keep their order when the two sends have different homes. Both workers
+/// are blocked, so no parked worker harvests the home of the first send, and that send is not in
+/// the kernel when the second one starts.
 fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backend: Backend) {
     let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
@@ -708,8 +727,8 @@ fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backe
             drop(stream.send(Lease::from(b"first".to_vec())).unwrap());
             let blocked = leave().await;
             let second = stream.send(Lease::from(b"second".to_vec())).unwrap();
-            // The test ends the block after it saw that no byte came.
-            blocks.send(blocked).unwrap();
+            // The test ends both blocks after it saw that no byte came.
+            blocks.send((blocked, block())).unwrap();
             let (sent, _lease) = second.await.unwrap();
             sent.unwrap()
         })
@@ -728,6 +747,43 @@ fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backe
     client.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"firstsecond");
     assert_matches!(task.join_blocking(), Outcome::Completed(6));
+}
+
+/// A local task holds the home of a receive in one poll of 100 ms, and the other worker is parked.
+/// The parked worker harvests the driver of the busy one, so the receive ends within 20 ms after
+/// its bytes come (R537).
+fn a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread(backend: Backend) {
+    let runtime = runtime(backend);
+    let (address, addressed) = mpsc::channel();
+    let (holding, held) = mpsc::channel();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let (_listener, mut stream) = accepted(address).await;
+            let receive = stream.recv(buffer(64)).unwrap();
+            let holder = task::spawn_local(async move {
+                holding.send(()).unwrap();
+                thread::sleep(Duration::from_millis(100));
+            });
+            drop(holder.unwrap());
+            let (received, _bytes) = receive.await.unwrap();
+            (received.unwrap(), Instant::now())
+        })
+        .unwrap();
+    let mut client = client(&addressed);
+    held.recv().unwrap();
+    let sent = Instant::now();
+    client.write_all(b"abc").unwrap();
+    let Outcome::Completed((received, at)) = task.join_blocking() else {
+        panic!("the task did not complete");
+    };
+    assert_eq!(received, 3);
+    let waited = at - sent;
+    assert!(
+        waited < Duration::from_millis(20),
+        "on {backend:?}, the receive waited {waited:?} for the poll of its home"
+    );
 }
 
 /// A receive that starts while an earlier one runs waits at its own worker. A cancel ends it at
@@ -1699,6 +1755,7 @@ backends! {
     a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive,
     the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_order,
     a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction,
+    a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread,
     a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_one,
     a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers,
     the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_ready,

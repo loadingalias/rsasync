@@ -42,10 +42,17 @@ fn control(id: OperationId, change: fn(&mut crate::driver::Control<'_>, Operatio
 }
 
 /// Waits while the worker turns until the control holds the completion of `id`, and gives its
-/// result.
+/// result. Each wait is a timer of the owner of this thread: it fires at a turn of this worker, so
+/// a movable task stays at the home of `id`. A wake from another thread lets the other worker
+/// steal the task first.
 async fn held(id: OperationId) -> i64 {
     loop {
-        wake_after(Duration::from_millis(1)).await;
+        let clock = crate::clock::NativeClock::new(crate::time::Suspend::Pauses).unwrap();
+        let later = clock.now().checked_add(Duration::from_millis(1)).unwrap();
+        crate::task::timer(crate::time::Deadline::at(later))
+            .unwrap()
+            .await
+            .unwrap();
         let result = with_driver(id, |driver, id| driver.control().unwrap().posted(id).unwrap().next()).unwrap();
         if let Some(result) = result {
             return i64::from(result.unwrap());

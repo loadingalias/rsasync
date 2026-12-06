@@ -92,9 +92,31 @@ worker came back from its park for 4 ms, it waits with no deadline, so an idle p
 it. The first worker that comes back wakes it. A pool of one movable worker has no monitor, because
 no other worker can take its tasks.
 
-One wait stays: a completion waits while the worker of its home is in a poll, because only that
-worker takes the completions of its ring or poller. Keep each poll short: give CPU work that cannot
-yield to the [compute service](blocking-service.md#the-compute-service), and a blocking call to the
+A completion of an operation of the pool does not wait for its whole home poll either. The monitor
+also looks at the driver of each worker. When a worker that is not parked did not use its driver for
+a whole millisecond, the monitor wants that driver harvested, and it wakes a parked worker for it.
+The first other worker that ends a task poll, turns its own driver, or parks takes the completions
+of the busy driver, and each completion then wakes its task on that worker. While the driver stays
+held, the monitor wants it again each 250 µs.
+
+On an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0, a movable echo server with 4 workers at
+100,000 requests each second held its worker for 10 ms before 1% of its responses. Its latency at
+p99 was 4.2 ms, against 10.5 ms with no harvest, and 9.7 ms for the same server on Tokio's
+work-stealing runtime. At p999 it was 10.1 ms, against 18.4 ms and 10.4 ms. With one worker held,
+the other three ran at about 90%, so the tasks that a harvest moves also wait in their queues.
+
+- The busy worker and the harvester never use one driver at one time. For each use of its driver,
+  a worker pays two stores and one load, with no read-modify-write and no fence on Linux. The
+  harvester pays a `membarrier` call for each harvest. On macOS, each side makes a fence.
+- On Linux, a harvest needs the `membarrier` call (Linux 4.14 or later), which a filter of system
+  calls can refuse. With no such call, no harvest runs, and a completion waits for its busy home.
+- The ring of a movable worker has no single issuer and no deferred task work, so the kernel posts
+  a completion while its worker runs. The ring of a local worker keeps both.
+- A local worker keeps the thread-per-core rule: only it takes the completions of its driver, and
+  a long poll of one of its tasks delays its other tasks and their completions.
+
+Keep each poll short: give CPU work that cannot yield to the
+[compute service](blocking-service.md#the-compute-service), and a blocking call to the
 [blocking service](blocking-service.md).
 
 ## Poll budget

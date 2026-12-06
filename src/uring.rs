@@ -1,11 +1,14 @@
 //! The io_uring ring of one driver: creation, the shared mappings, submission, harvest, and the
 //! probes of the later kernel features.
 //!
-//! Each ring has one issuer and runs deferred task work (`IORING_SETUP_SINGLE_ISSUER` and
-//! `IORING_SETUP_DEFER_TASKRUN`, Linux 6.1). Thus only the thread that creates a ring can submit to
-//! it or wait on it, and [`Ring`] is not `Send`. The kernel runs the deferred work only when that
-//! thread enters with `IORING_ENTER_GETEVENTS`. `IORING_SETUP_TASKRUN_FLAG` makes the kernel show
-//! such work in the ring flags: see [`Ring::needs_enter`].
+//! A ring of a local owner has one issuer and runs deferred task work (`IORING_SETUP_SINGLE_ISSUER`
+//! and `IORING_SETUP_DEFER_TASKRUN`, Linux 6.1). Thus only the thread that creates it can submit to
+//! it or wait on it. The kernel runs the deferred work only when that thread enters with
+//! `IORING_ENTER_GETEVENTS`. `IORING_SETUP_TASKRUN_FLAG` makes the kernel show such work in the ring
+//! flags: see [`Ring::needs_enter`]. A ring of a movable worker has none of these flags
+//! ([`Issuers::Any`]): the kernel posts a completion while the owner runs, and a parked worker can
+//! turn the ring under the gate of the pool while its owner runs a long poll (R537). [`Ring`] is not
+//! `Send`: only that gate gives it to another thread, one at a time.
 //!
 //! The kernel reads and writes the head, tail, and flag words of the mapping while the ring exists.
 //! These words are hardware atomics in every build, because the other party is the kernel.
@@ -50,9 +53,13 @@ use rssocket::sys::{WsaBuf as Region, WsaMsg as Message};
 pub(crate) use buffers::{BufferRing, Group};
 pub(crate) use sys::{Cqe, Sqe};
 
+#[cfg(target_os = "linux")]
+use crate::driver::Issuers;
 use crate::table::Event;
 
-/// The setup flags of each ring.
+/// The setup flags of a ring of [`Issuers::Owner`]. A ring of [`Issuers::Any`] has only
+/// `IORING_SETUP_CQSIZE`: the kernel refuses `IORING_SETUP_TASKRUN_FLAG` with no deferred or
+/// cooperative task work.
 #[cfg(target_os = "linux")]
 const FLAGS: u32 = sys::IORING_SETUP_SINGLE_ISSUER
     | sys::IORING_SETUP_DEFER_TASKRUN
@@ -633,7 +640,7 @@ impl Drop for Mapping {
     }
 }
 
-/// An io_uring ring with one issuer and deferred task running.
+/// The io_uring ring of one driver. Its [`Issuers`] select its setup flags.
 #[derive(Debug)]
 #[cfg(target_os = "linux")]
 pub(crate) struct Ring {
@@ -661,25 +668,28 @@ pub(crate) struct Ring {
 
 #[cfg(target_os = "linux")]
 impl Ring {
-    /// Creates a ring with `submissions` submission entries and `completions` completion entries.
-    /// The kernel rounds each up to a power of two.
-    pub(crate) fn new(submissions: u32, completions: u32) -> Result<Self, SetupError> {
+    /// Creates a ring with `submissions` submission entries and `completions` completion entries,
+    /// for `issuers`. The kernel rounds each up to a power of two.
+    pub(crate) fn new(submissions: u32, completions: u32, issuers: Issuers) -> Result<Self, SetupError> {
         let mut params = sys::Params {
             cq_entries: completions,
-            flags: FLAGS,
+            flags: match issuers {
+                Issuers::Owner => FLAGS,
+                #[cfg(feature = "movable")]
+                Issuers::Any => sys::IORING_SETUP_CQSIZE,
+            },
             ..sys::Params::default()
         };
         let fd = setup(submissions, &mut params).map_err(|error| match error.raw_os_error() {
             Some(sys::EPERM | sys::ENOSYS) => SetupError::Refused(error),
             _ => SetupError::Failed(error),
         })?;
-        // A kernel that accepts `IORING_SETUP_DEFER_TASKRUN` (6.1) maps both rings at once (5.4)
-        // and drops no completion (5.5).
-        debug_assert_eq!(
-            params.features & (sys::IORING_FEAT_SINGLE_MMAP | sys::IORING_FEAT_NODROP),
-            sys::IORING_FEAT_SINGLE_MMAP | sys::IORING_FEAT_NODROP,
-            "the kernel maps both rings at once and drops no completion"
-        );
+        // The mapping below needs both rings in one mapping, and each operation needs its
+        // completion. Each kernel that accepts `IORING_SETUP_CQSIZE` (5.5) gives both.
+        let needed = sys::IORING_FEAT_SINGLE_MMAP | sys::IORING_FEAT_NODROP;
+        if params.features & needed != needed {
+            return Err(SetupError::Failed(io::ErrorKind::Unsupported.into()));
+        }
         let (sq, cq) = (&params.sq_off, &params.cq_off);
         let word = size_of::<u32>();
         // The mapping covers each word and array that the ring uses.

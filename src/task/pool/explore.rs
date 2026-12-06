@@ -170,7 +170,7 @@ fn a_worker_that_comes_back_while_the_monitor_marks_the_pool_idle_wakes_the_moni
         assert!(matches!(pool.park(1), Wait::Signal));
         let mut quiet = 0;
         for _ in 1..IDLE_LOOKS {
-            assert_eq!(pool.look(&mut quiet), Look::Busy);
+            assert_eq!(pool.look(&mut quiet, 0), Look::Busy);
         }
         // The monitor thread waits on a spawned thread, so an unpark that its park did not use
         // stays on that thread. The start of the runtime gives the pool the thread before a worker
@@ -179,7 +179,7 @@ fn a_worker_that_comes_back_while_the_monitor_marks_the_pool_idle_wakes_the_moni
             let pool = Arc::clone(&pool);
             loom::thread::spawn(move || {
                 pool.attach_monitor(Arc::new(loom::thread::current()));
-                if pool.look(&mut quiet) == Look::Idle {
+                if pool.look(&mut quiet, 0) == Look::Idle {
                     loom::thread::park();
                 }
             })

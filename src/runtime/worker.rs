@@ -171,6 +171,12 @@ fn prepare(start: Start) -> Result<(RingOwner, WorkerReport, ChaCha20Rng, Droppe
     }
     // The driver runs io_uring or epoll on Linux, and kqueue on macOS. The home of an owner runs on
     // each.
+    // The ring of a movable worker can be turned by a parked worker of the pool.
+    #[cfg(all(target_os = "linux", feature = "movable"))]
+    let driver = match role {
+        Role::Movable(_) => driver.issuers(crate::driver::Issuers::Any),
+        Role::Local => driver,
+    };
     let mut driver = Driver::new(driver).map_err(WorkerError::Driver)?;
     if let Some(submitter) = blocking {
         driver.use_blocking(submitter);

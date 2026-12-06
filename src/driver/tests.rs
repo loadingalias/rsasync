@@ -859,7 +859,7 @@ fn the_probe_finds_the_eventfd_defect_on_the_kernels_that_have_it() {
     }
     if expected == Some(true) {
         // A first wait of zero ends before the grace period of the first signal.
-        let mut ring = Ring::new(4, 8).unwrap();
+        let mut ring = Ring::new(4, 8, crate::driver::Issuers::Owner).unwrap();
         let wake = File::from(eventfd().unwrap());
         ring.register_eventfd(wake.as_raw_fd()).unwrap();
         let defect = probe::probe(&mut ring, &wake, core::time::Duration::ZERO).unwrap();

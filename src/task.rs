@@ -153,6 +153,15 @@ mod factory;
 #[cfg(any(
     all(test, loom),
     all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod gate;
+#[cfg(any(
+    all(test, loom),
+    all(
         any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
@@ -576,6 +585,11 @@ fn with_owner<V, R>(value: V, f: impl FnOnce(&Local, V) -> R) -> Result<R, V> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) fn wake_local(task: crate::driver::LocalTask) {
+    // A harvest of the driver of a busy worker runs on another worker: the task is of that owner.
+    #[cfg(feature = "movable")]
+    if pool::wake_harvested(task) {
+        return;
+    }
     with_owner(task, |local, task| local.wake_local(task)).unwrap_or(());
 }
 

@@ -663,11 +663,12 @@ The rules of this page apply, with these differences from the local types:
   no driver, so it also works after the task moved or on a thread with no driver. The socket
   closes when each operation ended.
 
-A completion waits while the worker of its home is in a poll, also when other workers are idle:
-only the worker that owns a ring or a poller takes its completions. Keep each poll short: give CPU work that
-cannot yield to the [compute service](blocking-service.md#the-compute-service), and a blocking call to the
-blocking service. A task that is ready waits at most about 2 ms for a busy worker while another
-worker is parked ([a task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker)).
+When the worker of its home holds its thread in a long poll, another worker takes a completion of
+a movable stream after about 1 ms, and a ready task after about 2 ms
+([a task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker)). Keep each
+poll short: give CPU work that cannot yield to the
+[compute service](blocking-service.md#the-compute-service), and a blocking call to the blocking
+service.
 
 In an accept loop, spawn the task of each connection with `task::spawn_movable_spread`. A parked
 worker then polls the task first, so the operations of the connection start at its driver. With

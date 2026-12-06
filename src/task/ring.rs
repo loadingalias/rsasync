@@ -36,10 +36,6 @@ use crate::timer::Timers;
 /// A local owner whose home waits in the ring of its driver.
 pub(crate) struct RingOwner {
     local: Rc<Local>,
-    /// The pool and the lane of a movable worker ([`RingOwner::attach`]): its home counts the
-    /// worker parked at each park.
-    #[cfg(feature = "movable")]
-    pool: Option<(Arc<super::Pool>, u32)>,
 }
 
 impl RingOwner {
@@ -55,8 +51,6 @@ impl RingOwner {
         local.sends.set(true);
         Ok(Self {
             local: Rc::try_new(local).map_err(|_| Refused::Allocation)?,
-            #[cfg(feature = "movable")]
-            pool: None,
         })
     }
 
@@ -78,8 +72,6 @@ impl RingOwner {
         }));
         Ok(Self {
             local: Rc::try_new(local).map_err(|_| Refused::Allocation)?,
-            #[cfg(feature = "movable")]
-            pool: None,
         })
     }
 
@@ -95,11 +87,13 @@ impl RingOwner {
     }
 
     /// Makes this owner worker `lane` of `pool`: a push to the list of the worker wakes the root
-    /// future of this owner, and each park of this owner counts the worker parked.
+    /// future of this owner, each park of this owner counts the worker parked, and a parked worker
+    /// can harvest its driver while it does not use it.
     #[cfg(feature = "movable")]
     pub(crate) fn attach(&mut self, pool: &Arc<super::Pool>, lane: u32) {
         pool.attach(lane, Arc::clone(self.local.shared()));
-        self.pool = Some((Arc::clone(pool), lane));
+        pool.gate(lane).publish(self.local.driver.as_ptr());
+        let _set = self.local.worker.set((Arc::clone(pool), lane));
     }
 
     /// The side of this owner that another thread uses to spawn on it.
@@ -119,10 +113,12 @@ impl RingOwner {
         let mut enter = Enter::new(&self.local);
         let mut drive = Drive {
             #[cfg(feature = "movable")]
-            worker: self.pool.as_ref().map(|(pool, lane)| (&**pool, *lane)),
+            worker: self.local.worker.get().map(|(pool, lane)| (&**pool, *lane)),
             _pool: core::marker::PhantomData,
         };
         let output = self.local.block_on(pin!(root), &mut drive);
+        #[cfg(feature = "movable")]
+        self.local.withdraw();
         enter.ended = output.is_ok();
         let drain = output?;
         let cancelled = self.local.cancelled.get();
@@ -229,8 +225,11 @@ pub(crate) enum Failure {
 }
 
 impl Drop for RingOwner {
-    /// Detaches the ring of the home: a waker that the caller keeps holds no descriptor of it.
+    /// Detaches the ring of the home: a waker that the caller keeps holds no descriptor of it. The
+    /// driver of a movable worker leaves the harvests first.
     fn drop(&mut self) {
+        #[cfg(feature = "movable")]
+        self.local.withdraw();
         self.local.shared().detach_ring();
     }
 }
@@ -258,6 +257,8 @@ impl Drive<'_> {
             let Ok(()) = super::owner::Thread.park(local, until);
             return Ok(());
         };
+        #[cfg(feature = "movable")]
+        let _use = local.use_driver();
         // The turn of `drive` can wake a task of another home after its own flush.
         flush(local, driver);
         match until {
@@ -277,6 +278,14 @@ impl Park for Drive<'_> {
         let Some(driver) = driver.as_mut() else {
             return Ok(false);
         };
+        #[cfg(feature = "movable")]
+        let _use = local.use_driver();
+        // The driver of a busy worker that the monitor gave this worker. A failure of that turn
+        // comes again at the next turn of its owner.
+        #[cfg(feature = "movable")]
+        if let Some((pool, lane)) = self.worker {
+            pool.harvest(lane, Driver::turn);
+        }
         flush(local, driver);
         let turn = match next {
             Next::Work => driver.turn(),
@@ -316,8 +325,51 @@ impl Drive<'_> {
             super::pool::Wait::Signal => {
                 let waited = Self::wait(local, until);
                 pool.unpark(lane);
+                // The driver of a busy worker that the monitor gave this worker, as in `drive`.
+                if let Ok(_mine) = local.driver.try_borrow_mut() {
+                    pool.harvest(lane, Driver::turn);
+                }
                 waited
             }
+        }
+    }
+}
+
+/// One use of the driver of a movable worker: no harvest holds the driver until its drop
+/// ([`Gate`](super::gate::Gate)).
+#[cfg(feature = "movable")]
+struct Use<'a>(Option<(&'a super::gate::Gate<Option<Driver>>, u64)>);
+
+#[cfg(feature = "movable")]
+impl Drop for Use<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some((gate, word)) = self.0 {
+            gate.leave(word);
+        }
+    }
+}
+
+#[cfg(feature = "movable")]
+impl Local {
+    /// Enters the gate of the driver of a movable worker for one use, after the borrow of the
+    /// driver. The owner of `block_on` has no gate.
+    #[inline(always)]
+    fn use_driver(&self) -> Use<'_> {
+        Use(self.worker.get().map(|(pool, lane)| {
+            let gate = pool.gate(*lane);
+            (gate, gate.enter())
+        }))
+    }
+
+    /// The driver of a movable worker leaves the harvests, before its teardown: a harvest that
+    /// runs ends first, and a later one finds no driver.
+    fn withdraw(&self) {
+        if let Some((pool, lane)) = self.worker.get() {
+            let gate = pool.gate(*lane);
+            gate.publish(core::ptr::null_mut());
+            let word = gate.enter();
+            gate.leave(word);
         }
     }
 }
@@ -376,6 +428,9 @@ impl Local {
         let Ok(mut slot) = self.driver.try_borrow_mut() else {
             return Err(value);
         };
+        // After the borrow: a call in a use of the driver refuses above, and leaves the gate.
+        #[cfg(feature = "movable")]
+        let _use = self.use_driver();
         // The start is one call of its own: inline, each instance kept a stack frame for a driver.
         if slot.is_none() {
             self.start_driver(&mut slot);

@@ -84,7 +84,7 @@ pub(super) fn defect() -> bool {
     if let Some(defect) = DEFECT.get() {
         return *defect;
     }
-    let probed = Ring::new(4, 8)
+    let probed = Ring::new(4, 8, crate::driver::Issuers::Owner)
         .map_err(|error| match error {
             SetupError::Refused(error) | SetupError::Failed(error) => error,
         })

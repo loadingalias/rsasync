@@ -429,6 +429,14 @@ pub(super) struct Local {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) driver: RefCell<Option<crate::driver::Driver>>,
+    /// The pool and the lane of a movable worker: a parked worker of the pool can harvest the
+    /// driver while this owner does not use it (`gate`).
+    #[cfg(all(
+        feature = "movable",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) worker: core::cell::OnceCell<(Arc<super::Pool>, u32)>,
     /// The limits of the driver that this owner makes at the first operation that needs a home,
     /// if it has no driver.
     #[cfg(all(
@@ -567,6 +575,12 @@ impl Local {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             driver: RefCell::new(None),
+            #[cfg(all(
+                feature = "movable",
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            worker: core::cell::OnceCell::new(),
             #[cfg(all(
                 any(target_os = "linux", target_os = "macos"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
