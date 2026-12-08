@@ -65,10 +65,9 @@
 //! the driver of a worker that is not parked, and that the worker did not use since the last look,
 //! waited a whole interval. The monitor then gives its lane to the first worker that drives or
 //! parks, and it wakes a parked worker for it. That worker turns the driver under the gate
-//! (`Pool::harvest`). While a driver stays held, the monitor looks again after `HELD`, a quarter
-//! of the interval. Each completion of the turn
-//! wakes its movable task into the queue of the harvester, and a local task of the busy worker
-//! through the remote word of its owner (R537).
+//! (`Pool::harvest`). While a driver stays held, each look gives it to a harvest again. Each
+//! completion of the turn wakes its movable task into the queue of the harvester, and a local task
+//! of the busy worker through the remote word of its owner (R537).
 //!
 //! # Admission and close
 //!
@@ -121,14 +120,6 @@ const TURN_TASKS: u32 = deque::CAPACITY;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 const INTERVAL: core::time::Duration = core::time::Duration::from_millis(1);
-/// The interval of the looks of the monitor while a worker holds its driver in a long poll: each
-/// look gives that driver to a harvest again, so a completion there waits about this long.
-#[cfg(all(
-    not(all(test, loom)),
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-const HELD: core::time::Duration = core::time::Duration::from_micros(250);
 /// The intervals in a row in which no worker came back from its park, after which the monitor
 /// waits with no deadline until a worker runs again. Fewer let a light load that parks each worker
 /// between its requests pay a wake of the monitor for each request (R425).
@@ -596,9 +587,6 @@ pub(crate) enum Wait {
 pub(crate) enum Look {
     /// A worker runs: the monitor looks again after `INTERVAL`.
     Busy,
-    /// A worker holds its driver in a long poll, and the look gave that driver to the next worker
-    /// that drives or parks: the monitor looks again after `HELD`.
-    Held,
     /// No worker came back from its park for `IDLE_LOOKS` intervals, and the pool is marked idle:
     /// the monitor waits with no deadline, until the next worker that runs wakes it.
     Idle,
@@ -1095,8 +1083,6 @@ impl Pool {
                 // The verification form has no timed park, and its models run no monitor loop.
                 #[cfg(not(all(test, loom)))]
                 Look::Busy => thread::park_timeout(INTERVAL),
-                #[cfg(not(all(test, loom)))]
-                Look::Held => thread::park_timeout(HELD),
                 _ => thread::park(),
             }
             // Ordering: `Acquire` reads the close, which unparks this thread after it.
@@ -1124,7 +1110,6 @@ impl Pool {
     pub(crate) fn look(&self, quiet: &mut u32, now: u64) -> Look {
         let shared = &*self.shared;
         let mut ran = false;
-        let mut held = false;
         for lane in &shared.lanes {
             // Ordering: `Relaxed`: hints. Only the monitor writes `seen`, `runs_seen`, `uses_seen`,
             // and `stale_since`, a steal claims each entry again, and the harvest checks the gate
@@ -1143,8 +1128,8 @@ impl Pool {
                 lane.stale_since.store(now, Ordering::Relaxed);
             } else if now.saturating_sub(lane.stale_since.load(Ordering::Relaxed)) >= STALE {
                 // The next worker that drives or parks harvests it, and a parked worker wakes for
-                // it. Ordering: `Release`: the harvester takes the flag with `Acquire`.
-                held = true;
+                // it. A worker that holds its driver is not parked, so the look gives `Busy`.
+                // Ordering: `Release`: the harvester takes the flag with `Acquire`.
                 if !lane.wanted.swap(true, Ordering::Release) {
                     shared.wanted.fetch_add(1, Ordering::Release);
                 }
@@ -1152,10 +1137,6 @@ impl Pool {
                     let _ = shared.lanes[parked as usize].owner.with(|home| home.wake_root_now());
                 }
             }
-        }
-        if held {
-            *quiet = 0;
-            return Look::Held;
         }
         // Ordering: `Relaxed`: the count is a hint.
         if ran || shared.parked.load(Ordering::Relaxed) < shared.count {
@@ -1223,11 +1204,6 @@ impl Pool {
 
     fn run_turn(&self, lane: u32, start: u32) -> Turn {
         for polled in 0..TURN_TASKS {
-            // A held driver that the monitor wants harvested ends the turn after one poll, and the
-            // drive of this worker takes it. Ordering: `Relaxed`: a hint, which the harvest checks.
-            if polled > 0 && self.shared.wanted.load(Ordering::Relaxed) != 0 {
-                return Turn::Busy;
-            }
             let Some(slot) = self.next(lane, start, polled) else {
                 return if self.ended() { Turn::Ended } else { Turn::Idle };
             };

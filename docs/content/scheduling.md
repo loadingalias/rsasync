@@ -97,7 +97,7 @@ also looks at the driver of each worker. When a worker that is not parked did no
 a whole millisecond, the monitor wants that driver harvested, and it wakes a parked worker for it.
 The first other worker that ends a task poll, turns its own driver, or parks takes the completions
 of the busy driver, and each completion then wakes its task on that worker. While the driver stays
-held, the monitor wants it again each 250 µs.
+held, the monitor wants it again each millisecond.
 
 On an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0, a movable echo server with 4 workers at
 100,000 requests each second held its worker for 10 ms before 1% of its responses. Its latency at
