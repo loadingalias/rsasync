@@ -95,15 +95,17 @@ no other worker can take its tasks.
 A completion of an operation of the pool does not wait for its whole home poll either. The monitor
 also looks at the driver of each worker. When a worker that is not parked did not use its driver for
 a whole millisecond, the monitor wants that driver harvested, and it wakes a parked worker for it.
-The first other worker that ends a task poll, turns its own driver, or parks takes the completions
-of the busy driver, and each completion then wakes its task on that worker. While the driver stays
-held, the monitor wants it again each millisecond.
+The first other worker that turns its own driver or parks takes the completions of the busy driver,
+and each completion then wakes its task on that worker. While the driver stays held, the monitor
+wants it again each millisecond.
 
 On an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0, a movable echo server with 4 workers at
 100,000 requests each second held its worker for 10 ms before 1% of its responses. Its latency at
-p99 was 4.2 ms, against 10.5 ms with no harvest, and 9.7 ms for the same server on Tokio's
-work-stealing runtime. At p999 it was 10.1 ms, against 18.4 ms and 10.4 ms. With one worker held,
+p99 was 5.2 ms, against 10.9 ms with no harvest, and 9.5 ms for the same server on Tokio's
+work-stealing runtime. At p999 it was 10.2 ms, against 18.6 ms and 10.4 ms. With one worker held,
 the other three ran at about 90%, so the tasks that a harvest moves also wait in their queues.
+Under these stalls, the harvest added about 8% to the user instructions of the runtime for each
+request. With no stall, the CPU of each request was 2% to 3% above a pool with no harvest.
 
 - The busy worker and the harvester never use one driver at one time. For each use of its driver,
   a worker pays two stores and one load, with no read-modify-write and no fence on Linux. The
