@@ -84,8 +84,6 @@
 use core::fmt;
 #[cfg(feature = "std")]
 use core::mem::MaybeUninit;
-#[cfg(feature = "std")]
-use core::net::SocketAddrV4;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use core::num::NonZeroU32;
 #[cfg(feature = "std")]
@@ -343,16 +341,4 @@ pub struct Received {
     pub truncated: bool,
     /// The segment size, the ECN codepoint, and the local address.
     pub metadata: Metadata,
-}
-
-#[cfg(feature = "std")]
-impl Default for Received {
-    fn default() -> Self {
-        Self {
-            len: 0,
-            source: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-            truncated: false,
-            metadata: Metadata::default(),
-        }
-    }
 }
