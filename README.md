@@ -19,8 +19,9 @@ who owns each buffer, what a cancellation does, and what remains after shutdown.
   driver alone.
 - **Pure Rust.** No C enters a shipped build. rsasync declares only the system calls that it uses.
 
-The workers run on io_uring on Linux. The driver alone also runs on epoll, on kqueue on macOS, and
-on IOCP on Windows. [Platform support](docs/content/platform-support.md) gives the evidence for each
+The workers run on io_uring or epoll on Linux, on kqueue on macOS, and on IOCP on Windows, where
+the movable I/O types are not yet. The driver alone runs on each of these backends.
+[Platform support](docs/content/platform-support.md) gives the evidence for each
 target. rsasync is in development, and each alpha release can change the API.
 
 rsasync is one part of a family of Rust libraries:

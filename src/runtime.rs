@@ -63,6 +63,9 @@
 //! which the task owns, so no task can read or replace the generator of its owner.
 
 mod entropy;
+// Windows has no reuse-port group: there one acceptor gives each connection to a worker
+// (`local::TcpStream::into_fd` and `local::TcpStream::adopt`).
+#[cfg(unix)]
 mod group;
 mod placement;
 mod sys;
@@ -82,6 +85,7 @@ use core::time::Duration;
 use std::io;
 use std::thread::JoinHandle as Thread;
 
+#[cfg(unix)]
 pub use group::{Group, GroupError};
 pub use placement::{CpuSet, Fallback, MAX_CPUS, Oversubscription, Placed, Placement, PlanError, Request, Selection};
 pub use rscrypto::ChaCha20Rng;

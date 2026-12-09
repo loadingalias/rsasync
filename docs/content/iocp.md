@@ -232,6 +232,17 @@ removes up to 128 packets from the port with no wait. A wait blocks in
 `GetQueuedCompletionStatusEx`, and a wake from another thread (`WakeHandle::wake`) posts a packet
 that ends it. At most one wake packet waits in the port.
 
+## Local workers
+
+The [runtime](runtime.md) gives each local worker, and each call of `block_on`, a driver with its own
+port. The types of `rsasync::local` run their TCP, UDP, file, and IPC stream operations on the port
+of their worker, and a wake of a local task from another thread posts the wake packet of that port.
+A socket stays associated with one port, so a local stream goes to another worker only through
+`into_fd` and `adopt` ([Give a connection to another worker](tcp.md#give-a-connection-to-another-worker)).
+Windows has no reuse-port group, so this is how the connections of one listener reach each worker.
+Movable workers run movable tasks, but `rsasync::movable` has no Windows types yet. The runtime
+binds no worker to a CPU on Windows ([Placement](runtime.md#placement-on-macos-and-windows)).
+
 ## Helper threads
 
 The driver starts no thread, and `report().helper_threads()` gives 0. The file calls with no
@@ -248,7 +259,8 @@ inspection and change, preallocation, sync, rename, unlink, and the NVMe report.
   the send, as on Linux.
 - A cancel of a send that runs in the kernel aborts the connection, and its packet gives no count of
   the bytes that went. So the driver never reports a count for it: an explicit cancel gives the
-  error `WSAECONNABORTED` with the whole lease, and the read direction fails too. When a cancel
+  error `WSAECONNABORTED` with the whole lease, and the read direction fails too: a receive that
+  waits at the abort ends with `WSAECONNABORTED` (10053), never with the end of the stream. When a cancel
   aborts a dropped send that runs, at close or before its future dropped, the write direction
   fails with no count: the next send gives `WriteFailed` and the close gives `Closed`, whose
   `sent()` is `SendCount::Unknown`. A send that waits behind another send in the
@@ -264,5 +276,7 @@ inspection and change, preallocation, sync, rename, unlink, and the NVMe report.
 ## Limits
 
 - TCP, UDP, files, and IPC streams only. Pipes, processes, and signals have no Windows form yet.
-- The driver-only API has run evidence on Windows Server 2025 x86_64 and Windows 11 ARM64.
+- The driver-only API has run evidence on Windows Server 2025 x86_64 and Windows 11 ARM64. The
+  runtime and its local types have run evidence on Windows Server 2025 x86_64 only
+  ([Platform support](platform-support.md#windows)).
 - The ring registers no file handle and no buffer: each entry names its handle and its buffer.

@@ -12,7 +12,11 @@ use core::net::SocketAddr;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::io;
+// The descriptor of a socket, as the platform names it.
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(target_os = "windows")]
+use std::os::windows::io::OwnedSocket as OwnedFd;
 
 use super::{
     Each, Home, Homed, Operation, ReadHalf, Receive, SendWait, Transmit, Want, WriteHalf, call, end_wait, rewrap,

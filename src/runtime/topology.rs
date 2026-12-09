@@ -1,6 +1,7 @@
 //! The facts of the host that the placement uses. On Linux, [`linux`] reads them. macOS gives no
-//! CPU set, no topology of its CPUs, and no CPU binding, so there each fact other than the online
-//! CPUs stays unknown, and each placement that binds falls back.
+//! CPU set, no topology of its CPUs, and no CPU binding, and on Windows the runtime reads none of
+//! them. So there each fact other than the online CPUs stays unknown, and each placement that binds
+//! falls back.
 //!
 //! A fact that the host does not give stays unknown, and the report says so: an unknown fact is
 //! not the same as no limit.
@@ -10,7 +11,7 @@ use alloc::vec::Vec;
 use core::alloc::AllocError;
 
 use super::placement::CpuSet;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use super::placement::MAX_CPUS;
 use crate::memory::push;
 
@@ -204,9 +205,9 @@ fn labelled(labels: &[Option<u32>], label: u32) -> CpuSet {
     set
 }
 
-/// Reads the facts of this host: the online CPUs, which `std` counts with `sysctl`. Each other fact
-/// stays unknown.
-#[cfg(target_os = "macos")]
+/// Reads the facts of this host: the online CPUs, which `std` counts (`sysctl` on macOS, and the
+/// active processors of each group on Windows). Each other fact stays unknown.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "the discovery of Linux allocates its facts, and the start refuses at its `AllocError`"

@@ -274,7 +274,7 @@ struct Memory {
     prefetch: fn(*const u8),
     /// The data and the vtable of the waker of the task.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     waker: (*const (), *const core::task::RawWakerVTable),
@@ -393,7 +393,7 @@ unsafe impl<F: Future> Send for TaskMemory<F> {}
 /// (`RingOwner::lazy`): its limits, the blocking service, and the provided buffers, which the budget
 /// charges then.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(super) struct Lazy {
@@ -419,13 +419,13 @@ pub(super) struct Local {
     /// The homes with a ring that a wake on this thread signals with a message from the ring of
     /// this owner (`ring`). It has no room if this home can have no ring.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) outbox: RefCell<Vec<Arc<crate::driver::Home>>>,
     /// The driver of this owner, the home of the operations of its tasks (`ring`).
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) driver: RefCell<Option<crate::driver::Driver>>,
@@ -433,14 +433,14 @@ pub(super) struct Local {
     /// driver while this owner does not use it (`gate`).
     #[cfg(all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) worker: core::cell::OnceCell<(Arc<super::Pool>, u32)>,
     /// The limits of the driver that this owner makes at the first operation that needs a home,
     /// if it has no driver.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) lazy: Cell<Option<Lazy>>,
@@ -448,26 +448,26 @@ pub(super) struct Local {
     pub(super) cancelled: Cell<u32>,
     /// The owner has a driver, so the messages of its outbox go out at its next turn or wait.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) sends: Cell<bool>,
     /// The home got its ring after the last turn, so the next park returns at once: the turn
     /// after it takes the list and the root flag before a wait in the ring (`slot`).
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) switched: Cell<bool>,
     /// The error of a driver that did not start, which fails the owner at its next turn (`ring`).
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) failure: Cell<Option<crate::driver::Error>>,
     /// The generator of this owner, and the index of its next child (`task::generator`).
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) generator: RefCell<Option<(rscrypto::ChaCha20Rng, u64)>>,
@@ -484,7 +484,7 @@ pub(super) struct Local {
     /// The slot of the task that the owner polls: a home operation that the task's own waker
     /// polls wakes the task directly ([`crate::driver::LocalTask`]).
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     polling: Cell<Option<u32>>,
@@ -536,7 +536,7 @@ impl Local {
                 start: core::ptr::null(),
                 prefetch: prefetch_none,
                 #[cfg(all(
-                    any(target_os = "linux", target_os = "macos"),
+                    any(target_os = "linux", target_os = "macos", target_os = "windows"),
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 ))]
                 waker: (core::ptr::null(), core::ptr::null()),
@@ -547,7 +547,7 @@ impl Local {
         free.extend((0..slots).rev());
         let ready = Ready::new(slots).map_err(refused)?;
         #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         let outbox = RefCell::new(room(outbox).map_err(refused)?);
@@ -566,44 +566,44 @@ impl Local {
             free: RefCell::new(free),
             ready,
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             outbox,
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             driver: RefCell::new(None),
             #[cfg(all(
                 feature = "movable",
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             worker: core::cell::OnceCell::new(),
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             lazy: Cell::new(None),
             cancelled: Cell::new(0),
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             sends: Cell::new(false),
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             switched: Cell::new(false),
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             failure: Cell::new(None),
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             generator: RefCell::new(None),
@@ -614,7 +614,7 @@ impl Local {
             timers: RefCell::new(None),
             waiting: List::new(),
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             polling: Cell::new(None),
@@ -701,7 +701,7 @@ impl Local {
         );
         let waker = Waker::from(alloc::sync::Arc::clone(&identity));
         #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         let waker_identity = (waker.data(), core::ptr::from_ref(waker.vtable()));
@@ -710,7 +710,7 @@ impl Local {
             start: (&raw const *task).cast(),
             prefetch: prefetch_cell::<F>,
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             waker: waker_identity,
@@ -729,7 +729,7 @@ impl Local {
 
     /// Whether the `block_on` of this owner ended, or failed: it refuses each new task.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) fn closed(&self) -> bool {
@@ -745,7 +745,7 @@ impl Local {
 
     /// The task that this owner polls, when `waker` is that task's own waker.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[inline]
@@ -762,7 +762,7 @@ impl Local {
     /// Wakes `task` of this owner on its thread, with no atomic change. A task of another
     /// generation does not change.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[inline]
@@ -798,7 +798,7 @@ impl Local {
 
     /// The part of this owner that each thread can change.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) fn shared(&self) -> &Arc<Shared> {
@@ -848,7 +848,7 @@ impl Local {
             return self.finish(slot, task, outcome);
         }
         #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         self.polling.set(Some(slot));
@@ -858,7 +858,7 @@ impl Local {
         }));
         hook!(polled(id, outer));
         #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         self.polling.set(None);
@@ -1100,7 +1100,7 @@ pub(super) struct Enter {
     previous: Option<Rc<Local>>,
     previous_home: *const Shared,
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     previous_owner: *const Local,
@@ -1112,7 +1112,7 @@ impl Enter {
         let previous = super::CURRENT.with(|current| current.replace(Some(Rc::clone(local))));
         let previous_home = super::HOME.with(|home| home.replace(Arc::as_ptr(&local.shared)));
         #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         let previous_owner = super::OWNER.with(|owner| owner.replace(Rc::as_ptr(local)));
@@ -1121,7 +1121,7 @@ impl Enter {
             previous,
             previous_home,
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             previous_owner,
@@ -1137,7 +1137,7 @@ impl Drop for Enter {
         }
         super::HOME.with(|home| home.set(self.previous_home));
         #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         super::OWNER.with(|owner| owner.set(self.previous_owner));
@@ -1146,7 +1146,7 @@ impl Drop for Enter {
         // No later turn of this owner sends the messages of a wake that came after its last turn,
         // such as a wake from the drop of the root.
         #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         for home in self.local.outbox.borrow_mut().drain(..) {

@@ -397,7 +397,10 @@ impl<T> Table<T> {
     }
 
     /// The resources of the operation `id`, to change, while its slot holds them.
-    #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "local",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
     pub(crate) fn resources_mut(&mut self, id: OpId) -> Option<&mut T> {
         match &mut self.live(id)?.state {
             State::Live { resources, .. } | State::Done { resources, .. } => Some(resources),

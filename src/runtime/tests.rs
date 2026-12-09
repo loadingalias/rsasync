@@ -4,21 +4,27 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::assert_matches;
+#[cfg(unix)]
 use core::ffi::c_int;
 use core::future::pending;
 use core::num::NonZeroU64;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
-use std::sync::{Barrier, Mutex, mpsc};
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::sync::{Barrier, Mutex};
 use std::thread;
 
 use super::topology::{Host, Quota};
 use super::*;
 use crate::capacity::Budget;
 use crate::channel::oneshot;
-use crate::driver::tests::{Log, pipe, recorded, taken};
+#[cfg(unix)]
+use crate::driver::tests::pipe;
+use crate::driver::tests::{Log, recorded, taken};
 use crate::driver::{Backend, Config};
+#[cfg(unix)]
 use crate::task::tests::yield_once;
 use crate::task::{Outcome as TaskOutcome, Reason, generator, spawn_local, with_driver};
 
@@ -34,6 +40,7 @@ fn completed<T: core::fmt::Debug>(outcome: TaskOutcome<T>) -> T {
 }
 
 /// The directory that lists the open descriptors of this process.
+#[cfg(unix)]
 const DESCRIPTORS: &str = if cfg!(target_os = "linux") {
     "/proc/self/fd"
 } else {
@@ -42,6 +49,7 @@ const DESCRIPTORS: &str = if cfg!(target_os = "linux") {
 
 /// The open descriptors of this process. The descriptor of the listing itself is closed again, so
 /// it is not in the list.
+#[cfg(unix)]
 fn descriptors() -> Vec<u32> {
     let listed: Vec<u32> = std::fs::read_dir(DESCRIPTORS)
         .unwrap()
@@ -152,6 +160,7 @@ fn cpu_time(name: &str) -> Duration {
 /// `/proc` for a short time: the join returns when the kernel clears the thread ID, early in the
 /// exit of the thread, and the kernel removes the thread later. The bound is far above that time,
 /// and a thread that never ends stays past it.
+#[cfg(unix)]
 fn assert_no_new_thread(before: &[(String, String)]) {
     let deadline = std::time::Instant::now() + core::time::Duration::from_secs(5);
     loop {
@@ -170,6 +179,7 @@ fn assert_no_new_thread(before: &[(String, String)]) {
     }
 }
 
+#[cfg(unix)]
 #[repr(C)]
 struct Limit {
     current: u64,
@@ -178,8 +188,10 @@ struct Limit {
 
 /// `RLIMIT_NOFILE`: of `include/uapi/asm-generic/resource.h` on Linux, which x86_64 and aarch64
 /// use, and of `sys/resource.h` of the macOS 27.2 SDK, where 7 is `RLIMIT_NPROC`.
+#[cfg(unix)]
 const RLIMIT_NOFILE: c_int = if cfg!(target_os = "linux") { 7 } else { 8 };
 
+#[cfg(unix)]
 #[expect(unsafe_code, reason = "the C library of each target gives these functions")]
 unsafe extern "C" {
     fn getrlimit(resource: c_int, limit: *mut Limit) -> c_int;
@@ -188,6 +200,7 @@ unsafe extern "C" {
 
 /// Runs `f` while a new descriptor of this process gets a number below `limit`.
 #[expect(unsafe_code, reason = "each call names one valid `rlimit`")]
+#[cfg(unix)]
 fn with_descriptor_limit<R>(limit: u64, f: impl FnOnce() -> R) -> R {
     let mut before = Limit { current: 0, max: 0 };
     // SAFETY: `before` is one writable `rlimit`.
@@ -205,6 +218,7 @@ fn with_descriptor_limit<R>(limit: u64, f: impl FnOnce() -> R) -> R {
 }
 
 /// The smallest limit below which exactly `free` descriptor numbers are free, with `open` open.
+#[cfg(unix)]
 fn limit_for(open: &[u32], free: usize) -> u64 {
     (0_u32..)
         .find(|limit| *limit as usize - open.iter().filter(|fd| *fd < limit).count() == free)
@@ -217,6 +231,7 @@ fn limit_for(open: &[u32], free: usize) -> u64 {
 /// after its root ended. A task that is live then ends with `OwnerFailed`, not with the
 /// `Cancelled` of the normal end.
 #[test]
+#[cfg(unix)]
 fn a_lazy_driver_that_does_not_start_fails_block_on_and_each_live_task() {
     const EMFILE: i32 = 24;
     let runtime = Runtime::builder().build().unwrap();
@@ -242,6 +257,7 @@ fn a_lazy_driver_that_does_not_start_fails_block_on_and_each_live_task() {
 /// stops and joins each worker before it, reports the cleanup of each one, and leaves no thread,
 /// also no monitor of the movable pool. The failed worker is the first movable worker.
 #[test]
+#[cfg(unix)]
 fn a_failure_at_worker_k_stops_and_joins_each_worker_before_it() {
     const WORKERS: u32 = 4;
     const FAILED: u32 = 2;
@@ -330,6 +346,12 @@ fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_co
 #[cfg(target_os = "macos")]
 fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back_on_kqueue() {
     a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back(Backend::Kqueue);
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back_on_iocp() {
+    a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back(Backend::Iocp);
 }
 
 /// A cancel ends a factory spawn whether it comes before the worker calls the factory, which then
@@ -455,13 +477,15 @@ fn an_exact_cpu_outside_the_cpu_set_runs_unpinned_and_a_strict_plan_refuses() {
     assert_no_new_thread(&threads_before);
 }
 
-/// macOS has no CPU binding: a placement that binds runs its worker unpinned with its fallback in
-/// the report, and with a strict selection the start fails.
+/// macOS has no CPU binding, and the runtime binds no thread on Windows: a placement that binds
+/// runs its worker unpinned with its fallback in the report, and with a strict selection the start
+/// fails.
 #[test]
-#[cfg(target_os = "macos")]
-fn a_placement_that_binds_runs_unpinned_on_macos_and_a_strict_one_fails_the_start() {
-    /// `ENOTSUP` of `sys/errno.h` of the macOS 27.2 SDK.
-    const ENOTSUP: i32 = 45;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn a_placement_that_binds_runs_unpinned_and_a_strict_one_fails_the_start() {
+    /// `ENOTSUP` of `sys/errno.h` of the macOS 27.2 SDK, and `ERROR_NOT_SUPPORTED` of `winerror.h`
+    /// of the Windows 11 SDK.
+    const ENOTSUP: i32 = if cfg!(target_os = "macos") { 45 } else { 50 };
     let start = |placement, selection| {
         Runtime::builder()
             .local_workers(1)
@@ -592,6 +616,7 @@ fn the_plans_spread_over_nodes_and_domains_and_take_smt_siblings_last() {
 /// root forgets the future of the receive and never drops the reader, so no cancel request and no
 /// close exists: only the teardown of `block_on` ends the receive.
 #[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
+#[cfg(unix)]
 fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -654,6 +679,7 @@ fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released_on_k
 /// A root that only waits for a value from another thread makes no driver: it opens no descriptor,
 /// and each driver opens some.
 #[test]
+#[cfg(unix)]
 fn a_root_that_only_waits_starts_no_driver() {
     let runtime = Runtime::builder().build().unwrap();
     let before = descriptors();
@@ -709,6 +735,18 @@ fn a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_d
     a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver(Backend::Kqueue);
 }
 
+#[test]
+#[cfg(target_os = "windows")]
+fn a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver_on_iocp() {
+    a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver(Backend::Iocp);
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+fn a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver_on_io_ring() {
+    a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver(Backend::IoRing);
+}
+
 /// One value of a new generator of the owner of this thread.
 fn draw() -> u64 {
     generator(b"draw\0\0\0\0").unwrap().next_u64()
@@ -746,8 +784,10 @@ fn one_seed_gives_each_generator_the_same_values_and_no_two_generators_share_a_s
 
 /// Asks for the driver when the teardown of `block_on` wakes it, and records whether the owner
 /// refused.
+#[cfg(unix)]
 struct AsksForTheDriver(Mutex<Option<bool>>);
 
+#[cfg(unix)]
 impl alloc::task::Wake for AsksForTheDriver {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
@@ -763,6 +803,7 @@ impl alloc::task::Wake for AsksForTheDriver {
 /// waker that then asks for the driver gets a refusal, and the owner makes no second driver.
 #[test]
 #[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
+#[cfg(unix)]
 fn a_waker_that_the_teardown_calls_makes_no_second_driver() {
     let runtime = Runtime::builder().build().unwrap();
     let asks = Arc::new(AsksForTheDriver(Mutex::new(None)));
@@ -792,6 +833,7 @@ fn a_waker_that_the_teardown_calls_makes_no_second_driver() {
 /// A waker of the root that the caller keeps after `block_on` returns holds no descriptor of the
 /// driver of the call, and a wake then does nothing.
 #[test]
+#[cfg(unix)]
 fn a_kept_waker_holds_no_descriptor_after_block_on_returns() {
     let runtime = Runtime::builder().build().unwrap();
     let before = descriptors().len();
@@ -1098,6 +1140,7 @@ fn a_spawn_after_the_start_of_a_shutdown_refuses_with_closed() {
 
 /// Whether the process `pid` is a zombie, or `None` when no process has the ID: from `/proc` on
 /// Linux, and from `ps` on macOS.
+#[cfg(unix)]
 fn zombie(pid: u32) -> Option<bool> {
     cfg_select! {
         target_os = "linux" => {
@@ -1120,6 +1163,7 @@ fn zombie(pid: u32) -> Option<bool> {
 /// At the shutdown, a child with the kill policy dies and the driver reaps it, so its process entry
 /// goes. A child with the keep policy runs on, and the report counts it.
 #[test]
+#[cfg(unix)]
 fn a_kill_child_dies_and_a_keep_child_runs_on_and_the_report_counts_it() {
     use std::process::Command;
 
@@ -1205,6 +1249,7 @@ fn a_plan_with_more_workers_than_cpus_refuses_unless_the_builder_allows_oversubs
 /// The monitor of an idle movable pool waits with no deadline: after the last task ended, its CPU
 /// time stops growing, and then it does not grow in 100 ms (R427).
 #[test]
+#[cfg(unix)]
 fn the_monitor_of_an_idle_movable_pool_uses_no_cpu() {
     const MONITOR: &str = "rsasync-monitor";
     let runtime = Runtime::builder().movable_workers(2).build().unwrap();
@@ -1277,6 +1322,7 @@ fn a_local_task_and_a_movable_task_hand_typed_values_to_each_other() {
 /// report: each worker of each mode with no debt, the cancelled local task of its worker, and the
 /// cancelled movable task. Each stream closes.
 #[test]
+#[cfg(unix)]
 fn a_shutdown_with_receives_in_both_modes_returns_one_report_of_each_worker() {
     use std::io::Read as _;
 
@@ -1325,6 +1371,7 @@ fn a_shutdown_with_receives_in_both_modes_returns_one_report_of_each_worker() {
 /// A full compute service refuses a job with its reason and gives the job back: its one thread
 /// runs a job, and its one job slot holds that job.
 #[test]
+#[cfg(unix)]
 fn a_full_compute_service_refuses_a_job_with_its_reason_and_gives_it_back() {
     let runtime = Runtime::builder()
         .local_workers(1)
@@ -1345,6 +1392,7 @@ fn a_full_compute_service_refuses_a_job_with_its_reason_and_gives_it_back() {
 /// A shutdown ends the compute service after the workers, and it waits for the job that runs:
 /// the job returns its result, the queued job does not run, and the report counts both.
 #[test]
+#[cfg(unix)]
 fn a_shutdown_waits_for_the_running_compute_job_and_reports_the_jobs() {
     let runtime = Runtime::builder()
         .local_workers(1)

@@ -265,8 +265,10 @@ impl Repo {
     /// or code that only the other features use, fails it. In a build of the workspace, the
     /// features of the other packages hide each of them. It runs only when `scope` is the whole
     /// workspace, and it takes no other argument of the caller: a feature argument applies to the
-    /// other steps.
+    /// other steps. The NTP build does not run for a Windows target, where the publisher has no
+    /// code and rscrypto serves only the runtime.
     fn clippy_alone(&self, scope: &[&str]) -> Result<(), Failure> {
+        let windows = target(scope).iter().any(|arg| arg.contains("windows"));
         for (name, selection) in [
             (
                 "clippy std only",
@@ -281,6 +283,10 @@ impl Repo {
         ] {
             if !scope.contains(&"--workspace") {
                 eprintln!("── {name}\n   not run: the arguments select packages; run with no -p or --package");
+                continue;
+            }
+            if windows && name == "clippy ntp only" {
+                eprintln!("── {name}\n   not run: the NTP publisher has no Windows code");
                 continue;
             }
             step(

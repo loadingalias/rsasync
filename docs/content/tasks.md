@@ -5,7 +5,7 @@ can hold `!Send` state, such as an `Rc`. rsasync is in development, and the task
 not in a published release yet. They need the `local` feature, which is on by default and turns on
 the `driver` and `std` features. Movable tasks also need the `movable` feature, which is on by default too.
 
-A `LocalOwner` runs tasks with no driver and no other thread. On Linux and macOS, the
+A `LocalOwner` runs tasks with no driver and no other thread. On Linux, macOS, and Windows, the
 [runtime](runtime.md) gives each of its workers, and each call of its `block_on`, an owner with a
 driver, timers, and a generator. `task::generator` gives a task a generator of its own, and
 `Handle::spawn_on` spawns on a worker from any thread. A runtime with movable workers also runs

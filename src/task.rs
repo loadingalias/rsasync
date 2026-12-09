@@ -140,13 +140,13 @@ use crate::timer::{self, Timer, Timers};
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
 mod deque;
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod factory;
@@ -154,7 +154,7 @@ mod factory;
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -162,7 +162,7 @@ mod gate;
 #[cfg(any(
     all(test, loom),
     all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -172,13 +172,13 @@ mod owner;
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
 mod pool;
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod ring;
@@ -186,23 +186,23 @@ mod slot;
 mod waiting;
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) use factory::{Job, Placer};
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) use owner::MAX_SLOTS;
 #[cfg(all(
     feature = "movable",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) use pool::{Place, Pool, serve as serve_pool};
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) use ring::{Drain, Ended, Failure, RingOwner};
@@ -235,7 +235,7 @@ thread_local! {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 std::thread_local! {
@@ -247,7 +247,7 @@ std::thread_local! {
 
 #[cfg(all(
     feature = "movable",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 std::thread_local! {
@@ -259,7 +259,7 @@ std::thread_local! {
 /// Makes `pool` the pool of this thread, and gives the pool before.
 #[cfg(all(
     feature = "movable",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) fn use_pool(pool: Option<crate::sync::Arc<pool::Pool>>) -> Option<crate::sync::Arc<pool::Pool>> {
@@ -281,7 +281,7 @@ pub(crate) fn use_pool(pool: Option<crate::sync::Arc<pool::Pool>>) -> Option<cra
 /// runtime with movable workers). A refusal keeps no charge and no reservation.
 #[cfg(all(
     feature = "movable",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub fn spawn_movable<F>(future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F>>
@@ -310,7 +310,7 @@ where
 /// [`SpawnRefused`] with the future and the [`Reason`], as [`spawn_movable`] gives.
 #[cfg(all(
     feature = "movable",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub fn spawn_movable_spread<F>(future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F>>
@@ -377,7 +377,7 @@ impl LocalOwner {
         let home = slot::Home::new(
             crate::sync::thread::current(),
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             None,
@@ -534,7 +534,7 @@ impl core::error::Error for TimerRefused {
 /// [`LocalOwner`]), its driver did not start, or the driver is in use on this thread, by a turn
 /// that calls a waker or a destructor.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[inline(always)]
@@ -546,7 +546,7 @@ pub(crate) fn with_driver<V, R>(value: V, f: impl FnOnce(&mut crate::driver::Dri
 /// runtime: `None` when the thread has no owner.
 #[cfg(all(
     feature = "local",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) fn reserve(amount: u64) -> Option<Result<crate::capacity::Permit, Exhausted>> {
@@ -556,7 +556,7 @@ pub(crate) fn reserve(amount: u64) -> Option<Result<crate::capacity::Permit, Exh
 /// Calls `f` with the owner of this thread and `value`, with no count of its `Rc`, or gives
 /// `value` back when the thread has no owner.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[expect(
@@ -581,7 +581,7 @@ fn with_owner<V, R>(value: V, f: impl FnOnce(&Local, V) -> R) -> Result<R, V> {
 /// Wakes `task` of the owner of this thread, as a completion of a home operation does after a turn.
 /// A task of another generation, or a thread with no owner, changes nothing.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) fn wake_local(task: crate::driver::LocalTask) {
@@ -597,7 +597,7 @@ pub(crate) fn wake_local(task: crate::driver::LocalTask) {
 /// the cells of the owner, and from another thread through the remote word of the slot.
 fn wake_task(shared: &slot::Shared, slot: u32, generation: u64) {
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     if ptr::eq(HOME.with(Cell::get), shared)
@@ -621,7 +621,7 @@ fn wake_task(shared: &slot::Shared, slot: u32, generation: u64) {
 /// [`with_driver`] for the poll of a home consumer with `waker`, which also gives `f` the waiter of
 /// the poll. It is inline in each poll, which then makes no call to reach the driver.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[inline(always)]
@@ -638,7 +638,7 @@ pub(crate) fn with_driver_task<'w, V, R>(
 
 /// The waker of the poll of a home consumer, and the owner that polls it ([`with_driver_task`]).
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[derive(Clone, Copy)]
@@ -648,7 +648,7 @@ pub(crate) struct Polled<'l, 'w> {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl<'w> Polled<'_, 'w> {
@@ -678,7 +678,7 @@ impl<'w> Polled<'_, 'w> {
 ///
 /// [`GeneratorRefused`] gives the reason.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub fn generator(label: &[u8; 8]) -> Result<rscrypto::ChaCha20Rng, GeneratorRefused> {
@@ -692,7 +692,7 @@ pub fn generator(label: &[u8; 8]) -> Result<rscrypto::ChaCha20Rng, GeneratorRefu
 
 /// Why [`generator()`] gave no generator.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -705,7 +705,7 @@ pub enum GeneratorRefused {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl fmt::Display for GeneratorRefused {
@@ -718,7 +718,7 @@ impl fmt::Display for GeneratorRefused {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl core::error::Error for GeneratorRefused {}
@@ -1004,7 +1004,7 @@ enum Target {
     Local(alloc::sync::Arc<TaskRef>),
     /// A task that a factory spawn from another thread makes on its owner.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     Remote(alloc::sync::Arc<factory::Remote>),
@@ -1013,7 +1013,7 @@ enum Target {
         all(test, loom),
         all(
             feature = "movable",
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         )
     ))]
@@ -1026,7 +1026,7 @@ impl CancelHandle {
         match &self.0 {
             Target::Local(task) => task.shared.wake(task.slot, task.generation, true),
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             Target::Remote(remote) => remote.cancel(),
@@ -1034,7 +1034,7 @@ impl CancelHandle {
                 all(test, loom),
                 all(
                     feature = "movable",
-                    any(target_os = "linux", target_os = "macos"),
+                    any(target_os = "linux", target_os = "macos", target_os = "windows"),
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 )
             ))]

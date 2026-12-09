@@ -4,37 +4,52 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::assert_matches;
 use core::cell::{Cell, RefCell};
-use core::future::{Future as _, pending, poll_fn};
+#[cfg(unix)]
+use core::future::pending;
+use core::future::{Future as _, poll_fn};
 use core::net::SocketAddr;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::sync::mpsc;
-use std::thread::{self, ThreadId};
+use std::thread;
+#[cfg(unix)]
+use std::thread::ThreadId;
 use std::thread_local;
 use std::time::Instant;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
-use super::{
-    Child, Directory, File, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket, rename,
-    signal, unlink,
-};
+#[cfg(unix)]
+use super::{Child, PipeReader, PipeWriter, signal};
+use super::{Directory, File, IpcListener, IpcStream, TcpListener, TcpStream, UdpSocket, rename, unlink};
 use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::Budget;
 use crate::channel::oneshot;
-use crate::driver::tests::{FILL, until_window_closes};
+use crate::driver::tests::FILL;
+#[cfg(unix)]
+use crate::driver::tests::until_window_closes;
 use crate::driver::{
-    Backend, ChildOptions, Close, Config, Datagram, End, Escalation, OpenOptions, Reason, SendCount, SendLimits, Shot,
-    Signal, Stale, SyncMode, TcpOptions, UdpOptions, WriteFailed, WriteMode,
+    Backend, Close, Config, Datagram, OpenOptions, Reason, SendCount, SendLimits, Shot, Stale, SyncMode, TcpOptions,
+    UdpOptions, WriteFailed, WriteMode,
 };
-use crate::runtime::{GroupError, ReceiveBuffers, Runtime, WorkerId};
+#[cfg(unix)]
+use crate::driver::{ChildOptions, End, Escalation, Signal};
+#[cfg(unix)]
+use crate::runtime::GroupError;
+#[cfg(unix)]
+use crate::runtime::WorkerId;
+use crate::runtime::{ReceiveBuffers, Runtime};
 use crate::task;
 use crate::task::tests::yield_once;
 
@@ -225,7 +240,12 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backe
                 thread::sleep(core::time::Duration::from_millis(5));
             }
             let paused = stream.accepted().unwrap().bytes;
+            // The loopback buffers of Windows take each of the 16 MiB, so only the other backends
+            // show a short send here, as in the case of the driver suite.
+            #[cfg(unix)]
             assert!(paused > 0 && paused < end, "the kernel took {paused} of {end} bytes");
+            #[cfg(target_os = "windows")]
+            assert!(paused > 0, "the kernel took no byte");
 
             let total = 4 * SIZE;
             let done = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
@@ -259,6 +279,8 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backe
 /// send of the record on io_uring. The lease is the one slot of a pool, and the peer reads nothing,
 /// so the kernel takes only a prefix: while the send runs, the pool has no free slot. After the
 /// peer reads each byte, the slot is free again, and the peer read the bytes of the lease in order.
+/// On Windows, a send goes whole, so the socket gets no send buffer: the send then waits in the
+/// kernel, which reads the lease in place.
 fn a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte(backend: Backend) {
     const SIZE: usize = 16 << 20;
     let numbered = (0..SIZE)
@@ -279,7 +301,10 @@ fn a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte(backend: Bac
 
             let listener = std::net::TcpListener::bind(loopback()).unwrap();
             let small = TcpOptions {
-                send_buffer: Some(64 << 10),
+                send_buffer: Some(cfg_select! {
+                    unix => 64 << 10,
+                    _ => 0,
+                }),
                 ..TcpOptions::default()
             };
             let connect = TcpStream::connect(listener.local_addr().unwrap(), small).unwrap();
@@ -297,7 +322,10 @@ fn a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte(backend: Bac
                 thread::sleep(Duration::from_millis(5));
             }
             let paused = stream.accepted().unwrap().bytes;
+            #[cfg(unix)]
             assert!(paused > 0 && paused < end, "the kernel took {paused} of {end} bytes");
+            #[cfg(target_os = "windows")]
+            assert!(paused < end, "the kernel took each of {end} bytes");
             assert!(
                 pool.acquire().is_err(),
                 "the slot came back while the kernel can read it"
@@ -648,7 +676,9 @@ fn drain(mut peer: std::net::TcpStream, until: usize) -> thread::JoinHandle<(usi
 
 /// A cancel of a local send that waits in the kernel ends it with `ECANCELED` and sends no byte of
 /// it, and the stream sends on. A send that drops while it waits runs on, and the next send follows
-/// it: the peer reads the bytes of both, in order.
+/// it: the peer reads the bytes of both, in order. On IOCP, the cancel of a send that runs aborts
+/// the connection until R524.
+#[cfg(unix)]
 fn a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -727,7 +757,9 @@ fn a_local_send_of_each_byte_sends_each_byte_also_after_its_drop(backend: Backen
 /// A local send that drops after it sent only part of its bytes fails the write direction: the next
 /// send gives the count of the bytes that went, and the peer reads exactly those bytes after the
 /// bytes of the sends before it. The count has no byte of a dropped send before a send whose result
-/// the task took.
+/// the task took. On Windows, a send goes in part only when its connection fails, so the socket
+/// gets no send buffer and the peer resets the connection while the send waits, as in the case of
+/// the driver suite. No peer then reads the bytes.
 fn a_dropped_partial_local_send_fails_the_write_direction_with_its_count(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -745,16 +777,36 @@ fn a_dropped_partial_local_send_fails_the_write_direction_with_its_count(backend
             drop(stream.send(Lease::from(vec![5; 16])).unwrap());
             let (taken, _lease) = stream.send(Lease::from(vec![6; 16])).unwrap().await.unwrap();
             assert_eq!(taken.unwrap(), 16);
+            #[cfg(target_os = "windows")]
+            stream
+                .set_options(TcpOptions {
+                    send_buffer: Some(0),
+                    ..TcpOptions::default()
+                })
+                .unwrap();
             drop(stream.send(Lease::from(vec![7; FILL])).unwrap());
+            #[cfg(target_os = "windows")]
+            {
+                // The send waits in the kernel until the window of the peer fills, and a close of
+                // the peer with unread bytes then resets the connection.
+                for _ in 0..10 {
+                    yield_once().await;
+                }
+                thread::sleep(Duration::from_millis(100));
+                drop(peer);
+            }
             let (next, _lease) = stream.send(Lease::from(b"next".to_vec())).unwrap().await.unwrap();
             let failed = next.unwrap_err();
             let Some(SendCount::Sent(sent)) = WriteFailed::of(&failed).map(WriteFailed::sent) else {
                 panic!("the next send gives the count of the dropped send: {failed}");
             };
             assert!(0 < sent && sent < FILL, "the dropped send sent all or nothing: {sent}");
-            let reader = drain(peer, usize::MAX);
-            stream.close().unwrap().await.unwrap();
-            assert_eq!(reader.join().unwrap().0, 32 + sent);
+            #[cfg(unix)]
+            {
+                let reader = drain(peer, usize::MAX);
+                stream.close().unwrap().await.unwrap();
+                assert_eq!(reader.join().unwrap().0, 32 + sent);
+            }
         })
         .unwrap();
 }
@@ -973,6 +1025,7 @@ fn a_socket_that_a_thread_local_value_keeps_drops_at_the_exit_of_the_thread(back
 /// Takes the report of each member of a group of four, in the order of the probes that `probe`
 /// sends: one probe, then its report. Each member closes its socket before its report, so the next
 /// probe reaches another member. Gives the threads of the four members.
+#[cfg(unix)]
 fn four_threads(reports: &mpsc::Receiver<ThreadId>, mut probe: impl FnMut()) -> Vec<ThreadId> {
     (0..4)
         .map(|_| {
@@ -983,6 +1036,7 @@ fn four_threads(reports: &mpsc::Receiver<ThreadId>, mut probe: impl FnMut()) -> 
 }
 
 /// Asserts that `threads` are distinct, and that none of them is this thread.
+#[cfg(unix)]
 fn assert_distinct(threads: &[ThreadId]) {
     for (index, thread) in threads.iter().enumerate() {
         assert_ne!(
@@ -1001,6 +1055,7 @@ fn assert_distinct(threads: &[ThreadId]) {
 /// accepts a connection on its own worker thread. Each member accepts one connection, closes its
 /// listener, and then reports its thread, so the kernel gives the next connection to another
 /// member.
+#[cfg(unix)]
 fn a_tcp_group_of_four_workers_accepts_connections_on_each_worker(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -1030,6 +1085,7 @@ fn a_tcp_group_of_four_workers_accepts_connections_on_each_worker(backend: Backe
 /// A group of four workers binds one UDP socket on each worker at one port, and each socket
 /// receives a datagram on its own worker thread. Each member receives one datagram, closes its
 /// socket, and then reports its thread, so the kernel gives the next datagram to another member.
+#[cfg(unix)]
 fn a_udp_group_of_four_workers_receives_datagrams_on_each_worker(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -1061,6 +1117,7 @@ fn a_udp_group_of_four_workers_receives_datagrams_on_each_worker(backend: Backen
 /// A group start that the budget or the allocator refuses gives a typed refusal: the budget pays
 /// for the list of the members before each channel, and each allocation of the start on this
 /// thread can fail with no abort.
+#[cfg(unix)]
 fn a_group_start_that_the_budget_or_the_allocator_refuses_gives_a_typed_refusal(backend: Backend) {
     use crate::table::tests::allocations::each_refusal;
 
@@ -1114,6 +1171,7 @@ fn a_group_start_that_the_budget_or_the_allocator_refuses_gives_a_typed_refusal(
 /// thread from the bind of the member until a release `HOLD` later, so the close of that listener
 /// comes after the release. Each driver has one resource slot, so a bind on worker 0 after the
 /// error gets that slot at once.
+#[cfg(unix)]
 fn a_group_that_worker_1_refuses_fails_only_after_the_listener_of_worker_0_closed(backend: Backend) {
     const HOLD: Duration = Duration::from_millis(300);
     let address = std::net::TcpListener::bind(loopback()).unwrap().local_addr().unwrap();
@@ -1178,6 +1236,7 @@ impl Scratch {
 
     /// A directory in the temporary directory, for a socket file. A socket path has at most 107
     /// bytes, and a socket beside the test binary had a path of 111 bytes on CI.
+    #[cfg(unix)]
     fn short(name: &str) -> Self {
         Self::within(std::env::temp_dir(), name)
     }
@@ -1262,18 +1321,23 @@ fn the_close_of_a_file_returns_after_its_dropped_write_ends(backend: Backend) {
 }
 
 /// An IPC listener and its streams run each operation with no driver argument, and the peer has
-/// the user of the socket file. The close of a stream cancels a receive that waits in the kernel
-/// and returns after its terminal event: the receive is forgotten, so only the close can end it.
+/// the user of the socket file, or on Windows the process of the client of the pipe. The close of a
+/// stream cancels a receive that waits in the kernel and returns after its terminal event: the
+/// receive is forgotten, so only the close can end it.
 #[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
 fn an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive(backend: Backend) {
+    #[cfg(unix)]
     let scratch = Scratch::short("ipc");
+    let path = cfg_select! {
+        unix => scratch.join("socket"),
+        _ => PathBuf::from(alloc::format!(r"\\.\pipe\rsasync-local-ipc-{}", std::process::id())),
+    };
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
         .build()
         .unwrap();
     runtime
         .block_on(async {
-            let path = scratch.join("socket");
             let mut listener = IpcListener::bind(&path, Stale::Refuse).unwrap().await.unwrap().unwrap();
             let connect = IpcStream::connect(&path).unwrap();
             let mut server = listener.accept().unwrap().await.unwrap().unwrap();
@@ -1282,7 +1346,11 @@ fn an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive(backend: 
             assert_eq!(sent.unwrap(), 4);
             let (received, ping) = server.recv(buffer()).unwrap().await.unwrap();
             assert_eq!((received.unwrap(), ping.bytes()), (4, &b"ping"[..]));
-            assert_eq!(server.peer().unwrap().user(), fs::metadata(&path).unwrap().uid());
+            let peer = server.peer().unwrap();
+            cfg_select! {
+                unix => assert_eq!(peer.user(), fs::metadata(&path).unwrap().uid()),
+                _ => assert_eq!(peer.process(), Some(std::process::id())),
+            }
 
             core::mem::forget(server.recv(buffer()).unwrap());
             server.close().unwrap().await.unwrap();
@@ -1294,6 +1362,7 @@ fn an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive(backend: 
 
 /// Pipe ends that a task adopts run their operations with no driver argument, and the close of the
 /// write end is the end of the stream for the read end.
+#[cfg(unix)]
 fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -1318,6 +1387,7 @@ fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader(backend: Bac
 /// On a worker, a child spawns on the blocking service of the runtime with no driver argument, its
 /// piped output arrives, and its status comes. A child with the kill policy dies at its close, and
 /// the driver reaps it, so its process entry goes.
+#[cfg(unix)]
 fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at_its_close(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -1369,6 +1439,7 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
 }
 
 // `raise` of the C library.
+#[cfg(unix)]
 #[expect(unsafe_code, reason = "the C library gives this function")]
 unsafe extern "C" {
     fn raise(signal: core::ffi::c_int) -> core::ffi::c_int;
@@ -1376,6 +1447,7 @@ unsafe extern "C" {
 
 /// A signal stream of a task registers on the driver of its owner, and a raised signal reaches
 /// it. `SIGWINCH` ends no process by default.
+#[cfg(unix)]
 #[expect(unsafe_code, reason = "raise names no memory")]
 fn a_signal_stream_of_a_task_reports_a_raised_signal(backend: Backend) {
     let runtime = Runtime::builder()
@@ -1394,6 +1466,7 @@ fn a_signal_stream_of_a_task_reports_a_raised_signal(backend: Backend) {
 
 /// A runtime with no blocking service refuses a spawn with `Reason::Blocking` and gives the command
 /// back. The service of a runtime runs a job of the caller.
+#[cfg(unix)]
 fn a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -1419,15 +1492,23 @@ fn a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job
 }
 
 /// Each case runs on each backend of a local worker: `io_uring::<case>` and `epoll::<case>` on
-/// Linux, and `kqueue::<case>` on macOS.
+/// Linux, `kqueue::<case>` on macOS, and `iocp::<case>` and `io_ring::<case>` on Windows. The cases
+/// after `unix:` run only on Linux and macOS: Windows has no reuse-port group, and its pipes,
+/// children, and signals have no driver form yet (R521).
 macro_rules! backends {
-    ($($case:ident),* $(,)?) => {
+    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)?) => {
         #[cfg(target_os = "linux")]
         mod io_uring {
             $(
                 #[test]
                 fn $case() {
                     super::$case(super::Backend::IoUring);
+                }
+            )*
+            $(
+                #[test]
+                fn $unix() {
+                    super::$unix(super::Backend::IoUring);
                 }
             )*
         }
@@ -1439,6 +1520,12 @@ macro_rules! backends {
                     super::$case(super::Backend::Epoll);
                 }
             )*
+            $(
+                #[test]
+                fn $unix() {
+                    super::$unix(super::Backend::Epoll);
+                }
+            )*
         }
         #[cfg(target_os = "macos")]
         mod kqueue {
@@ -1446,6 +1533,30 @@ macro_rules! backends {
                 #[test]
                 fn $case() {
                     super::$case(super::Backend::Kqueue);
+                }
+            )*
+            $(
+                #[test]
+                fn $unix() {
+                    super::$unix(super::Backend::Kqueue);
+                }
+            )*
+        }
+        #[cfg(target_os = "windows")]
+        mod iocp {
+            $(
+                #[test]
+                fn $case() {
+                    super::$case(super::Backend::Iocp);
+                }
+            )*
+        }
+        #[cfg(target_os = "windows")]
+        mod io_ring {
+            $(
+                #[test]
+                fn $case() {
+                    super::$case(super::Backend::IoRing);
                 }
             )*
         }
@@ -1464,7 +1575,6 @@ backends! {
     a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte,
     a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive,
     datagrams_cross_local_udp_sockets_and_their_halves,
-    a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream,
     a_local_send_of_each_byte_sends_each_byte_also_after_its_drop,
     a_dropped_partial_local_send_fails_the_write_direction_with_its_count,
     a_stream_after_its_block_on_refuses_and_gives_its_buffer_back,
@@ -1473,13 +1583,16 @@ backends! {
     a_listener_that_drops_while_each_operation_slot_is_in_use_closes_at_its_drop,
     a_listener_that_drops_in_a_turn_of_its_driver_closes_in_a_later_turn,
     a_socket_that_a_thread_local_value_keeps_drops_at_the_exit_of_the_thread,
+    a_file_and_a_directory_run_their_operations_with_no_driver_argument,
+    the_close_of_a_file_returns_after_its_dropped_write_ends,
+    an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive,
+    ;
+    unix:
+    a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream,
     a_tcp_group_of_four_workers_accepts_connections_on_each_worker,
     a_udp_group_of_four_workers_receives_datagrams_on_each_worker,
     a_group_start_that_the_budget_or_the_allocator_refuses_gives_a_typed_refusal,
     a_group_that_worker_1_refuses_fails_only_after_the_listener_of_worker_0_closed,
-    a_file_and_a_directory_run_their_operations_with_no_driver_argument,
-    the_close_of_a_file_returns_after_its_dropped_write_ends,
-    an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive,
     a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader,
     a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at_its_close,
     a_signal_stream_of_a_task_reports_a_raised_signal,

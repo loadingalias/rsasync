@@ -8,7 +8,7 @@ kqueue backend is not in a published release yet.
 
 The [runtime](runtime.md) runs its local workers, its movable workers, and `block_on` on kqueue
 too. Its local and movable I/O types call the operations of this page. macOS has no CPU binding:
-see [Placement on macOS](runtime.md#placement-on-macos).
+see [Placement on macOS](runtime.md#placement-on-macos-and-windows).
 
 ## Select the backend
 

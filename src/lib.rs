@@ -119,10 +119,10 @@ pub mod clock;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod hook;
-/// The I/O types of a local owner, on Linux and macOS, where the runtime has its workers.
+/// The I/O types of a local owner, on Linux, macOS, and Windows, where the runtime has its workers.
 #[cfg(all(
     feature = "local",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod local;
@@ -133,11 +133,10 @@ pub mod local;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod movable;
-/// Local workers and `block_on` on one lifecycle, on Linux and macOS: Windows gets them with its
-/// worker topology.
+/// Local workers and `block_on` on one lifecycle, on Linux, macOS, and Windows.
 #[cfg(all(
     feature = "local",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod runtime;

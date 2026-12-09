@@ -8,11 +8,12 @@ release yet.
 The runtime needs the `local` feature, which is on by default. The movable workers, `spawn_movable`,
 and `rsasync::movable` need the `movable` feature too, which is also on by default. A build with
 `default-features = false, features = ["local"]` has the local mode only: no movable code. The
-runtime is on Linux and macOS, on x86_64 and aarch64. On Linux, a worker runs its driver on
-io_uring, or on epoll when the kernel refuses io_uring (see
+runtime is on Linux, macOS, and Windows, on x86_64 and aarch64. On Linux, a worker runs its
+driver on io_uring, or on epoll when the kernel refuses io_uring (see
 [Capability report](capability-report.md)). On macOS, it runs its driver on [kqueue](kqueue.md).
-Windows gets local workers later. Until then, use [`LocalOwner`](tasks.md) or
-[driver-only use](driver-only.md) there. The `hook` feature, off by default, gives the events of the
+On Windows, it runs its driver on an I/O completion port, with the reads, writes, and syncs of
+files on an I/O ring where the system has one ([IOCP](iocp.md)). [Platform support](platform-support.md)
+gives the targets with run evidence. The `hook` feature, off by default, gives the events of the
 runtime to a tracing or telemetry consumer: see [Instrumentation hook](hook.md).
 
 ## Start a runtime
@@ -288,11 +289,13 @@ takes the task. So a ready task waits at most about 2 ms for a worker that a lon
 
 ## Bind one socket on each worker
 
-`handle.tcp_group(address, options, serve)` binds one TCP listener on each local worker, in one
+On Linux and macOS, `handle.tcp_group(address, options, serve)` binds one TCP listener on each local worker, in one
 reuse-port group at `address`, and `handle.udp_group` binds one UDP socket on each worker in the
 same way. The kernel spreads the connections, or the datagrams by their addresses, between the
 members, so each connection stays on one worker. On each worker, the group runs the future that
-`serve` makes with the `WorkerId` and the resource. The group:
+`serve` makes with the `WorkerId` and the resource. Windows has no reuse-port group, so it has no
+`tcp_group` and no `udp_group`: there one acceptor gives each connection to a worker (see
+[Give a connection to another worker](tcp.md#give-a-connection-to-another-worker)). The group:
 
 1. Binds on worker 0 first, so a port 0 gives one port to each member. `Group::local_addr` gives
    that address.
@@ -392,15 +395,16 @@ system refuses then fails its start with `WorkerError::Placement`.
 `Exact` refuses with `DuplicateCpu` or `NoSuchCpu` for a CPU that it names two times, or that is
 not below `MAX_CPUS` (4096).
 
-### Placement on macOS
+### Placement on macOS and Windows
 
-macOS has no CPU set of a thread and no CPU binding, so the kernel places each worker thread. The
+macOS has no CPU set of a thread and no CPU binding. On Windows, the runtime does not read or set
+the processor group affinity of a thread. So on both, the kernel places each worker thread. The
 host facts give only `online()`, the online CPUs. Each other fact is `None` or `Quota::Unknown`.
 
 | `Placement` | With `Selection::Permissive` | With `Selection::Strict` |
 | --- | --- | --- |
 | `Domain`, `Dedicated` | The worker runs unpinned, with `Fallback::NoTopology` | `build()` refuses with `PlanError::Refused`, before a worker starts |
-| `Exact(cpus)` | The worker runs unpinned, with `Fallback::Refused(45)` (`ENOTSUP`) | The start fails with `WorkerError::Placement`, whose error is `ENOTSUP` |
+| `Exact(cpus)` | The worker runs unpinned, with `Fallback::Refused(45)` (`ENOTSUP`) on macOS and `Fallback::Refused(50)` (`ERROR_NOT_SUPPORTED`) on Windows | The start fails with `WorkerError::Placement`, whose error is `ENOTSUP` or `ERROR_NOT_SUPPORTED` |
 | `Unpinned` | No binding | No binding |
 
 ### Share CPUs
@@ -414,7 +418,7 @@ that wait to the latency of each of its tasks, so a sharing of CPUs is always yo
   not count the [pool monitor](#the-pool-monitor) or the threads of the blocking service.
 - `oversubscription(Oversubscription::Allow)` starts such a plan. The kernel then divides the time
   of the CPUs among the workers.
-- A host that gives no CPU set, such as macOS, gives no count, so no plan refuses there.
+- A host that gives no CPU set, such as macOS or Windows, gives no count, so no plan refuses there.
 
 `runtime.report().workers()[i].mode()` gives `Mode::Local` or `Mode::Movable`, and `shared()`
 gives the CPUs of worker `i` that another worker of the runtime can also run on. It is empty when
@@ -499,9 +503,11 @@ CPU work that cannot yield goes to the [compute service](blocking-service.md#the
 
 ## Run the examples
 
-These examples use the runtime on Linux and macOS, with the same output on both. Each one prints
-one line for each outcome, and it ends with a shutdown that has no live debt. The three examples of
-`rsasync::local` each run one task on worker 0.
+These examples use the runtime on Linux and macOS, with the same output on both.
+`standard_futures` also runs on Windows, with the same output. The others need pipes, children,
+movable I/O types, or the user ID of an IPC peer, which Windows does not have in this form. Each
+one prints one line for each outcome, and it ends with a shutdown that has no live debt. The three
+examples of `rsasync::local` each run one task on worker 0.
 
 - `cargo run -p local_only` keeps the state of its task in an `Rc` across each wait, and it does
   file, TCP, UDP, and IPC stream I/O. It shows partial progress, the reuse of a buffer after a

@@ -1,5 +1,6 @@
 //! The seed of the generator of a runtime: rscrypto's `ChaCha20Rng`, with a seed that the runtime
-//! reads from the kernel itself (`getrandom(2)`), so no entropy crate enters the closure.
+//! reads from the system itself (`getrandom(2)`, `getentropy(2)`, or `ProcessPrng`), so no entropy
+//! crate enters the closure.
 
 use std::io;
 

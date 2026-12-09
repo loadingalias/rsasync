@@ -212,6 +212,21 @@ impl Registrar {
         )
     }
 
+    /// Whether `socket`, which the caller gives, skips its packets already: an earlier port turned
+    /// the mode on, and no call turns it off. The driver then keeps that mode for the socket.
+    ///
+    /// # Errors
+    ///
+    /// The error of the query, or `Unsupported` for a socket that skips under controlled delivery,
+    /// where each completion comes through the port.
+    pub(crate) fn given(&self, socket: BorrowedSocket<'_>) -> io::Result<bool> {
+        let skips = modes(socket)? & u32::from(sys::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0;
+        if skips && self.delivery == Delivery::Controlled {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(skips)
+    }
+
     /// Associates the file or the directory `file` with the port for its life. A file never skips
     /// packets.
     ///
@@ -226,6 +241,72 @@ impl Registrar {
         }
         Ok(())
     }
+}
+
+/// Ends the association of `socket` with its port, so that another port can take it. The modes of
+/// `SetFileCompletionNotificationModes` stay.
+///
+/// # Errors
+///
+/// The error of `NtSetInformationFile`, for example before Windows 8.1. The association stays then.
+#[expect(
+    unsafe_code,
+    reason = "the call takes the open socket and reads storage that lives during the call"
+)]
+pub(crate) fn dissociate(socket: BorrowedSocket<'_>) -> io::Result<()> {
+    let mut status = sys::IoStatusBlock::default();
+    let mut port = sys::FileCompletionInformation {
+        port: ptr::null_mut(),
+        key: ptr::null_mut(),
+    };
+    // SAFETY: the socket is an open handle, and the status block and the information live during
+    // the call, which reads `len` bytes of the information.
+    nt(unsafe {
+        sys::NtSetInformationFile(
+            handle(socket.as_raw_socket()),
+            &raw mut status,
+            ptr::from_mut(&mut port).cast(),
+            u32_len(size_of::<sys::FileCompletionInformation>()),
+            sys::FILE_REPLACE_COMPLETION_INFORMATION,
+        )
+    })
+}
+
+/// The modes of `SetFileCompletionNotificationModes` of `socket`.
+///
+/// # Errors
+///
+/// The error of `NtQueryInformationFile`.
+#[expect(
+    unsafe_code,
+    reason = "the call takes the open socket and writes storage that lives during the call"
+)]
+fn modes(socket: BorrowedSocket<'_>) -> io::Result<u32> {
+    let mut status = sys::IoStatusBlock::default();
+    let mut modes: u32 = 0;
+    // SAFETY: the socket is an open handle, and the status block and the `ULONG` of the modes live
+    // during the call, which writes at most `len` bytes of the modes.
+    nt(unsafe {
+        sys::NtQueryInformationFile(
+            handle(socket.as_raw_socket()),
+            &raw mut status,
+            ptr::from_mut(&mut modes).cast(),
+            u32_len(size_of::<u32>()),
+            sys::FILE_IO_COMPLETION_NOTIFICATION_INFORMATION,
+        )
+    })?;
+    Ok(modes)
+}
+
+/// The result of an NT call that returned `status`: a negative status is a warning or an error.
+#[expect(unsafe_code, reason = "the call takes a status and names no memory")]
+fn nt(status: i32) -> io::Result<()> {
+    if status >= 0 {
+        return Ok(());
+    }
+    // SAFETY: the call reads only its argument.
+    let error = unsafe { sys::RtlNtStatusToDosError(status) };
+    Err(io::Error::from_raw_os_error(error.cast_signed()))
 }
 
 /// Whether the provider of `socket` gives handles that the I/O manager completes, with no layered

@@ -22,9 +22,12 @@
 //! `securitybaseapi.h` (`GetTokenInformation`, `RevertToSelf`, `GetLengthSid`), `aclapi.h`
 //! (`GetSecurityInfo`, `SE_OBJECT_TYPE`), `sddl.h` (the
 //! string form of a security descriptor), `winnt.h` (`TOKEN_USER`, `TOKEN_QUERY`), and
-//! `minwinbase.h` (`SECURITY_ATTRIBUTES`). `kernel32.dll`, `ws2_32.dll`, `advapi32.dll`, and
-//! `cfgmgr32.dll` give the functions; `AcceptEx` and `ConnectEx` come only as
-//! pointers from `WSAIoctl`. The datagram declarations and the shared socket calls are in
+//! `minwinbase.h` (`SECURITY_ATTRIBUTES`). The calls on the port of a handle agree with `ntifs.h`
+//! and `wdm.h` of the Windows Driver Kit for Windows 11 (`NtSetInformationFile`,
+//! `NtQueryInformationFile`, `IO_STATUS_BLOCK`, `FILE_COMPLETION_INFORMATION`,
+//! `FILE_IO_COMPLETION_NOTIFICATION_INFORMATION`, and the classes of `FILE_INFORMATION_CLASS`),
+//! and `RtlNtStatusToDosError` with `winternl.h`. `kernel32.dll`, `ws2_32.dll`, `advapi32.dll`, `cfgmgr32.dll`, and `ntdll.dll` give the
+//! functions; `AcceptEx` and `ConnectEx` come only as pointers from `WSAIoctl`. The datagram declarations and the shared socket calls are in
 //! `rssocket::sys`.
 
 use core::ffi::{c_char, c_int, c_void};
@@ -93,7 +96,39 @@ pub(crate) struct Linger {
     pub(crate) l_linger: u16,
 }
 
+/// `IO_STATUS_BLOCK` (`wdm.h`): the NT status of a call, a union with a pointer, and its
+/// information.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub(crate) struct IoStatusBlock {
+    /// `Status` and `Pointer`.
+    pub(crate) status: usize,
+    /// `Information` (`ULONG_PTR`).
+    pub(crate) information: usize,
+}
+
+/// `FILE_COMPLETION_INFORMATION` (`ntifs.h`): the port of a handle and the key of its packets.
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct FileCompletionInformation {
+    /// `Port`: null ends the association.
+    pub(crate) port: Handle,
+    /// `Key`.
+    pub(crate) key: *mut c_void,
+}
+
+/// `FileIoCompletionNotificationInformation` of `FILE_INFORMATION_CLASS`: the modes of
+/// `SetFileCompletionNotificationModes`, a `FILE_IO_COMPLETION_NOTIFICATION_INFORMATION` that holds
+/// one `ULONG`.
+pub(crate) const FILE_IO_COMPLETION_NOTIFICATION_INFORMATION: u32 = 41;
+/// `FileReplaceCompletionInformation` of `FILE_INFORMATION_CLASS`: a new port of a handle, or no
+/// port, in place of its association. Windows 8.1 and later.
+pub(crate) const FILE_REPLACE_COMPLETION_INFORMATION: u32 = 61;
+
 const _: () = {
+    assert!(size_of::<IoStatusBlock>() == 16);
+    assert!(size_of::<FileCompletionInformation>() == 16);
+    assert!(offset_of!(FileCompletionInformation, key) == 8);
     assert!(size_of::<Linger>() == 4);
     assert!(size_of::<Overlapped>() == 32);
     assert!(offset_of!(Overlapped, internal_high) == 8);
@@ -153,6 +188,8 @@ pub(crate) const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 0x2;
 
 /// `SOCK_STREAM`.
 pub(crate) const SOCK_STREAM: c_int = 1;
+/// `SO_TYPE`: the type of the socket, such as [`SOCK_STREAM`]. It can only be read.
+pub(crate) const SO_TYPE: c_int = 0x1008;
 /// `INVALID_SOCKET`: the result of a socket call that failed.
 pub(crate) const INVALID_SOCKET: Socket = !0;
 /// `WSA_FLAG_OVERLAPPED`: the socket takes overlapped calls.
@@ -254,6 +291,31 @@ unsafe extern "system" {
     pub(crate) fn CancelIoEx(file: Handle, overlapped: *mut Overlapped) -> i32;
     /// `BOOL SetFileCompletionNotificationModes(HANDLE FileHandle, UCHAR Flags)`.
     pub(crate) fn SetFileCompletionNotificationModes(file: Handle, flags: u8) -> i32;
+}
+
+#[expect(unsafe_code, reason = "ntdll.dll of each Windows gives these functions")]
+#[link(name = "ntdll.dll", kind = "raw-dylib", modifiers = "+verbatim")]
+unsafe extern "system" {
+    /// `NTSTATUS NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID
+    /// FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass)`.
+    pub(crate) fn NtSetInformationFile(
+        file: Handle,
+        status: *mut IoStatusBlock,
+        information: *mut c_void,
+        len: u32,
+        class: u32,
+    ) -> i32;
+    /// `NTSTATUS NtQueryInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID
+    /// FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass)`.
+    pub(crate) fn NtQueryInformationFile(
+        file: Handle,
+        status: *mut IoStatusBlock,
+        information: *mut c_void,
+        len: u32,
+        class: u32,
+    ) -> i32;
+    /// `ULONG RtlNtStatusToDosError(NTSTATUS Status)`: the Win32 error of a status.
+    pub(crate) fn RtlNtStatusToDosError(status: i32) -> u32;
 }
 
 #[expect(unsafe_code, reason = "ws2_32.dll gives these functions")]

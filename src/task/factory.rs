@@ -59,6 +59,7 @@ impl Placer {
     }
 
     /// The budget that charges each spawn on the owner: the budget of its runtime.
+    #[cfg(unix)]
     pub(crate) const fn budget(&self) -> &Budget {
         &self.budget
     }

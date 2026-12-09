@@ -88,7 +88,7 @@ impl TcpListener {
     }
 
     /// The resource of the listener, whose close a local type records at its drop.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) const fn resource(&self) -> Resource {
         self.resource
     }
@@ -186,7 +186,7 @@ impl TcpStream {
     }
 
     /// The resource of the stream, whose close a local type records at its drop.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) const fn resource(&self) -> Resource {
         self.read.resource
     }
@@ -747,7 +747,7 @@ pub struct SendLimits {
 
 impl SendLimits {
     /// The memory of a send queue of these limits, which its charge counts.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) const fn size(self) -> usize {
         SendQueue::size(self)
     }
@@ -1118,7 +1118,7 @@ enum Armed {
 }
 
 /// Who takes the terminal event of the send of the record of a stream.
-#[cfg(all(feature = "local", unix))]
+#[cfg(feature = "local")]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Taker {
     /// The abandoned rule: no future has interest, so the lease drops, and a send that failed, sent
@@ -1136,7 +1136,7 @@ enum Taker {
 /// of its send queue ([`record_send`]): from its start to the take of its result, or to its
 /// terminal event when no future has interest. It runs while it holds the lease and no result. Its
 /// waiter is [`Directions::sender`], in a later line.
-#[cfg(all(feature = "local", unix))]
+#[cfg(feature = "local")]
 #[derive(Debug, Default)]
 struct Sending {
     /// The lease that the kernel reads. The record holds a send while it holds the lease.
@@ -1156,7 +1156,7 @@ struct Sending {
     waits: bool,
 }
 
-#[cfg(all(feature = "local", unix))]
+#[cfg(feature = "local")]
 impl Sending {
     /// The terminal event of the send did not come.
     const fn runs(&self) -> bool {
@@ -1181,7 +1181,7 @@ pub(super) struct Directions {
     pending: bool,
     /// A local receive waits for a buffer of `armed`, or for its end, with no operation, until its
     /// next poll ([`Driver::poll_record`]).
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     reading: bool,
     sent: Sent,
     /// An operation of the table started on the resource, or its close started. Before that,
@@ -1199,14 +1199,14 @@ pub(super) struct Directions {
     /// The buffers that `armed` filled and no receive took, after `kept`.
     shelved: Shelved,
     /// The waiter of the local receive that waits, which a completion of `armed` wakes.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     reader: super::home::Waiter,
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     sending: Sending,
     /// The counts of the send queue, after the send of the record, in the third line of the slot.
     head: QueueHead,
     /// The waiter of the future of the send of the record, while `sending.waits`.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     sender: super::home::Waiter,
     /// The bytes that dropped sends sent, since the end of the last send whose result a future
     /// took, or since the last report.
@@ -1227,7 +1227,7 @@ enum Closing {
     /// The future of the close operation, which gets the report.
     Future(OpId),
     /// No one: a drop of a local type recorded the close.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     Dropped,
 }
 
@@ -1301,7 +1301,7 @@ impl Directions {
 
     /// Whether a receive waits for the multishot receive: an operation, or a local receive.
     const fn waits(&self) -> bool {
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         if self.reading {
             return true;
         }
@@ -1310,7 +1310,7 @@ impl Directions {
 
     /// Takes the waiter of the local receive that waits, for a wake. The receive waits until its
     /// next poll.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(super) fn take_reader(&mut self) -> super::home::Waiter {
         core::mem::take(&mut self.reader)
     }
@@ -1358,7 +1358,7 @@ impl Directions {
     ///
     /// A send of each byte that sent a byte and has bytes left, with no cancel, goes again: the
     /// waiter is then `None`, the send runs on, and the resource needs the home.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(super) fn record_sent(&mut self, mut result: i32) -> (bool, Option<super::home::Waiter>) {
         if self.sending.all
             && let Ok(went) = usize::try_from(result)
@@ -1404,7 +1404,7 @@ impl Directions {
     /// The terminal event of a send of the send queue in the record ([`record_send`]),
     /// with `result` after the bytes that went: the lease drops, and the queue runs no send. An
     /// error fails the write direction, as [`Directions::queued`] does for a send of an operation.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     fn queue_sent(&mut self, result: i32) {
         // `record_sent` counted each byte that went. A record with no lease holds no send, so the
         // other fields stay until the next start writes them.
@@ -1436,7 +1436,7 @@ impl Directions {
     /// The abandoned rule for the send of the record, which ended with `result`: its lease drops,
     /// and a send that failed, sent only part of its bytes, or was cancelled makes the write
     /// direction fail ([`Directions::abandon`]).
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     fn abandon_record_send(&mut self, result: i32) {
         let Sending {
             lease,
@@ -1458,7 +1458,7 @@ impl Directions {
     /// The future of the send of the record ended its interest: it dropped, a later send of the
     /// direction started after a forget, or the stream closes. A send that ended takes the
     /// abandoned rule now, and one that runs takes it at its terminal event.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     fn forgo_send(&mut self) {
         if self.sending.taker != Taker::Future {
             return;
@@ -1474,7 +1474,7 @@ impl Directions {
 
     /// Takes the waiter of the send of the record, if a poll set it. Else it reads no line of the
     /// waiter.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     fn take_sender(&mut self) -> super::home::Waiter {
         if core::mem::take(&mut self.sending.waits) {
             core::mem::take(&mut self.sender)
@@ -1486,7 +1486,7 @@ impl Directions {
     /// The take of the result of the send of the record, with its lease, after its terminal event.
     /// Before it, the record keeps the waiter, `task` or `waker`. Gives `None` when the record
     /// holds no send.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     fn take_send(
         &mut self,
         task: Option<super::home::LocalTask>,
@@ -1511,7 +1511,7 @@ impl Directions {
 
     /// Ends the records of the stream at the drop of the driver, and gives their waiters, which the
     /// caller wakes. The lease of a send that runs leaks, because the kernel can still read it.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(super) fn end_records(&mut self) -> [super::home::Waiter; 2] {
         if self.sending.runs() {
             let _leaked = core::mem::ManuallyDrop::new(self.sending.lease.take());
@@ -1588,7 +1588,6 @@ impl Directions {
 
     /// The directions have no operation that runs or waits, and no state that a later operation or
     /// the close takes. `runs` tells whether an operation still runs.
-    #[cfg(unix)]
     fn idle(&self, runs: impl Fn(OpId) -> bool) -> bool {
         let free = |direction: &Direction| direction.current.is_none_or(|id| !runs(id)) && direction.first.is_none();
         free(&self.read)
@@ -2436,14 +2435,14 @@ impl Driver {
             return Ok(head.admitted);
         }
         // An empty queue runs no send, and no region waits.
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         let idle = head.regions == 0;
         head.regions += 1;
         head.admitted += len;
         let end = head.admitted;
         directions.sent = Sent::Queued;
         // A queue at rest sends the region at once, in the record of the stream on io_uring.
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         let lease = if idle {
             match record_send(&mut self.queue, owned, resource, lease, Kind::SendAll, Taker::Queue) {
                 Ok(()) => {
@@ -2571,7 +2570,7 @@ impl Driver {
     /// regions wait: one operation with no future, of the regions that wait, up to
     /// [`GATHER_MAX`]. With no room for it, the next turn tries again.
     fn drain(&mut self, resource: Resource) {
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         if self.drain_in_record(resource) {
             return;
         }
@@ -2627,7 +2626,7 @@ impl Driver {
     /// Starts the next send of the send queue of `resource` in the record of the stream, when one
     /// region waits and no send of the queue runs ([`record_send`]). Gives whether it
     /// started.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     fn drain_in_record(&mut self, resource: Resource) -> bool {
         let Some(owned) = self.resources.get(resource) else {
             return false;
@@ -2866,24 +2865,27 @@ impl Driver {
     }
 
     /// Takes `fd`, a connected TCP socket, as a stream of this driver: for example a connection
-    /// that another driver accepted and gave with [`Driver::release_stream`]. The driver sets
-    /// `O_NONBLOCK` of its open file description, as it does for each socket that it makes.
+    /// that another driver accepted and gave with [`Driver::release_stream`]. On Linux and macOS,
+    /// the driver sets `O_NONBLOCK` of its open file description, as it does for each socket that it
+    /// makes. On Windows, it associates the socket with its port, which refuses a socket that
+    /// another port holds.
     ///
     /// # Errors
     ///
     /// A refusal, with `fd`, that gives [`Reason::NotTcp`] for a descriptor that is not a
-    /// connected TCP socket, [`Reason::Resources`], or [`Reason::Register`] on epoll and kqueue.
-    #[cfg(unix)]
-    pub fn adopt_stream(&mut self, fd: std::os::fd::OwnedFd) -> Result<TcpStream, Refused<std::os::fd::OwnedFd>> {
+    /// connected TCP socket, [`Reason::Resources`], or [`Reason::Register`].
+    pub fn adopt_stream(&mut self, fd: Handle) -> Result<TcpStream, Refused<Handle>> {
         if !adoptable(&fd) {
             return Err(Refused {
                 reason: Reason::NotTcp,
                 value: fd,
             });
         }
-        let resource = self
-            .adopt(fd, Medium::Stream)
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let resource = cfg_select! {
+            unix => self.adopt(fd, Medium::Stream),
+            _ => self.resources.adopt_given(fd, Medium::Stream),
+        }
+        .map_err(|(reason, value)| Refused { reason, value })?;
         Ok(TcpStream::new(resource))
     }
 
@@ -2896,13 +2898,25 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the stream, that gives [`Reason::Busy`] while the stream has a state, or
-    /// [`Reason::Resource`] for a stream of another driver.
-    #[cfg(unix)]
-    pub fn release_stream(&mut self, stream: TcpStream) -> Result<std::os::fd::OwnedFd, Refused<TcpStream>> {
+    /// [`Reason::Resource`] for a stream of another driver. On Windows, the driver ends the
+    /// association of the socket with its port first, so that another port can take it, and
+    /// [`Reason::Register`] says that the system refused that.
+    pub fn release_stream(&mut self, stream: TcpStream) -> Result<Handle, Refused<TcpStream>> {
         let resource = stream.read.resource;
         let table = &self.table;
         let reason = match self.resources.get(resource) {
-            Some(owned) if owned.directions.idle(|id| table.runs(id)) => None,
+            Some(owned) if owned.directions.idle(|id| table.runs(id)) => {
+                #[cfg(target_os = "windows")]
+                if let Some(fd) = owned.fd.as_ref()
+                    && super::iocp::dissociate(borrow(fd)).is_err()
+                {
+                    return Err(Refused {
+                        reason: Reason::Register,
+                        value: stream,
+                    });
+                }
+                None
+            }
             Some(_) => Some(Reason::Busy),
             None => Some(Reason::Resource),
         };
@@ -3020,7 +3034,7 @@ impl Driver {
         };
         owned.directions.operated = true;
         // A send of the record whose future was forgotten ends its interest, as `forgo` does.
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         if kind.writes() {
             owned.directions.forgo_send();
         }
@@ -3067,7 +3081,7 @@ impl Driver {
         value: P,
         held: H,
     ) -> Result<Completion, (P, H)> {
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         let consumer = self.consumer();
         let multi = self.report.receives() == Shot::Multi;
         let Self {
@@ -3113,12 +3127,12 @@ impl Driver {
         else {
             return Err((value, held));
         };
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         let tag = Tag {
             consumer,
             ..Tag::new(Some(resource), kind)
         };
-        #[cfg(not(all(feature = "local", unix)))]
+        #[cfg(not(feature = "local"))]
         let tag = Tag::new(Some(resource), kind);
         let Ok(id) = table.begin(tag, Shape::Single) else {
             return Err((value, held));
@@ -3148,7 +3162,7 @@ impl Driver {
             assert!(pushed, "the queue has room for the entry");
         });
         let completion = Completion::new(Arc::clone(shared), id, !kind.writes());
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         let completion = completion.with_consumer(consumer);
         Ok(completion)
     }
@@ -3244,7 +3258,7 @@ impl Driver {
     /// The consumer of `id`, an operation of this driver when `shared` is its own, took the result
     /// on the thread of the home: the slot frees, and the direction forgets the operation. Gives
     /// `false`, and changes nothing, for an operation of another driver.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(super) fn end_taken(&mut self, shared: &Arc<super::Shared>, id: OpId) -> bool {
         if !Arc::ptr_eq(shared, &self.shared) {
             return false;
@@ -3261,7 +3275,7 @@ impl Driver {
     /// thread of the home: its interest ends now, and a running operation is cancelled when
     /// `cancel` is true, as the requests of the drop do ([`Request`](crate::table::Request)). Gives
     /// `false`, and changes nothing, for an operation of another driver.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(super) fn forgo_now(&mut self, shared: &Arc<super::Shared>, id: OpId, cancel: bool) -> bool {
         if !Arc::ptr_eq(shared, &self.shared) {
             return false;
@@ -3279,7 +3293,7 @@ impl Driver {
     /// on the thread of the home: `take` makes the output from the result and the resources in
     /// their slot, and the slot frees; or the operation runs, and the driver keeps the waiter,
     /// `task` or `waker`. Gives `None`, and changes nothing, for an operation of another driver.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(super) fn poll_home<T>(
         &mut self,
         shared: &Arc<super::Shared>,
@@ -3323,7 +3337,7 @@ impl Driver {
     /// # Errors
     ///
     /// As for [`Driver::recv_selected`].
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     #[inline(always)]
     pub(crate) fn by_record(&mut self, reader: &ReadHalf) -> Result<bool, Refused<()>> {
         let (multi, provided, table) = (
@@ -3354,7 +3368,7 @@ impl Driver {
     /// `waker`, which the next completion wakes, and the multishot receive arms when it does not
     /// run. Gives `None` for a resource that this driver does not own. It is inline in the poll of
     /// its one future, which then makes no call to take a buffer.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     #[inline(always)]
     pub(crate) fn poll_record(
         &mut self,
@@ -3398,7 +3412,7 @@ impl Driver {
     /// The local receive of `resource` that waits for the buffers of its multishot receive ends its
     /// wait, because it dropped or a cancel ended it. Gives its waiter, which the caller wakes for
     /// a cancel. A direction that keeps its most buffers then ends its multishot receive.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) fn end_reading(&mut self, resource: Resource) -> super::home::Waiter {
         let Some(owned) = self.resources.get(resource) else {
             return super::home::Waiter::None;
@@ -3422,7 +3436,7 @@ impl Driver {
     /// owes no operation and no report, and whose record holds no send that runs. A send of the
     /// record whose future was forgotten ends its interest first. Gives `lease` back when the send
     /// needs an operation of [`Driver::send`] or [`Driver::send_all`].
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) fn send_record(&mut self, writer: &WriteHalf, lease: Lease, kind: Kind) -> Result<(), Lease> {
         let resource = writer.resource;
         let table = &self.table;
@@ -3448,7 +3462,7 @@ impl Driver {
     /// The poll of the send of the record of `resource` ([`Driver::send_record`]): it takes the
     /// count of sent bytes and the lease after the terminal event, and else the record keeps the
     /// waiter, `task` or `waker`. Gives `None` when this driver owns no such send.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) fn poll_send(
         &mut self,
         resource: Resource,
@@ -3460,7 +3474,7 @@ impl Driver {
 
     /// The future of the send of the record of `resource` dropped: its interest ends, and the send
     /// runs on. The abandoned rule applies at its terminal event.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) fn end_send(&mut self, resource: Resource) {
         if let Some(owned) = self.resources.get(resource) {
             owned.directions.forgo_send();
@@ -3473,7 +3487,7 @@ impl Driver {
     /// # Errors
     ///
     /// The error of the submission when the queue stays full: the send runs on.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) fn cancel_record_send(&mut self, resource: Resource) -> io::Result<()> {
         if self
             .resources
@@ -3697,9 +3711,9 @@ impl Driver {
                     index: u32::try_from(index).unwrap_or(u32::MAX),
                     generation: owned.generation,
                 };
-                #[cfg(all(feature = "local", unix))]
+                #[cfg(feature = "local")]
                 let sends = self.cancel_record_send(resource).is_ok();
-                #[cfg(not(all(feature = "local", unix)))]
+                #[cfg(not(feature = "local"))]
                 let sends = true;
                 if self.cancel_armed(resource).is_err() || !sends {
                     self.resources.recancel = true;
@@ -3817,13 +3831,13 @@ impl Driver {
         let (Some(fd), path, place) = (owned.number(), Path::of(owned.medium, polls), owned.place(resource)) else {
             return true;
         };
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         let record = owned.directions.record_sends();
-        #[cfg(not(all(feature = "local", unix)))]
+        #[cfg(not(feature = "local"))]
         let record = false;
         // A cancel that came between two sends of the kernel ends the send now, with the bytes
         // that went.
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         if record && owned.directions.sending.cancelled {
             let (needs, waiter) = owned.directions.record_sent(-ECANCELED);
             if let Some(waiter) = waiter {
@@ -3854,7 +3868,7 @@ impl Driver {
             }
             return false;
         }
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         if record {
             let Some(owned) = self.resources.get(resource) else {
                 return true;
@@ -4021,7 +4035,7 @@ impl Driver {
     /// Starts the close of `resource` that a drop of a local type recorded, as
     /// [`Driver::close_resource`] does, with no operation and no report. A record of a resource
     /// that this driver no longer owns changes nothing.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(super) fn close_dropped_resource(&mut self, resource: Resource) {
         if self.resources.get(resource).is_some() {
             self.start_close(resource, Closing::Dropped);
@@ -4052,13 +4066,13 @@ impl Driver {
         }
         // The close takes the result of the send of the record, and cancels it when it runs, a
         // dropped send too.
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         if let Some(owned) = self.resources.get(resource) {
             owned.directions.forgo_send();
         }
-        #[cfg(all(feature = "local", unix))]
+        #[cfg(feature = "local")]
         let sends = self.cancel_record_send(resource).is_ok();
-        #[cfg(not(all(feature = "local", unix)))]
+        #[cfg(not(feature = "local"))]
         let sends = true;
         // A full queue asks again at the next turn.
         if self.cancel_armed(resource).is_err() || !sends {
@@ -4107,7 +4121,7 @@ impl Driver {
                 }
                 self.complete_now(id, 0);
             }
-            #[cfg(all(feature = "local", unix))]
+            #[cfg(feature = "local")]
             Closing::Dropped => {
                 if let SendCount::Sent(sent) = closed.sent {
                     self.shared.add_dropped_sent(sent);
@@ -4279,7 +4293,7 @@ fn deliver(held: &mut Held, buffer: Backing, received: Received) -> i32 {
 /// terminal event. Gives `lease` back when the stream cannot send in its record: `queue` is no ring,
 /// the resource is no stream socket, its record holds a send, or the queue has no room after a
 /// submit. The caller counts the send in flight ([`Resources::in_flight`]).
-#[cfg(all(feature = "local", unix))]
+#[cfg(feature = "local")]
 fn record_send(
     queue: &mut super::queue::Queue,
     owned: &mut super::Owned,
@@ -4472,12 +4486,16 @@ pub(super) fn socket_addr(name: Option<(SockAddrStorage, u32)>) -> io::Result<So
 }
 
 /// Whether `fd` is a connected TCP socket that a driver or a movable stream can adopt. When it is,
-/// its open file description now has `O_NONBLOCK`, as each socket that a driver makes has.
-#[cfg(unix)]
-pub(super) fn adoptable(fd: &std::os::fd::OwnedFd) -> bool {
+/// on Linux and macOS its open file description now has `O_NONBLOCK`, as each socket that a driver
+/// makes has.
+pub(super) fn adoptable(fd: &Handle) -> bool {
     let stream = int(borrow(fd), sys::SOL_SOCKET, sys::SO_TYPE).is_ok_and(|kind| kind == sys::SOCK_STREAM);
     let tcp = local_address(fd).is_some_and(|(address, len)| address.to_socket_addr(len).is_some());
-    stream && tcp && peer_address(fd).is_some() && super::pipe::set_nonblocking(borrow(fd), true)
+    let connected = stream && tcp && peer_address(fd).is_some();
+    cfg_select! {
+        unix => connected && super::pipe::set_nonblocking(borrow(fd), true),
+        _ => connected,
+    }
 }
 
 /// The local address of `socket`, and its length.

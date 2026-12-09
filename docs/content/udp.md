@@ -139,7 +139,7 @@ before any submission, and the socket does not change.
 
 ## Use UDP from a task
 
-A task of a [runtime](runtime.md) owner uses `rsasync::local::UdpSocket` (Linux and macOS), with no driver
+A task of a [runtime](runtime.md) owner uses `rsasync::local::UdpSocket` (Linux, macOS, and Windows), with no driver
 argument, as [TCP from a task](tcp.md#use-tcp-from-a-task) does. `UdpSocket::bind(address,
 options)`, `send_to`, `send_batch`, `recv_from`, and `close` are the driver calls of this page.
 `socket.split()` gives a `rsasync::local::udp::ReadHalf` and a `WriteHalf`, so a receive and a send

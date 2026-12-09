@@ -636,7 +636,7 @@ fn the_owner_parks_at_most_until_the_deadline_and_the_coarsening_of_the_next_tim
     let home = super::slot::Home::new(
         thread,
         #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         None,

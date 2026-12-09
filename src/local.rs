@@ -1,14 +1,16 @@
 //! The I/O types of a local owner: TCP, UDP, file, IPC stream, pipe, and child process resources,
-//! and signal streams, that a task uses with no driver argument.
+//! and signal streams, that a task uses with no driver argument. Windows has the TCP, UDP, file,
+//! and IPC stream types: its pipes, children, and signals have no driver form yet.
 //!
 //! A worker of a [`Runtime`](crate::runtime::Runtime), and the owner of
 //! [`Runtime::block_on`](crate::runtime::Runtime::block_on), each have a driver. A call of this
 //! module submits its operation to the driver of the owner of its thread, and that driver is the
 //! home of the resource that the call makes. The types are not `Send`, so a resource stays on the
 //! thread of its home. The future of each call is not `Send` either, so a resource starts there,
-//! and each operation ends there. To use a resource on each worker, make it there: see
-//! [`Handle::tcp_group`](crate::runtime::Handle::tcp_group) and
-//! [`Handle::udp_group`](crate::runtime::Handle::udp_group).
+//! and each operation ends there. To use a resource on each worker, make it there: on Linux and
+//! macOS, the `tcp_group` and `udp_group` calls of [`Handle`](crate::runtime::Handle) bind one
+//! socket of a reuse-port group on each worker. Windows has no such group, so there one acceptor
+//! gives each connection to a worker ([`TcpStream::into_fd`] and [`TcpStream::adopt`]).
 //!
 //! ```compile_fail,E0277
 //! use rsasync::driver::TcpOptions;
@@ -75,14 +77,19 @@ use crate::task::{with_driver, with_driver_task};
 
 pub mod file;
 pub mod ipc;
+// The pipes, the children, and the signals of Windows come with their driver forms (R521).
+#[cfg(unix)]
 pub mod pipe;
+#[cfg(unix)]
 pub mod process;
 pub mod tcp;
 pub mod udp;
 
 pub use file::{Directory, File, rename, unlink};
 pub use ipc::{IpcListener, IpcStream};
+#[cfg(unix)]
 pub use pipe::{PipeReader, PipeWriter};
+#[cfg(unix)]
 pub use process::Child;
 pub use tcp::{TcpListener, TcpStream};
 pub use udp::UdpSocket;
@@ -640,6 +647,7 @@ impl Future for SendWait<'_> {
 ///
 /// The [`SignalError`](driver::SignalError) of the driver, and `NoDriver` when no driver runs on
 /// this thread.
+#[cfg(unix)]
 pub fn signal(
     signal: driver::Signal,
     escalation: driver::Escalation,

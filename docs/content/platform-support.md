@@ -231,7 +231,7 @@ On 2026-11-29, on the same Mac with the same macOS build, the runtime ran on kqu
   30 local and the 19 movable cases (`local::tests::kqueue::*` and `movable::tests::kqueue::*`), and
   4 cases of the runtime (`runtime::tests::*_on_kqueue`). The movable cases include a task that
   another worker takes during its receive. The runtime cases include a start that fails at the
-  descriptor limit, the [placement on macOS](runtime.md#placement-on-macos), and a child that runs
+  descriptor limit, the [placement on macOS](runtime.md#placement-on-macos-and-windows), and a child that runs
   on after the shutdown.
 - Each example of [Run the examples](runtime.md#run-the-examples) printed its documented output.
 - Both native clock domains of `rsasync::clock` were monotonic across threads, each with a

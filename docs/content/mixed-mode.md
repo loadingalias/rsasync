@@ -1,8 +1,9 @@
 # Run local and movable work in one runtime
 
-A runtime can have local workers and movable workers at one time (Linux and macOS, the default
-features `local` and `movable`). A local worker owns its tasks, so they can hold `!Send` state and stay on
-one thread. A movable worker polls the tasks of one pool, and an idle movable worker steals them.
+A runtime can have local workers and movable workers at one time (Linux, macOS, and Windows, the
+default features `local` and `movable`). On Windows, a movable task has no I/O type of its own yet:
+`rsasync::movable` is on Linux and macOS only. A local worker owns its tasks, so they can hold
+`!Send` state and stay on one thread. A movable worker polls the tasks of one pool, and an idle movable worker steals them.
 Use local workers for state that one thread owns, such as the connections of a thread-per-core
 server. Use movable workers for `Send` work whose load is uneven.
 

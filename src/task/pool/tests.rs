@@ -13,9 +13,12 @@ use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 use super::{Place, Pool, Target, Turn};
+#[cfg(unix)]
 use crate::buffer::Backing;
 use crate::capacity::Budget;
-use crate::driver::{Backend, Config, TcpOptions};
+#[cfg(unix)]
+use crate::driver::TcpOptions;
+use crate::driver::{Backend, Config};
 use crate::runtime::{Outcome as WorkerOutcome, Runtime};
 use crate::task::{JoinHandle, Outcome, POOL, Reason, spawn_local, spawn_movable, spawn_movable_spread};
 
@@ -324,7 +327,8 @@ async fn others_parked() {
 /// that wait.
 const BACKENDS: &[Backend] = cfg_select! {
     target_os = "linux" => &[Backend::IoUring, Backend::Epoll],
-    _ => &[Backend::Kqueue],
+    target_os = "macos" => &[Backend::Kqueue],
+    _ => &[Backend::Iocp],
 };
 
 /// A runtime with two movable workers on `backend`.
@@ -450,8 +454,10 @@ fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_tha
 /// driver of a worker ends the park of that worker, with no wake from another thread, and its task
 /// makes a movable task ready and holds that worker. The worker that came back woke the monitor, so
 /// the ready task runs on the other worker during the hold (R427: before it, the worker that
-/// watched last left its park, and no worker watched).
+/// watched last left its park, and no worker watched). The movable stream of the case needs the
+/// movable I/O types, which Windows does not have yet (R538).
 #[test]
+#[cfg(unix)]
 fn a_movable_task_that_a_poll_makes_ready_after_a_completion_of_its_worker_runs_while_that_poll_holds_the_worker() {
     for &backend in BACKENDS {
         let runtime = pair(backend);

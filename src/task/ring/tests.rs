@@ -1,29 +1,46 @@
+#[cfg(unix)]
 use alloc::boxed::Box;
 use alloc::rc::Rc;
+#[cfg(unix)]
 use alloc::vec::Vec;
 use core::assert_matches;
+#[cfg(unix)]
 use core::cell::Cell;
+#[cfg(unix)]
 use core::ffi::c_int;
+#[cfg(unix)]
 use core::future::{Future, poll_fn};
 use core::num::NonZeroU64;
 use core::pin::pin;
+#[cfg(unix)]
 use core::sync::atomic::{AtomicU32, Ordering};
+#[cfg(unix)]
 use core::task::{Poll, Waker};
 use core::time::Duration;
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::thread::{JoinHandleExt as _, RawPthread};
+#[cfg(unix)]
 use std::sync::mpsc;
 use std::thread;
 
 use super::RingOwner;
 use crate::blocking::{self, Service};
+#[cfg(unix)]
 use crate::buffer::{Backing, Buffer as _};
 use crate::capacity::Budget;
+#[cfg(unix)]
+use crate::driver::Backend;
+#[cfg(unix)]
 use crate::driver::tests::interrupts;
-use crate::driver::{Backend, Config, Driver};
+use crate::driver::{Config, Driver};
 use crate::table::tests::allocations;
+#[cfg(unix)]
 use crate::task::tests::yield_once;
 use crate::task::{Outcome, spawn_local};
 
@@ -35,6 +52,7 @@ fn owner(slots: usize) -> RingOwner {
 }
 
 /// The driver of `owner`, which a worker has from its start.
+#[cfg(unix)]
 fn driver(owner: &RingOwner) -> core::cell::RefMut<'_, Driver> {
     core::cell::RefMut::map(owner.local.driver.borrow_mut(), |driver| {
         driver.as_mut().expect("a worker has its driver")
@@ -44,6 +62,7 @@ fn driver(owner: &RingOwner) -> core::cell::RefMut<'_, Driver> {
 /// Takes the writes of the wake descriptor since the last take, from a descriptor that shares
 /// its count ([`interrupts`]). A descriptor with no write gives `WouldBlock`. On Linux, the
 /// `eventfd` sums the writes. On macOS, the pipe holds the 8 bytes of each write.
+#[cfg(unix)]
 fn take(interrupts: &File) -> u64 {
     cfg_select! {
         target_os = "linux" => {
@@ -62,6 +81,7 @@ fn take(interrupts: &File) -> u64 {
 }
 
 /// Gives its waker to `wakers` at its first poll, and ends at its next poll.
+#[cfg(unix)]
 fn pend_once(wakers: mpsc::Sender<Waker>) -> impl Future<Output = ()> {
     let mut sent = false;
     poll_fn(move |cx| {
@@ -78,6 +98,7 @@ fn pend_once(wakers: mpsc::Sender<Waker>) -> impl Future<Output = ()> {
 /// from many threads with no ring writes the wake descriptor one time for each batch. No wake
 /// allocates.
 #[test]
+#[cfg(unix)]
 fn a_burst_of_wakes_from_threads_with_no_ring_signals_once_for_each_batch() {
     const TASKS: usize = 16;
     const THREADS: usize = 4;
@@ -198,6 +219,7 @@ fn a_wake_from_a_blocking_service_thread_reaches_its_home() {
 /// the receives complete while the task still runs. A short burst completes its receive with no
 /// wait for a full buffer, and a close of the peer completes its receive at the end of the stream.
 #[test]
+#[cfg(unix)]
 fn a_busy_owner_completes_a_burst_and_a_close_while_its_task_runs() {
     /// The rounds of the busy task, far more than the receives need.
     const ROUNDS: u32 = 1_000_000;
@@ -272,6 +294,7 @@ fn a_timer_never_fires_early_and_wakes_its_owner_from_its_ring() {
 /// in the kernel with `EINTR`, also under `SA_RESTART`, and the next park takes the time that
 /// remains. The check of lateness is only for a missed wake, as in
 /// `a_timer_never_fires_early_and_wakes_its_owner_from_its_ring`.
+#[cfg(unix)]
 fn signals_do_not_delay_the_timer_of_a_parked_owner(backend: Backend) {
     /// `SIGUSR1` on x86_64 and aarch64 Linux.
     const SIGUSR1: c_int = 10;

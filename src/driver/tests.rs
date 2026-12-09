@@ -127,7 +127,7 @@ pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
 
 /// The bytes of one send that fills the socket buffers.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) const FILL: usize = 64 << 20;
@@ -1789,19 +1789,24 @@ const WSAECONNABORTED: i32 = 10053;
 
 /// On Windows, a cancel of a send that runs in the kernel aborts the connection, and the kernel
 /// gives no count, also when bytes went. So the send gives the abort with its whole lease and no
-/// count, and the read direction fails too. When the future of the aborted send dropped, the next
-/// send gives `WriteFailed` with the unknown count.
+/// count, and the read direction fails too: a receive that waits at the abort ends with the abort,
+/// never with the end of the stream. When the future of the aborted send dropped, the next send
+/// gives `WriteFailed` with the unknown count.
 #[cfg(target_os = "windows")]
 pub(in crate::driver) fn a_cancel_of_a_send_that_runs_aborts_the_connection_and_gives_no_count(backend: Backend) {
     let mut driver = suite::driver(Config::new(), backend);
     let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
     unbuffered(&mut driver, &stream);
-    let mut send = driver.send(&mut stream, Lease::from(numbered(0, 64 << 20))).unwrap();
+    let (read, write) = stream.split();
+    let waiting = driver.recv(read, Backing::from(Vec::with_capacity(8))).unwrap();
+    let mut send = driver.send(write, Lease::from(numbered(0, 64 << 20))).unwrap();
     assert!(waits(&mut driver, &mut send), "the send did not wait");
     send.cancel();
     let (result, lease) = drive(&mut driver, send).unwrap();
     assert_eq!(result.unwrap_err().raw_os_error(), Some(WSAECONNABORTED));
     assert_eq!(lease.initialized(), 64 << 20);
+    let (received, _) = drive(&mut driver, waiting).unwrap();
+    assert_eq!(received.unwrap_err().raw_os_error(), Some(WSAECONNABORTED));
 
     let receive = driver.recv(&mut stream, Backing::from(Vec::with_capacity(8))).unwrap();
     let (received, _) = drive(&mut driver, receive).unwrap();

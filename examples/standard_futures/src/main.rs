@@ -4,45 +4,45 @@
 //! task. It shows partial progress, the reuse of a buffer after a success and of a lease after a
 //! failure, and a receive that a select abandons. Then a shutdown reports no live debt.
 //!
-//! Run it on Linux or macOS with `cargo run -p standard_futures`. It prints one line for each outcome.
+//! Run it on Linux, macOS, or Windows with `cargo run -p standard_futures`. It prints one line for each outcome.
 
 // `core::future::join!` polls several futures in one task, on the targets of the runtime.
 #![cfg_attr(
     all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
     feature(future_join)
 )]
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod journey;
 
 /// Runs the example, and prints its outcomes on standard output.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     journey::run(&mut std::io::stdout().lock())
 }
 
-/// The local workers need Linux or macOS on x86_64 or aarch64.
+/// The local workers need Linux, macOS, or Windows on x86_64 or aarch64.
 #[cfg(not(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
-    Err("the standard-futures example needs Linux or macOS on x86_64 or aarch64".into())
+    Err("the standard-futures example needs Linux, macOS, or Windows on x86_64 or aarch64".into())
 }
 
 /// The outcomes that the example prints.
 #[cfg(test)]
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 // The same text as the expected output in `docs/content/runtime.md`. Edit both.
@@ -59,7 +59,7 @@ shutdown: 0 tasks cancelled, 0 operations of debt, grace period expired: false
 /// The example prints the documented outcomes.
 #[cfg(test)]
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]

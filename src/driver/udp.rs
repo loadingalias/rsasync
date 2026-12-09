@@ -105,7 +105,7 @@ impl UdpSocket {
     }
 
     /// The resource of the socket, whose close a local type records at its drop.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) const fn resource(&self) -> Resource {
         self.read.resource
     }

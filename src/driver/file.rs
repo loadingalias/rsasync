@@ -303,7 +303,7 @@ pub struct File {
 
 impl File {
     /// The resource of the file, whose close a local type records at its drop.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) const fn resource(&self) -> Resource {
         self.resource
     }
@@ -383,7 +383,7 @@ pub struct Directory {
 
 impl Directory {
     /// The resource of the directory, whose close a local type records at its drop.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) const fn resource(&self) -> Resource {
         self.resource
     }

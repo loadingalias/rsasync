@@ -24,8 +24,8 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::shutdown_write(&mut stream)` | The write half | `io::Result<()>`. See [Half-close](#half-close) | `Refused<()>` |
 | `Driver::close(stream)` | Takes the stream | `Closed` | `Refused<TcpStream>`, with the stream |
 | `Driver::close_listener(listener)` | Takes the listener | `Closed` | `Refused<TcpListener>`, with the listener |
-| `Driver::release_stream(stream)` (Unix) | Takes the stream | `OwnedFd`, at once, with no close. See [Give a connection to another worker](#give-a-connection-to-another-worker) | `Refused<TcpStream>`, with the stream |
-| `Driver::adopt_stream(fd)` (Unix) | Takes the descriptor | `TcpStream`, at once | `Refused<OwnedFd>`, with the descriptor |
+| `Driver::release_stream(stream)` | Takes the stream | `OwnedFd`, or `OwnedSocket` on Windows, at once, with no close. See [Give a connection to another worker](#give-a-connection-to-another-worker) | `Refused<TcpStream>`, with the stream |
+| `Driver::adopt_stream(fd)` | Takes the descriptor | `TcpStream`, at once | `Refused<OwnedFd>`, or `Refused<OwnedSocket>` on Windows, with the descriptor |
 | `Operation::cancel(&self)` | Nothing | The future gives its output later, as usual | None |
 | `Driver::set_options(&socket, options)` | Nothing | `io::Result<()>`, at once. See [Socket options](#socket-options) | None |
 | `Driver::options(&socket)` | Nothing | `io::Result<TcpOptions>`, at once | None |
@@ -347,7 +347,7 @@ bytes that did not go are lost. Set `Close::Orderly` to undo the mode.
 ## Use TCP from a task
 
 A task of a [runtime](runtime.md) owner uses `rsasync::local::TcpListener` and
-`rsasync::local::TcpStream` (Linux and macOS). Each call takes no driver argument: it submits its operation
+`rsasync::local::TcpStream` (Linux, macOS, and Windows). Each call takes no driver argument: it submits its operation
 to the driver of the owner of its thread, and that driver is the home of the resource that it
 makes. The operations, their outputs, the `Operation` future, and the rules of this page are the
 same as on the driver.
@@ -537,8 +537,9 @@ These rules apply:
 
 ## Give a connection to another worker
 
-One acceptor can give each connection to another worker, for example on a platform with no
-reuse-port group. The acceptor accepts, calls `stream.into_fd()`, and sends the `OwnedFd` to the
+One acceptor can give each connection to another worker. On Windows, which has no reuse-port
+group, this is how the connections of one listener reach each worker. The acceptor accepts, calls
+`stream.into_fd()`, and sends the descriptor (`OwnedFd`, or `OwnedSocket` on Windows) to the
 worker, for example in the factory of [`handle.spawn_on`](runtime.md#spawn-on-a-worker). There,
 `TcpStream::adopt(fd)` makes a stream whose home is that worker.
 
@@ -548,10 +549,17 @@ worker, for example in the factory of [`handle.spawn_on`](runtime.md#spawn-on-a-
   `Reason::Busy` and gives the stream back. So bytes that a dropped receive took stay with the
   stream.
 - `adopt` takes only a connected TCP socket. It refuses a UDP socket, a listener, a Unix-domain
-  socket, or a socket with no peer, with `Reason::NotTcp`, and gives the descriptor back. It sets
-  `O_NONBLOCK` of the open file description.
+  socket, or a socket with no peer, with `Reason::NotTcp`, and gives the descriptor back. On Linux
+  and macOS, it sets `O_NONBLOCK` of the open file description.
 - On epoll and kqueue, the release removes the registration of the descriptor, and the adopt
   registers it with the poller of the new home.
+- On IOCP, the release ends the association of the socket with the port of its home
+  (`FileReplaceCompletionInformation`, Windows 8.1 and later), and the adopt associates it with the
+  port of the new home. A release that the system refuses gives `Reason::Register` and the stream.
+  An adopt refuses with `Reason::Register` a socket that another port holds, for example a socket
+  of another runtime. A socket keeps its skip-on-success mode from its first port, because no call
+  turns the mode off: the new home then skips the packets of that socket too, and a driver with
+  controlled delivery refuses the socket with `Reason::Register`.
 
 The example of `rsasync::local::TcpStream::into_fd` accepts on the `block_on` owner, and worker 0
 echoes one message on the connection.

@@ -208,7 +208,7 @@ impl Queue {
     }
 
     /// Whether the backend is an io_uring ring.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     pub(crate) const fn is_ring(&self) -> bool {
         cfg_select! {
             target_os = "linux" => matches!(self, Self::Ring(_)),

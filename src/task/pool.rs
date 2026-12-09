@@ -116,7 +116,7 @@ const TURN_TASKS: u32 = deque::CAPACITY;
 /// most two of them.
 #[cfg(all(
     not(all(test, loom)),
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 const INTERVAL: core::time::Duration = core::time::Duration::from_millis(1);
@@ -307,7 +307,7 @@ pub(super) struct Shared {
     /// The number of the pool in the identity of each of its tasks for the hook.
     #[cfg(all(
         feature = "hook",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     number: u64,
@@ -536,7 +536,7 @@ impl Shared {
     /// Whether a queue or a list of a worker holds a task that worker `lane` can take: the last
     /// look of a worker that parks. The list of a worker that a spread spawn woke is its own.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn has_work(&self, lane: u32) -> bool {
@@ -552,7 +552,7 @@ impl Shared {
     /// Ends the mark of an idle pool, after a fence, and wakes the monitor: a worker runs, so the
     /// monitor looks at each interval again.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn end_idle(&self) {
@@ -568,7 +568,7 @@ impl Shared {
 
 /// How a worker of the pool waits in the park of its home ([`Pool::park`]).
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) enum Wait {
@@ -580,7 +580,7 @@ pub(crate) enum Wait {
 
 /// How the monitor waits after a look ([`Pool::look`]).
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -720,7 +720,7 @@ impl Pool {
             monitor: Late::new(None),
             #[cfg(all(
                 feature = "hook",
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             number: crate::hook::home(),
@@ -748,7 +748,7 @@ impl Pool {
     /// Gives worker `lane` the shared part of its owner, whose root future runs its turns. Call it
     /// on the thread of the worker, before its first turn.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) fn attach(&self, lane: u32, owner: Arc<Home>) {
@@ -757,7 +757,7 @@ impl Pool {
 
     /// Detaches worker `lane` from its owner at its end: a later wake signals nothing.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn detach(&self, lane: u32) {
@@ -1013,7 +1013,7 @@ impl Pool {
     /// Worker `lane` of the pool ended with an error: each other worker wakes and looks at the
     /// queues again, so the tasks of that worker go to a thief, also a task of a spread spawn.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn worker_failed(&self, lane: u32) {
@@ -1031,7 +1031,7 @@ impl Pool {
     /// The tasks that a worker dropped because the close cancelled them. A task in its last poll at
     /// the close completes, and it does not count. The count is final when each worker ended.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn cancelled(&self) -> u32 {
@@ -1049,7 +1049,7 @@ impl Pool {
     /// each queue. Gives `Wait::No`, with the worker not parked, when a queue holds a task or the
     /// pool ended: the worker then turns again and does not wait.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn park(&self, lane: u32) -> Wait {
@@ -1071,7 +1071,7 @@ impl Pool {
     /// deadline, and the first worker that comes back from its park wakes it. It polls no task and
     /// turns no driver.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn monitor(&self) {
@@ -1104,7 +1104,7 @@ impl Pool {
     /// a row in which no worker came back from its park, with each one parked at the look. At
     /// `IDLE_LOOKS` of them, the look marks the pool idle.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn look(&self, quiet: &mut u32, now: u64) -> Look {
@@ -1167,7 +1167,7 @@ impl Pool {
     /// took its mark already. A worker that runs after the pool was idle wakes the monitor, which
     /// then looks at each interval again.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn unpark(&self, lane: u32) {
@@ -1359,7 +1359,7 @@ impl Pool {
 /// The root future of worker `lane` of `pool`: it runs the turns of the worker until the pool
 /// closed and no task remains. `start` gives the random start of each steal.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) fn serve<'a>(
@@ -1401,7 +1401,7 @@ mod explore;
 #[cfg(test)]
 #[cfg(all(
     not(loom),
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod tests;

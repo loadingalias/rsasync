@@ -93,12 +93,12 @@ use crate::capacity::Permit;
 use core::ptr;
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use super::late::{Late, Read};
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use crate::driver;
@@ -113,7 +113,7 @@ use crate::sync::{
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -123,7 +123,7 @@ const SCHEDULED: u64 = 1;
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -133,7 +133,7 @@ const RUNNING: u64 = 1 << 1;
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -150,7 +150,7 @@ const WOKEN: u64 = 1 << 1;
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -160,7 +160,7 @@ const LIVE: u64 = 1 << 4;
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -179,7 +179,7 @@ pub(super) struct Home {
     /// The ring of the driver of the owner, which the owner sets one time and detaches when it
     /// ends, so a kept waker holds no descriptor of it.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     ring: Late<driver::Home>,
@@ -190,7 +190,7 @@ impl Home {
     pub(super) fn new(
         thread: thread::Thread,
         #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         ring: Option<Arc<driver::Home>>,
@@ -198,7 +198,7 @@ impl Home {
         Self {
             thread,
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             ring: Late::new(ring),
@@ -222,7 +222,7 @@ pub(super) struct Shared {
     /// The number of the owner in the identity of each of its tasks for the hook.
     #[cfg(all(
         feature = "hook",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) number: u64,
@@ -242,7 +242,7 @@ impl Shared {
             home,
             #[cfg(all(
                 feature = "hook",
-                any(target_os = "linux", target_os = "macos"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             number: crate::hook::home(),
@@ -280,7 +280,7 @@ impl Shared {
     /// Gives the home its ring, the first time the owner needs one. The next turn of the owner then
     /// takes the list and the root flag before it waits in the ring.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) fn set_ring(&self, home: Arc<driver::Home>) {
@@ -296,7 +296,7 @@ impl Shared {
     /// Detaches the ring of the home when its owner ends: each later wake does nothing, and the
     /// descriptors of the ring close when the last message to it completes.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) fn detach_ring(&self) {
@@ -367,7 +367,7 @@ impl Shared {
     /// wake descriptor at once.
     #[cfg_attr(
         not(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         )),
         expect(unused_variables, reason = "a home with no ring unparks its thread at each signal")
@@ -378,7 +378,7 @@ impl Shared {
             return;
         }
         #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         match self.home.ring.with(|home| {
@@ -391,7 +391,7 @@ impl Shared {
             Read::Value(()) | Read::Detached => {}
         }
         #[cfg(not(all(
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         )))]
         self.home.thread.unpark();
@@ -472,7 +472,7 @@ impl Shared {
     /// does not wait for the next drive of its own owner.
     #[cfg(all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) fn wake_root_now(&self) {
@@ -501,7 +501,7 @@ impl Shared {
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -516,7 +516,7 @@ pub(super) fn generation(word: &AtomicU64) -> u64 {
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -535,7 +535,7 @@ pub(super) fn start_live(word: &AtomicU64) {
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -569,7 +569,7 @@ pub(super) fn cancel_live(word: &AtomicU64) -> Option<bool> {
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -583,7 +583,7 @@ pub(super) fn closing(word: &AtomicU64) -> bool {
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -619,7 +619,7 @@ pub(super) fn wake(word: &AtomicU64, generation: u64, cancel: bool) -> bool {
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -636,7 +636,7 @@ pub(super) fn poll_start(word: &AtomicU64) -> bool {
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -663,7 +663,7 @@ pub(super) fn poll_end(word: &AtomicU64) -> bool {
     all(test, loom),
     all(
         feature = "movable",
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]

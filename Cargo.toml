@@ -20,8 +20,8 @@ ntp = ["std", "dep:rscrypto"]
 # The I/O driver of `rsasync::driver`, and its datagram types in `rsasync::udp`.
 driver = ["std", "dep:rssocket"]
 # The local tasks of `rsasync::task`: a scheduler. Without it, the driver builds with no scheduler.
-# On Linux and macOS, it also gives `rsasync::runtime`, whose workers take their generators from
-# rscrypto.
+# On Linux, macOS, and Windows, it also gives `rsasync::runtime`, whose workers take their
+# generators from rscrypto.
 local = ["driver", "dep:rscrypto"]
 # The movable tasks of `rsasync::task`: the work-stealing pool, its workers, and the I/O types of
 # `rsasync::movable`. A movable worker is an owner of `local`, as `block_on` is. Without it, a
@@ -43,8 +43,8 @@ rssocket = { path = "rssocket", version = "=0.1.0-alpha.2", optional = true }
 
 # The seeded generator of the runtime and the nonces of the NTP publisher: the family's only
 # source of random values. This feature alone has no dependency. The runtime reads the seed from
-# the system itself.
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# the system itself. On Windows, only the runtime uses it: the NTP publisher has no Windows code.
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 rscrypto = { workspace = true, features = ["chacha20-rng"], optional = true }
 
 # The exploration tests (`cargo xtask explore`) use loom. A build without

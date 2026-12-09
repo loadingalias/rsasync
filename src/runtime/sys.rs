@@ -8,9 +8,15 @@
 //!
 //! On macOS, `getentropy` and `ENOTSUP` agree with `sys/random.h` and `sys/errno.h` of the macOS
 //! 27.2 SDK. macOS has no CPU set of a thread and no CPU binding.
+//!
+//! On Windows, `ProcessPrng` agrees with its page in the Windows documentation (it has no header,
+//! and `bcryptprimitives.dll` of Windows 10 and later gives it), and `ERROR_NOT_SUPPORTED` with
+//! `winerror.h` of the Windows 11 SDK. The runtime does not read or set the processor group
+//! affinity of a thread.
 
 #[cfg(target_os = "linux")]
 use core::ffi::{CStr, c_char, c_uint};
+#[cfg(unix)]
 use core::ffi::{c_int, c_void};
 #[cfg(target_os = "linux")]
 use core::ptr::NonNull;
@@ -47,6 +53,20 @@ unsafe extern "C" {
 /// `ENOTSUP` of macOS: the error of a binding, which the system does not have.
 #[cfg(target_os = "macos")]
 const ENOTSUP: c_int = 45;
+
+/// `ERROR_NOT_SUPPORTED` of Windows: the error of a binding, which the runtime does not make there.
+#[cfg(target_os = "windows")]
+const ERROR_NOT_SUPPORTED: i32 = 50;
+
+#[cfg(target_os = "windows")]
+#[expect(unsafe_code, reason = "Windows 10 and later give this function")]
+#[link(name = "bcryptprimitives.dll", kind = "raw-dylib", modifiers = "+verbatim")]
+unsafe extern "system" {
+    /// `BOOL ProcessPrng(PBYTE pbData, SIZE_T cbData)`: it fills each byte and always returns
+    /// `TRUE`.
+    #[link_name = "ProcessPrng"]
+    fn process_prng(data: *mut u8, len: usize) -> i32;
+}
 
 /// The most bytes of one call of `getentropy`.
 #[cfg(target_os = "macos")]
@@ -98,6 +118,20 @@ pub(super) fn bind(_: &CpuSet) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(ENOTSUP))
 }
 
+/// Refuses with `ERROR_NOT_SUPPORTED`: the runtime does not read the CPU set of a thread on
+/// Windows.
+#[cfg(target_os = "windows")]
+pub(super) fn affinity() -> io::Result<CpuSet> {
+    Err(io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED))
+}
+
+/// Refuses the binding of the calling thread with `ERROR_NOT_SUPPORTED`: the runtime does not bind
+/// a thread on Windows.
+#[cfg(target_os = "windows")]
+pub(super) fn bind(_: &CpuSet) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED))
+}
+
 /// Fills `buffer` with random bytes of the kernel. The call waits until the kernel initialized
 /// its generator, at boot.
 #[cfg(target_os = "linux")]
@@ -134,6 +168,17 @@ pub(super) fn random(buffer: &mut [u8]) -> io::Result<()> {
         if unsafe { getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } != 0 {
             return Err(io::Error::last_os_error());
         }
+    }
+    Ok(())
+}
+
+/// Fills `buffer` with random bytes of the generator of the process, which the system seeds.
+#[cfg(target_os = "windows")]
+#[expect(unsafe_code, reason = "the system writes at most the bytes that the call names")]
+pub(super) fn random(buffer: &mut [u8]) -> io::Result<()> {
+    // SAFETY: `buffer` is `buffer.len()` writable bytes.
+    if unsafe { process_prng(buffer.as_mut_ptr(), buffer.len()) } == 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

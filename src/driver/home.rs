@@ -5,15 +5,20 @@
 use alloc::boxed::Box;
 use core::alloc::AllocError;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::io::{self};
+#[cfg(unix)]
+use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
 
+#[cfg(unix)]
 use super::queue::Queue;
 use super::{Completion, Driver, Resource, Shared};
+#[cfg(unix)]
 use crate::driver::out_of_memory;
 use crate::memory::items;
 use crate::sync::{Arc, try_arc};
 use crate::table::OpId;
+#[cfg(unix)]
 use crate::uring::Sqe;
 
 /// The mark of a word of [`Closes`] that holds a close, above the generation of its resource.
@@ -207,6 +212,7 @@ impl Completion {
 }
 
 /// The user data of the completion that a wake message posts at its home. It only ends a wait.
+#[cfg(unix)]
 const ARRIVED: u64 = 1 << 62;
 
 /// The user data of the completion of a wake message at its sender, with the index of its entry
@@ -224,13 +230,14 @@ const MESSAGE_INDEX: u64 = MESSAGES as u64 - 1;
 pub(crate) struct Home {
     /// A duplicate of the ring descriptor, or of the epoll descriptor, to which a message fails. A
     /// message never names a closed descriptor, whose number another file could take.
+    #[cfg(unix)]
     ring: OwnedFd,
     shared: Arc<Shared>,
 }
 
 impl Home {
     /// Ends a wait of the home from a thread with no ring: it writes the wake descriptor, which
-    /// the wait polls in the ring.
+    /// the wait polls in the ring, or posts the wake packet of the port.
     pub(crate) fn interrupt(&self) {
         self.shared.wake();
     }
@@ -247,6 +254,7 @@ pub(super) struct Wakes {
 
 impl Wakes {
     /// The home on `queue`, with a duplicate of its descriptor.
+    #[cfg(unix)]
     pub(super) fn new(queue: &Queue, shared: &Arc<Shared>) -> io::Result<Self> {
         let home = try_arc(Home {
             ring: queue.duplicate()?,
@@ -255,6 +263,17 @@ impl Wakes {
         .map_err(out_of_memory)?;
         Ok(Self {
             home,
+            sent: [const { None }; MESSAGES],
+        })
+    }
+
+    /// The home of a port, which a wake reaches with the wake packet of the port.
+    #[cfg(target_os = "windows")]
+    pub(super) fn new(shared: &Arc<Shared>) -> Result<Self, AllocError> {
+        Ok(Self {
+            home: try_arc(Home {
+                shared: Arc::clone(shared),
+            })?,
             sent: [const { None }; MESSAGES],
         })
     }
@@ -356,6 +375,7 @@ impl Driver {
     /// at `home` ends a wait there. The driver keeps `home` until the completion of the message at
     /// this ring, and a failed message writes the wake descriptor of `home` instead. Gives
     /// `home` back when no entry or no room in the queue is free.
+    #[cfg(unix)]
     #[expect(unsafe_code, reason = "a message names no memory")]
     pub(crate) fn message(&mut self, home: Arc<Home>) -> Result<(), Arc<Home>> {
         let Some(index) = self.wakes.sent.iter().position(Option::is_none) else {
@@ -370,6 +390,13 @@ impl Driver {
         }
         self.wakes.sent[index] = Some(home);
         Ok(())
+    }
+
+    /// Gives `home` back: a port sends no message, and the caller posts the wake packet of `home`.
+    #[cfg(target_os = "windows")]
+    #[expect(clippy::unused_self, reason = "the same call as on Unix, where the backend decides")]
+    pub(crate) fn message(&mut self, home: Arc<Home>) -> Result<(), Arc<Home>> {
+        Err(home)
     }
 
     /// Writes the wake descriptor of the home of each message whose completion this driver
