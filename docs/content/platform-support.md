@@ -109,8 +109,8 @@ the whole workspace and the doctests.
 
 ## The runtime on Linux
 
-The [runtime](runtime.md), `rsasync::runtime`, is on Linux and macOS. [macOS](#macos) gives the
-evidence of macOS. On Linux, its local workers, its movable
+The [runtime](runtime.md), `rsasync::runtime`, is on Linux, macOS, and Windows. [macOS](#macos)
+and [Windows](#windows) give their evidence. On Linux, its local workers, its movable
 workers, and both together ([mixed mode](mixed-mode.md)) run on io_uring on these four hosts, with
 glibc. The local and the movable I/O types also run on [epoll](epoll.md) there. Each host was an
 AWS EC2 instance:
@@ -266,6 +266,11 @@ The targets are `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`.
 The driver runs TCP, UDP, files, and IPC streams on an I/O completion port.
 [Datagram I/O](datagram-io.md#windows) and [I/O completion ports](iocp.md).
 
+The [runtime](runtime.md) runs on Windows x86_64: local workers, `block_on`, movable tasks, and the
+TCP, UDP, file, and IPC stream types of `rsasync::local` ([Local workers](iocp.md#local-workers)).
+Windows has no movable I/O types yet, and it has no reuse-port groups. The lints of the runtime pass
+for ARM64 Windows, but no ARM64 host ran it.
+
 On NTFS, the IoRing backend reads, writes, and syncs files on a version 3 ring.
 The route for each other file operation depends on the call.
 [IoRing files](iocp.md#ioring-files) and [IOCP files](iocp.md#files).
@@ -330,6 +335,21 @@ Windows 11 Enterprise, build `10.0.26300.9974`, they passed at revision `977bf9e
 Azure. On the EC2 host, an MSVC build of the
 Windows SDK 10.0.28000.0 headers showed that the new `GetVolumeInformationByHandleW` declaration
 matches them. The [power-loss test](files.md#file-systems) of NTFS ran on the same EC2 host.
+
+On 2026-12-09, the runtime passed on an AWS EC2 c8i.xlarge with Windows Server 2025, build
+`10.0.26100.33822`, at revision `9b4c5ce` (run `20261209T222924Z-10680`). `cargo xtask test` ran
+441 tests of the workspace, and the doctests passed. Nextest skipped the 10 ignored cases, which
+need an administrator or a second OS user. The tests include:
+
+- The 152 cases of the driver suites, with skip-on-success and with no skip.
+- The 22 cases of `rsasync::local` on `Backend::Iocp` and the same 22 on `Backend::IoRing`. One of
+  them gives a stream that one worker accepted to another worker (`into_fd` and `adopt`).
+- 21 runtime cases, 11 cases of the movable pool, and the `standard_futures` example.
+- The native clocks: each one stayed monotonic across four threads, with a resolution of 100 ns.
+- A receive that waits when the cancel of a running send aborts its connection: it ends with
+  `WSAECONNABORTED` (10053), never with the end of the stream.
+
+The ARM64 host did not start on 2026-12-09, so the runtime has no ARM64 run evidence.
 
 ## WebAssembly
 
