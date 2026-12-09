@@ -1,3 +1,4 @@
+use core::mem::MaybeUninit;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::io;
 #[cfg(unix)]
@@ -155,12 +156,15 @@ async fn send_on(socket: &UdpSocket, transmit: &Transmit<'_>) -> io::Result<usiz
         .await
 }
 
-/// Receives on a Tokio socket: Tokio waits until the socket is readable, then calls `recv`.
-async fn recv_on(socket: &UdpSocket, buffer: &mut [u8]) -> Received {
-    socket
-        .async_io(Interest::READABLE, || recv(socket.handle(), buffer))
-        .await
-        .unwrap()
+/// Receives on a Tokio socket: it waits until the socket is readable, then calls `recv`.
+async fn recv_on<'a>(socket: &UdpSocket, buffer: &'a mut [MaybeUninit<u8>]) -> (&'a mut [u8], Received) {
+    loop {
+        socket.readable().await.unwrap();
+        match socket.try_io(Interest::READABLE, || recv(socket.handle(), &mut *buffer)) {
+            Ok(datagram) => return datagram,
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}"),
+        }
+    }
 }
 
 /// `len` bytes that differ from one segment to the next.
@@ -223,10 +227,10 @@ fn one_segmented_send_arrives_as_one_datagram_for_each_segment() {
         };
         assert_eq!(send_on(&sender, &transmit).await.unwrap(), 4);
 
-        let mut buffer = [0; 4096];
+        let mut buffer = [MaybeUninit::uninit(); 4096];
         for segment in contents.chunks(1000) {
-            let received = recv_on(&receiver, &mut buffer).await;
-            assert_eq!(&buffer[..received.len], segment);
+            let (bytes, received) = recv_on(&receiver, &mut buffer).await;
+            assert_eq!(&*bytes, segment);
             assert_eq!(received.metadata.segment_size, None);
         }
     });
@@ -247,15 +251,15 @@ fn a_coalesced_receive_reports_its_segment_size() {
         };
         send_on(&sender, &transmit).await.unwrap();
 
-        let mut buffer = [0; 8192];
+        let mut buffer = [MaybeUninit::uninit(); 8192];
         let mut expected = contents.chunks(1000);
         for _ in 0..expected.len() {
-            let received = recv_on(&receiver, &mut buffer).await;
+            let (bytes, received) = recv_on(&receiver, &mut buffer).await;
             #[cfg(target_os = "linux")]
-            assert_eq!(received.len, contents.len(), "Linux loopback combines this send");
-            assert!(received.len > 0 && !received.truncated);
-            assert_eq!(received.metadata.segment_size, (received.len > 1000).then_some(1000));
-            for segment in buffer[..received.len].chunks(1000) {
+            assert_eq!(bytes.len(), contents.len(), "Linux loopback combines this send");
+            assert!(!bytes.is_empty() && !received.truncated);
+            assert_eq!(received.metadata.segment_size, (bytes.len() > 1000).then_some(1000));
+            for segment in bytes.chunks(1000) {
                 assert_eq!(Some(segment), expected.next());
             }
             if expected.len() == 0 {
@@ -288,9 +292,9 @@ fn ecn_and_the_local_addresses_round_trip() {
             ..datagram(destination, &contents)
         };
         assert_eq!(send_on(sender, &transmit).await.unwrap(), 1);
-        let mut buffer = [0; 256];
-        let received = recv_on(receiver, &mut buffer).await;
-        assert_eq!(&buffer[..received.len], contents);
+        let mut buffer = [MaybeUninit::uninit(); 256];
+        let (bytes, received) = recv_on(receiver, &mut buffer).await;
+        assert_eq!(&*bytes, &contents[..]);
         received
     }
     let v4 = |octet| IpAddr::V4(loopback(octet));
@@ -348,9 +352,9 @@ fn a_link_local_destination_keeps_the_index_of_its_interface() {
         let link_local = loopback_link_local(server.local_addr().unwrap().port());
         let contents = bytes(100);
         assert_eq!(send_on(&client, &datagram(link_local, &contents)).await.unwrap(), 1);
-        let mut buffer = [0; 256];
-        let received = recv_on(&server, &mut buffer).await;
-        assert_eq!(&buffer[..received.len], contents);
+        let mut buffer = [MaybeUninit::uninit(); 256];
+        let (bytes, received) = recv_on(&server, &mut buffer).await;
+        assert_eq!(&*bytes, &contents[..]);
         let local = received.metadata.destination.unwrap();
         assert_eq!(local.with_port(link_local.port()), link_local);
 
@@ -359,8 +363,8 @@ fn a_link_local_destination_keeps_the_index_of_its_interface() {
             ..datagram(received.source, &contents)
         };
         assert_eq!(send_on(&server, &reply).await.unwrap(), 1);
-        let received = recv_on(&client, &mut buffer).await;
-        assert_eq!((received.source, &buffer[..received.len]), (link_local, &contents[..]));
+        let (bytes, received) = recv_on(&client, &mut buffer).await;
+        assert_eq!((received.source, &*bytes), (link_local, &contents[..]));
     });
 }
 
@@ -391,10 +395,9 @@ fn an_oversized_datagram_reports_truncation() {
             .await
             .unwrap();
 
-        let mut buffer = [0; 100];
-        let received = recv_on(&receiver, &mut buffer).await;
-        assert_eq!((received.len, received.truncated), (100, true));
-        assert_eq!(buffer[..], contents[..100]);
+        let mut buffer = [MaybeUninit::uninit(); 100];
+        let (bytes, received) = recv_on(&receiver, &mut buffer).await;
+        assert_eq!((&*bytes, received.truncated), (&contents[..100], true));
     });
 }
 
@@ -483,10 +486,10 @@ fn a_connected_socket_sends_to_its_peer_with_its_ecn_codepoint() {
             assert_eq!(sent, 2);
 
             let port = sender.local_addr().unwrap().port();
-            let mut buffer = [0; 256];
+            let mut buffer = [MaybeUninit::uninit(); 256];
             for ecn in [Ecn::Ect0, Ecn::Ect1, MARKED] {
-                let received = recv_on(&receiver, &mut buffer).await;
-                assert_eq!(&buffer[..received.len], &contents[..], "{peer}");
+                let (bytes, received) = recv_on(&receiver, &mut buffer).await;
+                assert_eq!(&*bytes, &contents[..], "{peer}");
                 assert_eq!(
                     (received.source.port(), received.metadata.ecn),
                     (port, Some(ecn)),
@@ -560,38 +563,39 @@ fn a_batch_keeps_each_datagram_and_its_metadata() {
         #[cfg(target_os = "macos")]
         wait_for_datagrams(receiver.handle(), 3);
 
-        // The third buffer holds 100 bytes of the third datagram.
-        let mut storage = [[0; 4096]; 4];
-        let mut received = [Received::default(); 4];
-        let count = {
-            let mut buffers: Vec<&mut [u8]> = storage
-                .iter_mut()
-                .enumerate()
-                .map(|(index, buffer)| {
-                    if index == 2 {
-                        &mut buffer[..100]
-                    } else {
-                        &mut buffer[..]
-                    }
+        // The third buffer holds 100 bytes of the third datagram. The fourth takes no datagram, so it
+        // stays for the next receive.
+        let mut storage = [[MaybeUninit::uninit(); 4096]; 4];
+        let mut buffers: Vec<&mut [MaybeUninit<u8>]> = storage
+            .iter_mut()
+            .enumerate()
+            .map(|(index, buffer)| {
+                if index == 2 {
+                    &mut buffer[..100]
+                } else {
+                    &mut buffer[..]
+                }
+            })
+            .collect();
+        let mut datagrams = Vec::new();
+        let count = receiver
+            .async_io(Interest::READABLE, || {
+                recv_batch(receiver.handle(), &mut buffers, |bytes, received| {
+                    datagrams.push((bytes, received));
                 })
-                .collect();
-            receiver
-                .async_io(Interest::READABLE, || {
-                    recv_batch(receiver.handle(), &mut buffers, &mut received)
-                })
-                .await
-                .unwrap()
-        };
-        assert_eq!(count, 3);
-        for (index, contents) in contents.iter().enumerate() {
+            })
+            .await
+            .unwrap();
+        assert_eq!((count, datagrams.len(), buffers[3].len()), (3, 3, 4096));
+        for ((bytes, received), (index, contents)) in datagrams.iter().zip(contents.iter().enumerate()) {
             let truncated = index == 2;
             let len = if truncated { 100 } else { contents.len() };
-            assert_eq!(&storage[index][..received[index].len], &contents[..len]);
-            assert_eq!(received[index].truncated, truncated);
-            assert_eq!(received[index].source, sender.local_addr().unwrap());
-            assert_eq!(received[index].metadata.ecn, ecn[index]);
+            assert_eq!(&**bytes, &contents[..len]);
+            assert_eq!(received.truncated, truncated);
+            assert_eq!(received.source, sender.local_addr().unwrap());
+            assert_eq!(received.metadata.ecn, ecn[index]);
             assert_eq!(
-                received[index].metadata.destination,
+                received.metadata.destination,
                 Some(IpAddr::V4(Ipv4Addr::LOCALHOST).into())
             );
         }
@@ -629,10 +633,10 @@ fn a_batch_reports_the_datagrams_before_a_refused_one() {
             .unwrap_err();
         assert_eq!(Refused::of(&refused), Some(Refused::TooLarge));
 
-        let mut buffer = [0; 2048];
+        let mut buffer = [MaybeUninit::uninit(); 2048];
         for contents in &contents[..sent] {
-            let received = recv_on(&receiver, &mut buffer).await;
-            assert_eq!(&buffer[..received.len], &contents[..]);
+            let (bytes, _) = recv_on(&receiver, &mut buffer).await;
+            assert_eq!(&*bytes, &contents[..]);
         }
         let next = recv(receiver.handle(), &mut buffer).unwrap_err();
         assert_eq!(next.kind(), io::ErrorKind::WouldBlock);
@@ -670,9 +674,9 @@ fn a_segment_size_is_refused_and_sends_nothing() {
         let refused = send_batch(sender.handle(), &[segmented]).unwrap_err();
         assert_eq!(Refused::of(&refused), Some(Refused::NoSegmentation));
 
-        let mut buffer = [0; 4096];
-        let received = recv_on(&receiver, &mut buffer).await;
-        assert_eq!(&buffer[..received.len], &single[..]);
+        let mut buffer = [MaybeUninit::uninit(); 4096];
+        let (bytes, _) = recv_on(&receiver, &mut buffer).await;
+        assert_eq!(&*bytes, &single[..]);
         let next = recv(receiver.handle(), &mut buffer).unwrap_err();
         assert_eq!(next.kind(), io::ErrorKind::WouldBlock);
     });
@@ -697,10 +701,10 @@ fn a_probe_over_loopback_finds_the_offload_valid() {
                 .await
                 .unwrap();
             assert_eq!(sent, 8);
-            let mut buffer = [0; 65_536];
+            let mut buffer = [MaybeUninit::uninit(); 65_536];
             let verdict = loop {
-                let received = recv_on(&receiver, &mut buffer).await;
-                if let Some(verdict) = probe.observe(&received, &buffer[..received.len]) {
+                let (bytes, received) = recv_on(&receiver, &mut buffer).await;
+                if let Some(verdict) = probe.observe(&received, bytes) {
                     break verdict;
                 }
             };

@@ -1,6 +1,7 @@
 //! The nonblocking datagram calls on a socket that the caller owns, on Windows.
 
 use core::ffi::{c_char, c_int};
+use core::mem::{self, MaybeUninit};
 use core::net::SocketAddr;
 use core::ptr;
 use std::io;
@@ -14,7 +15,7 @@ use super::sys::{
     UDP_RECV_MAX_COALESCED_SIZE, WSAEINVAL, WSAEMSGSIZE, WSAEOPNOTSUPP, WSAID_WSARECVMSG, WsaBuf, WsaMsg, WsaRecvMsg,
 };
 use crate::addr::{AF_INET, AF_INET6, SaFamily, SockAddrInet, SockAddrStorage};
-use crate::udp::{BATCH, Received, Refused, Transmit};
+use crate::udp::{BATCH, Receive, Received, Refused, Transmit};
 
 /// The most bytes of a coalesced receive that [`set_uro`] asks for.
 const COALESCED: u32 = 65_535;
@@ -115,14 +116,24 @@ pub fn send(socket: BorrowedSocket<'_>, transmit: &Transmit<'_>) -> io::Result<u
     Ok(transmit.datagrams())
 }
 
-/// Receives one datagram, or one coalesced receive, into `buffer`, with no wait.
+/// Receives one datagram, or one coalesced receive, into `buffer`, with no wait, and gives the
+/// bytes that the stack wrote: the start of `buffer`. `buffer` needs no initialized byte.
 ///
 /// # Errors
 ///
 /// `WouldBlock` when no datagram is ready, or another error of `WSARecvMsg`.
+pub fn recv<'a>(socket: BorrowedSocket<'_>, buffer: &'a mut [MaybeUninit<u8>]) -> io::Result<(&'a mut [u8], Received)> {
+    receive(socket, buffer).map_err(|(error, _)| error)
+}
+
+/// [`recv`], which gives `buffer` back with its error, so a batch keeps each buffer that took no
+/// datagram.
 #[expect(unsafe_code, reason = "the message names memory that lives during the call")]
-pub fn recv(socket: BorrowedSocket<'_>, buffer: &mut [u8]) -> io::Result<Received> {
-    let receive = wsa_recv_msg(socket.as_raw_socket())?;
+fn receive<'a>(socket: BorrowedSocket<'_>, buffer: &'a mut [MaybeUninit<u8>]) -> Receive<'a> {
+    let receive = match wsa_recv_msg(socket.as_raw_socket()) {
+        Ok(receive) => receive,
+        Err(error) => return Err((error, buffer)),
+    };
     let mut name = SockAddrInet::EMPTY;
     let mut region = WsaBuf {
         len: u32::try_from(buffer.len()).unwrap_or(u32::MAX),
@@ -147,7 +158,7 @@ pub fn recv(socket: BorrowedSocket<'_>, buffer: &mut [u8]) -> io::Result<Receive
         let error = last_error();
         // A datagram larger than the buffer fills the buffer and gives `WSAEMSGSIZE`.
         if error.raw_os_error() != Some(WSAEMSGSIZE) {
-            return Err(error);
+            return Err((error, buffer));
         }
         (usize::try_from(region.len).unwrap_or(usize::MAX), true)
     } else {
@@ -156,16 +167,22 @@ pub fn recv(socket: BorrowedSocket<'_>, buffer: &mut [u8]) -> io::Result<Receive
             message.flags & MSG_TRUNC != 0,
         )
     };
-    let source = u32::try_from(message.namelen)
+    let len = len.min(buffer.len());
+    let Some(source) = u32::try_from(message.namelen)
         .ok()
         .and_then(|len| name.to_socket_addr(len))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the datagram has no IP peer address"))?;
-    Ok(Received {
+    else {
+        let error = io::Error::new(io::ErrorKind::InvalidData, "the datagram has no IP peer address");
+        return Err((error, buffer));
+    };
+    let received = Received {
         len,
         source,
         truncated,
         metadata: control.decode(usize::try_from(message.control.len).unwrap_or(usize::MAX)),
-    })
+    };
+    // SAFETY: the stack wrote the first `len` bytes of `buffer`.
+    Ok((unsafe { buffer[..len].assume_init_mut() }, received))
 }
 
 /// Sends up to [`BATCH`] datagrams or batches of segments in turn, each with its own metadata, with
@@ -187,22 +204,27 @@ pub fn send_batch(socket: BorrowedSocket<'_>, transmits: &[Transmit<'_>]) -> io:
 }
 
 /// Receives up to [`BATCH`] datagrams in turn, one into each of `buffers`, with no wait: one
-/// `WSARecvMsg` for each. Writes each into `received`, from the first, and gives the number of
-/// datagrams. It stops when no datagram is ready.
+/// `WSARecvMsg` for each. `buffers` need no initialized byte. Gives each datagram to `each`, from
+/// the first, with the bytes that the stack wrote, and gives the number of datagrams. Each buffer
+/// that took a datagram moves into `each`, and its entry of `buffers` becomes empty. It stops when
+/// no datagram is ready.
 ///
 /// # Errors
 ///
 /// `WouldBlock` when no datagram is ready, or another error of `WSARecvMsg`, when it received none.
-pub fn recv_batch(
+pub fn recv_batch<'a>(
     socket: BorrowedSocket<'_>,
-    buffers: &mut [&mut [u8]],
-    received: &mut [Received],
+    buffers: &mut [&'a mut [MaybeUninit<u8>]],
+    mut each: impl FnMut(&'a mut [u8], Received),
 ) -> io::Result<usize> {
-    let count = buffers.len().min(received.len()).min(BATCH);
-    for (index, (buffer, slot)) in buffers.iter_mut().zip(received.iter_mut()).take(count).enumerate() {
-        match recv(socket, buffer) {
-            Ok(datagram) => *slot = datagram,
-            Err(error) => return if index == 0 { Err(error) } else { Ok(index) },
+    let count = buffers.len().min(BATCH);
+    for (index, entry) in buffers.iter_mut().take(count).enumerate() {
+        match receive(socket, mem::take(entry)) {
+            Ok((bytes, received)) => each(bytes, received),
+            Err((error, buffer)) => {
+                *entry = buffer;
+                return if index == 0 { Err(error) } else { Ok(index) };
+            }
         }
     }
     Ok(count)

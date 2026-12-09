@@ -22,8 +22,8 @@ block: when the socket is not ready, it gives an `io::Error` of the kind `WouldB
 | --- | --- |
 | `send(socket, &transmit)` | Sends one datagram, or on Linux and Windows one batch of segments (see below). Gives the number of datagrams. The kernel sends all of them or none |
 | `send_batch(socket, &transmits)` | Sends up to `BATCH` (32) transmits, each with its own metadata: in one call on Linux (`sendmmsg`), and with one call for each transmit on macOS and Windows. Gives how many the kernel sent, from the first. Send the rest again |
-| `recv(socket, &mut buffer)` | Receives one datagram, or on Linux and Windows one coalesced receive, as a `Received` |
-| `recv_batch(socket, &mut buffers, &mut received)` | Receives up to 32 datagrams, one into each buffer, and gives their number: in one call on Linux (`recvmmsg`), and with one call for each datagram on macOS and Windows |
+| `recv(socket, &mut buffer)` | Receives one datagram, or on Linux and Windows one coalesced receive. Gives the bytes that the kernel wrote and a `Received` |
+| `recv_batch(socket, &mut buffers, each)` | Receives up to 32 datagrams, one into each buffer, gives each to `each` with its bytes and its `Received`, and gives their number: in one call on Linux (`recvmmsg`), and with one call for each datagram on macOS and Windows |
 | `configure(socket)` | Asks the kernel to report the ECN codepoint and the local address of each received datagram. On a dual-stack IPv6 socket, also for IPv4 datagrams |
 | `set_gro(socket, on)` | Linux only. Turns coalesced receive (GRO) on or off |
 | `set_uro(socket, on)` | Windows only. Turns coalesced receive (URO) on or off |
@@ -32,6 +32,22 @@ block: when the socket is not ready, it gives an `io::Error` of the kind `WouldB
 A batch stops at the first datagram that the kernel refuses. The datagrams before it go out, and
 the count names only them. The refused datagram and the rest stay unsent, so the next call with
 the rest gives the refusal.
+
+## Receive buffers
+
+A receive writes into memory that needs no initialized byte, a `&mut [MaybeUninit<u8>]`, so you
+write no zeros before a receive. It gives the bytes that the kernel wrote, as a `&mut [u8]` at the
+start of the buffer, and it never gives a byte that the kernel did not write. You need no unsafe
+code to read them:
+
+- An array works: `[MaybeUninit::uninit(); 1500]`.
+- A pool region works through the loan of the region. For example, `WriteLoan::fill_with` of
+  rsasync ([buffer ownership](buffer-ownership.md)) lends its spare capacity as uninitialized
+  bytes, and it records the bytes that `recv` gives. When `recv` fails, give back an empty slice
+  from the closure: the loan then records nothing.
+- `recv_batch` takes a slice of buffers. Each buffer that takes a datagram moves into `each` with
+  its bytes, and its entry in the slice becomes empty. A buffer that takes no datagram stays. So
+  after a call that gave `count`, the next call takes `&mut buffers[count..]`.
 
 ## Send metadata
 
@@ -59,7 +75,7 @@ A `Transmit` is one send:
 
 A `Received` gives:
 
-- `len`: the number of bytes in the buffer.
+- `len`: the number of bytes that the receive wrote, the length of the bytes that it gives.
 - `source`: the peer. A dual-stack IPv6 socket gives an IPv4 peer as its IPv4-mapped address.
 - `truncated`: the datagram did not fit in the buffer, and the kernel dropped the rest of it.
 - `metadata.segment_size`: with GRO on Linux or URO on Windows, the size of each datagram of a
@@ -84,9 +100,11 @@ names the link. So `metadata.destination` and `source` are a `ScopedIp`:
   zone.
 
 A server on a wildcard socket replies from the address and the link that a datagram came to. The
-example runs on Linux and macOS:
+example runs on Linux and macOS, and it is the example of `ScopedIp` in the rustdoc, which
+`cargo xtask test` runs:
 
 ```rust
+use std::mem::MaybeUninit;
 use std::net::UdpSocket;
 use std::os::fd::AsFd;
 
@@ -100,12 +118,12 @@ client.send_to(b"ping", ("::1", port))?;
 
 // `recv` does not wait, so wait for the datagram first.
 server.peek_from(&mut [0])?;
-let mut buffer = [0; 64];
-let received = recv(server.as_fd(), &mut buffer)?;
+let mut buffer = [MaybeUninit::uninit(); 64];
+let (bytes, received) = recv(server.as_fd(), &mut buffer)?;
 let local = received.metadata.destination.expect("`configure` reports the local address");
 let reply = Transmit {
     destination: Some(received.source),
-    contents: &buffer[..received.len],
+    contents: bytes,
     segment_size: None,
     ecn: None,
     source: Some(local),
@@ -141,6 +159,7 @@ datagrams in one batch, and receives them with their ECN codepoint. It runs on L
 
 ```rust
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::AsFd;
 
 use rssocket::udp::{Ecn, Transmit, configure, recv, send_batch};
@@ -174,17 +193,17 @@ runtime.block_on(async {
         }
     }
 
-    let mut buffer = [0; 1500];
+    let mut buffer = [MaybeUninit::uninit(); 1500];
     for _ in 0..3 {
-        let received = loop {
+        let (bytes, received) = loop {
             receiver.readable().await?;
             match receiver.try_io(Interest::READABLE, || recv(receiver.as_fd(), &mut buffer)) {
-                Ok(received) => break received,
+                Ok(datagram) => break datagram,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(error) => return Err(error),
             }
         };
-        assert_eq!((received.len, received.metadata.ecn), (1000, Some(Ecn::Ect0)));
+        assert_eq!((&*bytes, received.metadata.ecn), (&contents[..], Some(Ecn::Ect0)));
     }
     Ok(())
 })
@@ -317,6 +336,18 @@ which is on by default.
 - A path that loses offloaded datagrams, or that coalesces with no segment size, cannot be made
   on a test host. The `Probe` checks its verdict for each fault with built receives, and over
   loopback it checks a healthy path. The faults on a real path have no run evidence.
+
+## Migrate to receives into uninitialized memory
+
+On 2026-12-09, `recv` and `recv_batch` changed from initialized buffers (`&mut [u8]`) to buffers
+with no initialized byte. Change each receive:
+
+| Before | Now |
+| --- | --- |
+| `let mut buffer = [0; 1500];` | `let mut buffer = [MaybeUninit::uninit(); 1500];` |
+| `let received = recv(socket, &mut buffer)?;`, then `&buffer[..received.len]` | `let (bytes, received) = recv(socket, &mut buffer)?;`, then `bytes` |
+| `recv_batch(socket, &mut buffers, &mut received)`, with `buffers` of `&mut [u8]` | `recv_batch(socket, &mut buffers, each)`, with `buffers` of `&mut [MaybeUninit<u8>]`, and `each` a closure that takes the bytes and the `Received` of each datagram |
+| A pool region that you filled with zeros before each receive | Give `recv` the spare capacity of the region, for example in `WriteLoan::fill_with`, and remove the fill |
 
 ## Migrate from rsnetwork-udp
 

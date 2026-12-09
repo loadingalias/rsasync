@@ -1,6 +1,7 @@
 //! The nonblocking datagram calls on a socket that the caller owns.
 
 use core::ffi::{c_int, c_void};
+use core::mem::MaybeUninit;
 use core::ptr;
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd};
@@ -11,7 +12,7 @@ use super::sys::{
     IPV6_RECVTCLASS, IPV6_V6ONLY, IoVec, MSG_DONTWAIT, MSG_TRUNC, MsgHdr,
 };
 use crate::addr::{AF_INET, AF_INET6, SockAddrInet, SockAddrStorage};
-use crate::udp::{Received, Refused, Transmit};
+use crate::udp::{Receive, Received, Refused, Transmit};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -91,13 +92,20 @@ pub fn send(socket: BorrowedFd<'_>, transmit: &Transmit<'_>) -> io::Result<usize
     }
 }
 
-/// Receives one datagram into `buffer`, with no wait.
+/// Receives one datagram into `buffer`, with no wait, and gives the bytes that the kernel wrote: the
+/// start of `buffer`. `buffer` needs no initialized byte.
 ///
 /// # Errors
 ///
 /// `WouldBlock` when no datagram is ready, or another error of `recvmsg`.
+pub fn recv<'a>(socket: BorrowedFd<'_>, buffer: &'a mut [MaybeUninit<u8>]) -> io::Result<(&'a mut [u8], Received)> {
+    receive(socket, buffer).map_err(|(error, _)| error)
+}
+
+/// [`recv`], which gives `buffer` back with its error, so a batch keeps each buffer that took no
+/// datagram.
 #[expect(unsafe_code, reason = "the message header names memory that lives during the call")]
-pub fn recv(socket: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<Received> {
+pub(crate) fn receive<'a>(socket: BorrowedFd<'_>, buffer: &'a mut [MaybeUninit<u8>]) -> Receive<'a> {
     let mut name = SockAddrInet::EMPTY;
     let mut region = IoVec {
         iov_base: buffer.as_mut_ptr().cast(),
@@ -114,11 +122,17 @@ pub fn recv(socket: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<Received> {
             let control_len = header.msg_controllen;
             #[cfg(target_os = "macos")]
             let control_len = usize::try_from(header.msg_controllen).unwrap_or(usize::MAX);
-            return Received::from_message(&name, header.msg_namelen, header.msg_flags, &control, control_len, len);
+            let len = len.min(buffer.len());
+            return match Received::from_message(&name, header.msg_namelen, header.msg_flags, &control, control_len, len)
+            {
+                // SAFETY: the kernel wrote the first `len` bytes of `buffer`.
+                Ok(received) => Ok((unsafe { buffer[..len].assume_init_mut() }, received)),
+                Err(error) => Err((error, buffer)),
+            };
         }
         match io::Error::last_os_error() {
             error if error.raw_os_error() == Some(EINTR) => {}
-            error => return Err(error),
+            error => return Err((error, buffer)),
         }
     }
 }

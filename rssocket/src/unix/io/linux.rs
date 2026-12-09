@@ -2,6 +2,7 @@
 //! receive (GRO).
 
 use core::ffi::c_int;
+use core::mem::{self, MaybeUninit};
 use core::ptr;
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd};
@@ -66,14 +67,20 @@ pub fn send_batch(socket: BorrowedFd<'_>, transmits: &[Transmit<'_>]) -> io::Res
 }
 
 /// Receives up to [`BATCH`] datagrams in one call (`recvmmsg`), one into each of `buffers`, with
-/// no wait. Writes each into `received`, from the first, and gives the number of datagrams.
+/// no wait. `buffers` need no initialized byte. Gives each datagram to `each`, from the first, with
+/// the bytes that the kernel wrote, and gives the number of datagrams. Each buffer that took a
+/// datagram moves into `each`, and its entry of `buffers` becomes empty.
 ///
 /// # Errors
 ///
 /// `WouldBlock` when no datagram is ready, or another error of `recvmmsg`.
 #[expect(unsafe_code, reason = "the message headers name memory that lives during the call")]
-pub fn recv_batch(socket: BorrowedFd<'_>, buffers: &mut [&mut [u8]], received: &mut [Received]) -> io::Result<usize> {
-    let count = buffers.len().min(received.len()).min(BATCH);
+pub fn recv_batch<'a>(
+    socket: BorrowedFd<'_>,
+    buffers: &mut [&'a mut [MaybeUninit<u8>]],
+    mut each: impl FnMut(&'a mut [u8], Received),
+) -> io::Result<usize> {
+    let count = buffers.len().min(BATCH);
     let mut names = [SockAddrInet::EMPTY; BATCH];
     let mut regions = [region(&[]); BATCH];
     let mut controls = [Control::new(); BATCH];
@@ -107,10 +114,13 @@ pub fn recv_batch(socket: BorrowedFd<'_>, buffers: &mut [&mut [u8]], received: &
             )
         };
         if let Ok(done) = usize::try_from(done) {
-            for (index, slot) in received.iter_mut().take(done).enumerate() {
-                let len = usize::try_from(headers[index].msg_len).unwrap_or(usize::MAX);
+            for (index, buffer) in buffers.iter_mut().take(done).enumerate() {
+                let buffer = mem::take(buffer);
+                let len = usize::try_from(headers[index].msg_len)
+                    .unwrap_or(usize::MAX)
+                    .min(buffer.len());
                 let header = &headers[index].msg_hdr;
-                *slot = Received::from_message(
+                let received = Received::from_message(
                     &names[index],
                     header.msg_namelen,
                     header.msg_flags,
@@ -118,6 +128,8 @@ pub fn recv_batch(socket: BorrowedFd<'_>, buffers: &mut [&mut [u8]], received: &
                     header.msg_controllen,
                     len,
                 )?;
+                // SAFETY: the kernel wrote the first `len` bytes of this buffer.
+                each(unsafe { buffer[..len].assume_init_mut() }, received);
             }
             return Ok(done);
         }

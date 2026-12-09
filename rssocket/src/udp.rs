@@ -12,6 +12,8 @@
 //!   (`recvmmsg` on Linux).
 //! - `recv` receives one datagram, or several coalesced ones with their segment size: on Linux
 //!   after `set_gro` (GRO), and on Windows after `set_uro` (URO).
+//! - A receive writes into memory with no initialized byte, such as the spare capacity of a
+//!   `Vec`, and gives the bytes that the kernel wrote. The caller writes no zeros first.
 //! - A `Probe` validates the segmentation offload of a path whose two ends the caller controls, and
 //!   names the fault of a path that must fall back to plain sends and receives.
 //! - A send can set the ECN codepoint and the source address, and a receive reports them, after
@@ -25,6 +27,7 @@
 //! # #[cfg(any(target_os = "linux", target_os = "macos"))]
 //! # fn main() -> std::io::Result<()> {
 //! use std::io;
+//! use std::mem::MaybeUninit;
 //! use std::os::fd::AsFd;
 //!
 //! use rssocket::udp::{Ecn, Transmit, configure, recv, send_batch};
@@ -58,17 +61,17 @@
 //!         }
 //!     }
 //!
-//!     let mut buffer = [0; 1500];
+//!     let mut buffer = [MaybeUninit::uninit(); 1500];
 //!     for _ in 0..3 {
-//!         let received = loop {
+//!         let (bytes, received) = loop {
 //!             receiver.readable().await?;
 //!             match receiver.try_io(Interest::READABLE, || recv(receiver.as_fd(), &mut buffer)) {
-//!                 Ok(received) => break received,
+//!                 Ok(datagram) => break datagram,
 //!                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
 //!                 Err(error) => return Err(error),
 //!             }
 //!         };
-//!         assert_eq!((received.len, received.metadata.ecn), (1000, Some(Ecn::Ect0)));
+//!         assert_eq!((&*bytes, received.metadata.ecn), (&contents[..], Some(Ecn::Ect0)));
 //!     }
 //!     Ok(())
 //! })
@@ -79,6 +82,8 @@
 
 #[cfg(feature = "std")]
 use core::fmt;
+#[cfg(feature = "std")]
+use core::mem::MaybeUninit;
 #[cfg(feature = "std")]
 use core::net::SocketAddrV4;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -112,6 +117,7 @@ pub use crate::windows::io::{configure, recv, recv_batch, send, send_batch, set_
 /// ```
 /// # #[cfg(any(target_os = "linux", target_os = "macos"))]
 /// # fn main() -> std::io::Result<()> {
+/// use std::mem::MaybeUninit;
 /// use std::net::UdpSocket;
 /// use std::os::fd::AsFd;
 ///
@@ -125,12 +131,12 @@ pub use crate::windows::io::{configure, recv, recv_batch, send, send_batch, set_
 ///
 /// // `recv` does not wait, so wait for the datagram first.
 /// server.peek_from(&mut [0])?;
-/// let mut buffer = [0; 64];
-/// let received = recv(server.as_fd(), &mut buffer)?;
+/// let mut buffer = [MaybeUninit::uninit(); 64];
+/// let (bytes, received) = recv(server.as_fd(), &mut buffer)?;
 /// let local = received.metadata.destination.expect("`configure` reports the local address");
 /// let reply = Transmit {
 ///     destination: Some(received.source),
-///     contents: &buffer[..received.len],
+///     contents: bytes,
 ///     segment_size: None,
 ///     ecn: None,
 ///     source: Some(local),
@@ -275,6 +281,11 @@ pub struct Metadata {
     pub destination: Option<ScopedIp>,
 }
 
+/// The result of one receive into a buffer: the bytes that the kernel wrote and the datagram, or
+/// the error with the buffer, so a batch keeps each buffer that took no datagram.
+#[cfg(feature = "std")]
+pub(crate) type Receive<'a> = Result<(&'a mut [u8], Received), (io::Error, &'a mut [MaybeUninit<u8>])>;
+
 /// The most datagrams of one [`send_batch`] or [`recv_batch`].
 #[cfg(feature = "std")]
 pub const BATCH: usize = 32;
@@ -322,7 +333,7 @@ impl core::error::Error for Refused {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(feature = "std")]
 pub struct Received {
-    /// The number of bytes in the buffer.
+    /// The number of bytes that the receive wrote, at the start of the buffer.
     pub len: usize,
     /// The peer. A dual-stack IPv6 socket gives an IPv4 peer as its IPv4-mapped address.
     pub source: SocketAddr,

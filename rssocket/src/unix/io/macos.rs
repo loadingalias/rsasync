@@ -9,10 +9,12 @@ pub use private::{recv_batch, send_batch};
 /// The batches of one system call for each datagram.
 #[cfg(not(feature = "macos-private-batch"))]
 mod each {
+    use core::mem::{self, MaybeUninit};
     use std::io;
     use std::os::fd::BorrowedFd;
 
-    use crate::udp::{BATCH, Received, Transmit, recv, send};
+    use crate::udp::{BATCH, Received, Transmit, send};
+    use crate::unix::io::receive;
 
     /// Sends up to [`BATCH`] datagrams in turn, each with its own metadata, with no wait: one
     /// `sendmsg` for each datagram. Gives the number of `transmits` that the kernel sent, from the
@@ -33,22 +35,27 @@ mod each {
     }
 
     /// Receives up to [`BATCH`] datagrams in turn, one into each of `buffers`, with no wait: one
-    /// `recvmsg` for each datagram. Writes each into `received`, from the first, and gives the number
-    /// of datagrams. It stops when no datagram is ready.
+    /// `recvmsg` for each datagram. `buffers` need no initialized byte. Gives each datagram to
+    /// `each`, from the first, with the bytes that the kernel wrote, and gives the number of
+    /// datagrams. Each buffer that took a datagram moves into `each`, and its entry of `buffers`
+    /// becomes empty. It stops when no datagram is ready.
     ///
     /// # Errors
     ///
     /// `WouldBlock` when no datagram is ready, or another error of `recvmsg`, when it received none.
-    pub fn recv_batch(
+    pub fn recv_batch<'a>(
         socket: BorrowedFd<'_>,
-        buffers: &mut [&mut [u8]],
-        received: &mut [Received],
+        buffers: &mut [&'a mut [MaybeUninit<u8>]],
+        mut each: impl FnMut(&'a mut [u8], Received),
     ) -> io::Result<usize> {
-        let count = buffers.len().min(received.len()).min(BATCH);
-        for (index, (buffer, slot)) in buffers.iter_mut().zip(received.iter_mut()).take(count).enumerate() {
-            match recv(socket, buffer) {
-                Ok(datagram) => *slot = datagram,
-                Err(error) => return if index == 0 { Err(error) } else { Ok(index) },
+        let count = buffers.len().min(BATCH);
+        for (index, entry) in buffers.iter_mut().take(count).enumerate() {
+            match receive(socket, mem::take(entry)) {
+                Ok((bytes, received)) => each(bytes, received),
+                Err((error, buffer)) => {
+                    *entry = buffer;
+                    return if index == 0 { Err(error) } else { Ok(index) };
+                }
             }
         }
         Ok(count)
@@ -60,6 +67,7 @@ mod each {
 /// of its datagram.
 #[cfg(feature = "macos-private-batch")]
 mod private {
+    use core::mem::{self, MaybeUninit};
     use core::ptr;
     use std::io;
     use std::os::fd::{AsRawFd as _, BorrowedFd};
@@ -123,8 +131,9 @@ mod private {
     }
 
     /// Receives up to [`BATCH`] datagrams in one call (`recvmsg_x`), one into each of `buffers`,
-    /// with no wait. Writes each into `received`, from the first, and gives the number of
-    /// datagrams.
+    /// with no wait. `buffers` need no initialized byte. Gives each datagram to `each`, from the
+    /// first, with the bytes that the kernel wrote, and gives the number of datagrams. Each buffer
+    /// that took a datagram moves into `each`, and its entry of `buffers` becomes empty.
     ///
     /// `recvmsg_x` does not report truncation: macOS 27.2 sets no `MSG_TRUNC` in the header of a
     /// datagram that did not fit. Thus a datagram that fills its buffer reports
@@ -134,12 +143,12 @@ mod private {
     ///
     /// `WouldBlock` when no datagram is ready, or another error of `recvmsg_x`.
     #[expect(unsafe_code, reason = "the message headers name memory that lives during the call")]
-    pub fn recv_batch(
+    pub fn recv_batch<'a>(
         socket: BorrowedFd<'_>,
-        buffers: &mut [&mut [u8]],
-        received: &mut [Received],
+        buffers: &mut [&'a mut [MaybeUninit<u8>]],
+        mut each: impl FnMut(&'a mut [u8], Received),
     ) -> io::Result<usize> {
-        let count = buffers.len().min(received.len()).min(BATCH);
+        let count = buffers.len().min(BATCH);
         if count == 0 {
             return Ok(0);
         }
@@ -173,21 +182,24 @@ mod private {
                 )
             };
             if let Ok(done) = usize::try_from(done) {
-                for (index, slot) in received.iter_mut().take(done).enumerate() {
+                for (index, buffer) in buffers.iter_mut().take(done).enumerate() {
+                    let buffer = mem::take(buffer);
                     let header = &headers[index];
-                    let filled = header.msg_datalen >= regions[index].iov_len;
-                    *slot = Received::from_message(
+                    let len = header.msg_datalen.min(buffer.len());
+                    let received = Received::from_message(
                         &names[index],
                         header.msg_namelen,
-                        if filled {
+                        if len == buffer.len() {
                             header.msg_flags | MSG_TRUNC
                         } else {
                             header.msg_flags
                         },
                         &controls[index],
                         usize::try_from(header.msg_controllen).unwrap_or(usize::MAX),
-                        header.msg_datalen,
+                        len,
                     )?;
+                    // SAFETY: the kernel wrote the first `len` bytes of this buffer.
+                    each(unsafe { buffer[..len].assume_init_mut() }, received);
                 }
                 return Ok(done);
             }

@@ -14,13 +14,14 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[expect(clippy::print_stdout, reason = "the measurement reports its result")]
 fn main() -> std::io::Result<()> {
+    use core::mem::MaybeUninit;
     use core::time::Duration;
     use std::io;
     use std::net::UdpSocket;
     use std::os::fd::AsFd as _;
     use std::time::Instant;
 
-    use rssocket::udp::{BATCH, Received, Transmit, recv_batch, send_batch};
+    use rssocket::udp::{BATCH, Transmit, recv_batch, send_batch};
 
     const ROUNDS: usize = 50_000;
     const SIZE: usize = 1200;
@@ -36,9 +37,7 @@ fn main() -> std::io::Result<()> {
         ecn: None,
         source: None,
     }; BATCH];
-    let mut storage = [[0; 2048]; BATCH];
-    let mut buffers: Vec<&mut [u8]> = storage.iter_mut().map(|buffer| &mut buffer[..]).collect();
-    let mut received = [Received::default(); BATCH];
+    let mut storage = [[MaybeUninit::uninit(); 2048]; BATCH];
     let (mut sending, mut receiving) = (Duration::ZERO, Duration::ZERO);
     for _ in 0..ROUNDS {
         let mut sent = 0;
@@ -52,24 +51,23 @@ fn main() -> std::io::Result<()> {
                 Err(error) => return Err(error),
             }
         }
-        let mut done = 0;
+        // A batch moves each buffer that took a datagram out of `buffers`.
+        let mut buffers = storage.each_mut().map(|buffer| &mut buffer[..]);
+        let (mut done, mut wrong) = (0, false);
         while done < BATCH {
             let start = Instant::now();
-            let result = recv_batch(receiver.as_fd(), &mut buffers[done..], &mut received[done..]);
+            let result = recv_batch(receiver.as_fd(), &mut buffers[done..], |bytes, received| {
+                wrong |= bytes.len() != SIZE || received.truncated;
+            });
             receiving += start.elapsed();
             match result {
-                Ok(count) => {
-                    if received[done..done + count]
-                        .iter()
-                        .any(|datagram| datagram.len != SIZE || datagram.truncated)
-                    {
-                        return Err(io::Error::other("a received datagram does not have the sent length"));
-                    }
-                    done += count;
-                }
+                Ok(count) => done += count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error),
             }
+        }
+        if wrong {
+            return Err(io::Error::other("a received datagram does not have the sent length"));
         }
     }
     let datagrams = u32::try_from(ROUNDS * BATCH).map_err(io::Error::other)?;
