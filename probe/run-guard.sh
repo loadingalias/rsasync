@@ -10,9 +10,10 @@
 # Each cell runs the trees in the order of `GUARD_ORDER`. The server runs on CPUs 0-3, the client
 # (8 workers, the build of the first tree) on CPUs 4-11, and perf on CPUs 14-15. `GUARD_PERF`
 # selects the counters of each window (`stat`, the default), a profile of the user cycles by
-# symbol (`record`), or by symbol and line, from builds with line tables (`lines`). In those two
-# modes, the count follows the profile in each window, so a window is 20 s (`GUARD_WINDOW`), and
-# else 10 s.
+# symbol (`record`), or by symbol and line, from builds with line tables (`lines`). `calls` builds
+# each tree with frame pointers and gives the cost of each symbol with its callees, down to 0.1%.
+# In those modes, the count follows the profile in each window, so a window is 20 s
+# (`GUARD_WINDOW`), and else 10 s.
 # `GUARD_EVENTS` replaces the counters, for example with the stalls of the front end and the back
 # end. On the c8g.4xlarge guest, perf multiplexed each event of the core already with 4 of them
 # (2026-11-30). `GUARD_SAMPLE` replaces the event of the profile, for example `l1i_cache_refill:u`
@@ -149,6 +150,7 @@ for tree in $trees; do
     first="${first:-$name}"
     flags=""
     [ "$layout" = aligned ] && flags="-C llvm-args=-align-all-functions=6"
+    [ "$perf" = calls ] && flags="$flags -C force-frame-pointers=yes"
     # Line tables change no code, so the windows of `lines` count the same binaries.
     debug=""
     [ "$perf" = lines ] && debug="CARGO_PROFILE_RELEASE_DEBUG=line-tables-only"
@@ -200,8 +202,11 @@ for tree in $trees; do
     # The relink keeps the line tables of `lines`, so it rebuilds only the probe crate.
     debug=""
     [ "$perf" = lines ] && debug="CARGO_PROFILE_RELEASE_DEBUG=line-tables-only"
+    # The flags of the build, so that the relink rebuilds no dependency.
+    flags=""
+    [ "$perf" = calls ] && flags="-C force-frame-pointers=yes"
     on "cd ~/t-$name && lld=\$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld \
-        && $debug cargo rustc --quiet --release --locked -p probe --bin probe $features -- -C link-arg=-fuse-ld=lld -C link-arg=-B\$lld \
+        && $debug RUSTFLAGS='$flags' cargo rustc --quiet --release --locked -p probe --bin probe $features -- -C link-arg=-fuse-ld=lld -C link-arg=-B\$lld \
             -C link-arg=-Wl,--symbol-ordering-file=\$HOME/t-$name/order.txt -C link-arg=-Wl,--no-warn-symbol-ordering \
         && cp target/release/probe ~/bin/$name && echo $name $commit ordered \$(wc -l < order.txt) symbols \$(sha256sum ~/bin/$name)"
 done | tee -a "$evidence/binaries.txt"
@@ -223,7 +228,9 @@ for cell in $cells; do
             # of a difference.
             sort=symbol
             [ "$perf" = lines ] && sort=symbol,srcline
-            on "sudo taskset -c 14-15 perf record -q -e ${GUARD_SAMPLE:-cycles:u} -F 4999 -o /tmp/$name.data -p \$(cat /tmp/server.pid) -- sleep 8 > /dev/null 2>&1; sudo perf report -q -i /tmp/$name.data --stdio --no-children --sort $sort --percent-limit 0.2 2>/dev/null" > "$evidence/$name.symbols.txt"
+            record="" report="--no-children --percent-limit 0.2"
+            [ "$perf" = calls ] && record="-g" report="--children -g none --percent-limit 0.1"
+            on "sudo taskset -c 14-15 perf record -q $record -e ${GUARD_SAMPLE:-cycles:u} -F 4999 -o /tmp/$name.data -p \$(cat /tmp/server.pid) -- sleep 8 > /dev/null 2>&1; sudo perf report -q -i /tmp/$name.data --stdio $report --sort $sort 2>/dev/null" > "$evidence/$name.symbols.txt"
         fi
         on "sudo taskset -c 14-15 perf stat -x, -e $events -p \$(cat /tmp/server.pid) -- sleep 8 2>&1" > "$evidence/$name.perf.csv"
         wait "$client" || echo "the client of $name failed" | tee -a "$evidence/skipped.txt"
