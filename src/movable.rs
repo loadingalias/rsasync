@@ -1165,7 +1165,7 @@ fn recv_selected<'a>(
     read: &'a mut Direction,
 ) -> Result<Operation<'a, io::Result<Backing>>, Refused<()>> {
     // A receive that the direction kept needs no driver.
-    if !read.resume_selected() {
+    if !read.resume_kept() {
         submit_any((), |driver, ()| read.recv_selected(driver, socket))?;
     }
     Ok(Operation::borrowed(read, driver::received_selected))
@@ -1288,6 +1288,15 @@ impl<'a, T> Operation<'a, T> {
             #[cfg(unix)]
             Place::Single(single) => Some(single.id()),
         }
+    }
+
+    /// Leaves the operation with its direction, with no cancel, for the next poll of a poll form
+    /// ([`Direction::resume_kept`]).
+    fn keep(mut self) {
+        if let Place::Borrowed(direction) = &mut self.place {
+            direction.keep();
+        }
+        self.done = true;
     }
 
     /// Asks the home of the operation to cancel it. The future keeps its interest: it later gives

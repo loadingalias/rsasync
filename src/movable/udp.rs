@@ -5,14 +5,18 @@
 //! [`movable`](super) does. A direction runs one operation at a time: a receive borrows the read
 //! half, and a send the write half. A dropped receive leaves the datagram that it took, with its
 //! metadata and its truncation result, to the next receive. A dropped send runs on, and its result
-//! is lost, as a datagram can be lost: it fails no direction.
+//! is lost, as a datagram can be lost: it fails no direction. [`UdpSocket::poll_recv_from`] and
+//! [`UdpSocket::poll_send_batch`] receive and send with no borrow between two polls.
 
+use core::mem;
 use core::net::SocketAddr;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use std::io;
 
 use super::{Operation, rewrap, submit_any};
 use crate::buffer::Backing;
-use crate::driver::{self, Closed, Datagram, Datagrams, Direction, PlainFd, Refused, UdpOptions};
+use crate::driver::{self, Closed, Datagram, Datagrams, Direction, Ended, Held, PlainFd, Reason, Refused, UdpOptions};
 use crate::udp::Received;
 
 /// A UDP socket that moves with its task.
@@ -105,6 +109,57 @@ impl UdpSocket {
         recv_from(&self.socket, &mut self.read, buffer)
     }
 
+    /// Polls a receive of one datagram, as
+    /// [`local::UdpSocket::poll_recv_from`](crate::local::UdpSocket::poll_recv_from) does, with no
+    /// future: the socket keeps the receive and its waiter between two polls.
+    ///
+    /// The home of the receive is the driver of the worker whose poll started it. A poll on any
+    /// worker takes its result, and the waker of the latest poll wakes when the receive has one.
+    /// [`UdpSocket::recv_from`] ends a receive that waits, and its datagram goes to the next
+    /// receive.
+    ///
+    /// # Errors
+    ///
+    /// As for [`local::UdpSocket::poll_recv_from`](crate::local::UdpSocket::poll_recv_from).
+    pub fn poll_recv_from(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut Option<Backing>,
+    ) -> Poll<Result<driver::ReceivedFrom, Refused<()>>> {
+        let socket = &self.socket;
+        poll_kept(&mut self.read, cx, driver::received_datagram, |read| {
+            let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
+            submit_any(taken, |driver, taken| read.recv_from(driver, socket, taken))
+                .map_err(|refused| rewrap(refused, |taken| *buffer = Some(taken)))
+        })
+    }
+
+    /// Polls a send of the datagrams of `datagrams` in one operation, as
+    /// [`local::UdpSocket::poll_send_batch`](crate::local::UdpSocket::poll_send_batch) does, with
+    /// no future: the socket keeps the send between two polls, as
+    /// [`UdpSocket::poll_recv_from`] keeps its receive.
+    ///
+    /// # Errors
+    ///
+    /// As for [`local::UdpSocket::poll_send_batch`](crate::local::UdpSocket::poll_send_batch).
+    pub fn poll_send_batch(
+        &mut self,
+        cx: &mut Context<'_>,
+        datagrams: &mut Datagrams,
+    ) -> Poll<Result<io::Result<usize>, Refused<()>>> {
+        let socket = &self.socket;
+        let polled = poll_kept(&mut self.write, cx, driver::sent_batch, |write| {
+            submit_any(mem::take(datagrams), |driver, batch| {
+                write.send_batch(driver, socket, batch)
+            })
+            .map_err(|refused| rewrap(refused, |batch| *datagrams = batch))
+        });
+        polled.map_ok(|(sent, batch)| {
+            *datagrams = batch;
+            sent
+        })
+    }
+
     /// Closes the socket: the close cancels each of its operations, a dropped send too, waits
     /// until each one ends, and releases the datagrams that no receive took.
     ///
@@ -186,6 +241,26 @@ impl WriteHalf<'_> {
     ) -> Result<Operation<'_, (io::Result<usize>, Datagrams)>, Refused<Datagrams>> {
         send_batch(self.socket, self.write, datagrams)
     }
+}
+
+/// Polls the operation that `direction` keeps for a poll form, after `start` starts it when the
+/// direction keeps none, and makes its output with `output`. A `Pending` poll leaves the operation
+/// with the direction, with no cancel.
+fn poll_kept<T>(
+    direction: &mut Direction,
+    cx: &mut Context<'_>,
+    output: fn(i32, &mut Held) -> Option<T>,
+    start: impl FnOnce(&mut Direction) -> Result<(), Refused<()>>,
+) -> Poll<Result<T, Refused<()>>> {
+    if !direction.resume_kept() {
+        start(direction)?;
+    }
+    let mut operation = Operation::borrowed(direction, output);
+    let polled = Pin::new(&mut operation).poll(cx);
+    if polled.is_pending() {
+        operation.keep();
+    }
+    polled.map_err(|Ended| Refused::new(Reason::Resource, ()))
 }
 
 /// Starts a receive of one datagram into `buffer` on `socket` in its direction `read`.

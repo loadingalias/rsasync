@@ -1136,6 +1136,47 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     assert_eq!(rest, b"pong");
 }
 
+/// The gap of rsnetwork N319, on a movable task: as
+/// `a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls`, and the receive that
+/// waits ends after the task moved to the other worker.
+fn a_movable_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend: Backend) {
+    let runtime = runtime(backend);
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let mut socket = UdpSocket::bind(loopback(), UdpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let own = socket.local_addr();
+            let home = thread::current().id();
+            let mut spare = Some(buffer(64));
+            let polled = poll_fn(|cx| Poll::Ready(socket.poll_recv_from(cx, &mut spare))).await;
+            assert!(
+                polled.is_pending() && spare.is_none(),
+                "the receive waits with the buffer"
+            );
+            drop(leave().await);
+            assert_ne!(thread::current().id(), home, "the task moved");
+            let mut batch = Datagrams::with_capacity(2);
+            for bytes in [b"one", b"two"] {
+                batch.push(Datagram::new(Lease::from(bytes.to_vec()), own));
+            }
+            let sent = poll_fn(|cx| socket.poll_send_batch(cx, &mut batch)).await.unwrap();
+            assert_eq!((sent.unwrap(), batch.len()), (2, 2));
+            for expected in [&b"one"[..], b"two"] {
+                let (received, bytes) = poll_fn(|cx| socket.poll_recv_from(cx, &mut spare)).await.unwrap();
+                assert_eq!((received.unwrap().source, bytes.bytes()), (own, expected));
+                spare = Some(buffer(64));
+            }
+            socket.close().unwrap().await.unwrap();
+        })
+        .unwrap();
+    assert!(matches!(task.join_blocking(), Outcome::Completed(())));
+}
+
 /// R412: each call of a movable UDP socket runs while its task moves, with the outcome of the local
 /// type. The receive starts at one worker and ends on the other one, with the source of the
 /// datagram, while the peer of the standard library sends only after the task moved. A send, a
@@ -1826,6 +1867,7 @@ backends! {
     a_close_on_another_worker_ends_the_receive_at_its_home_and_closes_the_socket,
     a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_future,
     a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive,
+    a_movable_udp_socket_keeps_its_polled_receive_and_send_between_polls,
     the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_order,
     a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction,
     a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread,

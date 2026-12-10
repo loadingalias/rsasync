@@ -941,6 +941,11 @@ pub(crate) fn sent_batch(result: i32, held: &mut Held) -> Option<(io::Result<usi
     Some((sent, datagrams))
 }
 
+/// The output of a receive of one datagram into a buffer of the caller: the datagram's facts, and
+/// the buffer.
+#[cfg(feature = "local")]
+pub(crate) type ReceivedFrom = (io::Result<Received>, Backing);
+
 /// The output of a receive of one datagram: its facts, and the buffer with its bytes.
 pub(crate) fn received_datagram(result: i32, held: &mut Held) -> Option<(io::Result<Received>, Backing)> {
     let Payload::Receive { received: facts, .. } = held.payload else {

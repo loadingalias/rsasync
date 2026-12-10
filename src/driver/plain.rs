@@ -850,10 +850,11 @@ impl Direction {
         self.begin(driver, fd, (Kind::Shutdown, 1), (), |()| Held::default())
     }
 
-    /// Takes over the selected receive whose future dropped with no cancel, at its own home, with
-    /// no submission and no driver: the next future of the direction, or the next poll of its poll
-    /// form, is its consumer. Gives `false` when the direction keeps no such receive.
-    pub(crate) fn resume_selected(&mut self) -> bool {
+    /// Takes over the operation that the direction keeps: a selected receive whose future dropped
+    /// with no cancel, or the operation of a poll form ([`Direction::keep`]), at its own home, with
+    /// no submission and no driver. The caller is its consumer. Gives `false` when the direction
+    /// keeps no such operation.
+    pub(crate) fn resume_kept(&mut self) -> bool {
         self.tail
             .as_mut()
             .is_some_and(|tail| mem::replace(&mut tail.kept, false))
@@ -861,7 +862,7 @@ impl Direction {
 
     /// Starts a receive on `socket` into a buffer that the kernel selects from the provided
     /// buffers of `driver`, its home. Refuses with [`Reason::Buffers`] when that driver has none.
-    /// The caller first asks [`Direction::resume_selected`].
+    /// The caller first asks [`Direction::resume_kept`].
     pub(crate) fn recv_selected(&mut self, driver: &mut Driver, fd: &PlainFd) -> Result<(), Refused<()>> {
         if driver.selected.is_none() {
             return Err(Refused {
@@ -1078,6 +1079,13 @@ impl Direction {
             } else {
                 tail.completion.cancel();
             }
+        }
+    }
+
+    /// Keeps the operation of the direction, with no cancel, for the next poll of a poll form.
+    pub(crate) fn keep(&mut self) {
+        if let Some(tail) = &mut self.tail {
+            tail.kept = true;
         }
     }
 

@@ -158,7 +158,7 @@ pub(crate) use process::spawned_child;
 #[cfg(feature = "local")]
 pub(crate) use tcp::{accepted, bound as tcp_bound, connected};
 #[cfg(feature = "local")]
-pub(crate) use udp::bound as udp_bound;
+pub(crate) use udp::{ReceivedFrom, bound as udp_bound};
 #[cfg(feature = "local")]
 pub(crate) use {
     file::{directory_opened, file_opened},

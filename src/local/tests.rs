@@ -610,6 +610,46 @@ fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backe
     }
 }
 
+/// The gap of rsnetwork N319: a task that owns a UDP socket across its polls, as a QUIC driver
+/// does, keeps a receive and a batch send in flight on it and borrows it only in each poll. The
+/// socket keeps the receive while the send runs, each datagram of the batch reaches a receive, and
+/// the batch comes back for the next send. A poll form that ends its receive at `Pending` has no
+/// buffer for its next poll and refuses.
+fn a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            let mut socket = UdpSocket::bind(loopback(), UdpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let own = socket.local_addr();
+            let mut spare = Some(buffer());
+            let polled = poll_fn(|cx| Poll::Ready(socket.poll_recv_from(cx, &mut spare))).await;
+            assert!(
+                polled.is_pending() && spare.is_none(),
+                "the receive waits with the buffer"
+            );
+            let mut batch = crate::driver::Datagrams::with_capacity(2);
+            for bytes in [b"one", b"two"] {
+                batch.push(Datagram::new(Lease::from(bytes.to_vec()), own));
+            }
+            let sent = poll_fn(|cx| socket.poll_send_batch(cx, &mut batch)).await.unwrap();
+            assert_eq!((sent.unwrap(), batch.len()), (2, 2));
+            for expected in [&b"one"[..], b"two"] {
+                let (received, bytes) = poll_fn(|cx| socket.poll_recv_from(cx, &mut spare)).await.unwrap();
+                assert_eq!((received.unwrap().source, bytes.bytes()), (own, expected));
+                spare = Some(buffer());
+            }
+            socket.close().unwrap().await.unwrap();
+        })
+        .unwrap();
+}
+
 /// The local UDP socket sends and receives whole datagrams with their source, also both at one
 /// time on its halves, and closes.
 fn datagrams_cross_local_udp_sockets_and_their_halves(backend: Backend) {
@@ -1575,6 +1615,7 @@ backends! {
     a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte,
     a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive,
     datagrams_cross_local_udp_sockets_and_their_halves,
+    a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls,
     a_local_send_of_each_byte_sends_each_byte_also_after_its_drop,
     a_dropped_partial_local_send_fails_the_write_direction_with_its_count,
     a_stream_after_its_block_on_refuses_and_gives_its_buffer_back,

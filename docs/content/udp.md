@@ -148,6 +148,49 @@ what you gave. A drop closes it with no free operation slot, as the [drop of a T
 stream](tcp.md#use-tcp-from-a-task) does. A batch receive and a receive into a buffer that the
 kernel selects are not local calls yet: they need a pool on each worker.
 
+### Keep a receive and a send in flight with no future
+
+A task that owns its socket across its polls, such as a QUIC driver, cannot hold a future that
+borrows the socket. Use the poll forms. The socket keeps each operation and its waker between two
+polls:
+
+- `socket.poll_recv_from(cx, &mut spare)` starts a receive with the buffer of `spare:
+  Option<Backing>`, and takes it. `Ready` gives `(io::Result<Received>, Backing)`, and the next
+  poll starts a new receive. An empty `spare` at the start refuses with `Reason::Buffers`.
+- `socket.poll_send_batch(cx, &mut batch)` starts a send of `batch: Datagrams`. `Ready` gives the
+  number of datagrams that went, and puts the batch back in `batch`, so the next batch allocates
+  nothing.
+
+A refusal leaves the buffer or the batch where it was. `recv_from` and `split` end a receive
+that waits, and its datagram goes to the next receive. `send_to`, `send_batch`, and `split` end a
+send that waits, which runs on.
+
+<!-- The same text as the doctest of `rsasync::local::UdpSocket::poll_recv_from`. Edit both. -->
+```rust
+use core::future::poll_fn;
+
+use rsasync::buffer::{Backing, Buffer as _, Lease};
+use rsasync::driver::{Datagram, Datagrams, UdpOptions};
+use rsasync::local::UdpSocket;
+use rsasync::runtime::Runtime;
+
+let runtime = Runtime::builder().build()?;
+runtime.block_on(async {
+    let mut socket = UdpSocket::bind("127.0.0.1:0".parse()?, UdpOptions::default())?.await??;
+    let own = socket.local_addr();
+    let mut spare = Some(Backing::from(Vec::with_capacity(1500)));
+    let mut batch = Datagrams::with_capacity(8);
+    batch.push(Datagram::new(Lease::from(b"ping".to_vec()), own));
+
+    // Each poll borrows the socket only for its call.
+    let sent = poll_fn(|cx| socket.poll_send_batch(cx, &mut batch)).await?;
+    assert_eq!((sent?, batch.len()), (1, 1));
+    let (received, buffer) = poll_fn(|cx| socket.poll_recv_from(cx, &mut spare)).await?;
+    assert_eq!((received?.source, buffer.bytes()), (own, &b"ping"[..]));
+    Ok::<(), Box<dyn std::error::Error>>(())
+})??;
+```
+
 For one socket on each worker, see [Bind one socket on each worker](runtime.md#bind-one-socket-on-each-worker).
 
 ## Use UDP from a movable task
@@ -156,7 +199,9 @@ A movable task uses `rsasync::movable::UdpSocket`. The type is `Send`, so a sock
 task to each worker that polls it. `UdpSocket::bind(address, options)`, `local_addr()`,
 `send_to`, `send_batch`, `recv_from`, and `close` have the meaning and the output of the local
 calls. `socket.split()` gives a `rsasync::movable::udp::ReadHalf` and a `WriteHalf`, so a receive
-and a send run at one time.
+and a send run at one time. `poll_recv_from` and `poll_send_batch` are the [poll forms of the local
+socket](#keep-a-receive-and-a-send-in-flight-with-no-future). A poll on any worker takes the
+result of the operation that a poll on another worker started.
 
 The socket owns its descriptor and takes no resource slot of a driver. Its memory is charged to the
 budget of the runtime, and with no room in the budget, the bind gives `OutOfMemory`. Each operation
