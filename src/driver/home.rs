@@ -403,7 +403,7 @@ impl Driver {
     }
 
     /// Submits the pushed entries at once, such as the wake messages of a turn.
-    pub(crate) fn submit_now(&mut self) -> io::Result<()> {
+    pub(crate) fn submit_now(&mut self) -> std::io::Result<()> {
         self.queue.submit(0).map(drop)
     }
 
