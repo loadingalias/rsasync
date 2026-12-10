@@ -296,8 +296,6 @@ impl Park for Drive<'_> {
             Next::Wait => driver.turn_before_wait(),
         };
         let more = turn.map_err(Failure::Driver)?.more();
-        // The wakes that the turn posted go with the next submit, the first operation of a task.
-        flush(local, driver);
         // A completion of the turn woke its task into the local queue, so the owner turns again.
         Ok(more || local.has_ready())
     }

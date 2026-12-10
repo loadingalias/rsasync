@@ -510,16 +510,11 @@ impl Shared {
         }
     }
 
-    /// Ends the park of the worker of `lane`, which a claim marked. In a turn, the wake writes the
-    /// wake descriptor at once: a wake in the outbox of this worker would wait for its next drive,
-    /// after a long poll or a local task that blocks, and the claim took the mark that another wake
-    /// would find. Outside a turn, as in a harvest, the next drive sends it as a message with its
-    /// own submit, so the wake makes no system call.
+    /// Ends the park of the worker of `lane`, which a claim marked, at once: a wake in the outbox of
+    /// this worker would wait for its next drive, after a long poll or a local task that blocks,
+    /// and the claim took the mark that another wake would find.
     fn wake_lane(&self, lane: u32) {
-        let now = TURNING.with(Cell::get);
-        let _ = self.lanes[lane as usize]
-            .owner
-            .with(|home| if now { home.wake_root_now() } else { home.wake_root() });
+        let _ = self.lanes[lane as usize].owner.with(|home| home.wake_root_now());
     }
 
     /// Takes the mark of one parked worker, from the next lane in turn. The park word of the worker
