@@ -238,6 +238,8 @@ pub(crate) struct Poller {
     events: Vec<Event>,
     /// The last wait filled the event array, so events can remain.
     full: bool,
+    /// A wait saw the wake since the last [`Poller::take_woken`].
+    woken: bool,
     /// The retry of the stream sends that macOS refused for its memory.
     #[cfg(target_os = "macos")]
     retry: Retry,
@@ -290,6 +292,7 @@ impl Poller {
             waker: None,
             events: filled(EVENTS, Event::default).map_err(out_of_memory)?,
             full: false,
+            woken: false,
             #[cfg(target_os = "macos")]
             retry: Retry {
                 armed: false,
@@ -393,7 +396,13 @@ impl Poller {
     fn enter(&mut self, wait: u32, mut left: impl FnMut() -> Option<core::time::Duration>) -> io::Result<u32> {
         let taken = self.take();
         self.poll_jobs();
-        let mut woke = self.poll(Some(core::time::Duration::ZERO))?;
+        // A submit that waits polls once with the time of its wait, which ends at once on an event
+        // that is ready, and needs no poll before it.
+        let mut woke = if wait > 0 && self.completions.len() < wait as usize {
+            false
+        } else {
+            self.poll(Some(core::time::Duration::ZERO))?
+        };
         while wait > 0 && !woke && self.completions.len() < wait as usize {
             let timeout = left();
             if timeout.is_some_and(|left| left.is_zero()) {
@@ -403,6 +412,12 @@ impl Poller {
             self.poll_jobs();
         }
         Ok(taken)
+    }
+
+    /// Whether a wait saw the wake since the last call. Only then does the wake descriptor need
+    /// its clear: a wake after the wait keeps the descriptor readable, so the next wait sees it.
+    pub(crate) fn take_woken(&mut self) -> bool {
+        core::mem::take(&mut self.woken)
     }
 
     /// Takes each chain of the submission queue that has room in flight, and starts it.
@@ -673,6 +688,7 @@ impl Poller {
                 woke |= self.happened(data, events);
             }
         }
+        self.woken |= woke;
         Ok(woke)
     }
 

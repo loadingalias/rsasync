@@ -2506,6 +2506,7 @@ impl Driver {
         // the descriptor already, so this turn reports it, or a later wake comes.
         #[cfg(target_os = "linux")]
         if self.watched.get()
+            && self.queue.take_woken()
             && self.shared.clear()
             && self.rearm_wake.get()
             && let Some(ring) = self.queue.ring()
@@ -2516,7 +2517,9 @@ impl Driver {
             rearm(ring, &self.shared.wake)?;
         }
         #[cfg(target_os = "macos")]
-        self.shared.clear();
+        if self.queue.take_woken() {
+            self.shared.clear();
+        }
         // After the clear: a signal that came before it counted its delivery first, so this look
         // sees it, and a later one wakes the descriptor again. This is an R220 correction: a look
         // before the clear lost the wake of a signal between the two.
@@ -2608,13 +2611,15 @@ impl Driver {
     /// turn: the poller watches it, and so does the ring after its first use by a host. A wake
     /// that stays there ends each later wait at once.
     #[cfg(unix)]
-    fn clear_watched(&self) {
+    fn clear_watched(&mut self) {
         #[cfg(target_os = "linux")]
-        if self.watched.get() {
+        if self.watched.get() && self.queue.take_woken() {
             self.shared.clear();
         }
         #[cfg(target_os = "macos")]
-        self.shared.clear();
+        if self.queue.take_woken() {
+            self.shared.clear();
+        }
     }
 
     /// The wait of [`wait`](Self::wait), with no limit or until `until`. On IOCP, a request or a

@@ -277,6 +277,16 @@ impl Queue {
         }
     }
 
+    /// Whether the wake descriptor needs its clear: a poller only after it saw the wake.
+    #[cfg(unix)]
+    pub(crate) fn take_woken(&mut self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Ring(_) => true,
+            Self::Poller(poller) => poller.take_woken(),
+        }
+    }
+
     /// The ring, for the parts of the driver and the tests that only io_uring has.
     #[cfg(target_os = "linux")]
     pub(crate) fn ring(&mut self) -> Option<&mut Ring> {
