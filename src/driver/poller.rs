@@ -1298,9 +1298,6 @@ fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i32> {
             ring::IORING_OP_SHUTDOWN => status(sys::shutdown(fd, sqe.len.cast_signed())),
             ring::IORING_OP_BIND => status(rssocket::sys::bind(fd, memory, size)),
             ring::IORING_OP_LISTEN => status(rssocket::sys::listen(fd, sqe.len.cast_signed())),
-            // A cross-ring message has no ring here, as for a descriptor that is not a ring.
-            #[cfg(target_os = "linux")]
-            ring::IORING_OP_MSG_RING => Err(sys::EBADFD),
             _ => Err(sys::EINVAL),
         }
     }

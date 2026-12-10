@@ -374,10 +374,13 @@ impl Driver {
     /// Sends a wake message from this ring to `home`: the next submit sends it, and its completion
     /// at `home` ends a wait there. The driver keeps `home` until the completion of the message at
     /// this ring, and a failed message writes the wake descriptor of `home` instead. Gives
-    /// `home` back when no entry or no room in the queue is free.
+    /// `home` back when the driver has no ring, or when no entry or no room in the queue is free.
     #[cfg(unix)]
     #[expect(unsafe_code, reason = "a message names no memory")]
     pub(crate) fn message(&mut self, home: Arc<Home>) -> Result<(), Arc<Home>> {
+        if !self.queue.is_ring() {
+            return Err(home);
+        }
         let Some(index) = self.wakes.sent.iter().position(Option::is_none) else {
             return Err(home);
         };
@@ -397,6 +400,11 @@ impl Driver {
     #[expect(clippy::unused_self, reason = "the same call as on Unix, where the backend decides")]
     pub(crate) fn message(&mut self, home: Arc<Home>) -> Result<(), Arc<Home>> {
         Err(home)
+    }
+
+    /// Submits the pushed entries at once, such as the wake messages of a turn.
+    pub(crate) fn submit_now(&mut self) -> io::Result<()> {
+        self.queue.submit(0).map(drop)
     }
 
     /// Writes the wake descriptor of the home of each message whose completion this driver

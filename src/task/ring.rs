@@ -11,8 +11,8 @@
 //!   of the home. The wait polls it in the ring.
 //!
 //! The outbox has a fixed room, and so does the table of messages of the driver. A home that gets
-//! no room gets a write of its wake descriptor, so no wake waits for room. On epoll, a message
-//! fails with `EBADFD`, and the driver writes the wake descriptor of its home instead.
+//! no room gets a write of its wake descriptor, so no wake waits for room. A driver with no ring,
+//! such as epoll, sends no message: it writes the wake descriptor of the home at once.
 //!
 //! The driver is in the owner, so a task reaches it with `with_driver`. A worker has its driver
 //! from its start. The owner of `block_on` makes its driver at the first operation that needs a
@@ -296,6 +296,11 @@ impl Park for Drive<'_> {
             Next::Wait => driver.turn_before_wait(),
         };
         let more = turn.map_err(Failure::Driver)?.more();
+        // The wakes that the turn posted go at once, before the tasks of the turn run, so another
+        // worker can take a part of them.
+        if !local.outbox.borrow().is_empty() && send_outbox(local, driver) {
+            driver.submit_now().map_err(Failure::Driver)?;
+        }
         // A completion of the turn woke its task into the local queue, so the owner turns again.
         Ok(more || local.has_ready())
     }
@@ -384,18 +389,21 @@ impl Local {
 #[inline(always)]
 fn flush(local: &Local, driver: &mut Driver) {
     if !local.outbox.borrow().is_empty() {
-        send_outbox(local, driver);
+        let _pushed = send_outbox(local, driver);
     }
 }
 
-/// The work of [`flush`] for an outbox with a home.
+/// The work of [`flush`] for an outbox with a home. Gives `true` when it pushed a message.
 #[inline(never)]
-fn send_outbox(local: &Local, driver: &mut Driver) {
+fn send_outbox(local: &Local, driver: &mut Driver) -> bool {
+    let mut pushed = false;
     for home in local.outbox.borrow_mut().drain(..) {
-        if let Err(home) = driver.message(home) {
-            home.interrupt();
+        match driver.message(home) {
+            Ok(()) => pushed = true,
+            Err(home) => home.interrupt(),
         }
     }
+    pushed
 }
 
 /// Puts `home` in the outbox of the owner of this thread. Gives `false` if the owner has no driver
