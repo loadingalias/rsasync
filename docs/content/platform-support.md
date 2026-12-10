@@ -363,6 +363,10 @@ of the workspace, and the doctests passed. The tests include:
   operation took, on each backend.
 - The `movable_only` and `mixed_mode` examples, with their documented output.
 
+On 2026-12-10, revision `28c50ed`, which puts a movable socket on the port of its first worker,
+passed the same tests (493) and the doctests on an AWS EC2 c8i.4xlarge with the same OS build (run
+`20261210T044127Z-96372`).
+
 The ARM64 host did not start on 2026-12-09, so the runtime has no ARM64 run evidence.
 
 ## WebAssembly

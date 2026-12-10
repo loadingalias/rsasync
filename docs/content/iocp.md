@@ -258,6 +258,12 @@ starts it, which is its home:
   Windows Server 2025 it also adds latency, up to about 2 ms at p99 with 10,000 connections.
 - No packet of an operation reaches the port of another worker, so a worker that ends leaves no
   operation of another worker without its terminal event.
+
+In a loopback echo on an AWS EC2 c8i.4xlarge with Windows Server 2025, at 1,000 connections and
+100,000 requests each second on 4 workers, local tasks with movable streams used 20.5 µs of CPU
+for each request, as local streams did, with a p99 of 75 µs against 73 µs. An event for each
+operation had cost 24.0 µs and a p99 of 99 µs. The same echo from movable tasks used 28.8 µs, with
+a p99 of 102 µs: the work of the pool, as on Linux.
 - A cancel, a drop, or a close sends its request to the home, which calls `CancelIoEx` there.
 - When a worker holds its thread in a long poll, another worker takes the packets of its port, as
   on the other backends ([A task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker)).
