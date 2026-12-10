@@ -266,10 +266,12 @@ The targets are `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`.
 The driver runs TCP, UDP, files, and IPC streams on an I/O completion port.
 [Datagram I/O](datagram-io.md#windows) and [I/O completion ports](iocp.md).
 
-The [runtime](runtime.md) runs on Windows x86_64: local workers, `block_on`, movable tasks, and the
-TCP, UDP, file, and IPC stream types of `rsasync::local` ([Local workers](iocp.md#local-workers)).
-Windows has no movable I/O types yet, and it has no reuse-port groups. The lints of the runtime pass
-for ARM64 Windows, but no ARM64 host ran it.
+The [runtime](runtime.md) runs on Windows x86_64: local workers, `block_on`, and the TCP, UDP,
+file, and IPC stream types of `rsasync::local` ([Local workers](iocp.md#local-workers)). Movable
+workers run movable tasks with the TCP and UDP types of `rsasync::movable`, on IOCP and IoRing
+([Movable workers](iocp.md#movable-workers)). Windows has no other movable type and no reuse-port
+groups. The lints of the runtime pass for ARM64 Windows, but no ARM64 host ran it.
+
 
 On NTFS, the IoRing backend reads, writes, and syncs files on a version 3 ring.
 The route for each other file operation depends on the call.
@@ -348,6 +350,18 @@ need an administrator or a second OS user. The tests include:
 - The native clocks: each one stayed monotonic across four threads, with a resolution of 100 ns.
 - A receive that waits when the cancel of a running send aborts its connection: it ends with
   `WSAECONNABORTED` (10053), never with the end of the stream.
+
+On 2026-12-09, the movable types passed on the same instance type and OS build, at the code of
+revision `f4abeb8` (run `20261210T005841Z-95588`). `cargo xtask test --no-fail-fast` ran 492 tests
+of the workspace, and the doctests passed. The tests include:
+
+- The 22 cases of `rsasync::movable` on `Backend::Iocp` and the same 22 on `Backend::IoRing`. In
+  one, another worker takes a task during its receive, and the task gets the bytes there. In
+  another, a receive ends within 20 ms after its bytes come, while its home holds its thread for
+  100 ms.
+- A close of a local and of a movable stream that releases the bytes and the connection that no
+  operation took, on each backend.
+- The `movable_only` and `mixed_mode` examples, with their documented output.
 
 The ARM64 host did not start on 2026-12-09, so the runtime has no ARM64 run evidence.
 
