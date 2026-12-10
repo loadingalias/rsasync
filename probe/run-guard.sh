@@ -32,10 +32,14 @@
 # `GUARD_ECHO=movable` serves the echo from movable workers: the workers of each cell are movable
 # workers, and no local worker runs. With it, a cell `<connections>:<rate>:<workers>:<micros>:<every>`
 # holds the worker of each echo task for `micros` before every `every`-th response (R425), so one
-# session can run a cell with stalls and a cell without them (R519).
+# session can run a cell with stalls and a cell without them (R519). A tree named `movable` serves
+# the movable echo in each session, so two trees of one commit, `base` and `movable`, compare the
+# movable echo with the local echo (R538).
+#
+# `GUARD_TARGET` selects another target of 16 vCPUs, for example `aws-linux-x64-ubuntu2604`.
 set -euo pipefail
 
-target=aws-linux-arm64-ubuntu2604
+target="${GUARD_TARGET:-aws-linux-arm64-ubuntu2604}"
 evidence="${GUARD_EVIDENCE:?the evidence directory}"
 # Each tree is a name and a commit; each is built from `git archive`.
 trees="${GUARD_TREES:?the trees, as name:commit}"
@@ -174,7 +178,7 @@ echo "built after $(( $(date +%s) - started )) s"
 
 serve() { # binary, workers, stall
     local workers="--workers $2 --receives multi"
-    [ "${GUARD_ECHO:-local}" = movable ] && workers="--workers 0 --movable $2 --echo movable${3:+ --stall $3}"
+    { [ "${GUARD_ECHO:-local}" = movable ] || [ "$1" = movable ]; } && workers="--workers 0 --movable $2 --echo movable${3:+ --stall $3}"
     local command="server $workers --port 7000 --completions 64"
     [ "$1" = tokio ] && command="$2 7000 ${3:-0:0}" && command="${command%:*} ${command##*:}"
     on "ulimit -n 65536; nohup taskset -c $server_cpus ~/bin/$1 $command > /tmp/server.log 2>&1 & echo \$! > /tmp/server.pid
@@ -205,7 +209,7 @@ for tree in $trees; do
     # The flags of the build, so that the relink rebuilds no dependency.
     flags=""
     [ "$perf" = calls ] && flags="-C force-frame-pointers=yes"
-    on "cd ~/t-$name && lld=\$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld \
+    on "cd ~/t-$name && lld=\$(rustc --print sysroot)/lib/rustlib/\$(rustc -vV | sed -n 's/^host: //p')/bin/gcc-ld \
         && $debug RUSTFLAGS='$flags' cargo rustc --quiet --release --locked -p probe --bin probe $features -- -C link-arg=-fuse-ld=lld -C link-arg=-B\$lld \
             -C link-arg=-Wl,--symbol-ordering-file=\$HOME/t-$name/order.txt -C link-arg=-Wl,--no-warn-symbol-ordering \
         && cp target/release/probe ~/bin/$name && echo $name $commit ordered \$(wc -l < order.txt) symbols \$(sha256sum ~/bin/$name)"

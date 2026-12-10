@@ -9,14 +9,17 @@
 # each: `base` serves from local workers, and `movable` from movable workers, so the ratios of
 # `probe/compare-guard.py` are those of the movable echo to the local echo. The server runs on
 # CPUs 0-3 and the client (8 workers) on CPUs 4-11, each by the affinity of its process, because
-# the runtime binds no thread on Windows. 8 s into the window of the client, and for 8 s, the
-# script counts the cycles (`QueryProcessCycleTime`) and the CPU time (user and kernel) of the
-# server. It writes the files of `probe/compare-guard.py` to `target\windows-bench`, and then
+# the runtime binds no thread on Windows. 1 s into the window of the client, after its connects
+# (3 s) and its warm-up (`-Warmup`), and for 8 s, the script counts the cycles
+# (`QueryProcessCycleTime`) and the CPU time (user and kernel) of the server. A window starts when
+# the connections of the earlier windows left too few free ports: each one holds its port in
+# `TIME_WAIT`, and the dynamic range has 55,536 ports. It writes the files of `probe/compare-guard.py` to `target\windows-bench`, and then
 # prints each of them after a line `=== <file>`, because an ephemeral host keeps no file.
 param(
     [string]$Cells = '1000:100000:4 10000:100000:4',
     [string]$Order = 'base movable movable base base movable movable base',
-    [int]$Window = 20
+    [int]$Window = 20,
+    [int]$Warmup = 10
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
@@ -36,6 +39,8 @@ New-Item -ItemType Directory -Path $evidence | Out-Null
 cmd /c ver
 (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
 "logical processors: $([Environment]::ProcessorCount)"
+netsh int ipv4 set dynamicport tcp start=10000 num=55536 | Out-Null
+netsh int ipv4 show dynamicport tcp
 
 # The cycles and the CPU time of `process`.
 function Measure-Server($process) {
@@ -54,6 +59,11 @@ foreach ($cell in $Cells.Split(' ')) {
         $index++
         $name = "c$connections-r$rate-w$index-$echo"
         "== $name"
+        for ($i = 0; $i -lt 60; $i++) {
+            $waiting = @(Get-NetTCPConnection -State TimeWait -ErrorAction SilentlyContinue).Count
+            if ($waiting + [int]$connections -le 45000) { break }
+            Start-Sleep -Seconds 5
+        }
         $serve = if ($echo -eq 'base') { "server --workers $workers" } else { "server --workers 0 --movable $workers --echo movable" }
         $log = "$evidence\$name.server.log"
         $server = Start-Process -FilePath $probe -ArgumentList "$serve --port 7000 --completions 64" -PassThru -NoNewWindow `
@@ -64,11 +74,12 @@ foreach ($cell in $Cells.Split(' ')) {
         }
         if (-not (Select-String -Path $log -Pattern 'listening' -Quiet)) { throw "the server of $name did not listen" }
         $client = Start-Process -FilePath $probe -PassThru -NoNewWindow `
-            -ArgumentList "client --target 127.0.0.1:7000 --connections $connections --rate $rate --workers 8 --warmup 4 --window $Window --seed 1" `
+            -ArgumentList "client --target 127.0.0.1:7000 --connections $connections --rate $rate --workers 8 --warmup $Warmup --window $Window --seed 1" `
             -RedirectStandardOutput "$evidence\$name.client.json" -RedirectStandardError "$evidence\$name.client.err"
+        # The handle stays open, so the exit code of the client stays readable after its exit.
+        $null = $client.Handle
         $client.ProcessorAffinity = [IntPtr]0xFF0
-        # The connects take the first 3 s, and the warm-up the next 4 s.
-        Start-Sleep -Seconds 8
+        Start-Sleep -Seconds (3 + $Warmup + 1)
         $before = Measure-Server $server
         $clock = [Diagnostics.Stopwatch]::StartNew()
         Start-Sleep -Seconds 8
