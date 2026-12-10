@@ -2532,11 +2532,15 @@ impl Driver {
         #[cfg(unix)]
         signal::wake(&mut self.signals);
         // The jobs of the driver are polled after the clear too, for the same reason: a job that
-        // ended before it is taken now. The end of a job can end the wait of a close.
+        // ended before it is taken now. The end of a job can end the wait of a close. So are the
+        // operations that wait for an earlier one at another home: its end wakes this driver, and
+        // a wake between the `follow` above and the clear would be lost.
         #[cfg(unix)]
         {
             self.poll_jobs();
             self.attend();
+            #[cfg(feature = "movable")]
+            self.follow();
         }
         // At `Enter::AtWait`, the pushed entries and the deferred work of the kernel wait for the
         // entry of the wait, which comes next.
