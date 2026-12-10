@@ -19,7 +19,9 @@
 //! local workers, so a client measures what the bursts cost it.
 //!
 //! `--echo movable` serves the echo from the movable workers instead: one movable listener, and one
-//! movable task for each connection, with a buffer pool of its own. `--stall MICROS:EVERY` holds
+//! movable task for each connection, with a buffer pool of its own. `--echo plain` serves it from
+//! local tasks on the local workers with the stream type of a movable task, which joins no driver:
+//! the path of a movable operation with no pool (R538). `--stall MICROS:EVERY` holds
 //! the worker of an echo task for `MICROS` microseconds before every `EVERY`-th response of the
 //! task, with no yield, so the other tasks that wait for that worker show what the hold costs them.
 
@@ -84,6 +86,8 @@ enum Bursts {
 enum Echo {
     Local,
     Movable,
+    /// Local tasks with movable streams.
+    Plain,
 }
 
 /// A hold of the worker of a movable echo task, with no yield, before every `every`-th response.
@@ -112,7 +116,7 @@ impl Plan {
     /// The plan of `--workers`, `--port`, and `--completions`, of `--files plain|registered` and
     /// `--receives pool|single|multi` (plain and pool when absent), and of `--movable N --bursts
     /// none|cpu|io|both` for a server with movable workers (none when absent), and of
-    /// `--echo local|movable` and `--stall MICROS:EVERY` (local and none when absent).
+    /// `--echo local|movable|plain` and `--stall MICROS:EVERY` (local and none when absent).
     pub(crate) fn parse(arguments: &[String]) -> Result<Self, String> {
         let given = |name: &str| arguments.iter().any(|argument| argument == name);
         let files = if given("--files") {
@@ -157,7 +161,8 @@ impl Plan {
             match value::<String>(arguments, "echo")?.as_str() {
                 "local" => Echo::Local,
                 "movable" => Echo::Movable,
-                other => return Err(format!("--echo: {other:?} is not local or movable")),
+                "plain" => Echo::Plain,
+                other => return Err(format!("--echo: {other:?} is not local, movable, or plain")),
             }
         } else {
             Echo::Local
@@ -270,13 +275,11 @@ fn serve_local(
     plan: &Plan,
     mut output: std::io::StdoutLock<'static>,
 ) -> Result<(), String> {
-    let selected = plan.receive != Receive::Pool;
+    let kind = Serve::of(plan);
     let group = runtime
         .block_on(async move {
             handle
-                .tcp_group(address, options, move |worker, listener| {
-                    serve(worker, listener, selected)
-                })
+                .tcp_group(address, options, move |worker, listener| serve(worker, listener, kind))
                 .await
         })
         .map_err(|error| format!("block_on: {error:?}"))?
@@ -306,7 +309,7 @@ fn serve_local(
 ) -> Result<(), String> {
     let (addressed, listening) = mpsc::channel();
     let given = runtime.handle().map_err(|error| format!("handle: {error:?}"))?;
-    let shape = (plan.workers, plan.receive != Receive::Pool);
+    let shape = (plan.workers, Serve::of(plan));
     let acceptor = handle
         .spawn_on(WorkerId::new(0), move || {
             hand_off(address, options, shape, given, addressed)
@@ -325,14 +328,13 @@ fn serve_local(
 }
 
 /// Accepts each connection of a listener at `address` on this worker, whose address it gives
-/// first, and gives it to the next of `workers` in turn, whose echo task adopts it: with
-/// `selected`, a task that receives into the provided buffers of its worker. A connection that
-/// gets no task closes.
+/// first, and gives it to the next of `workers` in turn, whose echo task adopts it as `kind` gives.
+/// A connection that gets no task closes.
 #[cfg(target_os = "windows")]
 async fn hand_off(
     address: SocketAddr,
     options: TcpOptions,
-    (workers, selected): (u32, bool),
+    (workers, kind): (u32, Serve),
     mut handle: Handle,
     addressed: mpsc::Sender<Result<SocketAddr, String>>,
 ) -> Result<(), String> {
@@ -366,35 +368,41 @@ async fn hand_off(
         };
         let budget = budget.clone();
         // A refused spawn gives the factory back, and its drop closes the connection.
-        drop(handle.spawn_on(WorkerId::new(next % workers), move || adopted(fd, budget, selected)));
+        drop(handle.spawn_on(WorkerId::new(next % workers), move || adopted(fd, budget, kind)));
         next = next.wrapping_add(1);
     }
 }
 
-/// The echo task of the connection `fd` on its worker, with a pool of one buffer from `budget`, or
-/// with `selected` into the provided buffers of its worker. A connection that the worker does not
-/// adopt, or that gets no pool, closes.
+/// The echo task of the connection `fd` on its worker, served as `kind` gives, with a pool of one
+/// buffer from `budget`. A connection that the worker does not adopt, or that gets no pool, closes.
 #[cfg(target_os = "windows")]
-async fn adopted(fd: std::os::windows::io::OwnedSocket, budget: Budget, selected: bool) {
-    let Ok(stream) = TcpStream::adopt(fd) else {
-        return;
-    };
-    if selected {
-        echo_selected(stream).await;
-        return;
-    }
+async fn adopted(fd: std::os::windows::io::OwnedSocket, budget: Budget, kind: Serve) {
     let Ok(layout) = core::alloc::Layout::from_size_align(BUFFER, 64) else {
         return;
     };
-    if let Ok(pool) = LocalPool::new(&budget, NonZeroU32::MIN, layout) {
+    if kind == Serve::Plain {
+        if let (Ok(stream), Ok(pool)) = (
+            movable::TcpStream::adopt(fd),
+            Pool::new(&budget, NonZeroU32::MIN, layout),
+        ) {
+            echo_movable(stream, pool, None, 0).await;
+        }
+        return;
+    }
+    let Ok(stream) = TcpStream::adopt(fd) else {
+        return;
+    };
+    if kind == Serve::Selected {
+        echo_selected(stream).await;
+    } else if let Ok(pool) = LocalPool::new(&budget, NonZeroU32::MIN, layout) {
         echo(stream, Rc::new(RefCell::new(pool))).await;
     }
 }
 
-/// Accepts each connection of `listener`, and spawns its echo task on this worker. With `selected`,
-/// the task receives into the provided buffers of the worker.
+/// Accepts each connection of `listener`, and spawns its echo task on this worker, served as `kind`
+/// gives. A plain echo task takes the connection as a movable stream with a pool of one buffer.
 #[cfg(target_os = "linux")]
-async fn serve(_worker: WorkerId, mut listener: TcpListener, selected: bool) -> Result<(), String> {
+async fn serve(_worker: WorkerId, mut listener: TcpListener, kind: Serve) -> Result<(), String> {
     let budget = Budget::new(NonZeroU64::new(256 << 20).ok_or("budget")?);
     let layout = core::alloc::Layout::from_size_align(BUFFER, 64).map_err(|error| error.to_string())?;
     let slots = NonZeroU32::new(CONNECTIONS).ok_or("slots")?;
@@ -408,10 +416,38 @@ async fn serve(_worker: WorkerId, mut listener: TcpListener, selected: bool) -> 
             .map_err(|error| format!("accept: {error:?}"))?
             .map_err(|error| format!("accept: {error}"))?;
         // A refused spawn gives the future back, and its drop closes the stream.
-        if selected {
-            drop(task::spawn_local(echo_selected(stream)));
-        } else {
-            drop(task::spawn_local(echo(stream, Rc::clone(&pool))));
+        match kind {
+            Serve::Selected => drop(task::spawn_local(echo_selected(stream))),
+            Serve::Pool => drop(task::spawn_local(echo(stream, Rc::clone(&pool)))),
+            Serve::Plain => {
+                let (Ok(fd), Ok(single)) = (stream.into_fd(), Pool::new(&budget, NonZeroU32::MIN, layout)) else {
+                    continue;
+                };
+                if let Ok(stream) = movable::TcpStream::adopt(fd) {
+                    drop(task::spawn_local(echo_movable(stream, single, None, 0)));
+                }
+            }
+        }
+    }
+}
+
+/// How a local task serves its connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Serve {
+    /// A local stream that receives into a buffer of the task.
+    Pool,
+    /// A local stream that receives into the provided buffers of its worker.
+    Selected,
+    /// A movable stream, which receives into a buffer of the task.
+    Plain,
+}
+
+impl Serve {
+    fn of(plan: &Plan) -> Self {
+        match (plan.echo, plan.receive) {
+            (Echo::Plain, _) => Self::Plain,
+            (_, Receive::Pool) => Self::Pool,
+            (_, Receive::Selected(_)) => Self::Selected,
         }
     }
 }

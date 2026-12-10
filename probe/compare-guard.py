@@ -18,7 +18,8 @@ sessions do not mix. With more than one evidence directory, each ratio is the me
 the sessions, and the bootstrap draws the windows of each session from that session.
 
 A Windows session (`probe/run-windows.ps1`) has no user counters: it gives the intervals of the task
-clock, of the cycles of the server process (user and kernel), and of the p99, with no verdict.
+clock, of its user part, of the cycles of the server process (user and kernel), and of the p99,
+with no verdict.
 
 Usage: python3 -I probe/compare-guard.py <evidence directory>...
 """
@@ -66,7 +67,7 @@ judged = False
 for cell, windows in cells.items():
     print(f'== {cell}')
     for session, window, tree, per in windows:
-        other = ' '.join(f'{name}={value:.2f}' for name, value in sorted(per.items()) if any(part in name for part in ('refill', 'mis_pred', 'stall', 'walk', 'cycles')))
+        other = ' '.join(f'{name}={value:.2f}' for name, value in sorted(per.items()) if any(part in name for part in ('refill', 'mis_pred', 'stall', 'walk', 'cycles', 'user-time')))
         work = f"instructions:u={per['instructions:u']:8.1f} " if 'instructions:u' in per else ''
         print(f"s{session} {window:>3} {tree:5} {work}task-clock={per['task-clock'] * 1e3:.2f}us p99={per['p99'] / 1e3:.0f}us {other}")
     trees = {}
@@ -78,7 +79,9 @@ for cell, windows in cells.items():
         base = references['baseA' if name.endswith('A') and 'baseA' in references else 'base']
         sessions = sorted(cand)
         if 'instructions:u' not in cand[sessions[0]][0]:
-            for metric in ('task-clock', 'cycles', 'p99'):
+            for metric in ('task-clock', 'user-time', 'cycles', 'p99'):
+                if metric not in cand[sessions[0]][0]:
+                    continue
                 pairs = [([p[metric] for p in base[s]], [p[metric] for p in cand[s]]) for s in sessions]
                 low, high = interval(pairs)
                 print(f'{name}: {metric} {ratio(pairs):.4f} of base, 95% interval {low:.4f} to {high:.4f}')

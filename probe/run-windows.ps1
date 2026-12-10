@@ -6,12 +6,13 @@
 #     --ephemeral --execute powershell.exe -NoProfile -ExecutionPolicy Bypass -File probe/run-windows.ps1
 #
 # Each cell `<connections>:<rate>:<workers>` runs the echoes in the order of `-Order`, one window
-# each: `base` serves from local workers, and `movable` from movable workers, so the ratios of
-# `probe/compare-guard.py` are those of the movable echo to the local echo. The server runs on
+# each: `base` serves from local workers, `movable` from movable workers, and `plain` from local
+# tasks with movable streams, so the ratios of `probe/compare-guard.py` are those of each echo to
+# the local echo. The server runs on
 # CPUs 0-3 and the client (8 workers) on CPUs 4-11, each by the affinity of its process, because
 # the runtime binds no thread on Windows. 1 s into the window of the client, after its connects
 # (3 s) and its warm-up (`-Warmup`), and for 8 s, the script counts the cycles
-# (`QueryProcessCycleTime`) and the CPU time (user and kernel) of the server. A window starts when
+# (`QueryProcessCycleTime`) and the CPU time of the server, in user mode and in all. A window starts when
 # the connections of the earlier windows left too few free ports: each one holds its port in
 # `TIME_WAIT`, and the dynamic range has 55,536 ports. It writes the files of `probe/compare-guard.py` to `target\windows-bench`, and then
 # prints each of them after a line `=== <file>`, because an ephemeral host keeps no file.
@@ -49,7 +50,7 @@ function Measure-Server($process) {
         throw 'QueryProcessCycleTime failed'
     }
     $process.Refresh()
-    @{ Cycles = $cycles; Time = $process.TotalProcessorTime }
+    @{ Cycles = $cycles; Time = $process.TotalProcessorTime; User = $process.UserProcessorTime }
 }
 
 foreach ($cell in $Cells.Split(' ')) {
@@ -64,7 +65,11 @@ foreach ($cell in $Cells.Split(' ')) {
             if ($waiting + [int]$connections -le 45000) { break }
             Start-Sleep -Seconds 5
         }
-        $serve = if ($echo -eq 'base') { "server --workers $workers" } else { "server --workers 0 --movable $workers --echo movable" }
+        $serve = switch ($echo) {
+            'base' { "server --workers $workers" }
+            'plain' { "server --workers $workers --echo plain" }
+            default { "server --workers 0 --movable $workers --echo movable" }
+        }
         $log = "$evidence\$name.server.log"
         $server = Start-Process -FilePath $probe -ArgumentList "$serve --port 7000 --completions 64" -PassThru -NoNewWindow `
             -RedirectStandardOutput $log -RedirectStandardError "$log.err"
@@ -90,8 +95,10 @@ foreach ($cell in $Cells.Split(' ')) {
         Start-Sleep -Seconds 2
         # The counts of 8 s, in the CSV form of `perf stat -x,`: the CPU time in milliseconds.
         $time = ($after.Time - $before.Time).TotalMilliseconds * $scale
+        $user = ($after.User - $before.User).TotalMilliseconds * $scale
         $cycles = ($after.Cycles - $before.Cycles) * $scale
-        "{0:F3},msec,task-clock`n{1:F0},,cycles" -f $time, $cycles | Set-Content "$evidence\$name.perf.csv"
+        "{0:F3},msec,task-clock`n{1:F3},msec,user-time`n{2:F0},,cycles" -f $time, $user, $cycles |
+            Set-Content "$evidence\$name.perf.csv"
         Get-Content "$evidence\$name.client.json" -Tail 1
         if ($client.ExitCode -ne 0) { "the client of $name failed: $(Get-Content "$evidence\$name.client.err")" }
     }
