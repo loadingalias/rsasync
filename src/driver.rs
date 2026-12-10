@@ -2936,9 +2936,16 @@ impl Driver {
         let mut sqe = None;
         // The socket that the operation made and holds, as a connect holds its new socket.
         let mut made = None;
+        // On IOCP, the facts of a movable socket on the port of this driver (`plain::Plain::token`).
+        #[cfg(all(feature = "movable", target_os = "windows"))]
+        let (mut joined, driver, registrar) = (None, self.resources.driver, &self.resources.registrar);
         slot.update(id, |held| {
             if let Some(held) = held {
                 made = held.accepted;
+                #[cfg(all(feature = "movable", target_os = "windows"))]
+                {
+                    joined = held.plain.as_ref().and_then(|plain| plain.token(driver, registrar));
+                }
                 sqe = Some(entry(held));
             }
         });
@@ -2947,7 +2954,8 @@ impl Driver {
             // that its operation made. That socket has the registration of a resource, and a
             // one-shot registration of its descriptor would replace it, so that no later receive
             // or send of the socket could wait. On IOCP, the entry takes the facts of that socket,
-            // which its port holds: an entry with no token is a call on a socket of no port.
+            // which its port holds, or of a movable socket on this port: an entry with no token is a
+            // call on a socket of another port or of no port.
             let resource = self.table.resources(id).and_then(|tag| tag.resource).or(made);
             #[cfg(unix)]
             let token = resource.map(|resource| poller::Token {
@@ -2964,6 +2972,8 @@ impl Driver {
                     file: owned.file.is_some(),
                     ring: ring && owned.medium == Medium::File,
                 });
+            #[cfg(all(feature = "movable", target_os = "windows"))]
+            let token = token.or(joined);
             // SAFETY: the entry of the slot keeps the resources in place until the terminal event
             // of `id`, and nothing changes the variant of their payload before it. The caller keeps
             // the descriptor open. The queue has room.

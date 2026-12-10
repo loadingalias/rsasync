@@ -4,7 +4,8 @@
 //! way on each backend.
 //!
 //! The driver associates each of its sockets with the port at its adoption ([`Registrar`]). A
-//! socket of a movable resource joins no port ([Sockets of no port](#sockets-of-no-port)). Each
+//! socket of a movable resource joins the port of its first operation ([Movable
+//! sockets](#movable-sockets)). Each
 //! entry in flight has a slot, and the `OVERLAPPED` of each slot is in an array that the port
 //! allocates one time and never moves, so the kernel can write the status of a call at any time
 //! until its packet.
@@ -32,16 +33,18 @@
 //! once. The result is no terminal event: the target keeps its slot, and the driver keeps its
 //! buffer, until the packet of the target, whatever status the packet gives.
 //!
-//! # Sockets of no port
+//! # Movable sockets
 //!
-//! The socket of a movable resource joins no port, because its task moves between workers and a
-//! handle stays on one port for its life. Its entry has no token. Its call names the event of its
-//! slot in the `OVERLAPPED`, with the low bit set, so no port takes a packet of the call itself. A
-//! call that ends at once, or fails at once, ends at its return, as on a socket that skips. A call
-//! that runs gives its event to this port after the return: a wait completion packet ([`Wait`])
-//! queues one packet with the key [`EVENT`] at the signal, also when the call ended before the
-//! association, and that packet is the terminal event. So a call that ends at once makes no system
-//! call more, and a call that runs makes one, as a one-shot registration on epoll does.
+//! A handle stays on one port for its life, and the task of a movable socket moves between workers.
+//! So the socket joins the port of the driver of its first operation, and each operation at that
+//! driver takes the path of a socket of the driver (`plain::Plain::token`). An operation at another
+//! driver has an entry with no token. Its call names the event of its slot in the `OVERLAPPED`,
+//! with the low bit set, so no port takes a packet of the call itself. A call that ends at once,
+//! or fails at once, ends at its return, as on a socket that skips. A call that runs gives its event
+//! to this port after the return: a wait completion packet ([`Wait`]) queues one packet with the
+//! key [`EVENT`] at the signal, also when the call ended before the association, and that packet is
+//! the terminal event. That costs one system call more, and the event delivery adds latency. No
+//! packet ever reaches the port of another driver, so no port depends on another.
 //!
 //! # Skip-on-success
 //!
@@ -126,7 +129,8 @@ const WAKE: usize = 1;
 /// The key of the packet of the completion event of the ring.
 const RING: usize = 2;
 
-/// The key of the packet of the event of a slot: the end of a call on a socket that no port holds.
+/// The key of the packet of the event of a slot: the end of a call on a socket of another port or of
+/// no port.
 const EVENT: usize = 3;
 
 /// The packets that one wait removes at most.
@@ -462,8 +466,8 @@ struct Slot {
     link: Option<u32>,
     /// The entry is not the first of its chain: a receive takes only a datagram that waits.
     follows: bool,
-    /// The socket of the entry is on no port: a movable resource. A call that runs ends at the event
-    /// of the slot, which the wait of the slot gives to this port ([`Port::arm`]).
+    /// The socket of the entry is not on this port: a movable socket. A call that runs ends at the
+    /// event of the slot, which the wait of the slot gives to this port ([`Port::arm`]).
     plain: bool,
 }
 
@@ -524,7 +528,7 @@ pub(crate) struct Port {
     /// The `OVERLAPPED` of each slot. The kernel writes it until the packet of its call, so the
     /// array never moves, and it leaks when the port drops before each packet came.
     overlapped: Box<[UnsafeCell<Overlapped>]>,
-    /// The event and the wait of each slot that a call on a socket of no port used.
+    /// The event and the wait of each slot that a call on a socket of another port used.
     waits: Box<[Option<Wait>]>,
     slots: Vec<Option<Slot>>,
     free: Vec<u32>,
@@ -771,7 +775,7 @@ impl Port {
                 };
                 self.slots[index as usize] = Some(Slot {
                     sqe,
-                    // A socket of no port queues no packet for a call that ends at once.
+                    // A call on a socket of another port queues no packet when it ends at once.
                     skips: token.is_none_or(|token| token.skips),
                     file: token.is_some_and(|token| token.file),
                     ring: token.is_some_and(|token| token.ring),
@@ -921,9 +925,9 @@ impl Port {
         }
     }
 
-    /// Names the event of the slot of `index` in its `OVERLAPPED`, before a call on a socket of no
-    /// port. The low bit of the event keeps the call itself off each port, also off a port of
-    /// another runtime that holds the socket. The call clears the event at its start.
+    /// Names the event of the slot of `index` in its `OVERLAPPED`, before a call on a socket of
+    /// another port. The low bit of the event keeps the call itself off each port. The call clears
+    /// the event at its start.
     ///
     /// # Errors
     ///
@@ -943,7 +947,7 @@ impl Port {
         Ok(())
     }
 
-    /// Gives the event of the call of `index`, which runs on a socket of no port, to this port: the
+    /// Gives the event of the call of `index`, which runs on a socket of another port, to this port: the
     /// wait of the slot queues a packet with [`EVENT`] at the signal of the event, also when the
     /// call ended before this association. When the association fails, no packet comes, so the
     /// call ends here: a cancel, and a wait for its event.

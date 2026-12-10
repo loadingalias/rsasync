@@ -4,8 +4,8 @@
 //! A movable resource owns its descriptor and the state of its directions, and both move with its
 //! task. Each operation is one submission with the plain descriptor at the driver of the thread
 //! that starts it: on its ring, in its poller, which waits for the descriptor in a one-shot
-//! registration, or on its port, which takes the event of the call with a wait completion packet
-//! (`iocp::Wait`). That driver is the home of the operation until its terminal event,
+//! registration, or on its port: the port of the first operation of the socket, or else the event
+//! of the call with a wait completion packet (`iocp::Wait`). That driver is the home of the operation until its terminal event,
 //! and the consumer of the operation takes the result on any thread. The resources of the operation
 //! hold the descriptor, so it stays open until that event.
 //!
@@ -39,7 +39,8 @@ use alloc::boxed::Box;
 use core::mem::{self, MaybeUninit};
 use core::net::SocketAddr;
 #[cfg(unix)]
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::Ordering;
 use core::task::{Context, Poll, ready};
 use std::io;
 #[cfg(unix)]
@@ -90,8 +91,23 @@ pub(crate) struct Descriptor {
     gate: std::sync::RwLock<()>,
     /// The lock of an IPC listener, which keeps the path of the listener while the socket lives.
     _lock: Option<Lock>,
+    /// The driver whose port the socket joined at its first operation, [`UNJOINED`] before it, and
+    /// [`NO_PORT`] when that port refused it. The socket stays on that port for its life.
+    #[cfg(target_os = "windows")]
+    port: core::sync::atomic::AtomicU64,
+    /// The socket skips the packet of a call that ends at once on its port.
+    #[cfg(target_os = "windows")]
+    skips: core::sync::atomic::AtomicBool,
     _charge: Permit,
 }
+
+/// [`Descriptor::port`] before the first operation of the socket.
+#[cfg(target_os = "windows")]
+const UNJOINED: u64 = 0;
+/// [`Descriptor::port`] of a socket that no port took, for example one on the port of another
+/// runtime. `DriverId::next` never gives it.
+#[cfg(target_os = "windows")]
+const NO_PORT: u64 = u64::MAX;
 
 /// The lock of the path of an IPC listener: a descriptor. Windows has no movable IPC listener.
 #[cfg(unix)]
@@ -208,6 +224,10 @@ impl Room {
             #[cfg(target_os = "macos")]
             gate: std::sync::RwLock::new(()),
             _lock: lock,
+            #[cfg(target_os = "windows")]
+            port: core::sync::atomic::AtomicU64::new(UNJOINED),
+            #[cfg(target_os = "windows")]
+            skips: core::sync::atomic::AtomicBool::new(false),
             _charge: self.charge,
         };
         crate::memory::init(self.memory, descriptor)
@@ -306,6 +326,39 @@ pub(crate) struct Plain {
 }
 
 impl Plain {
+    /// The token of the entry of this operation at `driver`, whose port `registrar` holds: the facts
+    /// of the socket when it is on that port, so the call takes the path of a socket of the driver.
+    /// The first operation of the socket puts it on the port of its driver, for the life of the
+    /// socket. At each other driver, `None`: the call ends at the event of its slot (`iocp`), and
+    /// no packet of it reaches another port.
+    #[cfg(target_os = "windows")]
+    pub(super) fn token(
+        &self,
+        driver: super::DriverId,
+        registrar: &super::iocp::Registrar,
+    ) -> Option<super::iocp::Token> {
+        let (port, driver) = (&self.fd.port, driver.0.get());
+        // Ordering: `Relaxed`: only the driver that joined reads the mode, after it stored it.
+        let joined = match port.compare_exchange(UNJOINED, driver, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => match registrar.add(&self.fd.fd) {
+                Ok(skips) => {
+                    self.fd.skips.store(skips, Ordering::Relaxed);
+                    true
+                }
+                Err(_) => {
+                    port.store(NO_PORT, Ordering::Relaxed);
+                    false
+                }
+            },
+            Err(joined) => joined == driver,
+        };
+        joined.then(|| super::iocp::Token {
+            skips: self.fd.skips.load(Ordering::Relaxed),
+            file: false,
+            ring: false,
+        })
+    }
+
     /// What an operation of the movable file `fd` keeps: the file counts the operation until its
     /// terminal event ([`file_ended`]).
     #[cfg(unix)]

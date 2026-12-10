@@ -32,8 +32,9 @@
 //! The types run on io_uring and epoll on Linux, on kqueue on macOS, and on IOCP and IoRing on
 //! Windows. An operation that waits on epoll or kqueue waits at its home, in a one-shot
 //! registration of the socket in the poller of that worker, and the home runs its call when the
-//! socket is ready. On Windows, the socket joins no port: the call ends at an event of its home,
-//! which a wait completion packet gives to the port of that worker.
+//! socket is ready. On Windows, the socket joins the port of the worker of its first operation, and
+//! each operation there completes on that port. An operation on another worker ends at an event of
+//! its home, which a wait completion packet gives to the port of that worker.
 //!
 //! ```no_run
 //! use rsasync::buffer::{Backing, Buffer as _, Lease};

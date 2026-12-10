@@ -246,14 +246,18 @@ The runtime binds no worker to a CPU on Windows ([Placement](runtime.md#placemen
 
 Each movable worker has a port of its own, as each local worker has. The TCP and UDP types of
 `rsasync::movable` move with their task ([TCP from a movable task](tcp.md#use-tcp-from-a-movable-task)),
-so their socket joins no port: a socket stays on one port for its life. Each operation runs at the
-driver of the worker that starts it:
+and a socket stays on one port for its life. Each operation runs at the driver of the worker that
+starts it, which is its home:
 
-- A call that ends at once, as a send usually does, ends at its return, with no packet.
-- A call that waits names an event of its home in its `OVERLAPPED`. After the call returns, a wait
-  completion packet gives that event to the port of the home. The one packet that comes at the
-  signal of the event is the terminal event of the call. This costs one system call more than an
-  operation of a local stream, as a one-shot registration on epoll does.
+- The first operation of a socket puts it on the port of its home. Each later operation at that
+  worker runs as an operation of a local stream, with skip-on-success.
+- An operation at another worker, after its task moved, names an event of its home in its
+  `OVERLAPPED`. A call that ends at once, as a send usually does, ends at its return. After a call
+  that waits returns, a wait completion packet gives the event to the port of the home, and its
+  packet is the terminal event of the call. That costs one system call more, and on
+  Windows Server 2025 it also adds latency, up to about 2 ms at p99 with 10,000 connections.
+- No packet of an operation reaches the port of another worker, so a worker that ends leaves no
+  operation of another worker without its terminal event.
 - A cancel, a drop, or a close sends its request to the home, which calls `CancelIoEx` there.
 - When a worker holds its thread in a long poll, another worker takes the packets of its port, as
   on the other backends ([A task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker)).
