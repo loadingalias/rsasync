@@ -109,7 +109,8 @@ request. With no stall, the CPU of each request was 2% to 3% above a pool with n
 
 - The busy worker and the harvester never use one driver at one time. For each use of its driver,
   a worker pays two stores and one load, with no read-modify-write and no fence on Linux. The
-  harvester pays a `membarrier` call for each harvest. On macOS, each side makes a fence.
+  harvester pays a `membarrier` call for each harvest. On macOS and Windows, each side makes a
+  fence. On Windows, the harvester takes the packets of the port of the busy worker.
 - On Linux, a harvest needs the `membarrier` call (Linux 4.14 or later), which a filter of system
   calls can refuse. With no such call, no harvest runs, and a completion waits for its busy home.
 - The ring of a movable worker has no single issuer and no deferred task work, so the kernel posts

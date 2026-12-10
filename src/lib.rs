@@ -126,10 +126,10 @@ pub mod hook;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod local;
-/// The I/O types of a movable task, on Linux and macOS.
+/// The I/O types of a movable task, on Linux, macOS, and Windows.
 #[cfg(all(
     feature = "movable",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod movable;

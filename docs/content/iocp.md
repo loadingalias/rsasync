@@ -240,8 +240,25 @@ of their worker, and a wake of a local task from another thread posts the wake p
 A socket stays associated with one port, so a local stream goes to another worker only through
 `into_fd` and `adopt` ([Give a connection to another worker](tcp.md#give-a-connection-to-another-worker)).
 Windows has no reuse-port group, so this is how the connections of one listener reach each worker.
-Movable workers run movable tasks, but `rsasync::movable` has no Windows types yet. The runtime
-binds no worker to a CPU on Windows ([Placement](runtime.md#placement-on-macos-and-windows)).
+The runtime binds no worker to a CPU on Windows ([Placement](runtime.md#placement-on-macos-and-windows)).
+
+## Movable workers
+
+Each movable worker has a port of its own, as each local worker has. The TCP and UDP types of
+`rsasync::movable` move with their task ([TCP from a movable task](tcp.md#use-tcp-from-a-movable-task)),
+so their socket joins no port: a socket stays on one port for its life. Each operation runs at the
+driver of the worker that starts it:
+
+- A call that ends at once, as a send usually does, ends at its return, with no packet.
+- A call that waits names an event of its home in its `OVERLAPPED`. After the call returns, a wait
+  completion packet gives that event to the port of the home. The one packet that comes at the
+  signal of the event is the terminal event of the call. This costs one system call more than an
+  operation of a local stream, as a one-shot registration on epoll does.
+- A cancel, a drop, or a close sends its request to the home, which calls `CancelIoEx` there.
+- When a worker holds its thread in a long poll, another worker takes the packets of its port, as
+  on the other backends ([A task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker)).
+
+IPC streams, pipe ends, files, children, and signal streams have no movable type on Windows.
 
 ## Helper threads
 

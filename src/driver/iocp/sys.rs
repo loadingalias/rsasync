@@ -291,6 +291,8 @@ unsafe extern "system" {
     pub(crate) fn CancelIoEx(file: Handle, overlapped: *mut Overlapped) -> i32;
     /// `BOOL SetFileCompletionNotificationModes(HANDLE FileHandle, UCHAR Flags)`.
     pub(crate) fn SetFileCompletionNotificationModes(file: Handle, flags: u8) -> i32;
+    /// `DWORD WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds)`.
+    pub(crate) fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
 }
 
 #[expect(unsafe_code, reason = "ntdll.dll of each Windows gives these functions")]
@@ -316,7 +318,33 @@ unsafe extern "system" {
     ) -> i32;
     /// `ULONG RtlNtStatusToDosError(NTSTATUS Status)`: the Win32 error of a status.
     pub(crate) fn RtlNtStatusToDosError(status: i32) -> u32;
+    /// `NTSTATUS NtCreateWaitCompletionPacket(PHANDLE WaitCompletionPacketHandle, ACCESS_MASK
+    /// DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes)`. It has no header: Windows 8 and later
+    /// give it, as its page in the Windows documentation states.
+    pub(crate) fn NtCreateWaitCompletionPacket(packet: *mut Handle, access: u32, attributes: *mut c_void) -> i32;
+    /// `NTSTATUS NtAssociateWaitCompletionPacket(HANDLE WaitCompletionPacketHandle, HANDLE
+    /// IoCompletionHandle, HANDLE TargetObjectHandle, PVOID KeyContext, PVOID ApcContext, NTSTATUS
+    /// IoStatus, ULONG_PTR IoStatusInformation, PBOOLEAN AlreadySignaled)`: the next signal of the
+    /// target queues one packet on the port, with the key, the context as its `lpOverlapped`, and
+    /// the status. It takes the signal of an event that resets itself.
+    pub(crate) fn NtAssociateWaitCompletionPacket(
+        packet: Handle,
+        port: Handle,
+        target: Handle,
+        key: *mut c_void,
+        context: *mut c_void,
+        status: i32,
+        information: usize,
+        signaled: *mut u8,
+    ) -> i32;
+    /// `NTSTATUS NtCancelWaitCompletionPacket(HANDLE WaitCompletionPacketHandle, BOOLEAN
+    /// RemoveSignaledPacket)`: ends the association, and with `RemoveSignaledPacket` removes a packet
+    /// that waits in the port.
+    pub(crate) fn NtCancelWaitCompletionPacket(packet: Handle, remove: u8) -> i32;
 }
+
+/// `GENERIC_ALL` (`winnt.h`): the access of a wait completion packet.
+pub(crate) const GENERIC_ALL: u32 = 0x1000_0000;
 
 #[expect(unsafe_code, reason = "ws2_32.dll gives these functions")]
 #[link(name = "ws2_32")]

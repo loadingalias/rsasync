@@ -20,7 +20,7 @@ who owns each buffer, what a cancellation does, and what remains after shutdown.
 - **Pure Rust.** No C enters a shipped build. rsasync declares only the system calls that it uses.
 
 The workers run on io_uring or epoll on Linux, on kqueue on macOS, and on IOCP on Windows, where
-the movable I/O types are not yet. The driver alone runs on each of these backends.
+the movable I/O types are TCP and UDP. The driver alone runs on each of these backends.
 [Platform support](docs/content/platform-support.md) gives the evidence for each
 target. rsasync is in development, and each alpha release can change the API.
 

@@ -10,21 +10,31 @@ use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
 use std::collections::HashSet;
-use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
+use std::io;
+use std::io::{Read as _, Write as _};
 use std::net;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
+#[cfg(target_os = "windows")]
+use std::os::windows::io::{AsRawSocket as _, OwnedSocket as OwnedFd};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use super::{
-    Child, Directory, File, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket,
-};
+#[cfg(unix)]
+use super::{Child, Directory, File, IpcListener, IpcStream, PipeReader, PipeWriter};
+use super::{TcpListener, TcpStream, UdpSocket};
 use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::driver::{
-    Backend, ChildOptions, Close, Config, Datagram, Datagrams, ECANCELED, End, Escalation, Length, OpenOptions, Reason,
-    Regions, SendCount, SendLimits, Signal, SignalChildError, Stale, SyncMode, TcpOptions, Tree, UdpOptions, WriteMode,
+    Backend, Close, Config, Datagram, Datagrams, ECANCELED, Reason, SendCount, SendLimits, TcpOptions, UdpOptions,
+};
+#[cfg(unix)]
+use crate::driver::{
+    ChildOptions, End, Escalation, Length, OpenOptions, Regions, Signal, SignalChildError, Stale, SyncMode, Tree,
+    WriteMode,
 };
 use crate::runtime::Runtime;
 use crate::sync::Arc;
@@ -185,12 +195,20 @@ fn a_task_that_another_worker_takes_during_its_receive_gets_the_bytes_on_that_wo
     assert!(elsewhere, "the other worker took the result");
 }
 
+/// The number of the socket `fd`, which a refusal gives back.
+fn raw(fd: &OwnedFd) -> u64 {
+    cfg_select! {
+        unix => u64::from(fd.as_raw_fd().cast_unsigned()),
+        _ => fd.as_raw_socket(),
+    }
+}
+
 /// R422: a movable task adopts a connected socket of the standard library while the test keeps a
 /// second handle of it, as the conformance suite of rsnetwork does. The receive starts at one
-/// worker and ends on the other one. The adoption sets `O_NONBLOCK`, which the second handle
-/// shares: its peek after the receive finds no bytes and does not wait. A send to a peer that does
-/// not read gives a short count, and it does not block the worker. A thread with no owner and a
-/// UDP socket each give their refusal with the descriptor.
+/// worker and ends on the other one. On Linux and macOS, the adoption sets `O_NONBLOCK`, which the
+/// second handle shares: its peek after the receive finds no bytes and does not wait, and a send to
+/// a peer that does not read gives a short count and does not block the worker. A Windows send goes
+/// whole. A thread with no owner and a UDP socket each give their refusal with the descriptor.
 fn a_movable_task_adopts_a_connected_socket_that_the_caller_also_holds(backend: Backend) {
     const SENT_MAX: usize = 1 << 25;
     let listener = net::TcpListener::bind(loopback()).unwrap();
@@ -198,10 +216,10 @@ fn a_movable_task_adopts_a_connected_socket_that_the_caller_also_holds(backend: 
     let (accepted, _peer) = listener.accept().unwrap();
     let second = accepted.try_clone().unwrap();
     let fd = OwnedFd::from(accepted);
-    let raw = fd.as_raw_fd();
+    let number = raw(&fd);
     let refused = TcpStream::adopt(fd).expect_err("the thread has no owner");
     let (reason, fd) = (refused.reason(), refused.into_inner());
-    assert_eq!((reason, fd.as_raw_fd()), (Reason::NoDriver, raw));
+    assert_eq!((reason, raw(&fd)), (Reason::NoDriver, number));
 
     let runtime = runtime(backend);
     let (steps, step) = mpsc::channel::<&'static str>();
@@ -210,11 +228,11 @@ fn a_movable_task_adopts_a_connected_socket_that_the_caller_also_holds(backend: 
         .unwrap()
         .spawn_movable(async move {
             let udp = OwnedFd::from(net::UdpSocket::bind(loopback()).unwrap());
-            let udp_raw = udp.as_raw_fd();
+            let udp_number = raw(&udp);
             let refused = TcpStream::adopt(udp).expect_err("a UDP socket is no TCP stream");
             assert_eq!(
-                (refused.reason(), refused.into_inner().as_raw_fd()),
-                (Reason::NotTcp, udp_raw)
+                (refused.reason(), raw(&refused.into_inner())),
+                (Reason::NotTcp, udp_number)
             );
 
             let mut stream = TcpStream::adopt(fd).unwrap();
@@ -241,6 +259,7 @@ fn a_movable_task_adopts_a_connected_socket_that_the_caller_also_holds(backend: 
     assert_eq!(step.recv().unwrap(), "receiving");
     client.write_all(b"ping").unwrap();
     assert_eq!(step.recv().unwrap(), "received");
+    #[cfg(unix)]
     assert_eq!(
         second.peek(&mut [0; 4]).unwrap_err().kind(),
         io::ErrorKind::WouldBlock,
@@ -249,7 +268,11 @@ fn a_movable_task_adopts_a_connected_socket_that_the_caller_also_holds(backend: 
     let Outcome::Completed(sent) = task.join_blocking() else {
         panic!("the task did not complete");
     };
+    #[cfg(unix)]
     assert!((1..SENT_MAX).contains(&sent), "{sent} of {SENT_MAX} bytes");
+    #[cfg(target_os = "windows")]
+    assert_eq!(sent, SENT_MAX);
+    drop(second);
 }
 
 /// A movable stream gives the addresses that an independent peer sees from its end: a stream
@@ -387,6 +410,7 @@ fn a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(b
 /// worker took the task. The kernel takes only a prefix. Then the task makes no call on the stream
 /// while the peer reads again: the peer reads each admitted byte once and in order, the accepted
 /// prefix is the admitted length, and an ordinary send waits for no queue byte.
+#[cfg(unix)]
 fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves(backend: Backend) {
     const SIZE: usize = 4 << 20;
     let numbered = |start: usize, len: usize| -> Vec<u8> {
@@ -979,6 +1003,7 @@ fn the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_pee
 /// R412: each call of the movable IPC types runs while its task moves, with the outcome of the
 /// local types. The accept and the receive start at one worker and end on the other one, while the
 /// peer of the standard library connects and sends only after the task moved.
+#[cfg(unix)]
 fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
     let runtime = runtime(backend);
     // A short path: the path of a Unix-domain socket has at most 103 bytes on macOS.
@@ -1057,6 +1082,7 @@ fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
 /// thread writes the bytes of the receive, and reads the bytes of the send, only after the task
 /// moved. The send has more bytes than a pipe holds, so it waits for the reader. Its count
 /// depends on the backend, and each count is exact.
+#[cfg(unix)]
 fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     let runtime = runtime(backend);
     let (read, mut peer_write) = std::io::pipe().unwrap();
@@ -1227,6 +1253,7 @@ fn a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker(ba
 }
 
 /// A directory beside the test binary, on the file system of the build, which the test removes.
+#[cfg(unix)]
 fn scratch(name: &str, backend: Backend) -> std::path::PathBuf {
     let mut path = std::env::current_exe().unwrap();
     path.pop();
@@ -1240,6 +1267,7 @@ fn scratch(name: &str, backend: Backend) -> std::path::PathBuf {
 }
 
 /// Gives the output of `future`, which must end within 10 s, also while another worker is blocked.
+#[cfg(unix)]
 async fn within<F: Future + Unpin>(mut future: F) -> F::Output {
     let start = Instant::now();
     loop {
@@ -1259,6 +1287,7 @@ async fn within<F: Future + Unpin>(mut future: F) -> F::Output {
 /// home test: while the worker of the open stays blocked, a write and a read of the file on the
 /// other worker end, because each operation runs at the driver of the worker that starts it. A
 /// file whose operations need the driver of its open fails it.
+#[cfg(unix)]
 fn a_movable_file_runs_each_call_while_its_task_moves(backend: Backend) {
     let runtime = runtime(backend);
     let directory = scratch("file", backend);
@@ -1341,6 +1370,7 @@ fn a_movable_file_runs_each_call_while_its_task_moves(backend: Backend) {
 /// worker of the open, and that worker is blocked, so the close waits until it runs again. A write
 /// whose future the task forgot does not stop the close: its terminal event ends its count. After
 /// the close, the file holds each byte of both writes.
+#[cfg(unix)]
 #[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
 fn the_close_of_a_movable_file_waits_for_the_operations_of_each_home(backend: Backend) {
     const LEN: usize = 1 << 20;
@@ -1380,6 +1410,7 @@ fn the_close_of_a_movable_file_waits_for_the_operations_of_each_home(backend: Ba
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+#[cfg(unix)]
 // `kill` of the C library, and `syscall` on Linux, for `pidfd_open`.
 #[expect(unsafe_code, reason = "the C library gives these functions")]
 unsafe extern "C" {
@@ -1389,6 +1420,7 @@ unsafe extern "C" {
 }
 
 /// Whether the process `pid` exists, also as a zombie: `kill` with no signal.
+#[cfg(unix)]
 #[expect(unsafe_code, reason = "kill names no memory")]
 fn exists(pid: u32) -> bool {
     // SAFETY: `kill` names no memory.
@@ -1399,6 +1431,7 @@ fn exists(pid: u32) -> bool {
 /// type. The home of each child is the worker that spawns it. The wait starts there and gives the
 /// status on the other worker, while the pipe ends of the child move with the task. Each signal
 /// runs on the other worker while the home is blocked, so it needs no turn of the home.
+#[cfg(unix)]
 fn a_movable_child_runs_each_call_while_its_task_moves(backend: Backend) {
     let runtime = runtime(backend);
     let task = runtime
@@ -1458,6 +1491,7 @@ fn a_movable_child_runs_each_call_while_its_task_moves(backend: Backend) {
 /// R412: a movable task adopts a child that it started, and on Linux the process descriptor of
 /// one, and each one gives its status on the other worker. A close of a child with `End::Kill`
 /// kills it at its home, which then reaps it, also while the task runs on the other worker.
+#[cfg(unix)]
 fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Backend) {
     let runtime = runtime(backend);
     let task = runtime
@@ -1527,6 +1561,7 @@ fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Back
     }
 }
 
+#[cfg(unix)]
 // `raise` of the C library.
 #[expect(unsafe_code, reason = "the C library gives this function")]
 unsafe extern "C" {
@@ -1537,6 +1572,7 @@ unsafe extern "C" {
 /// registered it is its home. The wait starts at that worker, the task moves, and the test thread
 /// raises the signal only then: its handler writes the wake descriptor of the home, and the turn of
 /// the home wakes the task. `SIGWINCH` ends no process by default.
+#[cfg(unix)]
 #[expect(unsafe_code, reason = "raise names no memory")]
 fn a_movable_signal_stream_reports_on_the_other_worker(backend: Backend) {
     let runtime = runtime(backend);
@@ -1569,6 +1605,7 @@ fn a_movable_signal_stream_reports_on_the_other_worker(backend: Backend) {
 /// waiting. The runtime has one worker, so both operations have one home. The peer reads nothing,
 /// so the sends fill the socket buffers until one send makes no progress for 200 ms, as in the
 /// `fill` of the driver tests.
+#[cfg(unix)]
 fn a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends(backend: Backend) {
     const REGION: usize = 4 << 20;
     // More bytes than the buffers of a loopback connection hold.
@@ -1707,15 +1744,22 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
 }
 
 /// Each case runs on each backend of a movable worker: `io_uring::<case>` and `epoll::<case>` on
-/// Linux, and `kqueue::<case>` on macOS.
+/// Linux, `kqueue::<case>` on macOS, and `iocp::<case>` and `io_ring::<case>` on Windows. The cases
+/// after `unix:` run on Linux and macOS only.
 macro_rules! backends {
-    ($($case:ident),* $(,)?) => {
+    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)?) => {
         #[cfg(target_os = "linux")]
         mod io_uring {
             $(
                 #[test]
                 fn $case() {
                     super::$case(super::Backend::IoUring);
+                }
+            )*
+            $(
+                #[test]
+                fn $unix() {
+                    super::$unix(super::Backend::IoUring);
                 }
             )*
         }
@@ -1727,6 +1771,12 @@ macro_rules! backends {
                     super::$case(super::Backend::Epoll);
                 }
             )*
+            $(
+                #[test]
+                fn $unix() {
+                    super::$unix(super::Backend::Epoll);
+                }
+            )*
         }
         #[cfg(target_os = "macos")]
         mod kqueue {
@@ -1734,6 +1784,30 @@ macro_rules! backends {
                 #[test]
                 fn $case() {
                     super::$case(super::Backend::Kqueue);
+                }
+            )*
+            $(
+                #[test]
+                fn $unix() {
+                    super::$unix(super::Backend::Kqueue);
+                }
+            )*
+        }
+        #[cfg(target_os = "windows")]
+        mod iocp {
+            $(
+                #[test]
+                fn $case() {
+                    super::$case(super::Backend::Iocp);
+                }
+            )*
+        }
+        #[cfg(target_os = "windows")]
+        mod io_ring {
+            $(
+                #[test]
+                fn $case() {
+                    super::$case(super::Backend::IoRing);
                 }
             )*
         }
@@ -1746,7 +1820,6 @@ backends! {
     a_movable_stream_gives_the_addresses_that_its_peer_sees,
     the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection,
     a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
-    a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves,
     a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once,
     a_wake_from_no_worker_goes_to_the_worker_that_waits_and_not_to_one_that_runs_a_local_task,
     a_cancel_on_another_worker_ends_the_receive_at_its_home,
@@ -1761,15 +1834,20 @@ backends! {
     the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_ready,
     a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket,
     the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_peer_stream,
-    a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends,
     the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime,
+    a_movable_udp_socket_runs_each_call_while_its_task_moves,
+    a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker,
+    ;
+    unix:
+    // A Windows send goes whole or fails, so the kernel never takes only a prefix of a region.
+    a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves,
+    // The one registration of a socket in a poller, for both directions.
+    a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends,
     a_movable_ipc_stream_runs_each_call_while_its_task_moves,
     a_movable_signal_stream_reports_on_the_other_worker,
     movable_pipe_ends_run_each_call_while_their_task_moves,
     a_movable_child_runs_each_call_while_its_task_moves,
     a_movable_task_adopts_children_and_closes_one_by_its_end_policy,
-    a_movable_udp_socket_runs_each_call_while_its_task_moves,
-    a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker,
     a_movable_file_runs_each_call_while_its_task_moves,
     the_close_of_a_movable_file_waits_for_the_operations_of_each_home,
 }

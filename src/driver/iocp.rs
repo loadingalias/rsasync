@@ -3,9 +3,11 @@
 //! the same entry, so the operation table, the stream rules, close, and teardown run in the same
 //! way on each backend.
 //!
-//! The driver associates each socket with the port at its adoption ([`Registrar`]). Each entry in
-//! flight has a slot, and the `OVERLAPPED` of each slot is in an array that the port allocates one
-//! time and never moves, so the kernel can write the status of a call at any time until its packet.
+//! The driver associates each of its sockets with the port at its adoption ([`Registrar`]). A
+//! socket of a movable resource joins no port ([Sockets of no port](#sockets-of-no-port)). Each
+//! entry in flight has a slot, and the `OVERLAPPED` of each slot is in an array that the port
+//! allocates one time and never moves, so the kernel can write the status of a call at any time
+//! until its packet.
 //!
 //! # The terminal event
 //!
@@ -29,6 +31,17 @@
 //! A cancel calls `CancelIoEx` with the `OVERLAPPED` of its target, and posts its own result at
 //! once. The result is no terminal event: the target keeps its slot, and the driver keeps its
 //! buffer, until the packet of the target, whatever status the packet gives.
+//!
+//! # Sockets of no port
+//!
+//! The socket of a movable resource joins no port, because its task moves between workers and a
+//! handle stays on one port for its life. Its entry has no token. Its call names the event of its
+//! slot in the `OVERLAPPED`, with the low bit set, so no port takes a packet of the call itself. A
+//! call that ends at once, or fails at once, ends at its return, as on a socket that skips. A call
+//! that runs gives its event to this port after the return: a wait completion packet ([`Wait`])
+//! queues one packet with the key [`EVENT`] at the signal, also when the call ended before the
+//! association, and that packet is the terminal event. So a call that ends at once makes no system
+//! call more, and a call that runs makes one, as a one-shot registration on epoll does.
 //!
 //! # Skip-on-success
 //!
@@ -74,6 +87,10 @@
 
 pub(crate) mod io_ring;
 pub(crate) mod sys;
+// Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).
+#[cfg(test)]
+#[cfg(not(loom))]
+mod tests;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -108,6 +125,9 @@ const WAKE: usize = 1;
 
 /// The key of the packet of the completion event of the ring.
 const RING: usize = 2;
+
+/// The key of the packet of the event of a slot: the end of a call on a socket that no port holds.
+const EVENT: usize = 3;
 
 /// The packets that one wait removes at most.
 const EVENTS: usize = 128;
@@ -194,7 +214,7 @@ impl Registrar {
     #[expect(unsafe_code, reason = "the calls take the open socket and the open port")]
     pub(crate) fn add(&self, socket: &OwnedSocket) -> io::Result<bool> {
         let raw = socket.as_raw_socket();
-        if self::socket(super::number(socket.as_socket())) != raw {
+        if !fits(socket.as_socket()) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         // SAFETY: the socket and the port are open handles during the call.
@@ -298,6 +318,74 @@ fn modes(socket: BorrowedSocket<'_>) -> io::Result<u32> {
     Ok(modes)
 }
 
+/// An event that resets itself, and a wait completion packet that watches it: the next signal of the
+/// event queues one packet on a port, with no thread that waits.
+#[derive(Debug)]
+pub(crate) struct Wait {
+    pub(crate) event: OwnedHandle,
+    packet: OwnedHandle,
+}
+
+impl Wait {
+    /// A new event and packet.
+    ///
+    /// # Errors
+    ///
+    /// The error of `CreateEventW` or of `NtCreateWaitCompletionPacket`.
+    #[expect(unsafe_code, reason = "the calls give new handles, which nothing else owns")]
+    pub(crate) fn new() -> io::Result<Self> {
+        // SAFETY: the call names no memory, and gives a new handle or null.
+        let event = unsafe { sys::CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the call gave a new handle.
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let mut packet = ptr::null_mut();
+        // SAFETY: the call writes one handle.
+        nt(unsafe { sys::NtCreateWaitCompletionPacket(&raw mut packet, sys::GENERIC_ALL, ptr::null_mut()) })?;
+        Ok(Self {
+            event,
+            // SAFETY: the call gave a new handle.
+            packet: unsafe { OwnedHandle::from_raw_handle(packet) },
+        })
+    }
+
+    /// Queues one packet with `key` and `context`, its `lpOverlapped`, on `port` at the next signal
+    /// of the event. No packet of an earlier association waits: the port took it, or
+    /// [`Wait::cancel`] removed it.
+    ///
+    /// # Errors
+    ///
+    /// The error of `NtAssociateWaitCompletionPacket`.
+    #[expect(
+        unsafe_code,
+        reason = "the call takes open handles, and keeps the context as a value"
+    )]
+    pub(crate) fn arm(&self, port: sys::Handle, key: usize, context: *mut Overlapped) -> io::Result<()> {
+        // SAFETY: the packet, the port, and the event are open.
+        nt(unsafe {
+            sys::NtAssociateWaitCompletionPacket(
+                self.packet.as_raw_handle(),
+                port,
+                self.event.as_raw_handle(),
+                ptr::without_provenance_mut(key),
+                context.cast(),
+                0,
+                0,
+                ptr::null_mut(),
+            )
+        })
+    }
+
+    /// Ends the association, and removes its packet when it waits in the port.
+    #[expect(unsafe_code, reason = "the call takes an open handle")]
+    pub(crate) fn cancel(&self) {
+        // SAFETY: the packet is open.
+        let _status = unsafe { sys::NtCancelWaitCompletionPacket(self.packet.as_raw_handle(), 1) };
+    }
+}
+
 /// The result of an NT call that returned `status`: a negative status is a warning or an error.
 #[expect(unsafe_code, reason = "the call takes a status and names no memory")]
 fn nt(status: i32) -> io::Result<()> {
@@ -374,6 +462,9 @@ struct Slot {
     link: Option<u32>,
     /// The entry is not the first of its chain: a receive takes only a datagram that waits.
     follows: bool,
+    /// The socket of the entry is on no port: a movable resource. A call that runs ends at the event
+    /// of the slot, which the wait of the slot gives to this port ([`Port::arm`]).
+    plain: bool,
 }
 
 /// How a call returned: it runs, it ended with this count of bytes, or it failed with this error.
@@ -433,6 +524,8 @@ pub(crate) struct Port {
     /// The `OVERLAPPED` of each slot. The kernel writes it until the packet of its call, so the
     /// array never moves, and it leaks when the port drops before each packet came.
     overlapped: Box<[UnsafeCell<Overlapped>]>,
+    /// The event and the wait of each slot that a call on a socket of no port used.
+    waits: Box<[Option<Wait>]>,
     slots: Vec<Option<Slot>>,
     free: Vec<u32>,
     completions: VecDeque<Cqe>,
@@ -491,6 +584,7 @@ impl Port {
             queue: VecDeque::from(room(entries as usize).map_err(out_of_memory)?),
             entries,
             overlapped: items(completions, |_| UnsafeCell::new(idle())).map_err(out_of_memory)?,
+            waits: items(completions, |_| None).map_err(out_of_memory)?,
             slots: filled(completions as usize, || None).map_err(out_of_memory)?,
             free,
             completions: VecDeque::from(room((completions + jobs) as usize).map_err(out_of_memory)?),
@@ -677,7 +771,8 @@ impl Port {
                 };
                 self.slots[index as usize] = Some(Slot {
                     sqe,
-                    skips: token.is_some_and(|token| token.skips),
+                    // A socket of no port queues no packet for a call that ends at once.
+                    skips: token.is_none_or(|token| token.skips),
                     file: token.is_some_and(|token| token.file),
                     ring: token.is_some_and(|token| token.ring),
                     done: 0,
@@ -686,6 +781,7 @@ impl Port {
                     accepted: None,
                     link: None,
                     follows: previous.is_some(),
+                    plain: token.is_none(),
                 });
                 match previous.and_then(|previous| self.slots[previous as usize].as_mut()) {
                     Some(slot) => slot.link = Some(index),
@@ -744,11 +840,16 @@ impl Port {
             return;
         }
         let overlapped = self.overlapped[index as usize].get();
+        // SAFETY: no call of the slot runs, so nothing else reads or writes its `OVERLAPPED`.
+        unsafe { overlapped.write(idle()) };
+        let plain = self.slots[index as usize].as_ref().is_some_and(|slot| slot.plain);
+        if plain && let Err(error) = self.event(index, overlapped) {
+            self.ended(index, Err(error.raw_os_error().unwrap_or(sys::WSAEINVAL)));
+            return;
+        }
         let Some(slot) = self.slots[index as usize].as_mut() else {
             return;
         };
-        // SAFETY: no call of the slot runs, so nothing else reads or writes its `OVERLAPPED`.
-        unsafe { overlapped.write(idle()) };
         let returned = match slot.sqe.opcode {
             // SAFETY: the driver keeps the buffer, the regions, and the file of the entry until its
             // completion.
@@ -801,6 +902,9 @@ impl Port {
         };
         if terminal(returned, status, slot.skips) == Terminal::Packet {
             slot.queued = true;
+            if plain {
+                self.arm(index, overlapped);
+            }
             return;
         }
         match returned {
@@ -815,6 +919,57 @@ impl Port {
             Returned::Failed(error) => self.ended(index, Err(error)),
             Returned::Pending => {}
         }
+    }
+
+    /// Names the event of the slot of `index` in its `OVERLAPPED`, before a call on a socket of no
+    /// port. The low bit of the event keeps the call itself off each port, also off a port of
+    /// another runtime that holds the socket. The call clears the event at its start.
+    ///
+    /// # Errors
+    ///
+    /// The error that made the event or its wait completion packet, at the first use of the slot.
+    #[expect(
+        unsafe_code,
+        reason = "no call of the slot runs, so the kernel does not use its OVERLAPPED"
+    )]
+    fn event(&mut self, index: u32, overlapped: *mut Overlapped) -> io::Result<()> {
+        let wait = match &mut self.waits[index as usize] {
+            Some(wait) => wait,
+            empty => empty.insert(Wait::new()?),
+        };
+        let event = wait.event.as_raw_handle().map_addr(|address| address | 1);
+        // SAFETY: as above.
+        unsafe { (&raw mut (*overlapped).event).write(event) };
+        Ok(())
+    }
+
+    /// Gives the event of the call of `index`, which runs on a socket of no port, to this port: the
+    /// wait of the slot queues a packet with [`EVENT`] at the signal of the event, also when the
+    /// call ended before this association. When the association fails, no packet comes, so the
+    /// call ends here: a cancel, and a wait for its event.
+    #[expect(
+        unsafe_code,
+        reason = "the socket and the OVERLAPPED of the call stay until its terminal event"
+    )]
+    fn arm(&mut self, index: u32, overlapped: *mut Overlapped) {
+        let Some(wait) = &self.waits[index as usize] else {
+            return;
+        };
+        if wait.arm(self.shared.handle(), EVENT, overlapped).is_ok() {
+            return;
+        }
+        let event = wait.event.as_raw_handle();
+        let Some(fd) = self.slots[index as usize].as_ref().map(|slot| slot.sqe.fd) else {
+            return;
+        };
+        // SAFETY: the socket stays open until the terminal event of the call, and the event and
+        // the `OVERLAPPED` stay in place. The event signals at the end of the call, also of a call
+        // that ended before the cancel.
+        unsafe {
+            sys::CancelIoEx(handle(socket(fd)), overlapped);
+            sys::WaitForSingleObject(event, sys::INFINITE);
+        }
+        self.packet(index, None);
     }
 
     /// Waits up to `timeout` milliseconds for packets, and ends the calls of their slots. Gives
@@ -858,47 +1013,61 @@ impl Port {
                 self.drain()?;
                 continue;
             }
-            let Some(index) = self.index_of(overlapped) else {
-                continue;
-            };
-            let Some(slot) = self.slots[index as usize].as_mut().filter(|slot| slot.queued) else {
-                continue;
-            };
-            slot.queued = false;
-            let (fd, opcode) = (slot.sqe.fd, slot.sqe.opcode);
-            // SAFETY: the packet of the call came, so the kernel wrote its status and writes no more.
-            let status = unsafe { status(overlapped) };
-            if slot.file {
-                // A write that failed after it moved bytes gives their count, as a send does, so
-                // the driver reports the exact progress of a write to a pipe.
-                let writes = matches!(opcode, ring::IORING_OP_WRITE | ring::IORING_OP_WRITEV);
-                let result = if sys::nt_error(status) && !(writes && bytes > 0) {
-                    Err(file_failure(fd, overlapped))
-                } else {
-                    Ok(bytes)
-                };
-                self.file_ended(index, result);
-                continue;
+            if let Some(index) = self.index_of(overlapped) {
+                // The packet of an event carries no count: the `OVERLAPPED` holds it.
+                self.packet(index, (key != EVENT).then_some(bytes));
             }
-            // A send that failed after it transferred bytes gives their count, so the driver reports
-            // the exact progress: a dropped send fails its direction. A cancel of a send that runs
-            // aborts the connection, and its packet gives no count, also when bytes went, so the
-            // send gives the abort and no count.
-            let sends = matches!(opcode, ring::IORING_OP_SEND | ring::IORING_OP_WRITEV);
-            if sys::nt_warning(status) {
-                self.truncated(index);
-            }
-            let result = if !sys::nt_error(status) || (sends && bytes > 0) {
-                Ok(bytes)
-            } else {
-                match failure(fd, overlapped) {
-                    super::ECANCELED if sends => Err(sys::WSAECONNABORTED),
-                    error => Err(error),
-                }
-            };
-            self.ended(index, result);
         }
         Ok(woke)
+    }
+
+    /// The packet of the call of `index` came with `bytes`, or with `None` the count is in its
+    /// `OVERLAPPED`: ends the call with its status. A slot whose call does not run takes no packet.
+    #[expect(
+        unsafe_code,
+        reason = "the packet of the call came, so the kernel wrote its OVERLAPPED and writes no more"
+    )]
+    fn packet(&mut self, index: u32, bytes: Option<u32>) {
+        let Some(slot) = self.slots[index as usize].as_mut().filter(|slot| slot.queued) else {
+            return;
+        };
+        slot.queued = false;
+        let (fd, opcode, file) = (slot.sqe.fd, slot.sqe.opcode, slot.file);
+        let overlapped = self.overlapped[index as usize].get();
+        // SAFETY: as above.
+        let (status, bytes) = unsafe { (status(overlapped), bytes.unwrap_or_else(|| transferred(overlapped))) };
+        // Each call clears its event at its start, so no signal of an earlier call of the slot ends
+        // a call that runs.
+        assert!(status != sys::STATUS_PENDING, "the packet of a call that runs came");
+        if file {
+            // A write that failed after it moved bytes gives their count, as a send does, so the
+            // driver reports the exact progress of a write to a pipe.
+            let writes = matches!(opcode, ring::IORING_OP_WRITE | ring::IORING_OP_WRITEV);
+            let result = if sys::nt_error(status) && !(writes && bytes > 0) {
+                Err(file_failure(fd, overlapped))
+            } else {
+                Ok(bytes)
+            };
+            self.file_ended(index, result);
+            return;
+        }
+        // A send that failed after it transferred bytes gives their count, so the driver reports
+        // the exact progress: a dropped send fails its direction. A cancel of a send that runs
+        // aborts the connection, and its packet gives no count, also when bytes went, so the send
+        // gives the abort and no count.
+        let sends = matches!(opcode, ring::IORING_OP_SEND | ring::IORING_OP_WRITEV);
+        if sys::nt_warning(status) {
+            self.truncated(index);
+        }
+        let result = if !sys::nt_error(status) || (sends && bytes > 0) {
+            Ok(bytes)
+        } else {
+            match failure(fd, overlapped) {
+                super::ECANCELED if sends => Err(sys::WSAECONNABORTED),
+                error => Err(error),
+            }
+        };
+        self.ended(index, result);
     }
 
     /// The slot whose `OVERLAPPED` is at `overlapped`.
@@ -1706,9 +1875,6 @@ unsafe fn accepted_peer(listener: RawSocket, accepted: &OwnedSocket, sqe: &Sqe) 
         return Err(last_error().saturating_neg());
     }
     nonblocking(raw).map_err(|error| error.raw_os_error().unwrap_or(sys::WSAEINVAL))?;
-    if socket(super::number(accepted.as_socket())) != raw {
-        return Err(WSAEMFILE);
-    }
     let len = pointer::<u32>(sqe.off);
     // SAFETY: the caller's contract: the storage has room for the length that it names.
     let mut name_len = c_int::try_from(unsafe { len.read() }).unwrap_or(0);
@@ -1721,9 +1887,15 @@ unsafe fn accepted_peer(listener: RawSocket, accepted: &OwnedSocket, sqe: &Sqe) 
     Ok(())
 }
 
-/// `WSAEMFILE`: the handle of an accepted socket has significant bits above the low 32, so no
-/// completion can hold it.
+/// `WSAEMFILE`: the handle of a new socket has significant bits above the low 32, so no entry can
+/// name it.
 const WSAEMFILE: c_int = 10024;
+
+/// Whether an entry can name `socket`: its handle has no significant bit above the low 32, so the
+/// number of the entry extends to the handle again ([`socket`]).
+pub(crate) fn fits(socket: BorrowedSocket<'_>) -> bool {
+    self::socket(super::number(socket)) == socket.as_raw_socket()
+}
 
 /// A `ConnectEx` of the socket of `sqe` to its address, after a bind to the wildcard address of its
 /// family.
@@ -1878,11 +2050,13 @@ fn nonblocking(socket: RawSocket) -> io::Result<()> {
     Ok(())
 }
 
-/// A new nonblocking overlapped socket of `family` and `kind`, which no child process inherits.
+/// A new nonblocking overlapped socket of `family` and `kind`, which no child process inherits, and
+/// which an entry can name.
 ///
 /// # Errors
 ///
-/// The error of `WSASocketW` or of `ioctlsocket`.
+/// The error of `WSASocketW` or of `ioctlsocket`, or `WSAEMFILE` when an entry cannot name the
+/// socket ([`fits`]).
 #[expect(unsafe_code, reason = "the call gives a new socket")]
 pub(crate) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<OwnedSocket> {
     startup()?;
@@ -1894,6 +2068,9 @@ pub(crate) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<OwnedSocke
     }
     // SAFETY: the call gave a new socket that nothing else owns.
     let socket = unsafe { OwnedSocket::from_raw_socket(raw) };
+    if !fits(socket.as_socket()) {
+        return Err(io::Error::from_raw_os_error(WSAEMFILE));
+    }
     nonblocking(raw)?;
     Ok(socket)
 }

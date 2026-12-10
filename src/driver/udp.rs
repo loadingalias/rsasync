@@ -951,7 +951,7 @@ pub(crate) fn received_datagram(result: i32, held: &mut Held) -> Option<(io::Res
 
 /// Makes a UDP socket with `options`, and binds it to the address of `storage` at once. Gives the
 /// socket and its local address.
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 pub(super) fn bound_now(
     (storage, len): (SockAddrStorage, u32),
     options: UdpOptions,

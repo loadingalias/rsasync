@@ -45,7 +45,7 @@ impl Completion {
     }
 
     /// The operation, in the table of its home.
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     pub(super) const fn op(&self) -> OpId {
         self.id
     }

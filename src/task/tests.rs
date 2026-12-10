@@ -40,7 +40,7 @@ pub(crate) async fn yield_once() {
 /// Waits for the next wake of the task.
 #[cfg(all(
     not(loom),
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) async fn next_wake() {
@@ -61,7 +61,7 @@ pub(crate) async fn next_wake() {
 /// polls up to a full queue of tasks in one turn.
 #[cfg(all(
     not(loom),
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) async fn wake_after(time: core::time::Duration) {

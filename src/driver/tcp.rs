@@ -545,19 +545,19 @@ impl Regions {
 
     /// Moves each region of `other` after the regions of this one. It allocates only when these
     /// regions have no room.
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     pub(super) fn append(&mut self, other: &mut Self) {
         self.leases.append(&mut other.leases);
     }
 
     /// No regions, with room for `regions` of them, or `None` when the allocator refuses.
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     pub(super) fn try_room(regions: usize) -> Option<Self> {
         Self::try_with_capacity(regions)
     }
 
     /// Takes away the last region.
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     pub(super) fn pop_last(&mut self) -> Option<Lease> {
         self.leases.pop()
     }
@@ -1536,7 +1536,7 @@ impl Directions {
     }
 
     /// Takes the connection that the listener keeps, with the address of its peer.
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     pub(super) fn take_connection(&mut self) -> Option<(Handle, SockAddrStorage, u32)> {
         match self.kept.take() {
             Some(Kept::Connection { fd, peer, peer_len }) => Some((fd, peer, peer_len)),
@@ -1549,14 +1549,14 @@ impl Directions {
 
     /// Whether the directions hold nothing for a later operation: no kept result, and no failure
     /// and no count of the write direction.
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     pub(super) fn is_clear(&self) -> bool {
         self.kept.is_none() && self.sent == Sent::Ok && self.unreported == 0
     }
 
     /// Takes from `earlier` the state of the direction of an operation of `kind`: what its receives
     /// or accepts keep, or the progress of its sends.
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     pub(super) fn inherit(&mut self, earlier: &mut Self, kind: Kind) {
         if kind.writes() {
             (self.sent, self.unreported, self.counted) = (earlier.sent, earlier.unreported, earlier.counted);
@@ -1953,7 +1953,7 @@ pub(super) fn abandon(resources: &mut Resources, tag: Tag, result: i32, mut held
     }
     let Some(resource) = tag.resource else {
         return cfg_select! {
-            all(feature = "movable", unix) => super::plain::dropped_sent(tag.kind, result, held),
+            feature = "movable" => super::plain::dropped_sent(tag.kind, result, held),
             _ => 0,
         };
     };
@@ -2128,14 +2128,7 @@ impl Driver {
         address: SocketAddr,
         options: TcpOptions,
     ) -> Result<Operation<'static, io::Result<TcpListener>>, Refused<()>> {
-        // A listener on Linux binds again while connections of an earlier one wait in
-        // `TIME_WAIT`. On Windows, `SO_REUSEADDR` lets another socket take a bound port, so the
-        // listener does not set it, as the standard library does.
-        let setup = |socket: Borrowed<'_>| {
-            #[cfg(target_os = "linux")]
-            set_int(socket, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1)?;
-            options.apply(socket)
-        };
+        let setup = |socket: Borrowed<'_>| set_up_listener(socket, options);
         let completion = self.bind_socket(SockAddrStorage::new(address), true, setup)?;
         Ok(Operation::new(completion, bound))
     }
@@ -4211,6 +4204,11 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
             let (vectors, count) = regions.vectors();
             Sqe::writev(fd, vectors, count)
         }
+        #[cfg(all(feature = "movable", target_os = "windows"))]
+        (Kind::Queued, Payload::Queued { regions, .. }, _) => {
+            let (vectors, count) = regions.vectors();
+            Sqe::writev(fd, vectors, count)
+        }
         #[cfg(unix)]
         (Kind::Shutdown, _, _) => Sqe::shutdown(fd, sys::SHUT_WR),
         #[cfg(target_os = "windows")]
@@ -4337,16 +4335,25 @@ const fn running(owned: &super::Owned) -> bool {
     owned.running > 0
 }
 
+/// Sets `options` on the new socket of a listener before its bind. On Linux and macOS, the listener
+/// reuses its address, so it binds again while connections of an earlier one wait in `TIME_WAIT`.
+/// On Windows, `SO_REUSEADDR` lets another socket take a bound port, so the listener does not set
+/// it, as the standard library does.
+fn set_up_listener(socket: Borrowed<'_>, options: TcpOptions) -> io::Result<()> {
+    #[cfg(unix)]
+    set_int(socket, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1)?;
+    options.apply(socket)
+}
+
 /// A new nonblocking TCP socket that listens at the address `storage` of `len` bytes, with
 /// `options`, as [`Driver::bind`] makes it, and its local address. No driver owns the socket.
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 pub(super) fn listening(
     (storage, len): (SockAddrStorage, u32),
     options: TcpOptions,
 ) -> io::Result<(Handle, (SockAddrStorage, u32))> {
     let socket = new_socket(storage.ss_family, sys::SOCK_STREAM)?;
-    set_int(borrow(&socket), sys::SOL_SOCKET, sys::SO_REUSEADDR, 1)?;
-    options.apply(borrow(&socket))?;
+    set_up_listener(borrow(&socket), options)?;
     bind_now(borrow(&socket), &storage, len, true)?;
     let local = local_address(borrow(&socket)).ok_or_else(io::Error::last_os_error)?;
     Ok((socket, local))
@@ -4487,14 +4494,14 @@ pub(super) fn socket_addr(name: Option<(SockAddrStorage, u32)>) -> io::Result<So
 
 /// Whether `fd` is a connected TCP socket that a driver or a movable stream can adopt. When it is,
 /// on Linux and macOS its open file description now has `O_NONBLOCK`, as each socket that a driver
-/// makes has.
+/// makes has. On Windows, an entry can name it ([`iocp::fits`](super::iocp::fits)).
 pub(super) fn adoptable(fd: &Handle) -> bool {
     let stream = int(borrow(fd), sys::SOL_SOCKET, sys::SO_TYPE).is_ok_and(|kind| kind == sys::SOCK_STREAM);
     let tcp = local_address(fd).is_some_and(|(address, len)| address.to_socket_addr(len).is_some());
     let connected = stream && tcp && peer_address(fd).is_some();
     cfg_select! {
         unix => connected && super::pipe::set_nonblocking(borrow(fd), true),
-        _ => connected,
+        _ => connected && super::iocp::fits(borrow(fd)),
     }
 }
 

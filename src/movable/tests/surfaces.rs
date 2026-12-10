@@ -4,22 +4,36 @@
 //! body serves both, as Tokio runs one test body on each scheduler. On the movable surface, the task
 //! goes to the other worker before it closes (`away`), so the close ends each operation at its home
 //! on the worker that it left: the path where a movable resource differs from a resource of a
-//! driver. Its law code is that of the driver (`tcp::Directions`).
+//! driver. Its law code is that of the driver (`tcp::Directions`). The cases after `unix:` hold on
+//! Linux and macOS only: on Windows a send goes whole or fails, and a close of a send that runs
+//! aborts the connection with no count.
 
+#[cfg(unix)]
 use alloc::vec::Vec;
-use core::future::{Future, pending, poll_fn};
+use core::future::Future;
+#[cfg(unix)]
+use core::future::{pending, poll_fn};
 use core::net::SocketAddr;
+#[cfg(unix)]
 use core::pin::Pin;
+#[cfg(unix)]
 use core::task::Poll;
 use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::net;
 use std::thread;
 
+#[cfg(unix)]
 use crate::buffer::{Backing, Lease};
-use crate::driver::tests::{FILL, Log, recorded, taken, until_window_closes};
-use crate::driver::{Backend, Config, Delivery, OperationId, SendCount, TcpOptions};
-use crate::runtime::{Runtime, Shutdown};
+#[cfg(unix)]
+use crate::driver::SendCount;
+#[cfg(unix)]
+use crate::driver::tests::{FILL, until_window_closes};
+use crate::driver::tests::{Log, recorded, taken};
+use crate::driver::{Backend, Config, Delivery, OperationId, TcpOptions};
+use crate::runtime::Runtime;
+#[cfg(unix)]
+use crate::runtime::Shutdown;
 use crate::task::tests::wake_after;
 use crate::task::with_driver;
 
@@ -27,12 +41,14 @@ fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
+#[cfg(unix)]
 fn buffer(capacity: usize) -> Backing {
     Backing::from(Vec::with_capacity(capacity))
 }
 
 /// The sends that can end before one waits in the kernel: each one fills the room that the last
 /// one left.
+#[cfg(unix)]
 const FILLS: usize = 16;
 
 /// Runs `change` on the control of the driver of this thread, under `Delivery::Controlled`, for the
@@ -61,6 +77,7 @@ async fn held(id: OperationId) -> i64 {
 }
 
 /// The bytes that dropped sends had sent, in the report of each worker.
+#[cfg(unix)]
 fn sent(report: &Shutdown) -> u64 {
     report.workers().iter().map(|worker| worker.sent()).sum()
 }
@@ -68,12 +85,13 @@ fn sent(report: &Shutdown) -> u64 {
 /// Gives the cases of `$case`, with their bodies `$body`, a module for each surface, and in each one
 /// a test for each backend of the target.
 macro_rules! surfaces {
-    ([$($case:ident),* $(,)?] $($body:item)*) => {
+    ([$($case:ident),* $(,)?] unix: [$($unix:ident),* $(,)?] $($body:item)*) => {
         /// The local types, in the root of `block_on` on the thread of the test, or on a local
         /// worker.
         mod local {
             use super::*;
             use crate::local::{TcpListener, TcpStream};
+            #[cfg(unix)]
             use crate::runtime::WorkerId;
 
             /// A local task stays on its worker.
@@ -95,6 +113,7 @@ macro_rules! surfaces {
             }
 
             /// A runtime of `config` whose one local worker runs the future of `make`.
+            #[cfg(unix)]
             fn start<F>(config: Config, make: impl FnOnce() -> F + Send + 'static) -> Runtime
             where
                 F: Future<Output = ()> + 'static,
@@ -106,7 +125,7 @@ macro_rules! surfaces {
 
             $($body)*
 
-            backends! { $($case),* }
+            backends! { $($case),* ; unix: $($unix),* }
         }
 
         /// The movable types, in a movable task of a runtime with two movable workers.
@@ -152,6 +171,7 @@ macro_rules! surfaces {
 
             /// A runtime of `config` with two movable workers, one of which runs the future of
             /// `make`.
+            #[cfg(unix)]
             fn start<F>(config: Config, make: impl FnOnce() -> F + Send + 'static) -> Runtime
             where
                 F: Future<Output = ()> + Send + 'static,
@@ -163,15 +183,17 @@ macro_rules! surfaces {
 
             $($body)*
 
-            backends! { $($case),* }
+            backends! { $($case),* ; unix: $($unix),* }
         }
     };
 }
 
 surfaces! {
     [
-        a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send,
         a_close_releases_the_bytes_and_the_connection_that_no_operation_took,
+    ]
+    unix: [
+        a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send,
         a_close_ends_a_send_that_waits_behind_a_dropped_send_unsent_and_releases_its_lease_once,
         a_shutdown_reports_the_bytes_that_a_dropped_send_of_a_dropped_stream_sent,
     ]
@@ -193,6 +215,7 @@ surfaces! {
     /// Leaves `stream` with a dropped send that waits in the kernel: `peer` never reads, so each
     /// send before it took only what fit, until the send buffer was full and the receive window of
     /// the peer closed.
+    #[cfg(unix)]
     async fn stalled(stream: &mut TcpStream, peer: &net::TcpStream) {
         for _ in 0..FILLS {
             let mut send = stream.send(Lease::from(alloc::vec![7; FILL])).unwrap();
@@ -209,6 +232,7 @@ surfaces! {
     /// ends after their terminal events, and its report gives the count of the send: 0, because the
     /// receive window of the peer was closed (`driver::suite`:
     /// `close_cancels_each_dropped_operation_by_its_own_request_and_reports_the_send`).
+    #[cfg(unix)]
     #[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
     fn a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send(
         backend: Backend,
@@ -277,6 +301,7 @@ surfaces! {
     /// hook, before the close returns, and the peer reads none of its bytes (`driver::suite`:
     /// `close_ends_a_waiting_send_unsent_and_releases_its_lease_once`). On the movable surface, the
     /// second send starts on the other worker and waits there for the first.
+    #[cfg(unix)]
     fn a_close_ends_a_send_that_waits_behind_a_dropped_send_unsent_and_releases_its_lease_once(backend: Backend) {
         let log = Log::default();
         let released = log.clone();
@@ -306,6 +331,7 @@ surfaces! {
     /// the task never polled. The stream drops with the send, and the report gives the bytes that
     /// the send had sent: the peer reads exactly that many before the end of the stream. On the
     /// movable surface, the home of the send counts them.
+    #[cfg(unix)]
     fn a_shutdown_reports_the_bytes_that_a_dropped_send_of_a_dropped_stream_sent(backend: Backend) {
         let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

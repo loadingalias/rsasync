@@ -69,7 +69,7 @@ mod iocp;
 mod ipc;
 #[cfg(unix)]
 mod pipe;
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 mod plain;
 #[cfg(unix)]
 mod poller;
@@ -175,18 +175,22 @@ pub(crate) use file::{
     Target, finished, length_of, read as file_read, read_exact as file_read_exact, read_vectored as file_read_vectored,
     written as file_written, written_regions as file_written_regions,
 };
+#[cfg(feature = "movable")]
+pub(crate) use plain::{
+    Direction, PlainFd, QueueHandle, adopt_stream as adopt_plain_stream, local_addr as plain_local_addr,
+    options as plain_options, peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
+    udp_socket as plain_udp_socket,
+};
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use plain::{
-    Direction, PlainFd, QueueHandle, Room, Single, adopt_stream as adopt_plain_stream, connection as plain_connection,
-    ipc_peer as plain_ipc_peer, local_addr as plain_local_addr, made as plain_made, opened_file as plain_opened_file,
-    options as plain_options, peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
-    udp_socket as plain_udp_socket, unroomed,
+    Room, Single, connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made,
+    opened_file as plain_opened_file, unroomed,
 };
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use process::{Exit, MovableChild, Signals, spawned_movable};
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 pub(crate) use udp::{received_datagram, sent_batch, sent_datagram};
 
 /// The owner of what an operation makes: the caller of the driver or a local type, whose resources
@@ -523,7 +527,7 @@ pub(crate) struct Held {
     /// The report of a close.
     pub(crate) closed: Option<Closed>,
     /// The descriptor and the chain of an operation of a movable resource, which no driver owns.
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     pub(crate) plain: Option<plain::Plain>,
     /// The resources of the kind of the operation. Its start sets the variant, and nothing
     /// changes the variant before the terminal event.
@@ -545,7 +549,7 @@ impl Held {
             #[cfg(target_os = "linux")]
             called: false,
             error: None,
-            #[cfg(all(feature = "movable", unix))]
+            #[cfg(feature = "movable")]
             plain: None,
         }
     }
@@ -579,7 +583,7 @@ pub(crate) enum Payload {
     Regions(Regions),
     /// The regions of the drain of the send queue of a movable stream, and that queue, which the
     /// end of each send of the drain updates ([`plain::drained`]).
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     Queued { regions: Regions, queue: Arc<plain::Queue> },
     /// The socket that the bind or the connect of a movable IPC resource made at once, and the
     /// lock of a listener ([`plain::made`]).
@@ -1949,7 +1953,7 @@ pub struct Driver {
     /// The operations of movable resources that wait here before their submission: for an earlier
     /// operation of their direction, or for room in the queue. At most one entry for each
     /// operation.
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     following: Vec<OpId>,
     /// The pipe operations whose next entry the home pushes after the harvest, on a ring that waits
     /// for the readiness of a pipe first ([`tcp::Path::PipeAfterPoll`]). At most one entry for each
@@ -2086,6 +2090,8 @@ impl Driver {
             waiting: room(config.operations as usize).map_err(refused)?,
             #[cfg(feature = "local")]
             wakes,
+            #[cfg(feature = "movable")]
+            following: room(config.operations as usize).map_err(refused)?,
             #[cfg(feature = "local")]
             consumers: home::Consumers::new(config.operations).map_err(refused)?,
             control: None,
@@ -2299,7 +2305,7 @@ impl Driver {
             jobs: room(config.operations as usize).map_err(refused)?,
             #[cfg(feature = "local")]
             wakes,
-            #[cfg(all(feature = "movable", unix))]
+            #[cfg(feature = "movable")]
             following: room(config.operations as usize).map_err(refused)?,
             stepping: room(config.operations as usize).map_err(refused)?,
             #[cfg(feature = "local")]
@@ -2492,7 +2498,7 @@ impl Driver {
         }
         // Start the operations that waited for an operation that ended, and end the closes.
         self.attend();
-        #[cfg(all(feature = "movable", unix))]
+        #[cfg(feature = "movable")]
         self.follow();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.start_waiting();
@@ -2687,7 +2693,7 @@ impl Driver {
             control.deliver_all();
         }
         // An operation that waits for an earlier one of its direction never ran, so it ends now.
-        #[cfg(all(feature = "movable", unix))]
+        #[cfg(feature = "movable")]
         self.end_following();
         // A spawn cannot be cancelled, and its child starts at the end of its job, so teardown
         // applies the end of each child after each spawn ended.
@@ -2929,25 +2935,22 @@ impl Driver {
         };
         let mut sqe = None;
         // The socket that the operation made and holds, as a connect holds its new socket.
-        #[cfg(unix)]
         let mut made = None;
         slot.update(id, |held| {
             if let Some(held) = held {
-                #[cfg(unix)]
-                {
-                    made = held.accepted;
-                }
+                made = held.accepted;
                 sqe = Some(entry(held));
             }
         });
         if let Some(sqe) = sqe {
-            let resource = self.table.resources(id).and_then(|tag| tag.resource);
             // An entry waits on the readiness of the resource of its tag, or else of the socket
             // that its operation made. That socket has the registration of a resource, and a
             // one-shot registration of its descriptor would replace it, so that no later receive
-            // or send of the socket could wait.
+            // or send of the socket could wait. On IOCP, the entry takes the facts of that socket,
+            // which its port holds: an entry with no token is a call on a socket of no port.
+            let resource = self.table.resources(id).and_then(|tag| tag.resource).or(made);
             #[cfg(unix)]
-            let token = resource.or(made).map(|resource| poller::Token {
+            let token = resource.map(|resource| poller::Token {
                 index: resource.index,
                 generation: resource.generation,
             });
@@ -3211,9 +3214,9 @@ impl Driver {
         };
         match tag.resource {
             Some(resource) => self.start(id, resource, tag.kind),
-            #[cfg(all(feature = "movable", unix))]
+            #[cfg(feature = "movable")]
             None => self.advance(id),
-            #[cfg(not(all(feature = "movable", unix)))]
+            #[cfg(not(feature = "movable"))]
             None => true,
         }
     }
@@ -3253,7 +3256,7 @@ impl Driver {
             self.complete_now(id, -ECANCELED);
             return;
         }
-        #[cfg(all(feature = "movable", unix))]
+        #[cfg(feature = "movable")]
         if self.unfollow(id) {
             self.complete_now(id, -ECANCELED);
             return;
@@ -3330,7 +3333,7 @@ impl Driver {
         let (wakes, consumers) = (&mut self.wakes, &mut self.consumers);
         #[cfg(unix)]
         let (children, ring_wait) = (&mut self.children, self.report.route(Call::WaitChild) == Route::Ring);
-        #[cfg(all(feature = "movable", unix))]
+        #[cfg(feature = "movable")]
         let following = &mut self.following;
         #[cfg(target_os = "linux")]
         let stepping = &mut self.stepping;
@@ -3456,7 +3459,7 @@ impl Driver {
                     // A send of the drain of a movable send queue goes again with the regions that
                     // wait, at this home, after the harvest: the table does not see this completion
                     // ([`plain::drained`]). Its last one ends it.
-                    #[cfg(all(feature = "movable", unix))]
+                    #[cfg(feature = "movable")]
                     Kind::Queued if tag.resource.is_none() => {
                         let mut again = false;
                         slot.update(id, |held| {
@@ -3904,7 +3907,7 @@ impl Drop for Driver {
         #[cfg(feature = "local")]
         self.settle_messages();
         // The kernel uses nothing of an operation that waits for its start, so it leaks nothing.
-        #[cfg(all(feature = "movable", unix))]
+        #[cfg(feature = "movable")]
         self.end_following();
         let busy = self.busy();
         for entry in &self.shared.entries {

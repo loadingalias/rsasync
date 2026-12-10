@@ -1081,8 +1081,14 @@ impl Pool {
         loop {
             match look {
                 // The verification form has no timed park, and its models run no monitor loop.
-                #[cfg(not(all(test, loom)))]
+                #[cfg(all(unix, not(all(test, loom))))]
                 Look::Busy => thread::park_timeout(INTERVAL),
+                // A timed park of Windows ends at the resolution of the system timer, about
+                // 15.6 ms, and a sleep ends at a high-resolution timer. An unpark in the sleep
+                // leaves its token, so the next park returns at once, and a close waits at most
+                // one interval.
+                #[cfg(all(target_os = "windows", not(all(test, loom))))]
+                Look::Busy => thread::sleep(INTERVAL),
                 _ => thread::park(),
             }
             // Ordering: `Acquire` reads the close, which unparks this thread after it.

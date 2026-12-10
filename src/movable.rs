@@ -1,6 +1,6 @@
 //! The I/O types of a movable task: TCP resources, UDP sockets, IPC streams, pipe ends, files and
 //! directories, and child processes that are `Send`, so that a task keeps them on each worker that
-//! polls it, and [`signal`] streams.
+//! polls it, and `signal` streams. Windows has the TCP and UDP types.
 //!
 //! A call of this module submits its operation to the driver of the owner of the thread that makes
 //! the call: a worker of a [`Runtime`](crate::runtime::Runtime), or the owner of
@@ -29,9 +29,11 @@
 //!   events. A drop of the resource cancels them too, with no future, and the socket closes when
 //!   they ended.
 //!
-//! The types run on io_uring and epoll on Linux, and on kqueue on macOS. An operation that waits
-//! on epoll or kqueue waits at its home, in a one-shot registration of the socket in the poller of
-//! that worker, and the home runs its call when the socket is ready.
+//! The types run on io_uring and epoll on Linux, on kqueue on macOS, and on IOCP and IoRing on
+//! Windows. An operation that waits on epoll or kqueue waits at its home, in a one-shot
+//! registration of the socket in the poller of that worker, and the home runs its call when the
+//! socket is ready. On Windows, the socket joins no port: the call ends at an event of its home,
+//! which a wait completion packet gives to the port of that worker.
 //!
 //! ```no_run
 //! use rsasync::buffer::{Backing, Buffer as _, Lease};
@@ -76,20 +78,29 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, ready};
 use std::io;
+// The descriptor of a socket, as the platform names it.
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(target_os = "windows")]
+use std::os::windows::io::OwnedSocket as OwnedFd;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
-    self, Accepted, ChildOptions, Closed, Direction, Ended, Held, MovableChild, Peer, PlainFd, QueueHandle, Refused,
-    Regions, Room, SendLimits, Signal, SignalChildError, Single, Stale, TcpOptions, Wait,
+    self, Accepted, Closed, Direction, Ended, Held, PlainFd, QueueHandle, Refused, Regions, SendLimits, TcpOptions,
 };
+#[cfg(unix)]
+use crate::driver::{ChildOptions, MovableChild, Peer, Room, Signal, SignalChildError, Single, Stale, Wait};
 use crate::local::{rewrap, submit_any};
 
+#[cfg(unix)]
 pub mod file;
 pub mod udp;
 
+#[cfg(unix)]
 pub use file::{Directory, File, rename, unlink};
 pub use udp::UdpSocket;
 
@@ -218,9 +229,10 @@ impl TcpStream {
 
     /// Takes `fd`, a connected TCP socket, as a stream that moves with its task, with the checks of
     /// [`local::TcpStream::adopt`](crate::local::TcpStream::adopt): for example the socket of a
-    /// `std::net::TcpStream` whose clone the caller keeps. The stream sets `O_NONBLOCK` of the open
-    /// file description, which each handle of the socket shares. The memory of the stream is
-    /// charged to the budget of the runtime.
+    /// `std::net::TcpStream` whose clone the caller keeps. On Linux and macOS, the stream sets
+    /// `O_NONBLOCK` of the open file description, which each handle of the socket shares. On
+    /// Windows, the socket can be on the port of another runtime: no call of the stream completes
+    /// there. The memory of the stream is charged to the budget of the runtime.
     ///
     /// # Errors
     ///
@@ -477,12 +489,14 @@ impl TcpStream {
 /// accept took stays with the listener, and the next accept gives it. A drop of the listener
 /// cancels its accept and closes the socket when the accept ended. The socket file stays at its
 /// path, and the lock of the path ends with the socket.
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct IpcListener {
     socket: PlainFd,
     accepts: Direction,
 }
 
+#[cfg(unix)]
 impl IpcListener {
     /// Binds an IPC listener at `path`, as
     /// [`local::IpcListener::bind`](crate::local::IpcListener::bind) does: the socket file has
@@ -540,6 +554,7 @@ impl IpcListener {
 
 /// A connected IPC stream that moves with its task: a Unix-domain stream socket, with the stream
 /// rules of a [`TcpStream`].
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct IpcStream {
     socket: PlainFd,
@@ -547,6 +562,7 @@ pub struct IpcStream {
     write: Direction,
 }
 
+#[cfg(unix)]
 impl IpcStream {
     fn new(socket: PlainFd) -> Self {
         Self {
@@ -665,12 +681,14 @@ impl IpcStream {
 /// A receive borrows the reader, so one receive runs at a time. The stream rules of a
 /// [`TcpStream`] apply: a dropped receive leaves its bytes to the next receive. A drop of the
 /// reader cancels its receive, and closes the descriptor when the receive ended.
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct PipeReader {
     pipe: PlainFd,
     read: Direction,
 }
 
+#[cfg(unix)]
 impl PipeReader {
     /// Takes `fd`, the read end of a pipe or a FIFO, as
     /// [`local::PipeReader::adopt`](crate::local::PipeReader::adopt) does, with no resource slot of
@@ -731,12 +749,14 @@ impl PipeReader {
 /// apply: a dropped send runs on, and a failed or partial dropped send fails the writer. A drop of
 /// the writer cancels its send and closes the descriptor when the send ended: the reader then reads
 /// the end of the stream.
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct PipeWriter {
     pipe: PlainFd,
     write: Direction,
 }
 
+#[cfg(unix)]
 impl PipeWriter {
     /// Takes `fd`, the write end of a pipe or a FIFO, as [`PipeReader::adopt`] takes a read end.
     ///
@@ -807,6 +827,7 @@ impl PipeWriter {
 ///
 /// Its end policy applies at [`Child::close`] and at its drop, at its home: a child with `End::Kill`
 /// dies, and a child with `End::Keep` runs on, and its home still reaps it.
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct Child {
     /// The write end of the standard input, when the command piped it.
@@ -821,8 +842,10 @@ pub struct Child {
 }
 
 /// The memory of each piped standard stream of a child, in the order input, output, error.
+#[cfg(unix)]
 type Rooms = [Option<Room>; 3];
 
+#[cfg(unix)]
 impl Child {
     /// The memory of a pipe end for each stream that `piped` names.
     fn rooms(piped: [bool; 3]) -> Result<Rooms, driver::Reason> {
@@ -995,6 +1018,7 @@ impl Child {
 ///
 /// The [`SignalError`](driver::SignalError) of the driver, and `NoDriver` when no driver runs on
 /// this thread.
+#[cfg(unix)]
 pub fn signal(
     signal: driver::Signal,
     escalation: driver::Escalation,
@@ -1205,6 +1229,7 @@ fn accepted(queue: Option<&QueueHandle>) -> io::Result<Accepted> {
 enum Place<'a> {
     Borrowed(&'a mut Direction),
     Owned(Direction),
+    #[cfg(unix)]
     Single(Single),
 }
 
@@ -1238,6 +1263,7 @@ impl<'a, T> Operation<'a, T> {
     }
 
     /// The operation of a file or of a path, which the future owns.
+    #[cfg(unix)]
     const fn single(single: Single, output: fn(i32, &mut Held) -> Option<T>) -> Self {
         Self {
             place: Place::Single(single),
@@ -1258,6 +1284,7 @@ impl<'a, T> Operation<'a, T> {
         match &self.place {
             Place::Borrowed(direction) => direction.id(),
             Place::Owned(direction) => direction.id(),
+            #[cfg(unix)]
             Place::Single(single) => Some(single.id()),
         }
     }
@@ -1270,6 +1297,7 @@ impl<'a, T> Operation<'a, T> {
             match &self.place {
                 Place::Borrowed(direction) => direction.cancel(),
                 Place::Owned(direction) => direction.cancel(),
+                #[cfg(unix)]
                 Place::Single(single) => single.cancel(),
             }
         }
@@ -1302,6 +1330,7 @@ impl<T> Future for Operation<'_, T> {
         let taken = ready!(match &mut self.place {
             Place::Borrowed(direction) => direction.poll(cx, output),
             Place::Owned(direction) => direction.poll(cx, output),
+            #[cfg(unix)]
             Place::Single(single) => single.poll(cx, output),
         });
         self.done = true;
@@ -1319,6 +1348,7 @@ impl<T> Drop for Operation<'_, T> {
             match &mut self.place {
                 Place::Borrowed(direction) => direction.forgo(cancelled),
                 Place::Owned(direction) => direction.forgo(cancelled),
+                #[cfg(unix)]
                 Place::Single(_) => {}
             }
         }
@@ -1331,6 +1361,7 @@ impl<T> fmt::Debug for Operation<'_, T> {
         match &self.place {
             Place::Borrowed(direction) => debug.field("direction", direction),
             Place::Owned(direction) => debug.field("direction", direction),
+            #[cfg(unix)]
             Place::Single(single) => debug.field("operation", single),
         };
         debug.finish_non_exhaustive()

@@ -6,36 +6,36 @@
 //! close of each resource. Then a shutdown cancels the task that still waits, and it reports no
 //! live debt.
 //!
-//! Run it on Linux or macOS with `cargo run -p movable_only`. It prints one line for each outcome.
+//! Run it on Linux, macOS, or Windows with `cargo run -p movable_only`. It prints one line for each outcome.
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod journey;
 
 /// Runs the example, and prints its outcomes on standard output.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     journey::run(&mut std::io::stdout().lock())
 }
 
-/// The movable workers need Linux or macOS on x86_64 or aarch64.
+/// The movable workers need Linux, macOS, or Windows on x86_64 or aarch64.
 #[cfg(not(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
-    Err("the movable-only example needs Linux or macOS on x86_64 or aarch64".into())
+    Err("the movable-only example needs Linux, macOS, or Windows on x86_64 or aarch64".into())
 }
 
 /// The outcomes that the example prints.
 #[cfg(test)]
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 // The same text as the expected output in `docs/content/mixed-mode.md`, Run the examples. Edit both.
@@ -52,7 +52,7 @@ shutdown: 1 movable task cancelled, 0 operations of debt, grace period expired: 
 /// The example prints the documented outcomes.
 #[cfg(test)]
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]

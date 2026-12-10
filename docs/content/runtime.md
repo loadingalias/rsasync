@@ -504,8 +504,9 @@ CPU work that cannot yield goes to the [compute service](blocking-service.md#the
 ## Run the examples
 
 These examples use the runtime on Linux and macOS, with the same output on both.
-`standard_futures` also runs on Windows, with the same output. The others need pipes, children,
-movable I/O types, or the user ID of an IPC peer, which Windows does not have in this form. Each
+`standard_futures`, `movable_only`, and `mixed_mode` also run on Windows, with the same output.
+The others need pipes, children, or the user ID of an IPC peer, which Windows does not have in this
+form. Each
 one prints one line for each outcome, and it ends with a shutdown that has no live debt. The three
 examples of `rsasync::local` each run one task on worker 0.
 

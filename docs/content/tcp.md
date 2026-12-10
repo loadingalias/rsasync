@@ -48,8 +48,9 @@ one time. A receive and a send take the stream or its half: `driver.recv(&mut st
 
 ## Bind and listen
 
-`Driver::bind` makes a nonblocking socket, sets its options, binds it, and listens on it. The
-listener reuses its address (`SO_REUSEADDR`), as `std` does. Its backlog is the most that the
+`Driver::bind` makes a nonblocking socket, sets its options, binds it, and listens on it. On
+Linux and macOS, the listener reuses its address (`SO_REUSEADDR`), as `std` does. On Windows it
+does not, because there the option lets another socket take a bound port. Its backlog is the most that the
 kernel takes (`net.core.somaxconn`). The listener gives its local address with
 `TcpListener::local_addr`, for example the port of a bind to port 0.
 
@@ -567,7 +568,8 @@ echoes one message on the connection.
 ## Use TCP from a movable task
 
 A [movable task](runtime.md#spawn-movable-work) uses `rsasync::movable::TcpListener` and
-`rsasync::movable::TcpStream` (io_uring and epoll on Linux, kqueue on macOS). They are `Send`, so the task
+`rsasync::movable::TcpStream` (io_uring and epoll on Linux, kqueue on macOS, IOCP and IoRing on
+Windows). They are `Send`, so the task
 keeps them on each worker that polls it. A movable resource has no home. It owns its socket, and
 only its operations have a home:
 
@@ -584,7 +586,7 @@ only its operations have a home:
 | `TcpListener::bind(address, options)`, `listener.local_addr()` | `Driver::bind`, `TcpListener::local_addr` |
 | `listener.accept()` | `Driver::accept` |
 | `TcpStream::connect(address, options)` | `Driver::connect` |
-| `TcpStream::adopt(fd)`: a connected TCP socket, for example of a `std::net::TcpStream` whose clone you keep | `Driver::adopt_stream`, with its refusal `Reason::NotTcp`, and `Reason::Budget` or `Reason::Allocation` for the memory of the stream. It sets `O_NONBLOCK` of the open file description, which each handle of the socket shares. The stream has no home, so the adoption registers nothing. A movable stream has no `into_fd` |
+| `TcpStream::adopt(fd)`: a connected TCP socket (`OwnedFd`, or `OwnedSocket` on Windows), for example of a `std::net::TcpStream` whose clone you keep | `Driver::adopt_stream`, with its refusal `Reason::NotTcp`, and `Reason::Budget` or `Reason::Allocation` for the memory of the stream. On Linux and macOS, it sets `O_NONBLOCK` of the open file description, which each handle of the socket shares. The stream has no home, so the adoption registers nothing: on Windows, the socket can stay on the port of another runtime, and no call of the stream completes there. A movable stream has no `into_fd` |
 | `stream.recv(backing)`, `stream.send(lease)`, `stream.send_vectored(regions)` | `Driver::recv`, `Driver::send`, `Driver::send_vectored` |
 | `stream.recv_selected()` | `Driver::recv_selected`, into the provided buffers of the driver of the worker |
 | `stream.poll_recv_selected(cx)` | The same receive with no future: see [Share one stream among tasks](#share-one-stream-among-tasks) |
@@ -596,12 +598,13 @@ only its operations have a home:
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 
 Each call gives a `rsasync::movable::Operation` future, with `cancel()` and the same outputs as
-on the driver. [IPC streams](ipc-streams.md#use-ipc-streams-from-a-movable-task) and
-[pipe ends](pipes.md#use-pipes-from-a-movable-task) are movable too.
-A movable task registers a [signal stream](signals.md#use-signals-from-a-task) with
-`rsasync::movable::signal`, and it owns [child processes](processes.md#use-child-processes-from-a-movable-task)
-with `rsasync::movable::Child`. [UDP sockets](udp.md#use-udp-from-a-movable-task) and
-[files](files.md#use-files-from-a-movable-task) are movable too.
+on the driver. [UDP sockets](udp.md#use-udp-from-a-movable-task) are movable too. On Linux and
+macOS, so are [IPC streams](ipc-streams.md#use-ipc-streams-from-a-movable-task),
+[pipe ends](pipes.md#use-pipes-from-a-movable-task), and
+[files](files.md#use-files-from-a-movable-task). There, a movable task registers a
+[signal stream](signals.md#use-signals-from-a-task) with `rsasync::movable::signal`, and it owns
+[child processes](processes.md#use-child-processes-from-a-movable-task) with
+`rsasync::movable::Child`.
 
 A movable resource charges its memory to the one budget of the runtime, as each worker charges
 its tables there: the socket of each stream and listener, and the state that a direction keeps
