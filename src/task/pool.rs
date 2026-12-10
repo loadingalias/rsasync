@@ -552,11 +552,8 @@ impl Shared {
     }
 
     /// Whether a queue or a list of a worker holds a task that worker `lane` can take: the last
-    /// look of a worker that parks. The list of a worker that a spread spawn woke is its own.
-    #[cfg(all(
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    /// look of a worker that parks, and the first look of a search. The list of a worker that a
+    /// spread spawn woke is its own.
     fn has_work(&self, lane: u32) -> bool {
         // Ordering: `Relaxed`: the fence before this look orders it, as in `balance`.
         (0..).zip(self.lanes.iter()).any(|(index, other)| {
@@ -1271,7 +1268,8 @@ impl Pool {
         let shared = &*self.shared;
         let lanes = self.lanes();
         // Ordering: `Relaxed`: the count is a hint.
-        if lanes < 2 || 2 * shared.searching.load(Ordering::Relaxed) >= lanes {
+        // A look with loads first: an idle worker that finds no work writes no count.
+        if lanes < 2 || 2 * shared.searching.load(Ordering::Relaxed) >= lanes || !shared.has_work(lane) {
             return None;
         }
         shared.searching.fetch_add(1, Ordering::Relaxed);
