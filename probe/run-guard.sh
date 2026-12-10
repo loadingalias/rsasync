@@ -37,6 +37,8 @@
 # movable echo with the local echo (R538).
 #
 # `GUARD_TARGET` selects another target of 16 vCPUs, for example `aws-linux-x64-ubuntu2604`.
+# `GUARD_RECEIVES` gives the receives of the local echo (`multi` when absent): `pool` receives into a
+# buffer of the task, as the movable echo does.
 set -euo pipefail
 
 target="${GUARD_TARGET:-aws-linux-arm64-ubuntu2604}"
@@ -177,7 +179,7 @@ done | tee "$evidence/binaries.txt"
 echo "built after $(( $(date +%s) - started )) s"
 
 serve() { # binary, workers, stall
-    local workers="--workers $2 --receives multi"
+    local workers="--workers $2 --receives ${GUARD_RECEIVES:-multi}"
     { [ "${GUARD_ECHO:-local}" = movable ] || [ "$1" = movable ]; } && workers="--workers 0 --movable $2 --echo movable${3:+ --stall $3}"
     local command="server $workers --port 7000 --completions 64"
     [ "$1" = tokio ] && command="$2 7000 ${3:-0:0}" && command="${command%:*} ${command##*:}"
