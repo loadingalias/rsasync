@@ -18,7 +18,7 @@
 # prints each of them after a line `=== <file>`, because an ephemeral host keeps no file.
 param(
     [string]$Cells = '1000:100000:4 10000:100000:4',
-    [string]$Order = 'base movable movable base base movable movable base',
+    [string]$Order = 'base plain movable movable plain base base plain movable movable plain base',
     [int]$Window = 20,
     [int]$Warmup = 10
 )
