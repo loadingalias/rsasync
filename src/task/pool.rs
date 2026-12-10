@@ -295,6 +295,8 @@ pub(super) struct Shared {
     searching: AtomicU32,
     /// The next lane for a spawn or a wake of a parked worker from another thread.
     spread: AtomicU32,
+    /// A balance woke a worker that has not come back from its park yet.
+    waking: AtomicBool,
     /// The mark of an idle pool: the monitor waits with no deadline, and the next worker that comes
     /// back from its park ends the mark and wakes it.
     idle: AtomicBool,
@@ -490,18 +492,29 @@ impl Shared {
         // push. Without them, a worker could park while another holds work that it pushed.
         atomic::fence(Ordering::SeqCst);
         // Ordering: `Relaxed`: the fence orders these loads after the push.
-        if self.searching.load(Ordering::Relaxed) == 0 && self.parked.load(Ordering::Relaxed) > 0 {
-            self.unpark_one();
+        // One woken worker at a time, which searches when it runs: else each push of one harvest
+        // wakes another worker before the first one runs.
+        if self.searching.load(Ordering::Relaxed) == 0
+            && self.parked.load(Ordering::Relaxed) > 0
+            && !self.waking.swap(true, Ordering::Relaxed)
+            && self.claim_parked(AWAKE).map(|lane| self.wake_lane(lane)).is_none()
+        {
+            self.waking.store(false, Ordering::Relaxed);
         }
     }
 
-    /// Wakes one parked worker, as `claim_parked` selects it. The wake ends its park at once: a
-    /// wake in the outbox of this worker would wait for its next drive, after a long poll or a local
-    /// task that blocks, and the claim took the mark that another wake would find.
+    /// Wakes one parked worker, as `claim_parked` selects it.
     fn unpark_one(&self) {
         if let Some(lane) = self.claim_parked(AWAKE) {
-            let _ = self.lanes[lane as usize].owner.with(|home| home.wake_root_now());
+            self.wake_lane(lane);
         }
+    }
+
+    /// Ends the park of the worker of `lane`, which a claim marked, at once: a wake in the outbox of
+    /// this worker would wait for its next drive, after a long poll or a local task that blocks,
+    /// and the claim took the mark that another wake would find.
+    fn wake_lane(&self, lane: u32) {
+        let _ = self.lanes[lane as usize].owner.with(|home| home.wake_root_now());
     }
 
     /// Takes the mark of one parked worker, from the next lane in turn. The park word of the worker
@@ -715,6 +728,7 @@ impl Pool {
             parked: AtomicU32::new(0),
             searching: AtomicU32::new(0),
             spread: AtomicU32::new(0),
+            waking: AtomicBool::new(false),
             idle: AtomicBool::new(false),
             wanted: AtomicU32::new(0),
             monitor: Late::new(None),
@@ -1179,6 +1193,10 @@ impl Pool {
     pub(crate) fn unpark(&self, lane: u32) {
         let shared = &*self.shared;
         let mine = &shared.lanes[lane as usize];
+        // Ordering: `Relaxed`: the mark is a hint. A load first, so most returns write nothing.
+        if shared.waking.load(Ordering::Relaxed) {
+            shared.waking.store(false, Ordering::Relaxed);
+        }
         // Ordering: `Relaxed`: the counts are hints. A claim took the count of a worker that it
         // marked, and the next turn ends the mark of a spread spawn.
         if mine
