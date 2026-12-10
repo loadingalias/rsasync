@@ -529,6 +529,10 @@ pub(crate) struct Held {
     /// The descriptor and the chain of an operation of a movable resource, which no driver owns.
     #[cfg(feature = "movable")]
     pub(crate) plain: Option<plain::Plain>,
+    /// The receive waits for data before its first try (`IORING_RECVSEND_POLL_FIRST`): the receive
+    /// before it on its direction did not fill its buffer, so the socket is likely empty.
+    #[cfg(feature = "movable")]
+    pub(crate) poll_first: bool,
     /// The resources of the kind of the operation. Its start sets the variant, and nothing
     /// changes the variant before the terminal event.
     pub(crate) payload: Payload,
@@ -551,6 +555,8 @@ impl Held {
             error: None,
             #[cfg(feature = "movable")]
             plain: None,
+            #[cfg(feature = "movable")]
+            poll_first: false,
         }
     }
 }

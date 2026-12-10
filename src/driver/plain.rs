@@ -40,7 +40,7 @@ use core::mem::{self, MaybeUninit};
 use core::net::SocketAddr;
 #[cfg(unix)]
 use core::sync::atomic::AtomicU32;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, ready};
 use std::io;
 #[cfg(unix)]
@@ -91,13 +91,16 @@ pub(crate) struct Descriptor {
     gate: std::sync::RwLock<()>,
     /// The lock of an IPC listener, which keeps the path of the listener while the socket lives.
     _lock: Option<Lock>,
+    /// The last receive did not fill its buffer, so the socket is likely empty: the next receive
+    /// waits for data before its first try (`IORING_RECVSEND_POLL_FIRST`).
+    empty: AtomicBool,
     /// The driver whose port the socket joined at its first operation, [`UNJOINED`] before it, and
     /// [`NO_PORT`] when that port refused it. The socket stays on that port for its life.
     #[cfg(target_os = "windows")]
     port: core::sync::atomic::AtomicU64,
     /// The socket skips the packet of a call that ends at once on its port.
     #[cfg(target_os = "windows")]
-    skips: core::sync::atomic::AtomicBool,
+    skips: AtomicBool,
     _charge: Permit,
 }
 
@@ -224,10 +227,11 @@ impl Room {
             #[cfg(target_os = "macos")]
             gate: std::sync::RwLock::new(()),
             _lock: lock,
+            empty: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             port: core::sync::atomic::AtomicU64::new(UNJOINED),
             #[cfg(target_os = "windows")]
-            skips: core::sync::atomic::AtomicBool::new(false),
+            skips: AtomicBool::new(false),
             _charge: self.charge,
         };
         crate::memory::init(self.memory, descriptor)
@@ -816,8 +820,11 @@ pub(crate) struct Direction {
 impl Direction {
     /// Starts a receive into `buffer` on `socket`, with `driver` as its home.
     pub(crate) fn recv(&mut self, driver: &mut Driver, fd: &PlainFd, buffer: Backing) -> Result<(), Refused<Backing>> {
+        // Ordering: `Relaxed`: a hint, which the receive before this one on the direction set.
+        let poll_first = fd.empty.load(Ordering::Relaxed);
         self.begin(driver, fd, (Kind::Recv, 1), buffer, |buffer| Held {
             loan: Some(WriteLoan::new(buffer)),
+            poll_first,
             ..Held::default()
         })
     }
@@ -1042,6 +1049,14 @@ impl Direction {
         let (kind, id) = (tail.kind, tail.completion.id().op);
         let taken = ready!(tail.completion.poll_with(cx, |result, held, _| {
             let chain = held.plain.as_mut().and_then(|plain| plain.chain.take());
+            // A receive that did not fill its buffer likely emptied the socket.
+            if kind == Kind::Recv
+                && let (Some(loan), Some(plain)) = (&held.loan, &held.plain)
+            {
+                let short = usize::try_from(result).is_ok_and(|count| count > 0 && count < loan.capacity());
+                // Ordering: `Relaxed`: a hint for the next receive of the direction.
+                plain.fd.empty.store(short, Ordering::Relaxed);
+            }
             (chain, output(result, held))
         }));
         self.tail = None;

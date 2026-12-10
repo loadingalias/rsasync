@@ -499,6 +499,13 @@ impl Poller {
                         self.enqueue(readiness, direction, index);
                     }
                 }
+                // A receive that waits for data first takes no failed call (`IORING_RECVSEND_POLL_FIRST`).
+                (Some(READ), None)
+                    if slot.sqe.opcode == ring::IORING_OP_RECV
+                        && slot.sqe.ioprio & ring::IORING_RECVSEND_POLL_FIRST != 0 =>
+                {
+                    self.arm(index, POLLIN);
+                }
                 // An entry of a descriptor that is no resource waits in a one-shot registration.
                 (Some(direction), None) => match self.step(index) {
                     Step::Done(result, flags) => self.post(index, result, flags),

@@ -141,6 +141,9 @@ pub(crate) const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
 /// `IOSQE_CQE_SKIP_SUCCESS` (Linux 5.17): the entry posts a completion only when it fails.
 pub(crate) const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
 
+/// `IORING_RECVSEND_POLL_FIRST` (Linux 5.19), in the `ioprio` of a receive: the receive waits for
+/// data before its first try, so a socket that has no data takes no failed call.
+pub(crate) const IORING_RECVSEND_POLL_FIRST: u16 = 1 << 0;
 /// `IORING_RECV_MULTISHOT` (Linux 6.0), in the `ioprio` of a receive: the receive stays armed and
 /// posts one completion with `IORING_CQE_F_MORE` for each buffer that it fills.
 pub(crate) const IORING_RECV_MULTISHOT: u16 = 1 << 1;

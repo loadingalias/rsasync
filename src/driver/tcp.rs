@@ -4174,7 +4174,15 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
             if pipe {
                 Sqe::read(fd, buffer, len)
             } else {
-                Sqe::recv(fd, buffer, len)
+                let recv = Sqe::recv(fd, buffer, len);
+                #[cfg(feature = "movable")]
+                if held.poll_first {
+                    return Sqe {
+                        ioprio: crate::uring::sys::IORING_RECVSEND_POLL_FIRST,
+                        ..recv
+                    };
+                }
+                recv
             }
         }
         (Kind::Selected, _, _) if pipe => Sqe::read_selected(fd, group),
