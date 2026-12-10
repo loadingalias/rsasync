@@ -38,7 +38,7 @@ use std::time::Instant;
 
 use rsasync::buffer::{Backing, Buffer as _, Lease, LocalPool, Pool};
 use rsasync::capacity::Budget;
-use rsasync::driver::{Config, Files, Reason, SendLimits, Shot, TcpOptions};
+use rsasync::driver::{Backend, Config, Files, Reason, SendLimits, Shot, TcpOptions};
 use rsasync::local::{ReadHalf, TcpListener, TcpStream, WriteHalf};
 use rsasync::movable;
 use rsasync::runtime::{Handle, Placement, ReceiveBuffers, Runtime, Selection, WorkerId};
@@ -110,13 +110,16 @@ pub(crate) struct Plan {
     receive: Receive,
     echo: Echo,
     stall: Option<Stall>,
+    /// The backend of each driver, or the default of the host.
+    backend: Option<Backend>,
 }
 
 impl Plan {
     /// The plan of `--workers`, `--port`, and `--completions`, of `--files plain|registered` and
     /// `--receives pool|single|multi` (plain and pool when absent), and of `--movable N --bursts
     /// none|cpu|io|both` for a server with movable workers (none when absent), and of
-    /// `--echo local|movable|plain` and `--stall MICROS:EVERY` (local and none when absent).
+    /// `--echo local|movable|plain` and `--stall MICROS:EVERY` (local and none when absent), and of
+    /// `--backend io_uring|epoll` (the default of the host when absent).
     pub(crate) fn parse(arguments: &[String]) -> Result<Self, String> {
         let given = |name: &str| arguments.iter().any(|argument| argument == name);
         let files = if given("--files") {
@@ -185,6 +188,15 @@ impl Plan {
         if stall.is_some() && echo != Echo::Movable {
             return Err("--stall: the stalls need --echo movable".to_owned());
         }
+        let backend = if given("--backend") {
+            match value::<String>(arguments, "backend")?.as_str() {
+                "io_uring" => Some(Backend::IoUring),
+                "epoll" => Some(Backend::Epoll),
+                other => return Err(format!("--backend: {other:?} is not io_uring or epoll")),
+            }
+        } else {
+            None
+        };
         Ok(Self {
             workers: value(arguments, "workers")?,
             port: value(arguments, "port")?,
@@ -195,6 +207,7 @@ impl Plan {
             receive,
             echo,
             stall,
+            backend,
         })
     }
 }
@@ -207,20 +220,22 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         Receive::Selected(shot) => shot,
     };
     let provided = core::alloc::Layout::from_size_align(PROVIDED_BYTES, 64).map_err(|error| error.to_string())?;
+    let mut driver = Config::new()
+        .resources(slots)
+        .operations(2 * slots)
+        .submissions(1024)
+        .completions_per_turn(plan.completions)
+        .files(plan.files)
+        .receives(shot);
+    if let Some(backend) = plan.backend {
+        driver = driver.backend(backend);
+    }
     let mut builder = Runtime::builder()
         .local_workers(plan.workers)
         .movable_workers(plan.movable)
         .placement(Placement::Dedicated, Selection::Permissive)
         .task_slots(slots)
-        .driver(
-            Config::new()
-                .resources(slots)
-                .operations(2 * slots)
-                .submissions(1024)
-                .completions_per_turn(plan.completions)
-                .files(plan.files)
-                .receives(shot),
-        );
+        .driver(driver);
     if plan.receive != Receive::Pool {
         let slots = NonZeroU32::new(PROVIDED).ok_or("slots")?;
         builder = builder.receive_buffers(Some(ReceiveBuffers::new(slots, provided)));
