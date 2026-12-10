@@ -17,6 +17,9 @@ The cycles of one binary differ by up to 23% between two hosts of one type, so t
 sessions do not mix. With more than one evidence directory, each ratio is the mean of the ratios of
 the sessions, and the bootstrap draws the windows of each session from that session.
 
+A Windows session (`probe/run-windows.ps1`) has no user counters: it gives the intervals of the task
+clock, of the cycles of the server process (user and kernel), and of the p99, with no verdict.
+
 Usage: python3 -I probe/compare-guard.py <evidence directory>...
 """
 import json
@@ -59,14 +62,13 @@ def interval(pairs, rounds=20000):
 
 
 verdict = True
+judged = False
 for cell, windows in cells.items():
     print(f'== {cell}')
     for session, window, tree, per in windows:
-        other = ' '.join(f'{name}={value:.2f}' for name, value in sorted(per.items()) if any(part in name for part in ('refill', 'mis_pred', 'stall', 'walk')))
-        print(
-            f"s{session} {window:>3} {tree:5} cycles:u={per['cycles:u']:8.1f} instructions:u={per['instructions:u']:8.1f}"
-            f" task-clock={per['task-clock'] * 1e3:.2f}us p99={per['p99'] / 1e3:.0f}us {other}"
-        )
+        other = ' '.join(f'{name}={value:.2f}' for name, value in sorted(per.items()) if any(part in name for part in ('refill', 'mis_pred', 'stall', 'walk', 'cycles')))
+        work = f"instructions:u={per['instructions:u']:8.1f} " if 'instructions:u' in per else ''
+        print(f"s{session} {window:>3} {tree:5} {work}task-clock={per['task-clock'] * 1e3:.2f}us p99={per['p99'] / 1e3:.0f}us {other}")
     trees = {}
     for session, _, tree, per in windows:
         trees.setdefault(tree, {}).setdefault(session, []).append(per)
@@ -75,11 +77,18 @@ for cell, windows in cells.items():
         # A tree of the aligned layout (`...A`) has the aligned tree before as its reference.
         base = references['baseA' if name.endswith('A') and 'baseA' in references else 'base']
         sessions = sorted(cand)
+        if 'instructions:u' not in cand[sessions[0]][0]:
+            for metric in ('task-clock', 'cycles', 'p99'):
+                pairs = [([p[metric] for p in base[s]], [p[metric] for p in cand[s]]) for s in sessions]
+                low, high = interval(pairs)
+                print(f'{name}: {metric} {ratio(pairs):.4f} of base, 95% interval {low:.4f} to {high:.4f}')
+            continue
         work = ratio([([p['instructions:u'] for p in base[s]], [p['instructions:u'] for p in cand[s]]) for s in sessions])
         cycles = [([p['cycles:u'] for p in base[s]], [p['cycles:u'] for p in cand[s]]) for s in sessions]
         low, high = interval(cycles)
         passed = work <= 1.01 and low <= 1.0
         verdict &= passed
+        judged = True
         means = '; '.join(
             f's{s} base {statistics.fmean(b):.1f} (sd {statistics.stdev(b):.1f}), {name} {statistics.fmean(c):.1f} (sd {statistics.stdev(c):.1f})'
             for s, (b, c) in zip(sessions, cycles)
@@ -92,4 +101,5 @@ for cell, windows in cells.items():
             pairs = [([p[metric] for p in base[s]], [p[metric] for p in cand[s]]) for s in sessions]
             low, high = interval(pairs)
             print(f'{name}: {metric} {ratio(pairs):.4f} of base, 95% interval {low:.4f} to {high:.4f}')
-print('verdict:', 'pass' if verdict else 'fail')
+if judged:
+    print('verdict:', 'pass' if verdict else 'fail')

@@ -25,13 +25,22 @@
 //!
 //! `probe time` checks measured physical time against a PTP hardware clock (`probe/run-time.sh`).
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod client;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod file;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod histogram;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod server;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod time;
@@ -43,17 +52,25 @@ mod time;
 mod waits;
 
 /// The bytes of each request, and of its response.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 const SIZE: usize = 1024;
 
-/// Runs the subcommand of the arguments.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+/// Runs the subcommand of the arguments. Windows has the server and the client.
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn main() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.split_first() {
         Some((command, rest)) if command == "server" => server::run(&server::Plan::parse(rest)?),
         Some((command, rest)) if command == "client" => client::run(client::Plan::parse(rest)?),
+        #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "file" => file::run(&file::Plan::parse(rest)?),
+        #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "time" => time::run(rest),
         _ => Err(
             "usage: probe server --workers N --port P --completions N [--movable N --bursts \
@@ -66,14 +83,20 @@ fn main() -> Result<(), String> {
     }
 }
 
-/// The local workers need Linux on x86_64 or aarch64.
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+/// The probe needs Linux or Windows on x86_64 or aarch64.
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn main() -> Result<(), String> {
-    Err("the probe needs Linux on x86_64 or aarch64".to_owned())
+    Err("the probe needs Linux or Windows on x86_64 or aarch64".to_owned())
 }
 
 /// The value after `--name` in `arguments`, parsed.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn value<T: core::str::FromStr>(arguments: &[String], name: &str) -> Result<T, String> {
     let flag = format!("--{name}");
     let text = arguments

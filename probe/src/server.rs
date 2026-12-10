@@ -4,6 +4,10 @@
 //! With provided buffers, each response goes through the send queue of its stream, with no future
 //! for each send.
 //!
+//! Windows has no reuse-port group: there one listener on worker 0 gives each connection to the
+//! next worker in turn (`into_fd` and `adopt`), and the task of the connection has a pool of one
+//! buffer, as a movable echo task has.
+//!
 //! `--files registered` uses the file table of the ring. `--receives single|multi` receives into the
 //! provided buffers of the worker (`recv_selected`), with one submission for each receive or with
 //! one multishot receive for each stream. The default, `--receives pool`, is the receive into a
@@ -234,7 +238,7 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         )
         .map_err(|error| format!("output: {error}"))?;
     }
-    let mut handle = runtime.handle().map_err(|error| format!("handle: {error:?}"))?;
+    let handle = runtime.handle().map_err(|error| format!("handle: {error:?}"))?;
     let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, plan.port));
     let options = TcpOptions {
         no_delay: Some(true),
@@ -253,6 +257,19 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
             other => Err(format!("the listener ended: {other:?}")),
         };
     }
+    serve_local(&runtime, handle, (address, options), plan, output)
+}
+
+/// Serves the echo from the local workers until the process ends, with one reuse-port listener on
+/// each worker.
+#[cfg(target_os = "linux")]
+fn serve_local(
+    runtime: &Runtime,
+    mut handle: Handle,
+    (address, options): (SocketAddr, TcpOptions),
+    plan: &Plan,
+    mut output: std::io::StdoutLock<'static>,
+) -> Result<(), String> {
     let selected = plan.receive != Receive::Pool;
     let group = runtime
         .block_on(async move {
@@ -277,8 +294,106 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
+/// Serves the echo from the local workers until the process ends, with one listener on worker 0,
+/// which gives each connection to a worker ([`hand_off`]).
+#[cfg(target_os = "windows")]
+fn serve_local(
+    runtime: &Runtime,
+    mut handle: Handle,
+    (address, options): (SocketAddr, TcpOptions),
+    plan: &Plan,
+    mut output: std::io::StdoutLock<'static>,
+) -> Result<(), String> {
+    let (addressed, listening) = mpsc::channel();
+    let given = runtime.handle().map_err(|error| format!("handle: {error:?}"))?;
+    let shape = (plan.workers, plan.receive != Receive::Pool);
+    let acceptor = handle
+        .spawn_on(WorkerId::new(0), move || {
+            hand_off(address, options, shape, given, addressed)
+        })
+        .map_err(|refused| format!("spawn: {:?}", refused.reason()))?;
+    let local = listening.recv().map_err(|_| "the listener did not start")??;
+    writeln!(output, "listening on {local}").map_err(|error| format!("output: {error}"))?;
+    drop(output);
+    if plan.bursts != Bursts::None {
+        return burst(&handle, plan);
+    }
+    match acceptor.join_blocking() {
+        Outcome::Completed(result) => result,
+        other => Err(format!("the listener ended: {other:?}")),
+    }
+}
+
+/// Accepts each connection of a listener at `address` on this worker, whose address it gives
+/// first, and gives it to the next of `workers` in turn, whose echo task adopts it: with
+/// `selected`, a task that receives into the provided buffers of its worker. A connection that
+/// gets no task closes.
+#[cfg(target_os = "windows")]
+async fn hand_off(
+    address: SocketAddr,
+    options: TcpOptions,
+    (workers, selected): (u32, bool),
+    mut handle: Handle,
+    addressed: mpsc::Sender<Result<SocketAddr, String>>,
+) -> Result<(), String> {
+    let bound = async {
+        TcpListener::bind(address, options)
+            .map_err(|refused| format!("bind: {:?}", refused.reason()))?
+            .await
+            .map_err(|_| "the bind ended".to_owned())?
+            .map_err(|error| format!("bind: {error}"))
+    };
+    let mut listener = match bound.await {
+        Ok(listener) => listener,
+        Err(error) => {
+            drop(addressed.send(Err(error.clone())));
+            return Err(error);
+        }
+    };
+    addressed
+        .send(Ok(listener.local_addr()))
+        .map_err(|_| "the server stopped")?;
+    let budget = Budget::new(NonZeroU64::new(256 << 20).ok_or("budget")?);
+    let mut next = 0_u32;
+    loop {
+        let accept = listener.accept().map_err(|error| format!("accept: {error:?}"))?;
+        let (stream, _peer) = accept
+            .await
+            .map_err(|error| format!("accept: {error:?}"))?
+            .map_err(|error| format!("accept: {error}"))?;
+        let Ok(fd) = stream.into_fd() else {
+            continue;
+        };
+        let budget = budget.clone();
+        // A refused spawn gives the factory back, and its drop closes the connection.
+        drop(handle.spawn_on(WorkerId::new(next % workers), move || adopted(fd, budget, selected)));
+        next = next.wrapping_add(1);
+    }
+}
+
+/// The echo task of the connection `fd` on its worker, with a pool of one buffer from `budget`, or
+/// with `selected` into the provided buffers of its worker. A connection that the worker does not
+/// adopt, or that gets no pool, closes.
+#[cfg(target_os = "windows")]
+async fn adopted(fd: std::os::windows::io::OwnedSocket, budget: Budget, selected: bool) {
+    let Ok(stream) = TcpStream::adopt(fd) else {
+        return;
+    };
+    if selected {
+        echo_selected(stream).await;
+        return;
+    }
+    let Ok(layout) = core::alloc::Layout::from_size_align(BUFFER, 64) else {
+        return;
+    };
+    if let Ok(pool) = LocalPool::new(&budget, NonZeroU32::MIN, layout) {
+        echo(stream, Rc::new(RefCell::new(pool))).await;
+    }
+}
+
 /// Accepts each connection of `listener`, and spawns its echo task on this worker. With `selected`,
 /// the task receives into the provided buffers of the worker.
+#[cfg(target_os = "linux")]
 async fn serve(_worker: WorkerId, mut listener: TcpListener, selected: bool) -> Result<(), String> {
     let budget = Budget::new(NonZeroU64::new(256 << 20).ok_or("budget")?);
     let layout = core::alloc::Layout::from_size_align(BUFFER, 64).map_err(|error| error.to_string())?;

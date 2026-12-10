@@ -5,7 +5,8 @@
 //! With `--slice MILLISECONDS`, the client also gives the 99.9th percentile of each slice of the
 //! window, by the scheduled instant of each request, so a short stall of the server shows.
 //!
-//! The client runs on local workers with epoll, not on the io_uring path of the server. On each
+//! The client runs on local workers with epoll, not on the io_uring path of the server, and with
+//! IOCP on Windows. On each
 //! worker, one pacer task polls in a loop and wakes each connection at its next instant.
 
 use core::cell::{Cell, RefCell};
@@ -131,7 +132,10 @@ pub(crate) fn run(plan: Plan) -> Result<(), String> {
         .task_slots(slots)
         .driver(
             Config::new()
-                .backend(Backend::Epoll)
+                .backend(cfg_select! {
+                    target_os = "linux" => Backend::Epoll,
+                    _ => Backend::Iocp,
+                })
                 .resources(slots)
                 .operations(slots.saturating_mul(2))
                 .submissions(1024),

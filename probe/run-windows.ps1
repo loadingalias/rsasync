@@ -1,0 +1,92 @@
+# The movable echo against the local echo on one Windows host, both on IOCP (R538): the CPU of the
+# server for each request, and the latency of the client. Run it on this Mac, from a detached
+# worktree of the commit, on a host with 16 or more CPUs:
+#
+#   DEV_REPO_ROOT=<worktree> ~/dev-machines/dev-machine run rsasync aws-windows-intel-gnr-profile \
+#     --ephemeral --execute powershell.exe -NoProfile -ExecutionPolicy Bypass -File probe/run-windows.ps1
+#
+# Each cell `<connections>:<rate>:<workers>` runs the echoes in the order of `-Order`, one window
+# each: `base` serves from local workers, and `movable` from movable workers, so the ratios of
+# `probe/compare-guard.py` are those of the movable echo to the local echo. The server runs on
+# CPUs 0-3 and the client (8 workers) on CPUs 4-11, each by the affinity of its process, because
+# the runtime binds no thread on Windows. 8 s into the window of the client, and for 8 s, the
+# script counts the cycles (`QueryProcessCycleTime`) and the CPU time (user and kernel) of the
+# server. It writes the files of `probe/compare-guard.py` to `target\windows-bench`, and then
+# prints each of them after a line `=== <file>`, because an ephemeral host keeps no file.
+param(
+    [string]$Cells = '1000:100000:4 10000:100000:4',
+    [string]$Order = 'base movable movable base base movable movable base',
+    [int]$Window = 20
+)
+$ErrorActionPreference = 'Stop'
+Set-Location (Split-Path -Parent $PSScriptRoot)
+Add-Type -Namespace Probe -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool QueryProcessCycleTime(System.IntPtr process, out ulong cycles);
+'@
+
+cargo build --quiet --release --locked -p probe
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$probe = (Resolve-Path 'target\release\probe.exe').Path
+$evidence = 'target\windows-bench'
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $evidence
+New-Item -ItemType Directory -Path $evidence | Out-Null
+
+'== host'
+cmd /c ver
+(Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+"logical processors: $([Environment]::ProcessorCount)"
+
+# The cycles and the CPU time of `process`.
+function Measure-Server($process) {
+    $cycles = [uint64]0
+    if (-not [Probe.Native]::QueryProcessCycleTime($process.Handle, [ref]$cycles)) {
+        throw 'QueryProcessCycleTime failed'
+    }
+    $process.Refresh()
+    @{ Cycles = $cycles; Time = $process.TotalProcessorTime }
+}
+
+foreach ($cell in $Cells.Split(' ')) {
+    $connections, $rate, $workers = $cell.Split(':')
+    $index = 0
+    foreach ($echo in $Order.Split(' ')) {
+        $index++
+        $name = "c$connections-r$rate-w$index-$echo"
+        "== $name"
+        $serve = if ($echo -eq 'base') { "server --workers $workers" } else { "server --workers 0 --movable $workers --echo movable" }
+        $log = "$evidence\$name.server.log"
+        $server = Start-Process -FilePath $probe -ArgumentList "$serve --port 7000 --completions 64" -PassThru -NoNewWindow `
+            -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+        $server.ProcessorAffinity = [IntPtr]0xF
+        for ($i = 0; $i -lt 100 -and -not (Select-String -Path $log -Pattern 'listening' -Quiet); $i++) {
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not (Select-String -Path $log -Pattern 'listening' -Quiet)) { throw "the server of $name did not listen" }
+        $client = Start-Process -FilePath $probe -PassThru -NoNewWindow `
+            -ArgumentList "client --target 127.0.0.1:7000 --connections $connections --rate $rate --workers 8 --warmup 4 --window $Window --seed 1" `
+            -RedirectStandardOutput "$evidence\$name.client.json" -RedirectStandardError "$evidence\$name.client.err"
+        $client.ProcessorAffinity = [IntPtr]0xFF0
+        # The connects take the first 3 s, and the warm-up the next 4 s.
+        Start-Sleep -Seconds 8
+        $before = Measure-Server $server
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Start-Sleep -Seconds 8
+        $after = Measure-Server $server
+        $scale = 8000 / $clock.Elapsed.TotalMilliseconds
+        $client.WaitForExit()
+        Stop-Process -Id $server.Id -Force
+        Start-Sleep -Seconds 2
+        # The counts of 8 s, in the CSV form of `perf stat -x,`: the CPU time in milliseconds.
+        $time = ($after.Time - $before.Time).TotalMilliseconds * $scale
+        $cycles = ($after.Cycles - $before.Cycles) * $scale
+        "{0:F3},msec,task-clock`n{1:F0},,cycles" -f $time, $cycles | Set-Content "$evidence\$name.perf.csv"
+        Get-Content "$evidence\$name.client.json" -Tail 1
+        if ($client.ExitCode -ne 0) { "the client of $name failed: $(Get-Content "$evidence\$name.client.err")" }
+    }
+}
+
+foreach ($file in Get-ChildItem $evidence -File) {
+    "=== $($file.Name)"
+    Get-Content $file.FullName
+}
