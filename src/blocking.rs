@@ -860,6 +860,49 @@ impl<R> Waiter<R> {
         result(self.reply.recv_blocking())
     }
 
+    /// Waits on this thread for the result of the job, as [`wait_blocking`](Self::wait_blocking)
+    /// does, or until `deadline` of `clock`. A kernel timer at the absolute deadline ends the wait,
+    /// with no thread: `timerfd` on Linux, and `kqueue` on macOS. With a clock of
+    /// [`Suspend::Advances`](crate::time::Suspend::Advances), the time passes in a suspend, so the
+    /// wait ends at the first run of the thread after a resume past the deadline. A signal does not
+    /// move the deadline. After [`WaitError::Expired`], the job runs on, and a later wait takes its
+    /// result.
+    ///
+    /// # Errors
+    ///
+    /// [`WaitError::Failed`] when the job gives no result, [`WaitError::Expired`] when the deadline
+    /// came first, and with no wait, [`WaitError::Foreign`] for a deadline of another domain than
+    /// `clock`, or [`WaitError::Timer`] when the system gives no timer.
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn wait_blocking_until(
+        &mut self,
+        deadline: crate::time::Deadline,
+        clock: crate::clock::NativeClock,
+    ) -> Result<R, WaitError> {
+        let deadline = deadline.instant();
+        if deadline.domain() != clock.domain() {
+            return Err(WaitError::Foreign);
+        }
+        let alarm = alarm::Alarm::new(clock.domain().suspend(), deadline.as_nanos())
+            .map_err(|error| WaitError::Timer(error.kind()))?;
+        let alarm = std::sync::Arc::try_new(alarm).map_err(|_| WaitError::Timer(io::ErrorKind::OutOfMemory))?;
+        let waker = core::task::Waker::from(std::sync::Arc::clone(&alarm));
+        let cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(received) = self.reply.poll_recv(&cx) {
+                return result(received).map_err(WaitError::Failed);
+            }
+            if clock.now().compare(deadline).is_ok_and(core::cmp::Ordering::is_ge) {
+                self.reply.unwait();
+                return Err(WaitError::Expired);
+            }
+            alarm.wait();
+        }
+    }
+
     /// One poll of the wait, for the driver, which keeps the waiter of a job and no future. The
     /// waker of `cx` stays registered after a `Pending`, so the end of the job wakes it.
     #[cfg(all(
@@ -901,5 +944,15 @@ fn result<R>(received: Result<Result<R, Failed>, Closed>) -> Result<R, Failed> {
     received.unwrap_or(Err(Failed::Ended))
 }
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod alarm;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use alarm::WaitError;
 #[cfg(test)]
 mod tests;

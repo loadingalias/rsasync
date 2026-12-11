@@ -27,3 +27,78 @@ fn a_submission_that_the_allocator_refuses_gives_the_job_back() {
     }
     service.teardown();
 }
+
+/// A timed wait gives a result that came first, expires at its deadline while its job stalls,
+/// expires at once at a deadline that passed, and leaves the job, whose result a later wait takes.
+/// A result that races the deadline is never lost, and a deadline of another domain refuses with
+/// no wait. Each case runs on both native clocks.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_timed_wait_gives_the_result_or_expires_at_its_deadline_and_keeps_the_job() {
+    use core::time::Duration;
+    use std::sync::mpsc;
+
+    use super::WaitError;
+    use crate::clock::NativeClock;
+    use crate::time::{Deadline, Suspend};
+
+    let budget = Budget::new(NonZeroU64::new(1 << 22).unwrap());
+    let service = Service::new(&budget, Config::new().threads(2).jobs(4).stack(256 << 10)).unwrap();
+    let submitter = service.submitter();
+    for suspend in [Suspend::Advances, Suspend::Pauses] {
+        let clock = NativeClock::new(suspend).unwrap();
+        let after = |ms| Deadline::at(clock.now().checked_add(Duration::from_millis(ms)).unwrap());
+
+        let mut done = submitter.submit(|| 7).unwrap();
+        assert_eq!(done.wait_blocking_until(after(10_000), clock), Ok(7));
+
+        let (release, stall) = mpsc::channel::<()>();
+        let mut stalled = submitter.submit(move || stall.recv().is_ok()).unwrap();
+        let start = clock.now();
+        assert_eq!(stalled.wait_blocking_until(after(20), clock), Err(WaitError::Expired));
+        assert!(clock.now().duration_since(start).unwrap() >= Duration::from_millis(20));
+        assert_eq!(
+            stalled.wait_blocking_until(Deadline::at(start), clock),
+            Err(WaitError::Expired)
+        );
+        release.send(()).unwrap();
+        assert_eq!(stalled.wait_blocking_until(after(10_000), clock), Ok(true));
+
+        for _ in 0..20 {
+            let mut racing = submitter
+                .submit(|| std::thread::sleep(Duration::from_millis(1)))
+                .unwrap();
+            match racing.wait_blocking_until(after(1), clock) {
+                Ok(()) => {}
+                expired => {
+                    assert_eq!(expired, Err(WaitError::Expired));
+                    assert_eq!(racing.wait_blocking(), Ok(()));
+                }
+            }
+        }
+
+        // A dropped waiter leaves its job, which ends and frees its place for the next job.
+        let (release, stall) = mpsc::channel::<()>();
+        drop(submitter.submit(move || stall.recv().is_ok()).unwrap());
+        release.send(()).unwrap();
+        assert_eq!(
+            submitter
+                .submit(|| 9)
+                .unwrap()
+                .wait_blocking_until(after(10_000), clock),
+            Ok(9)
+        );
+    }
+    let advances = NativeClock::new(Suspend::Advances).unwrap();
+    let pauses = NativeClock::new(Suspend::Pauses).unwrap();
+    let mut job = submitter.submit(|| 10).unwrap();
+    assert_eq!(
+        job.wait_blocking_until(Deadline::at(pauses.now()), advances),
+        Err(WaitError::Foreign)
+    );
+    assert_eq!(job.wait_blocking(), Ok(10));
+    service.teardown();
+}
