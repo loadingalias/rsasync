@@ -231,6 +231,13 @@ receive.
   drop. The pool keeps the allocator in a box, and the charge includes the size of the allocator:
   a zero-sized allocator needs no allocation. The charge counts the layout of the slots, not a
   larger block that the allocator gives. A refusal of `allocator` gives `Allocation`.
+- `Pool::with_arena(&budget, slots, layout, arena)` makes the same pool in the block of `arena`,
+  which charged that block itself, for example a memory map of direct-I/O buffers that keeps its
+  charge while `munmap` refuses. `arena` implements the unsafe trait `Arena`: `memory` gives the
+  same block at each call, which no other code uses. The pool charges only its entries, its shared
+  state, and the box of `arena`, so the block is counted once. It drops `arena` one time, after the
+  pool and each slot drop, on the thread of the last drop. A block that is too small, or that does
+  not have the alignment of `layout`, gives `Layout`. Each refusal drops `arena` at once.
 - `Pool::acquire` gives a free slot, or refuses with `PoolEmpty`. It allocates nothing. The backing
   has the capacity of the slot size and the allocation size of the rounded slot size, and none of
   its bytes are initialized.
@@ -389,7 +396,8 @@ stay in your code: the backing and the lease have no field for them.
 The owner gives its bytes through `AsRef<[u8]>`, and it is `Send` and `Sync`: for example a
 `String`, an `Arc<[u8]>`, a `bytes::Bytes`, or a type of your library that owns a memory map. The
 last lease or view that drops drops the owner one time, on its thread. Thus the drop of the owner is
-the one release of its bytes.
+the one release of its bytes. The call makes one allocation, the reference count. When the
+allocator refuses it, the call drops the owner and gives `AllocError`.
 
 This is also the path for memory that your library can only read, for example a read-only memory
 map. A `Backing` needs memory that it can write, so give the type that owns the map instead. Its
@@ -431,7 +439,7 @@ let mut bytes = Vec::new();
 bytes.try_reserve_exact(response.len())?;
 bytes.extend_from_slice(response);
 let size = bytes.capacity();
-let lease = Lease::from_owner(Charged { bytes, _charge: charge }, size);
+let lease = Lease::from_owner(Charged { bytes, _charge: charge }, size)?;
 assert_eq!(budget.available(), budget.bound() - charged);
 drop(lease);
 assert_eq!(budget.available(), budget.bound());
@@ -445,7 +453,7 @@ let mut text = String::with_capacity(64);
 text.push_str("key=value");
 let (address, capacity) = (text.as_ptr(), text.capacity());
 
-let lease = Lease::from_owner(text, capacity);
+let lease = Lease::from_owner(text, capacity)?;
 let value = lease.view(4..).unwrap();
 assert_eq!(value.bytes(), b"value");
 assert_eq!(value.as_ptr(), address.wrapping_add(4)); // no copy

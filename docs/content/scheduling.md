@@ -45,7 +45,10 @@ runs a local task is not idle, so a wake of the pool goes to a worker that waits
 can steal the movable tasks of the busy one.
 
 A turn of the driver of the worker can make several movable tasks ready at one time, for example
-when the data of several streams came. The second task that it queues wakes an idle worker. The
+when the data of several streams came. The second task that it queues wakes an idle worker. A
+worker that parks at the same time can miss that wake: a park writes only the park word of its
+worker, and it looks at no other worker. The worker of the turn then runs the tasks, or the monitor
+moves them within its bound. The
 next turn of the pool then ends after its first task, so the idle worker gets its wake and takes a
 part of the tasks.
 
@@ -80,8 +83,9 @@ A movable task that becomes ready on a worker goes to the queue of that worker, 
 next. When that worker holds its thread in a long poll, the task does not wait for that poll while
 another worker of the pool is parked. A pool of two or more movable workers has one more thread,
 the [monitor](runtime.md#the-pool-monitor). While a worker of the pool runs, the monitor wakes each
-millisecond and looks at the head of each queue. When the head of a queue stayed for a whole
-millisecond while the queue held a task, the monitor wakes a parked worker at once. That worker
+millisecond and looks at the head of each queue and the ends of each remote-ready list. When the head of a queue stayed for a whole
+millisecond while the queue held a task, or a list kept its ends with a task in it, the monitor
+wakes a parked worker at once. That worker
 takes the older half of the queue, and at least its head task. So a ready task waits at most about
 2 ms for a busy worker, plus the wake delay of the operating system. Each other steal leaves the
 newest task of a queue, so it takes only from a queue of two or more tasks. So the one ready task

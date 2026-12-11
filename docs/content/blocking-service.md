@@ -141,6 +141,15 @@ wait. `Waiter::wait_blocking` waits on the current thread. Both give `Result<R, 
 | `Err(Failed::Ended)` | The service stopped before the job ran, so the job dropped. A wait after the waiter took the result also gives it |
 | `Err(Failed::Panicked)` | The job panicked. The panic hook reported the panic, and the thread dropped its payload and runs the next job. With `panic = "abort"`, a panic ends the process instead |
 
+On Linux and macOS, `Waiter::wait_blocking_until(deadline, clock)` waits on the current thread
+until the result or an absolute deadline of a `NativeClock`. One kernel timer ends the wait, with no
+thread: `timerfd` on Linux, and `kqueue` on macOS. With `Suspend::Advances`, the time of a suspend
+counts, so the wait ends at the first run of the thread after a resume past the deadline. A signal
+does not move the deadline. It gives `Result<R, WaitError>`: `Failed(failed)` as above, `Expired`
+when the deadline came first, `Foreign` with no wait for a deadline of another clock domain, and
+`Timer(kind)` with no wait when the system gave no timer. After `Expired`, the job runs on, and a
+later wait takes its result.
+
 ## Drop a waiter
 
 No job is cancelled, because a running closure cannot be made to stop. A drop of the waiter ends

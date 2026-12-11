@@ -82,17 +82,20 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | Call | Borrows | Output | Refusal |
 | --- | --- | --- | --- |
 | `Driver::open_file(path, options)` | Nothing | `io::Result<File>` | `Refused<()>` |
+| `Driver::open_file_in(&directory, path, options)` | The directory, shared | `io::Result<File>`. See [Names in a held directory](#names-in-a-held-directory) | `Refused<()>` |
 | `Driver::read_at(&file, backing, offset)` | The file, shared | `(io::Result<usize>, Backing)`: the count, and the buffer with the bytes after its earlier bytes | `Refused<Backing>` |
 | `Driver::read_exact_at(&file, backing, offset)` | The file, shared | `(io::Result<()>, Backing)`. See [Exact read](#exact-read) | `Refused<Backing>` |
 | `Driver::read_vectored_at(&file, buffers, offset)` | The file, shared | `(io::Result<usize>, Buffers)`: the count across the buffers | `Refused<Buffers>` |
 | `Driver::write_at(&file, lease, offset, mode)` | The file, shared | `(io::Result<usize>, Lease)`: the count, and the lease | `Refused<Lease>` |
 | `Driver::write_vectored_at(&file, regions, offset, mode)` | The file, shared | `(io::Result<usize>, Regions)`: the count across the regions | `Refused<Regions>` |
 | `Driver::file_len(&file)` | The file, shared | `io::Result<u64>` | `Refused<()>` |
+| `Driver::file_device(&file)` | The file, shared | `io::Result<Device>`: the major and minor numbers of the device of its file system, on Linux and macOS | `Refused<()>` |
 | `Driver::set_file_len(&file, len)` | The file, shared | `io::Result<()>`. See [Length and space](#length-and-space) | `Refused<()>` |
 | `Driver::allocate(&file, offset, len, length)` | The file, shared | `io::Result<()>` | `Refused<()>` |
 | `Driver::punch_hole(&file, offset, len)` | The file, shared | `io::Result<()>` | `Refused<()>` |
 | `Driver::sync(&file, mode)` | The file, shared | `io::Result<()>`. See [Durability](#durability) | `Refused<()>` |
 | `Driver::rename(from, to)` | Nothing | `io::Result<()>` | `Refused<()>` |
+| `Driver::rename_in(&directory, from, to)` | The directory, shared | `io::Result<()>` | `Refused<()>` |
 | `Driver::unlink(path)` | Nothing | `io::Result<()>` | `Refused<()>` |
 | `Driver::open_directory(path)` | Nothing | `io::Result<Directory>` | `Refused<()>` |
 | `Driver::sync_directory(&directory)` | The directory, shared | `io::Result<()>` | `Refused<()>` |
@@ -225,6 +228,15 @@ gives `Unsupported`.
 
 [File systems](#file-systems) gives the result of each operation on each file system that the
 tests ran.
+
+## Names in a held directory
+
+On Linux and macOS, `open_file_in` and `rename_in` take their names relative to a `Directory` that
+the driver holds (`openat` and `renameat` with its descriptor). A rename or a replacement of the
+path of that directory does not move them, so `sync_directory` of the same `Directory` makes their
+names durable. A path lookup can find another directory after such a rename. Each operation keeps
+the directory open until it ends. `file_device` gives the device of an open file from the same
+inspection as `file_len`, with no second lookup by path.
 
 ## Durability
 
