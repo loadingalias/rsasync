@@ -127,6 +127,7 @@ pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
 
 /// The bytes of one send that fills the socket buffers.
 #[cfg(all(
+    feature = "local",
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
@@ -136,6 +137,7 @@ pub(crate) const FILL: usize = 64 << 20;
 /// turns: the receive window of the peer is closed, so no acknowledgment frees room in the send
 /// buffer.
 #[cfg(all(
+    feature = "local",
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
