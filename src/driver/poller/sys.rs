@@ -189,7 +189,8 @@ pub(super) struct Punchhole {
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Stat {
-    _st_dev: i32,
+    /// The device of the file system of the file.
+    pub(in crate::driver) st_dev: i32,
     /// The type and the permissions of the file.
     pub(in crate::driver) st_mode: u16,
     _st_nlink: u16,

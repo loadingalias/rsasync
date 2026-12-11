@@ -93,7 +93,10 @@ pub(crate) struct Statx {
     pub(super) mask: u32,
     _before_size: [u32; 9],
     pub(super) size: u64,
-    _before_alignment: [u64; 13],
+    _before_device: [u64; 11],
+    pub(super) dev_major: u32,
+    pub(super) dev_minor: u32,
+    _mount: u64,
     pub(super) dio_mem_align: u32,
     pub(super) dio_offset_align: u32,
     _spare: [u64; 12],
@@ -102,6 +105,7 @@ pub(crate) struct Statx {
 const _: () = {
     assert!(size_of::<Statx>() == 256);
     assert!(core::mem::offset_of!(Statx, size) == 40);
+    assert!(core::mem::offset_of!(Statx, dev_major) == 136);
     assert!(core::mem::offset_of!(Statx, dio_mem_align) == 152);
     assert!(core::mem::offset_of!(Statx, dio_offset_align) == 156);
 };

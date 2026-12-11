@@ -374,6 +374,17 @@ impl Target {
     }
 }
 
+/// The device of a file system ([`Driver::file_device`]): the major and minor numbers of its
+/// `st_dev`. On Linux, a block device is `/sys/dev/block/<major>:<minor>`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Device {
+    /// The major number.
+    pub major: u32,
+    /// The minor number.
+    pub minor: u32,
+}
+
 /// A directory that the driver owns, for the sync that makes a create, a rename, or an unlink in
 /// it durable.
 #[derive(Debug)]
@@ -1017,6 +1028,26 @@ pub(crate) fn length_of(result: i32, held: &mut Held) -> Option<io::Result<u64>>
     Some(count(result).and_then(|_| length(stat)))
 }
 
+/// The output of a device inspection: the device of the file system of the file.
+#[cfg(unix)]
+fn device_of(result: i32, held: &mut Held) -> Option<io::Result<Device>> {
+    let Payload::Stat(stat) = &held.payload else {
+        return None;
+    };
+    #[cfg(target_os = "linux")]
+    let device = Device {
+        major: stat.dev_major,
+        minor: stat.dev_minor,
+    };
+    // `major` and `minor` of `<sys/types.h>` on macOS.
+    #[cfg(target_os = "macos")]
+    let device = Device {
+        major: stat.st_dev.cast_unsigned() >> 24,
+        minor: stat.st_dev.cast_unsigned() & 0xff_ffff,
+    };
+    Some(count(result).map(|_| device))
+}
+
 /// The output of an operation that gives no value: its result, or the error of the home.
 pub(crate) fn finished(result: i32, held: &mut Held) -> Option<io::Result<()>> {
     Some(done(result, held))
@@ -1193,13 +1224,34 @@ impl Driver {
         path: &Path,
         options: OpenOptions,
     ) -> Result<Operation<'static, io::Result<File>>, Refused<()>> {
-        let completion = self.begin_open_file(path, options, Owner::Driver)?;
+        let completion = self.begin_open_file(Target::Path, path, options, Owner::Driver)?;
         Ok(Operation::new(completion, file_opened))
     }
 
-    /// Starts the open of the file at `path` with `options`, for a file of `owner`.
+    /// Opens the file at `path` relative to `directory`, as [`Driver::open_file`] opens a path
+    /// (`openat` with the descriptor of `directory`). A rename or a replacement of the path of
+    /// `directory` does not change where the open looks, so the sync of `directory` makes a name
+    /// that the open makes durable. The operation keeps `directory` open until it ends.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Driver::open_file`], and [`Reason::Resource`] for a directory of another driver.
+    #[cfg(unix)]
+    pub fn open_file_in<'a>(
+        &mut self,
+        directory: &'a Directory,
+        path: &Path,
+        options: OpenOptions,
+    ) -> Result<Operation<'a, io::Result<File>>, Refused<()>> {
+        let completion = self.begin_open_file(directory.target(), path, options, Owner::Driver)?;
+        Ok(Operation::new(completion, file_opened))
+    }
+
+    /// Starts the open of the file at `path` relative to `base` with `options`, for a file of
+    /// `owner`.
     pub(crate) fn begin_open_file(
         &mut self,
+        base: Target,
         path: &Path,
         options: OpenOptions,
         owner: Owner,
@@ -1210,7 +1262,7 @@ impl Driver {
         };
         // An open that changes the file system runs to its end.
         let changes = options.create || options.create_new || options.truncate;
-        self.begin_open(Opening::file(path, options), op, !changes)
+        self.begin_open(base, Opening::file(path, options), op, !changes)
     }
 
     /// Opens the directory at `path` (`O_DIRECTORY`, and `FILE_FLAG_BACKUP_SEMANTICS` on Windows),
@@ -1229,7 +1281,7 @@ impl Driver {
     /// Starts the open of the directory at `path`, for a directory of `owner`.
     pub(crate) fn begin_open_directory(&mut self, path: &Path, owner: Owner) -> Result<Completion, Refused<()>> {
         let op = Op::Open { direct: false, owner };
-        self.begin_open(Opening::directory(path), op, true)
+        self.begin_open(Target::Path, Opening::directory(path), op, true)
     }
 
     /// Reads into the capacity of `buffer` after its initialized bytes, from the file offset
@@ -1427,6 +1479,18 @@ impl Driver {
     pub fn file_len<'a>(&mut self, file: &'a File) -> Result<Operation<'a, io::Result<u64>>, Refused<()>> {
         let completion = self.begin_len(file.target())?;
         Ok(Operation::new(completion, length_of))
+    }
+
+    /// The device of the file system that holds `file`, from the inspection of
+    /// [`Driver::file_len`], with no lookup of a path. A drop of the future asks for a cancel.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Driver::file_len`].
+    #[cfg(unix)]
+    pub fn file_device<'a>(&mut self, file: &'a File) -> Result<Operation<'a, io::Result<Device>>, Refused<()>> {
+        let completion = self.begin_len(file.target())?;
+        Ok(Operation::new(completion, device_of))
     }
 
     /// Starts the inspection of the length of `file`.
@@ -1635,12 +1699,31 @@ impl Driver {
     /// A refusal when the driver has no room for the operation. The future gives an error of the
     /// system, or `InvalidInput` for a path with a NUL byte.
     pub fn rename(&mut self, from: &Path, to: &Path) -> Result<Operation<'static, io::Result<()>>, Refused<()>> {
-        let completion = self.begin_rename(from, to)?;
+        let completion = self.begin_rename(Target::Path, from, to)?;
         Ok(Operation::new(completion, finished))
     }
 
-    /// Starts the rename of `from` to `to`.
-    pub(crate) fn begin_rename(&mut self, from: &Path, to: &Path) -> Result<Completion, Refused<()>> {
+    /// Renames `from` to `to`, both relative to `directory`, as [`Driver::rename`] renames two
+    /// paths (`renameat` with the descriptor of `directory`). A rename or a replacement of the
+    /// path of `directory` does not change where the rename runs, so the sync of `directory` makes
+    /// it durable. The operation keeps `directory` open until it ends.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Driver::rename`], and [`Reason::Resource`] for a directory of another driver.
+    #[cfg(unix)]
+    pub fn rename_in<'a>(
+        &mut self,
+        directory: &'a Directory,
+        from: &Path,
+        to: &Path,
+    ) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
+        let completion = self.begin_rename(directory.target(), from, to)?;
+        Ok(Operation::new(completion, finished))
+    }
+
+    /// Starts the rename of `from` to `to`, both relative to `base`.
+    pub(crate) fn begin_rename(&mut self, base: Target, from: &Path, to: &Path) -> Result<Completion, Refused<()>> {
         match (name(from), name(to)) {
             (Some(from), Some(to)) => {
                 let held = |(path, target)| Held {
@@ -1650,14 +1733,14 @@ impl Driver {
                     },
                     ..Held::default()
                 };
-                let entry = |_, held: &mut Held| match &held.payload {
+                let entry = |fd, held: &mut Held| match &held.payload {
                     Payload::Paths {
                         path,
                         target: Some(target),
-                    } => Sqe::renameat(CWD, path.as_ptr().cast(), CWD, target.as_ptr().cast(), 0),
+                    } => Sqe::renameat(fd, path.as_ptr().cast(), fd, target.as_ptr().cast(), 0),
                     _ => Sqe::nop(),
                 };
-                self.begin_file(Target::Path, Op::Plain, (from, to), held, entry, false)
+                self.begin_file(base, Op::Plain, (from, to), held, entry, false)
                     .map_err(|refused| Refused {
                         reason: refused.reason,
                         value: (),
@@ -1797,11 +1880,12 @@ impl Driver {
         }
     }
 
-    /// Starts the open `opening`, or an operation that fails at once with `EINVAL` when it is
-    /// `None`, for options that no open can take or a path with a NUL byte. A drop of the future
-    /// asks for a cancel when `cancel_on_drop` holds.
+    /// Starts the open `opening` relative to `base`, or an operation that fails at once with
+    /// `EINVAL` when it is `None`, for options that no open can take or a path with a NUL byte. A
+    /// drop of the future asks for a cancel when `cancel_on_drop` holds.
     fn begin_open(
         &mut self,
+        base: Target,
         opening: Option<Opening>,
         op: Op,
         cancel_on_drop: bool,
@@ -1815,19 +1899,19 @@ impl Driver {
         };
         // On Windows, the job of the open reads the open from the entry, and writes what it gives
         // there.
-        let entry = move |_, held: &mut Held| match &mut held.payload {
+        let entry = move |fd, held: &mut Held| match &mut held.payload {
             #[cfg(unix)]
             Payload::Open(opening) => Sqe::openat(
-                CWD,
+                fd,
                 opening.path.as_ptr().cast(),
                 opening.flags.cast_unsigned(),
                 opening.mode,
             ),
             #[cfg(target_os = "windows")]
-            Payload::Open(opening) => Sqe::openat(CWD, core::ptr::from_mut(opening).cast(), 0, 0),
+            Payload::Open(opening) => Sqe::openat(fd, core::ptr::from_mut(opening).cast(), 0, 0),
             _ => Sqe::nop(),
         };
-        self.begin_file(Target::Path, op, opening, held, entry, cancel_on_drop)
+        self.begin_file(base, op, opening, held, entry, cancel_on_drop)
             .map_err(|refused| Refused {
                 reason: refused.reason,
                 value: (),

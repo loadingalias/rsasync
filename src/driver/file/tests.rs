@@ -474,6 +474,58 @@ pub(in crate::driver) fn a_rename_an_unlink_and_a_directory_sync_complete(backen
     drive(&mut driver, close).unwrap();
 }
 
+/// An open and a rename relative to a held directory stay in that directory after a rename of
+/// its path, for an existing and a new file, and the device of a file is that of `stat`.
+#[cfg(unix)]
+pub(in crate::driver) fn an_open_and_a_rename_in_a_held_directory_follow_the_directory_not_its_path(backend: Backend) {
+    let scratch = Scratch::new("held");
+    let mut driver = suite::driver(Config::new(), backend);
+    fs::create_dir(scratch.join("before")).unwrap();
+    fs::write(scratch.join("before/existing"), b"kept").unwrap();
+    let open = driver.open_directory(&scratch.join("before")).unwrap();
+    let directory = drive(&mut driver, open).unwrap().unwrap();
+    // A new directory takes the old path, so a lookup by path would find the wrong one.
+    fs::rename(scratch.join("before"), scratch.join("after")).unwrap();
+    fs::create_dir(scratch.join("before")).unwrap();
+
+    let open = driver
+        .open_file_in(&directory, Path::new("made"), writable().create_new(true))
+        .unwrap();
+    let made = drive(&mut driver, open).unwrap().unwrap();
+    let open = driver
+        .open_file_in(&directory, Path::new("existing"), OpenOptions::new())
+        .unwrap();
+    let existing = drive(&mut driver, open).unwrap().unwrap();
+    let rename = driver
+        .rename_in(&directory, Path::new("made"), Path::new("renamed"))
+        .unwrap();
+    drive(&mut driver, rename).unwrap().unwrap();
+    sync_directory(&mut driver, &directory);
+    assert!(scratch.join("after/renamed").exists());
+    assert!(!scratch.join("before/made").exists() && !scratch.join("before/renamed").exists());
+
+    for (file, path) in [(&made, "after/renamed"), (&existing, "after/existing")] {
+        let inspect = driver.file_device(file).unwrap();
+        let device = drive(&mut driver, inspect).unwrap().unwrap();
+        let dev = fs::metadata(scratch.join(path)).unwrap().dev();
+        // `major` and `minor` of the C library of each system.
+        #[cfg(target_os = "linux")]
+        let (major, minor) = (
+            ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff),
+            ((dev >> 12) & 0xffff_ff00) | (dev & 0xff),
+        );
+        #[cfg(target_os = "macos")]
+        let (major, minor) = ((dev >> 24) & 0xff, dev & 0xff_ffff);
+        assert_eq!((u64::from(device.major), u64::from(device.minor)), (major, minor));
+    }
+    for file in [made, existing] {
+        let close = driver.close_file(file).unwrap();
+        drive(&mut driver, close).unwrap();
+    }
+    let close = driver.close_directory(directory).unwrap();
+    drive(&mut driver, close).unwrap();
+}
+
 /// Takes the write access of each user to the directory at its path until its drop: mode 0555 on
 /// Linux and macOS, and a deny of the rights to add a file and a directory for each user on
 /// Windows (`icacls`). On Windows, the test process also gives up its backup and restore

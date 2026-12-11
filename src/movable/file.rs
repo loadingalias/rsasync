@@ -43,7 +43,9 @@ impl File {
     /// runtime refuses the memory of the file.
     pub fn open(path: &Path, options: OpenOptions) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let open = submit_any((), |driver, ()| {
-            driver.begin_open_file(path, options, Owner::Movable).map(Single::from)
+            driver
+                .begin_open_file(Target::Path, path, options, Owner::Movable)
+                .map(Single::from)
         })?;
         Ok(Operation::single(open, |result, held| {
             driver::plain_opened_file(result, held).map(|opened| opened.map(|(fd, alignment)| Self { fd, alignment }))
@@ -294,7 +296,9 @@ impl Directory {
 /// A refusal when the driver has no room for the operation, or when no driver runs on this thread.
 /// The future gives an error of the system.
 pub fn rename(from: &Path, to: &Path) -> Result<Operation<'static, io::Result<()>>, Refused<()>> {
-    let rename = submit_any((), |driver, ()| driver.begin_rename(from, to).map(Single::from))?;
+    let rename = submit_any((), |driver, ()| {
+        driver.begin_rename(Target::Path, from, to).map(Single::from)
+    })?;
     Ok(Operation::single(rename, driver::finished))
 }
 

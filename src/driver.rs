@@ -135,6 +135,8 @@ use queue::Queue;
 
 pub use capability::{Backend, Call, Durability, Feature, Features, Files, Report, Route, Shot};
 pub use control::{Control, ControlError, Delivery, OperationId};
+#[cfg(unix)]
+pub use file::Device;
 #[cfg(target_os = "windows")]
 pub use file::NvmePath;
 pub use file::{Alignment, Buffers, Cache, Directory, File, Incomplete, Length, OpenOptions, SyncMode, WriteMode};
