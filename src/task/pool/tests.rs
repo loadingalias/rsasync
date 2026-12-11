@@ -12,7 +12,7 @@ use std::io::Write as _;
 use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
-use super::{Place, Pool, Target, Turn};
+use super::{PARKED, Place, Pool, Target, Turn};
 #[cfg(unix)]
 use crate::buffer::Backing;
 use crate::capacity::Budget;
@@ -305,17 +305,19 @@ fn hold_until(ran: &AtomicBool) -> bool {
 /// wakes of its outbox between the looks.
 async fn others_parked() {
     let pool = current();
-    let others = pool.lanes() - 1;
+    let others = pool.shared.lanes.len() - 1;
     let end = Instant::now() + STALL;
     poll_fn(|cx| {
-        // Ordering: `Relaxed`: the count only tells when the others parked.
-        let parked = pool.shared.parked.load(Ordering::Relaxed);
+        // Ordering: `Relaxed`: the words only tell when the others parked.
+        let parked = (pool.shared.lanes.iter())
+            .filter(|lane| lane.parked.load(Ordering::Relaxed) == PARKED)
+            .count();
         if parked == others {
             return Poll::Ready(());
         }
         assert!(
             Instant::now() < end,
-            "the other workers did not park: {parked} of {others} count themselves parked"
+            "the other workers did not park: {parked} of {others} are parked"
         );
         cx.waker().wake_by_ref();
         Poll::Pending
