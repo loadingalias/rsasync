@@ -1,7 +1,9 @@
 //! The named risks: a worker steals a task while another worker polls it, or the location of a
 //! task is not the worker that polls it; a close that races a spawn leaves the task uncancelled, or
 //! the pool does not end; a cancel from another thread that races the turns of two workers is lost;
-//! the monitor waits with no deadline while a worker runs, and no worker wakes it (R427).
+//! the monitor waits with no deadline while a worker runs, and no worker wakes it (R427); a balance
+//! that races the return of a worker from its park leaves its mark with no worker on its way, so no
+//! later balance wakes a parked worker (R428).
 
 use core::cell::Cell;
 use core::future::{Future as _, pending, poll_fn};
@@ -190,5 +192,30 @@ fn a_worker_that_comes_back_while_the_monitor_marks_the_pool_idle_wakes_the_moni
         };
         runner.join().unwrap();
         monitor.join().unwrap();
+    });
+}
+
+/// A balance claims worker 0 while worker 0 comes back from its park by itself. When both end, no
+/// worker is on its way, so the waking mark is clear: the claimed worker clears it after the claim.
+/// A mark that stays would keep each later balance from waking a parked worker, and a task in the
+/// remote list of a blocked worker would wait forever.
+#[test]
+fn a_balance_that_races_the_return_of_a_worker_from_its_park_leaves_no_waking_mark() {
+    let mut model = loom::model::Builder::new();
+    // Two threads.
+    model.preemption_bound = Some(3);
+    model.check(|| {
+        let pool = pool(1);
+        assert!(matches!(pool.park(0), Wait::Signal));
+        let returning = {
+            let pool = Arc::clone(&pool);
+            loom::thread::spawn(move || pool.unpark(0))
+        };
+        pool.shared.balance();
+        returning.join().unwrap();
+        assert!(
+            !pool.shared.waking.load(Ordering::Relaxed),
+            "the waking mark stayed with no worker on its way"
+        );
     });
 }

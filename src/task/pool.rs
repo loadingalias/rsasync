@@ -295,7 +295,8 @@ pub(super) struct Shared {
     searching: AtomicU32,
     /// The next lane for a spawn or a wake of a parked worker from another thread.
     spread: AtomicU32,
-    /// A balance woke a worker that has not come back from its park yet.
+    /// A balance claimed a worker that has not come back from its park yet: the claimed worker
+    /// clears it in `unpark`, after the claim.
     waking: AtomicBool,
     /// The mark of an idle pool: the monitor waits with no deadline, and the next worker that comes
     /// back from its park ends the mark and wakes it.
@@ -526,7 +527,9 @@ impl Shared {
     /// becomes `word`. Gives its lane, which the caller wakes.
     fn claim_parked(&self, word: u8) -> Option<u32> {
         // Ordering: `Relaxed`: the counts are hints, and the counter only spreads the wakes. The
-        // wake of the root future orders the work before the next turn of the worker.
+        // wake of the root future orders the work before the next turn of the worker. The claim is
+        // `Release`: the worker whose `unpark` reads its word with `Acquire` sees the waking mark
+        // that a balance set before the claim, and clears it.
         if self.parked.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -537,7 +540,7 @@ impl Shared {
             .find(|&lane| {
                 self.lanes[lane as usize]
                     .parked
-                    .compare_exchange(PARKED, word, Ordering::Relaxed, Ordering::Relaxed)
+                    .compare_exchange(PARKED, word, Ordering::Release, Ordering::Relaxed)
                     .is_ok()
             })?;
         self.parked.fetch_sub(1, Ordering::Relaxed);
@@ -1198,18 +1201,20 @@ impl Pool {
     pub(crate) fn unpark(&self, lane: u32) {
         let shared = &*self.shared;
         let mine = &shared.lanes[lane as usize];
-        // Ordering: `Relaxed`: the mark is a hint. A load first, so most returns write nothing.
-        if shared.waking.load(Ordering::Relaxed) {
-            shared.waking.store(false, Ordering::Relaxed);
-        }
         // Ordering: `Relaxed`: the counts are hints. A claim took the count of a worker that it
-        // marked, and the next turn ends the mark of a spread spawn.
+        // marked, and the next turn ends the mark of a spread spawn. A failure is `Acquire`: it
+        // reads the word of a claim, which `claim_parked` wrote with `Release`.
         if mine
             .parked
-            .compare_exchange(PARKED, AWAKE, Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(PARKED, AWAKE, Ordering::Relaxed, Ordering::Acquire)
             .is_ok()
         {
             shared.parked.fetch_sub(1, Ordering::Relaxed);
+        } else if shared.waking.load(Ordering::Relaxed) {
+            // A claim woke this worker after the mark of its balance, so this clear comes after
+            // that mark, and the next balance can wake another worker. A clear before the claim
+            // would leave the mark with no worker on its way, and no balance would wake one again.
+            shared.waking.store(false, Ordering::Relaxed);
         }
         // Ordering: `Relaxed`: only this worker writes it, and the fence below orders it.
         mine.runs
