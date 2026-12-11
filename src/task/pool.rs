@@ -669,6 +669,10 @@ impl Pool {
         domains: &[Option<u32>],
         poll_budget: u32,
     ) -> Result<Self, PoolRefused> {
+        // Before the threads of the runtime start, and before any harvest: the first heavy barrier
+        // of a harvest would wait for the registration of the process, which in a process of one
+        // thread costs no grace period of the kernel (R537).
+        super::gate::prepare();
         let lanes = u32::try_from(domains.len()).map_err(|_| PoolRefused::Allocation)?;
         assert!(lanes > 0 && slots > 0, "a pool has a worker and a slot");
         let per_slot = size_of::<AtomicU64>() + 2 * size_of::<AtomicU32>();

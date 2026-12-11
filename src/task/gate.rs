@@ -114,6 +114,13 @@ fn light_barrier() {
     }
 }
 
+/// Makes the slow, one-time part of the heavy barrier, before a harvest needs it: on Linux, the
+/// registration of the process for `membarrier`.
+pub(super) fn prepare() {
+    #[cfg(all(target_os = "linux", not(all(test, loom))))]
+    let _registered = membarrier::register();
+}
+
 /// The barrier of the harvester. Gives `false` when it did not run.
 fn heavy_barrier() -> bool {
     cfg_select! {
@@ -155,12 +162,18 @@ mod membarrier {
         unsafe { syscall(SYS_MEMBARRIER, command, flags, 0) == 0 }
     }
 
-    /// The barrier on each CPU that runs a thread of the process. The process registers for it
-    /// at the first call. Gives `false` when the kernel refused the registration, for example a
-    /// kernel before Linux 4.14, or a filter of system calls.
-    pub(super) fn expedited() -> bool {
+    /// Registers the process for the barrier, one time. Gives `false` when the kernel refused the
+    /// registration, for example a kernel before Linux 4.14, or a filter of system calls. For a
+    /// process with more than one thread, the kernel waits for a grace period of RCU, several
+    /// milliseconds, so the pool makes it at its creation, and no harvest does ([`super::prepare`]).
+    pub(super) fn register() -> bool {
         static REGISTERED: OnceLock<bool> = OnceLock::new();
-        *REGISTERED.get_or_init(|| call(REGISTER_PRIVATE_EXPEDITED)) && call(PRIVATE_EXPEDITED)
+        *REGISTERED.get_or_init(|| call(REGISTER_PRIVATE_EXPEDITED))
+    }
+
+    /// The barrier on each CPU that runs a thread of the process.
+    pub(super) fn expedited() -> bool {
+        register() && call(PRIVATE_EXPEDITED)
     }
 }
 

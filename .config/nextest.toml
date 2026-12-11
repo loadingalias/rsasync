@@ -15,13 +15,6 @@ fail-fast = true
 # 30 times the longest, which leaves room for a loaded shared host.
 slow-timeout = { period = "10s", terminate-after = 3 }
 
-# A test whose contract is a bound of time runs with no other test beside it: on a host that the
-# suite fills, each thread of the test can wait for a CPU longer than the bound, which is no part
-# of the runtime (R537, a receive that ends within 20 ms while its home is held).
-[[profile.default.overrides]]
-filter = "test(/::a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread$/)"
-threads-required = "num-test-threads"
-
 # The CI gate: the same test semantics, reporting every failure.
 [profile.ci]
 inherits = "default"

@@ -113,6 +113,12 @@ request. With no stall, the CPU of each request was 2% to 3% above a pool with n
   fence. On Windows, the harvester takes the packets of the port of the busy worker.
 - On Linux, a harvest needs the `membarrier` call (Linux 4.14 or later), which a filter of system
   calls can refuse. With no such call, no harvest runs, and a completion waits for its busy home.
+- On Linux, the runtime registers the process for `membarrier` when it builds its pool, so no
+  harvest waits for the registration. In a process that already runs other threads, the kernel
+  then waits for a grace period of RCU, a few milliseconds, one time for each process. A process
+  with no other thread when the runtime builds its pool pays no such wait. With the registration
+  done, a completion at a held worker reached its task within 2.3 ms in each of 600 runs (p50
+  1.6 ms) on an AWS EC2 c8i.2xlarge (8 vCPUs, Intel Xeon 6) with Linux 7.0.
 - The ring of a movable worker has no single issuer and no deferred task work, so the kernel posts
   a completion while its worker runs. The ring of a local worker keeps both.
 - A local worker keeps the thread-per-core rule: only it takes the completions of its driver, and
