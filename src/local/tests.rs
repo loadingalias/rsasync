@@ -1020,7 +1020,7 @@ fn a_listener_that_drops_in_a_turn_of_its_driver_closes_in_a_later_turn(backend:
                 .await
                 .unwrap()
                 .unwrap();
-            let datagram = Datagram::new(Lease::from_owner(DropsKept, 4), socket.local_addr());
+            let datagram = Datagram::new(Lease::from_owner(DropsKept, 4).unwrap(), socket.local_addr());
             drop(socket.send_to(datagram).unwrap());
             let deadline = Instant::now() + Duration::from_secs(10);
             while KEPT.with_borrow(Option::is_some) || std::net::TcpListener::bind(address).is_err() {

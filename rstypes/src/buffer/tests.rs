@@ -342,7 +342,7 @@ fn a_lease_from_an_owner_keeps_its_address_and_reports_the_given_allocation_size
     let bytes = Box::<[u8]>::from(&b"key=value"[..]);
     let address = bytes.as_ptr();
 
-    let lease = Lease::from_owner(Recorded { bytes, releases }, 4096);
+    let lease = Lease::from_owner(Recorded { bytes, releases }, 4096).unwrap();
     let value = lease.view(4..).unwrap();
     assert_eq!(
         (value.as_ptr(), value.bytes()),
@@ -354,7 +354,7 @@ fn a_lease_from_an_owner_keeps_its_address_and_reports_the_given_allocation_size
 #[test]
 fn an_owner_with_inline_bytes_keeps_them_after_the_lease_moves() {
     // The bytes of an array are in the owner itself, so they move when the owner moves.
-    let lease = Lease::from_owner(*b"inline", 6);
+    let lease = Lease::from_owner(*b"inline", 6).unwrap();
     let view = black_box(Box::new(lease.view(2..).unwrap()));
     let lease = black_box(Box::new(lease));
 
@@ -372,7 +372,7 @@ fn the_owner_drops_once_at_the_last_lease_or_view_on_its_thread() {
         bytes: Box::from(&b"owned"[..]),
         releases: Arc::clone(&releases),
     };
-    let lease = Lease::from_owner(owner, 5);
+    let lease = Lease::from_owner(owner, 5).unwrap();
     let (clone, view) = (lease.clone(), lease.view(1..).unwrap());
     drop(lease);
     drop(clone);

@@ -11,13 +11,13 @@ use std::task::Wake;
 
 #[cfg(feature = "std")]
 use super::LocalPool;
-use super::{Arm, Pool, PoolEmpty, PoolRefused};
+use super::{Arena, Arm, Pool, PoolEmpty, PoolRefused};
 use alloc::alloc::Global;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::buffer::{Backing, Buffer, BufferMut, Lease, WriteLoan};
-use crate::capacity::{Budget, Exhausted};
+use crate::capacity::{Budget, Exhausted, Permit};
 
 /// Counts the allocations of each thread and their bytes, so that a test can show that an
 /// operation makes none, or that a charge covers each byte. It refuses each allocation from the
@@ -376,10 +376,10 @@ impl AsRef<[u8]> for Aligned {
 #[test]
 fn a_lease_of_an_owner_allocates_the_size_of_its_owner_layout() {
     let owner = b"head".to_vec();
-    let (_lease, bytes) = allocated(move || Lease::from_owner(owner, 4));
+    let (_lease, bytes) = allocated(move || Lease::from_owner(owner, 4).unwrap());
     assert_eq!(bytes, Lease::owner_layout::<Vec<u8>>().size() as u64);
 
-    let (_lease, bytes) = allocated(|| Lease::from_owner(Aligned([7; 64]), 64));
+    let (_lease, bytes) = allocated(|| Lease::from_owner(Aligned([7; 64]), 64).unwrap());
     assert_eq!(bytes, Lease::owner_layout::<Aligned>().size() as u64);
     assert_eq!(Lease::owner_layout::<Aligned>().align(), 64);
 }
@@ -516,4 +516,98 @@ fn a_slot_that_returns_on_the_thread_of_a_dropped_local_pool_frees_it() {
     assert!(budget.available() < MIB);
     drop(second);
     assert_eq!(budget.available(), MIB);
+}
+
+/// An arena that charges its own block, as a memory map of the caller does, and counts its drops.
+struct Charged {
+    block: NonNull<[u8]>,
+    layout: Layout,
+    drops: Arc<AtomicUsize>,
+    _charge: Permit,
+}
+
+impl Charged {
+    fn new(budget: &Budget, layout: Layout, drops: &Arc<AtomicUsize>) -> Self {
+        let charge = budget.reserve(layout.size() as u64).unwrap();
+        Self {
+            block: Global.allocate(layout).unwrap(),
+            layout,
+            drops: Arc::clone(drops),
+            _charge: charge,
+        }
+    }
+}
+
+#[expect(unsafe_code, reason = "the test arena gives its own block")]
+// SAFETY: the block is one allocation of `Global`, which only this arena frees.
+unsafe impl Arena for Charged {
+    fn memory(&self) -> NonNull<[u8]> {
+        self.block
+    }
+}
+
+#[expect(unsafe_code, reason = "the block is a pointer that only this arena uses")]
+// SAFETY: the arena uses the block only to free it.
+unsafe impl Send for Charged {}
+
+impl Drop for Charged {
+    #[expect(unsafe_code, reason = "the arena frees its own block")]
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `Global` gave the block with `layout`.
+        unsafe { Global.deallocate(self.block.cast(), self.layout) };
+    }
+}
+
+#[test]
+fn a_charged_arena_is_charged_once_and_dropped_once_after_its_last_slot() {
+    let budget = budget();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let arena = Layout::from_size_align(16 * 4096, 4096).unwrap();
+    let mut pool = Pool::with_arena(
+        &budget,
+        NonZeroU32::new(16).unwrap(),
+        slot(),
+        Charged::new(&budget, arena, &drops),
+    )
+    .unwrap();
+    // The arena charged its block, and the pool charged only its entries and its state.
+    let charged = budget.bound() - budget.available();
+    assert!(
+        charged >= arena.size() as u64 && charged < 2 * arena.size() as u64,
+        "{charged}"
+    );
+
+    let backing = pool.acquire().unwrap();
+    let start = backing.as_ptr().addr();
+    let block = (pool.shared().arena.addr().get(), arena.size());
+    assert!(start >= block.0 && start + slot().size() <= block.0 + block.1);
+    drop(pool);
+    assert_eq!(drops.load(Ordering::Relaxed), 0, "a slot keeps the arena");
+    assert_eq!(budget.bound() - budget.available(), charged);
+    drop_on_another_thread(backing);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(budget.available(), budget.bound());
+}
+
+#[test]
+fn a_refused_charged_arena_is_dropped_at_once() {
+    let budget = budget();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let small = Layout::from_size_align(4096, 4096).unwrap();
+    let refused = Pool::with_arena(
+        &budget,
+        NonZeroU32::new(2).unwrap(),
+        slot(),
+        Charged::new(&budget, small, &drops),
+    );
+    assert_eq!(refused.unwrap_err(), PoolRefused::Layout);
+    // The arena takes the whole budget, so the charge of the pool fails.
+    let tight = Budget::new(NonZeroU64::new(2 * 4096).unwrap());
+    let arena = Charged::new(&tight, Layout::from_size_align(2 * 4096, 4096).unwrap(), &drops);
+    let refused = Pool::with_arena(&tight, NonZeroU32::new(2).unwrap(), slot(), arena);
+    assert!(matches!(refused.unwrap_err(), PoolRefused::Budget(_)));
+    assert_eq!(tight.available(), tight.bound());
+    assert_eq!(drops.load(Ordering::Relaxed), 2);
+    assert_eq!(budget.available(), budget.bound());
 }

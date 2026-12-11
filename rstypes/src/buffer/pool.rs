@@ -105,7 +105,6 @@ pub struct Pool {
 /// drop of the pool ([`end`]). No slot holds a count of it.
 struct Shared {
     arena: NonNull<u8>,
-    arena_layout: Layout,
     /// The rounded slot size: the distance from one slot to the next.
     stride: usize,
     /// The slot size that the caller asked for: the capacity of each backing.
@@ -135,11 +134,54 @@ struct Shared {
     /// ended, modulo 2^64. An end can come before the count, so the sum is 0 only after the last
     /// use.
     uses: AtomicU64,
-    /// The allocator of the arena, which gets the arena back in `Drop::drop`.
-    allocator: Box<dyn Allocator + Send>,
-    /// The charge of the pool. Fields drop after `Drop::drop` and in order, so the charge ends
-    /// after the arena and the allocator are freed.
+    /// The owner of the arena, whose drop frees it. Fields drop in order, so the charge of the pool
+    /// ends after the arena is freed.
+    _owner: Box<dyn Arena>,
+    /// The charge of the pool.
     _charge: Permit,
+}
+
+/// The owner of the memory of the slots of a pool ([`Pool::with_arena`]): one block that the owner
+/// charged, and frees in its drop. For example, a memory map of direct-I/O buffers that keeps its
+/// charge while `munmap` refuses. The pool drops the owner one time, after the pool and each slot
+/// drop, on the thread of the last drop.
+///
+/// # Safety
+///
+/// [`memory`](Self::memory) gives the same block at each call, valid for reads and writes until
+/// the drop of the owner, and no other code uses the block.
+#[expect(unsafe_code, reason = "the pool writes the block that the owner gives")]
+pub unsafe trait Arena: Send + 'static {
+    /// The block of the slots.
+    fn memory(&self) -> NonNull<[u8]>;
+}
+
+/// The arena of [`Pool::new_in`]: a block of `allocator`, which gets it back at the drop.
+struct Allocated<A: Allocator> {
+    allocator: A,
+    block: NonNull<[u8]>,
+    layout: Layout,
+}
+
+#[expect(unsafe_code, reason = "the allocator gave the block for this owner alone")]
+// SAFETY: the block is one allocation of `allocator`, which only this owner frees.
+unsafe impl<A: Allocator + Send + 'static> Arena for Allocated<A> {
+    fn memory(&self) -> NonNull<[u8]> {
+        self.block
+    }
+}
+
+#[expect(unsafe_code, reason = "the block is a pointer that only this owner uses")]
+// SAFETY: the owner uses the block only to free it, with its allocator, which is `Send`.
+unsafe impl<A: Allocator + Send> Send for Allocated<A> {}
+
+impl<A: Allocator> Drop for Allocated<A> {
+    #[expect(unsafe_code, reason = "the pool frees its arena after its last use")]
+    fn drop(&mut self) {
+        // SAFETY: `allocator` gave `block` with `layout`. The last use of the pool drops the owner,
+        // so no slot is in use now.
+        unsafe { self.allocator.deallocate(self.block.cast(), self.layout) };
+    }
 }
 
 impl Shared {
@@ -375,15 +417,35 @@ impl Pool {
         slot: Layout,
         allocator: A,
     ) -> Result<Self, PoolRefused> {
-        Self::make(budget, slots, slot, allocator, MOVES)
+        Self::make(budget, slots, slot, allocated(allocator), MOVES)
     }
 
-    /// Makes a pool as [`new_in`](Self::new_in) does, for the home thread `home`.
-    fn make<A: Allocator + Send + 'static>(
+    /// Makes a pool as [`new`](Self::new) does, with its slots in the block of `arena`, which
+    /// charged that block itself: the pool charges only its entries, its shared state, and the box
+    /// of `arena`. It drops `arena` one time, after the pool and each slot drop, on the thread of
+    /// the last drop. A refusal drops `arena` at once.
+    ///
+    /// # Errors
+    ///
+    /// As for [`new`](Self::new), and [`PoolRefused::Layout`] for a block that is too small or
+    /// that does not have the alignment of `slot`.
+    pub fn with_arena<A: Arena>(
         budget: &Budget,
         slots: NonZeroU32,
         slot: Layout,
-        allocator: A,
+        arena: A,
+    ) -> Result<Self, PoolRefused> {
+        Self::make(budget, slots, slot, charged(arena), MOVES)
+    }
+
+    /// Makes a pool of the slots that `own` gives, for the home thread `home`. `own` gives the
+    /// size of its owner and whether the pool charges the arena, and then the owner of an arena of
+    /// the layout of the slots.
+    fn make<F: FnOnce(Layout) -> Owned>(
+        budget: &Budget,
+        slots: NonZeroU32,
+        slot: Layout,
+        (owner_size, charges_arena, own): (usize, bool, F),
         #[cfg_attr(
             not(feature = "std"),
             expect(unused_variables, reason = "without `std`, no pool knows its thread")
@@ -410,29 +472,25 @@ impl Pool {
             .try_fold(0_usize, |sum, entry| {
                 entry.as_ref().ok().and_then(|entry| sum.checked_add(entry.size()))
             })
-            .and_then(|entries| entries.checked_add(arena_layout.size()))
-            .and_then(|size| size.checked_add(size_of::<A>()))
+            .and_then(|entries| entries.checked_add(if charges_arena { arena_layout.size() } else { 0 }))
+            .and_then(|size| size.checked_add(owner_size))
             .and_then(|size| size.checked_add(size_of::<Shared>()))
             .and_then(|size| u64::try_from(size).ok())
             .ok_or(PoolRefused::Layout)?;
         let charge = budget.reserve(charge).map_err(PoolRefused::Budget)?;
 
-        let allocator: Box<dyn Allocator + Send> = Box::try_new(allocator).map_err(|_| PoolRefused::Allocation)?;
         let counts = filled(count, |_| AtomicU64::new(0))?;
         // At first, each slot is free at the home, and the first slot comes first. No index is
         // `NONE`, so the next index of each slot but the last is a slot.
         let links = filled(count, |index| {
             AtomicU32::new(if index + 1 < count { index + 1 } else { NONE })
         })?;
-        let arena = allocator
-            .allocate(arena_layout)
-            .map_err(|_| PoolRefused::Allocation)?
-            .cast();
+        let owner = own(arena_layout)?;
+        let arena = owner.memory().cast();
 
         // A refusal drops the shared state, which frees the arena and ends the charge.
         let shared = Box::try_new(Shared {
             arena,
-            arena_layout,
             stride,
             capacity: slot.size(),
             counts,
@@ -443,7 +501,7 @@ impl Pool {
             #[cfg(feature = "std")]
             home,
             uses: AtomicU64::new(0),
-            allocator,
+            _owner: owner,
             _charge: charge,
         })
         .map_err(|_| PoolRefused::Allocation)?;
@@ -622,6 +680,38 @@ impl Pool {
     }
 }
 
+/// The owner of an arena that [`Pool::make`] keeps, or the refusal of the pool.
+type Owned = Result<Box<dyn Arena>, PoolRefused>;
+
+/// The arena of `allocator` for [`Pool::make`]: the pool charges it.
+fn allocated<A: Allocator + Send + 'static>(allocator: A) -> (usize, bool, impl FnOnce(Layout) -> Owned) {
+    (size_of::<Allocated<A>>(), true, move |layout| {
+        let block = allocator.allocate(layout).map_err(|_| PoolRefused::Allocation)?;
+        // A refusal drops the owner, which gives the block back.
+        let owner = Allocated {
+            allocator,
+            block,
+            layout,
+        };
+        Box::try_new(owner)
+            .map(|owner| owner as Box<dyn Arena>)
+            .map_err(|_| PoolRefused::Allocation)
+    })
+}
+
+/// The arena that `arena` charged, for [`Pool::make`]: the pool checks its block for the slots.
+fn charged<A: Arena>(arena: A) -> (usize, bool, impl FnOnce(Layout) -> Owned) {
+    (size_of::<A>(), false, move |layout: Layout| {
+        let memory = arena.memory();
+        if memory.len() < layout.size() || !memory.addr().get().is_multiple_of(layout.align()) {
+            return Err(PoolRefused::Layout);
+        }
+        Box::try_new(arena)
+            .map(|owner| owner as Box<dyn Arena>)
+            .map_err(|_| PoolRefused::Allocation)
+    })
+}
+
 /// `count` items that `make` gives for each index, or `Allocation` when the allocator refuses.
 fn filled<T>(count: u32, make: impl FnMut(u32) -> T) -> Result<Box<[T]>, PoolRefused> {
     let mut items = Vec::new();
@@ -725,7 +815,24 @@ impl LocalPool {
         allocator: A,
     ) -> Result<Self, PoolRefused> {
         Ok(Self {
-            pool: Pool::make(budget, slots, slot, allocator, crate::sync::thread())?,
+            pool: Pool::make(budget, slots, slot, allocated(allocator), crate::sync::thread())?,
+            _home: PhantomData,
+        })
+    }
+
+    /// Makes a pool of the current thread, as [`Pool::with_arena`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Pool::with_arena`].
+    pub fn with_arena<A: Arena>(
+        budget: &Budget,
+        slots: NonZeroU32,
+        slot: Layout,
+        arena: A,
+    ) -> Result<Self, PoolRefused> {
+        Ok(Self {
+            pool: Pool::make(budget, slots, slot, charged(arena), crate::sync::thread())?,
             _home: PhantomData,
         })
     }
@@ -749,25 +856,16 @@ impl LocalPool {
     }
 }
 
-impl Drop for Shared {
-    #[expect(unsafe_code, reason = "the pool frees its arena after its last use")]
-    fn drop(&mut self) {
-        // SAFETY: `Pool::new_in` allocated the arena from `allocator` with `arena_layout`. The last
-        // use of the pool frees it, so no slot is in use now.
-        unsafe { self.allocator.deallocate(self.arena, self.arena_layout) };
-    }
-}
-
 #[expect(unsafe_code, reason = "the arena pointer of a pool is for each thread")]
-// SAFETY: the shared state uses its arena only to free it. Each slot of the arena is for the owners
-// of that slot, which `Backing` and `Lease` make safe on each thread. The allocator and a `Waker`
-// are `Send`. The other fields are atomic, immutable, or a `Permit`, which each thread can use.
+// SAFETY: the shared state uses its arena only through its slots. Each slot of the arena is for the
+// owners of that slot, which `Backing` and `Lease` make safe on each thread. The owner of the arena
+// and a `Waker` are `Send`. The other fields are atomic, immutable, or a `Permit`, which each thread can use.
 unsafe impl Send for Shared {}
 
 #[expect(unsafe_code, reason = "the arena pointer of a pool is for each thread")]
 // SAFETY: see `Send`. A shared `Shared` gives only atomic operations, immutable facts, and the waker
-// cell, which one thread at a time uses: the owner of the `HELD` mark of the head word. Only
-// `Drop::drop`, which has the only reference, uses the allocator, so the allocator needs no `Sync`.
+// cell, which one thread at a time uses: the owner of the `HELD` mark of the head word. Only the
+// drop, which has the only reference, uses the owner of the arena, so it needs no `Sync`.
 unsafe impl Sync for Shared {}
 
 #[expect(unsafe_code, reason = "a pool is for each thread")]

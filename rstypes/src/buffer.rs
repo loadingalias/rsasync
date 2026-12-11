@@ -724,7 +724,8 @@ impl Lease {
     /// Give the true size: a smaller value makes a budget charge too little for the memory that the
     /// lease keeps. The length of the bytes is the minimum.
     ///
-    /// This costs one allocation: the reference count, with `owner` in it.
+    /// This costs one allocation: the reference count, with `owner` in it. When the allocator
+    /// refuses it, the call drops `owner` and gives [`AllocError`](core::alloc::AllocError).
     ///
     /// ```
     /// # extern crate rstypes as rsasync;
@@ -734,26 +735,27 @@ impl Lease {
     /// text.push_str("key=value");
     /// let (address, capacity) = (text.as_ptr(), text.capacity());
     ///
-    /// let lease = Lease::from_owner(text, capacity);
+    /// let lease = Lease::from_owner(text, capacity)?;
     /// let value = lease.view(4..).unwrap();
     /// assert_eq!(value.bytes(), b"value");
     /// assert_eq!(value.as_ptr(), address.wrapping_add(4)); // no copy
     /// assert_eq!(value.allocation_size(), capacity);
+    /// # Ok::<(), core::alloc::AllocError>(())
     /// ```
-    pub fn from_owner<T>(owner: T, allocation_size: usize) -> Self
+    pub fn from_owner<T>(owner: T, allocation_size: usize) -> Result<Self, core::alloc::AllocError>
     where
         T: AsRef<[u8]> + Send + Sync + 'static,
     {
         // The one allocation, whose layout `owner_layout` gives.
-        let foreign = alloc::sync::Arc::new(Foreign { allocation_size, owner });
+        let foreign = alloc::sync::Arc::try_new(Foreign { allocation_size, owner })?;
         // The owner is at its final address: the `Arc` does not move it, and only its last drop
         // borrows it mutably. Thus `as_ref` runs one time, here, and the lease keeps its address.
         let bytes = foreign.owner.as_ref();
-        Self {
+        Ok(Self {
             ptr: NonNull::from(bytes).cast(),
             len: bytes.len(),
             owner: Owner::Foreign(foreign),
-        }
+        })
     }
 
     /// The layout of the one allocation of [`Lease::from_owner`] with an owner of type `T`: its
@@ -785,7 +787,7 @@ impl Lease {
     /// let size = bytes.capacity();
     /// let count = Lease::owner_layout::<Charged>().size() as u64;
     /// let charge = budget.reserve(size as u64 + count)?;
-    /// let lease = Lease::from_owner(Charged { bytes, _charge: charge }, size);
+    /// let lease = Lease::from_owner(Charged { bytes, _charge: charge }, size).unwrap();
     /// assert_eq!(budget.available(), budget.bound() - size as u64 - count);
     /// drop(lease);
     /// assert_eq!(budget.available(), budget.bound());
@@ -1030,7 +1032,7 @@ mod pool;
 
 #[cfg(feature = "std")]
 pub use pool::LocalPool;
-pub use pool::{Arm, Pool, PoolEmpty, PoolRefused};
+pub use pool::{Arena, Arm, Pool, PoolEmpty, PoolRefused};
 
 #[cfg(test)]
 mod tests;
