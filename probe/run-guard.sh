@@ -16,6 +16,7 @@
 # (`GUARD_WINDOW`), and else 10 s.
 # `GUARD_REPORT` replaces the options of `perf report`, for example the callers of each symbol:
 # `--no-children -g caller,0.5,callee --percent-limit 2`.
+# `GUARD_ANNOTATE` gives symbols, separated by `;`, whose instructions each profile annotates.
 # `GUARD_EVENTS` replaces the counters, for example with the stalls of the front end and the back
 # end. On the c8g.4xlarge guest, perf multiplexed each event of the core already with 4 of them
 # (2026-11-30). `GUARD_SAMPLE` replaces the event of the profile, for example `l1i_cache_refill:u`
@@ -243,6 +244,11 @@ for cell in $cells; do
             [ "$perf" = calls ] && record="-g" report="--children -g none --percent-limit 0.1"
             report="${GUARD_REPORT:-$report}"
             on "sudo taskset -c 14-15 perf record -q $record -e ${GUARD_SAMPLE:-cycles:u} -F 4999 -o /tmp/$name.data -p \$(cat /tmp/server.pid) -- sleep 8 > /dev/null 2>&1; sudo perf report -q -i /tmp/$name.data --stdio $report --sort $sort 2>/dev/null" > "$evidence/$name.symbols.txt"
+            # The instructions of each symbol of `GUARD_ANNOTATE` (separated by `;`), with their share.
+            IFS=';' read -ra annotated <<<"${GUARD_ANNOTATE:-}"
+            for symbol in "${annotated[@]}"; do
+                on "sudo perf annotate -q -i /tmp/$name.data --stdio --symbol='$symbol' 2>/dev/null | grep -v '^\s*0.00 *:' | head -120" >> "$evidence/$name.annotate.txt"
+            done
         fi
         on "sudo taskset -c 14-15 perf stat -x, -e $events -p \$(cat /tmp/server.pid) -- sleep 8 2>&1" > "$evidence/$name.perf.csv"
         wait "$client" || echo "the client of $name failed" | tee -a "$evidence/skipped.txt"
