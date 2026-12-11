@@ -241,7 +241,9 @@ has. Together they poll the tasks of one pool:
   A spawn on another thread starts on the next movable worker in turn.
 - A wake on a movable worker queues the task on that worker. A wake on another thread queues it on
   the worker that polled it last, its location, and wakes that worker if it waits.
-- An idle movable worker searches its cache domain first, then the other domains. It takes the older half of another worker's run queue.
+- An idle movable worker searches its cache domain first, then the other domains. It takes the older half of another worker's run queue, rounded down.
+  So the newest task stays with that worker, which polls it next while its memory is in the cache of that core.
+  A worker that held its one queued task for a whole look of the [pool monitor](#the-pool-monitor) gives that task too.
   If it finds no task there, it can take up to 128 tasks from that worker's remote-ready list.
   It polls the oldest task and queues the others in order. Other workers can take the rest of the list.
   Only one worker polls a task at one time.

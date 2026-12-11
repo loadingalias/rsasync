@@ -278,6 +278,17 @@ struct Lane {
     wanted: AtomicBool,
 }
 
+impl Lane {
+    /// Whether a steal takes the one task of this worker: the worker did not take the head of its
+    /// queue since the last look of the monitor. Else the newest task stays with its worker, where
+    /// its memory is, and a task behind a long poll still moves (R427). From two tasks, the older
+    /// half holds the head, so a steal moves a stuck head with no look.
+    fn stuck(&self) -> bool {
+        // Ordering: `Relaxed`: both are hints, and the steal reads the queue again.
+        deque::waited(self.seen.load(Ordering::Relaxed), self.queue.ends())
+    }
+}
+
 /// The part of the pool that a waker keeps: what a wake changes.
 pub(super) struct Shared {
     words: Box<[AtomicU64]>,
@@ -555,7 +566,9 @@ impl Shared {
     }
 
     /// Whether a queue or a list of a worker holds a task that worker `lane` can take: the last
-    /// look of a worker that parks. The list of a worker that a spread spawn woke is its own.
+    /// look of a worker that parks. The list of a worker that a spread spawn woke is its own. The
+    /// queue of another worker counts only for what a steal takes ([`Lane::stuck`]), or the look
+    /// and the steal turn in a loop while that worker holds its one task in a poll.
     #[cfg(all(
         any(target_os = "linux", target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -563,7 +576,12 @@ impl Shared {
     fn has_work(&self, lane: u32) -> bool {
         // Ordering: `Relaxed`: the fence before this look orders it, as in `balance`.
         (0..).zip(self.lanes.iter()).any(|(index, other)| {
-            other.queue.len() > 0
+            let queue = match other.queue.len() {
+                0 => false,
+                1 => index == lane || other.stuck(),
+                _ => true,
+            };
+            queue
                 || ((index == lane || other.parked.load(Ordering::Relaxed) != GIVEN)
                     && (other.remote.load(Ordering::Relaxed) != END
                         || other.oldest.load(Ordering::Relaxed) != u64::from(END)))
@@ -1312,7 +1330,12 @@ impl Pool {
     fn steal_from(&self, lane: u32, victim: u32) -> Option<u32> {
         let shared = &*self.shared;
         let target = &shared.lanes[victim as usize];
-        if let Some(slot) = target.queue.steal_into(&shared.lanes[lane as usize].queue) {
+        let take = if target.queue.len() == 1 && target.stuck() {
+            deque::Steal::Stuck
+        } else {
+            deque::Steal::Surplus
+        };
+        if let Some(slot) = target.queue.steal_into(&shared.lanes[lane as usize].queue, take) {
             return Some(slot);
         }
         // Ordering: `Relaxed`: the mark is a hint. A thief that takes the task polls it once.

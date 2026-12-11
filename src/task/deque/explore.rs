@@ -19,7 +19,7 @@ fn thief(queue: &Arc<Deque>) -> loom::thread::JoinHandle<Vec<u32>> {
     loom::thread::spawn(move || {
         let into = Deque::new().unwrap();
         let mut taken = Vec::new();
-        if let Some(first) = queue.steal_into(&into) {
+        if let Some(first) = queue.steal_into(&into, super::Steal::Stuck) {
             taken.push(first);
             taken.extend(core::iter::from_fn(|| into.pop()));
         }
@@ -101,7 +101,7 @@ fn a_steal_into_a_queue_that_a_running_steal_holds_takes_nothing_and_keeps_each_
         let mut taken: Vec<u32> = core::iter::from_fn(|| queue.pop()).collect();
         let other = Deque::new().unwrap();
         other.push(129).unwrap();
-        match other.steal_into(&queue) {
+        match other.steal_into(&queue, super::Steal::Stuck) {
             Some(first) => taken.push(first),
             None => taken.extend(core::iter::from_fn(|| other.pop())),
         }

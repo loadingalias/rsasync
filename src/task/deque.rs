@@ -53,6 +53,17 @@ pub(super) fn waited(seen: u64, now: u64) -> bool {
     seen_head != seen_tail && head == seen_head && tail != head
 }
 
+/// How much of a queue a steal takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Steal {
+    /// The older half, rounded down: the newest entry stays with the owner, which runs it next
+    /// while its memory is in the cache of that worker.
+    Surplus,
+    /// The older half, rounded up: also the one entry of a queue whose owner did not take it from
+    /// one look of the monitor to the next.
+    Stuck,
+}
+
 impl Deque {
     pub(super) fn new() -> Result<Self, AllocError> {
         Ok(Self {
@@ -124,11 +135,11 @@ impl Deque {
         self.tail.load(Ordering::Relaxed).wrapping_sub(real)
     }
 
-    /// Steals the older half of this queue, rounded up: gives the oldest entry, for the thief to
-    /// poll, and pushes the others to `into`, the queue of the thief, in their order. Only the owner
-    /// of `into` calls it. Gives `None` if the queue is empty, another steal of it runs, or `into`
-    /// has no room for half of a queue.
-    pub(super) fn steal_into(&self, into: &Self) -> Option<u32> {
+    /// Steals the older half of this queue, as `take` rounds it: gives the oldest entry, for the
+    /// thief to poll, and pushes the others to `into`, the queue of the thief, in their order. Only
+    /// the owner of `into` calls it. Gives `None` if the steal takes no entry, another steal of the
+    /// queue runs, or `into` has no room for half of a queue.
+    pub(super) fn steal_into(&self, into: &Self, take: Steal) -> Option<u32> {
         // Ordering: `Relaxed`: only this thread changes the tail of `into`.
         let tail_into = into.tail.load(Ordering::Relaxed);
         // Ordering: `Acquire`, as in `push`.
@@ -147,7 +158,10 @@ impl Deque {
             }
             // Ordering: `Acquire` reads the `Release` of each push, so the copy sees its entry.
             let queued = self.tail.load(Ordering::Acquire).wrapping_sub(real);
-            let count = queued - queued / 2;
+            let count = match take {
+                Steal::Surplus => queued / 2,
+                Steal::Stuck => queued - queued / 2,
+            };
             if count == 0 {
                 return None;
             }

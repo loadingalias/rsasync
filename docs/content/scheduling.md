@@ -82,9 +82,10 @@ another worker of the pool is parked. A pool of two or more movable workers has 
 the [monitor](runtime.md#the-pool-monitor). While a worker of the pool runs, the monitor wakes each
 millisecond and looks at the head of each queue. When the head of a queue stayed for a whole
 millisecond while the queue held a task, the monitor wakes a parked worker at once. That worker
-takes the older half of the queue. So a ready task waits at most about 2 ms for a busy worker, plus
-the wake delay of the operating system. A queue whose head moved in the last millisecond stays with
-its worker, which runs its tasks next. So tasks move only from a worker that is held in one poll.
+takes the older half of the queue, and at least its head task. So a ready task waits at most about
+2 ms for a busy worker, plus the wake delay of the operating system. Each other steal leaves the
+newest task of a queue, so it takes only from a queue of two or more tasks. So the one ready task
+of a worker moves only when that worker is held in one poll.
 
 The monitor costs nothing for each request. Its wakes cost about 2.5 ms of CPU each second while
 a worker of the pool runs, measured on an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0. When no
