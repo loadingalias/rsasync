@@ -497,13 +497,11 @@ fn a_movable_task_that_a_poll_makes_ready_after_a_completion_of_its_worker_runs_
     }
 }
 
-/// A worker holds its thread after it made two movable tasks ready. The second one wakes a parked
-/// worker at once, and the monitor wakes the other parked worker for the task that stayed. The first
-/// task holds its worker until the second task ran. A balance wake that waits for the next drive of
-/// the worker that holds its thread never comes, and the claim took the mark of its worker, so the
-/// monitor finds one parked worker for two tasks (R425).
+/// A worker holds its thread after it made two movable tasks ready. The monitor wakes a parked worker,
+/// which steals the older task, and then the other parked worker for the task that stayed. The first
+/// task holds its worker until the second task ran, so both run on parked workers during the hold.
 #[test]
-fn a_balance_wake_reaches_a_parked_worker_while_the_worker_that_sent_it_holds_its_thread() {
+fn two_movable_tasks_that_a_poll_makes_ready_run_on_parked_workers_while_that_poll_holds_the_worker() {
     for &backend in BACKENDS {
         let runtime = Runtime::builder()
             .movable_workers(3)

@@ -34,10 +34,10 @@
 //! tasks and its driver, and it parks when they have no work. At that park, and not before, the
 //! worker marks its own park word, and it looks only at its own queue and list (`Pool::park`). So
 //! a worker that runs a local task is not parked, and a park writes no shared line. A worker with
-//! more than one task in its queue, and each push to a list, wakes one parked worker when no worker
-//! searches: that worker waits in its home, so it takes the work at once. That wake only balances
-//! the work, and it can miss a worker that parks at the same time: the no-loss rule above and the
-//! monitor do not need it.
+//! more than `SPREAD_DEPTH` tasks in its queue, and each push to a list, wakes one parked worker
+//! when no worker searches: that worker waits in its home, so it takes the work at once. That wake
+//! only balances the work, and it can miss a worker that parks at the same time: the no-loss rule
+//! above and the monitor do not need it.
 //!
 //! A spawn on a worker puts its task in the queue of that worker, which polls it next, with no
 //! wake. A spread spawn (`Place::Spread`) takes the mark of a parked worker, as a balance wake
@@ -112,6 +112,9 @@ const TAKING: u64 = u64::MAX;
 const CLOSED: u64 = 1 << 63;
 /// The tasks that one turn of a worker polls at most, before its driver turns: one full run queue.
 const TURN_TASKS: u32 = deque::CAPACITY;
+/// A push to the queue of a worker wakes a parked worker only above this many tasks: a wake costs
+/// about 8 µs of CPU, more than the poll of a short task, and a deeper limit raised p999 (R428).
+const SPREAD_DEPTH: u32 = 2;
 /// The interval of the looks of the monitor while a worker runs. A task that stays at the head of
 /// the queue of a busy worker from one look to the next goes to a parked worker, so it waits at
 /// most two of them.
@@ -418,16 +421,16 @@ impl Shared {
     }
 
     /// Pushes `slot` to the queue of `lane`, the worker of this thread. A wake outside a turn, such
-    /// as from its driver or from a local task, also wakes its root future. A second task in the
-    /// queue wakes a parked worker: the completions of one turn of the driver can make each task of
-    /// the worker ready at one time.
+    /// as from its driver or from a local task, also wakes its root future. A queue of more than
+    /// `SPREAD_DEPTH` tasks wakes a parked worker: the completions of one turn of the driver can
+    /// make many tasks of the worker ready at one time.
     fn push_local(&self, lane: u32, slot: u32) {
         self.queue(lane, slot);
         let mine = &self.lanes[lane as usize];
         if !TURNING.with(Cell::get) {
             let _ = mine.owner.with(|home| home.wake_root());
         }
-        if mine.queue.len() > 1 {
+        if mine.queue.len() > SPREAD_DEPTH {
             self.balance();
         }
     }
