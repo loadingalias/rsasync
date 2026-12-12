@@ -583,11 +583,12 @@ only its operations have a home:
 - On io_uring, `recv(backing)` and the `recv(backing)` of a `ReadHalf` start no operation when
   no earlier operation of the read direction runs or left a result. The first such receive
   registers the readiness of the stream at the driver of its worker, for the life of the stream.
-  The registration holds one operation of that driver (`Config::operations`). When the driver
-  has no room for it, the receive is an operation. The receive then calls the socket on the worker that polls the task, with no wait, and waits for
+  The registration takes one of the resources of that driver (`Config::resources`), and no
+  operation slot. When the driver has no room for it, the receive is an operation. The receive then calls the socket on the worker that polls the task, with no wait, and waits for
   the next event of that registration when no data waits. The kernel never holds its buffer, a
   drop of its future loses no byte, `cancel()` ends it with `ECANCELED`, and `id()` gives `None`.
   The close, or the drop of the stream, ends the registration, and the socket closes after it.
+  A close with no other operation of the stream needs no memory, so the budget never refuses it.
   Under `Delivery::Controlled`, each receive is an operation.
 - On Linux and macOS, `send(lease)` and the `send(lease)` of a `WriteHalf` first try the send on
   the worker that polls the task, with no wait, when no earlier operation of the write direction

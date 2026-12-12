@@ -347,7 +347,8 @@ impl Config {
         Self { receives, ..self }
     }
 
-    /// The resources, such as descriptors, that the driver can own at one time: at most 2^28.
+    /// The resources, such as descriptors, that the driver can own at one time: at most 2^28. On
+    /// io_uring, it also bounds the movable streams whose reads the driver watches for readiness.
     #[must_use]
     pub const fn resources(self, resources: u32) -> Self {
         Self { resources, ..self }
@@ -725,10 +726,6 @@ pub(crate) enum Kind {
     /// child.
     #[cfg(unix)]
     Exit(u32),
-    /// The readiness registration of the reads of a movable stream at its home: a multishot poll,
-    /// whose completions mark the stream readable, until a cancel ends it (R429).
-    #[cfg(all(feature = "movable", target_os = "linux"))]
-    Readiness,
 }
 
 impl Kind {
@@ -760,8 +757,6 @@ impl Kind {
             Self::RecvBatch | Self::SendBatch | Self::Queued | Self::Selected | Self::SendAll => true,
             #[cfg(unix)]
             Self::Exit(_) => true,
-            #[cfg(all(feature = "movable", target_os = "linux"))]
-            Self::Readiness => true,
             _ => false,
         }
     }
@@ -1789,6 +1784,10 @@ struct Shared {
     driver: DriverId,
     entries: Box<[Entry<Held>]>,
     requests: Requests,
+    /// The removals of the readiness registrations of movable streams that other threads ask for
+    /// ([`plain::Watched`], R429).
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    watches: Requests,
     /// The closes that the drops of local resources record ([`home::Cleanup`]).
     #[cfg(feature = "local")]
     closes: home::Closes,
@@ -1972,6 +1971,9 @@ pub struct Driver {
     /// operation.
     #[cfg(feature = "movable")]
     following: Vec<OpId>,
+    /// The readiness registrations of movable streams at this home (R429).
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    watches: plain::Watches,
     /// The pipe operations whose next entry the home pushes after the harvest, on a ring that waits
     /// for the readiness of a pipe first ([`tcp::Path::PipeAfterPoll`]). At most one entry for each
     /// operation.
@@ -2287,6 +2289,8 @@ impl Driver {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
             requests: table.requests(),
+            #[cfg(feature = "movable")]
+            watches: Requests::new(config.resources).map_err(refused)?,
             #[cfg(feature = "local")]
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
@@ -2324,6 +2328,8 @@ impl Driver {
             wakes,
             #[cfg(feature = "movable")]
             following: room(config.operations as usize).map_err(refused)?,
+            #[cfg(feature = "movable")]
+            watches: plain::Watches::new(config.resources).map_err(refused)?,
             stepping: room(config.operations as usize).map_err(refused)?,
             #[cfg(feature = "local")]
             consumers: home::Consumers::new(config.operations).map_err(refused)?,
@@ -2358,10 +2364,13 @@ impl Driver {
         }
     }
 
-    /// Whether an operation of the driver or the multishot receive of a stream runs, so that a
-    /// completion can still come.
+    /// Whether an operation of the driver, the multishot receive of a stream, or the removal of a
+    /// readiness registration runs, so that a completion can still come.
     pub(crate) fn busy(&self) -> bool {
-        self.table.busy() || self.resources.in_flight > 0
+        let busy = self.table.busy() || self.resources.in_flight > 0;
+        #[cfg(all(feature = "movable", target_os = "linux"))]
+        let busy = busy || self.watches.busy();
+        busy
     }
 
     /// The [`Control`] of a driver under [`Delivery::Controlled`], or `None` under native
@@ -2517,6 +2526,8 @@ impl Driver {
         self.attend();
         #[cfg(feature = "movable")]
         self.follow();
+        #[cfg(all(feature = "movable", target_os = "linux"))]
+        self.arm_again();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.start_waiting();
         // Clear the wake descriptor, then look again: work that came after the harvest has woken
@@ -2559,6 +2570,11 @@ impl Driver {
             || now && (self.queue.more() || self.queue.unsubmitted() > 0)
             || !self.shared.requests.is_empty()
             || self.control.as_ref().is_some_and(control::Controlled::due);
+        // A removal of a readiness registration that found the queue full waits for the next turn.
+        #[cfg(all(feature = "movable", target_os = "linux"))]
+        {
+            more |= !self.shared.watches.is_empty();
+        }
         // A drop that this turn ran, for example of a buffer, can record a close. The owner turns
         // again before it waits, so the close needs no wake.
         #[cfg(feature = "local")]
@@ -2736,6 +2752,8 @@ impl Driver {
         // and no cancel reaches an operation with no entry in the kernel.
         #[cfg(feature = "movable")]
         self.end_following();
+        #[cfg(all(feature = "movable", target_os = "linux"))]
+        self.end_watches()?;
         // An operation that waits for the one before it never ran, so it ends now.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         for waiting in mem::take(&mut self.waiting) {
@@ -3159,6 +3177,8 @@ impl Driver {
         if mem::take(&mut self.resources.recancel) {
             self.recancel();
         }
+        #[cfg(all(feature = "movable", target_os = "linux"))]
+        self.take_removals();
         self.attend();
     }
 
@@ -3373,6 +3393,8 @@ impl Driver {
         let (children, ring_wait) = (&mut self.children, self.report.route(Call::WaitChild) == Route::Ring);
         #[cfg(feature = "movable")]
         let following = &mut self.following;
+        #[cfg(all(feature = "movable", target_os = "linux"))]
+        let watches = &mut self.watches;
         #[cfg(target_os = "linux")]
         let stepping = &mut self.stepping;
         // Under controlled delivery, the pipe steps ran when the control took the completions. A
@@ -3445,6 +3467,12 @@ impl Driver {
                 }
                 continue;
             }
+            // A completion of the readiness registration of a movable stream goes to the table of
+            // the registrations, with no operation slot (R429).
+            #[cfg(all(feature = "movable", target_os = "linux"))]
+            if watches.complete(cqe.user_data, cqe.res, event.more) {
+                continue;
+            }
             // A pipe operation has no record, so its step comes after the records.
             #[cfg(target_os = "linux")]
             if native_steps && pipe_step(&cqe, table, resources, shared, stepping) {
@@ -3479,29 +3507,6 @@ impl Driver {
                         match ended {
                             Some(result) => event.result = result,
                             None => continue,
-                        }
-                    }
-                    // Each completion of the readiness registration of a movable stream marks its
-                    // reads, and the table does not see one that stays armed. A completion that
-                    // finds the completion queue full ends the poll with its events and no
-                    // `IORING_CQE_F_MORE`: the home arms it again after the harvest. Only a cancel
-                    // or an error ends the registration (R429).
-                    #[cfg(all(feature = "movable", target_os = "linux"))]
-                    Kind::Readiness => {
-                        let mut finished = !event.more;
-                        slot.update(id, |held| {
-                            if let Some(held) = held {
-                                plain::readable(held, cqe.res);
-                                finished &= held.cancelled || cqe.res < 0;
-                            }
-                        });
-                        if !finished {
-                            if !event.more {
-                                // At most one entry for each operation, so the capacity of the
-                                // list holds it.
-                                following.push(id);
-                            }
-                            continue;
                         }
                     }
                     // A completion of a batch is one of its entries: its last one ends the batch,
@@ -3780,8 +3785,6 @@ fn finish(
         | Kind::RecvBatch => {}
         #[cfg(unix)]
         Kind::Spawn(_) | Kind::Exit(_) => {}
-        #[cfg(all(feature = "movable", target_os = "linux"))]
-        Kind::Readiness => {}
         Kind::RecvFrom => {
             if let (Ok(count), Some(loan)) = (count, held.loan.as_mut()) {
                 // SAFETY: the receive named the capacity of the loan in its message, and the kernel

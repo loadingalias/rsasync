@@ -41,6 +41,11 @@
 # movable operation and of the pool against the local echo (R538). `GUARD_BACKEND` (`io_uring` or
 # `epoll`) gives each rsasync tree that backend (R428).
 #
+# A sixth field of a cell, `<connections>:<rate>:<workers>:<micros>:<every>:<requests>`, closes each
+# stream of the client after that many requests and connects again (`--per-stream`), so the cell
+# measures the churn of short connections, with the connect in the latency (R429). The cell
+# `1000:50000:4:::5` gives 10,000 connections each second with no stall.
+#
 # `GUARD_TARGET` selects another target of 16 vCPUs, for example `aws-linux-x64-ubuntu2604`.
 # `GUARD_RECEIVES` gives the receives of the local echo (`multi` when absent): `pool` receives into a
 # buffer of the task, as the movable echo does.
@@ -193,8 +198,8 @@ serve() { # binary, workers, stall
         for i in \$(seq 1 100); do grep -q listening /tmp/server.log && break; sleep 0.1; done
         grep -q listening /tmp/server.log"
 }
-drive() { # connections, rate
-    on "ulimit -n 65536; taskset -c 4-11 ~/bin/$first client --target 127.0.0.1:7000 --connections $1 --rate $2 --workers 8 --warmup 4 --window $seconds --seed 1"
+drive() { # connections, rate, requests of each stream
+    on "ulimit -n 65536; taskset -c 4-11 ~/bin/$first client --target 127.0.0.1:7000 --connections $1 --rate $2 --workers 8 --warmup 4 --window $seconds --seed 1${3:+ --per-stream $3}"
 }
 
 # The hot functions of a tree are the user symbols of 0.05% or more in a profile of its build at
@@ -224,15 +229,15 @@ for tree in $trees; do
 done | tee -a "$evidence/binaries.txt"
 
 for cell in $cells; do
-    IFS=: read -r connections rate workers micros every <<<"$cell"
+    IFS=: read -r connections rate workers micros every per <<<"$cell"
     stall="${micros:+$micros:$every}"
     window=0
     for tree in $order; do
         window=$((window + 1))
-        name="c$connections-r$rate${micros:+-s${micros}x$every}-w$window-$tree"
+        name="c$connections-r$rate${micros:+-s${micros}x$every}${per:+-n$per}-w$window-$tree"
         echo "== $name"
         serve "$tree" "$workers" "$stall"
-        drive "$connections" "$rate" > "$evidence/$name.client.json" &
+        drive "$connections" "$rate" "$per" > "$evidence/$name.client.json" &
         client=$!
         sleep 5
         if [ "$perf" != stat ]; then

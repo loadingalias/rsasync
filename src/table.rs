@@ -81,6 +81,13 @@ impl OpId {
         self.generation
     }
 
+    /// The identity of slot `index` at `generation` in another table of a home that posts its
+    /// requests in a [`Requests`]: the readiness registrations of a driver (R429).
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    pub(crate) const fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
     /// The operation that `user_data` names, or `None` for the user data of a cancel result or of
     /// another completion of the driver.
     pub(crate) fn from_user_data(user_data: u64) -> Option<Self> {
@@ -215,10 +222,6 @@ impl<T> Table<T> {
     /// If `slots` is above [`MAX_SLOTS`].
     pub(crate) fn new(slots: u32) -> Result<Self, AllocError> {
         assert!(slots <= MAX_SLOTS, "an operation table has at most 2^30 slots");
-        let entries = items(slots, |_| Entry {
-            word: AtomicU64::new(0),
-            next: AtomicU32::new(NIL),
-        })?;
         Ok(Self {
             slots: items(slots, |index| Slot {
                 generation: 0,
@@ -226,10 +229,7 @@ impl<T> Table<T> {
                 state: State::Free,
             })?,
             free: if slots > 0 { 0 } else { NIL },
-            requests: Requests(try_arc(Shared {
-                entries,
-                head: AtomicU32::new(NIL),
-            })?),
+            requests: Requests::new(slots)?,
         })
     }
 
@@ -353,34 +353,25 @@ impl<T> Table<T> {
     /// operation. An end of interest applies first. A cancel of a running operation goes to `on`
     /// for the backend.
     pub(crate) fn take_requests(&mut self, mut on: impl FnMut(Taken<T>)) {
-        let shared = Arc::clone(&self.requests.0);
-        // Acquire: each poster wrote the `next` of its entry before its release of the head.
-        let mut index = shared.head.swap(NIL, Ordering::Acquire);
-        while let Some(entry) = shared.entries.get(index as usize) {
-            // Read before the take of the word: after it, a poster can link the entry again.
-            let next = entry.next.load(Ordering::Relaxed);
-            // AcqRel: a poster that sees the entry empty after this swap links it again, and the
-            // read of `next` above happens before that link.
-            let word = entry.word.swap(0, Ordering::AcqRel);
-            let id = OpId::from_bits(u64::from(index) << 32 | word >> 32);
-            if word & END_INTEREST != 0
-                && let Some(ended) = self.end_interest(id)
-            {
-                on(Taken::Abandoned(id, ended));
+        let requests = self.requests.clone();
+        requests.take(|id, request| match request {
+            Request::EndInterest => {
+                if let Some(ended) = self.end_interest(id) {
+                    on(Taken::Abandoned(id, ended));
+                }
             }
-            if word & CANCEL != 0
-                && matches!(
+            Request::Cancel => {
+                if matches!(
                     self.live(id),
                     Some(Slot {
                         state: State::Live { .. },
                         ..
                     })
-                )
-            {
-                on(Taken::Cancel(id));
+                ) {
+                    on(Taken::Cancel(id));
+                }
             }
-            index = next;
-        }
+        });
     }
 
     /// The resources of the operation `id` while its slot holds them, or `None` for a stale
@@ -485,6 +476,42 @@ struct Shared {
 pub(crate) struct Requests(Arc<Shared>);
 
 impl Requests {
+    /// A list for the slots `0..slots` of a table. It allocates here, one time, or refuses when
+    /// the allocator refuses.
+    pub(crate) fn new(slots: u32) -> Result<Self, AllocError> {
+        let entries = items(slots, |_| Entry {
+            word: AtomicU64::new(0),
+            next: AtomicU32::new(NIL),
+        })?;
+        Ok(Self(try_arc(Shared {
+            entries,
+            head: AtomicU32::new(NIL),
+        })?))
+    }
+
+    /// Takes each entry that holds requests, at the home, and gives `on` the identity that it
+    /// names with each of its requests: an end of interest first, then a cancel. The home checks
+    /// that the identity is still live.
+    pub(crate) fn take(&self, mut on: impl FnMut(OpId, Request)) {
+        // Acquire: each poster wrote the `next` of its entry before its release of the head.
+        let mut index = self.0.head.swap(NIL, Ordering::Acquire);
+        while let Some(entry) = self.0.entries.get(index as usize) {
+            // Read before the take of the word: after it, a poster can link the entry again.
+            let next = entry.next.load(Ordering::Relaxed);
+            // AcqRel: a poster that sees the entry empty after this swap links it again, and the
+            // read of `next` above happens before that link.
+            let word = entry.word.swap(0, Ordering::AcqRel);
+            let id = OpId::from_bits(u64::from(index) << 32 | word >> 32);
+            if word & END_INTEREST != 0 {
+                on(id, Request::EndInterest);
+            }
+            if word & CANCEL != 0 {
+                on(id, Request::Cancel);
+            }
+            index = next;
+        }
+    }
+
     /// Whether no request waits for the home.
     pub(crate) fn is_empty(&self) -> bool {
         self.0.head.load(Ordering::Acquire) == NIL

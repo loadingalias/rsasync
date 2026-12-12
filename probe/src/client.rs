@@ -46,6 +46,9 @@ pub(crate) struct Plan {
     seed: u64,
     /// The time of each slice of the window, or zero for no slices.
     slice: Duration,
+    /// The requests of each stream before it closes and its connection connects again, or 0 for
+    /// one stream for the whole schedule (`--per-stream`).
+    per_stream: u64,
 }
 
 impl Plan {
@@ -63,6 +66,11 @@ impl Plan {
                 Duration::from_millis(value(arguments, "slice")?)
             } else {
                 Duration::ZERO
+            },
+            per_stream: if arguments.iter().any(|argument| argument == "--per-stream") {
+                value(arguments, "per-stream")?
+            } else {
+                0
             },
         };
         if plan.workers == 0 || plan.connections < plan.workers || !plan.rate.is_finite() || plan.rate <= 0.0 {
@@ -219,17 +227,16 @@ async fn worker(plan: Plan, index: u32, start: Instant) -> Result<Stats, String>
     };
     let mut connections = Vec::with_capacity(count);
     for slot in 0..count {
-        let connect = TcpStream::connect(plan.target, options).map_err(|error| format!("connect: {error:?}"))?;
-        let stream = connect
-            .await
-            .map_err(|error| format!("connect: {error:?}"))?
-            .map_err(|error| format!("connect: {error}"))?;
+        let stream = connect(plan.target, options).await?;
         let generator = task::generator(b"probe\0\0\0").map_err(|error| format!("generator: {error:?}"))?;
         let connection = Connection {
             slot,
             schedule,
             pacer: Rc::clone(&pacer),
             stats: Rc::clone(&stats),
+            target: plan.target,
+            options,
+            per_stream: plan.per_stream,
         };
         let task = task::spawn_local(connection.run(stream, generator))
             .map_err(|refused| format!("spawn: {:?}", refused.reason()))?;
@@ -282,35 +289,65 @@ struct Connection {
     schedule: Schedule,
     pacer: Rc<Pacer>,
     stats: Rc<RefCell<Stats>>,
+    target: SocketAddr,
+    options: TcpOptions,
+    /// The requests of each stream, or 0 for one stream ([`Plan::per_stream`]).
+    per_stream: u64,
+}
+
+/// A new stream to `target`.
+async fn connect(target: SocketAddr, options: TcpOptions) -> Result<TcpStream, String> {
+    TcpStream::connect(target, options)
+        .map_err(|error| format!("connect: {error:?}"))?
+        .await
+        .map_err(|error| format!("connect: {error:?}"))?
+        .map_err(|error| format!("connect: {error}"))
 }
 
 impl Connection {
-    /// Sends and receives at one time until the end of the schedule, and closes the stream.
+    /// Sends and receives at one time until the end of the schedule, and closes the stream. With
+    /// [`Connection::per_stream`], each stream closes after that many requests, and the connection
+    /// connects again: the latency of the next request then counts the connect.
     async fn run(self, mut stream: TcpStream, mut generator: ChaCha20Rng) -> Result<(), String> {
-        // The scheduled instant of each request that has no response yet, in order.
-        let waiting = RefCell::new(VecDeque::new());
-        let result = {
-            let (read, write) = stream.split();
-            join(self.send(write, &mut generator, &waiting), self.receive(read, &waiting)).await
-        };
-        if let Ok(close) = stream.close() {
-            let _closed = close.await;
+        let mut at = self.schedule.gap(&mut generator);
+        loop {
+            // The scheduled instant of each request that has no response yet, in order.
+            let waiting = RefCell::new(VecDeque::new());
+            let result = {
+                let (read, write) = stream.split();
+                join(
+                    self.send(write, &mut generator, &waiting, &mut at),
+                    self.receive(read, &waiting),
+                )
+                .await
+            };
+            if let Ok(close) = stream.close() {
+                let _closed = close.await;
+            }
+            result?;
+            if at >= self.schedule.end {
+                return Ok(());
+            }
+            stream = connect(self.target, self.options).await?;
         }
-        result
     }
 
-    /// Sends a request at each instant of the schedule, then half-closes the stream.
+    /// Sends a request at each instant of the schedule from `at`, for at most
+    /// [`Connection::per_stream`] requests, then half-closes the stream. `at` is the instant of the
+    /// next request after it.
     async fn send(
         &self,
         mut write: WriteHalf<'_>,
         generator: &mut ChaCha20Rng,
         waiting: &RefCell<VecDeque<u64>>,
+        next: &mut u64,
     ) -> Result<(), String> {
         let schedule = &self.schedule;
         let mut lease = Lease::from(vec![0x5a; SIZE]);
-        let mut at = schedule.gap(generator);
+        let mut at = *next;
+        let mut sent = 0_u64;
         let mut result = Ok(());
-        while at < schedule.end {
+        while at < schedule.end && (self.per_stream == 0 || sent < self.per_stream) {
             self.pacer.until(self.slot, at, schedule.start).await;
             if at >= schedule.warm {
                 self.stats
@@ -320,15 +357,20 @@ impl Connection {
             }
             waiting.borrow_mut().push_back(at);
             match send_all(&mut write, lease).await {
-                Ok(sent) => lease = sent,
+                Ok(back) => lease = back,
                 Err(error) => {
                     result = Err(error);
                     break;
                 }
             }
+            sent += 1;
             at = at.saturating_add(schedule.gap(generator));
         }
-        self.pacer.finish();
+        *next = at;
+        // The connection sends no more at the end of its schedule, or after a failure.
+        if at >= schedule.end || result.is_err() {
+            self.pacer.finish();
+        }
         // The server closes its stream after the end of this one, which ends the receive.
         let shutdown = write.shutdown_write().map_err(|error| format!("shutdown: {error:?}"))?;
         shutdown

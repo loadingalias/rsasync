@@ -1259,8 +1259,6 @@ impl Directions {
             Kind::File(_) => None,
             #[cfg(unix)]
             Kind::Spawn(_) | Kind::Exit(_) => None,
-            #[cfg(all(feature = "movable", target_os = "linux"))]
-            Kind::Readiness => None,
         }
     }
 
@@ -1780,8 +1778,6 @@ impl Directions {
             Kind::File(_) => {}
             #[cfg(unix)]
             Kind::Spawn(_) | Kind::Exit(_) => {}
-            #[cfg(all(feature = "movable", target_os = "linux"))]
-            Kind::Readiness => {}
         }
     }
 
@@ -1927,8 +1923,6 @@ impl Directions {
             Kind::File(_) => false,
             #[cfg(unix)]
             Kind::Spawn(_) | Kind::Exit(_) => false,
-            #[cfg(all(feature = "movable", target_os = "linux"))]
-            Kind::Readiness => false,
         }
     }
 }
@@ -4175,8 +4169,6 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
         Path::PipeAfterPoll => return Sqe::poll_readable(fd),
     };
     match (kind, &mut held.payload, held.loan.as_mut()) {
-        #[cfg(all(feature = "movable", target_os = "linux"))]
-        (Kind::Readiness, _, _) => Sqe::poll_reads(fd),
         (Kind::Recv, _, Some(loan)) => {
             let (buffer, len) = (loan.as_mut_ptr(), u32::try_from(loan.capacity()).unwrap_or(u32::MAX));
             if pipe {

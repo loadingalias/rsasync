@@ -497,16 +497,17 @@ impl Sqe {
         }
     }
 
-    /// A multishot poll of the socket `fd` for its reads (`IORING_POLL_ADD_MULTI`): one completion
-    /// with `IORING_CQE_F_MORE`, with the `poll` bits in its result, for each wake of the socket by
-    /// data or by the end of the peer's write side, until a cancel or an error posts the terminal
-    /// completion. A completion that finds the completion queue full also ends it, with its bits
-    /// as the result. It names no memory.
+    /// A multishot poll of the socket `fd` for its reads (`IORING_POLL_ADD_MULTI`), with
+    /// `user_data`: one completion with `IORING_CQE_F_MORE`, with the `poll` bits in its result,
+    /// for each wake of the socket by data or by the end of the peer's write side, until a cancel
+    /// or an error posts the terminal completion. A completion that finds the completion queue full
+    /// also ends it, with its bits as the result. It names no memory.
     #[cfg(all(feature = "movable", target_os = "linux"))]
-    pub(crate) fn poll_reads(fd: RawFd) -> Self {
+    pub(crate) fn poll_reads(fd: RawFd, user_data: u64) -> Self {
         Self {
             rw_flags: sys::POLLIN | sys::POLLRDHUP,
             len: sys::IORING_POLL_ADD_MULTI,
+            user_data,
             ..Self::poll_readable(fd)
         }
     }

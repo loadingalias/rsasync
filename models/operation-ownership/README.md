@@ -285,11 +285,12 @@ before its last are no terminal events: a completion that sent part of the bytes
 the rest (`tcp::sent_part`, `Driver::resend`), as the items of a multishot accept do. Its terminal
 event gives each byte, or part of them with a failure or a cancel, which are the `full` and `part`
 progress of the model, so its rules are those of a send. The readiness registration of a movable
-stream (`Kind::Readiness`, R429) is one operation that names no memory. Its completions with
-`IORING_CQE_F_MORE` are no terminal events, and nor is a final completion that no cancel caused,
-which a full completion queue gives: the home arms the poll again (`following`). Its terminal event
-is the completion after the cancel of the close or of the drop of the stream. A receive that waits
-for that readiness has no operation, so it is outside the model (Limits).
+stream (R429) is no operation: its home keeps it in a table of its own (`plain::Watches`), and its
+poll names no memory. A final completion that no cancel caused, which a full completion queue
+gives, arms the poll again. The descriptor counts the registration until the terminal completion
+after the cancel of the close or of the drop of the stream, so the close waits for it, as the close
+of a movable file waits for its operations. A receive that waits for that readiness has no
+operation, so it is outside the model (Limits).
 
 A local operation (`local::Operation`, R325) has its consumer on its home thread. Its poll takes
 a ready result in its slot with plain loads and stores and frees the slot (`Entry::take_home`), or

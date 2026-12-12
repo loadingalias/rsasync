@@ -66,6 +66,26 @@ use crate::uring::Sqe;
 #[cfg(unix)]
 use crate::wait::Waiter;
 
+#[cfg(target_os = "linux")]
+mod watch;
+#[cfg(target_os = "linux")]
+pub(crate) use watch::Watched;
+#[cfg(target_os = "linux")]
+pub(super) use watch::Watches;
+
+/// The readiness registration of the reads of a movable stream: only Linux registers one (R429).
+/// It has the form of the registration of Linux, so each target makes it with `default`.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Default)]
+pub(crate) struct Watched(());
+
+#[cfg(not(target_os = "linux"))]
+impl Watched {
+    /// Ends the registration: there is none.
+    #[expect(clippy::unused_self, reason = "the registration of Linux has the same call")]
+    fn end(&mut self, _driver: &mut Driver) {}
+}
+
 /// A socket or a pipe end that no driver owns. Its resource and each of its operations hold it,
 /// so it closes after the resource dropped and each operation ended. It is not the `Arc` of the
 /// `sync` shims: no protocol that loom checks reads its count, and the size of [`Held`] then does
@@ -472,9 +492,8 @@ const fn runs_alone(kind: Kind) -> bool {
 /// operations that the operation waits for.
 #[derive(Debug, Default)]
 struct Chain {
-    /// The earlier operation of the direction. A close has one for each direction of a stream,
-    /// and the readiness registration of the stream (R429).
-    before: [Option<Tail>; 3],
+    /// The earlier operation of the direction. A close has one for each direction of a stream.
+    before: [Option<Tail>; 2],
     /// What the operations before left.
     flow: Directions,
     /// The send queue of the stream of a close, whose drain the close waits for.
@@ -847,38 +866,6 @@ pub(crate) struct Direction {
     chain: Option<Box<Chain>>,
 }
 
-/// The readiness registration of the reads of a movable stream at its home (`Kind::Readiness`),
-/// which the stream owns: a multishot poll for the life of the stream, which a drop or the close
-/// cancels (R429). Only Linux registers one.
-#[derive(Debug, Default)]
-pub(crate) struct Watched(#[cfg(target_os = "linux")] Option<Box<Watch>>);
-
-impl Watched {
-    /// Whether the stream has a registration.
-    const fn is_some(&self) -> bool {
-        cfg_select! {
-            target_os = "linux" => self.0.is_some(),
-            _ => false,
-        }
-    }
-
-    /// The operation of the registration, which a close cancels and waits for.
-    fn take_tail(self) -> Option<Tail> {
-        cfg_select! {
-            target_os = "linux" => self.0.map(|watch| watch.tail),
-            _ => None,
-        }
-    }
-}
-
-/// The readiness registration of the reads of a stream, with the charge of its memory.
-#[cfg(target_os = "linux")]
-#[derive(Debug)]
-struct Watch {
-    tail: Tail,
-    _charge: Permit,
-}
-
 impl Direction {
     /// Starts a receive into `buffer` on `socket`, with `driver` as its home.
     pub(crate) fn recv(&mut self, driver: &mut Driver, fd: &PlainFd, buffer: Backing) -> Result<(), Refused<Backing>> {
@@ -904,10 +891,12 @@ impl Direction {
     ) -> Result<Option<Backing>, Refused<Backing>> {
         #[cfg(target_os = "linux")]
         if self.tail.is_none() && self.chain.is_none() && driver.queue.is_ring() && driver.control.is_none() {
-            if watch.0.is_none() {
-                watch.0 = watch_reads(driver, fd);
+            if !watch.is_some()
+                && let Some(watched) = driver.watch(fd)
+            {
+                *watch = watched;
             }
-            if watch.0.is_some() {
+            if watch.is_some() {
                 return Ok(Some(buffer));
             }
         }
@@ -1086,9 +1075,9 @@ impl Direction {
     )]
     pub(crate) fn close(
         driver: &mut Driver,
-        (fd, read, write, queue, watch): CloseParts,
+        (fd, read, write, queue, mut watch): CloseParts,
     ) -> Result<Self, Refused<CloseParts>> {
-        let tails = read.tail.is_some() || write.tail.is_some() || queue.is_some() || watch.is_some();
+        let tails = read.tail.is_some() || write.tail.is_some() || queue.is_some();
         let fresh = if tails && read.chain.is_none() && write.chain.is_none() {
             match chain() {
                 Ok(chain) => Some(chain),
@@ -1102,8 +1091,8 @@ impl Direction {
         } else {
             None
         };
-        let parts = (fd, read, write, queue, watch);
-        let completion = driver.begin_plain(Kind::Close, 0, parts, |(fd, mut read, mut write, queue, watch)| {
+        let parts = (fd, read, write, queue);
+        let begun = driver.begin_plain(Kind::Close, 0, parts, |(fd, mut read, mut write, queue)| {
             let mut chain = match (read.chain.take(), write.chain.take()) {
                 (Some(mut chain), Some(mut other)) => {
                     chain.flow.inherit(&mut other.flow, Kind::Send);
@@ -1112,7 +1101,7 @@ impl Direction {
                 (chain, other) => chain.or(other).or(fresh),
             };
             if let Some(chain) = &mut chain {
-                chain.before = [read.tail.take(), write.tail.take(), watch.take_tail()];
+                chain.before = [read.tail.take(), write.tail.take()];
                 for tail in chain.before.iter().flatten() {
                     tail.completion.cancel();
                 }
@@ -1126,7 +1115,22 @@ impl Direction {
                 plain: Some(Plain { fd, chain }),
                 ..Held::default()
             }
-        })?;
+        });
+        let completion = match begun {
+            Ok(completion) => completion,
+            Err(Refused {
+                reason,
+                value: (fd, read, write, queue),
+            }) => {
+                return Err(Refused {
+                    reason,
+                    value: (fd, read, write, queue, watch),
+                });
+            }
+        };
+        // The home of the registration of the reads ends it, and the close waits until that home
+        // drops its hold of the descriptor (`step`).
+        watch.end(driver);
         Ok(Self::of(completion, Kind::Close))
     }
 
@@ -1315,9 +1319,10 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
     if kind == Kind::Send && held.copied > 0 {
         return Step::End(i32::try_from(held.copied).unwrap_or(i32::MAX));
     }
-    // A movable file closes when each of its operations ended, at each home.
+    // A movable file closes when each of its operations ended, at each home, and a stream when
+    // the home of its readiness registration dropped its hold (R429).
     #[cfg(unix)]
-    if kind == Kind::Close && plain.fd.medium == Medium::File && plain.fd.poll_idle(cx).is_pending() {
+    if kind == Kind::Close && plain.fd.poll_idle(cx).is_pending() {
         return Step::Wait;
     }
     let (fd, medium) = (plain.fd.number(), plain.fd.medium);
@@ -1343,42 +1348,6 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
         plain.chain = chain;
     }
     result.map_or(Step::Submit(fd, medium), Step::End)
-}
-
-/// Registers the readiness of the reads of the stream `fd` at `driver`. Gives `None` when the
-/// budget, the allocator, or the driver has no room: the receive then starts an operation.
-#[cfg(target_os = "linux")]
-fn watch_reads(driver: &mut Driver, fd: &PlainFd) -> Option<Box<Watch>> {
-    let charge = charge(size_of::<Watch>()).ok()?;
-    let completion = driver
-        .begin_plain(Kind::Readiness, 1, (), |()| Held {
-            plain: Some(Plain {
-                fd: PlainFd::clone(fd),
-                chain: None,
-            }),
-            ..Held::default()
-        })
-        .ok()?;
-    // A refused allocation drops the tail, which cancels the registration.
-    Box::try_new(Watch {
-        tail: Tail {
-            completion,
-            kind: Kind::Readiness,
-            kept: false,
-        },
-        _charge: charge,
-    })
-    .ok()
-}
-
-/// A completion of the readiness registration whose resources are `held` (`Kind::Readiness`),
-/// with the poll bits or the error of `result`: the receive that waits for the reads of its stream
-/// polls again. An end of the reads also marks each later receive ([`crate::uring::reads_ended`]).
-#[cfg(target_os = "linux")]
-pub(super) fn readable(held: &Held, result: i32) {
-    if let Some(plain) = &held.plain {
-        plain.fd.mark_readable(crate::uring::reads_ended(result));
-    }
 }
 
 /// Receives into `loan` from the stream `fd` with no wait, on this thread (R429). Gives the result

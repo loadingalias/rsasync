@@ -939,6 +939,90 @@ fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them() {
     assert_eq!(end, 0);
 }
 
+/// R429 on io_uring: a stream whose reads have a readiness registration, and no other operation,
+/// closes while the budget of the runtime is held, because its close needs no memory. The peer
+/// then reads the end of the stream.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_idle_stream_with_a_readiness_registration_closes_with_the_budget_held() {
+    let budget = crate::capacity::Budget::new(core::num::NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
+    let runtime = Runtime::builder()
+        .movable_workers(1)
+        .driver(Config::new().backend(Backend::IoUring))
+        .budget(budget.clone())
+        .build()
+        .unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let mut peer = connect(listener.local_addr().unwrap());
+    let socket = OwnedFd::from(listener.accept().unwrap().0);
+    let (registered, registration) = mpsc::channel::<()>();
+    let (go, wait) = mpsc::channel::<()>();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let mut stream = TcpStream::adopt(socket).unwrap();
+            // The first receive registers the readiness of the reads, and its drop leaves nothing.
+            let mut receive = stream.recv(buffer(8)).unwrap();
+            assert!(poll_once(&mut receive).await.is_pending());
+            drop(receive);
+            registered.send(()).unwrap();
+            wait.recv().unwrap();
+            match stream.close() {
+                Ok(close) => Ok(close.await.is_ok()),
+                Err(refused) => Err(refused.reason()),
+            }
+        })
+        .unwrap();
+    registration.recv().unwrap();
+    let drained = budget.reserve(budget.available()).unwrap();
+    go.send(()).unwrap();
+    let closed = task.join_blocking();
+    drop(drained);
+    assert_matches!(closed, Outcome::Completed(Ok(true)));
+    assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+}
+
+/// R429 on io_uring: with room for one readiness registration at its home, a second stream
+/// receives through an operation, and each stream gets its bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stream_with_no_room_for_a_registration_receives_through_an_operation() {
+    let driver = Config::new().backend(Backend::IoUring).resources(1);
+    let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let mut peers = [(); 2].map(|()| connect(listener.local_addr().unwrap()));
+    let sockets = [(); 2].map(|()| OwnedFd::from(listener.accept().unwrap().0));
+    let (waits, waiting) = mpsc::channel::<()>();
+    let (results, result) = mpsc::channel();
+    let task = runtime.handle().unwrap().spawn_movable(async move {
+        let [mut first, mut second] = sockets.map(|socket| TcpStream::adopt(socket).unwrap());
+        let mut registered = first.recv(buffer(8)).unwrap();
+        assert!(poll_once(&mut registered).await.is_pending());
+        let mut operation = second.recv(buffer(8)).unwrap();
+        assert!(poll_once(&mut operation).await.is_pending());
+        let ids = (registered.id().is_some(), operation.id().is_some());
+        waits.send(()).unwrap();
+        let (one, _) = registered.await.unwrap();
+        let (two, _) = operation.await.unwrap();
+        results.send((ids, one.unwrap(), two.unwrap())).unwrap();
+    });
+    drop(task.unwrap());
+    waiting.recv().unwrap();
+    for peer in &mut peers {
+        peer.write_all(b"data").unwrap();
+    }
+    let Ok((ids, one, two)) = result.recv_timeout(Duration::from_secs(10)) else {
+        panic!("a receive waits with its bytes");
+    };
+    assert_eq!(
+        ids,
+        (false, true),
+        "the first receive waits for readiness, the second is an operation"
+    );
+    assert_eq!((one, two), (4, 4));
+}
+
 /// A receive that starts while an earlier one runs waits at its own worker. A cancel ends it at
 /// once, also while the home of the earlier receive is blocked, and so does the drop of its
 /// future. Each one gives the earlier receive back, so the next receive still waits for it and

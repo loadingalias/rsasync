@@ -689,6 +689,13 @@ impl IpcStream {
     /// # Errors
     ///
     /// As for [`TcpStream::close`].
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            clippy::result_large_err,
+            reason = "a refusal gives the caller its whole stream back"
+        )
+    )]
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
         let Self {
             socket,
