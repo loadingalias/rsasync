@@ -79,7 +79,7 @@ fn threads() -> Vec<(String, String)> {
 
 /// The CPU time of the thread of this process named `name`: the first field of its `schedstat`,
 /// its time on a CPU in nanoseconds.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "movable"))]
 fn cpu_time(name: &str) -> Duration {
     let (id, _) = threads()
         .into_iter()
@@ -146,7 +146,7 @@ fn threads() -> Vec<(String, String)> {
 }
 
 /// The CPU time of the thread of this process named `name`: its user and its system time.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "movable"))]
 fn cpu_time(name: &str) -> Duration {
     let (_, info) = thread_infos()
         .into_iter()
@@ -255,7 +255,7 @@ fn a_lazy_driver_that_does_not_start_fails_block_on_and_each_live_task() {
 
 /// A worker that the descriptor limit leaves no room for its driver fails the start. The start
 /// stops and joins each worker before it, reports the cleanup of each one, and leaves no thread,
-/// also no monitor of the movable pool. The failed worker is the first movable worker.
+/// including the pool monitor. In a mixed build the first movable worker fails.
 #[test]
 #[cfg(unix)]
 fn a_failure_at_worker_k_stops_and_joins_each_worker_before_it() {
@@ -270,13 +270,13 @@ fn a_failure_at_worker_k_stops_and_joins_each_worker_before_it() {
     // Worker FAILED gets one descriptor fewer than a worker holds. Each worker before it gets at
     // least twice that while it starts, which covers the pipe of the probe of its driver.
     let limit = limit_for(&descriptors(), held * FAILED as usize + held - 1);
-    let failure = with_descriptor_limit(limit, || {
-        Runtime::builder()
-            .local_workers(FAILED)
-            .movable_workers(WORKERS - FAILED)
-            .build()
-    })
-    .unwrap_err();
+    #[cfg(feature = "movable")]
+    let builder = Runtime::builder()
+        .local_workers(FAILED)
+        .movable_workers(WORKERS - FAILED);
+    #[cfg(not(feature = "movable"))]
+    let builder = Runtime::builder().local_workers(WORKERS);
+    let failure = with_descriptor_limit(limit, || builder.build()).unwrap_err();
     assert_matches!(
         failure.cause(),
         Cause::Worker {
@@ -1205,7 +1205,7 @@ fn a_kill_child_dies_and_a_keep_child_runs_on_and_the_report_counts_it() {
 /// The report of a plan gives the mode of each worker, and the CPUs that it shares with another
 /// worker: none for workers pinned to two CPUs, and each CPU of the process for unpinned workers.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "movable"))]
 fn the_report_gives_the_mode_of_each_worker_and_the_cpus_that_it_shares() {
     let allowed = sys::affinity().unwrap();
     let mut cpus = allowed.iter();
@@ -1235,7 +1235,10 @@ fn the_report_gives_the_mode_of_each_worker_and_the_cpus_that_it_shares() {
 #[cfg(target_os = "linux")]
 fn a_plan_with_more_workers_than_cpus_refuses_unless_the_builder_allows_oversubscription() {
     let cpus = sys::affinity().unwrap().len();
+    #[cfg(feature = "movable")]
     let builder = || Runtime::builder().local_workers(cpus).movable_workers(1);
+    #[cfg(not(feature = "movable"))]
+    let builder = || Runtime::builder().local_workers(cpus + 1);
     let failure = builder().build().unwrap_err();
     assert_matches!(
         failure.cause(),
@@ -1249,7 +1252,7 @@ fn a_plan_with_more_workers_than_cpus_refuses_unless_the_builder_allows_oversubs
 /// The monitor of an idle movable pool waits with no deadline: after the last task ended, its CPU
 /// time stops growing, and then it does not grow in 100 ms (R427).
 #[test]
-#[cfg(unix)]
+#[cfg(all(unix, feature = "movable"))]
 fn the_monitor_of_an_idle_movable_pool_uses_no_cpu() {
     const MONITOR: &str = "rsasync-monitor";
     let runtime = Runtime::builder().movable_workers(2).build().unwrap();
@@ -1283,6 +1286,7 @@ fn the_monitor_of_an_idle_movable_pool_uses_no_cpu() {
 /// A local task and a movable task hand typed values to each other through bounded channels: the
 /// local task sends a request with the sender of its reply, and the movable task replies.
 #[test]
+#[cfg(feature = "movable")]
 fn a_local_task_and_a_movable_task_hand_typed_values_to_each_other() {
     let runtime = Runtime::builder().local_workers(1).movable_workers(1).build().unwrap();
     let mut handle = runtime.handle().unwrap();
@@ -1322,7 +1326,7 @@ fn a_local_task_and_a_movable_task_hand_typed_values_to_each_other() {
 /// report: each worker of each mode with no debt, the cancelled local task of its worker, and the
 /// cancelled movable task. Each stream closes.
 #[test]
-#[cfg(unix)]
+#[cfg(all(unix, feature = "movable"))]
 fn a_shutdown_with_receives_in_both_modes_returns_one_report_of_each_worker() {
     use std::io::Read as _;
 
@@ -1499,18 +1503,10 @@ fn on_stack_of<T: Send + 'static>(entry: &str, copies: usize, call: impl FnOnce(
         .unwrap()
 }
 
-/// R423: `block_on` and each spawn hold few copies of their future on the stack, also in a debug
-/// build, in which each use of a value by value is one more copy in a frame. Below its caller,
-/// `block_on` holds its root one time, a movable spawn holds its future four times, and a local
-/// spawn five times. Each entry takes a future of 256 KiB on a thread whose stack has that room.
+/// Below the caller, `block_on` holds one copy of the root and `spawn_local` holds five copies.
 #[test]
-fn block_on_and_each_spawn_hold_few_copies_of_a_large_future_on_the_stack() {
-    let runtime = Box::new(Runtime::builder().movable_workers(1).build().unwrap());
-    let handle = runtime.handle().unwrap();
-    let future = large();
-    let task = on_stack_of("Handle::spawn_movable", 4, move || handle.spawn_movable(*future).ok());
-    assert_matches!(task.unwrap().join_blocking(), TaskOutcome::Completed(()));
-
+fn block_on_and_spawn_local_hold_few_copies_of_a_large_future_on_the_stack() {
+    let runtime = Box::new(Runtime::builder().build().unwrap());
     let future = large();
     let (runtime, ran) = on_stack_of("Runtime::block_on", 1, move || {
         let ran = runtime.block_on(*future).is_ok();
@@ -1519,11 +1515,21 @@ fn block_on_and_each_spawn_hold_few_copies_of_a_large_future_on_the_stack() {
     assert!(ran, "the root ran");
 
     let future = large();
-    let (runtime, spawned) = on_stack_of("spawn_local", 5, move || {
-        let spawned = runtime.block_on(async move { spawn_local(*future).is_ok() });
-        (runtime, spawned.ok())
+    let spawned = on_stack_of("spawn_local", 5, move || {
+        runtime.block_on(async move { spawn_local(*future).is_ok() }).ok()
     });
     assert_eq!(spawned, Some(true));
+}
+
+/// Each movable spawn holds at most four copies of its future below the caller.
+#[test]
+#[cfg(feature = "movable")]
+fn movable_spawns_hold_few_copies_of_a_large_future_on_the_stack() {
+    let runtime = Box::new(Runtime::builder().movable_workers(1).build().unwrap());
+    let handle = runtime.handle().unwrap();
+    let future = large();
+    let task = on_stack_of("Handle::spawn_movable", 4, move || handle.spawn_movable(*future).ok());
+    assert_matches!(task.unwrap().join_blocking(), TaskOutcome::Completed(()));
 
     let future = large();
     // The runtime lives until the join: its drop cancels a task that the worker did not poll yet.

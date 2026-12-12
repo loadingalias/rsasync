@@ -257,31 +257,17 @@ impl Repo {
         step("clippy tests without std", tests.args(target(scope)))
     }
 
-    /// Lints each build of rsasync with fewer features, alone, on the host or on the `--target` of
-    /// the caller: rsasync with `std` and not `driver`, with `ntp` and not `driver`, and with
-    /// `driver` and not `local`, each with its tests, the driver-only example, and the local-only example
-    /// (`local`, and not `movable`). So a clock that needs the driver or rscrypto, an NTP publisher
-    /// that needs the driver, a driver that needs the scheduler, a local owner that needs the pool,
-    /// or code that only the other features use, fails it. In a build of the workspace, the
-    /// features of the other packages hide each of them. It runs only when `scope` is the whole
-    /// workspace, and it takes no other argument of the caller: a feature argument applies to the
-    /// other steps. The NTP build does not run for a Windows target, where the publisher has no
-    /// code and rscrypto serves only the runtime.
+    /// Lint each feature with its tests in isolation. Cargo combines the features of a workspace
+    /// build, which can hide a dependency on the driver, the scheduler, or the movable pool.
+    /// Only the target of the caller applies here. Windows has no NTP publisher.
     fn clippy_alone(&self, scope: &[&str]) -> Result<(), Failure> {
         let windows = target(scope).iter().any(|arg| arg.contains("windows"));
+        let tests = |feature| ["--package", "rsasync", "--no-default-features", "--features", feature];
         for (name, selection) in [
-            (
-                "clippy std only",
-                &["--package", "rsasync", "--no-default-features", "--features", "std"][..],
-            ),
-            (
-                "clippy ntp only",
-                &["--package", "rsasync", "--no-default-features", "--features", "ntp"],
-            ),
-            (
-                "clippy driver tests",
-                &["--package", "rsasync", "--no-default-features", "--features", "driver"],
-            ),
+            ("clippy std only", &tests("std")[..]),
+            ("clippy ntp only", &tests("ntp")),
+            ("clippy driver tests", &tests("driver")),
+            ("clippy local tests", &tests("local")),
             ("clippy driver only", &["--package", "driver_only"]),
             ("clippy local only", &["--package", "local_only"]),
         ] {
