@@ -126,3 +126,55 @@ fn a_publication_that_races_a_cancel_reaches_another_waiter() {
         assert!(one.get() >= 1);
     });
 }
+
+/// The named risk of the readiness mark of a stream (R429): data that comes while the consumer
+/// takes the mark, calls, and finds no data is lost, and the consumer waits with data in the
+/// socket and with no wake. The stream starts marked, as a new stream does. The data flag stands
+/// for the socket: only the consumer clears it, after it read it set, because loom 0.7 has no rule
+/// for the atomicity of a read-modify-write (the working log of R407). For the same reason the
+/// verdict reads no loom atomic after the join: the waker counts in a `std` atomic.
+#[test]
+fn data_that_races_a_take_and_a_failed_call_is_not_lost() {
+    /// The wakes that reached the consumer.
+    struct Woken(std::sync::atomic::AtomicUsize);
+
+    impl alloc::task::Wake for Woken {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    model(|| {
+        let shared = Arc::new((super::Mark::new(true), AtomicBool::new(false)));
+        let woken = std::sync::Arc::new(Woken(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = core::task::Waker::from(std::sync::Arc::clone(&woken));
+        let publisher = {
+            let shared = Arc::clone(&shared);
+            loom::thread::spawn(move || {
+                shared.1.store(true, Ordering::Release);
+                shared.0.publish(false);
+            })
+        };
+        let cx = Context::from_waker(&waker);
+        // The consumer takes the mark and calls until the call finds data or it waits registered.
+        let received = loop {
+            if shared.0.poll_take(&cx).is_pending() {
+                break false;
+            }
+            if shared.1.load(Ordering::Acquire) {
+                shared.1.store(false, Ordering::Relaxed);
+                break true;
+            }
+        };
+        publisher.join().unwrap();
+        let wakes = woken.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            received || wakes > 0,
+            "the consumer waits with data, and no wake reached it"
+        );
+    });
+}

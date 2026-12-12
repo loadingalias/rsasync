@@ -811,6 +811,134 @@ fn a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread(backend: 
     );
 }
 
+/// R429 on io_uring: a completion that finds the completion queue full ends the multishot poll of
+/// the readiness of a stream, with no cancel. The home arms the poll again, so the next receive of
+/// each stream still ends with its bytes. The one worker holds its thread while the peers write in
+/// rounds, so the polls post more completions than its queue of 32 entries holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_receive_ends_with_its_bytes_after_a_full_completion_queue_ended_its_readiness_poll() {
+    const STREAMS: usize = 8;
+    /// The writes to each stream while its home holds its thread. Each one posts a completion of
+    /// the poll of the stream, so 128 completions come in all.
+    const ROUNDS: usize = 16;
+    let driver = Config::new().backend(Backend::IoUring).operations(16).submissions(8);
+    let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
+    let handle = runtime.handle().unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let (counts, counted) = mpsc::channel::<(usize, usize)>();
+    let (waits, waiting) = mpsc::channel::<()>();
+    let mut peers = Vec::new();
+    for index in 0..STREAMS {
+        peers.push(connect(listener.local_addr().unwrap()));
+        let socket = OwnedFd::from(listener.accept().unwrap().0);
+        let (counts, waits) = (counts.clone(), waits.clone());
+        let task = handle.spawn_movable(async move {
+            let mut stream = TcpStream::adopt(socket).unwrap();
+            let mut first = Some(waits);
+            loop {
+                let mut receive = stream.recv(buffer(64)).unwrap();
+                // The first receive registers the readiness of the stream, and it waits.
+                if let Some(waits) = first.take() {
+                    assert!(poll_once(&mut receive).await.is_pending());
+                    waits.send(()).unwrap();
+                }
+                let (received, _bytes) = receive.await.unwrap();
+                match received.unwrap() {
+                    0 => break,
+                    count => counts.send((index, count)).unwrap(),
+                }
+            }
+        });
+        drop(task.unwrap());
+    }
+    let write = |peers: &mut [net::TcpStream]| {
+        for peer in peers {
+            peer.write_all(b"x").unwrap();
+        }
+    };
+    let mut received = [0; STREAMS];
+    // Waits until each stream received `total` bytes, at most 10 s for each receive.
+    let mut take = |total: usize| {
+        while received.iter().any(|&count| count < total) {
+            let Ok((index, count)) = counted.recv_timeout(Duration::from_secs(10)) else {
+                panic!("a stream waits with its bytes: {received:?} of {total} each");
+            };
+            received[index] += count;
+        }
+    };
+    for _ in 0..STREAMS {
+        waiting.recv().unwrap();
+    }
+    // A receive that ends after its first wait shows that the poll of its stream runs.
+    write(&mut peers);
+    take(1);
+    let (release, blocked) = mpsc::channel::<()>();
+    let (holds, holding) = mpsc::channel::<()>();
+    let holder = handle.spawn_movable(async move {
+        let local = task::spawn_local(async move {
+            holds.send(()).unwrap();
+            hold_home(&blocked);
+        });
+        drop(local.unwrap());
+    });
+    drop(holder.unwrap());
+    holding.recv().unwrap();
+    // The blocked worker runs the task work of the kernel, which posts a completion of each poll
+    // for each round.
+    for _ in 0..ROUNDS {
+        write(&mut peers);
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(release);
+    take(1 + ROUNDS);
+    write(&mut peers);
+    take(2 + ROUNDS);
+}
+
+/// R429 on io_uring: the peer sends its last bytes and ends its write side while the one worker
+/// holds its thread, so one take of the readiness mark covers both events. The receive gives the
+/// bytes, and the next receive gives the end of the stream: a read gives the end after the data
+/// that waits, and no later event of the poll comes for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them() {
+    let driver = Config::new().backend(Backend::IoUring);
+    let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let mut peer = connect(listener.local_addr().unwrap());
+    let socket = OwnedFd::from(listener.accept().unwrap().0);
+    let (holds, holding) = mpsc::channel::<()>();
+    let (release, blocked) = mpsc::channel::<()>();
+    let (results, result) = mpsc::channel();
+    let task = runtime.handle().unwrap().spawn_movable(async move {
+        let mut stream = TcpStream::adopt(socket).unwrap();
+        let mut receive = stream.recv(buffer(64)).unwrap();
+        assert!(poll_once(&mut receive).await.is_pending());
+        let holder = task::spawn_local(async move {
+            holds.send(()).unwrap();
+            hold_home(&blocked);
+        });
+        drop(holder.unwrap());
+        let (received, bytes) = receive.await.unwrap();
+        let last = (received.unwrap(), bytes.bytes().to_vec());
+        let (end, _bytes) = stream.recv(buffer(64)).unwrap().await.unwrap();
+        results.send((last, end.unwrap())).unwrap();
+    });
+    drop(task.unwrap());
+    holding.recv().unwrap();
+    peer.write_all(b"last").unwrap();
+    peer.shutdown(net::Shutdown::Write).unwrap();
+    // The blocked worker runs the task work of the kernel, which posts the events of the poll.
+    thread::sleep(Duration::from_millis(50));
+    drop(release);
+    let Ok((last, end)) = result.recv_timeout(Duration::from_secs(10)) else {
+        panic!("a receive waits with the end of its stream");
+    };
+    assert_eq!(last, (4, b"last".to_vec()));
+    assert_eq!(end, 0);
+}
+
 /// A receive that starts while an earlier one runs waits at its own worker. A cancel ends it at
 /// once, also while the home of the earlier receive is blocked, and so does the drop of its
 /// future. Each one gives the earlier receive back, so the next receive still waits for it and
@@ -1790,8 +1918,10 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
         assert_matches!(connected, Outcome::Completed(result) if result == expected);
     }
 
-    // A receive after a receive whose future dropped needs the memory of a chain, which the budget
-    // charges too: with the budget held, it refuses with `Reason::Budget` and gives its buffer back.
+    // A receive after a selected receive whose future dropped needs the memory of a chain, which the
+    // budget charges too: with the budget held, it refuses with `Reason::Budget` and gives its
+    // buffer back. The dropped receive is selected, because the direction keeps it: a dropped
+    // receive that waits for readiness leaves nothing there.
     let (go, wait) = mpsc::channel::<()>();
     let (charged, wait_charge) = mpsc::channel::<()>();
     let task = handle
@@ -1801,7 +1931,7 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
                 .await
                 .unwrap()
                 .unwrap();
-            drop(stream.recv(buffer(8)).unwrap());
+            drop(stream.recv_selected().unwrap());
             charged.send(()).unwrap();
             wait.recv().unwrap();
             let refused = stream.recv(buffer(8)).unwrap_err().reason();

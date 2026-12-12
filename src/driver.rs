@@ -177,9 +177,11 @@ pub(crate) use file::{
     Target, finished, length_of, read as file_read, read_exact as file_read_exact, read_vectored as file_read_vectored,
     written as file_written, written_regions as file_written_regions,
 };
+#[cfg(all(feature = "movable", target_os = "linux"))]
+pub(crate) use plain::recv_now;
 #[cfg(feature = "movable")]
 pub(crate) use plain::{
-    Direction, PlainFd, QueueHandle, adopt_stream as adopt_plain_stream, local_addr as plain_local_addr,
+    Direction, PlainFd, QueueHandle, Watched, adopt_stream as adopt_plain_stream, local_addr as plain_local_addr,
     options as plain_options, peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
     udp_socket as plain_udp_socket,
 };
@@ -723,6 +725,10 @@ pub(crate) enum Kind {
     /// child.
     #[cfg(unix)]
     Exit(u32),
+    /// The readiness registration of the reads of a movable stream at its home: a multishot poll,
+    /// whose completions mark the stream readable, until a cancel ends it (R429).
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    Readiness,
 }
 
 impl Kind {
@@ -754,6 +760,8 @@ impl Kind {
             Self::RecvBatch | Self::SendBatch | Self::Queued | Self::Selected | Self::SendAll => true,
             #[cfg(unix)]
             Self::Exit(_) => true,
+            #[cfg(all(feature = "movable", target_os = "linux"))]
+            Self::Readiness => true,
             _ => false,
         }
     }
@@ -2710,9 +2718,6 @@ impl Driver {
         if let Some(control) = &mut self.control {
             control.deliver_all();
         }
-        // An operation that waits for an earlier one of its direction never ran, so it ends now.
-        #[cfg(feature = "movable")]
-        self.end_following();
         // A spawn cannot be cancelled, and its child starts at the end of its job, so teardown
         // applies the end of each child after each spawn ended.
         #[cfg(unix)]
@@ -2726,6 +2731,11 @@ impl Driver {
                 self.attend();
             }
         }
+        // An operation that waits for an earlier one of its direction never ran, so it ends now.
+        // After the last harvest before the cancels: a harvest can make an operation wait again,
+        // and no cancel reaches an operation with no entry in the kernel.
+        #[cfg(feature = "movable")]
+        self.end_following();
         // An operation that waits for the one before it never ran, so it ends now.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         for waiting in mem::take(&mut self.waiting) {
@@ -3471,6 +3481,29 @@ impl Driver {
                             None => continue,
                         }
                     }
+                    // Each completion of the readiness registration of a movable stream marks its
+                    // reads, and the table does not see one that stays armed. A completion that
+                    // finds the completion queue full ends the poll with its events and no
+                    // `IORING_CQE_F_MORE`: the home arms it again after the harvest. Only a cancel
+                    // or an error ends the registration (R429).
+                    #[cfg(all(feature = "movable", target_os = "linux"))]
+                    Kind::Readiness => {
+                        let mut finished = !event.more;
+                        slot.update(id, |held| {
+                            if let Some(held) = held {
+                                plain::readable(held, cqe.res);
+                                finished &= held.cancelled || cqe.res < 0;
+                            }
+                        });
+                        if !finished {
+                            if !event.more {
+                                // At most one entry for each operation, so the capacity of the
+                                // list holds it.
+                                following.push(id);
+                            }
+                            continue;
+                        }
+                    }
                     // A completion of a batch is one of its entries: its last one ends the batch,
                     // and the result of the batch is its count.
                     Kind::RecvBatch | Kind::SendBatch => {
@@ -3747,6 +3780,8 @@ fn finish(
         | Kind::RecvBatch => {}
         #[cfg(unix)]
         Kind::Spawn(_) | Kind::Exit(_) => {}
+        #[cfg(all(feature = "movable", target_os = "linux"))]
+        Kind::Readiness => {}
         Kind::RecvFrom => {
             if let (Ok(count), Some(loan)) = (count, held.loan.as_mut()) {
                 // SAFETY: the receive named the capacity of the loan in its message, and the kernel

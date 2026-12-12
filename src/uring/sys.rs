@@ -155,6 +155,20 @@ pub(super) const IORING_CQE_F_MORE: u32 = 1 << 1;
 pub(super) const POLLIN: u32 = 0x1;
 /// `POLLOUT` (`include/uapi/asm-generic/poll.h`): the descriptor is writable.
 pub(super) const POLLOUT: u32 = 0x4;
+/// `POLLRDHUP` (`include/uapi/asm-generic/poll.h`): the peer closed its write side.
+#[cfg(all(feature = "movable", target_os = "linux"))]
+pub(super) const POLLRDHUP: u32 = 0x2000;
+/// `POLLERR` (`include/uapi/asm-generic/poll.h`): the descriptor has an error.
+#[cfg(all(feature = "movable", target_os = "linux"))]
+pub(super) const POLLERR: u32 = 0x8;
+/// `POLLHUP` (`include/uapi/asm-generic/poll.h`): the descriptor hung up.
+#[cfg(all(feature = "movable", target_os = "linux"))]
+pub(super) const POLLHUP: u32 = 0x10;
+/// `IORING_POLL_ADD_MULTI` (`include/uapi/linux/io_uring.h`, Linux 5.13), in the `len` of a poll:
+/// the poll stays armed and posts one completion with `IORING_CQE_F_MORE` for each wake of the
+/// file with its events.
+#[cfg(all(feature = "movable", target_os = "linux"))]
+pub(super) const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
 /// `RWF_NOWAIT` (`include/uapi/linux/fs.h`): a read that would wait ends with `EAGAIN`.
 pub(super) const RWF_NOWAIT: c_int = 0x8;
 /// `MSG_NOSIGNAL` (`include/linux/socket.h`, and `sys/socket.h` of the macOS 27.2 SDK): a send to a

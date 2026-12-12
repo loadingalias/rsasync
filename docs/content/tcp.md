@@ -580,6 +580,15 @@ only its operations have a home:
 - The next operation goes to the driver of that worker, with no message to another thread.
 - A cancel, a drop, or a close sends a request to the home of each operation that runs. Only that
   home cancels the operation in its ring.
+- On io_uring, `recv(backing)` and the `recv(backing)` of a `ReadHalf` start no operation when
+  no earlier operation of the read direction runs or left a result. The first such receive
+  registers the readiness of the stream at the driver of its worker, for the life of the stream.
+  The registration holds one operation of that driver (`Config::operations`). When the driver
+  has no room for it, the receive is an operation. The receive then calls the socket on the worker that polls the task, with no wait, and waits for
+  the next event of that registration when no data waits. The kernel never holds its buffer, a
+  drop of its future loses no byte, `cancel()` ends it with `ECANCELED`, and `id()` gives `None`.
+  The close, or the drop of the stream, ends the registration, and the socket closes after it.
+  Under `Delivery::Controlled`, each receive is an operation.
 - On Linux and macOS, `send(lease)` and the `send(lease)` of a `WriteHalf` first try the send on
   the worker that polls the task, with no wait, when no earlier operation of the write direction
   runs or left a result. When the stream takes each byte, the send ends in the call: its future is

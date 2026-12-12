@@ -89,9 +89,12 @@ use std::path::Path;
 #[cfg(unix)]
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+use crate::buffer::WriteLoan;
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
     self, Accepted, Closed, Direction, Ended, Held, PlainFd, QueueHandle, Refused, Regions, SendLimits, TcpOptions,
+    Watched,
 };
 #[cfg(unix)]
 use crate::driver::{ChildOptions, MovableChild, Peer, Room, Signal, SignalChildError, Single, Stale, Wait};
@@ -170,12 +173,10 @@ impl TcpListener {
     /// driver runs on this thread.
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
         let Self { socket, local, accepts } = self;
-        let parts = (socket, accepts, Direction::default(), None);
-        match submit_any(parts, |driver, (socket, accepts, none, queue)| {
-            Direction::close(driver, socket, accepts, none, queue)
-        }) {
+        let parts = (socket, accepts, Direction::default(), None, Watched::default());
+        match submit_any(parts, Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, accepts, _, _)| Self {
+            Err(refused) => Err(rewrap(refused, |(socket, accepts, _, _, _)| Self {
                 socket,
                 local,
                 accepts,
@@ -197,6 +198,8 @@ pub struct TcpStream {
     write: Direction,
     /// The send queue of the write direction ([`TcpStream::set_send_limits`]).
     queue: Option<QueueHandle>,
+    /// The readiness registration of the reads of the stream (R429).
+    watch: Watched,
 }
 
 impl TcpStream {
@@ -206,6 +209,7 @@ impl TcpStream {
             read: Direction::default(),
             write: Direction::default(),
             queue: None,
+            watch: Watched::default(),
         }
     }
 
@@ -246,16 +250,20 @@ impl TcpStream {
 
     /// Receives into the capacity of `buffer` after its initialized bytes, as
     /// [`local::TcpStream::recv`](crate::local::TcpStream::recv) does. A drop of the future asks
-    /// for a cancel.
+    /// for a cancel. On io_uring, a receive whose direction holds no other operation waits for the
+    /// readiness of the stream and calls the socket on the worker that polls it, with no operation:
+    /// the kernel never holds its buffer, and a drop of its future loses no byte.
     ///
     /// # Errors
     ///
     /// A refusal, with the buffer, when the driver has no room for the operation, or when no
     /// driver runs on this thread.
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let Self { socket, read, .. } = self;
-        submit_any(buffer, |driver, buffer| read.recv(driver, socket, buffer))?;
-        Ok(Operation::borrowed(read, driver::received))
+        let Self {
+            socket, read, watch, ..
+        } = self;
+        let waiting = submit_any(buffer, |driver, buffer| read.recv_stream(watch, driver, socket, buffer))?;
+        Ok(Operation::received(read, socket, waiting))
     }
 
     /// Receives into a buffer that the kernel selects from the provided buffers of the driver of
@@ -407,9 +415,10 @@ impl TcpStream {
             read,
             write,
             queue,
+            watch,
         } = self;
         let queue = queue.as_ref();
-        (ReadHalf { socket, read }, WriteHalf { socket, write, queue })
+        (ReadHalf { socket, read, watch }, WriteHalf { socket, write, queue })
     }
 
     /// The address of the peer, with the value of the kernel, as
@@ -463,22 +472,29 @@ impl TcpStream {
     ///
     /// A refusal, with the stream, when the driver has no room for the operation or when no driver
     /// runs on this thread.
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            clippy::result_large_err,
+            reason = "a refusal gives the caller its whole stream back"
+        )
+    )]
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
         let Self {
             socket,
             read,
             write,
             queue,
+            watch,
         } = self;
-        match submit_any((socket, read, write, queue), |driver, (socket, read, write, queue)| {
-            Direction::close(driver, socket, read, write, queue)
-        }) {
+        match submit_any((socket, read, write, queue, watch), Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, read, write, queue)| Self {
+            Err(refused) => Err(rewrap(refused, |(socket, read, write, queue, watch)| Self {
                 socket,
                 read,
                 write,
                 queue,
+                watch,
             })),
         }
     }
@@ -543,12 +559,10 @@ impl IpcListener {
     /// As for [`TcpListener::close`].
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
         let Self { socket, accepts } = self;
-        let parts = (socket, accepts, Direction::default(), None);
-        match submit_any(parts, |driver, (socket, accepts, none, queue)| {
-            Direction::close(driver, socket, accepts, none, queue)
-        }) {
+        let parts = (socket, accepts, Direction::default(), None, Watched::default());
+        match submit_any(parts, Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, accepts, _, _)| Self { socket, accepts })),
+            Err(refused) => Err(rewrap(refused, |(socket, accepts, _, _, _)| Self { socket, accepts })),
         }
     }
 }
@@ -561,6 +575,8 @@ pub struct IpcStream {
     socket: PlainFd,
     read: Direction,
     write: Direction,
+    /// The readiness registration of the reads of the stream (R429).
+    watch: Watched,
 }
 
 #[cfg(unix)]
@@ -570,6 +586,7 @@ impl IpcStream {
             socket,
             read: Direction::default(),
             write: Direction::default(),
+            watch: Watched::default(),
         }
     }
 
@@ -597,9 +614,11 @@ impl IpcStream {
     ///
     /// As for [`TcpStream::recv`].
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let Self { socket, read, .. } = self;
-        submit_any(buffer, |driver, buffer| read.recv(driver, socket, buffer))?;
-        Ok(Operation::borrowed(read, driver::received))
+        let Self {
+            socket, read, watch, ..
+        } = self;
+        let waiting = submit_any(buffer, |driver, buffer| read.recv_stream(watch, driver, socket, buffer))?;
+        Ok(Operation::received(read, socket, waiting))
     }
 
     /// Sends the bytes of `lease`, as [`TcpStream::send`] does. A drop of the future does not
@@ -639,9 +658,14 @@ impl IpcStream {
 
     /// Gives a read half and a write half, as [`TcpStream::split`] does.
     pub fn split(&mut self) -> (ReadHalf<'_>, WriteHalf<'_>) {
-        let Self { socket, read, write } = self;
+        let Self {
+            socket,
+            read,
+            write,
+            watch,
+        } = self;
         (
-            ReadHalf { socket, read },
+            ReadHalf { socket, read, watch },
             WriteHalf {
                 socket,
                 write,
@@ -666,12 +690,20 @@ impl IpcStream {
     ///
     /// As for [`TcpStream::close`].
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self { socket, read, write } = self;
-        match submit_any((socket, read, write, None), |driver, (socket, read, write, queue)| {
-            Direction::close(driver, socket, read, write, queue)
-        }) {
+        let Self {
+            socket,
+            read,
+            write,
+            watch,
+        } = self;
+        match submit_any((socket, read, write, None, watch), Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, read, write, _)| Self { socket, read, write })),
+            Err(refused) => Err(rewrap(refused, |(socket, read, write, _, watch)| Self {
+                socket,
+                read,
+                write,
+                watch,
+            })),
         }
     }
 }
@@ -734,11 +766,11 @@ impl PipeReader {
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
         let Self { pipe, read } = self;
         match submit_any(
-            (pipe, read, Direction::default(), None),
-            |driver, (pipe, read, none, queue)| Direction::close(driver, pipe, read, none, queue),
+            (pipe, read, Direction::default(), None, Watched::default()),
+            Direction::close,
         ) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(pipe, read, _, _)| Self { pipe, read })),
+            Err(refused) => Err(rewrap(refused, |(pipe, read, _, _, _)| Self { pipe, read })),
         }
     }
 }
@@ -808,11 +840,11 @@ impl PipeWriter {
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
         let Self { pipe, write } = self;
         match submit_any(
-            (pipe, Direction::default(), write, None),
-            |driver, (pipe, none, write, queue)| Direction::close(driver, pipe, none, write, queue),
+            (pipe, Direction::default(), write, None, Watched::default()),
+            Direction::close,
         ) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(pipe, _, write, _)| Self { pipe, write })),
+            Err(refused) => Err(rewrap(refused, |(pipe, _, write, _, _)| Self { pipe, write })),
         }
     }
 }
@@ -1055,6 +1087,7 @@ impl Future for SendWait<'_> {
 pub struct ReadHalf<'a> {
     socket: &'a PlainFd,
     read: &'a mut Direction,
+    watch: &'a mut Watched,
 }
 
 impl ReadHalf<'_> {
@@ -1065,9 +1098,9 @@ impl ReadHalf<'_> {
     ///
     /// As for [`TcpStream::recv`].
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let Self { socket, read } = self;
-        submit_any(buffer, |driver, buffer| read.recv(driver, socket, buffer))?;
-        Ok(Operation::borrowed(read, driver::received))
+        let Self { socket, read, watch } = self;
+        let waiting = submit_any(buffer, |driver, buffer| read.recv_stream(watch, driver, socket, buffer))?;
+        Ok(Operation::received(read, socket, waiting))
     }
 
     /// Receives into a buffer that the kernel selects, as [`TcpStream::recv_selected`] does.
@@ -1232,6 +1265,14 @@ enum Place<'a> {
     Owned(Direction),
     #[cfg(unix)]
     Single(Single),
+    /// A receive of a stream that waits for readiness, with no operation: it calls the socket on
+    /// the thread that polls it (R429). It keeps its direction, so no other operation starts there.
+    #[cfg(target_os = "linux")]
+    Ready {
+        direction: &'a mut Direction,
+        socket: &'a PlainFd,
+        loan: Option<WriteLoan<Backing>>,
+    },
 }
 
 /// The future of one operation of a movable resource. It is `Send`, and it gives the result on the
@@ -1291,6 +1332,8 @@ impl<'a, T> Operation<'a, T> {
             Place::Owned(direction) => direction.id(),
             #[cfg(unix)]
             Place::Single(single) => Some(single.id()),
+            #[cfg(target_os = "linux")]
+            Place::Ready { .. } => None,
         }
     }
 
@@ -1313,6 +1356,8 @@ impl<'a, T> Operation<'a, T> {
                 Place::Owned(direction) => direction.cancel(),
                 #[cfg(unix)]
                 Place::Single(single) => single.cancel(),
+                #[cfg(target_os = "linux")]
+                Place::Ready { socket, .. } => socket.wake_reader(),
             }
         }
     }
@@ -1339,6 +1384,64 @@ impl<'a> Operation<'a, (io::Result<usize>, Lease)> {
     }
 }
 
+impl<'a> Operation<'a, (io::Result<usize>, Backing)> {
+    /// The receive of `read` on `socket`: its operation, or a receive that waits for readiness
+    /// with the buffer that `waiting` gives back (R429).
+    fn received(read: &'a mut Direction, socket: &'a PlainFd, waiting: Option<Backing>) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Some(buffer) = waiting {
+            return Self {
+                place: Place::Ready {
+                    direction: read,
+                    socket,
+                    loan: Some(WriteLoan::new(buffer)),
+                },
+                output: driver::received,
+                done: false,
+                cancelled: AtomicBool::new(false),
+                ready: None,
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(waiting.is_none(), "a receive waits for readiness only on Linux");
+            let _unused = socket;
+        }
+        Self::borrowed(read, driver::received)
+    }
+}
+
+/// Polls a receive that waits for readiness (R429): it takes the mark of readable data and calls
+/// the socket on this thread, until the call gives data, the end of the stream, or an error. A
+/// cancel ends it with `ECANCELED`, and the kernel never held its buffer.
+#[cfg(target_os = "linux")]
+fn poll_ready<T>(
+    socket: &PlainFd,
+    loan: &mut Option<WriteLoan<Backing>>,
+    cancelled: &AtomicBool,
+    cx: &Context<'_>,
+    output: fn(i32, &mut Held) -> Option<T>,
+) -> Poll<Result<Option<T>, crate::completion::Gone>> {
+    let result = loop {
+        // Ordering: `Relaxed`: the cancel wakes the receive after its store.
+        if cancelled.load(Ordering::Relaxed) {
+            break -driver::ECANCELED;
+        }
+        ready!(socket.poll_readable(cx));
+        let Some(spare) = loan.as_mut() else {
+            return Poll::Ready(Ok(None));
+        };
+        if let Some(result) = driver::recv_now(socket, spare) {
+            break result;
+        }
+    };
+    let mut held = Held {
+        loan: loan.take(),
+        ..Held::default()
+    };
+    Poll::Ready(Ok(output(result, &mut held)))
+}
+
 // The future never pins its output: a poll moves it out.
 impl<T> Unpin for Operation<'_, T> {}
 
@@ -1357,12 +1460,15 @@ impl<T> Future for Operation<'_, T> {
             self.done = true;
             return Poll::Ready(Ok(ready));
         }
-        let output = self.output;
-        let taken = ready!(match &mut self.place {
+        let this = &mut *self;
+        let output = this.output;
+        let taken = ready!(match &mut this.place {
             Place::Borrowed(direction) => direction.poll(cx, output),
             Place::Owned(direction) => direction.poll(cx, output),
             #[cfg(unix)]
             Place::Single(single) => single.poll(cx, output),
+            #[cfg(target_os = "linux")]
+            Place::Ready { socket, loan, .. } => poll_ready(socket, loan, &this.cancelled, cx, output),
         });
         self.done = true;
         Poll::Ready(taken.ok().flatten().ok_or(Ended))
@@ -1381,6 +1487,8 @@ impl<T> Drop for Operation<'_, T> {
                 Place::Owned(direction) => direction.forgo(cancelled),
                 #[cfg(unix)]
                 Place::Single(_) => {}
+                #[cfg(target_os = "linux")]
+                Place::Ready { .. } => {}
             }
         }
     }
@@ -1394,6 +1502,8 @@ impl<T> fmt::Debug for Operation<'_, T> {
             Place::Owned(direction) => debug.field("direction", direction),
             #[cfg(unix)]
             Place::Single(single) => debug.field("operation", single),
+            #[cfg(target_os = "linux")]
+            Place::Ready { direction, .. } => debug.field("direction", direction),
         };
         debug.finish_non_exhaustive()
     }

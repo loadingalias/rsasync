@@ -284,7 +284,12 @@ with the multishot receive is outside the model (Limits). A send of each byte (`
 before its last are no terminal events: a completion that sent part of the bytes goes again with
 the rest (`tcp::sent_part`, `Driver::resend`), as the items of a multishot accept do. Its terminal
 event gives each byte, or part of them with a failure or a cancel, which are the `full` and `part`
-progress of the model, so its rules are those of a send.
+progress of the model, so its rules are those of a send. The readiness registration of a movable
+stream (`Kind::Readiness`, R429) is one operation that names no memory. Its completions with
+`IORING_CQE_F_MORE` are no terminal events, and nor is a final completion that no cancel caused,
+which a full completion queue gives: the home arms the poll again (`following`). Its terminal event
+is the completion after the cancel of the close or of the drop of the stream. A receive that waits
+for that readiness has no operation, so it is outside the model (Limits).
 
 A local operation (`local::Operation`, R325) has its consumer on its home thread. Its poll takes
 a ready result in its slot with plain loads and stores and frees the slot (`Entry::take_home`), or
@@ -494,7 +499,8 @@ Each witness profile must reach its target.
 The model does not cover these items. Each one is outside the task, or a later task owns it.
 
 - Datagrams: the receive metadata and the truncation rule. Multishot receive, provided buffer
-  rings, and bundles. Positional file operations.
+  rings, and bundles. Positional file operations. A movable receive that waits for readiness
+  (R429): its mark has the loom model of `src/wait/explore.rs`.
 - The Windows IoRing, Registered I/O, and blocking-service rows of the terminal-event table have
   no profile of their own, and epoll and kqueue run under the io_uring profiles (the backend
   table of [Correspondence](#correspondence)). Their shapes are modeled shapes: a return

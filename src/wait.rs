@@ -243,6 +243,83 @@ unsafe impl Send for Waiter {}
 // SAFETY: as for `Send`: a shared `Waiter` gives access to the cell only through the state word.
 unsafe impl Sync for Waiter {}
 
+/// A readiness mark and the waiter of its one consumer, as the reads of a movable stream use it
+/// (R429). A publisher counts each publication, then wakes. The consumer takes a mark when the
+/// count changed since its last take, or when it kept one, before each attempt, and registers only
+/// after an attempt found nothing. So a publication between its take and its registration changes
+/// the count, and its recheck sees it. An end gives a mark to each later attempt: a read gives the
+/// end of a stream, or its error, after the data that waits, and no later event comes for it. Only
+/// the consumer writes its own words, and nothing clears the end, so no word that one thread
+/// clears races the write of another.
+#[cfg(any(all(test, loom), all(feature = "movable", target_os = "linux")))]
+pub(crate) struct Mark {
+    /// The publications so far.
+    published: crate::sync::atomic::AtomicU64,
+    /// A publication of an end came. Only publishers write it.
+    ended: crate::sync::atomic::AtomicBool,
+    /// The count of publications at the last take of the consumer. Only the consumer writes it.
+    seen: crate::sync::atomic::AtomicU64,
+    /// The consumer keeps a mark for its next attempt. Only the consumer writes it.
+    kept: crate::sync::atomic::AtomicBool,
+    waiter: Waiter,
+}
+
+#[cfg(any(all(test, loom), all(feature = "movable", target_os = "linux")))]
+impl Mark {
+    /// A mark that the consumer `kept` or not, with no publication and no waker.
+    pub(crate) fn new(kept: bool) -> Self {
+        Self {
+            published: crate::sync::atomic::AtomicU64::new(0),
+            ended: crate::sync::atomic::AtomicBool::new(false),
+            seen: crate::sync::atomic::AtomicU64::new(0),
+            kept: crate::sync::atomic::AtomicBool::new(kept),
+            waiter: Waiter::new(),
+        }
+    }
+
+    /// Counts a publication, which is an end when `ended`, then wakes the consumer.
+    pub(crate) fn publish(&self, ended: bool) {
+        // Ordering: `Release` for both, so a take that reads this count then reads the end too.
+        // The state word of the waiter orders the count before a recheck.
+        if ended {
+            self.ended.store(true, Ordering::Release);
+        }
+        self.published.fetch_add(1, Ordering::Release);
+        self.waiter.wake();
+    }
+
+    /// Keeps a mark for the next attempt of the consumer, with no wake.
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    pub(crate) fn keep(&self) {
+        // Ordering: `Relaxed`: only the consumer reads and writes it, and the executor orders its
+        // polls on different threads.
+        self.kept.store(true, Ordering::Relaxed);
+    }
+
+    /// Takes a mark for one attempt. Else the waker of `cx` waits for the next publication.
+    pub(crate) fn poll_take(&self, cx: &Context<'_>) -> Poll<()> {
+        self.waiter.poll_wait(cx, || {
+            // Ordering: `Relaxed` for the words of the consumer, as in `keep`. `Acquire` reads the
+            // end and the count of a publication.
+            if self.kept.load(Ordering::Relaxed) {
+                self.kept.store(false, Ordering::Relaxed);
+                return Some(());
+            }
+            if self.ended.load(Ordering::Acquire) {
+                return Some(());
+            }
+            let published = self.published.load(Ordering::Acquire);
+            (published != self.seen.load(Ordering::Relaxed)).then(|| self.seen.store(published, Ordering::Relaxed))
+        })
+    }
+
+    /// Wakes the consumer with no mark, for example for its cancel.
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    pub(crate) fn wake(&self) {
+        self.waiter.wake();
+    }
+}
+
 pub(crate) mod list;
 
 #[cfg(test)]

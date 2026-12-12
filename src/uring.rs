@@ -497,6 +497,20 @@ impl Sqe {
         }
     }
 
+    /// A multishot poll of the socket `fd` for its reads (`IORING_POLL_ADD_MULTI`): one completion
+    /// with `IORING_CQE_F_MORE`, with the `poll` bits in its result, for each wake of the socket by
+    /// data or by the end of the peer's write side, until a cancel or an error posts the terminal
+    /// completion. A completion that finds the completion queue full also ends it, with its bits
+    /// as the result. It names no memory.
+    #[cfg(all(feature = "movable", target_os = "linux"))]
+    pub(crate) fn poll_reads(fd: RawFd) -> Self {
+        Self {
+            rw_flags: sys::POLLIN | sys::POLLRDHUP,
+            len: sys::IORING_POLL_ADD_MULTI,
+            ..Self::poll_readable(fd)
+        }
+    }
+
     /// A one-shot poll until `fd` is writable (`IORING_OP_POLL_ADD` with `POLLOUT`). It names no
     /// memory.
     #[cfg(target_os = "linux")]
@@ -547,6 +561,14 @@ impl Sqe {
             ..Self::default()
         }
     }
+}
+
+/// Whether the `result` of a completion of [`Sqe::poll_reads`] reports an end of the reads: the
+/// peer ended its write side, the socket hung up, or it has an error. A read gives that end or
+/// error after the data that waits, and no later event of the poll comes for it.
+#[cfg(all(feature = "movable", target_os = "linux"))]
+pub(crate) const fn reads_ended(result: i32) -> bool {
+    result > 0 && result.cast_unsigned() & (sys::POLLRDHUP | sys::POLLHUP | sys::POLLERR) != 0
 }
 
 /// A shared mapping of a ring descriptor. It unmaps on drop. On macOS and Windows, it is only the

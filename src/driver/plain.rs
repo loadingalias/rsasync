@@ -94,6 +94,11 @@ pub(crate) struct Descriptor {
     /// The last receive did not fill its buffer, so the socket is likely empty: the next receive
     /// waits for data before its first try (`IORING_RECVSEND_POLL_FIRST`).
     empty: AtomicBool,
+    /// Data of a stream can wait: an event of its readiness registration came after the last
+    /// receive took the mark, or that receive filled its buffer. Its waiter is the receive that
+    /// waits for the next event (R429).
+    #[cfg(target_os = "linux")]
+    readable: crate::wait::Mark,
     /// The driver whose port the socket joined at its first operation, [`UNJOINED`] before it, and
     /// [`NO_PORT`] when that port refused it. The socket stays on that port for its life.
     #[cfg(target_os = "windows")]
@@ -172,6 +177,28 @@ impl Descriptor {
             .poll_wait(cx, || (self.operations.load(Ordering::Acquire) == 0).then_some(()))
     }
 
+    /// An event of the readiness registration of the stream: data came, the peer ended its write
+    /// side, or the socket failed. The receive that waits polls again, and each later receive
+    /// calls the socket after an end of its reads.
+    #[cfg(target_os = "linux")]
+    fn mark_readable(&self, ended: bool) {
+        self.readable.publish(ended);
+    }
+
+    /// Takes the mark of readable data before a receive calls the socket. Else the waker of `cx`
+    /// waits for the next event of the readiness registration. An event between the take and
+    /// the call marks again, so no data waits with no mark.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn poll_readable(&self, cx: &Context<'_>) -> Poll<()> {
+        self.readable.poll_take(cx)
+    }
+
+    /// Wakes the receive that waits for readiness, for example for its cancel.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wake_reader(&self) {
+        self.readable.wake();
+    }
+
     /// Runs `f` under the gate of the file: exclusive when the operation runs `alone` on its
     /// file, and else shared. The job of the blocking service waits for the gate.
     #[cfg(target_os = "macos")]
@@ -228,6 +255,8 @@ impl Room {
             gate: std::sync::RwLock::new(()),
             _lock: lock,
             empty: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            readable: crate::wait::Mark::new(true),
             #[cfg(target_os = "windows")]
             port: core::sync::atomic::AtomicU64::new(UNJOINED),
             #[cfg(target_os = "windows")]
@@ -443,8 +472,9 @@ const fn runs_alone(kind: Kind) -> bool {
 /// operations that the operation waits for.
 #[derive(Debug, Default)]
 struct Chain {
-    /// The earlier operation of the direction. A close has one for each direction of a stream.
-    before: [Option<Tail>; 2],
+    /// The earlier operation of the direction. A close has one for each direction of a stream,
+    /// and the readiness registration of the stream (R429).
+    before: [Option<Tail>; 3],
     /// What the operations before left.
     flow: Directions,
     /// The send queue of the stream of a close, whose drain the close waits for.
@@ -804,7 +834,7 @@ impl From<Completion> for Single {
 
 /// The parts of a movable stream that its close takes: its socket, its two directions, and its send
 /// queue. A refused close gives them back.
-pub(crate) type CloseParts = (PlainFd, Direction, Direction, Option<QueueHandle>);
+pub(crate) type CloseParts = (PlainFd, Direction, Direction, Option<QueueHandle>, Watched);
 
 /// One direction of a movable resource: the read direction or the write direction of a stream, or
 /// the accepts of a listener. It is also the place of an operation that has no resource yet, such
@@ -817,6 +847,38 @@ pub(crate) struct Direction {
     chain: Option<Box<Chain>>,
 }
 
+/// The readiness registration of the reads of a movable stream at its home (`Kind::Readiness`),
+/// which the stream owns: a multishot poll for the life of the stream, which a drop or the close
+/// cancels (R429). Only Linux registers one.
+#[derive(Debug, Default)]
+pub(crate) struct Watched(#[cfg(target_os = "linux")] Option<Box<Watch>>);
+
+impl Watched {
+    /// Whether the stream has a registration.
+    const fn is_some(&self) -> bool {
+        cfg_select! {
+            target_os = "linux" => self.0.is_some(),
+            _ => false,
+        }
+    }
+
+    /// The operation of the registration, which a close cancels and waits for.
+    fn take_tail(self) -> Option<Tail> {
+        cfg_select! {
+            target_os = "linux" => self.0.map(|watch| watch.tail),
+            _ => None,
+        }
+    }
+}
+
+/// The readiness registration of the reads of a stream, with the charge of its memory.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct Watch {
+    tail: Tail,
+    _charge: Permit,
+}
+
 impl Direction {
     /// Starts a receive into `buffer` on `socket`, with `driver` as its home.
     pub(crate) fn recv(&mut self, driver: &mut Driver, fd: &PlainFd, buffer: Backing) -> Result<(), Refused<Backing>> {
@@ -827,6 +889,31 @@ impl Direction {
             poll_first,
             ..Held::default()
         })
+    }
+
+    /// Starts a receive of the stream `fd` as [`Direction::recv`] does, or gives `buffer` back for
+    /// a receive that calls the socket with no wait and waits for its readiness, with no operation:
+    /// an idle read direction on a ring, under native delivery (R429). The first such receive
+    /// registers the readiness of the socket at this home, in `watch`.
+    pub(crate) fn recv_stream(
+        &mut self,
+        watch: &mut Watched,
+        driver: &mut Driver,
+        fd: &PlainFd,
+        buffer: Backing,
+    ) -> Result<Option<Backing>, Refused<Backing>> {
+        #[cfg(target_os = "linux")]
+        if self.tail.is_none() && self.chain.is_none() && driver.queue.is_ring() && driver.control.is_none() {
+            if watch.0.is_none() {
+                watch.0 = watch_reads(driver, fd);
+            }
+            if watch.0.is_some() {
+                return Ok(Some(buffer));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _unused = watch;
+        self.recv(driver, fd, buffer).map(|()| None)
     }
 
     /// Starts a send of `lease` on `socket`, with `driver` as its home. A stream that takes each
@@ -991,31 +1078,32 @@ impl Direction {
 
     /// Starts the close of the resource of `socket`, with `driver` as its home: `read` and `write`
     /// are its directions, and a listener gives an empty second one. The close cancels each of
-    /// their operations and ends after each one ended. Gives the place of the close. A refusal
-    /// gives each part back, and changes nothing.
+    /// their operations, and the readiness registration `watch` of a stream, and ends after each
+    /// one ended. Gives the place of the close. A refusal gives each part back, and changes nothing.
+    #[cfg_attr(
+        target_os = "linux",
+        expect(clippy::result_large_err, reason = "a refusal gives each part of the resource back")
+    )]
     pub(crate) fn close(
         driver: &mut Driver,
-        fd: PlainFd,
-        read: Self,
-        write: Self,
-        queue: Option<QueueHandle>,
+        (fd, read, write, queue, watch): CloseParts,
     ) -> Result<Self, Refused<CloseParts>> {
-        let tails = read.tail.is_some() || write.tail.is_some() || queue.is_some();
+        let tails = read.tail.is_some() || write.tail.is_some() || queue.is_some() || watch.is_some();
         let fresh = if tails && read.chain.is_none() && write.chain.is_none() {
             match chain() {
                 Ok(chain) => Some(chain),
                 Err(reason) => {
                     return Err(Refused {
                         reason,
-                        value: (fd, read, write, queue),
+                        value: (fd, read, write, queue, watch),
                     });
                 }
             }
         } else {
             None
         };
-        let parts = (fd, read, write, queue);
-        let completion = driver.begin_plain(Kind::Close, 0, parts, |(fd, mut read, mut write, queue)| {
+        let parts = (fd, read, write, queue, watch);
+        let completion = driver.begin_plain(Kind::Close, 0, parts, |(fd, mut read, mut write, queue, watch)| {
             let mut chain = match (read.chain.take(), write.chain.take()) {
                 (Some(mut chain), Some(mut other)) => {
                     chain.flow.inherit(&mut other.flow, Kind::Send);
@@ -1024,7 +1112,7 @@ impl Direction {
                 (chain, other) => chain.or(other).or(fresh),
             };
             if let Some(chain) = &mut chain {
-                chain.before = [read.tail.take(), write.tail.take()];
+                chain.before = [read.tail.take(), write.tail.take(), watch.take_tail()];
                 for tail in chain.before.iter().flatten() {
                     tail.completion.cancel();
                 }
@@ -1255,6 +1343,68 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
         plain.chain = chain;
     }
     result.map_or(Step::Submit(fd, medium), Step::End)
+}
+
+/// Registers the readiness of the reads of the stream `fd` at `driver`. Gives `None` when the
+/// budget, the allocator, or the driver has no room: the receive then starts an operation.
+#[cfg(target_os = "linux")]
+fn watch_reads(driver: &mut Driver, fd: &PlainFd) -> Option<Box<Watch>> {
+    let charge = charge(size_of::<Watch>()).ok()?;
+    let completion = driver
+        .begin_plain(Kind::Readiness, 1, (), |()| Held {
+            plain: Some(Plain {
+                fd: PlainFd::clone(fd),
+                chain: None,
+            }),
+            ..Held::default()
+        })
+        .ok()?;
+    // A refused allocation drops the tail, which cancels the registration.
+    Box::try_new(Watch {
+        tail: Tail {
+            completion,
+            kind: Kind::Readiness,
+            kept: false,
+        },
+        _charge: charge,
+    })
+    .ok()
+}
+
+/// A completion of the readiness registration whose resources are `held` (`Kind::Readiness`),
+/// with the poll bits or the error of `result`: the receive that waits for the reads of its stream
+/// polls again. An end of the reads also marks each later receive ([`crate::uring::reads_ended`]).
+#[cfg(target_os = "linux")]
+pub(super) fn readable(held: &Held, result: i32) {
+    if let Some(plain) = &held.plain {
+        plain.fd.mark_readable(crate::uring::reads_ended(result));
+    }
+}
+
+/// Receives into `loan` from the stream `fd` with no wait, on this thread (R429). Gives the result
+/// of the call, or its negated `errno`, and `None` when no data waits (`EAGAIN`). A full loan marks
+/// the stream readable again, because more data can wait.
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "the kernel wrote the bytes that the result counts into the loan"
+)]
+pub(crate) fn recv_now(fd: &PlainFd, loan: &mut WriteLoan<Backing>) -> Option<i32> {
+    // At most `i32::MAX` bytes, so that the count fits the result of an operation.
+    let len = u32::try_from(loan.capacity())
+        .unwrap_or(u32::MAX)
+        .min(i32::MAX.cast_unsigned());
+    let result =
+        super::poller::call(&Sqe::recv(fd.as_raw_fd(), loan.as_mut_ptr(), len), None).unwrap_or_else(|errno| -errno);
+    if let Ok(count) = usize::try_from(result) {
+        // SAFETY: the call named the capacity of the loan, and the kernel wrote `count` bytes at
+        // its start, at most that capacity.
+        unsafe { loan.set_filled(count) };
+        if u32::try_from(count).is_ok_and(|count| count == len) {
+            fd.readable.keep();
+        }
+    }
+    (result != -tcp::EAGAIN).then_some(result)
 }
 
 /// The descriptor of the operation of `held` on a pipe end that no driver owns, for the next step
