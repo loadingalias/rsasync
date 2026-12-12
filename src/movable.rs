@@ -310,8 +310,8 @@ impl TcpStream {
             socket, write, queue, ..
         } = self;
         let lease = unqueued(queue.as_ref(), lease)?;
-        submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
-        Ok(Operation::borrowed(write, driver::sent))
+        let now = submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
+        Ok(Operation::sent(write, now))
     }
 
     /// Sends the bytes of `regions` in order, in one operation, as
@@ -610,8 +610,8 @@ impl IpcStream {
     /// As for [`TcpStream::recv`], with the lease.
     pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
         let Self { socket, write, .. } = self;
-        submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
-        Ok(Operation::borrowed(write, driver::sent))
+        let now = submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
+        Ok(Operation::sent(write, now))
     }
 
     /// Sends the bytes of `regions` in order, in one operation, as [`TcpStream::send_vectored`]
@@ -781,8 +781,8 @@ impl PipeWriter {
     /// As for [`TcpStream::recv`], with the lease.
     pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
         let Self { pipe, write } = self;
-        submit_any(lease, |driver, lease| write.send(driver, pipe, lease))?;
-        Ok(Operation::borrowed(write, driver::sent))
+        let now = submit_any(lease, |driver, lease| write.send(driver, pipe, lease))?;
+        Ok(Operation::sent(write, now))
     }
 
     /// Sends the bytes of `regions` in order, in one operation, as
@@ -1097,8 +1097,8 @@ impl WriteHalf<'_> {
     pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
         let Self { socket, write, queue } = self;
         let lease = unqueued(*queue, lease)?;
-        submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
-        Ok(Operation::borrowed(write, driver::sent))
+        let now = submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
+        Ok(Operation::sent(write, now))
     }
 
     /// Sends the bytes of `regions` in order, as [`TcpStream::send_vectored`] does.
@@ -1251,6 +1251,8 @@ pub struct Operation<'a, T> {
     done: bool,
     /// [`Operation::cancel`] asked the home to cancel the operation.
     cancelled: AtomicBool,
+    /// The output of an operation that ended in its call, with no operation of the driver.
+    ready: Option<T>,
 }
 
 impl<'a, T> Operation<'a, T> {
@@ -1260,6 +1262,7 @@ impl<'a, T> Operation<'a, T> {
             output,
             done: false,
             cancelled: AtomicBool::new(false),
+            ready: None,
         }
     }
 
@@ -1271,12 +1274,13 @@ impl<'a, T> Operation<'a, T> {
             output,
             done: false,
             cancelled: AtomicBool::new(false),
+            ready: None,
         }
     }
 
     /// The identity of the operation that the future waits for, or `None` after the future gave
-    /// its output. A selected receive that takes over the receive of a dropped future has the
-    /// identity of that receive.
+    /// its output, and for a send that ended in its call. A selected receive that takes over the
+    /// receive of a dropped future has the identity of that receive.
     #[must_use]
     pub fn id(&self) -> Option<driver::OperationId> {
         if self.done {
@@ -1321,9 +1325,22 @@ impl<T> Operation<'static, T> {
             output,
             done: false,
             cancelled: AtomicBool::new(false),
+            ready: None,
         }
     }
 }
+
+impl<'a> Operation<'a, (io::Result<usize>, Lease)> {
+    /// The send of `write`, or its output when the send ended in its call with `now`.
+    fn sent(write: &'a mut Direction, now: Option<(usize, Lease)>) -> Self {
+        let mut operation = Self::borrowed(write, driver::sent);
+        operation.ready = now.map(|(sent, lease)| (Ok(sent), lease));
+        operation
+    }
+}
+
+// The future never pins its output: a poll moves it out.
+impl<T> Unpin for Operation<'_, T> {}
 
 impl<T> Future for Operation<'_, T> {
     type Output = Result<T, Ended>;
@@ -1335,6 +1352,10 @@ impl<T> Future for Operation<'_, T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if self.done {
             panic!("an `Operation` was polled after it gave `Ready`");
+        }
+        if let Some(ready) = self.ready.take() {
+            self.done = true;
+            return Poll::Ready(Ok(ready));
         }
         let output = self.output;
         let taken = ready!(match &mut self.place {

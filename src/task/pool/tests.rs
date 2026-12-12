@@ -213,7 +213,7 @@ fn a_spawn_from_another_thread_runs_while_the_queue_of_its_worker_never_empties(
 /// Drives this worker until it has no work. Each task in these bursts needs one poll.
 fn drain(pool: &Pool, lane: u32) -> Option<Turn> {
     (0..=pool.slots)
-        .map(|_| pool.turn(lane, 0))
+        .map(|_| pool.turn(lane, &mut || 0))
         .find(|turn| *turn != Turn::Busy)
 }
 
@@ -270,13 +270,13 @@ fn a_thief_can_finish_a_remote_burst_after_its_owner_stops_polling() {
     let slots = 2 * super::TURN_TASKS + 1;
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
     let pool = Pool::new(&budget, slots, &[None, None], crate::task::DEFAULT_POLL_BUDGET.get()).unwrap();
-    assert_eq!(pool.turn(0, 0), Turn::Idle);
+    assert_eq!(pool.turn(0, &mut || 0), Turn::Idle);
     for _ in 0..slots {
         drop(Pool::spawn(Some(&pool), pending::<()>(), Place::Here).unwrap());
     }
     assert_eq!(drain(&pool, 0), Some(Turn::Idle));
     std::thread::scope(|scope| scope.spawn(|| pool.close()).join().unwrap());
-    assert_eq!(pool.turn(0, 0), Turn::Busy);
+    assert_eq!(pool.turn(0, &mut || 0), Turn::Busy);
     let stolen = std::thread::scope(|scope| scope.spawn(|| drain(&pool, 1)).join().unwrap());
     assert_eq!(stolen, Some(Turn::Ended));
     assert_eq!(pool.cancelled(), slots);

@@ -519,8 +519,9 @@ pub(crate) struct Held {
     pub(crate) called: bool,
     /// An error of the home that the future gives in place of the result of the kernel.
     pub(crate) error: Option<io::ErrorKind>,
-    /// The bytes that a receive copied from the data that an abandoned receive left, or the bytes
-    /// that the earlier sends of the kernel of a send of each byte sent ([`Kind::SendAll`]).
+    /// The bytes that a receive copied from the data that an abandoned receive left, the bytes
+    /// that the earlier sends of the kernel of a send of each byte sent ([`Kind::SendAll`]), or the
+    /// bytes that a movable stream took in the call of a send, which then ends with that count.
     pub(crate) copied: usize,
     /// A send on a failed direction gives this error, with no submission.
     pub(crate) failed: Option<WriteFailed>,

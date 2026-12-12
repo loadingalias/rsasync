@@ -738,7 +738,8 @@ fn the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_o
 /// A dropped send runs on at its home. A send that starts on the other worker waits for it, so
 /// the bytes of the stream keep their order when the two sends have different homes. Both workers
 /// are blocked, so no parked worker harvests the home of the first send, and that send is not in
-/// the kernel when the second one starts.
+/// the kernel when the second one starts. The first send is vectored: a send that the stream takes
+/// whole ends in its call, at no home.
 fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backend: Backend) {
     let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
@@ -748,7 +749,7 @@ fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backe
         .unwrap()
         .spawn_movable(async move {
             let (_listener, mut stream) = accepted(address).await;
-            drop(stream.send(Lease::from(b"first".to_vec())).unwrap());
+            drop(stream.send_vectored(regions(b"first")).unwrap());
             let blocked = leave().await;
             let second = stream.send(Lease::from(b"second".to_vec())).unwrap();
             // The test ends both blocks after it saw that no byte came.
@@ -845,9 +846,43 @@ fn a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_o
     assert_matches!(task.join_blocking(), Outcome::Completed((3, bytes)) if bytes == b"abc");
 }
 
+/// A send that the stream takes in part in its call ends at once with that count. Its future drops,
+/// so the close owes that count, as for each short send: the caller cannot know its framing. The
+/// peer reads exactly those bytes.
+fn a_close_owes_the_bytes_of_a_dropped_send_that_the_stream_took_in_part_in_its_call(backend: Backend) {
+    const LEN: usize = 16 << 20;
+    let runtime = runtime(backend);
+    let (address, addressed) = mpsc::channel();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let (_listener, mut stream) = accepted(address).await;
+            drop(stream.send(Lease::from(alloc::vec![7; LEN])).unwrap());
+            stream.close().unwrap().await.unwrap().sent()
+        })
+        .unwrap();
+    let mut client = client(&addressed);
+    let Outcome::Completed(SendCount::Sent(sent)) = task.join_blocking() else {
+        panic!("the close owed no count for the part of a dropped send");
+    };
+    let mut bytes = Vec::new();
+    client.read_to_end(&mut bytes).unwrap();
+    assert!(sent < LEN, "the stream took each byte of {LEN} with no reader");
+    assert_eq!(bytes.len(), sent);
+}
+
+/// The regions of one send of `bytes`.
+fn regions(bytes: &[u8]) -> crate::driver::Regions {
+    let mut regions = crate::driver::Regions::with_capacity(1);
+    regions.push(Lease::from(bytes.to_vec()));
+    regions
+}
+
 /// A close takes the dropped sends of both workers. The second send waits for the first one, so
 /// the close ends it before its start. The first send ran, and the close cancelled it, so the
 /// close reports its bytes: the caller cannot know its framing. The peer reads only those bytes.
+/// The first send is vectored: a send that the stream takes whole ends in its call, at no home.
 fn a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers(backend: Backend) {
     let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
@@ -856,7 +891,7 @@ fn a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_work
         .unwrap()
         .spawn_movable(async move {
             let (_listener, mut stream) = accepted(address).await;
-            drop(stream.send(Lease::from(b"first".to_vec())).unwrap());
+            drop(stream.send_vectored(regions(b"first")).unwrap());
             let blocked = leave().await;
             drop(stream.send(Lease::from(b"second".to_vec())).unwrap());
             let close = stream.close().unwrap();
@@ -1873,6 +1908,7 @@ backends! {
     a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread,
     a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_one,
     a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers,
+    a_close_owes_the_bytes_of_a_dropped_send_that_the_stream_took_in_part_in_its_call,
     the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_ready,
     a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket,
     the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_peer_stream,

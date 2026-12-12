@@ -829,12 +829,32 @@ impl Direction {
         })
     }
 
-    /// Starts a send of `lease` on `socket`, with `driver` as its home.
-    pub(crate) fn send(&mut self, driver: &mut Driver, fd: &PlainFd, lease: Lease) -> Result<(), Refused<Lease>> {
+    /// Starts a send of `lease` on `socket`, with `driver` as its home. A stream that takes each
+    /// byte of an idle direction with no wait ends the send in this call: it gives the count and
+    /// the lease, and the driver records no operation (R429). A part of the bytes ends the send at
+    /// once too, as an operation, so that a drop of its future owes that count as a short send does.
+    pub(crate) fn send(
+        &mut self,
+        driver: &mut Driver,
+        fd: &PlainFd,
+        lease: Lease,
+    ) -> Result<Option<(usize, Lease)>, Refused<Lease>> {
+        #[cfg(unix)]
+        let copied = match (self.tail.is_none() && self.chain.is_none() && fd.medium == Medium::Stream)
+            .then(|| driver.send_now(fd, lease.as_ref()))
+            .flatten()
+        {
+            Some(sent) if sent == lease.as_ref().len() => return Ok(Some((sent, lease))),
+            now => now.unwrap_or(0),
+        };
+        #[cfg(not(unix))]
+        let copied = 0;
         self.begin(driver, fd, (Kind::Send, 1), lease, |lease| Held {
             payload: Payload::Lease(lease),
+            copied,
             ..Held::default()
         })
+        .map(|()| None)
     }
 
     /// Starts a send of the bytes of `regions` in order, in one operation, on `socket`, with
@@ -1203,6 +1223,10 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
     let Some(plain) = &mut held.plain else {
         return Step::End(-ECANCELED);
     };
+    // A send that the stream took in part in its call ends with that count (`Direction::send`).
+    if kind == Kind::Send && held.copied > 0 {
+        return Step::End(i32::try_from(held.copied).unwrap_or(i32::MAX));
+    }
     // A movable file closes when each of its operations ended, at each home.
     #[cfg(unix)]
     if kind == Kind::Close && plain.fd.medium == Medium::File && plain.fd.poll_idle(cx).is_pending() {
@@ -1244,6 +1268,22 @@ pub(super) fn pipe_fd(held: &Held) -> Option<RawFd> {
 }
 
 impl Driver {
+    /// Sends `bytes` on the stream `fd` with no wait and no entry. Gives their count when the socket
+    /// took at least one byte. Else the caller starts the send, which gives the same result.
+    /// Controlled delivery holds each send, so it gives `None` there.
+    #[cfg(unix)]
+    fn send_now(&self, fd: &PlainFd, bytes: &[u8]) -> Option<usize> {
+        if self.control.is_some() {
+            return None;
+        }
+        // At most `i32::MAX` bytes, so that the count fits the result of an operation.
+        let len = u32::try_from(bytes.len())
+            .unwrap_or(u32::MAX)
+            .min(i32::MAX.cast_unsigned());
+        let sent = super::poller::call(&Sqe::send(fd.as_raw_fd(), bytes.as_ptr(), len), None).ok()?;
+        usize::try_from(sent).ok().filter(|&sent| sent > 0)
+    }
+
     /// Starts the drain of a movable send queue on `socket` at this home: one operation with no
     /// future, of `regions`, which goes again after each send while regions wait ([`drained`]).
     /// Gives its home and its operation, which a close cancels.

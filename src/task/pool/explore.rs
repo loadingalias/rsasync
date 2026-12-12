@@ -43,7 +43,7 @@ fn worker(pool: &Arc<Pool>, lane: u32) -> loom::thread::JoinHandle<Turn> {
     let pool = Arc::clone(pool);
     loom::thread::spawn(move || {
         WORKER.with(|worker| worker.set(lane));
-        pool.turn(lane, 0)
+        pool.turn(lane, &mut || 0)
     })
 }
 
@@ -79,7 +79,7 @@ fn a_task_is_polled_by_one_worker_at_a_time_and_its_location_is_that_worker() {
         // Each poll that the two turns left runs here, as lane 0.
         WORKER.with(|worker| worker.set(0));
         for _ in 0..2 {
-            pool.turn(0, 0);
+            pool.turn(0, &mut || 0);
         }
         assert!(matches!(handle.join_blocking(), Outcome::Completed(())));
         assert_eq!(polls.load(Ordering::Relaxed), 2);
@@ -103,7 +103,7 @@ fn a_close_that_races_a_spawn_cancels_its_task_and_the_pool_ends() {
         // The task never ends by itself: only the cancel of the close ends it.
         let mut ended = false;
         for _ in 0..3 {
-            if pool.turn(1, 0) == Turn::Ended {
+            if pool.turn(1, &mut || 0) == Turn::Ended {
                 ended = true;
                 break;
             }
@@ -145,7 +145,7 @@ fn a_cancel_from_another_thread_that_races_a_steal_ends_the_task_once_and_the_po
         // The turns after the cancel drop the future. A lost cancel leaves the task waiting, and
         // its join pending.
         for _ in 0..3 {
-            pool.turn(0, 0);
+            pool.turn(0, &mut || 0);
         }
         let mut join = core::pin::pin!(handle.join());
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());

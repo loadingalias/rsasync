@@ -1272,7 +1272,7 @@ unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Resul
     unsafe_code,
     reason = "the entry names memory that the driver keeps until the completion"
 )]
-fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i32> {
+pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i32> {
     let fd = sqe.fd;
     // The memory of the entry, and the region of a read or a receive: the selected buffer, at
     // most the length of the entry when it names one. The length of a message entry is its count

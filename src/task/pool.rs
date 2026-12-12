@@ -1267,8 +1267,9 @@ impl Pool {
     }
 
     /// One turn of worker `lane` on this thread: it polls at most `TURN_TASKS` tasks of its queue,
-    /// of its list, or of a steal. `start` is a random value for the order of the steal.
-    pub(crate) fn turn(&self, lane: u32, start: u32) -> Turn {
+    /// of its list, or of a steal. `start` gives a random value for the order of a steal, which only
+    /// a steal draws.
+    pub(crate) fn turn(&self, lane: u32, start: &mut impl FnMut() -> u32) -> Turn {
         LANE.with(|cell| cell.set((Arc::as_ptr(&self.shared), lane)));
         TURNING.with(|cell| cell.set(true));
         let turn = self.run_turn(lane, start);
@@ -1276,7 +1277,7 @@ impl Pool {
         turn
     }
 
-    fn run_turn(&self, lane: u32, start: u32) -> Turn {
+    fn run_turn(&self, lane: u32, start: &mut impl FnMut() -> u32) -> Turn {
         for polled in 0..TURN_TASKS {
             let Some(slot) = self.next(lane, start, polled) else {
                 return if self.ended() { Turn::Ended } else { Turn::Idle };
@@ -1290,7 +1291,7 @@ impl Pool {
     /// tasks of this turn. The first choice of a turn is the oldest entry of its own list, so a
     /// queue that never empties does not starve the list: a spawn or a wake from another thread, or
     /// a cancel. Then come its queue, its list, and a steal.
-    fn next(&self, lane: u32, start: u32, polled: u32) -> Option<u32> {
+    fn next(&self, lane: u32, start: &mut impl FnMut() -> u32, polled: u32) -> Option<u32> {
         let shared = &*self.shared;
         let listed = if polled == 0 {
             let listed = shared.take_list(lane, None);
@@ -1312,7 +1313,7 @@ impl Pool {
     }
 
     /// Steals a task for `lane`, if fewer than half of the workers search.
-    fn search(&self, lane: u32, start: u32) -> Option<u32> {
+    fn search(&self, lane: u32, start: &mut impl FnMut() -> u32) -> Option<u32> {
         let shared = &*self.shared;
         let lanes = self.lanes();
         // Ordering: `Relaxed`: the count is a hint. A look with loads comes first, so an idle worker
@@ -1321,7 +1322,7 @@ impl Pool {
             return None;
         }
         shared.searching.fetch_add(1, Ordering::Relaxed);
-        let found = self.steal(lane, start);
+        let found = self.steal(lane, start());
         // The last worker that searches and found work wakes another one, so work spreads.
         if shared.searching.fetch_sub(1, Ordering::Relaxed) == 1 && found.is_some() {
             shared.balance();
@@ -1447,7 +1448,7 @@ pub(crate) fn serve<'a>(
     lane: u32,
     mut start: impl FnMut() -> u32 + 'a,
 ) -> impl Future<Output = ()> + 'a {
-    core::future::poll_fn(move |cx| match pool.turn(lane, start()) {
+    core::future::poll_fn(move |cx| match pool.turn(lane, &mut start) {
         Turn::Busy => {
             // The driver and the local tasks of the worker turn, and then this future runs again.
             cx.waker().wake_by_ref();
