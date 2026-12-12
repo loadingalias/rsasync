@@ -14,8 +14,8 @@
 # `suspend` and `cost` (R118) need no PTP clock, so they run on any Linux host. The AWS kernel can
 # only hibernate, so `suspend` needs an instance that EC2 launched with hibernation configured. It
 # sets up the hibernation agent, starts the probe in the background, prints its first line (a
-# sleep of 5 s), and returns. Then hibernate the instance from outside (`aws ec2 stop-instances
-# --hibernate`), start it again, and print the result with `suspend-result`. With `cost`, the
+# sleep of 5 s), and returns. Hibernate it at once (`aws ec2 stop-instances --hibernate`).
+# Leave it stopped for 60 s, start it, and check the result with `suspend-result`. With `cost`, the
 # benchmark gives the cost of `RawClock::now` and of `RawClock::mark` against one read of the raw
 # clock.
 #
@@ -66,13 +66,16 @@ suspend)
     swapon --show
     echo "resume: $(cat /sys/power/resume 2>&1) offset $(cat /sys/power/resume_offset 2>&1)"
     cargo build --release --locked -p probe
-    setsid nohup "$PWD/target/release/probe" time suspend --seconds 1800 >"$HOME/suspend.json" 2>&1 </dev/null &
+    setsid nohup "$PWD/target/release/probe" time suspend --seconds 60 >"$HOME/suspend.json" 2>&1 </dev/null &
+    pid=$!
     sleep 7
     cat "$HOME/suspend.json"
+    grep -H '^clockid:' /proc/"$pid"/fdinfo/*
     exit
     ;;
 suspend-result)
     cat "$HOME/suspend.json"
+    grep -qx '{"expired":true,"recovered":true}' "$HOME/suspend.json"
     exit
     ;;
 cost)

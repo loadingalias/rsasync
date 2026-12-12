@@ -7,7 +7,7 @@
 //! probe time read --model /run/rsasync/ptp0 --writer 0 --rate 1000 --seconds 1800
 //! probe time check --model /run/rsasync/ptp0 --writer 0 --device /dev/ptp0 --rate 2 --seconds 1800
 //! probe time rates --device /dev/ptp0 --seconds 240 --ppm 500 --at 60 --for 60
-//! probe time suspend --seconds 1800
+//! probe time suspend --seconds 60
 //! ```
 //!
 //! Each mode prints JSON lines. The publisher prints its state each minute. The checker prints one
@@ -17,12 +17,12 @@
 //! it. `rates`, as root, changes the frequency of the kernel by `--ppm` from second `--at` for
 //! `--for` seconds, and gives the rate of `CLOCK_MONOTONIC` and of the raw clock against the PTP
 //! clock before, during, and after the change. It restores the frequency, also after a failure.
-//! `suspend` takes a raw mark before and after a sleep of 5 s, and then before and after a sleep of
-//! the host that another party starts, within `--seconds`. Each case prints the raw elapsed time,
-//! the suspended time of the marks, and the elapsed `CLOCK_BOOTTIME`.
+//! `suspend` measures a thread sleep of 5 s and a blocking wait across a host suspend.
+//! Suspend the host before the deadline in `--seconds` and resume it after the deadline.
 
 use core::ffi::{c_int, c_long, c_uint, c_ulong};
 use core::net::SocketAddr;
+use core::num::NonZeroU64;
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -32,11 +32,13 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Instant;
 
+use rsasync::blocking::{Config, Service, WaitError};
+use rsasync::capacity::Budget;
 use rsasync::clock::{
     ChaCha20Rng, Check, Confirmation, Elapsed, Mark, MeasuredClock, NativeClock, OpenError, PhysicalClock, Publisher,
     PublisherSettings, RawClock, SampleError,
 };
-use rsasync::time::{Reading, ReadingSource, Suspend};
+use rsasync::time::{Deadline, Reading, ReadingSource, Suspend};
 
 use super::value;
 
@@ -56,32 +58,27 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
     }
 }
 
-/// R118: the suspended time of two raw marks across a sleep of the thread of 5 s, and then across a
-/// sleep of the host that another party starts, such as a hibernation of an EC2 instance. The probe
-/// waits up to `--seconds` until `CLOCK_BOOTTIME` is 1 s ahead of the raw clock: the time of the
-/// sleep of the host, which the raw clock does not count.
+/// The job cannot wake the waiter until we release it. Only the boot clock counts the suspend.
 fn suspend(arguments: &[String]) -> Result<(), String> {
     let limit = Duration::from_secs(value(arguments, "seconds")?);
     let raw = RawClock::new().map_err(|error| error.to_string())?;
     let boot = NativeClock::new(Suspend::Advances).map_err(|error| error.to_string())?;
+    let budget = Budget::new(NonZeroU64::new(1 << 22).ok_or("budget")?);
+    let service = Service::new(&budget, Config::new().threads(1).jobs(1)).map_err(|error| error.to_string())?;
+    let (release, stall) = std::sync::mpsc::sync_channel::<()>(0);
+    let mut job = service
+        .submitter()
+        .submit(move || stall.recv().is_ok())
+        .map_err(|error| error.to_string())?;
     for case in ["sleep", "suspend"] {
         let (start, boot_start) = (raw.mark(), boot.now());
         if case == "sleep" {
             thread::sleep(Duration::from_secs(5));
         } else {
-            let waited = Instant::now();
-            loop {
-                let booted = boot
-                    .now()
-                    .duration_since(boot_start)
-                    .map_err(|error| error.to_string())?;
-                if booted.saturating_sub(start.elapsed(raw.mark()).raw) > Duration::from_secs(1) {
-                    break;
-                }
-                if waited.elapsed() > limit {
-                    return Err("the host did not sleep within the limit".to_owned());
-                }
-                thread::sleep(Duration::from_millis(100));
+            let deadline = Deadline::at(boot_start.checked_add(limit).map_err(|error| error.to_string())?);
+            let result = job.wait_blocking_until(deadline, boot);
+            if result != Err(WaitError::Expired) {
+                return Err(format!("expected expiry, got {result:?}"));
             }
         }
         let (end, boot_end) = (raw.mark(), boot.now());
@@ -93,8 +90,15 @@ fn suspend(arguments: &[String]) -> Result<(), String> {
             elapsed.suspended_max.as_nanos(),
             booted.as_nanos()
         ))?;
+        if case == "suspend" && (booted < limit || elapsed.raw >= limit || elapsed.suspended_max < limit) {
+            return Err("the wait did not span the deadline during a host suspend".to_owned());
+        }
     }
-    Ok(())
+    release.send(()).map_err(|error| error.to_string())?;
+    if job.wait_blocking() != Ok(true) {
+        return Err("the expired wait lost its job".to_owned());
+    }
+    line(format_args!("{{\"expired\":true,\"recovered\":true}}"))
 }
 
 fn publish(arguments: &[String]) -> Result<(), String> {
