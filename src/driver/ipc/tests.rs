@@ -32,8 +32,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(name: &str) -> Self {
         let path = std::env::temp_dir().join(alloc::format!("rsasync-local-{name}-{}", std::process::id()));
-        drop(fs::remove_dir_all(&path));
-        fs::create_dir_all(&path).expect("the test makes its directory");
+        fs::create_dir(&path).expect("the test makes a new directory");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("the test sets the mode");
         Self(path)
     }
@@ -341,8 +340,20 @@ pub(in crate::driver) fn a_path_with_no_room_in_a_socket_address_gives_invalid_f
     UnixStream::connect(&path).unwrap();
 }
 
-/// An accepted stream reports the identity of the process that connected, here this process: the
-/// user and the group that own the socket file, which this process made, and its process ID.
+/// A socket file can inherit its directory's group. Read the effective IDs from the process.
+#[expect(
+    unsafe_code,
+    reason = "the calls take no arguments and return the IDs of this process"
+)]
+fn effective_ids() -> (u32, u32) {
+    unsafe extern "C" {
+        fn getegid() -> u32;
+    }
+    // SAFETY: neither call takes a pointer or has a precondition.
+    unsafe { (super::sys::geteuid(), getegid()) }
+}
+
+/// An accepted stream reports the effective IDs and process ID of the connecting process.
 pub(in crate::driver) fn an_accepted_stream_reports_the_user_group_and_process_of_this_process(backend: Backend) {
     let scratch = Scratch::new("own");
     let path = scratch.join("socket");
@@ -352,11 +363,8 @@ pub(in crate::driver) fn an_accepted_stream_reports_the_user_group_and_process_o
     let accept = driver.accept_ipc(&mut listener).unwrap();
     let stream = drive(&mut driver, accept).unwrap().unwrap();
     let peer = driver.ipc_peer(&stream).unwrap();
-    let owner = fs::symlink_metadata(&path).unwrap();
-    assert_eq!(
-        (peer.user(), peer.group(), peer.process()),
-        (owner.uid(), owner.gid(), Some(std::process::id()))
-    );
+    assert_eq!((peer.user(), peer.group()), effective_ids());
+    assert_eq!(peer.process(), Some(std::process::id()));
 }
 
 /// A process of the user and the group `nobody` that holds a socket connected to a listener. Its
@@ -383,15 +391,11 @@ pub(in crate::driver) fn an_accepted_stream_of_a_closed_peer_reports_its_user_an
     let accept = driver.accept_ipc(&mut listener).unwrap();
     let stream = drive(&mut driver, accept).unwrap().unwrap();
     let peer = driver.ipc_peer(&stream).unwrap();
-    let owner = fs::symlink_metadata(&path).unwrap();
+    assert_eq!((peer.user(), peer.group()), effective_ids());
     #[cfg(target_os = "linux")]
-    let process = Some(std::process::id());
+    assert_eq!(peer.process(), Some(std::process::id()));
     #[cfg(target_os = "macos")]
-    let process = None;
-    assert_eq!(
-        (peer.user(), peer.group(), peer.process()),
-        (owner.uid(), owner.gid(), process)
-    );
+    assert_eq!(peer.process(), None);
 }
 
 /// Starts a process as the user and the group `nobody` that connects a socket to `path`, and then
@@ -400,14 +404,21 @@ pub(in crate::driver) fn an_accepted_stream_of_a_closed_peer_reports_its_user_an
 /// of the start.
 #[expect(unsafe_code, reason = "the hook of the new process makes only system calls")]
 fn connect_as_nobody(path: &Path) -> io::Result<Connected> {
+    assert_eq!(effective_ids().0, 0, "only root can start the second user");
     let (address, len) = super::unix_address(path).map_err(io::Error::from_raw_os_error)?;
     let mut command = Command::new("/bin/sleep");
     command.arg("60").uid(NOBODY).gid(NOBODY);
+    // Without an explicit list, Command clears the groups after setgid. On macOS that sets the effective group to 0.
+    #[cfg(target_os = "macos")]
+    command.groups(&[NOBODY]);
     // SAFETY: the hook allocates nothing and takes no lock: it makes a socket and connects it with
     // system calls, in the new process. The address is a copy that the hook owns. The socket has
     // no close-on-exec flag, so `sleep` keeps the connection.
     unsafe {
         command.pre_exec(move || {
+            if effective_ids() != (NOBODY, NOBODY) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             let fd = rssocket::sys::socket(c_int::from(super::sys::AF_UNIX), rssocket::sys::SOCK_STREAM, 0);
             if fd < 0 || super::sys::connect(fd, core::ptr::from_ref(&address).cast(), len) < 0 {
                 return Err(io::Error::last_os_error());
