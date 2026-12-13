@@ -44,7 +44,7 @@ macro_rules! hook {
     ({ $($block:tt)* }) => {
         #[cfg(all(
             feature = "hook",
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         {
@@ -54,7 +54,7 @@ macro_rules! hook {
     (let $name:ident = $($call:tt)*) => {
         #[cfg(all(
             feature = "hook",
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         let $name = crate::hook::$($call)*;
@@ -62,7 +62,7 @@ macro_rules! hook {
     ($($call:tt)*) => {
         #[cfg(all(
             feature = "hook",
-            any(target_os = "linux", target_os = "macos"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         crate::hook::$($call)*
@@ -122,7 +122,7 @@ pub mod clock;
 /// The instrumentation hook: the events of the runtime for one consumer of the process.
 #[cfg(all(
     feature = "hook",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod hook;

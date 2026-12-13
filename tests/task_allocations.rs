@@ -158,7 +158,7 @@ fn a_refusal_report_completes_under_an_allocator_that_refuses_each_request() {
 /// fails this test.
 #[cfg(all(
     feature = "hook",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]

@@ -4,7 +4,7 @@
 or a telemetry library. The consumer makes its own spans and metrics from them. The runtime has no
 dependency on a telemetry library.
 
-The hook needs the `hook` feature, which is off by default, and the runtime: Linux and macOS, on
+The hook needs the `hook` feature, which is off by default, and the runtime: Linux, macOS, and Windows, on
 x86_64 and aarch64. Without the feature, the crate has no hook code, so a build that does not
 select it pays nothing.
 
@@ -81,7 +81,7 @@ takes the context of its parent, and at `Poll`, the consumer makes the context o
 context of its thread. Code of the task then reads it on each worker that polls it, with no
 argument and no wrapper of its future.
 
-The example `examples/hook` keeps a trace in this way. Run it on Linux or macOS with
+The example `examples/hook` keeps a trace in this way. Run it on Linux, macOS, or Windows with
 `cargo run -p hook`. A task reads its trace, spawns a child on a parked worker with
 `spawn_movable_spread`, waits for it, and reads its trace again:
 

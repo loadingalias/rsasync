@@ -3,26 +3,26 @@
 //! makes the trace of its task the trace of its thread. So the code of a task reads its trace on
 //! each worker that polls it, also after a wait, with no argument and no wrapper of its future.
 //!
-//! Run it on Linux or macOS with `cargo run -p hook`. It prints one line for each outcome.
+//! Run it on Linux, macOS, or Windows with `cargo run -p hook`. It prints one line for each outcome.
 
 /// Runs the example, and prints its outcomes on standard output.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     journey::run(&mut std::io::stdout().lock())
 }
 
-/// The hook needs Linux or macOS on x86_64 or aarch64.
+/// The hook needs Linux, macOS, or Windows on x86_64 or aarch64.
 #[cfg(not(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 fn main() {}
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod journey {
@@ -102,7 +102,7 @@ mod journey {
 
 #[cfg(test)]
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 // The same text as the expected output in `docs/content/hook.md`. Edit both.
@@ -115,7 +115,7 @@ trace of the task after its wait: Some(1)
 /// The example prints the documented outcomes.
 #[cfg(test)]
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
