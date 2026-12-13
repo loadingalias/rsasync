@@ -1061,6 +1061,7 @@ fn a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_o
 /// A send that the stream takes in part in its call ends at once with that count. Its future drops,
 /// so the close owes that count, as for each short send: the caller cannot know its framing. The
 /// peer reads exactly those bytes.
+#[cfg(unix)]
 fn a_close_owes_the_bytes_of_a_dropped_send_that_the_stream_took_in_part_in_its_call(backend: Backend) {
     const LEN: usize = 16 << 20;
     let runtime = runtime(backend);
@@ -2122,7 +2123,6 @@ backends! {
     a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread,
     a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_one,
     a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers,
-    a_close_owes_the_bytes_of_a_dropped_send_that_the_stream_took_in_part_in_its_call,
     the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_ready,
     a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket,
     the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_peer_stream,
@@ -2133,6 +2133,7 @@ backends! {
     unix:
     // A Windows send goes whole or fails, so the kernel never takes only a prefix of a region.
     a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves,
+    a_close_owes_the_bytes_of_a_dropped_send_that_the_stream_took_in_part_in_its_call,
     // The one registration of a socket in a poller, for both directions.
     a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends,
     a_movable_ipc_stream_runs_each_call_while_its_task_moves,
