@@ -1,14 +1,15 @@
 # Child processes on the driver
 
 This page is the reference for child processes on the driver, `rsasync::driver::Driver`, on
-io_uring and epoll on Linux and on kqueue on macOS: how to start a child or give one to the driver,
-also a child of your own spawn path, the wait for its exit, signals, a process tree, and the end
-policy.
+io_uring and epoll on Linux, on kqueue on macOS, and on the completion port of Windows (x86_64): how
+to start a child or give one to the driver, also a child of your own spawn path, the wait for its
+exit, signals and kills, a process tree, and the end policy.
 [Drive the I/O driver yourself](driver-only.md) tells how to start, turn, and end the driver.
 
 On Linux, the driver holds a process descriptor (pidfd) for each child. macOS has no process
 descriptor, so there the driver holds the process ID, which names the child only while the driver
-holds it unreaped. The driver reaps each child exactly once and reports the status once. It installs no `SIGCHLD` handler, and it never waits for a child that it
+holds it unreaped. On Windows, the driver holds the process handle of each child, and the close of
+that handle is the reap. The driver reaps each child exactly once and reports the status once. It installs no `SIGCHLD` handler, and it never waits for a child that it
 does not own, so it shares a process with other libraries that start children. No thread waits for
 a child.
 
@@ -20,8 +21,8 @@ blocks and its cost grows with the memory of the parent. The future gives the `C
 of the spawn, for example `NotFound` for a program that does not exist.
 
 `ChildOptions::new()` has no process tree (`Tree::Alone`) and `End::Keep`. `.tree(Tree::New)` makes
-the child lead a new process tree, `.tree(Tree::Made)` takes a tree that your own hook made (see
-[Process tree](#process-tree)), and `.end(End::Kill)` sets the end policy.
+the child lead a new process tree, `.tree(Tree::Made)` on Linux and macOS takes a tree that your own
+hook made (see [Process tree](#process-tree)), and `.end(End::Kill)` sets the end policy.
 
 A spawn refuses, gives the command back in its `Refused`, and changes nothing:
 
@@ -40,7 +41,8 @@ A drop of the future of a spawn ends only the interest: the child starts, and it
 applies as at a drop of the `Child`.
 
 This example runs `echo`, receives its output, and waits for its exit, with `run` as in
-`Operation`:
+`Operation`. It runs on Linux and macOS: on Windows, `echo` is a command of `cmd.exe`, not a
+program.
 
 <!-- The same text as the doctest of `rsasync::driver::Child`. Edit both. -->
 ```rust
@@ -79,8 +81,9 @@ service.teardown();
 A caller that must start the child itself, for example suspended or with its own launcher, gives
 the `std::process::Child` to `Driver::adopt_child(child, options)`. The driver takes its piped
 standard streams as pipe ends, and it clears `O_NONBLOCK` of each one, as
-[Pipes on the driver](pipes.md) does. The tree of an adopted child is `Tree::Alone`, or `Tree::Made`
-when your hook made the child lead a group.
+[Pipes on the driver](pipes.md) does. On Windows, the standard library makes each piped end with
+overlapped I/O, as the driver needs it. The tree of an adopted child is `Tree::Alone`, or on Linux
+and macOS `Tree::Made` when your hook made the child lead a group.
 
 An adoption refuses, gives the `std::process::Child` back, and changes nothing:
 
@@ -124,7 +127,7 @@ An adoption refuses, gives the descriptor back open, and changes nothing:
 | `Reason::Children` | Each child slot of the driver is in use |
 | `Reason::Operations`, `Reason::Queue` | The driver has no room for the operation |
 
-macOS has no process descriptor. There, adopt a `std::process::Child`.
+macOS has no process descriptor. There, and on Windows, adopt a `std::process::Child`.
 
 ## Wait for the exit
 
@@ -138,6 +141,7 @@ child:
 | io_uring on Linux 6.1 to 6.6 | `Route::Poll` | A poll of the process descriptor on the ring. When the descriptor is readable, the driver reaps the child with one nonblocking `waitid` |
 | [epoll](epoll.md) | `Route::Poll` | epoll waits for the process descriptor to become readable, then the driver reaps the child with one nonblocking `waitid` |
 | [kqueue](kqueue.md), on macOS | `Route::Poll` | kqueue waits for the exit event of the process (`EVFILT_PROC` with `NOTE_EXIT`), then the driver reaps the child with one nonblocking `waitid` of its process ID. A registration that finds no process, because the child ended first, is the exit event |
+| [IOCP](iocp.md) and IoRing, on Windows | `Route::Port` | A wait completion packet associates the process handle with the port, and the port takes one packet at the exit. Then the driver takes the exit code (`GetExitCodeProcess`) and closes the handle. A system that refuses the association ends the wait with its error |
 
 - A child that ended before the operation started gives its status at once.
 - A drop of the wait future ends nothing: the next wait gives the status. A wait after the status
@@ -147,7 +151,7 @@ child:
 - The wait gives `ECHILD` when something else in the process took the status first. This occurs
   when the process sets the disposition of `SIGCHLD` to `SIG_IGN`, because the kernel then reaps
   each child at its end.
-- A poll can find no status yet. On a `Route::Poll` backend of Linux, this occurs when another
+- A poll can find no status yet on Linux and macOS. On a `Route::Poll` backend of Linux, this occurs when another
   process traces the child, for example under `strace -f`: its descriptor is readable after its
   end, and the tracer gets the status first. On macOS, the exit event can come before the status:
   on macOS 27.2.1, in 16 % to 56 % of the exits, in four runs of 2000.
@@ -169,7 +173,7 @@ keeps its descriptor until teardown.
 ## Signals and kill
 
 No call reaches a process ID that the system gave to another process. On Linux, each call goes
-through the process descriptor. On macOS, the driver signals the process ID only while it holds the
+through the process descriptor, and on Windows through the process handle. On macOS, the driver signals the process ID only while it holds the
 child unreaped, and it first looks, with no reap, that no other waiter of the process took the
 status: a `SIGCHLD` disposition of `SIG_IGN`, or a wait for any child in another library, can take
 it. A `Signal` is the type of [signal streams](signals.md), for example
@@ -177,10 +181,13 @@ it. A `Signal` is the type of [signal streams](signals.md), for example
 
 | Call | Effect |
 | --- | --- |
-| `Driver::signal_child(&child, signal)` | Sends `signal` to the child |
-| `Driver::kill_child(&child)` | Sends `SIGKILL` to the child |
-| `Driver::signal_tree(&child, signal)` | Sends `signal` to each process of the tree of the child |
-| `Driver::kill_tree(&child)` | Sends `SIGKILL` to each process of the tree of the child |
+| `Driver::signal_child(&child, signal)` | Sends `signal` to the child (Linux and macOS) |
+| `Driver::kill_child(&child)` | Sends `SIGKILL` to the child. On Windows, ends it with `TerminateProcess`, and its exit code is 1 |
+| `Driver::signal_tree(&child, signal)` | Sends `signal` to each process of the tree of the child (Linux and macOS) |
+| `Driver::kill_tree(&child)` | Sends `SIGKILL` to each process of the tree of the child. On Windows, ends its Job Object with `TerminateJobObject`, and the exit code of each process is 1 |
+
+Windows has no signals of a child, so there only the kills exist. A kill of a child that ended and
+that the driver has not reaped changes nothing and succeeds, as a signal of a zombie does on Unix.
 
 A signal ends no wait: the wait ends when the child ends, and it then gives the status, for example
 the signal that ended the child. Each call gives `SignalChildError::Reaped` after the reap,
@@ -190,9 +197,10 @@ signal.
 
 ## Process tree
 
-A process tree is the process group that the child leads, and the group ID is the process ID of
-the child. Its descendants join the group unless they leave it. The tree calls and `End::Kill`
-signal the group. `ChildOptions::tree` selects it:
+On Linux and macOS, a process tree is the process group that the child leads, and the group ID is
+the process ID of the child. Its descendants join the group unless they leave it. The tree calls and
+`End::Kill` signal the group. On Windows, a process tree is a Job Object: see
+[A tree on Windows](#a-tree-on-windows). `ChildOptions::tree` selects it:
 
 | `Tree` | At a spawn | At an adoption |
 | --- | --- | --- |
@@ -209,6 +217,17 @@ child of `Tree::New` already leads a group, and `setsid` then fails.
 - A descendant that leaves the group, for example with `setsid` or `setpgid`, is outside the tree.
 - Containers and control groups stay with the caller.
 
+### A tree on Windows
+
+With `Tree::New`, the spawn makes a new Job Object, and the child joins it when the system creates
+the child, before its first instruction (`PROC_THREAD_ATTRIBUTE_JOB_LIST`). So a grandchild that the
+child starts at once is in the tree too. Each process that a process of the job starts joins the
+job, unless the job lets it leave. `Driver::kill_tree` and `End::Kill` end the job. The spawn keeps
+the creation flags of your `Command`. A child that cannot join the job does not run, and the future
+of the spawn gives the error of the system. An adoption refuses `Tree::New` with
+`Reason::Unsupported`. `Tree::Made` is for Linux and macOS: on Windows, the Job Object of the
+caller is a later operation.
+
 ## End policy and teardown
 
 The end policy is stated at the spawn or the adoption:
@@ -221,7 +240,8 @@ The end policy is stated at the spawn or the adoption:
 `Driver::close_child` applies the policy at once. A drop applies it at the next turn. A close on
 a driver that did not make the child refuses with `Reason::Resource` and gives the `Child` back:
 close or drop it on its own driver. After
-teardown, nothing reaps a kept child: it stays a zombie after its end until this process ends.
+teardown, nothing reaps a kept child: it stays a zombie after its end until this process ends. On
+Windows, teardown closes the handle of a kept child, and the system frees the child at its end.
 
 ## Capacity
 
@@ -235,7 +255,7 @@ teardown, nothing reaps a kept child: it stays a zombie after its end until this
 
 ## Use child processes from a task
 
-A task of a [runtime](runtime.md) owner uses `rsasync::local::Child` (Linux and macOS). Each call takes no
+A task of a [runtime](runtime.md) owner uses `rsasync::local::Child`. Each call takes no
 driver argument, and it has the meaning of its driver call. A spawn runs on the [blocking service of
 the runtime](runtime.md#the-blocking-service), so a runtime with `blocking(None)` refuses it with
 `Reason::Blocking` and gives the command back.
@@ -246,8 +266,8 @@ the runtime](runtime.md#the-blocking-service), so a runtime with `blocking(None)
 | `Child::adopt(child, options)` | `Driver::adopt_child` |
 | `Child::adopt_pidfd(process, options)` (Linux) | `Driver::adopt_pidfd` |
 | `child.wait()` | `Child::wait` |
-| `child.signal(signal)`, `kill()` | `Driver::signal_child`, `kill_child` |
-| `child.signal_tree(signal)`, `kill_tree()` | `Driver::signal_tree`, `kill_tree` |
+| `child.signal(signal)` (Linux and macOS), `kill()` | `Driver::signal_child`, `kill_child` |
+| `child.signal_tree(signal)` (Linux and macOS), `kill_tree()` | `Driver::signal_tree`, `kill_tree` |
 | `child.close()` | `Driver::close_child` |
 
 The fields `stdin`, `stdout`, and `stderr` are the local [pipe ends](pipes.md#use-pipes-from-a-task)
@@ -262,7 +282,8 @@ kill at a deadline when the child ignores `SIGTERM`.
 
 ## Use child processes from a movable task
 
-A movable task uses `rsasync::movable::Child`. The type is `Send`, so a child moves with its task
+A movable task uses `rsasync::movable::Child`, on Linux and macOS. Windows has no movable child
+yet. The type is `Send`, so a child moves with its task
 to each worker that polls it. The calls have the names and the outputs of the local calls:
 `Child::spawn(command, options)`, `Child::adopt(child, options)`,
 `Child::adopt_pidfd(process, options)` (Linux), `wait()`, `signal(signal)`, `kill()`,

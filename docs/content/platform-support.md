@@ -264,10 +264,13 @@ cargo test --locked --workspace --no-run --target aarch64-apple-ios
 The datagram API and the driver-only API run on Windows x86_64 and ARM64.
 The targets are `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`.
 The driver runs TCP, UDP, files, and IPC streams on an I/O completion port.
-[Datagram I/O](datagram-io.md#windows) and [I/O completion ports](iocp.md).
+[Datagram I/O](datagram-io.md#windows) and [I/O completion ports](iocp.md). On x86_64, it also runs
+pipe ends, child processes, and signal streams of console control events
+([Pipe ends, children, and console events](iocp.md#pipe-ends-children-and-console-events)).
 
 The [runtime](runtime.md) runs on Windows x86_64: local workers, `block_on`, and the TCP, UDP,
-file, and IPC stream types of `rsasync::local` ([Local workers](iocp.md#local-workers)). Movable
+file, IPC stream, pipe, child, and signal types of `rsasync::local`
+([Local workers](iocp.md#local-workers)). Movable
 workers run movable tasks with the TCP and UDP types of `rsasync::movable`, on IOCP and IoRing
 ([Movable workers](iocp.md#movable-workers)). Windows has no other movable type and no reuse-port
 groups. The lints of the runtime pass for ARM64 Windows, but no ARM64 host ran it.
@@ -277,8 +280,8 @@ On NTFS, the IoRing backend reads, writes, and syncs files on a version 3 ring.
 The route for each other file operation depends on the call.
 [IoRing files](iocp.md#ioring-files) and [IOCP files](iocp.md#files).
 
-The Windows driver has no API for pipes, processes, or signals yet. CI checks the build for
-`x86_64-pc-windows-msvc` on each push to `main`, and runs no test on Windows.
+CI checks the build for `x86_64-pc-windows-msvc` on each push to `main`, and runs no test on
+Windows.
 
 On 2026-11-15, these runs passed on an AWS EC2 c8i.2xlarge instance with
 Windows Server 2025, OS build 10.0.26100.33822. The tests use Tokio sockets. Revision `285cc44` has
@@ -367,7 +370,26 @@ On 2026-12-10, revision `28c50ed`, which puts a movable socket on the port of it
 passed the same tests (493) and the doctests on an AWS EC2 c8i.4xlarge with the same OS build (run
 `20261210T044127Z-96372`).
 
-The ARM64 host did not start on 2026-12-09, so the runtime has no ARM64 run evidence.
+On 2026-12-13, the pipe ends, child processes, and console control events passed on an AWS EC2
+c8i.2xlarge with Windows Server 2025, build `10.0.26100.34034` (run `20261213T040050Z-47584`).
+`cargo xtask test --no-fail-fast` ran 508 tests of the workspace, and Nextest skipped the 10
+ignored cases. The doctests passed in run `20261213T041134Z-63669`. The tests include:
+
+- The exit code of a child, reported once through the wait completion packet, with no thread that
+  waits, and `Route::Port` for `Call::WaitChild` in the report.
+- A tree kill that ends a grandchild that the child started at once, before the driver took the
+  child. This case ran again in run `20261213T043732Z-7842`, with a grandchild that runs until the
+  kill. A child that joined its job only after it started failed it there.
+- The input of a child, written while both of its outputs drain, 1 MiB each.
+- 64 children, each with a receive that waits on its error stream, with no thread that waits.
+- A close that kills a child with `End::Kill`, and a teardown that counts a child with
+  `End::Keep`, which runs on.
+- A Ctrl-Break that reaches the stream of a child, and a second one that ends the child through
+  the default handler of the system, with an escalation from the second delivery.
+- The refusal of a read end with no overlapped I/O, and of a write end as a read end.
+
+The ARM64 host did not start on 2026-12-09, so the runtime has no ARM64 run evidence. The pipe ends,
+child processes, and console control events have their lints on ARM64 Windows only.
 
 ## WebAssembly
 

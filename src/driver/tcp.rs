@@ -1257,7 +1257,6 @@ impl Directions {
             | Kind::SendBatch => Some(&mut self.write),
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind => None,
             Kind::File(_) => None,
-            #[cfg(unix)]
             Kind::Spawn(_) | Kind::Exit(_) => None,
         }
     }
@@ -1776,7 +1775,6 @@ impl Directions {
             // A dropped datagram send fails no direction: its result is lost, as a datagram can be.
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind | Kind::SendTo | Kind::SendBatch => {}
             Kind::File(_) => {}
-            #[cfg(unix)]
             Kind::Spawn(_) | Kind::Exit(_) => {}
         }
     }
@@ -1921,7 +1919,6 @@ impl Directions {
                 false
             }
             Kind::File(_) => false,
-            #[cfg(unix)]
             Kind::Spawn(_) | Kind::Exit(_) => false,
         }
     }

@@ -194,6 +194,21 @@ impl Wake {
             self.0.posted.store(false, Ordering::Release);
         }
     }
+
+    /// The handle of the port, as a number: a console control handler posts its wakes to it
+    /// ([`post_wake`]).
+    pub(crate) fn port(&self) -> usize {
+        self.0.handle().addr()
+    }
+}
+
+/// Posts a wake packet to the port whose handle is `port` ([`Wake::port`]). A console control
+/// handler wakes the home of each stream of its event so, with no lock.
+#[expect(unsafe_code, reason = "a posted packet names no memory")]
+pub(crate) fn post_wake(port: usize) {
+    // SAFETY: the stream of the caller keeps the port open, and the packet names no overlapped
+    // structure. A failed post leaves the delivery for the next turn of the home.
+    unsafe { sys::PostQueuedCompletionStatus(ptr::without_provenance_mut(port), 0, WAKE, ptr::null_mut()) };
 }
 
 /// The associations of the sockets of a driver with its port.
@@ -244,7 +259,11 @@ impl Registrar {
     /// The error of the query, or `Unsupported` for a socket that skips under controlled delivery,
     /// where each completion comes through the port.
     pub(crate) fn given(&self, socket: BorrowedSocket<'_>) -> io::Result<bool> {
-        let skips = modes(socket)? & u32::from(sys::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0;
+        let modes = query(
+            handle(socket.as_raw_socket()),
+            sys::FILE_IO_COMPLETION_NOTIFICATION_INFORMATION,
+        )?;
+        let skips = modes & u32::from(sys::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0;
         if skips && self.delivery == Delivery::Controlled {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -296,30 +315,31 @@ pub(crate) fn dissociate(socket: BorrowedSocket<'_>) -> io::Result<()> {
     })
 }
 
-/// The modes of `SetFileCompletionNotificationModes` of `socket`.
+/// The `ULONG` of the information class `class` of the open handle `file`: its modes of
+/// `SetFileCompletionNotificationModes`, its access, or its mode of synchronous I/O.
 ///
 /// # Errors
 ///
 /// The error of `NtQueryInformationFile`.
 #[expect(
     unsafe_code,
-    reason = "the call takes the open socket and writes storage that lives during the call"
+    reason = "the call takes an open handle and writes storage that lives during the call"
 )]
-fn modes(socket: BorrowedSocket<'_>) -> io::Result<u32> {
+pub(crate) fn query(file: sys::Handle, class: u32) -> io::Result<u32> {
     let mut status = sys::IoStatusBlock::default();
-    let mut modes: u32 = 0;
-    // SAFETY: the socket is an open handle, and the status block and the `ULONG` of the modes live
-    // during the call, which writes at most `len` bytes of the modes.
+    let mut value: u32 = 0;
+    // SAFETY: the status block and the `ULONG` live during the call, which writes at most `len`
+    // bytes of the value. A handle that is not open gives an error.
     nt(unsafe {
         sys::NtQueryInformationFile(
-            handle(socket.as_raw_socket()),
+            file,
             &raw mut status,
-            ptr::from_mut(&mut modes).cast(),
+            ptr::from_mut(&mut value).cast(),
             u32_len(size_of::<u32>()),
-            sys::FILE_IO_COMPLETION_NOTIFICATION_INFORMATION,
+            class,
         )
     })?;
-    Ok(modes)
+    Ok(value)
 }
 
 /// An event that resets itself, and a wait completion packet that watches it: the next signal of the
@@ -356,8 +376,18 @@ impl Wait {
     }
 
     /// Queues one packet with `key` and `context`, its `lpOverlapped`, on `port` at the next signal
-    /// of the event. No packet of an earlier association waits: the port took it, or
-    /// [`Wait::cancel`] removed it.
+    /// of the event, as [`Wait::watch`] does.
+    ///
+    /// # Errors
+    ///
+    /// The error of `NtAssociateWaitCompletionPacket`.
+    pub(crate) fn arm(&self, port: sys::Handle, key: usize, context: *mut Overlapped) -> io::Result<()> {
+        self.watch(self.event.as_raw_handle(), port, key, context)
+    }
+
+    /// Queues one packet with `key` and `context`, its `lpOverlapped`, on `port` at the next signal
+    /// of `target`, also when `target` is signaled already, for example a process that ended. No
+    /// packet of an earlier association waits: the port took it, or [`Wait::cancel`] removed it.
     ///
     /// # Errors
     ///
@@ -366,13 +396,19 @@ impl Wait {
         unsafe_code,
         reason = "the call takes open handles, and keeps the context as a value"
     )]
-    pub(crate) fn arm(&self, port: sys::Handle, key: usize, context: *mut Overlapped) -> io::Result<()> {
-        // SAFETY: the packet, the port, and the event are open.
+    pub(crate) fn watch(
+        &self,
+        target: sys::Handle,
+        port: sys::Handle,
+        key: usize,
+        context: *mut Overlapped,
+    ) -> io::Result<()> {
+        // SAFETY: the packet and the port are open, and the caller keeps `target` open.
         nt(unsafe {
             sys::NtAssociateWaitCompletionPacket(
                 self.packet.as_raw_handle(),
                 port,
-                self.event.as_raw_handle(),
+                target,
                 ptr::without_provenance_mut(key),
                 context.cast(),
                 0,
@@ -382,11 +418,13 @@ impl Wait {
         })
     }
 
-    /// Ends the association, and removes its packet when it waits in the port.
+    /// Ends the association, and removes its packet when it waits in the port. Gives whether no
+    /// packet of it comes: `STATUS_PENDING` means that the signal queues the packet now.
     #[expect(unsafe_code, reason = "the call takes an open handle")]
-    pub(crate) fn cancel(&self) {
+    pub(crate) fn cancel(&self) -> bool {
         // SAFETY: the packet is open.
-        let _status = unsafe { sys::NtCancelWaitCompletionPacket(self.packet.as_raw_handle(), 1) };
+        unsafe { sys::NtCancelWaitCompletionPacket(self.packet.as_raw_handle(), 1) }.cast_unsigned()
+            != sys::STATUS_PENDING
     }
 }
 
@@ -808,6 +846,7 @@ impl Port {
         };
         match sqe.opcode {
             ring::IORING_OP_NOP => self.post(index, 0, 0),
+            ring::IORING_OP_POLL_ADD => self.watch(index),
             ring::IORING_OP_ASYNC_CANCEL => self.cancel(index, sqe.addr),
             ring::IORING_OP_SHUTDOWN => {
                 // SAFETY: the call takes the open socket of the entry and no memory.
@@ -922,6 +961,38 @@ impl Port {
             }
             Returned::Failed(error) => self.ended(index, Err(error)),
             Returned::Pending => {}
+        }
+    }
+
+    /// Waits for the signal of the handle of the entry of `index`, the process of a child: the wait
+    /// of the slot queues one packet with [`EVENT`] at its exit, also when it ended already. The
+    /// packet ends the entry with 0. No thread waits.
+    #[expect(
+        unsafe_code,
+        reason = "no call of the slot runs, so the kernel does not use its OVERLAPPED"
+    )]
+    fn watch(&mut self, index: u32) {
+        let Some(fd) = self.slots[index as usize].as_ref().map(|slot| slot.sqe.fd) else {
+            return;
+        };
+        let overlapped = self.overlapped[index as usize].get();
+        // The packet of a wait gives no status, so the `OVERLAPPED` holds the success that
+        // `Port::packet` reads. SAFETY: no call of the slot runs.
+        unsafe { overlapped.write(Overlapped { internal: 0, ..idle() }) };
+        let wait = match &mut self.waits[index as usize] {
+            Some(wait) => Ok(&*wait),
+            empty => Wait::new().map(|wait| &*empty.insert(wait)),
+        };
+        match wait.and_then(|wait| wait.watch(handle(socket(fd)), self.shared.handle(), EVENT, overlapped)) {
+            Ok(()) => {
+                if let Some(slot) = self.slots[index as usize].as_mut() {
+                    slot.queued = true;
+                }
+            }
+            Err(error) => {
+                let error = error.raw_os_error().unwrap_or(sys::ERROR_INVALID_PARAMETER);
+                self.post(index, error.saturating_neg(), 0);
+            }
         }
     }
 
@@ -1319,13 +1390,23 @@ impl Port {
             slot.as_ref()
                 .is_some_and(|slot| slot.sqe.user_data == user_data && slot.queued)
         });
-        let Some((target, fd, on_ring)) = target.and_then(|target| {
+        let Some((target, fd, on_ring, opcode)) = target.and_then(|target| {
             let slot = self.slots[target].as_ref()?;
-            Some((target, slot.sqe.fd, slot.ring))
+            Some((target, slot.sqe.fd, slot.ring, slot.sqe.opcode))
         }) else {
             self.post(index, -sys::ERROR_NOT_FOUND, 0);
             return;
         };
+        // The wait for the exit of a child ends here when no packet of it comes, and at its packet
+        // when one comes.
+        if opcode == ring::IORING_OP_POLL_ADD {
+            let ended = self.waits[target].as_ref().is_some_and(Wait::cancel);
+            if ended {
+                self.post(u32::try_from(target).unwrap_or(u32::MAX), -super::ECANCELED, 0);
+            }
+            self.post(index, if ended { 0 } else { -sys::ERROR_NOT_FOUND }, 0);
+            return;
+        }
         if on_ring {
             let built = match (self.ring.as_mut(), u32::try_from(target)) {
                 (Some(ring), Ok(target)) => ring.cancel(handle(socket(fd)), target, index),

@@ -6,7 +6,10 @@
 //! a write end is the end of the stream for its reader.
 
 use std::io;
-use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::fd::OwnedFd as End;
+#[cfg(target_os = "windows")]
+use std::os::windows::io::OwnedHandle as End;
 
 use super::{Homed, Operation, rewrap, submit};
 use crate::buffer::{Backing, Lease};
@@ -34,7 +37,7 @@ impl PipeReader {
     ///
     /// A refusal, with `fd`, with the reason of [`Driver::adopt_reader`], or `Reason::NoDriver`
     /// when no driver runs on this thread.
-    pub fn adopt(fd: OwnedFd) -> Result<Self, Refused<OwnedFd>> {
+    pub fn adopt(fd: End) -> Result<Self, Refused<End>> {
         submit(fd, |driver, fd| {
             let reader = driver.adopt_reader(fd)?;
             let cleanup = driver.cleanup(reader.resource());
@@ -89,7 +92,7 @@ impl PipeWriter {
     /// # Errors
     ///
     /// As for [`PipeReader::adopt`].
-    pub fn adopt(fd: OwnedFd) -> Result<Self, Refused<OwnedFd>> {
+    pub fn adopt(fd: End) -> Result<Self, Refused<End>> {
         submit(fd, |driver, fd| {
             let writer = driver.adopt_writer(fd)?;
             let cleanup = driver.cleanup(writer.resource());

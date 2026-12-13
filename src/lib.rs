@@ -26,6 +26,12 @@
 // not abort (docs/content/unstable-features.md).
 #![feature(allocator_ext)]
 #![cfg_attr(all(test, target_os = "macos", feature = "driver"), feature(setgroups))]
+// The spawn of a child on Windows: overlapped parent ends of its pipes, and its Job Object at its
+// creation (docs/content/unstable-features.md).
+#![cfg_attr(
+    all(target_os = "windows", feature = "driver"),
+    feature(windows_process_extensions_async_pipes, windows_process_extensions_raw_attribute)
+)]
 
 extern crate alloc;
 #[cfg(feature = "std")]

@@ -160,11 +160,11 @@ pub enum Call {
     BindUdp,
     /// [`Driver::set_file_len`](super::Driver::set_file_len): a change of the length of a file.
     SetFileLen,
-    /// The exit of a `Child`, on Linux and macOS: the reap of the child and its status.
+    /// The exit of a `Child`: the reap of the child and its status.
     WaitChild,
-    /// The receives and sends of a pipe end (`Driver::adopt_reader` and `Driver::adopt_writer`, on
-    /// Linux and macOS), and of the piped standard streams of a child. On no route does a receive or
-    /// a send that waits hold a thread.
+    /// The receives and sends of a pipe end (`Driver::adopt_reader` and `Driver::adopt_writer`),
+    /// and of the piped standard streams of a child. On no route does a receive or a send that
+    /// waits hold a thread.
     PipeData,
     /// The operations on the bytes of a file: the positional and vectored reads and writes.
     FileData,
@@ -199,7 +199,8 @@ pub enum Route {
     /// (`EVFILT_PROC`).
     Poll,
     /// Overlapped calls on the completion port, on Windows: the packet of each call, or its return,
-    /// ends it.
+    /// ends it. The exit of a child is a wait completion packet, which associates its process
+    /// handle with the port: its packet comes at the exit, and no thread waits.
     Port,
 }
 
@@ -391,7 +392,9 @@ impl Report {
         match (ring, call) {
             (true, _) => Route::Ring,
             (false, Call::FileData | Call::PunchHole) if matches!(self.backend, Backend::Iocp) => Route::Port,
-            (false, Call::PipeData) if matches!(self.backend, Backend::Iocp | Backend::IoRing) => Route::Port,
+            (false, Call::WaitChild | Call::PipeData) if matches!(self.backend, Backend::Iocp | Backend::IoRing) => {
+                Route::Port
+            }
             (false, Call::Bind | Call::BindUdp) => Route::SystemCall,
             (
                 false,

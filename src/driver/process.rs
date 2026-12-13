@@ -18,10 +18,21 @@
 //! finds no process, because the child ended first, is an exit event too. The ID names the child
 //! only while the driver holds it unreaped, so the driver signals a child only then.
 //!
+//! On Windows, the driver holds the process handle of each child. The exit is a wait completion
+//! packet that associates the handle with the port of the home, and the home then takes the exit
+//! code (`GetExitCodeProcess`) and closes the handle. A kill ends the process through its handle
+//! (`TerminateProcess`), and a tree kill ends its Job Object (`TerminateJobObject`).
+//!
 //! Each wait names one child, so the driver never takes the status of a child that it does not
 //! own. It installs no `SIGCHLD` handler and starts no thread for a wait.
 
+#[cfg(unix)]
 mod sys;
+#[cfg(target_os = "windows")]
+#[path = "process/windows.rs"]
+mod sys;
+#[cfg(target_os = "windows")]
+use sys as unsafe_call;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -31,17 +42,26 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+#[cfg(target_os = "windows")]
+use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::ExitStatusExt as _;
 use std::process::{Command, ExitStatus};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub(super) use sys::SigInfo;
 
+#[cfg(unix)]
+use super::Signal;
+use super::pipe::End as PipeEnd;
 use super::tcp::{ReadHalf, WriteHalf};
 use super::{
-    Call, Completion, Driver, DriverId, ECANCELED, Ended, Held, Kind, Medium, Operation, Owner, Payload, PipeReader,
-    PipeWriter, Reason, Refused, Route, Signal, Tag,
+    Call, Completion, Driver, DriverId, ECANCELED, Ended, Held, Kind, Operation, Owner, Payload, PipeReader,
+    PipeWriter, Reason, Refused, Route, Tag,
 };
 use crate::blocking::{Failed, Job};
 #[cfg(target_os = "linux")]
@@ -59,24 +79,32 @@ const SIGKILL: c_int = 9;
 /// `ESRCH`, on Linux and macOS: no process has the identity.
 const ESRCH: i32 = 3;
 
-/// `EIO`, on Linux and macOS, for a spawn whose job gave no result.
+/// The error of a spawn whose job gave no result: `EIO` on Linux and macOS, and `ERROR_IO_DEVICE`
+/// on Windows.
+#[cfg(unix)]
 const EIO: i32 = 5;
+#[cfg(target_os = "windows")]
+const EIO: i32 = 1117;
 
 /// `EINVAL`, on Linux and macOS, for a spawn with [`Tree::Made`] whose child leads no group.
+#[cfg(unix)]
 const EINVAL: i32 = 22;
 
 /// The first wait after a poll of the exit that found no status, in microseconds: on macOS 27.2.1,
 /// the status came 1 ms after the exit event on average and 12 ms after it at most.
+#[cfg(unix)]
 const DELAY_US_FIRST: u64 = 100;
 
 /// The longest wait after a poll of the exit that found no status, in microseconds. The driver
 /// then polls once in each such wait until the status comes, the kernel gives `ECHILD`, a cancel,
 /// or teardown: at most one poll each 10 ms for each waiting child, and the child slots bound the
 /// children (`Config::children`). On Linux, only a child whose status a tracer holds waits so.
+#[cfg(unix)]
 const DELAY_US_MAX: u64 = 10_000;
 
 /// The wait after the poll of the exit that found no status for the `misses`-th time, in
 /// microseconds: [`DELAY_US_FIRST`], which doubles at each miss up to [`DELAY_US_MAX`].
+#[cfg(unix)]
 fn delay_us(misses: u32) -> u64 {
     // Seven doublings pass the longest wait, and a larger shift would lose bits.
     let doublings = misses.saturating_sub(1).min(7);
@@ -94,6 +122,22 @@ type Process = OwnedFd;
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct Process(c_int);
+
+/// The handle of a child that the driver holds unreaped on Windows: its process handle, through
+/// which it waits, kills, and takes the exit code, and the Job Object of its tree.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+struct Process {
+    handle: OwnedHandle,
+    job: Option<OwnedHandle>,
+}
+
+/// The number that names the child of `process` in an entry: its process handle. A handle of a
+/// process is below 2^26, so the number holds it.
+#[cfg(target_os = "windows")]
+fn number(process: &Process) -> c_int {
+    super::file::windows::number(process.handle.as_raw_handle()).unwrap_or(-1)
+}
 
 /// The number that names the child of `process` in a system call: its process descriptor.
 #[cfg(target_os = "linux")]
@@ -122,19 +166,25 @@ pub enum End {
     Kill,
 }
 
-/// The process tree of a child: the process group that it leads, with the group ID equal to its
-/// process ID. [`Driver::signal_tree`] and [`Driver::kill_tree`] signal each process of the group,
-/// and [`End::Kill`] kills each one. A descendant that leaves the group is outside the tree.
+/// The process tree of a child. On Linux and macOS, the process group that it leads, with the group
+/// ID equal to its process ID: `Driver::signal_tree` and [`Driver::kill_tree`] signal each
+/// process of the group. On Windows, a Job Object that the child joins before it runs:
+/// [`Driver::kill_tree`] ends the job. [`End::Kill`] kills each process of the tree. A descendant
+/// that leaves the group or the job is outside the tree.
 ///
-/// The driver signals the group only while it holds the child unreaped, so the group ID cannot
-/// name another group.
+/// The driver signals the group, or ends the job, only while it holds the child unreaped, so the
+/// group ID cannot name another group.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Tree {
     /// No tree: the driver signals the child alone.
     #[default]
     Alone,
-    /// The spawn makes the child lead a new process group (`setpgid(0, 0)`). An adoption refuses
-    /// it with [`Reason::Unsupported`]: a child that runs already cannot get a new group.
+    /// The spawn makes the child lead a new process group (`setpgid(0, 0)`), or on Windows join a
+    /// new Job Object when the system creates it (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), so its first
+    /// grandchild is in the tree too. A spawn whose child cannot join the job fails with the error
+    /// of the system, and no child runs. An adoption refuses this tree with
+    /// [`Reason::Unsupported`]: a child that runs already cannot get a new group or join the job
+    /// before its first instruction.
     New,
     /// The caller made the group: its own hook made the child lead a group, with `setsid` or
     /// `setpgid`, for example in [`CommandExt::pre_exec`](std::os::unix::process::CommandExt::pre_exec).
@@ -142,6 +192,7 @@ pub enum Tree {
     /// refuses a child that does not with [`Reason::NoGroup`], and a spawn kills and reaps such a
     /// child and gives `EINVAL` (`InvalidInput`). Adopt the child after its hook ran, for example
     /// after its exec.
+    #[cfg(unix)]
     Made,
 }
 
@@ -229,9 +280,10 @@ struct ChildId {
 /// pipe ends that you take.
 ///
 /// A spawn of `echo`, a receive of its output, and the wait for its exit, with `run` as in
-/// [`Operation`]:
+/// [`Operation`]. On Windows, `echo` is a command of `cmd.exe`, not a program:
 ///
-/// ```
+#[cfg_attr(unix, doc = "```")]
+#[cfg_attr(not(unix), doc = "```ignore")]
 /// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
 /// #     use std::future::Future as _;
 /// #     let mut future = std::pin::pin!(future);
@@ -361,7 +413,14 @@ impl Future for Wait<'_> {
     }
 }
 
+/// The exit status that `info`, the exit code of the child, gives.
+#[cfg(target_os = "windows")]
+fn status(info: &SigInfo) -> ExitStatus {
+    ExitStatus::from_raw(info.status)
+}
+
 /// The exit status that `info`, the result of a `waitid`, gives.
+#[cfg(unix)]
 fn status(info: &SigInfo) -> ExitStatus {
     // The form of `wait(2)`: an exit code in bits 8 to 15, or a signal in bits 0 to 6, and bit 7
     // for a core dump.
@@ -379,9 +438,39 @@ fn status(info: &SigInfo) -> ExitStatus {
 pub(crate) struct Spawned {
     process: Process,
     pid: u32,
-    stdin: Option<OwnedFd>,
-    stdout: Option<OwnedFd>,
-    stderr: Option<OwnedFd>,
+    stdin: Option<PipeEnd>,
+    stdout: Option<PipeEnd>,
+    stderr: Option<PipeEnd>,
+}
+
+/// What the driver takes of `child`, which runs unreaped: the handle `process`, and the parent ends
+/// of its piped standard streams.
+#[cfg(unix)]
+fn spawned(mut child: std::process::Child, process: Process) -> Spawned {
+    Spawned {
+        process,
+        pid: child.id(),
+        stdin: child.stdin.take().map(PipeEnd::from),
+        stdout: child.stdout.take().map(PipeEnd::from),
+        stderr: child.stderr.take().map(PipeEnd::from),
+    }
+}
+
+/// What the driver takes of `child`, which runs unreaped: its process handle, with `job`, the Job
+/// Object of its tree, and the parent ends of its piped standard streams.
+#[cfg(target_os = "windows")]
+fn spawned(mut child: std::process::Child, job: Option<OwnedHandle>) -> Spawned {
+    let (pid, stdin, stdout, stderr) = (child.id(), child.stdin.take(), child.stdout.take(), child.stderr.take());
+    Spawned {
+        process: Process {
+            handle: child.into(),
+            job,
+        },
+        pid,
+        stdin: stdin.map(PipeEnd::from),
+        stdout: stdout.map(PipeEnd::from),
+        stderr: stderr.map(PipeEnd::from),
+    }
 }
 
 /// The job of a spawn on the blocking service. A refusal gives it back, with its command.
@@ -393,6 +482,7 @@ struct SpawnJob {
 impl Job for SpawnJob {
     type Output = io::Result<Spawned>;
 
+    #[cfg(unix)]
     fn run(mut self) -> io::Result<Spawned> {
         if self.tree == Tree::New {
             self.command.process_group(0);
@@ -405,13 +495,7 @@ impl Job for SpawnJob {
             unsafe_call::open(child.id())
         };
         match opened {
-            Ok(process) => Ok(Spawned {
-                process,
-                pid: child.id(),
-                stdin: child.stdin.take().map(OwnedFd::from),
-                stdout: child.stdout.take().map(OwnedFd::from),
-                stderr: child.stderr.take().map(OwnedFd::from),
-            }),
+            Ok(process) => Ok(spawned(child, process)),
             // No child runs without a descriptor or outside the tree that the caller asked for:
             // this thread kills it and reaps it. The process ID still names the child, because
             // nothing has reaped it.
@@ -422,14 +506,38 @@ impl Job for SpawnJob {
             }
         }
     }
+
+    #[cfg(target_os = "windows")]
+    fn run(mut self) -> io::Result<Spawned> {
+        use std::os::windows::process::{CommandExt as _, ProcThreadAttributeList};
+        // A wait of a pipe end on the port needs a handle open for overlapped I/O.
+        self.command.async_pipes(true);
+        let job = (self.tree == Tree::New).then(unsafe_call::job).transpose()?;
+        let child = match &job {
+            Some(job) => {
+                let job = job.as_raw_handle();
+                let attributes = ProcThreadAttributeList::build()
+                    .attribute(sys::JOB_LIST, &job)
+                    .finish()?;
+                self.command.spawn_with_attributes(&attributes)?
+            }
+            None => self.command.spawn()?,
+        };
+        Ok(spawned(child, job))
+    }
 }
 
 /// Checks the tree `tree` of the child `pid`, which the caller holds unreaped: a child of
 /// [`Tree::Made`] leads its process group. An adoption cannot give a running child a new group.
+#[cfg_attr(
+    target_os = "windows",
+    expect(unused_variables, reason = "only Unix has a tree that the caller made")
+)]
 fn grouped(tree: Tree, pid: u32) -> Result<(), Reason> {
     match tree {
         Tree::Alone => Ok(()),
         Tree::New => Err(Reason::Unsupported),
+        #[cfg(unix)]
         Tree::Made => unsafe_call::leads_group(pid).ok_or(Reason::NoGroup),
     }
 }
@@ -533,12 +641,17 @@ fn send(unreaped: &Mutex<Unreaped>, generation: u32, signal: c_int, tree: bool) 
     // lock that this call holds. On io_uring, the kernel reaps for `IORING_OP_WAITID` in an entry
     // of the home to the ring, and only a child that no movable type owns waits so: only the home
     // signals it, with no entry to the ring at the same time. So no reap of the driver comes
-    // between this look and the signal.
+    // between this look and the signal. On Windows, the handles name the process and its job until
+    // the driver closes them at the reap.
+    #[cfg(unix)]
     if (tree || cfg!(target_os = "macos")) && !unsafe_call::held(process) {
         return Err(SignalChildError::Reaped);
     }
     if tree {
-        unsafe_call::kill_group(unreaped.pid, signal)
+        cfg_select! {
+            unix => unsafe_call::kill_group(unreaped.pid, signal),
+            _ => unsafe_call::kill_job(process),
+        }
     } else {
         unsafe_call::send_signal(process, signal)
     }
@@ -791,6 +904,7 @@ fn refusal(errno: i32) -> SignalChildError {
 }
 
 /// The system calls of children. Each one names no memory, or only the structure that it gets.
+#[cfg(unix)]
 #[expect(unsafe_code, reason = "each call names no memory or only the structure that it gets")]
 mod unsafe_call {
     use core::ffi::c_int;
@@ -958,15 +1072,15 @@ fn exit_entry(ring: bool, child: c_int, held: &mut Held) -> Sqe {
 }
 
 /// The entry of the exit operation of the child of the number `child`: a poll of its exit. No
-/// ring runs on macOS.
-#[cfg(target_os = "macos")]
+/// ring of Linux runs on macOS and Windows.
+#[cfg(not(target_os = "linux"))]
 fn exit_entry(_ring: bool, child: c_int, _held: &mut Held) -> Sqe {
     exit_poll(child)
 }
 
 /// A poll of the exit of the child of the number `child`: on Linux, its process descriptor
-/// becomes readable.
-#[cfg(target_os = "linux")]
+/// becomes readable, and on Windows, its process handle is signaled.
+#[cfg(not(target_os = "macos"))]
 fn exit_poll(child: c_int) -> Sqe {
     Sqe::poll_readable(child)
 }
@@ -984,8 +1098,8 @@ fn exit_poll(child: c_int) -> Sqe {
 /// The poll of the exit of the child of `slot`, whose handle is `process`, after a poll that found
 /// no status, at its due time. On Linux, the process descriptor stays readable after the exit, also
 /// while a tracer holds the status, so the driver waits for the due time with the timer of the
-/// children first.
-#[cfg(target_os = "linux")]
+/// children first. On Windows, a signaled process has its exit code, so no poll comes again.
+#[cfg(not(target_os = "macos"))]
 fn again_poll(_slot: &Slot, process: &Process) -> Sqe {
     exit_poll(number(process))
 }
@@ -1003,7 +1117,7 @@ fn again_poll(slot: &Slot, process: &Process) -> Sqe {
     }
 }
 
-#[cfg(feature = "movable")]
+#[cfg(all(feature = "movable", unix))]
 impl Driver {
     /// Takes `child` for a movable child, with `options`, as [`Driver::adopt_child`] does, with no
     /// resource slot for its pipe ends.
@@ -1043,20 +1157,18 @@ fn adopted(mut child: std::process::Child, tree: Tree) -> Result<Spawned, (Reaso
     // The standard library keeps the status that its own wait took. Such a child is reaped, and
     // its process ID can name another process now, so the driver opens no handle for it. A child
     // that is not reaped keeps its process ID, so the handle names it.
-    let opened = match child.try_wait() {
-        Ok(None) => {
-            grouped(tree, child.id()).and_then(|()| unsafe_call::open(child.id()).map_err(|_| Reason::Unsupported))
-        }
+    // On Windows, the handle of the child names it until its close.
+    let checked = match child.try_wait() {
+        Ok(None) => grouped(tree, child.id()),
         Ok(Some(_)) | Err(_) => Err(Reason::Exited),
     };
-    match opened {
-        Ok(process) => Ok(Spawned {
-            process,
-            pid: child.id(),
-            stdin: child.stdin.take().map(OwnedFd::from),
-            stdout: child.stdout.take().map(OwnedFd::from),
-            stderr: child.stderr.take().map(OwnedFd::from),
-        }),
+    #[cfg(unix)]
+    let checked = checked.and_then(|()| unsafe_call::open(child.id()).map_err(|_| Reason::Unsupported));
+    match checked {
+        #[cfg(unix)]
+        Ok(process) => Ok(spawned(child, process)),
+        #[cfg(target_os = "windows")]
+        Ok(()) => Ok(spawned(child, None)),
         Err(reason) => Err((reason, child)),
     }
 }
@@ -1099,6 +1211,7 @@ impl Streams for std::process::Child {
 }
 
 /// A process descriptor has no standard streams for the driver.
+#[cfg(target_os = "linux")]
 impl Streams for OwnedFd {
     fn streams(&self) -> u32 {
         0
@@ -1111,7 +1224,7 @@ impl Owner {
     const fn streams(self, streams: u32) -> u32 {
         match self {
             Self::Driver => streams,
-            #[cfg(feature = "movable")]
+            #[cfg(all(feature = "movable", unix))]
             Self::Movable => 0,
         }
     }
@@ -1124,14 +1237,14 @@ pub(crate) struct Registration {
     id: ChildId,
     pid: u32,
     exit: Exit,
-    pipes: [Option<OwnedFd>; 3],
+    pipes: [Option<PipeEnd>; 3],
 }
 
 /// The child that the end of a spawn gives: a child of the driver, or a movable child.
 #[derive(Debug)]
 pub(crate) enum Registered {
     Driver(Child),
-    #[cfg(feature = "movable")]
+    #[cfg(all(feature = "movable", unix))]
     Movable(MovableChild),
 }
 
@@ -1139,20 +1252,20 @@ pub(crate) enum Registered {
 /// through which a signal reaches it from any thread, and the parent ends of its piped standard
 /// streams, which no driver owns. Each pipe end has `O_NONBLOCK` as each worker of the backend
 /// needs it.
-#[cfg(feature = "movable")]
+#[cfg(all(feature = "movable", unix))]
 #[derive(Debug)]
 pub(crate) struct MovableChild {
     pub(crate) pid: u32,
     pub(crate) exit: Exit,
     pub(crate) signals: Signals,
-    pub(crate) stdin: Option<OwnedFd>,
-    pub(crate) stdout: Option<OwnedFd>,
-    pub(crate) stderr: Option<OwnedFd>,
+    pub(crate) stdin: Option<PipeEnd>,
+    pub(crate) stdout: Option<PipeEnd>,
+    pub(crate) stderr: Option<PipeEnd>,
 }
 
 /// The lock of the slot of a movable child at its home, through which a signal reaches the child
 /// from any thread ([`Unreaped`]).
-#[cfg(feature = "movable")]
+#[cfg(all(feature = "movable", unix))]
 #[derive(Debug)]
 pub(crate) struct Signals {
     locks: Locks,
@@ -1160,7 +1273,7 @@ pub(crate) struct Signals {
     generation: u32,
 }
 
-#[cfg(feature = "movable")]
+#[cfg(all(feature = "movable", unix))]
 impl Signals {
     /// Sends `signal` to the child, or to each process of its tree when `tree` holds, as
     /// [`Driver::signal_child`] and [`Driver::signal_tree`] do.
@@ -1183,14 +1296,14 @@ impl Signals {
 pub(crate) fn spawned_child(result: i32, held: &mut Held) -> Option<io::Result<Child>> {
     Some(match registered(result, held) {
         Ok(Registered::Driver(child)) => Ok(child),
-        #[cfg(feature = "movable")]
+        #[cfg(all(feature = "movable", unix))]
         Ok(Registered::Movable(_)) => Err(io::Error::from_raw_os_error(EIO)),
         Err(error) => Err(error),
     })
 }
 
 /// The output of the spawn of a movable child: its parts, or the error of the spawn.
-#[cfg(feature = "movable")]
+#[cfg(all(feature = "movable", unix))]
 pub(crate) fn spawned_movable(result: i32, held: &mut Held) -> Option<io::Result<MovableChild>> {
     Some(registered(result, held).and_then(|registered| match registered {
         Registered::Movable(child) => Ok(child),
@@ -1310,14 +1423,15 @@ impl Driver {
 
     /// Takes `child`, which the caller started, for example suspended or with its own launcher,
     /// with `options`. The driver takes its piped standard streams as pipe ends, and clears
-    /// `O_NONBLOCK` of each one. Its tree is [`Tree::Alone`], or [`Tree::Made`] when the hook of
-    /// the caller made the child lead a group.
+    /// `O_NONBLOCK` of each one. On Windows, a pipe end with no overlapped I/O closes, as
+    /// [`Driver::adopt_reader`] refuses it. Its tree is [`Tree::Alone`], or on Linux and macOS
+    /// `Tree::Made` when the hook of the caller made the child lead a group.
     ///
     /// # Errors
     ///
     /// A refusal, with `child`, that gives [`Reason::Children`] when each child slot is in use,
     /// [`Reason::Exited`] when the child ended and its status is in `child` (call its `wait`),
-    /// [`Reason::NoGroup`] for [`Tree::Made`] and a child that does not lead its group,
+    /// `Reason::NoGroup` for `Tree::Made` and a child that does not lead its group,
     /// [`Reason::Resources`] when the driver has no resource slot for a pipe end,
     /// [`Reason::Unsupported`] for [`Tree::New`] or when the kernel gives no process descriptor,
     /// or [`Reason::Operations`] or [`Reason::Queue`] when the driver has no room for the operation.
@@ -1405,16 +1519,20 @@ impl Driver {
     ///
     /// [`SignalChildError::Reaped`] after the reap, also after a reap by another waiter of the
     /// process, and [`SignalChildError::System`] when the system refuses the signal.
+    #[cfg(unix)]
     pub fn signal_child(&mut self, child: &Child, signal: Signal) -> Result<(), SignalChildError> {
         self.children.signal(child.id, signal.as_raw(), false)
     }
 
-    /// Kills `child` (`SIGKILL`), as [`Driver::signal_child`] signals it. The wait then gives the
-    /// status.
+    /// Kills `child`, so that a reused process ID is never the target: with `SIGKILL`, as
+    /// `Driver::signal_child` signals it, and on Windows through its process handle
+    /// (`TerminateProcess`), whose exit code is then 1. A child that ended and that the driver has
+    /// not reaped takes the kill with no change. The wait then gives the status.
     ///
     /// # Errors
     ///
-    /// As for [`Driver::signal_child`].
+    /// [`SignalChildError::Reaped`] after the reap, and [`SignalChildError::System`] when the
+    /// system refuses the kill.
     pub fn kill_child(&mut self, child: &Child) -> Result<(), SignalChildError> {
         self.children.signal(child.id, SIGKILL, false)
     }
@@ -1427,15 +1545,19 @@ impl Driver {
     ///
     /// [`SignalChildError::NoTree`] for a child with no tree, [`SignalChildError::Reaped`] after
     /// the reap of the child, and [`SignalChildError::System`] when the system refuses the signal.
+    #[cfg(unix)]
     pub fn signal_tree(&mut self, child: &Child, signal: Signal) -> Result<(), SignalChildError> {
         self.children.signal(child.id, signal.as_raw(), true)
     }
 
-    /// Kills (`SIGKILL`) each process of the tree of `child`, as [`Driver::signal_tree`] does.
+    /// Kills each process of the tree of `child` ([`Tree`]): with `SIGKILL` to its process group,
+    /// as `Driver::signal_tree` signals it, and on Windows through its Job Object
+    /// (`TerminateJobObject`). The driver kills the tree only while it holds the child unreaped.
     ///
     /// # Errors
     ///
-    /// As for [`Driver::signal_tree`].
+    /// [`SignalChildError::NoTree`] for a child with no tree, [`SignalChildError::Reaped`] after
+    /// the reap of the child, and [`SignalChildError::System`] when the system refuses the kill.
     pub fn kill_tree(&mut self, child: &Child) -> Result<(), SignalChildError> {
         self.children.signal(child.id, SIGKILL, true)
     }
@@ -1531,10 +1653,11 @@ impl Driver {
             pipes: [stdin, stdout, stderr],
         } = registration;
         let mut used = 0;
-        let mut pipe = |fd: Option<OwnedFd>| {
-            // A pipe end that a caller made nonblocking ends each read and write at once.
-            let fd = fd.filter(super::pipe::blocks)?;
-            let resource = self.resources.adopt_reserved(fd, Medium::Pipe)?;
+        let mut pipe = |end: Option<PipeEnd>| {
+            // A pipe end that a caller made nonblocking ends each read and write at once, and a
+            // handle with no overlapped I/O blocks the thread of the driver.
+            let end = end.filter(super::pipe::waits)?;
+            let resource = self.resources.adopt_reserved(end)?;
             used += 1;
             Some(resource)
         };
@@ -1561,7 +1684,7 @@ impl Driver {
     /// The parts of the movable child of `registration`: each pipe end gets `O_NONBLOCK` as each
     /// worker of the backend needs it, and the lock of its slot lets a signal reach it from any
     /// thread.
-    #[cfg(feature = "movable")]
+    #[cfg(all(feature = "movable", unix))]
     fn movable_child(&self, registration: Registration) -> MovableChild {
         let Registration {
             id,
@@ -1571,7 +1694,7 @@ impl Driver {
         } = registration;
         let nonblocking = self.polls_pipes();
         // A pipe end whose flag does not change closes: no worker can wait on it.
-        let flagged = |fd: Option<OwnedFd>| {
+        let flagged = |fd: Option<PipeEnd>| {
             fd.filter(|fd| super::pipe::set_nonblocking(std::os::fd::AsFd::as_fd(fd), nonblocking))
         };
         MovableChild {
@@ -1591,14 +1714,12 @@ impl Driver {
     /// The child of `registration` for the owner that its slot names: a child of the driver, or a
     /// movable child. The pipe ends of the child took `reserved` resource slots.
     fn registered(&mut self, registration: Registration, reserved: u32) -> Registered {
-        match self.children.owner(registration.id.index) {
-            Owner::Driver => Registered::Driver(self.driver_child(registration, reserved)),
-            #[cfg(feature = "movable")]
-            Owner::Movable => {
-                self.resources.unreserve(reserved);
-                Registered::Movable(self.movable_child(registration))
-            }
+        #[cfg(all(feature = "movable", unix))]
+        if self.children.owner(registration.id.index) == Owner::Movable {
+            self.resources.unreserve(reserved);
+            return Registered::Movable(self.movable_child(registration));
         }
+        Registered::Driver(self.driver_child(registration, reserved))
     }
 
     /// Applies the end of the job of the spawn `id` for the child slot `index`.
@@ -1673,7 +1794,7 @@ impl Driver {
         #[cfg(target_os = "linux")]
         let (now, mut earliest) = (self.children.clock.now(), None::<Instant>);
         #[cfg_attr(
-            target_os = "macos",
+            not(target_os = "linux"),
             expect(unused_mut, reason = "only Linux passes over an entry, which waits for its due time")
         )]
         let mut index = 0;
@@ -1746,7 +1867,11 @@ impl Driver {
     }
 }
 
-// Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).
+// Two attributes each, so that Clippy sees the test modules (`allow-unwrap-in-tests`).
 #[cfg(test)]
-#[cfg(not(loom))]
+#[cfg(all(not(loom), unix))]
 pub(super) mod tests;
+#[cfg(test)]
+#[cfg(all(not(loom), target_os = "windows"))]
+#[path = "process/windows_tests.rs"]
+mod windows_tests;

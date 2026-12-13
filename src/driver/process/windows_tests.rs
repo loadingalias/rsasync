@@ -1,0 +1,485 @@
+//! The children, pipe ends, and console control events of Windows. Each test runs in a process of
+//! its own (nextest), and its children are the test binary again, which runs the role that the test
+//! names: libtest writes its header on the output of a child, and nothing on its error stream.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::assert_matches;
+use core::cell::RefCell;
+use core::num::{NonZeroU32, NonZeroU64};
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll, Waker};
+use core::time::Duration;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::os::windows::process::CommandExt as _;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use super::super::iocp::sys::{Handle, WaitForSingleObject};
+use super::super::tests::{Bound, drive, numbered};
+use super::super::{Call, Config, Driver, Escalation, PipeReader, Reason, Route, Signal};
+use super::{Child, ChildOptions, End, Tree};
+use crate::blocking::{self, Service};
+use crate::buffer::{Backing, Buffer as _, Lease};
+use crate::capacity::Budget;
+
+/// The variable that names the role of a child.
+const ROLE: &str = "RSASYNC_CHILD_ROLE";
+/// `CREATE_NEW_PROCESS_GROUP` (`winbase.h`): the child leads a process group of the console.
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+/// `CTRL_BREAK_EVENT` (`wincon.h`).
+const CTRL_BREAK_EVENT: u32 = 1;
+/// `STATUS_CONTROL_C_EXIT`: the exit code that the default console handler gives.
+const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+/// `SYNCHRONIZE`, `PROCESS_TERMINATE`, `TH32CS_SNAPTHREAD`, and `WAIT_OBJECT_0`.
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const PROCESS_TERMINATE: u32 = 0x1;
+const TH32CS_SNAPTHREAD: u32 = 4;
+const WAIT_OBJECT_0: u32 = 0;
+
+/// `THREADENTRY32` (`tlhelp32.h`).
+#[repr(C)]
+#[derive(Default)]
+struct ThreadEntry {
+    size: u32,
+    usage: u32,
+    thread: u32,
+    owner: u32,
+    base_priority: i32,
+    delta_priority: i32,
+    flags: u32,
+}
+
+#[expect(unsafe_code, reason = "kernel32.dll gives these functions")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> Handle;
+    fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
+    fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, process: u32) -> Handle;
+    fn TerminateProcess(process: Handle, code: u32) -> i32;
+    fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+    fn AllocConsole() -> i32;
+}
+
+/// Runs the role of this process when it is a child of a test, and then ends the process.
+fn run_role() {
+    let Ok(role) = std::env::var(ROLE) else {
+        return;
+    };
+    match role.as_str() {
+        // Ends with 3 after its input ends.
+        "exit" => {
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).expect("the child reads its input");
+            std::process::exit(3);
+        }
+        "sleep" => std::thread::sleep(Duration::from_secs(600)),
+        // Copies its input to its output and its error stream.
+        "copy" => {
+            let mut input = std::io::stdin().lock();
+            let mut buffer = [0; 1 << 16];
+            loop {
+                let read = input.read(&mut buffer).expect("the child reads its input");
+                if read == 0 {
+                    std::process::exit(0);
+                }
+                std::io::stdout()
+                    .write_all(&buffer[..read])
+                    .expect("the output takes the bytes");
+                std::io::stderr()
+                    .write_all(&buffer[..read])
+                    .expect("the error stream takes the bytes");
+            }
+        }
+        // Starts a grandchild at once, gives its process ID, and waits. The grandchild writes no
+        // output: libtest would write into the pipe of the test, whose reader closes, and end it.
+        "tree" => {
+            let exe = std::env::current_exe().expect("the test binary");
+            let mut command = Command::new(exe);
+            command
+                .args(std::env::args_os().skip(1))
+                .env(ROLE, "sleep")
+                .stdout(Stdio::null());
+            let mut grandchild = command.spawn().expect("the child starts the grandchild");
+            std::println!("grandchild {}", grandchild.id());
+            drop(grandchild.wait());
+        }
+        // Reports each Ctrl-Break to its output, and from the second one on the default handler
+        // ends it.
+        "break" => {
+            let mut driver = Driver::new(Config::new()).expect("the child makes a driver");
+            let second = Escalation::At(NonZeroU32::new(2).expect("not 0"));
+            let mut stream = driver.signal(Signal::BREAK, second).expect("the child registers");
+            std::println!("ready");
+            drive(&mut driver, pin!(stream.recv())).expect("the driver runs");
+            std::println!("first");
+            std::thread::sleep(Duration::from_secs(600));
+        }
+        _ => {}
+    }
+    std::process::exit(1);
+}
+
+/// A command of the test binary that runs the test `name` with `role`.
+fn role(name: &str, role: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("the test binary"));
+    command
+        .args(["--exact", name, "--nocapture"])
+        .env(ROLE, role)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+/// The name of the test `case` of this module.
+fn name(case: &str) -> String {
+    alloc::format!("driver::process::windows_tests::{case}")
+}
+
+/// A driver with a blocking service of one thread, which runs already, for its spawns.
+fn with_service(config: Config) -> (Driver, Service) {
+    let budget = Budget::new(NonZeroU64::new(64 << 20).expect("not 0"));
+    let limits = blocking::Config::new().threads(1).started(1).jobs(4).stack(256 << 10);
+    let service = Service::new(&budget, limits).expect("the test budget holds the service");
+    let mut driver = Driver::new(config).expect("the test host makes a driver");
+    driver.use_blocking(service.submitter());
+    (driver, service)
+}
+
+/// Spawns `command` with `options`, and drives the driver until the spawn ends.
+fn spawn(driver: &mut Driver, command: Command, options: ChildOptions) -> Child {
+    let spawn = driver
+        .spawn(command, options)
+        .expect("the test driver admits the spawn");
+    drive(driver, spawn)
+        .expect("the driver runs")
+        .expect("the test host starts the command")
+}
+
+/// The threads of this process.
+#[expect(unsafe_code, reason = "the calls write only the entry that they get")]
+fn threads() -> usize {
+    // SAFETY: the call names no memory, and gives a new handle.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    assert!(snapshot.addr() != usize::MAX, "the snapshot of the threads");
+    // SAFETY: the call gave a new handle, which nothing else owns.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = ThreadEntry {
+        size: u32::try_from(size_of::<ThreadEntry>()).expect("a small structure"),
+        ..ThreadEntry::default()
+    };
+    let mut count = 0;
+    // SAFETY: the entry has its size, and the calls write only it.
+    let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+    while more {
+        count += usize::from(entry.owner == std::process::id());
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+    }
+    count
+}
+
+/// Whether the process `pid` ends within `ms` milliseconds. With `kill`, the test ends it first.
+#[expect(unsafe_code, reason = "the calls name no memory")]
+fn ends(pid: u32, ms: u32, kill: bool) -> bool {
+    // SAFETY: the call names no memory.
+    let process = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+    if process.is_null() {
+        return true;
+    }
+    // SAFETY: the call gave a new handle, which nothing else owns.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    // SAFETY: the handle is open.
+    unsafe {
+        if kill {
+            TerminateProcess(process.as_raw_handle(), 1);
+        }
+        WaitForSingleObject(process.as_raw_handle(), ms) == WAIT_OBJECT_0
+    }
+}
+
+/// Receives on `reader` until the end of the stream.
+async fn receive_all(driver: &RefCell<Driver>, reader: &mut PipeReader) -> Vec<u8> {
+    let mut received = Vec::new();
+    loop {
+        let receive = driver
+            .borrow_mut()
+            .recv(reader, Backing::from(Vec::with_capacity(1 << 16)))
+            .expect("the test driver has room");
+        let (count, buffer) = receive.await.expect("the driver runs");
+        if count.expect("the receive works") == 0 {
+            return received;
+        }
+        received.extend_from_slice(buffer.bytes());
+    }
+}
+
+/// The output of `future` when one poll gives it.
+fn poll_ready<F: Future + ?Sized>(future: Pin<&mut F>) -> Option<F::Output> {
+    match future.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+/// The wait completion packet of the port reports the exit code once, the report names that path,
+/// and no thread waits for the child. A second wait gives the same status at once.
+#[test]
+fn a_child_exit_status_is_reported_once_through_the_wait_packet_with_no_thread() {
+    run_role();
+    let (mut driver, _service) = with_service(Config::new());
+    let report = driver.report();
+    assert_eq!(
+        (report.route(Call::WaitChild), report.helper_threads()),
+        (Route::Port, 0)
+    );
+    let before = threads();
+    let mut command = role(
+        &name("a_child_exit_status_is_reported_once_through_the_wait_packet_with_no_thread"),
+        "exit",
+    );
+    command.stdin(Stdio::piped());
+    let mut child = spawn(&mut driver, command, ChildOptions::new());
+    assert!(poll_ready(pin!(child.wait())).is_none(), "the child runs");
+    // A loader thread of the process can end meanwhile, so the count can fall.
+    assert!(threads() <= before, "no thread waits for the child");
+
+    let stdin = child.stdin.take().expect("the command pipes its input");
+    let close = driver.close_writer(stdin).expect("the test driver has room");
+    drive(&mut driver, close).expect("the driver runs");
+    let status = drive(&mut driver, child.wait())
+        .expect("the driver runs")
+        .expect("the wait works");
+    assert_eq!(status.code(), Some(3));
+    assert_matches!(poll_ready(pin!(child.wait())), Some(Ok(Ok(again))) if again == status);
+    assert!(threads() <= before);
+}
+
+/// The child joins its Job Object before it runs, so a tree kill ends a grandchild that it starts
+/// at once. The test reads the grandchild before the home takes the child: a join after the start
+/// of the child comes too late for that grandchild.
+#[test]
+fn a_tree_kill_ends_a_grandchild_that_the_child_starts_at_once() {
+    run_role();
+    let (mut driver, _service) = with_service(Config::new());
+    let (reader, writer) = std::io::pipe().expect("the test host makes a pipe");
+    let mut command = role(
+        &name("a_tree_kill_ends_a_grandchild_that_the_child_starts_at_once"),
+        "tree",
+    );
+    command.stdout(writer);
+    let spawn = driver
+        .spawn(command, ChildOptions::new().tree(Tree::New))
+        .expect("the test driver admits the spawn");
+    let grandchild = BufReader::new(reader)
+        .lines()
+        .find_map(|line| line.ok()?.strip_prefix("grandchild ")?.parse::<u32>().ok())
+        .expect("the child gives its grandchild");
+    let mut child = drive(&mut driver, spawn)
+        .expect("the driver runs")
+        .expect("the child starts");
+    assert!(!ends(grandchild, 0, false), "the grandchild runs before the kill");
+
+    driver.kill_tree(&child).expect("the child runs");
+    let status = drive(&mut driver, child.wait()).expect("the driver runs");
+    assert_eq!(status.expect("the wait works").code(), Some(1));
+    assert!(ends(grandchild, 10_000, false), "the grandchild ends with the tree");
+}
+
+/// The input and both outputs are pipe ends of the port, so the caller writes the input while both
+/// outputs drain, and no full pipe stops the child.
+#[test]
+fn the_caller_writes_the_input_while_both_outputs_drain() {
+    run_role();
+    let (driver, _service) = with_service(Config::new());
+    let driver = RefCell::new(driver);
+    let mut command = role(&name("the_caller_writes_the_input_while_both_outputs_drain"), "copy");
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = spawn(&mut driver.borrow_mut(), command, ChildOptions::new());
+    let input = numbered(0, 1 << 20);
+    let mut stdin = child.stdin.take().expect("the command pipes its input");
+    let mut stdout = child.stdout.take().expect("the command pipes its output");
+    let mut stderr = child.stderr.take().expect("the command pipes its error");
+    let write = async {
+        let mut sent = 0;
+        while sent < input.len() {
+            let chunk = input.iter().skip(sent).take(1 << 16).copied().collect::<Vec<u8>>();
+            let send = driver.borrow_mut().send(&mut stdin, Lease::from(chunk)).expect("room");
+            sent += send.await.expect("the driver runs").0.expect("the send works");
+        }
+        let close = driver.borrow_mut().close_writer(stdin).expect("room");
+        close.await.expect("the driver runs");
+    };
+    let (mut write, mut out, mut err) = (
+        pin!(write),
+        pin!(receive_all(&driver, &mut stdout)),
+        pin!(receive_all(&driver, &mut stderr)),
+    );
+    let (mut wrote, mut output, mut error) = (false, None, None);
+    let bound = Bound::new();
+    while !wrote || output.is_none() || error.is_none() {
+        let more = driver.borrow_mut().turn().expect("a turn works").more();
+        wrote = wrote || poll_ready(write.as_mut()).is_some();
+        output = output.or_else(|| poll_ready(out.as_mut()));
+        error = error.or_else(|| poll_ready(err.as_mut()));
+        if !more && !(wrote && output.is_some() && error.is_some()) {
+            bound.wait(&mut driver.borrow_mut(), || "the write and the receives".into());
+        }
+    }
+    // libtest writes its header on the output first.
+    assert!(
+        output.is_some_and(|output| output.ends_with(&input)),
+        "the output ends with the input"
+    );
+    assert!(error.as_ref() == Some(&input), "the error stream is the input");
+    let status = drive(&mut driver.borrow_mut(), child.wait()).expect("the driver runs");
+    assert!(status.expect("the wait works").success());
+}
+
+/// A spawn that finds each child slot in use refuses and gives the command back.
+#[test]
+fn a_full_child_table_gives_the_command_back() {
+    run_role();
+    let (mut driver, _service) = with_service(Config::new().children(1));
+    let mut first = spawn(
+        &mut driver,
+        role(&name("a_full_child_table_gives_the_command_back"), "sleep"),
+        ChildOptions::new(),
+    );
+    let refused = driver
+        .spawn(Command::new("whoami"), ChildOptions::new())
+        .expect_err("each child slot is in use");
+    assert_eq!(refused.reason(), Reason::Children);
+    assert_eq!(refused.into_inner().get_program(), "whoami");
+    driver.kill_child(&first).expect("the child runs");
+    let status = drive(&mut driver, first.wait()).expect("the driver runs");
+    assert_eq!(status.expect("the wait works").code(), Some(1));
+}
+
+/// A close of a child with [`End::Kill`] kills it. Teardown ends the wait of a child with
+/// [`End::Keep`] that runs: no packet of the wait comes after its cancel, so teardown returns, the
+/// child runs on, and the report counts it.
+#[test]
+fn a_close_kills_a_kill_child_and_teardown_counts_a_keep_child_that_runs_on() {
+    run_role();
+    let (mut driver, _service) = with_service(Config::new());
+    let sleeper = || {
+        role(
+            &name("a_close_kills_a_kill_child_and_teardown_counts_a_keep_child_that_runs_on"),
+            "sleep",
+        )
+    };
+    let killed = spawn(&mut driver, sleeper(), ChildOptions::new().end(End::Kill));
+    let kept = spawn(&mut driver, sleeper(), ChildOptions::new());
+    let (killed_pid, kept_pid) = (killed.id(), kept.id());
+    driver.close_child(killed).expect("the driver made the child");
+    assert!(ends(killed_pid, 10_000, false), "the close kills the child");
+    drop(kept);
+    assert_eq!(driver.teardown().expect("the teardown works").kept(), 1);
+    // The driver no longer owns it, so the test ends it.
+    assert!(!ends(kept_pid, 0, false), "the child runs on");
+    assert!(ends(kept_pid, 10_000, true));
+}
+
+/// While 64 children each have a receive that waits on their error stream, no thread waits: each
+/// receive is an overlapped read on the port. Each one ends at the end of its stream.
+#[test]
+fn waiting_receives_of_64_children_add_no_thread() {
+    run_role();
+    let (mut driver, _service) = with_service(Config::new());
+    let before = threads();
+    let children = (0..64)
+        .map(|_| {
+            let mut command = role(&name("waiting_receives_of_64_children_add_no_thread"), "exit");
+            command.stdin(Stdio::piped()).stderr(Stdio::piped());
+            spawn(&mut driver, command, ChildOptions::new())
+        })
+        .collect::<Vec<_>>();
+    let mut ends = Vec::new();
+    let mut receives = Vec::new();
+    for mut child in children {
+        ends.push(child.stdin.take().expect("the command pipes its input"));
+        receives.push(child.stderr.take().expect("the command pipes its error"));
+    }
+    let mut waiting = receives
+        .iter_mut()
+        .map(|reader| {
+            let receive = driver.recv(reader, Backing::from(Vec::with_capacity(64)));
+            Box::pin(receive.expect("the test driver has room"))
+        })
+        .collect::<Vec<_>>();
+    let _turn = driver.turn().expect("a turn works");
+    assert!(waiting.iter_mut().all(|receive| poll_ready(receive.as_mut()).is_none()));
+    assert!(threads() <= before, "no thread waits for a receive");
+
+    for stdin in ends {
+        let close = driver.close_writer(stdin).expect("the test driver has room");
+        drive(&mut driver, close).expect("the driver runs");
+    }
+    for receive in waiting {
+        let (count, _buffer) = drive(&mut driver, receive).expect("the driver runs");
+        assert_eq!(count.expect("the receive works"), 0, "the end of the stream");
+    }
+}
+
+/// A read end with no overlapped I/O, from `CreatePipe`, would block the thread of the driver, so
+/// its adoption refuses and gives it back. So does a write end adopted as a read end.
+#[test]
+fn an_adoption_refuses_a_read_end_with_no_overlapped_io_and_a_wrong_direction() {
+    let mut driver = Driver::new(Config::new()).expect("the test host makes a driver");
+    let (reader, writer) = std::io::pipe().expect("the test host makes a pipe");
+    let refused = driver
+        .adopt_reader(OwnedHandle::from(reader))
+        .expect_err("a handle with no overlapped I/O");
+    assert_eq!(refused.reason(), Reason::Unsupported);
+    let refused = driver.adopt_reader(OwnedHandle::from(writer)).expect_err("a write end");
+    assert_eq!(refused.reason(), Reason::Direction);
+    let _handle: OwnedHandle = refused.into_inner();
+}
+
+/// A Ctrl-Break that the test sends to the process group of a child reaches the stream of the
+/// child. With an escalation from the second delivery, the handler declines the second, and the
+/// default handler of the system ends the child.
+#[test]
+#[expect(unsafe_code, reason = "the calls name no memory")]
+fn a_break_reaches_the_stream_of_a_child_and_the_second_ends_it_by_escalation() {
+    run_role();
+    // A child shares the console of the test; with no console, the test makes one.
+    // SAFETY: the call names no memory, and fails when the process has a console.
+    unsafe { AllocConsole() };
+    let mut command = role(
+        &name("a_break_reaches_the_stream_of_a_child_and_the_second_ends_it_by_escalation"),
+        "break",
+    );
+    command.stdout(Stdio::piped()).creation_flags(CREATE_NEW_PROCESS_GROUP);
+    let mut child = command.spawn().expect("the test host starts the child");
+    let mut lines = BufReader::new(child.stdout.take().expect("the output")).lines();
+    let mut until = |wanted: &str| lines.any(|line| line.is_ok_and(|line| line == wanted));
+    let send = || {
+        // SAFETY: the call names no memory.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
+        assert!(sent != 0, "the event goes: {}", std::io::Error::last_os_error());
+    };
+    assert!(until("ready"), "the child registers");
+    send();
+    assert!(until("first"), "the first event reaches the stream");
+    send();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the test waits") {
+            break status;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the second event ends the child"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(STATUS_CONTROL_C_EXIT.cast_signed()));
+}

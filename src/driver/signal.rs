@@ -27,13 +27,23 @@
 //! and then reads the signal again. Each of the four accesses is `SeqCst`, so the close sees the
 //! handler, or the handler sees the close. Thus no handler writes a descriptor after its stream
 //! closed, and the stream keeps the descriptor open until then.
+//!
+//! # Windows
+//!
+//! A signal is a console control event, and one console control handler takes each event of the
+//! process (`SetConsoleCtrlHandler`). The system runs it on a new thread, so it has no limit of a
+//! signal handler. It reports only an event that a stream registered, and posts a wake to the port
+//! of the home of each stream of the event, in place of the write of a descriptor. It declines each
+//! other event, and so the next handler of the process takes it, at last the default handler, which
+//! ends the process. The first stream installs the handler, and the last stream that closes removes
+//! it.
 
 use core::ffi::c_int;
 use core::fmt;
 use core::future::Future;
 use core::num::NonZeroU32;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use std::sync::{Mutex, PoisonError};
 
@@ -41,11 +51,14 @@ use super::{Ended, Shared};
 use crate::sync::{Arc, atomic::AtomicBool, hint, try_arc};
 use crate::wait::Waiter;
 
-/// The signals 1 to 64 of Linux, or 1 to 31 of macOS, and an unused 0.
+/// The signals 1 to 64 of Linux, or 1 to 31 of macOS, and an unused 0, or the console control
+/// events 0 to 6 of Windows.
 #[cfg(target_os = "linux")]
 const SIGNALS: usize = 65;
 #[cfg(target_os = "macos")]
 const SIGNALS: usize = 32;
+#[cfg(target_os = "windows")]
+const SIGNALS: usize = 7;
 /// The streams of the process, of all signals and drivers.
 pub(super) const STREAMS: usize = 64;
 
@@ -62,12 +75,16 @@ const _: () = assert!(
     "the handler needs lock-free 64-bit atomics"
 );
 
+/// The signal of a free slot: no signal or event has this number.
+const FREE: c_int = -1;
+
 /// The wake descriptor of the home of one stream.
 struct Slot {
-    /// The signal of the stream, or 0 for a free slot.
+    /// The signal of the stream, or [`FREE`].
     signal: AtomicI32,
-    /// The descriptor that a wake of another thread writes at the home (`Shared::wake_fd`).
-    wake: AtomicI32,
+    /// What a handler wakes at the home (`Shared::wake_raw`): the descriptor that a wake of
+    /// another thread writes, or on Windows the handle of the port.
+    wake: AtomicUsize,
     /// The handlers that are in the slot now.
     active: AtomicU32,
 }
@@ -75,8 +92,8 @@ struct Slot {
 impl Slot {
     const fn new() -> Self {
         Self {
-            signal: AtomicI32::new(0),
-            wake: AtomicI32::new(-1),
+            signal: AtomicI32::new(FREE),
+            wake: AtomicUsize::new(0),
             active: AtomicU32::new(0),
         }
     }
@@ -114,32 +131,60 @@ impl Registry {
     }
 }
 
-/// A signal of the system, by its number. Some numbers differ between Linux and macOS, so each
-/// constant gives the number of the target.
+/// A signal of the system, by its number: on Windows, a console control event. Some numbers
+/// differ between the systems, so each constant gives the number of the target.
+/// [`Signal::INTERRUPT`] is Ctrl-C on each system, so one program stops on it everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Signal(c_int);
 
 impl Signal {
+    /// An interrupt from the terminal, Ctrl-C: `SIGINT`, and on Windows `CTRL_C_EVENT`.
+    pub const INTERRUPT: Self = Self(if cfg!(windows) { 0 } else { 2 });
     /// `SIGHUP`: the terminal hung up, or a daemon reloads its configuration.
+    #[cfg(unix)]
     pub const HANGUP: Self = Self(1);
-    /// `SIGINT`: an interrupt from the terminal, for example Ctrl-C.
-    pub const INTERRUPT: Self = Self(2);
     /// `SIGQUIT`: a quit from the terminal.
+    #[cfg(unix)]
     pub const QUIT: Self = Self(3);
     /// `SIGUSR1`: a signal that the application defines.
+    #[cfg(unix)]
     pub const USER1: Self = Self(sys::SIGUSR1);
     /// `SIGUSR2`: a signal that the application defines.
+    #[cfg(unix)]
     pub const USER2: Self = Self(sys::SIGUSR2);
     /// `SIGPIPE`: a write to a pipe or socket whose reader closed.
+    #[cfg(unix)]
     pub const PIPE: Self = Self(13);
     /// `SIGALRM`: a timer of `alarm` ended.
+    #[cfg(unix)]
     pub const ALARM: Self = Self(14);
     /// `SIGTERM`: a request to end, for example from a service manager.
+    #[cfg(unix)]
     pub const TERMINATE: Self = Self(15);
     /// `SIGCHLD`: a child stopped or ended.
+    #[cfg(unix)]
     pub const CHILD: Self = Self(sys::SIGCHLD);
     /// `SIGWINCH`: the size of the terminal window changed.
+    #[cfg(unix)]
     pub const WINDOW_CHANGE: Self = Self(28);
+    /// `CTRL_BREAK_EVENT`: Ctrl-Break in the console, or `GenerateConsoleCtrlEvent` for the process
+    /// group.
+    #[cfg(windows)]
+    pub const BREAK: Self = Self(1);
+    /// `CTRL_CLOSE_EVENT`: the user closes the console. The system ends the process when the
+    /// handler of the event returns or after its own limit (5 s by default), so the handler of the
+    /// driver returns no earlier than the end of the process: the program has that limit for its
+    /// shutdown.
+    #[cfg(windows)]
+    pub const CLOSE: Self = Self(2);
+    /// `CTRL_LOGOFF_EVENT`: a user logs off. Only a service gets it. The system then ends the
+    /// process within its own limit, as for [`Signal::CLOSE`].
+    #[cfg(windows)]
+    pub const LOGOFF: Self = Self(5);
+    /// `CTRL_SHUTDOWN_EVENT`: the system shuts down. Only a service gets it. The system then ends
+    /// the process within its own limit, as for [`Signal::CLOSE`].
+    #[cfg(windows)]
+    pub const SHUTDOWN: Self = Self(6);
 
     /// The signal with the number `number`.
     #[must_use]
@@ -160,8 +205,9 @@ pub enum Escalation {
     /// Each delivery goes to the streams.
     Never,
     /// From this delivery after the registration on, counted from 1, the handler restores the
-    /// default action and raises the signal again. Thus a second interrupt ends a process that is
-    /// stuck. A signal whose default action does not end the process refuses it.
+    /// default action and raises the signal again, and on Windows declines the event, so the
+    /// default handler of the system ends the process. Thus a second interrupt ends a process that
+    /// is stuck. A signal whose default action does not end the process refuses it.
     At(NonZeroU32),
 }
 
@@ -186,7 +232,7 @@ pub enum SignalError {
     Allocation,
     /// A call of `rsasync::local` has no driver on this thread, as for
     /// [`Reason::NoDriver`](super::Reason::NoDriver).
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(feature = "local")]
     NoDriver,
 }
 
@@ -199,7 +245,7 @@ impl fmt::Display for SignalError {
             Self::Full => "each signal stream of the process is in use",
             Self::Escalation => "the default action of this signal does not end the process",
             Self::Allocation => "the allocator did not give the memory of the stream",
-            #[cfg(all(feature = "local", unix))]
+            #[cfg(feature = "local")]
             Self::NoDriver => "no driver runs on this thread for the call",
         })
     }
@@ -267,7 +313,7 @@ pub(super) fn register(
     if sys::NOT_ENDING.contains(&number) && escalation != Escalation::Never {
         return Err(SignalError::Escalation);
     }
-    if !(1..SIGNALS).contains(&usize::try_from(number).unwrap_or(0)) {
+    if !sys::valid(number) {
         return Err(SignalError::Invalid);
     }
     // The home comes first, so a refusal of the allocator changes no registration.
@@ -281,7 +327,7 @@ pub(super) fn register(
     let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
     let slot = SLOTS
         .iter()
-        .position(|slot| slot.signal.load(Ordering::SeqCst) == 0)
+        .position(|slot| slot.signal.load(Ordering::SeqCst) == FREE)
         .ok_or(SignalError::Full)?;
     if registry.streams[index(number)] == 0 {
         registry.earlier[index(number)] = Some(sys::install(number).ok_or(SignalError::Invalid)?);
@@ -293,7 +339,7 @@ pub(super) fn register(
         Escalation::At(at) => count.saturating_add(u64::from(at.get())),
     };
     let entry = &SLOTS[slot];
-    entry.wake.store(shared.wake_fd(), Ordering::Relaxed);
+    entry.wake.store(shared.wake_raw(), Ordering::Relaxed);
     // Ordering: the handler reads the descriptor after it reads the signal.
     entry.signal.store(number, Ordering::SeqCst);
     registry.escalate(number);
@@ -395,7 +441,7 @@ impl Drop for SignalStream {
         let number = self.home.signal;
         let slot = &SLOTS[self.slot];
         // Ordering: see the module documentation.
-        slot.signal.store(0, Ordering::SeqCst);
+        slot.signal.store(FREE, Ordering::SeqCst);
         while slot.active.load(Ordering::SeqCst) != 0 {
             hint::spin_loop();
         }
@@ -431,15 +477,15 @@ impl Future for Recv<'_> {
     }
 }
 
-/// The index of `signal`, which is 1 to 64 on Linux and 1 to 31 on macOS.
+/// The index of `signal`, which is 1 to 64 on Linux, 1 to 31 on macOS, and 0 to 6 on Windows.
 fn index(signal: c_int) -> usize {
     usize::try_from(signal).unwrap_or(0) % SIGNALS
 }
 
-/// The handler of each registered signal. It does only async-signal-safe work: see the module
+/// Counts a delivery of `signal`, and wakes the home of each of its streams. Gives whether the
+/// count reached the escalation of the signal. It does only async-signal-safe work: see the module
 /// documentation.
-extern "C" fn handle(signal: c_int) {
-    let errno = sys::errno();
+fn deliver(signal: c_int) -> bool {
     let count = DELIVERIES[index(signal)].fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     for slot in &SLOTS {
         if slot.signal.load(Ordering::SeqCst) != signal {
@@ -452,7 +498,14 @@ extern "C" fn handle(signal: c_int) {
         }
         slot.active.fetch_sub(1, Ordering::SeqCst);
     }
-    if count >= ESCALATE[index(signal)].load(Ordering::SeqCst) {
+    count >= ESCALATE[index(signal)].load(Ordering::SeqCst)
+}
+
+/// The handler of each registered signal.
+#[cfg(unix)]
+extern "C" fn handle(signal: c_int) {
+    let errno = sys::errno();
+    if deliver(signal) {
         sys::escalate(signal);
     }
     sys::set_errno(errno);
@@ -461,6 +514,7 @@ extern "C" fn handle(signal: c_int) {
 /// The declarations of `signal.h`, `unistd.h`, and `errno.h`: of glibc and musl on x86_64 and
 /// aarch64 Linux, which have the same signal numbers and `struct sigaction`, and of the macOS 27.2
 /// SDK (`MacOSX27.2.sdk`) on aarch64, with `sys/signal.h`.
+#[cfg(unix)]
 mod sys {
     use core::ffi::{c_int, c_void};
 
@@ -582,6 +636,11 @@ mod sys {
         fn errno_location() -> *mut c_int;
     }
 
+    /// Whether `signal` is a number of a signal of the system.
+    pub(super) fn valid(signal: c_int) -> bool {
+        (1..super::SIGNALS).contains(&usize::try_from(signal).unwrap_or(0))
+    }
+
     /// Installs the handler for `signal`, and gives the disposition that it replaced. `None`
     /// when the C library refuses the signal.
     #[expect(unsafe_code, reason = "the call reads and writes only the two structures")]
@@ -616,8 +675,9 @@ mod sys {
     /// Adds 1 to the `eventfd` counter of `fd`, or writes 8 bytes to the pipe of `fd`. A full
     /// counter or pipe is a wake already.
     #[expect(unsafe_code, reason = "the call reads only the 8 bytes of the value")]
-    pub(super) fn wake(fd: c_int) {
+    pub(super) fn wake(fd: usize) {
         let one = 1_u64;
+        let fd = c_int::try_from(fd).unwrap_or(-1);
         // SAFETY: the buffer is the 8 bytes of `one`. The slot keeps `fd` open: see the module
         // documentation.
         unsafe { write(fd, (&raw const one).cast::<c_void>(), 8) };
@@ -638,5 +698,92 @@ mod sys {
     }
 }
 
+/// The console control handler of Windows and its installation. Each declaration agrees with
+/// `consoleapi.h` and `wincon.h` of the Windows SDK 10.0.26100.
+#[cfg(target_os = "windows")]
+mod sys {
+    use core::ffi::c_int;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// The events that end the process after their handler returns: `CTRL_CLOSE_EVENT`,
+    /// `CTRL_LOGOFF_EVENT`, and `CTRL_SHUTDOWN_EVENT`.
+    const ENDING: [u32; 3] = [2, 5, 6];
+
+    /// Windows has no fault or uncatchable event, and the default handler ends the process at each
+    /// event.
+    pub(super) const FAULTS: [c_int; 0] = [];
+    pub(super) const UNCATCHABLE: [c_int; 0] = [];
+    pub(super) const NOT_ENDING: [c_int; 0] = [];
+
+    /// The events with a stream: the handler is installed while it is not 0. Only threads that
+    /// hold the lock of the registry change it.
+    static EVENTS: AtomicU32 = AtomicU32::new(0);
+
+    /// The installation of the handler for one event. The handler has no earlier disposition of an
+    /// event: it declines each event that no stream registered.
+    pub(super) struct SigAction;
+
+    #[expect(unsafe_code, reason = "kernel32.dll gives this function")]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// `BOOL SetConsoleCtrlHandler(PHANDLER_ROUTINE HandlerRoutine, BOOL Add)`.
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    /// Whether `event` is a console control event: `CTRL_C_EVENT` 0, `CTRL_BREAK_EVENT` 1,
+    /// `CTRL_CLOSE_EVENT` 2, `CTRL_LOGOFF_EVENT` 5, or `CTRL_SHUTDOWN_EVENT` 6.
+    pub(super) fn valid(event: c_int) -> bool {
+        matches!(event, 0..=2 | 5 | 6)
+    }
+
+    /// Installs the handler when no event has a stream. `None` when the system refuses it.
+    #[expect(unsafe_code, reason = "the call takes a function of this module")]
+    pub(super) fn install(_event: c_int) -> Option<SigAction> {
+        // SAFETY: the handler is a function of this module, with the type of a handler routine.
+        if EVENTS.load(Ordering::Relaxed) == 0 && unsafe { SetConsoleCtrlHandler(Some(handle), 1) } == 0 {
+            return None;
+        }
+        EVENTS.fetch_add(1, Ordering::Relaxed);
+        Some(SigAction)
+    }
+
+    /// Removes the handler when no other event has a stream.
+    #[expect(unsafe_code, reason = "the call takes a function of this module")]
+    pub(super) fn restore(_event: c_int, _earlier: &SigAction) {
+        if EVENTS.fetch_sub(1, Ordering::Relaxed) == 1 {
+            // SAFETY: as in `install`, which added the handler.
+            unsafe { SetConsoleCtrlHandler(Some(handle), 0) };
+        }
+    }
+
+    /// Posts a wake to the port whose handle is `port`.
+    pub(super) fn wake(port: usize) {
+        super::super::iocp::post_wake(port);
+    }
+
+    /// The console control handler of the process. It declines an event with no stream, and an
+    /// event at its escalation, so the next handler takes it. After it reports an event that ends
+    /// the process, it does not return: the system ends the process at its limit, and the program
+    /// shuts down until then.
+    extern "system" fn handle(event: u32) -> i32 {
+        let Ok(signal) = c_int::try_from(event) else {
+            return 0;
+        };
+        let ours = super::SLOTS
+            .iter()
+            .any(|slot| slot.signal.load(Ordering::SeqCst) == signal);
+        if !ours || super::deliver(signal) {
+            return 0;
+        }
+        if ENDING.contains(&event) {
+            loop {
+                std::thread::park();
+            }
+        }
+        1
+    }
+}
+
 #[cfg(test)]
+#[cfg(unix)]
 pub(super) mod tests;

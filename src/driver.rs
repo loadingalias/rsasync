@@ -67,7 +67,6 @@ pub(crate) use home::LocalTask;
 #[cfg(target_os = "windows")]
 mod iocp;
 mod ipc;
-#[cfg(unix)]
 mod pipe;
 #[cfg(feature = "movable")]
 mod plain;
@@ -75,10 +74,8 @@ mod plain;
 mod poller;
 #[cfg(target_os = "linux")]
 mod probe;
-#[cfg(unix)]
 mod process;
 mod queue;
-#[cfg(unix)]
 mod signal;
 // Two attributes each, so that Clippy sees the test modules (`allow-unwrap-in-tests`).
 #[cfg(test)]
@@ -143,11 +140,8 @@ pub use file::{Alignment, Buffers, Cache, Directory, File, Incomplete, Length, O
 #[cfg(target_os = "windows")]
 pub use ipc::Sid;
 pub use ipc::{IpcListener, IpcStream, Peer, Stale};
-#[cfg(unix)]
 pub use pipe::{PipeReader, PipeWriter};
-#[cfg(unix)]
 pub use process::{Child, ChildOptions, End, SignalChildError, Tree, Wait};
-#[cfg(unix)]
 pub use signal::{Escalation, Recv, Signal, SignalError, SignalStream};
 pub use tcp::{
     Accepted, Close, Closed, ReadHalf, Regions, SendCount, SendLimits, Socket, TcpListener, TcpOptions, TcpStream,
@@ -155,7 +149,7 @@ pub use tcp::{
 };
 pub use udp::{Arrivals, Datagram, Datagrams, UdpOptions, UdpSocket};
 // The outputs of the operations that make a resource, which the local I/O types wrap.
-#[cfg(all(feature = "local", unix))]
+#[cfg(feature = "local")]
 pub(crate) use process::spawned_child;
 #[cfg(feature = "local")]
 pub(crate) use tcp::{accepted, bound as tcp_bound, connected};
@@ -214,7 +208,6 @@ pub struct Config {
     submissions: u32,
     operations: u32,
     resources: u32,
-    #[cfg(unix)]
     children: u32,
     completions_per_turn: u32,
     required: Features,
@@ -250,7 +243,6 @@ impl Config {
             submissions: 64,
             operations: 256,
             resources: 256,
-            #[cfg(unix)]
             children: 64,
             completions_per_turn: 64,
             required: Features::NONE,
@@ -356,7 +348,6 @@ impl Config {
 
     /// The child processes that the driver can own at one time ([`Driver::spawn`]). Each one also
     /// holds an operation slot until its status is taken or it drops.
-    #[cfg(unix)]
     #[must_use]
     pub const fn children(self, children: u32) -> Self {
         Self { children, ..self }
@@ -456,7 +447,6 @@ impl Turn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Teardown {
     cancelled: u32,
-    #[cfg(unix)]
     kept: u32,
 }
 
@@ -468,8 +458,8 @@ impl Teardown {
     }
 
     /// The children with [`End::Keep`] that teardown left unreaped, because they still ran.
-    /// Nothing reaps them now: each one stays a zombie after its end until this process ends.
-    #[cfg(unix)]
+    /// Nothing reaps them now: each one stays a zombie after its end until this process ends. On
+    /// Windows, the driver closed the handle of each one, and the system frees it at its end.
     #[must_use]
     pub const fn kept(self) -> u32 {
         self.kept
@@ -635,13 +625,11 @@ pub(crate) enum Payload {
     /// The waiter of the job of an operation that runs on the blocking service.
     Job(crate::blocking::Waiter<i32>),
     /// The waiter of the job of a spawn, and the child that the home makes at the end of the job.
-    #[cfg(unix)]
     Spawn {
         waiter: crate::blocking::Waiter<io::Result<process::Spawned>>,
         child: Option<process::Registered>,
     },
     /// The status of a child, which a `waitid` of the exit operation writes.
-    #[cfg(unix)]
     Exit(process::SigInfo),
 }
 
@@ -720,11 +708,9 @@ pub(crate) enum Kind {
     /// file.
     File(file::Op),
     /// A spawn of a child in the child slot of the index, as a job of the blocking service.
-    #[cfg(unix)]
     Spawn(u32),
     /// The exit of the child in the child slot of the index: it ends when the driver reaps the
     /// child.
-    #[cfg(unix)]
     Exit(u32),
 }
 
@@ -753,12 +739,10 @@ impl Kind {
     /// batch, a send of a queue, a selected receive, a send of each byte, or an exit. The harvest
     /// tests this once, so each other kind goes to the table with no more work.
     const fn before_table(self) -> bool {
-        match self {
-            Self::RecvBatch | Self::SendBatch | Self::Queued | Self::Selected | Self::SendAll => true,
-            #[cfg(unix)]
-            Self::Exit(_) => true,
-            _ => false,
-        }
+        matches!(
+            self,
+            Self::RecvBatch | Self::SendBatch | Self::Queued | Self::Selected | Self::SendAll | Self::Exit(_)
+        )
     }
 }
 
@@ -817,7 +801,6 @@ pub enum Reason {
     /// Each resource slot of the driver is in use.
     Resources,
     /// The descriptor is not a pipe or a FIFO.
-    #[cfg(unix)]
     NotPipe,
     /// The descriptor is not a connected TCP socket: for example a UDP socket, a listener, a
     /// Unix-domain socket, or a socket with no peer.
@@ -835,7 +818,6 @@ pub enum Reason {
     Failed,
     /// The pipe end does not have the direction of the adoption: a read end for a writer, or a
     /// write end for a reader.
-    #[cfg(unix)]
     Direction,
     /// The operation does not apply to this resource, for example a half-close of a pipe.
     Unsupported,
@@ -855,11 +837,9 @@ pub enum Reason {
     /// [`Driver::set_send_limits`] charges its queue. A later operation can succeed.
     Budget,
     /// Each child slot of the driver is in use ([`Config::children`]).
-    #[cfg(unix)]
     Children,
     /// The child ended, and the [`std::process::Child`] that the refusal gives back has its
     /// status.
-    #[cfg(unix)]
     Exited,
     /// The process descriptor names no unreaped child of this process: the descriptor of another
     /// process, of a child that something reaped, or a descriptor that is no process descriptor
@@ -1333,16 +1313,30 @@ impl Resources {
         Ok(resource)
     }
 
-    /// Takes `fd` into a slot that [`Resources::reserve`] kept.
-    #[cfg(unix)]
-    fn adopt_reserved(&mut self, fd: OwnedFd, medium: Medium) -> Option<Resource> {
+    /// Takes the pipe end `end`, as [`Resources::adopt`] takes a descriptor: on Windows, a handle
+    /// that the port holds.
+    fn adopt_pipe(&mut self, end: pipe::End) -> Result<Resource, (Reason, pipe::End)> {
+        cfg_select! {
+            unix => self.adopt(end, Medium::Pipe),
+            _ => {
+                let handles = file::Handles {
+                    file: end,
+                    through: None,
+                };
+                self.adopt_handles(handles, Medium::Pipe, true)
+                    .map_err(|(reason, handles)| (reason, handles.file))
+            }
+        }
+    }
+
+    /// Takes the pipe end `end` into a slot that [`Resources::reserve`] kept.
+    fn adopt_reserved(&mut self, end: pipe::End) -> Option<Resource> {
         self.reserved = self.reserved.checked_sub(1)?;
-        self.take(fd, medium).ok()
+        self.adopt_pipe(end).ok()
     }
 
     /// Keeps `count` free slots for [`Resources::adopt_reserved`]. Gives whether that many are
     /// free.
-    #[cfg(unix)]
     fn reserve(&mut self, count: u32) -> bool {
         let free = self.free().saturating_sub(self.reserved);
         if free < count {
@@ -1353,7 +1347,6 @@ impl Resources {
     }
 
     /// Ends the keep of `count` slots.
-    #[cfg(unix)]
     fn unreserve(&mut self, count: u32) {
         self.reserved = self.reserved.saturating_sub(count);
     }
@@ -1870,10 +1863,13 @@ impl Shared {
         self.wake.post();
     }
 
-    /// The descriptor that a wake writes, which a signal handler writes too.
-    #[cfg(unix)]
-    fn wake_fd(&self) -> std::os::fd::RawFd {
-        std::os::fd::AsRawFd::as_raw_fd(&self.wake)
+    /// What a signal handler wakes, as a number: the descriptor that a wake writes, and on Windows
+    /// the handle of the port.
+    fn wake_raw(&self) -> usize {
+        cfg_select! {
+            unix => usize::try_from(std::os::fd::AsRawFd::as_raw_fd(&self.wake)).unwrap_or(usize::MAX),
+            _ => self.wake.port(),
+        }
     }
 
     /// Clears the wake descriptor. Gives `true` when it had a wake. A wake that comes after the
@@ -1946,10 +1942,8 @@ pub struct Driver {
     #[cfg(target_os = "linux")]
     wake_failed: Cell<Option<io::Error>>,
     /// The signal streams whose home is this driver.
-    #[cfg(unix)]
     signals: signal::Homes,
     /// The child processes that this driver owns.
-    #[cfg(unix)]
     children: process::Children,
     /// The blocking service of the operations that the kernel cannot run
     /// ([`Driver::use_blocking`]), and the waker that its jobs wake.
@@ -2103,6 +2097,8 @@ impl Driver {
             starved: VecDeque::new(),
             report: Report::new(selection, config.required, Features::NONE, false),
             completions_per_turn: config.completions_per_turn,
+            signals: room(signal::STREAMS).map_err(refused)?,
+            children: process::Children::new(config.children, driver).map_err(Error::System)?,
             blocking: None,
             waker,
             jobs: room(config.operations as usize).map_err(refused)?,
@@ -2396,7 +2392,6 @@ impl Driver {
     /// # Errors
     ///
     /// [`SignalError`] gives the reason, and nothing changes.
-    #[cfg(unix)]
     pub fn signal(&mut self, signal: Signal, escalation: Escalation) -> Result<SignalStream, SignalError> {
         signal::register(&self.shared, &mut self.signals, signal, escalation)
     }
@@ -2551,7 +2546,6 @@ impl Driver {
         // After the clear: a signal that came before it counted its delivery first, so this look
         // sees it, and a later one wakes the descriptor again. This is an R220 correction: a look
         // before the clear lost the wake of a signal between the two.
-        #[cfg(unix)]
         signal::wake(&mut self.signals);
         // The jobs of the driver are polled after the clear too, for the same reason: a job that
         // ended before it is taken now. The end of a job can end the wait of a close. So are the
@@ -2736,13 +2730,13 @@ impl Driver {
         }
         // A spawn cannot be cancelled, and its child starts at the end of its job, so teardown
         // applies the end of each child after each spawn ended.
-        #[cfg(unix)]
         while self.spawns() {
             self.take_requests();
             self.poll_jobs();
             if self.spawns() {
                 self.wait()?;
                 self.harvest(u32::MAX);
+                #[cfg(unix)]
                 self.clear_watched();
                 self.attend();
             }
@@ -2788,17 +2782,13 @@ impl Driver {
             self.cancel_record_send(resource)?;
         }
         let mut cancelled = 0_u32;
-        #[cfg(unix)]
-        {
-            self.children.ending = true;
-        }
+        self.children.ending = true;
         for id in self.table.running() {
             match self.table.resources(id).map(|tag| tag.kind) {
                 // A close ends when the operations of its resource end.
                 Some(Kind::Close) => continue,
                 // The exit of a child with `End::Kill` ends after its kill. A cancel ends the exit
                 // operation of a child with `End::Keep`.
-                #[cfg(unix)]
                 Some(Kind::Exit(child)) if self.children.kills(child) => {
                     self.children.kill(child);
                     continue;
@@ -2832,13 +2822,11 @@ impl Driver {
         self.take_requests();
         Ok(Teardown {
             cancelled,
-            #[cfg(unix)]
             kept: self.children.kept,
         })
     }
 
     /// Whether the job of a spawn runs.
-    #[cfg(unix)]
     fn spawns(&self) -> bool {
         self.jobs.iter().any(|&id| {
             matches!(
@@ -3305,7 +3293,6 @@ impl Driver {
         }
         // The cancel of the exit of a child is a kill by its end policy, and no cancel of the
         // kernel: the operation ends when the child ends.
-        #[cfg(unix)]
         if let Kind::Exit(child) = tag.kind {
             self.children.kill(child);
             return;
@@ -3357,7 +3344,6 @@ impl Driver {
         // About half of the turns of an owner come before a wait, and they find no completion, so
         // they pay no setup of the harvest.
         if self.control.is_none() && !self.queue.ready() {
-            #[cfg(unix)]
             self.poll_again();
             return 0;
         }
@@ -3389,7 +3375,6 @@ impl Driver {
         let (waking, watched) = (&mut self.waking, self.watched.get());
         #[cfg(feature = "local")]
         let (wakes, consumers) = (&mut self.wakes, &mut self.consumers);
-        #[cfg(unix)]
         let (children, ring_wait) = (&mut self.children, self.report.route(Call::WaitChild) == Route::Ring);
         #[cfg(feature = "movable")]
         let following = &mut self.following;
@@ -3492,7 +3477,6 @@ impl Driver {
                 match tag.kind {
                     // The completion of an exit operation ends it when the home has the status of
                     // its child.
-                    #[cfg(unix)]
                     Kind::Exit(child) => {
                         let mut ended = Some(cqe.res);
                         slot.update(id, |held| {
@@ -3658,7 +3642,6 @@ impl Driver {
             #[cfg(not(target_os = "linux"))]
             control.take(self.queue.completions());
         }
-        #[cfg(unix)]
         self.poll_again();
         completed
     }
@@ -3783,7 +3766,6 @@ fn finish(
         | Kind::SendTo
         | Kind::SendBatch
         | Kind::RecvBatch => {}
-        #[cfg(unix)]
         Kind::Spawn(_) | Kind::Exit(_) => {}
         Kind::RecvFrom => {
             if let (Ok(count), Some(loan)) = (count, held.loan.as_mut()) {
@@ -3991,7 +3973,6 @@ impl Drop for Driver {
                 }
             }
         }
-        #[cfg(unix)]
         signal::end(&self.signals);
         if let Some(selected) = self.selected.take() {
             if busy {

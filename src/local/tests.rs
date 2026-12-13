@@ -1533,8 +1533,9 @@ fn a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job
 
 /// Each case runs on each backend of a local worker: `io_uring::<case>` and `epoll::<case>` on
 /// Linux, `kqueue::<case>` on macOS, and `iocp::<case>` and `io_ring::<case>` on Windows. The cases
-/// after `unix:` run only on Linux and macOS: Windows has no reuse-port group, and its pipes,
-/// children, and signals have no driver form yet (R521).
+/// after `unix:` run only on Linux and macOS: Windows has no reuse-port group, and those cases of
+/// pipes, children, and signals use the shell and Unix signals. The Windows cases of pipes,
+/// children, and console events are in `driver::process::windows_tests`.
 macro_rules! backends {
     ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)?) => {
         #[cfg(target_os = "linux")]

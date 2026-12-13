@@ -1,10 +1,14 @@
 # Signal streams
 
 A signal stream reports that a Unix signal arrived, for example `SIGTERM` from a service manager or
-`SIGINT` from Ctrl-C. Its home is an I/O driver that you own and turn (see
-[Drive the I/O driver yourself](driver-only.md)). The type is `rsasync::driver::SignalStream`.
-rsasync is in development, and its alpha releases are on crates.io. Signal streams need the
-`driver` feature, which is on by default, and Linux on x86_64 or aarch64 (io_uring and epoll) or macOS on aarch64 (kqueue).
+`SIGINT` from Ctrl-C, or on Windows a console control event, for example Ctrl-C or Ctrl-Break. Its
+home is an I/O driver that you own and turn (see [Drive the I/O driver yourself](driver-only.md)).
+The type is `rsasync::driver::SignalStream`. rsasync is in development, and its alpha releases are
+on crates.io. Signal streams need the `driver` feature, which is on by default, and Linux on x86_64
+or aarch64 (io_uring and epoll), macOS on aarch64 (kqueue), or Windows on x86_64 (the port).
+
+`Signal::INTERRUPT` is Ctrl-C on each system: `SIGINT` on Linux and macOS, and `CTRL_C_EVENT` on
+Windows. So a program that stops on an interrupt has one code path.
 
 rsasync never connects a signal to the end of your program by itself. Your code receives the
 signal and starts its own shutdown.
@@ -61,6 +65,9 @@ restores the default action of the signal and raises the signal again. With `Esc
 Ctrl-C ends the program by the default action, also when the shutdown is stuck and nothing polls the
 stream.
 
+On Windows, from the stated delivery on, the handler declines the event, so the default handler of
+the system ends the process with the exit code `STATUS_CONTROL_C_EXIT` (`0xC000013A`).
+
 - When streams of one signal state different escalations, the lowest one applies.
 - An escalation on a signal whose default action does not end the process, such as `SIGWINCH`,
   refuses with `SignalError::Escalation`.
@@ -78,6 +85,14 @@ the signal again. It takes no lock, allocates nothing, and keeps `errno` of the 
 The handler uses `SA_RESTART`, so a system call that it interrupts restarts where the kernel allows
 it. The write of the handler ends a `Driver::wait()` of the home, as [Backends](#backends) tells.
 
+On Windows, one console control handler (`SetConsoleCtrlHandler`) takes each event of the process.
+The first stream of any event installs it, and the last stream that closes removes it. The system
+runs it on a new thread. It reports only an event that a stream registered, and it declines each
+other event, so the next handler of the process takes it: by default, the handler of the system,
+which ends the process. After `Signal::CLOSE`, `Signal::LOGOFF`, or `Signal::SHUTDOWN`, the system
+ends the process when the handler returns, or after its own limit (5 s for a close, by default). So
+the handler reports the event and does not return: your program has that limit for its shutdown.
+
 ## Backends
 
 The handler writes the one descriptor that a `WakeHandle` writes, with `write`, which POSIX lists
@@ -88,6 +103,7 @@ as async-signal-safe:
 | io_uring | The wake `eventfd`, which the ring polls during a wait and which a host reactor reads |
 | [epoll](epoll.md) | The wake `eventfd`, which epoll watches |
 | [kqueue](kqueue.md), on macOS | The write end of the wake pipe, whose read end kqueue watches. A pipe, because `kevent` is not async-signal-safe |
+| [IOCP](iocp.md) and IoRing, on Windows | The port of the home: the console control handler posts a wake packet to it (`PostQueuedCompletionStatus`) |
 
 Each turn of the home compares the count of each signal after it clears its wake descriptor. So a
 signal that comes during a turn gives its report at that turn or wakes the next wait.
@@ -100,25 +116,34 @@ signal that comes during a turn gives its report at that turn or wakes the next 
 | --- | --- |
 | `SignalError::Fault` | `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`, and `SIGSYS`, and `SIGEMT` on macOS, report a fault of the thread that caused it. A stream cannot handle that fault |
 | `SignalError::Uncatchable` | No handler can take `SIGKILL` or `SIGSTOP` |
-| `SignalError::Invalid` | The number is not a signal of 1 to 64 on Linux or of 1 to 31 on macOS, or the C library keeps the signal for itself, such as 32 on Linux |
+| `SignalError::Invalid` | The number is not a signal of 1 to 64 on Linux or of 1 to 31 on macOS, or the C library keeps the signal for itself, such as 32 on Linux. On Windows, the number is not a console control event (0, 1, 2, 5, or 6), or the system refused the handler |
 | `SignalError::Full` | The process has 64 signal streams, of all signals and drivers |
 | `SignalError::Escalation` | The registration states `Escalation::At`, and the default action of the signal does not end the process: `SIGCHLD`, `SIGCONT`, `SIGURG`, and `SIGWINCH`, the stop signals `SIGTSTP`, `SIGTTIN`, and `SIGTTOU`, and `SIGIO` and `SIGINFO` on macOS |
 | `SignalError::Allocation` | The allocator did not give the memory of the stream |
 
-`Signal` names the common signals, such as `Signal::TERMINATE` and `Signal::HANGUP`. Some numbers
-differ between the systems, so each constant gives the number of the target: `Signal::USER1` is 10
-on Linux and 30 on macOS. `Signal::from_raw(number)` gives each other signal, such as a real-time
-signal on Linux.
+`Signal` names the common signals, such as `Signal::TERMINATE` and `Signal::HANGUP` on Linux and
+macOS. Some numbers differ between the systems, so each constant gives the number of the target:
+`Signal::USER1` is 10 on Linux and 30 on macOS. `Signal::from_raw(number)` gives each other signal,
+such as a real-time signal on Linux. On Windows, the constants are the console control events:
+
+| Constant | Event | Who gets it |
+| --- | --- | --- |
+| `Signal::INTERRUPT` | `CTRL_C_EVENT` (0) | Each process of the console, unless it started in a new process group |
+| `Signal::BREAK` | `CTRL_BREAK_EVENT` (1) | Each process of the console, or of the process group that `GenerateConsoleCtrlEvent` names |
+| `Signal::CLOSE` | `CTRL_CLOSE_EVENT` (2) | Each process of the console when the user closes it |
+| `Signal::LOGOFF` | `CTRL_LOGOFF_EVENT` (5) | Only a service |
+| `Signal::SHUTDOWN` | `CTRL_SHUTDOWN_EVENT` (6) | Only a service |
 
 ## Use signals from a task
 
-A task of a [runtime](runtime.md) owner calls `rsasync::local::signal(signal, escalation)` (Linux and macOS).
+A task of a [runtime](runtime.md) owner calls `rsasync::local::signal(signal, escalation)`.
 It registers a stream, as `Driver::signal` does, whose home is the driver of the owner of the
 thread, and it gives the same `SignalStream`. A turn of that driver wakes the stream, so the
 stream can move to another thread. On a thread with no driver, the call gives
 `SignalError::NoDriver`.
 
-A movable task calls `rsasync::movable::signal(signal, escalation)`. The home of the stream is the
+A movable task calls `rsasync::movable::signal(signal, escalation)`, on Linux and macOS. Windows
+has no movable signal stream yet. The home of the stream is the
 driver of the worker that makes the call, for the life of the stream. The stream moves with its
 task, and a poll on any worker reads whether the signal arrived. The wake of a task that waits
 comes at a turn of the home. So while the worker of the home runs a task that does not yield, that

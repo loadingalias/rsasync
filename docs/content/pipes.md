@@ -1,8 +1,8 @@
 # Pipes on the driver
 
 This page is the reference for pipe ends on the driver, `rsasync::driver::Driver`, on io_uring and
-epoll on Linux and on kqueue on macOS: how to give a pipe end to the driver, each operation, and
-its result. A pipe end follows the stream
+epoll on Linux, on kqueue on macOS, and on the completion port of Windows: how to give a pipe end to
+the driver, each operation, and its result. A pipe end follows the stream
 rules of [TCP on the driver](tcp.md): one operation for each direction, the rules for a dropped,
 forgotten, or cancelled operation, and close. [Drive the I/O driver yourself](driver-only.md)
 tells how to start, turn, and end the driver.
@@ -12,8 +12,10 @@ tells how to start, turn, and end the driver.
 `Driver::adopt_reader(fd)` takes the read end of a pipe or a FIFO and gives a `PipeReader`.
 `Driver::adopt_writer(fd)` takes the write end and gives a `PipeWriter`. The descriptor is an
 `OwnedFd`, for example from `std::io::pipe()`, or from the standard output of a child:
-`OwnedFd::from(child.stdout.take().unwrap())`. A child of the driver has its piped streams as pipe
-ends already (see [Child processes on the driver](processes.md#standard-streams)).
+`OwnedFd::from(child.stdout.take().unwrap())`. On Windows, it is an `OwnedHandle` that is open for
+overlapped I/O, for example `OwnedHandle::from(child.stdout.take().unwrap())` of a child of
+`std::process::Command`. A child of the driver has its piped streams as pipe ends already (see
+[Child processes on the driver](processes.md#standard-streams)).
 
 The driver changes `O_NONBLOCK` of the open file description of the end, as
 [Backends](#backends) tells. Another descriptor of the same open file description, for example a
@@ -25,9 +27,10 @@ changes nothing:
 | `Refused::reason()` | Cause |
 | --- | --- |
 | `Reason::NotPipe` | The descriptor is not a pipe or a FIFO, for example a socket |
-| `Reason::Direction` | A write end to `adopt_reader`, or a read end to `adopt_writer` |
+| `Reason::Direction` | A write end to `adopt_reader`, or a read end to `adopt_writer`. On Windows, a handle with no read access, or no write access |
+| `Reason::Unsupported` | On Windows, a handle with no overlapped I/O, for example an end of `std::io::pipe()` (`CreatePipe`): each read or write of it would stop the thread of the driver. Open the pipe with `FILE_FLAG_OVERLAPPED`, or take the ends of a child of `std::process::Command` |
 | `Reason::Resources` | Each resource slot of the driver is in use (`Config::resources`) |
-| `Reason::Register` | On epoll, epoll did not take the descriptor, for example at the limit of `fs.epoll.max_user_watches`. On kqueue, kqueue refused the registration, for example with no kernel memory. The descriptor has `O_NONBLOCK` then |
+| `Reason::Register` | On epoll, epoll did not take the descriptor, for example at the limit of `fs.epoll.max_user_watches`. On kqueue, kqueue refused the registration, for example with no kernel memory. On Windows, the port did not take the handle. The descriptor has `O_NONBLOCK` then on epoll and kqueue |
 
 ## Operations
 
@@ -51,7 +54,8 @@ A send of more bytes than the pipe has room for depends on the backend (see [Bac
 Each count is exact.
 
 This example sends through a pipe, closes the writer, and receives until the end of the stream,
-with `run` as in `Operation`:
+with `run` as in `Operation`. It runs on Linux and macOS: on Windows, `std::io::pipe()` gives ends
+with no overlapped I/O, which the driver refuses.
 
 <!-- The same text as the doctest of `rsasync::driver::PipeReader`. Edit both. -->
 ```rust
@@ -87,6 +91,7 @@ assert_eq!(end?, 0, "the end of the stream");
 | io_uring, `Route::Poll` for `Call::PipeData` (Linux 6.1) | A poll entry of the ring, and when the end is ready, the read, write, or vectored write entry, which the kernel runs at once. A call that finds the end not ready polls again | Set, at the adoption | It ends with the count of the bytes that fit |
 | [epoll](epoll.md) | One nonblocking `read`, `write`, or `writev` on the thread of the driver, when epoll reports the end ready | Set, at the adoption | It ends with the count of the bytes that fit |
 | [kqueue](kqueue.md), on macOS | One nonblocking `read`, `write`, or `writev` on the thread of the driver, when kqueue reports the end ready (`EVFILT_READ` or `EVFILT_WRITE`) | Set, at the adoption | It ends with the count of the bytes that fit |
+| [IOCP](iocp.md) and IoRing, on Windows, `Route::Port` for `Call::PipeData` | One overlapped `ReadFile` or `WriteFile` on the handle, which the port holds, as for a [named pipe](ipc-streams.md): its packet ends it. A vectored write is one call for each region, in order | No flag: the handle must be open for overlapped I/O | It waits until the reader takes the bytes, and gives each byte |
 
 No receive or send that waits holds a thread, on each backend. On Linux 6.1, the ring waits for
 a pipe that blocks with a poll, but then it runs the read or the write on a kernel worker thread
@@ -97,8 +102,9 @@ ring, and the call that follows ends at once. The driver finds the path at its s
 `report().route(Call::PipeData)` names the path (see [Capability report](capability-report.md#routes)).
 A cancel ends a waiting receive or send at once on each path.
 
-Linux tells a pipe or a FIFO by its capacity (`F_GETPIPE_SZ`), and macOS by the type of its file
-(`fstat`). Windows has no pipe ends on the driver yet.
+Linux tells a pipe or a FIFO by its capacity (`F_GETPIPE_SZ`), macOS by the type of its file
+(`fstat`), and Windows by the type of its file (`GetFileType`), its access, and its mode of
+synchronous I/O (`NtQueryInformationFile`).
 
 ## End of the stream and a closed reader
 
@@ -107,7 +113,7 @@ Linux tells a pipe or a FIFO by its capacity (`F_GETPIPE_SZ`), and macOS by the 
 - A send after the reader closed gives an error of kind `io::ErrorKind::BrokenPipe` (`EPIPE`),
   where the process ignores `SIGPIPE`, as a Rust program does by default. Where the process does
   not ignore it, the signal ends the process. The driver changes no disposition (see
-  [Signal streams](signals.md)).
+  [Signal streams](signals.md)). On Windows, the error is `ERROR_NO_DATA`, of the same kind.
 
 ## Dropped, forgotten, and cancelled operations
 
@@ -131,7 +137,7 @@ room in a full pipe.
 ## Use pipes from a task
 
 A task of a [runtime](runtime.md) owner uses `rsasync::local::PipeReader` and
-`rsasync::local::PipeWriter` (Linux and macOS). `PipeReader::adopt(fd)` and `PipeWriter::adopt(fd)` take a
+`rsasync::local::PipeWriter`. `PipeReader::adopt(fd)` and `PipeWriter::adopt(fd)` take a
 pipe end, as `Driver::adopt_reader` and `Driver::adopt_writer` do. A local
 [child](processes.md#use-child-processes-from-a-task) gives its piped standard streams as these
 types. `recv`, `send`, `send_vectored`, and `close` have the meaning and the output of their driver
@@ -139,7 +145,8 @@ calls. The rules of [TCP from a task](tcp.md#use-tcp-from-a-task) apply. The typ
 
 ## Use pipes from a movable task
 
-A movable task uses `rsasync::movable::PipeReader` and `rsasync::movable::PipeWriter`. The types
+A movable task uses `rsasync::movable::PipeReader` and `rsasync::movable::PipeWriter`, on Linux
+and macOS. Windows has no movable pipe end yet. The types
 are `Send`, so a pipe end moves with its task to each worker that polls it. `PipeReader::adopt(fd)`
 and `PipeWriter::adopt(fd)` take a pipe end with the checks of `Driver::adopt_reader` and
 `Driver::adopt_writer`. The pipe end owns its descriptor and takes no resource slot of a driver.

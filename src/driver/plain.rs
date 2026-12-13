@@ -1616,7 +1616,7 @@ impl Driver {
     /// [`Reason::Allocation`].
     pub(crate) fn adopt_plain_pipe(&self, fd: OwnedFd, read: bool) -> Result<PlainFd, Refused<OwnedFd>> {
         let refuse = |reason, value| Err(Refused { reason, value });
-        let fd = match super::pipe::end(fd, read) {
+        let fd = match super::pipe::checked(fd, read) {
             Ok(fd) => fd,
             Err((reason, fd)) => return refuse(reason, fd),
         };

@@ -121,6 +121,19 @@ pub(crate) struct FileCompletionInformation {
 /// `SetFileCompletionNotificationModes`, a `FILE_IO_COMPLETION_NOTIFICATION_INFORMATION` that holds
 /// one `ULONG`.
 pub(crate) const FILE_IO_COMPLETION_NOTIFICATION_INFORMATION: u32 = 41;
+/// `FILE_TYPE_PIPE` (`fileapi.h`): the type of a named or an anonymous pipe.
+pub(crate) const FILE_TYPE_PIPE: u32 = 3;
+/// `FileAccessInformation` of `FILE_INFORMATION_CLASS`: the access of a handle, a
+/// `FILE_ACCESS_INFORMATION` that holds one `ACCESS_MASK`.
+pub(crate) const FILE_ACCESS_INFORMATION: u32 = 8;
+/// `FileModeInformation` of `FILE_INFORMATION_CLASS`: the mode of a handle, a
+/// `FILE_MODE_INFORMATION` that holds one `ULONG`.
+pub(crate) const FILE_MODE_INFORMATION: u32 = 16;
+/// The access to read and to write the data of a file or a pipe (`winnt.h`).
+pub(crate) const FILE_READ_DATA: u32 = 0x1;
+pub(crate) const FILE_WRITE_DATA: u32 = 0x2;
+/// The modes of a handle whose calls wait in the call, with no overlapped I/O (`wdm.h`).
+pub(crate) const FILE_SYNCHRONOUS_IO: u32 = 0x10 | 0x20;
 /// `FileReplaceCompletionInformation` of `FILE_INFORMATION_CLASS`: a new port of a handle, or no
 /// port, in place of its association. Windows 8.1 and later.
 pub(crate) const FILE_REPLACE_COMPLETION_INFORMATION: u32 = 61;
@@ -293,6 +306,8 @@ unsafe extern "system" {
     pub(crate) fn SetFileCompletionNotificationModes(file: Handle, flags: u8) -> i32;
     /// `DWORD WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds)`.
     pub(crate) fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    /// `DWORD GetFileType(HANDLE hFile)`: [`FILE_TYPE_PIPE`] for a pipe.
+    pub(crate) fn GetFileType(file: Handle) -> u32;
 }
 
 #[expect(unsafe_code, reason = "ntdll.dll of each Windows gives these functions")]

@@ -1,6 +1,6 @@
 //! The I/O types of a local owner: TCP, UDP, file, IPC stream, pipe, and child process resources,
-//! and signal streams, that a task uses with no driver argument. Windows has the TCP, UDP, file,
-//! and IPC stream types: its pipes, children, and signals have no driver form yet.
+//! and signal streams, that a task uses with no driver argument. On Windows, a signal stream takes
+//! a console control event.
 //!
 //! A worker of a [`Runtime`](crate::runtime::Runtime), and the owner of
 //! [`Runtime::block_on`](crate::runtime::Runtime::block_on), each have a driver. A call of this
@@ -77,19 +77,14 @@ use crate::task::{with_driver, with_driver_task};
 
 pub mod file;
 pub mod ipc;
-// The pipes, the children, and the signals of Windows come with their driver forms (R521).
-#[cfg(unix)]
 pub mod pipe;
-#[cfg(unix)]
 pub mod process;
 pub mod tcp;
 pub mod udp;
 
 pub use file::{Directory, File, rename, unlink};
 pub use ipc::{IpcListener, IpcStream};
-#[cfg(unix)]
 pub use pipe::{PipeReader, PipeWriter};
-#[cfg(unix)]
 pub use process::Child;
 pub use tcp::{TcpListener, TcpStream};
 pub use udp::UdpSocket;
@@ -647,7 +642,6 @@ impl Future for SendWait<'_> {
 ///
 /// The [`SignalError`](driver::SignalError) of the driver, and `NoDriver` when no driver runs on
 /// this thread.
-#[cfg(unix)]
 pub fn signal(
     signal: driver::Signal,
     escalation: driver::Escalation,

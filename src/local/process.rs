@@ -8,7 +8,9 @@ use std::io;
 use std::process::Command;
 
 use super::{Home, Operation, PipeReader, PipeWriter, rewrap, submit};
-use crate::driver::{self, ChildOptions, Cleanup, Driver, Refused, Resource, Signal, SignalChildError, Wait};
+#[cfg(unix)]
+use crate::driver::Signal;
+use crate::driver::{self, ChildOptions, Cleanup, Driver, Refused, Resource, SignalChildError, Wait};
 use crate::task::with_driver;
 
 /// A child process whose home is the driver of the owner of this thread.
@@ -114,8 +116,8 @@ impl Child {
     ///
     /// # Errors
     ///
-    /// The [`SignalChildError`] of the driver, and `OtherDriver` when no driver of this thread owns
-    /// the child.
+    /// As for [`Child::kill`].
+    #[cfg(unix)]
     pub fn signal(&self, signal: Signal) -> Result<(), SignalChildError> {
         to_home(|driver| driver.signal_child(&self.inner, signal))
     }
@@ -124,7 +126,8 @@ impl Child {
     ///
     /// # Errors
     ///
-    /// As for [`Child::signal`].
+    /// The [`SignalChildError`] of the driver, and `OtherDriver` when no driver of this thread owns
+    /// the child.
     pub fn kill(&self) -> Result<(), SignalChildError> {
         to_home(|driver| driver.kill_child(&self.inner))
     }
@@ -133,7 +136,8 @@ impl Child {
     ///
     /// # Errors
     ///
-    /// As for [`Child::signal`].
+    /// As for [`Child::kill`].
+    #[cfg(unix)]
     pub fn signal_tree(&self, signal: Signal) -> Result<(), SignalChildError> {
         to_home(|driver| driver.signal_tree(&self.inner, signal))
     }
@@ -142,7 +146,7 @@ impl Child {
     ///
     /// # Errors
     ///
-    /// As for [`Child::signal`].
+    /// As for [`Child::kill`].
     pub fn kill_tree(&self) -> Result<(), SignalChildError> {
         to_home(|driver| driver.kill_tree(&self.inner))
     }

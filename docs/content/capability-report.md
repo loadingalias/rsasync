@@ -45,8 +45,8 @@ The features are `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bundles` (6.10), `B
 | `Call::Bind` (`Driver::bind`) | `Bind` and `Listen` | `Route::SystemCall`: the bind and the listen are system calls, and the future is ready at once |
 | `Call::BindUdp` (`Driver::bind_udp`) | `Bind` | `Route::SystemCall` |
 | `Call::SetFileLen` (`Driver::set_file_len`) | `Truncate` | `Route::BlockingService`: the call is a job of the service of `Driver::use_blocking`. With no service, it refuses with `Reason::Blocking` |
-| `Call::WaitChild` (the exit of a `Child`, see [child processes](processes.md)) | `ChildWait` | `Route::Poll`: the ring or epoll polls the process descriptor of the child, and kqueue waits for the exit event of its process. Then the driver takes the status with one nonblocking `waitid` |
-| `Call::PipeData` (the receives and sends of a pipe end, see [pipes](pipes.md#backends)) | `PipeNowait` | `Route::Poll`: on io_uring, a poll entry of the ring, then the read or write entry on the end with `O_NONBLOCK`, which the kernel runs at once. On epoll and kqueue, one nonblocking call when the end is ready. `Route::Port` on IOCP. On no route does a waiting receive or send hold a thread |
+| `Call::WaitChild` (the exit of a `Child`, see [child processes](processes.md)) | `ChildWait` | `Route::Poll`: the ring or epoll polls the process descriptor of the child, and kqueue waits for the exit event of its process. Then the driver takes the status with one nonblocking `waitid`. `Route::Port` on IOCP and IoRing: a wait completion packet of the process handle, and then `GetExitCodeProcess`. On no route does a wait hold a thread |
+| `Call::PipeData` (the receives and sends of a pipe end, see [pipes](pipes.md#backends)) | `PipeNowait` | `Route::Poll`: on io_uring, a poll entry of the ring, then the read or write entry on the end with `O_NONBLOCK`, which the kernel runs at once. On epoll and kqueue, one nonblocking call when the end is ready. `Route::Port` on IOCP and IoRing. On no route does a waiting receive or send hold a thread |
 | `Call::FileData` (the positional and vectored reads and writes of a file, see [files](files.md)) | The io_uring and IoRing backends | `Route::Port` on IOCP: overlapped calls on the completion port. `Route::BlockingService` on epoll and kqueue |
 | `Call::PunchHole` (`Driver::punch_hole`) | The io_uring backend | `Route::Port` on IOCP. `Route::BlockingService` on epoll, kqueue, and IoRing, whose ring has no hole punch |
 | `Call::SyncFile` (`Driver::sync`) | The io_uring and IoRing backends | `Route::BlockingService` on epoll, kqueue, and IOCP |
@@ -162,7 +162,7 @@ Report {
 }
 ```
 
-`WaitChild` has no Windows form yet: no child process runs on Windows.
+A Windows report of this revision gives `WaitChild: Port` and `PipeData: Port`.
 
 These reports come from earlier revisions. A report of this revision also lists `PipeData`, after
 `WaitChild`: `Poll` on Linux 6.1, and `Ring` on Linux 7.0, whose probes also find `PipeNowait`.
