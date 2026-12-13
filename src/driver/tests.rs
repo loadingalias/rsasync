@@ -2888,7 +2888,7 @@ pub(in crate::driver) fn a_half_close_of_a_udp_socket_refuses_and_changes_nothin
     assert!(bytes == numbered(0, 100), "the receive gave other bytes");
 }
 
-/// A datagram larger than its buffer gives the truncation outcome, with the bytes that fit.
+/// A datagram larger than its buffer gives the bytes that fit and returns its buffer once.
 pub(in crate::driver) fn an_oversized_datagram_gives_the_truncation_outcome(backend: Backend) {
     let mut driver = suite::driver(Config::new(), backend);
     let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
@@ -2900,9 +2900,14 @@ pub(in crate::driver) fn an_oversized_datagram_gives_the_truncation_outcome(back
         )
         .unwrap();
     drive(&mut driver, send).unwrap().0.unwrap();
-    let (received, bytes) = receive(&mut driver, &mut receiver, 1000);
-    assert!(received.truncated, "the receive did not report the truncation");
-    assert!(bytes == numbered(0, 1000), "the receive gave other bytes");
+    let log = Log::default();
+    let receive = driver.recv_from(&mut receiver, recorded(&log, 1000)).unwrap();
+    let (received, buffer) = drive(&mut driver, receive).unwrap();
+    assert!(received.unwrap().truncated, "the receive did not report the truncation");
+    assert!(taken(&log).is_empty(), "the receive released its buffer early");
+    assert_eq!(buffer.bytes(), numbered(0, 1000));
+    drop(buffer);
+    assert_eq!(taken(&log), ["released"]);
 }
 
 /// A receive whose future drops after its datagram came leaves the datagram, its metadata, and its
@@ -3182,9 +3187,8 @@ fn wait_datagrams(driver: &mut Driver, socket: &mut UdpSocket, count: core::ffi:
     }
 }
 
-/// A receive into a buffer that the kernel selects waits for its datagram, which then arrives in
-/// the one slot of the pool, with its length and its source. When that buffer drops, the slot goes
-/// back to the kernel ring, so the next datagram arrives in it again.
+/// A truncated datagram fills the only slot. After drop, the next datagram uses the same slot
+/// and has its own length and truncation flag.
 pub(in crate::driver) fn a_selected_datagram_arrives_in_the_slot_of_the_pool_which_returns_at_its_drop(
     backend: Backend,
 ) {
@@ -3196,7 +3200,7 @@ pub(in crate::driver) fn a_selected_datagram_arrives_in_the_slot_of_the_pool_whi
     let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let mut receiver = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let to = receiver.local_addr();
-    for bytes in [&b"first"[..], b"second"] {
+    for (bytes, len, truncated) in [(&[7; 65][..], 64, true), (b"second", 6, false)] {
         let receive = driver.recv_selected_from(&mut receiver).unwrap();
         // The turn submits the receive, which finds no datagram and waits for it.
         driver.turn().unwrap();
@@ -3205,8 +3209,11 @@ pub(in crate::driver) fn a_selected_datagram_arrives_in_the_slot_of_the_pool_whi
             .unwrap();
         drive(&mut driver, send).unwrap().0.unwrap();
         let (received, buffer) = drive(&mut driver, receive).unwrap().unwrap();
-        assert_eq!((received.len, received.source), (bytes.len(), sender.local_addr()));
-        assert_eq!((buffer.bytes(), buffer.as_ptr()), (bytes, slot));
+        assert_eq!(
+            (received.len, received.truncated, received.source),
+            (len, truncated, sender.local_addr())
+        );
+        assert_eq!((buffer.bytes(), buffer.as_ptr()), (&bytes[..len], slot));
     }
 }
 

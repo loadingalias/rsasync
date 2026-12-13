@@ -119,6 +119,13 @@ gives the bytes that fit, and `truncated` is `true`: the kernel drops the rest o
 With the `gro` option, one receive can give several datagrams of one peer in one buffer, with
 `metadata.segment_size`: each segment is one datagram, the last one can be shorter.
 
+On Windows Server 2025 x64 and Windows 11 ARM64, a queued oversized datagram gave the same results in both [IOCP packet modes](iocp.md#skip-on-success).
+
+- With your buffer, `WSARecvMsg` returned `WSA_IO_PENDING`. The driver kept the buffer until one packet reported `STATUS_BUFFER_OVERFLOW`.
+- With a selected buffer, the nonblocking read after the peek returned `WSAEMSGSIZE` immediately. That read queues no packet.
+
+Neither system produced an immediate warning on the overlapped receive. That path has no native qualification.
+
 ## Dropped, forgotten, and cancelled operations
 
 | Operation | Its future drops or is forgotten |
