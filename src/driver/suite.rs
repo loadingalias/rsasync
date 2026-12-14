@@ -408,6 +408,8 @@ mod law {
         ipc::tests => a_numbered_stream_crosses_an_ipc_stream_with_no_gap_through_the_abandoned_operations,
         #[cfg(target_os = "windows")]
         ipc::windows::tests => a_numbered_stream_crosses_a_named_pipe_with_no_gap_through_the_abandoned_operations,
+        #[cfg(target_os = "windows")]
+        ipc::windows::tests => a_cancel_of_a_named_pipe_write_in_the_kernel_gives_its_exact_count,
         tests => a_dropped_receive_leaves_its_datagram_metadata_and_truncation_to_the_next_receive,
         #[cfg(unix)]
         process::tests => a_dropped_spawn_ends_at_the_return_of_its_job_and_its_child_ends_by_its_policy,

@@ -338,8 +338,7 @@ pub(crate) fn send_break(group: u32) {
 
 /// A named pipe of one instance: its server end, which is open for overlapped I/O and reads when
 /// `reads` holds and else writes, and its client end, a file whose calls wait. The tests of the
-/// movable pipe ends use it.
-#[cfg(feature = "movable")]
+/// movable pipe ends, and the cancel of a pipe write of the driver suite, use it.
 #[expect(
     unsafe_code,
     reason = "the call reads the name during the call, and gives a new handle"

@@ -117,14 +117,17 @@ synchronous I/O (`NtQueryInformationFile`).
 
 ## Dropped, forgotten, and cancelled operations
 
-The rules of [TCP on the driver](tcp.md#dropped-forgotten-and-cancelled-operations) apply with no
-change:
+The rules of [TCP on the driver](tcp.md#dropped-forgotten-and-cancelled-operations) apply, with
+one difference on Windows for a cancelled send:
 
 - A dropped receive asks for a cancel. Bytes that it took go to the next receive, before it
   submits, in order.
 - A dropped send still runs. A dropped send that fails or sends only part of its bytes fails the
   write direction, and the next send gives `WriteFailed` with the sent count.
-- An explicit cancel gives the buffer back with its exact progress.
+- An explicit cancel gives the buffer back with its exact progress. On Windows, a pipe end is a
+  named pipe, and the cancel of a send that waits for the reader ends at once: the send gives
+  `ERROR_OPERATION_ABORTED` (995), no byte of it went, and the end stays usable (Windows Server
+  2025 x86_64).
 
 ## Close
 

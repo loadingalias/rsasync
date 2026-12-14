@@ -1197,7 +1197,7 @@ fn reset(driver: &mut Driver, peer: std::net::TcpStream) {
 /// Whether `future` is still pending after turns of `driver`, which give each completion that the
 /// backend posted to its future.
 #[cfg(target_os = "windows")]
-fn waits<F: Future + Unpin>(driver: &mut Driver, future: &mut F) -> bool {
+pub(in crate::driver) fn waits<F: Future + Unpin>(driver: &mut Driver, future: &mut F) -> bool {
     for _ in 0..10 {
         driver.turn().expect("a turn of the test driver works");
     }

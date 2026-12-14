@@ -1,16 +1,21 @@
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::future::Future as _;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
 use core::{mem, ptr};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 
 use super::super::super::iocp::sys;
+use super::super::super::process::windows_tests::overlapped_pipe;
 use super::super::super::suite::{self, Backend};
-use super::super::super::tests::{drive, hold, numbered, posted};
-use super::super::super::{Config, Delivery, Driver, Reason, Regions};
+use super::super::super::tests::{drive, hold, numbered, posted, waits};
+use super::super::super::{Config, Delivery, Driver, ECANCELED, Reason, Regions, SendCount, WriteHalf};
 use super::super::{IpcListener, IpcStream, Stale};
 use crate::buffer::{Backing, Buffer as _, Lease};
 
@@ -120,6 +125,127 @@ pub(in crate::driver) fn a_numbered_stream_crosses_a_named_pipe_with_no_gap_thro
     let mut received = numbered(0, 600);
     received.extend(receive_all(&mut driver, &mut stream, 300));
     assert_eq!(received, numbered(0, 1500));
+}
+
+/// The bytes of a pipe write that waits in the kernel while its reader reads nothing: more than the
+/// 64 KiB of the buffer of the pipe.
+const WAITING: usize = 1 << 20;
+
+/// On Windows, a cancel of a write that waits in the kernel on a named pipe, an IPC stream or an
+/// adopted pipe end, gives the lease with the exact count of the bytes that went, or the write ends
+/// at its packet with each byte. The reader then reads exactly those bytes, followed by the bytes of
+/// a next write, and a receive on the IPC stream works. A close of a write that waits, whose future
+/// dropped, ends and reports the count that the write owes. Each outcome is a fact of the system, so
+/// the case prints it (R542).
+pub(in crate::driver) fn a_cancel_of_a_named_pipe_write_in_the_kernel_gives_its_exact_count(backend: Backend) {
+    let path = pipe("cancel-write");
+    let mut driver = suite::driver(Config::new(), backend);
+    let mut listener = bind(&mut driver, &path, Stale::Refuse).unwrap();
+    for case in 0..2 {
+        let accept = driver.accept_ipc(&mut listener).unwrap();
+        driver.turn().unwrap();
+        let mut peer = client(&path).unwrap();
+        let mut stream = drive(&mut driver, accept).unwrap().unwrap();
+        if case == 0 {
+            peer.write_all(b"up").unwrap();
+            let (reader, went) = cancel_a_waiting_write(&mut driver, &mut stream, peer, "IPC stream");
+            assert_eq!(receive(&mut driver, &mut stream), b"up");
+            let close = driver.close_ipc(stream).unwrap();
+            drive(&mut driver, close).unwrap();
+            assert!(
+                reader.join().unwrap() == [numbered(0, went), b"next".to_vec()].concat(),
+                "the client read other bytes"
+            );
+        } else {
+            let mut send = driver.send(&mut stream, Lease::from(numbered(0, WAITING))).unwrap();
+            assert!(
+                waits(&mut driver, &mut send),
+                "the write of the IPC stream did not wait"
+            );
+            drop(send);
+            let close = driver.close_ipc(stream).unwrap();
+            let sent = drive(&mut driver, close).unwrap().sent();
+            owed(sent, peer, "IPC stream");
+        }
+    }
+
+    for case in 0..2 {
+        let (end, peer) = overlapped_pipe(false);
+        let mut writer = driver.adopt_writer(end).unwrap();
+        if case == 0 {
+            let (reader, went) = cancel_a_waiting_write(&mut driver, &mut writer, peer, "pipe end");
+            let close = driver.close_writer(writer).unwrap();
+            drive(&mut driver, close).unwrap();
+            assert!(
+                reader.join().unwrap() == [numbered(0, went), b"next".to_vec()].concat(),
+                "the reader read other bytes"
+            );
+        } else {
+            let mut send = driver.send(&mut writer, Lease::from(numbered(0, WAITING))).unwrap();
+            assert!(waits(&mut driver, &mut send), "the write of the pipe end did not wait");
+            drop(send);
+            let close = driver.close_writer(writer).unwrap();
+            let sent = drive(&mut driver, close).unwrap().sent();
+            owed(sent, peer, "pipe end");
+        }
+    }
+}
+
+/// Starts a write of [`WAITING`] numbered bytes on `writer`, which waits while `peer` reads nothing,
+/// and cancels it. Then `peer` reads until the end of the stream on a new thread, and a write of
+/// "next" follows the cancelled one. Gives the reader and the count of the cancelled write.
+fn cancel_a_waiting_write<W: AsMut<WriteHalf>>(
+    driver: &mut Driver,
+    writer: &mut W,
+    mut peer: fs::File,
+    what: &str,
+) -> (thread::JoinHandle<Vec<u8>>, usize) {
+    let mut send = driver.send(writer, Lease::from(numbered(0, WAITING))).unwrap();
+    assert!(waits(driver, &mut send), "the write of the {what} did not wait");
+    send.cancel();
+    for _ in 0..10 {
+        driver.turn().unwrap();
+    }
+    // One poll, which keeps the output when the cancel already ended the write.
+    let early = Pin::new(&mut send).poll(&mut Context::from_waker(Waker::noop()));
+    let ended = early.is_ready();
+    let reader = thread::spawn(move || {
+        let mut read = Vec::new();
+        peer.read_to_end(&mut read).unwrap();
+        read
+    });
+    let (result, lease) = match early {
+        Poll::Ready(output) => output.unwrap(),
+        Poll::Pending => drive(driver, send).unwrap(),
+    };
+    std::println!("R542 {what}: the cancel ended the write before a read: {ended}; the result: {result:?}");
+    assert_eq!(lease.initialized(), WAITING);
+    let went = match result {
+        Ok(count) => count,
+        Err(error) => {
+            assert_eq!(error.raw_os_error(), Some(ECANCELED), "{error}");
+            0
+        }
+    };
+    let next = driver.send(writer, Lease::from(b"next".to_vec())).unwrap();
+    assert_eq!(drive(driver, next).unwrap().0.unwrap(), 4);
+    (reader, went)
+}
+
+/// Checks the count `sent` that the close of a dropped write gives against the bytes that `peer`
+/// reads until the end of the stream.
+fn owed(sent: SendCount, mut peer: fs::File, what: &str) {
+    let mut read = Vec::new();
+    peer.read_to_end(&mut read).unwrap();
+    std::println!(
+        "R542 {what}: the close of a dropped write reported {sent:?}, and the reader read {} bytes",
+        read.len()
+    );
+    match sent {
+        SendCount::Sent(went) => assert!(read == numbered(0, went), "the reader read other bytes"),
+        SendCount::Settled => assert!(read == numbered(0, WAITING), "the reader read other bytes"),
+        SendCount::Unknown => panic!("the close of the {what} reported no count"),
+    }
 }
 
 /// The SID of the user of this process, as `whoami /user` gives it.

@@ -315,7 +315,7 @@ inspection and change, preallocation, sync, rename, unlink, and the NVMe report.
   send ends with part of its bytes only when the connection fails, for example at a reset: the
   packet then gives the count of the bytes that went, and the driver reports it as the progress of
   the send, as on Linux.
-- `CancelIoEx` of a send that runs in the kernel aborts the connection, and its packet gives no
+- `CancelIoEx` of a TCP send that runs in the kernel aborts the connection, and its packet gives no
   count of the bytes that went. So `cancel()` of such a send calls nothing in the kernel. The send
   ends at its packet with its exact count, and the stream stays usable. While the peer does not
   read and the send buffer has no room, for example with `send_buffer: Some(0)`, the cancel waits.
@@ -324,6 +324,9 @@ inspection and change, preallocation, sync, rename, unlink, and the NVMe report.
   teardown of the driver abort such a send in the same way.
 - A send that waits behind another send in the driver has not started, so its cancel gives the
   lease back with `ERROR_OPERATION_ABORTED`, and the direction stays usable.
+- A named pipe, an IPC stream or a pipe end, is not a TCP connection. `CancelIoEx` of its send
+  that waits for the reader ends the send at once with `ERROR_OPERATION_ABORTED`, no byte of it
+  went, and the end stays usable. This ran on Windows Server 2025 x86_64 only.
 - `TcpOptions::reuse_port` has no Windows option: a value gives the error `WSAENOPROTOOPT` (10042),
   and `Driver::options` gives `None`. Windows keeps the buffer sizes that you set, with no doubling.
 - The driver has no `AsFd` on Windows: a port handle is not a handle that another reactor can wait

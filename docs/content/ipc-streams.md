@@ -139,8 +139,8 @@ fn peer_owns_socket(driver: &Driver, stream: &IpcStream, path: &Path) -> std::io
 
 ## Dropped, forgotten, and cancelled operations
 
-The rules of [TCP on the driver](tcp.md#dropped-forgotten-and-cancelled-operations) apply with no
-change:
+The rules of [TCP on the driver](tcp.md#dropped-forgotten-and-cancelled-operations) apply, with
+one difference on Windows for a cancelled send:
 
 - A dropped receive asks for a cancel. Bytes that it took go to the next receive, before it
   submits, in order.
@@ -149,7 +149,11 @@ change:
 - A dropped accept asks for a cancel. A connection that it took goes to the next accept.
 - A connect is ready at once. A drop of its future before it gives the stream closes the stream,
   so its peer reads the end of the stream.
-- An explicit cancel gives the buffer back with its exact progress.
+- An explicit cancel gives the buffer back with its exact progress. On Windows, an IPC stream is a
+  named pipe, and the cancel of a send that waits for the reader ends at once: the send gives
+  `ERROR_OPERATION_ABORTED` (995), no byte of it went, and the stream stays usable (Windows
+  Server 2025 x86_64). The wait of a [TCP send on Windows](iocp.md#differences-from-linux) does
+  not apply here.
 
 ## Close
 
