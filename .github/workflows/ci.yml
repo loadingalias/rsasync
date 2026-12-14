@@ -78,7 +78,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          packages=(build-essential ca-certificates curl xz-utils)
+          packages=(build-essential ca-certificates curl unzip xz-utils)
           dpkg -s "${packages[@]}" > /dev/null 2>&1 && exit 0
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends "${packages[@]}"
@@ -123,6 +123,36 @@ jobs:
 
       - name: Check the Windows build
         run: cargo xtask check --target x86_64-pc-windows-msvc
+
+      # The linker of the Android build: NDK r30. The SHA-256 is the digest of
+      # the archive that the NDK download page names.
+      - name: Restore the Android NDK
+        id: ndk
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/android-ndk-r30
+          key: android-ndk-r30-linux
+
+      - name: Install the Android NDK
+        if: steps.ndk.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          NDK_SHA256: 753611f410d002cfcd3f3dc2ef49aad532089d3180b436c060a90bf0fcb64df2
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/ndk.zip" https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+          echo "$NDK_SHA256  $RUNNER_TEMP/ndk.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$HOME"
+
+      # The driver-only surface with epoll, linked at API 21, the lowest API
+      # level of the NDK (platform-support.md).
+      - name: Check and link the Android build
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$HOME/android-ndk-r30/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
+          cargo xtask check --target aarch64-linux-android
+          cargo test --locked --workspace --no-run --target aarch64-linux-android
 
       - name: cargo xtask test
         shell: bash

@@ -174,7 +174,7 @@ impl UdpOptions {
         if self.dont_fragment {
             rssocket::udp::set_dont_fragment(socket)?;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if self.gro {
             rssocket::udp::set_gro(socket, true)?;
         }
@@ -401,7 +401,7 @@ impl Message {
             } else {
                 self.control.as_mut_ptr().cast()
             },
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             msg_controllen: control_len,
             #[cfg(target_os = "macos")]
             msg_controllen: u32::try_from(control_len).unwrap_or(u32::MAX),
@@ -425,7 +425,7 @@ impl Message {
             msg_iov: &raw mut self.region,
             msg_iovlen: 1,
             msg_control: self.control.as_mut_ptr().cast(),
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             msg_controllen: Control::LEN,
             #[cfg(target_os = "macos")]
             msg_controllen: u32::try_from(Control::LEN).unwrap_or(u32::MAX),
@@ -441,7 +441,7 @@ impl Message {
             self.header.msg_namelen,
             self.header.msg_flags,
             &self.control,
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             self.header.msg_controllen,
             #[cfg(target_os = "macos")]
             usize::try_from(self.header.msg_controllen).unwrap_or(usize::MAX),

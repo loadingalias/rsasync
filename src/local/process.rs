@@ -92,7 +92,7 @@ impl Child {
     ///
     /// A refusal, with `process`, with the reason of [`Driver::adopt_pidfd`], or
     /// `Reason::NoDriver` when no driver runs on this thread.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub fn adopt_pidfd(
         process: std::os::fd::OwnedFd,
         options: ChildOptions,

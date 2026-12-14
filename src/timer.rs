@@ -188,7 +188,7 @@ struct Shared {
     /// The number of the storage in the identity of each of its timers for the hook.
     #[cfg(all(
         feature = "hook",
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(linux_kernel, target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     number: u64,
@@ -241,7 +241,7 @@ impl Timers {
             released: AtomicU32::new(NIL),
             #[cfg(all(
                 feature = "hook",
-                any(target_os = "linux", target_os = "macos", target_os = "windows"),
+                any(linux_kernel, target_os = "macos", target_os = "windows"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             number: crate::hook::home(),

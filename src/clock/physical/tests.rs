@@ -1,6 +1,6 @@
 // The tests need a physical-time source.
 #![cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")),
     target_os = "macos",
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
@@ -34,7 +34,7 @@ fn a_reading_of_the_system_is_the_civil_time_with_the_bound_of_the_system() {
     std::println!("{reading:?}");
     assert_eq!(reading.source(), ReadingSource::SystemClock);
     assert!(reading.estimate().abs_diff(civil_time()) < Duration::from_secs(1));
-    if cfg!(target_os = "linux") {
+    if cfg!(linux_kernel) {
         // The kernel sets an unsynchronized state at a maximum error of 16 s.
         assert!(reading.bound().is_none_or(|bound| bound <= Duration::from_secs(16)));
     } else {
@@ -42,7 +42,7 @@ fn a_reading_of_the_system_is_the_civil_time_with_the_bound_of_the_system() {
     }
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod kernel {
     use core::ffi::c_int;
     use core::future::Future;

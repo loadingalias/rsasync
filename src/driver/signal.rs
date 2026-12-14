@@ -12,7 +12,7 @@
 //!
 //! - lock-free atomic loads, stores, and read-modify-writes on statics;
 //! - `write`, `sigaction`, and `raise`, which POSIX lists as async-signal-safe;
-//! - `__errno_location` on Linux and `__error` on macOS, to keep `errno` of the code that it
+//! - `__errno_location` on Linux, `__errno` on Android, and `__error` on macOS, to keep `errno` of the code that it
 //!   interrupts.
 //!
 //! It takes no lock, allocates nothing, and runs no destructor. The statics are hardware atomics
@@ -53,7 +53,7 @@ use crate::wait::Waiter;
 
 /// The signals 1 to 64 of Linux, or 1 to 31 of macOS, and an unused 0, or the console control
 /// events 0 to 6 of Windows.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const SIGNALS: usize = 65;
 #[cfg(target_os = "macos")]
 const SIGNALS: usize = 32;
@@ -522,17 +522,17 @@ mod sys {
     const SIG_DFL: usize = 0;
 
     /// `SA_RESTART`: a call that the handler interrupts restarts.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     const SA_RESTART: c_int = 0x1000_0000;
     #[cfg(target_os = "macos")]
     const SA_RESTART: c_int = 0x2;
 
     /// The signals whose numbers differ between the systems.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) const SIGUSR1: c_int = 10;
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) const SIGUSR2: c_int = 12;
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) const SIGCHLD: c_int = 17;
     #[cfg(target_os = "macos")]
     pub(super) const SIGUSR1: c_int = 30;
@@ -543,25 +543,25 @@ mod sys {
 
     /// The fault signals: `SIGILL`, `SIGTRAP`, `SIGBUS`, `SIGFPE`, `SIGSEGV`, and `SIGSYS`, and
     /// `SIGEMT` on macOS.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) const FAULTS: [c_int; 6] = [4, 5, 7, 8, 11, 31];
     #[cfg(target_os = "macos")]
     pub(super) const FAULTS: [c_int; 7] = [4, 5, 7, 8, 10, 11, 12];
     /// `SIGKILL` and `SIGSTOP`.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) const UNCATCHABLE: [c_int; 2] = [9, 19];
     #[cfg(target_os = "macos")]
     pub(super) const UNCATCHABLE: [c_int; 2] = [9, 17];
     /// The signals whose default action ignores them or stops the process: `SIGCHLD`, `SIGCONT`,
     /// `SIGURG`, `SIGWINCH`, `SIGTSTP`, `SIGTTIN`, and `SIGTTOU`, and `SIGIO` and `SIGINFO` on macOS.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) const NOT_ENDING: [c_int; 7] = [17, 18, 20, 21, 22, 23, 28];
     #[cfg(target_os = "macos")]
     pub(super) const NOT_ENDING: [c_int; 9] = [16, 18, 19, 20, 21, 22, 23, 28, 29];
 
     /// `struct sigaction`: the handler, a `sigset_t` of 128 bytes, the flags, and the restorer,
     /// which the C library sets.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     #[derive(Clone, Copy)]
     #[repr(C)]
     pub(super) struct SigAction {
@@ -571,14 +571,14 @@ mod sys {
         restorer: usize,
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     const _: () = {
         assert!(size_of::<SigAction>() == 152);
         assert!(core::mem::offset_of!(SigAction, flags) == 136);
         assert!(core::mem::offset_of!(SigAction, restorer) == 144);
     };
 
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     impl SigAction {
         pub(super) const fn new(handler: usize, flags: c_int) -> Self {
             Self {
@@ -629,6 +629,10 @@ mod sys {
         /// `int *__errno_location(void)`: the `errno` of this thread.
         #[cfg(target_os = "linux")]
         #[link_name = "__errno_location"]
+        fn errno_location() -> *mut c_int;
+        /// `int *__errno(void)` of Bionic: the `errno` of this thread.
+        #[cfg(target_os = "android")]
+        #[link_name = "__errno"]
         fn errno_location() -> *mut c_int;
         /// `int *__error(void)`: the `errno` of this thread.
         #[cfg(target_os = "macos")]

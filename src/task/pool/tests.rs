@@ -328,7 +328,7 @@ async fn others_parked() {
 /// The backends of the driver of this target. A parked worker waits in its driver, and a wake ends
 /// that wait.
 const BACKENDS: &[Backend] = cfg_select! {
-    target_os = "linux" => &[Backend::IoUring, Backend::Epoll],
+    linux_kernel => &[Backend::IoUring, Backend::Epoll],
     target_os = "macos" => &[Backend::Kqueue],
     _ => &[Backend::Iocp],
 };

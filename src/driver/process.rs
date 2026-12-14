@@ -42,7 +42,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
@@ -64,12 +64,12 @@ use super::{
     PipeWriter, Reason, Refused, Route, Tag,
 };
 use crate::blocking::{Failed, Job};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use crate::clock::NativeClock;
 use crate::driver::out_of_memory;
 use crate::memory::{items, room};
 use crate::table::OpId;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use crate::time::{Instant, Suspend};
 use crate::uring::Sqe;
 
@@ -113,7 +113,7 @@ fn delay_us(misses: u32) -> u64 {
 
 /// The handle of a child that the driver holds unreaped, through which it signals and reaps the
 /// child: its process descriptor on Linux.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 type Process = OwnedFd;
 
 /// The handle of a child that the driver holds unreaped, through which it signals and reaps the
@@ -140,7 +140,7 @@ fn number(process: &Process) -> c_int {
 }
 
 /// The number that names the child of `process` in a system call: its process descriptor.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn number(process: &Process) -> c_int {
     std::os::fd::AsRawFd::as_raw_fd(process)
 }
@@ -546,7 +546,7 @@ fn grouped(tree: Tree, pid: u32) -> Result<(), Reason> {
 /// The process ID of the child of the process descriptor `process`, from the `Pid:` line of its
 /// `/proc/self/fdinfo` file: `Unsupported` with no such file. The line gives 0 for a process of
 /// another PID namespace, and -1 for one that ended and was reaped, so each is `NotChild`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn pid_of(process: &OwnedFd) -> Result<u32, Reason> {
     use std::io::{Read as _, Write as _};
     // The longest path has 18 bytes and 10 digits. A path this short and the text need no
@@ -597,7 +597,7 @@ struct Slot {
     misses: u32,
     /// The time of the next poll of the exit, after a poll that found no status, on the clock of
     /// the children.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     due: Option<Instant>,
 }
 
@@ -681,14 +681,14 @@ pub(super) struct Children {
     pub(super) ending: bool,
     /// The timer of the children whose poll found no status, a `timerfd`, and the end that it is
     /// armed for. The driver polls it as a control entry while its poll is in flight (`timing`).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     timer: std::fs::File,
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     armed: Option<Instant>,
     /// The clock of the due times and of the end of the timer: `CLOCK_MONOTONIC`, as the timer's.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     clock: NativeClock,
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     timing: bool,
 }
 
@@ -711,20 +711,20 @@ impl Children {
             again: room(children as usize).map_err(out_of_memory)?,
             kept: 0,
             ending: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             timer: unsafe_call::timer()?,
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             armed: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             timing: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             clock: NativeClock::new(Suspend::Pauses).map_err(|_| io::Error::from(io::ErrorKind::Unsupported))?,
         })
     }
 
     /// The timer of the children ended: it takes the end, so the timer is not readable, and the
     /// next miss arms it again.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn timed(&mut self) {
         let mut ends = [0; 8];
         // A timer with no end gives `WouldBlock`, which is the clear state.
@@ -858,11 +858,11 @@ impl Children {
         let Some((result, kept)) = ended else {
             // At most one entry for each child, so the capacity of the list holds it.
             self.again.push(id);
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             let now = self.clock.now();
             if let Some(slot) = self.slot(index) {
                 slot.misses = slot.misses.saturating_add(1);
-                #[cfg(target_os = "linux")]
+                #[cfg(linux_kernel)]
                 {
                     let delay = core::time::Duration::from_micros(delay_us(slot.misses));
                     // A due time past the last instant of the clock never comes.
@@ -910,7 +910,7 @@ fn refusal(errno: i32) -> SignalChildError {
 mod unsafe_call {
     use core::ffi::c_int;
     use std::io;
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
     use super::{Process, SigInfo, sys};
@@ -921,7 +921,7 @@ mod unsafe_call {
     }
 
     /// Whether the kernel gives process descriptors: it opens one for this process.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn descriptors() -> bool {
         // SAFETY: `getpid` names no memory.
         open(unsafe { sys::getpid() }.cast_unsigned()).is_ok()
@@ -935,7 +935,7 @@ mod unsafe_call {
 
     /// The handle of the child `pid`, which the caller holds unreaped: its process descriptor,
     /// which closes on `exec`.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn open(pid: u32) -> io::Result<Process> {
         // SAFETY: `pidfd_open` names no memory.
         let fd = unsafe { sys::syscall(sys::SYS_PIDFD_OPEN, pid, 0_u32) };
@@ -955,7 +955,7 @@ mod unsafe_call {
     }
 
     /// A timer of the monotonic clock that does not block and closes at an exec.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn timer() -> io::Result<std::fs::File> {
         // SAFETY: `timerfd_create` names no memory.
         let fd = unsafe { sys::timerfd_create(sys::CLOCK_MONOTONIC, sys::TFD_NONBLOCK | sys::TFD_CLOEXEC) };
@@ -968,7 +968,7 @@ mod unsafe_call {
 
     /// Arms `timer` to end once after `after`, at least 1 ns, because a time of 0 disarms it. A
     /// timer of `timer` and a time below 2^63 s cannot fail, so the call has no error.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn arm(timer: &std::fs::File, after: core::time::Duration) {
         let spec = sys::ITimerSpec {
             it_value: sys::Timespec {
@@ -983,7 +983,7 @@ mod unsafe_call {
 
     /// The kind of the identity of the child of `process` for `waitid`, and the identity.
     fn identity(process: &Process) -> (c_int, u32) {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         let kind = sys::P_PIDFD;
         #[cfg(target_os = "macos")]
         let kind = sys::P_PID;
@@ -992,7 +992,7 @@ mod unsafe_call {
 
     /// Sends `signal` to the child of `process`: through its process descriptor on Linux, and to
     /// its process ID on macOS.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn send_signal(process: &Process, signal: c_int) -> Result<(), i32> {
         // SAFETY: a null `info` makes the kernel fill the information as `kill` does.
         let result = unsafe {
@@ -1061,7 +1061,7 @@ mod unsafe_call {
 /// The entry of the exit operation of the child of the number `child` ([`number`]): an
 /// `IORING_OP_WAITID` that writes the status into the payload of `held` when `ring` holds, or a
 /// poll of its exit.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn exit_entry(ring: bool, child: c_int, held: &mut Held) -> Sqe {
     match &mut held.payload {
         Payload::Exit(info) if ring => {
@@ -1074,7 +1074,7 @@ fn exit_entry(ring: bool, child: c_int, held: &mut Held) -> Sqe {
 
 /// The entry of the exit operation of the child of the number `child`: a poll of its exit. No
 /// ring of Linux runs on macOS and Windows.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(linux_kernel))]
 fn exit_entry(_ring: bool, child: c_int, _held: &mut Held) -> Sqe {
     exit_poll(child)
 }
@@ -1141,7 +1141,7 @@ impl Driver {
     /// # Errors
     ///
     /// As for [`Driver::adopt_pidfd`].
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(crate) fn adopt_pidfd_movable(
         &mut self,
         process: OwnedFd,
@@ -1194,7 +1194,7 @@ fn adopted(mut child: std::process::Child, tree: Tree) -> Result<Spawned, (Reaso
 
 /// Takes the child of the process descriptor `process`, with the tree `tree`. A refusal gives the
 /// descriptor back.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn adopted_pidfd(process: OwnedFd, tree: Tree) -> Result<Spawned, (Reason, OwnedFd)> {
     // A descriptor of no unreaped child of this process gives `ECHILD`, and one that is no
     // process descriptor gives `EINVAL`.
@@ -1249,7 +1249,7 @@ impl Streams for std::process::Child {
 }
 
 /// A process descriptor has no standard streams for the driver.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Streams for OwnedFd {
     fn streams(&self) -> u32 {
         0
@@ -1511,7 +1511,7 @@ impl Driver {
     /// not lead its group, [`Reason::Unsupported`] for [`Tree::New`], when the kernel gives no
     /// process descriptor, or with no `/proc`, [`Reason::Children`] when each child slot is in use,
     /// or [`Reason::Operations`] or [`Reason::Queue`] when the driver has no room for the operation.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub fn adopt_pidfd(&mut self, process: OwnedFd, options: ChildOptions) -> Result<Child, Refused<OwnedFd>> {
         let registration = self.adopt_into_slot(process, options, Owner::Driver, adopted_pidfd)?;
         Ok(self.driver_child(registration, 0))
@@ -1879,10 +1879,10 @@ impl Driver {
     #[cold]
     #[expect(unsafe_code, reason = "a poll names no memory")]
     fn poll_each_again(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         let (now, mut earliest) = (self.children.clock.now(), None::<Instant>);
         #[cfg_attr(
-            not(target_os = "linux"),
+            not(linux_kernel),
             expect(unused_mut, reason = "only Linux passes over an entry, which waits for its due time")
         )]
         let mut index = 0;
@@ -1897,7 +1897,7 @@ impl Driver {
                 _ => (None, None),
             };
             // One clock gives each instant of the children, so their nanoseconds compare.
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             if let Some(due) = slot
                 .and_then(|slot| slot.due)
                 .filter(|due| due.as_nanos() > now.as_nanos())
@@ -1925,7 +1925,7 @@ impl Driver {
             }
             self.children.again.swap_remove(index);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if let Some(earliest) = earliest {
             self.time_children(earliest.duration_since(now).unwrap_or(core::time::Duration::ZERO));
         }
@@ -1934,7 +1934,7 @@ impl Driver {
     /// Arms the timer of the children to end after `after`, when it has no earlier end, and polls
     /// it as a control entry when no poll of it is in flight. A poll that finds no room in the
     /// queue comes at the next turn.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     #[expect(unsafe_code, reason = "a poll names no memory")]
     fn time_children(&mut self, after: core::time::Duration) {
         let children = &mut self.children;

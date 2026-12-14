@@ -14,9 +14,9 @@ use super::sys::{
 use crate::addr::{AF_INET, AF_INET6, SockAddrInet, SockAddrStorage};
 use crate::udp::{Receive, Received, Refused, Transmit};
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub use linux::{recv_batch, send_batch, set_gro};
 
 #[cfg(target_os = "macos")]
@@ -30,7 +30,7 @@ pub fn configure(socket: BorrowedFd<'_>) -> io::Result<()> {
     let (ipv4, ipv6) = families(socket)?;
     // Linux gives the metadata of the IPv4 datagrams of a dual-stack socket through its IPv4
     // options. macOS gives them through its IPv6 options.
-    if ipv4 && (cfg!(target_os = "linux") || !ipv6) {
+    if ipv4 && (cfg!(linux_kernel) || !ipv6) {
         set(socket, IPPROTO_IP, IP_RECVTOS, 1)?;
         set(socket, IPPROTO_IP, IP_PKTINFO, 1)?;
     }
@@ -45,7 +45,7 @@ pub fn configure(socket: BorrowedFd<'_>) -> io::Result<()> {
 /// MTU is refused with [`Refused::TooLarge`].
 pub fn set_dont_fragment(socket: BorrowedFd<'_>) -> io::Result<()> {
     let (ipv4, ipv6) = families(socket)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     if ipv4 {
         set(socket, IPPROTO_IP, sys::IP_MTU_DISCOVER, sys::IP_PMTUDISC_DO)?;
     }
@@ -54,7 +54,7 @@ pub fn set_dont_fragment(socket: BorrowedFd<'_>) -> io::Result<()> {
         set(socket, IPPROTO_IP, sys::IP_DONTFRAG, 1)?;
     }
     if ipv6 {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         set(socket, IPPROTO_IPV6, sys::IPV6_MTU_DISCOVER, sys::IPV6_PMTUDISC_DO)?;
         set(socket, IPPROTO_IPV6, IPV6_DONTFRAG, 1)?;
     }
@@ -118,7 +118,7 @@ pub(crate) fn receive<'a>(socket: BorrowedFd<'_>, buffer: &'a mut [MaybeUninit<u
         // live during the call. The kernel writes at most their lengths.
         let len = unsafe { sys::recvmsg(socket.as_raw_fd(), &raw mut header, MSG_DONTWAIT) };
         if let Ok(len) = usize::try_from(len) {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             let control_len = header.msg_controllen;
             #[cfg(target_os = "macos")]
             let control_len = usize::try_from(header.msg_controllen).unwrap_or(usize::MAX);
@@ -174,7 +174,7 @@ fn header(
         } else {
             control.as_mut_ptr().cast()
         },
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         msg_controllen: control_len,
         #[cfg(target_os = "macos")]
         msg_controllen: c_uint_len(control_len),
@@ -222,7 +222,7 @@ impl Refused {
             #[cfg(target_os = "macos")]
             _ if segmented => io::Error::new(io::ErrorKind::Unsupported, Self::NoSegmentation),
             Some(EMSGSIZE) => io::Error::new(io::ErrorKind::InvalidInput, Self::TooLarge),
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Some(sys::EIO) if segmented => io::Error::new(io::ErrorKind::Unsupported, Self::NoSegmentation),
             _ => error,
         }

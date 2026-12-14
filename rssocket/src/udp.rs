@@ -24,7 +24,7 @@
 //! when the call gives `WouldBlock`:
 //!
 //! ```
-//! # #[cfg(any(target_os = "linux", target_os = "macos"))]
+//! # #[cfg(any(linux_kernel, target_os = "macos"))]
 //! # fn main() -> std::io::Result<()> {
 //! use std::io;
 //! use std::mem::MaybeUninit;
@@ -76,7 +76,7 @@
 //!     Ok(())
 //! })
 //! # }
-//! # #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+//! # #[cfg(not(any(linux_kernel, target_os = "macos")))]
 //! # fn main() {}
 //! ```
 
@@ -99,7 +99,7 @@ mod tests;
 #[cfg(feature = "std")]
 pub use probe::{Probe, Reason, Verdict};
 
-#[cfg(all(feature = "std", target_os = "linux"))]
+#[cfg(all(feature = "std", linux_kernel))]
 pub use crate::unix::io::set_gro;
 #[cfg(all(feature = "std", unix))]
 pub use crate::unix::io::{configure, recv, recv_batch, send, send_batch, set_dont_fragment};
@@ -113,7 +113,7 @@ pub use crate::windows::io::{configure, recv, recv_batch, send, send_batch, set_
 /// A server on a wildcard socket replies from the address and the link that a datagram came to:
 ///
 /// ```
-/// # #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// # #[cfg(any(linux_kernel, target_os = "macos"))]
 /// # fn main() -> std::io::Result<()> {
 /// use std::mem::MaybeUninit;
 /// use std::net::UdpSocket;
@@ -146,7 +146,7 @@ pub use crate::windows::io::{configure, recv, recv_batch, send, send_batch, set_
 /// assert_eq!((&answer[..len], from), (&b"ping"[..], local.with_port(port)));
 /// # Ok(())
 /// # }
-/// # #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// # #[cfg(not(any(linux_kernel, target_os = "macos")))]
 /// # fn main() {}
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

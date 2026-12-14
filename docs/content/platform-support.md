@@ -1,7 +1,7 @@
 # Platform support
 
 rsasync is in development, and its alpha releases are on crates.io. This page gives the Linux C
-libraries that rsasync supports, the hosts of the io_uring driver, the macOS, iOS, and Windows
+libraries that rsasync supports, the hosts of the io_uring driver, the macOS, iOS, Android, and Windows
 parts of the driver and of `rssocket`, the WebAssembly targets of its portable subset, and
 the evidence that its tests give today. Before 2026-12-03, the crate `rssocket` had the name
 `rsnetwork-udp`. The runs before that date ran it under that name.
@@ -277,6 +277,26 @@ link its tests:
 
 ```sh
 cargo test --locked --workspace --no-run --target aarch64-apple-ios
+```
+
+## Android
+
+The Android target (`aarch64-linux-android`) compiles and links with the linker of the Android NDK
+r30 at API level 21, the lowest API level of that NDK. It gives the driver-only surface on
+[epoll](epoll.md) and the portable subset. The runtime and the local and movable types also compile
+and link for it. The target has no run evidence: no device and no emulator ran its tests. CI checks
+and links the target on each push to `main`.
+
+On Android, the driver always runs epoll, because Android denies io_uring to apps. The runtime reads
+its seed with the `getrandom` system call of Linux 3.17. On an earlier kernel, its start fails with
+`Cause::Seed` and `ENOSYS`: give the seed with `Builder::generator` there.
+
+Use these commands on a Mac with the NDK at `$ANDROID_NDK_HOME` to link its tests. On a Linux host,
+the directory `darwin-x86_64` is `linux-x86_64`.
+
+```sh
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android21-clang"
+cargo test --locked --workspace --no-run --target aarch64-linux-android
 ```
 
 ## Windows

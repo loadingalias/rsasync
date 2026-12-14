@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use crate::uring;
 
 /// The kernel interface that runs the operations of a driver.
@@ -134,7 +134,7 @@ impl fmt::Debug for Features {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Features {
     /// The features that `probed` found.
     pub(super) fn probed(probed: uring::Features) -> Self {
@@ -315,13 +315,13 @@ impl Report {
     }
 
     /// The same report, with the file table `files` in use.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) const fn with_files(self, files: Files) -> Self {
         Self { files, ..self }
     }
 
     /// The same report, with the receives `receives` in use.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) const fn with_receives(self, receives: Shot) -> Self {
         Self { receives, ..self }
     }
@@ -440,7 +440,7 @@ impl Report {
     }
 
     /// The report with what the first use of the wake descriptor found.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) const fn with_rearms_wake(self, rearms_wake: bool) -> Self {
         Self { rearms_wake, ..self }
     }

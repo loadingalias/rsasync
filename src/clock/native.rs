@@ -266,7 +266,7 @@ impl RawMark {
 
 cfg_select! {
     any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")),
         target_os = "macos"
     ) => {
         /// `clock_gettime` of the C library, on Linux and macOS.
@@ -278,11 +278,11 @@ cfg_select! {
 
             /// The clock identifiers: `include/uapi/linux/time.h` of Linux 6.1, and `_time.h` of the
             /// macOS 27.2 SDK, where `clockid_t` is an `enum` of `int` values.
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             const CLOCKS: [c_int; 2] = [CLOCK_BOOTTIME, CLOCK_MONOTONIC];
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             const CLOCK_MONOTONIC: c_int = 1;
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             const CLOCK_BOOTTIME: c_int = 7;
             #[cfg(target_os = "macos")]
             const CLOCKS: [c_int; 2] = [CLOCK_MONOTONIC_RAW, CLOCK_UPTIME_RAW];
@@ -330,7 +330,7 @@ cfg_select! {
                 /// clocks are already raw.
                 pub(super) fn raw() -> Option<(Self, Duration)> {
                     cfg_select! {
-                        target_os = "linux" => Self::checked(CLOCK_MONOTONIC_RAW),
+                        linux_kernel => Self::checked(CLOCK_MONOTONIC_RAW),
                         _ => None,
                     }
                 }

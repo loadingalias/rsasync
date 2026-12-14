@@ -10,16 +10,16 @@ use std::vec::Vec;
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use super::set_gro;
 #[cfg(windows)]
 use super::set_uro;
 use super::{Ecn, Received, Refused, Transmit, configure, recv, recv_batch, send, send_batch, set_dont_fragment};
 #[cfg(windows)]
 use crate::sys::IPPROTO_IP;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(linux_kernel, windows))]
 use crate::sys::IPPROTO_IPV6;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use crate::sys::IPV6_MTU;
 #[cfg(unix)]
 use crate::unix::io::set;
@@ -75,9 +75,9 @@ impl Handle for UdpSocket {
 }
 
 /// Turns coalesced receive on: GRO on Linux, URO on Windows.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(linux_kernel, windows))]
 fn coalesce(socket: &UdpSocket) {
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     set_gro(socket.handle(), true).unwrap();
     #[cfg(windows)]
     set_uro(socket.handle(), true).unwrap();
@@ -176,7 +176,7 @@ fn bytes(len: usize) -> Vec<u8> {
 /// interface unless an administrator adds more, so there each octet gives 127.0.0.1. Windows takes
 /// the same address, so that a test depends on no other address of the host.
 fn loopback(octet: u8) -> Ipv4Addr {
-    Ipv4Addr::new(127, 0, 0, if cfg!(target_os = "linux") { octet } else { 1 })
+    Ipv4Addr::new(127, 0, 0, if cfg!(linux_kernel) { octet } else { 1 })
 }
 
 /// Prepares `socket` to send a datagram above its MTU, and gives the size of such a datagram and
@@ -186,7 +186,7 @@ fn loopback(octet: u8) -> Ipv4Addr {
 /// reach the IP layer. Windows checks no MTU on loopback: there the socket lowers its IPv4 bound to
 /// 1280 bytes with `IP_USER_MTU`, and the datagram takes a path off the host.
 fn above_the_mtu(socket: &UdpSocket) -> (usize, usize) {
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     {
         set(socket.handle(), IPPROTO_IPV6, IPV6_MTU, 1280).unwrap();
         (1400, 1000)
@@ -215,7 +215,7 @@ fn datagram<'a>(destination: SocketAddr, contents: &'a [u8]) -> Transmit<'a> {
 }
 
 /// Three full segments of 1000 bytes and a short last one: each arrives as its own datagram.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(linux_kernel, windows))]
 #[test]
 fn one_segmented_send_arrives_as_one_datagram_for_each_segment() {
     tokio(async {
@@ -238,7 +238,7 @@ fn one_segmented_send_arrives_as_one_datagram_for_each_segment() {
 
 /// Each receive preserves the datagram boundaries and the short final datagram.
 /// A receive that combines datagrams reports their segment size. No extra datagram follows.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(linux_kernel, windows))]
 #[test]
 fn a_coalesced_receive_reports_its_segment_size() {
     tokio(async {
@@ -255,7 +255,7 @@ fn a_coalesced_receive_reports_its_segment_size() {
         let mut expected = contents.chunks(1000);
         for _ in 0..expected.len() {
             let (bytes, received) = recv_on(&receiver, &mut buffer).await;
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             assert_eq!(bytes.len(), contents.len(), "Linux loopback combines this send");
             assert!(!bytes.is_empty() && !received.truncated);
             assert_eq!(received.metadata.segment_size, (bytes.len() > 1000).then_some(1000));
@@ -374,7 +374,7 @@ fn a_link_local_destination_keeps_the_index_of_its_interface() {
 fn loopback_link_local(port: u16) -> SocketAddr {
     let name = if cfg!(target_os = "macos") {
         "fe80::1%lo0"
-    } else if cfg!(target_os = "linux") {
+    } else if cfg!(linux_kernel) {
         "fe80::1%lo"
     } else {
         "fe80::1%1"
@@ -685,7 +685,7 @@ fn a_segment_size_is_refused_and_sends_nothing() {
 /// A probe over loopback, with segmentation and coalesced receive on, finds the path valid: each
 /// segment arrives once with its boundaries, as its own datagram or in a coalesced receive with
 /// its segment size.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(linux_kernel, windows))]
 #[test]
 fn a_probe_over_loopback_finds_the_offload_valid() {
     use core::num::{NonZeroU8, NonZeroU16};

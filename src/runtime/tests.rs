@@ -41,11 +41,7 @@ fn completed<T: core::fmt::Debug>(outcome: TaskOutcome<T>) -> T {
 
 /// The directory that lists the open descriptors of this process.
 #[cfg(unix)]
-const DESCRIPTORS: &str = if cfg!(target_os = "linux") {
-    "/proc/self/fd"
-} else {
-    "/dev/fd"
-};
+const DESCRIPTORS: &str = if cfg!(linux_kernel) { "/proc/self/fd" } else { "/dev/fd" };
 
 /// The open descriptors of this process. The descriptor of the listing itself is closed again, so
 /// it is not in the list.
@@ -62,7 +58,7 @@ fn descriptors() -> Vec<u32> {
 }
 
 /// The threads of this process: each thread ID with its name.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn threads() -> Vec<(String, String)> {
     std::fs::read_dir("/proc/self/task")
         .unwrap()
@@ -79,7 +75,7 @@ fn threads() -> Vec<(String, String)> {
 
 /// The CPU time of the thread of this process named `name`: the first field of its `schedstat`,
 /// its time on a CPU in nanoseconds.
-#[cfg(all(target_os = "linux", feature = "movable"))]
+#[cfg(all(linux_kernel, feature = "movable"))]
 fn cpu_time(name: &str) -> Duration {
     let (id, _) = threads()
         .into_iter()
@@ -189,7 +185,7 @@ struct Limit {
 /// `RLIMIT_NOFILE`: of `include/uapi/asm-generic/resource.h` on Linux, which x86_64 and aarch64
 /// use, and of `sys/resource.h` of the macOS 27.2 SDK, where 7 is `RLIMIT_NPROC`.
 #[cfg(unix)]
-const RLIMIT_NOFILE: c_int = if cfg!(target_os = "linux") { 7 } else { 8 };
+const RLIMIT_NOFILE: c_int = if cfg!(linux_kernel) { 7 } else { 8 };
 
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "the C library of each target gives these functions")]
@@ -331,13 +327,13 @@ fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_co
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back_on_io_uring() {
     a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back(Backend::IoUring);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back_on_epoll() {
     a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_comes_back(Backend::Epoll);
 }
@@ -400,7 +396,7 @@ fn a_cancel_ends_a_factory_spawn_before_or_after_its_worker_places_it() {
 
 /// The first CPU of the physical core of `cpu`, from the topology files of the kernel: a list in
 /// ascending order begins with it.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn first_sibling(cpu: u32) -> u32 {
     let path = alloc::format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
     let siblings = std::fs::read_to_string(path).unwrap();
@@ -410,7 +406,7 @@ fn first_sibling(cpu: u32) -> u32 {
 /// Each worker of `Dedicated` runs on one CPU, of a physical core that no other worker has, and its
 /// thread reports the same CPU as the start.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn dedicated_placement_pins_each_worker_to_one_cpu_of_its_own_physical_core() {
     let mut cores: Vec<u32> = sys::affinity().unwrap().iter().map(first_sibling).collect();
     cores.sort_unstable();
@@ -439,7 +435,7 @@ fn dedicated_placement_pins_each_worker_to_one_cpu_of_its_own_physical_core() {
 /// An exact CPU that is not in the CPU set of the process runs its worker unpinned with the
 /// fallback in the report, and a strict selection refuses the plan before a worker starts.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn an_exact_cpu_outside_the_cpu_set_runs_unpinned_and_a_strict_plan_refuses() {
     let allowed = sys::affinity().unwrap();
     let inside = allowed.iter().next().unwrap();
@@ -659,13 +655,13 @@ fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released(back
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released_on_io_uring() {
     block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released(Backend::IoUring);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released_on_epoll() {
     block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released(Backend::Epoll);
 }
@@ -718,13 +714,13 @@ fn a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_d
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver_on_io_uring() {
     a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver(Backend::IoUring);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver_on_epoll() {
     a_wake_from_another_thread_ends_the_wait_after_the_first_operation_made_the_driver(Backend::Epoll);
 }
@@ -1143,7 +1139,7 @@ fn a_spawn_after_the_start_of_a_shutdown_refuses_with_closed() {
 #[cfg(unix)]
 fn zombie(pid: u32) -> Option<bool> {
     cfg_select! {
-        target_os = "linux" => {
+        linux_kernel => {
             let stat = std::fs::read_to_string(alloc::format!("/proc/{pid}/stat")).ok()?;
             Some(stat.contains(") Z "))
         }
@@ -1205,7 +1201,7 @@ fn a_kill_child_dies_and_a_keep_child_runs_on_and_the_report_counts_it() {
 /// The report of a plan gives the mode of each worker, and the CPUs that it shares with another
 /// worker: none for workers pinned to two CPUs, and each CPU of the process for unpinned workers.
 #[test]
-#[cfg(all(target_os = "linux", feature = "movable"))]
+#[cfg(all(linux_kernel, feature = "movable"))]
 fn the_report_gives_the_mode_of_each_worker_and_the_cpus_that_it_shares() {
     let allowed = sys::affinity().unwrap();
     let mut cpus = allowed.iter();
@@ -1232,7 +1228,7 @@ fn the_report_gives_the_mode_of_each_worker_and_the_cpus_that_it_shares() {
 /// A plan with more workers than CPUs refuses before a worker starts, with both counts, and the
 /// same plan starts when the builder allows oversubscription.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_plan_with_more_workers_than_cpus_refuses_unless_the_builder_allows_oversubscription() {
     let cpus = sys::affinity().unwrap().len();
     #[cfg(feature = "movable")]
@@ -1435,7 +1431,7 @@ fn a_shutdown_waits_for_the_running_compute_job_and_reports_the_jobs() {
 /// The plan counts the compute threads with the workers: one thread more than the CPUs refuses,
 /// and a plan that fits reports its compute threads, which share each CPU of each worker.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn the_plan_counts_the_compute_threads_with_the_workers_and_reports_them() {
     let allowed = sys::affinity().unwrap();
     let cpus = allowed.len();

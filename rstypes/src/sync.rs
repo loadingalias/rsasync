@@ -76,7 +76,7 @@ pub(crate) const fn arc_size<T>() -> usize {
 /// The identity of the current thread: not zero, and no two live threads have the same one. A
 /// thread that starts after another thread ended can have the identity of that thread.
 ///
-/// On Linux on AArch64 and x86_64, it is the thread pointer, one read of a register. Elsewhere it
+/// On Linux and Android on AArch64 and x86_64, it is the thread pointer, one read of a register. Elsewhere it
 /// is the address of a value of the thread, which can be a call.
 #[cfg(any(feature = "std", all(test, loom)))]
 pub(crate) fn thread() -> usize {
@@ -87,7 +87,10 @@ pub(crate) fn thread() -> usize {
             }
             THREAD.with(|thread| core::ptr::from_ref(thread).addr())
         }
-        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")) => thread_pointer(),
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ) => thread_pointer(),
         _ => {
             std::thread_local! {
                 static THREAD: u8 = const { 0 };
@@ -98,17 +101,17 @@ pub(crate) fn thread() -> usize {
 }
 
 /// The thread pointer of the current thread: the address of its thread control block, which the
-/// C library of Linux keeps in `TPIDR_EL0` on AArch64 and at `fs:0` on x86_64.
+/// C library of Linux and Bionic of Android keep in `TPIDR_EL0` on AArch64 and at `fs:0` on x86_64.
 #[cfg(all(
     feature = "std",
     not(all(test, loom)),
-    target_os = "linux",
+    any(target_os = "linux", target_os = "android"),
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 #[expect(unsafe_code, reason = "the read of the thread pointer has no effect")]
 fn thread_pointer() -> usize {
     let pointer: usize;
-    // SAFETY: the instruction reads the thread pointer, which each Linux thread has, and changes
+    // SAFETY: the instruction reads the thread pointer, which each thread of the kernel has, and changes
     // no memory, no stack, and no flag.
     unsafe {
         cfg_select! {

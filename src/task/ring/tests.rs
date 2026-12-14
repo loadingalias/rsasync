@@ -65,7 +65,7 @@ fn driver(owner: &RingOwner) -> core::cell::RefMut<'_, Driver> {
 #[cfg(unix)]
 fn take(interrupts: &File) -> u64 {
     cfg_select! {
-        target_os = "linux" => {
+        linux_kernel => {
             let mut count = [0; 8];
             (&*interrupts).read(&mut count).map_or(0, |_| u64::from_ne_bytes(count))
         }
@@ -143,7 +143,7 @@ fn a_burst_of_wakes_from_threads_with_no_ring_signals_once_for_each_batch() {
 /// alone ends the wait of the home in its ring: the wake descriptor of the home gets no
 /// write. The wakes, the message, and its submit allocate nothing.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_wake_from_a_thread_with_a_ring_ends_the_wait_of_its_home_by_a_message() {
     const TASKS: usize = 8;
     let (wakers, received) = mpsc::channel::<Vec<Waker>>();
@@ -360,13 +360,13 @@ fn signals_do_not_delay_the_timer_of_a_parked_owner(backend: Backend) {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn signals_do_not_delay_the_timer_of_a_parked_owner_on_io_uring() {
     signals_do_not_delay_the_timer_of_a_parked_owner(Backend::IoUring);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn signals_do_not_delay_the_timer_of_a_parked_owner_on_epoll() {
     signals_do_not_delay_the_timer_of_a_parked_owner(Backend::Epoll);
 }

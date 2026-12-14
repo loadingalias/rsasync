@@ -20,7 +20,7 @@ pub(crate) struct Alarm {
     suspend: Suspend,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod sys {
     use core::ffi::{c_int, c_void};
 
@@ -122,7 +122,7 @@ fn owned(fd: core::ffi::c_int) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(
     unsafe_code,
     reason = "each call takes the descriptor of the timer and memory of this frame"

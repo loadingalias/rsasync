@@ -70,20 +70,20 @@ use crate::wait::Waiter;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod gate;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod watch;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) use watch::Watched;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) use watch::Watches;
 
 /// The readiness registration of the reads of a movable stream: only Linux registers one (R429).
 /// It has the form of the registration of Linux, so each target makes it with `default`.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(linux_kernel))]
 #[derive(Debug, Default)]
 pub(crate) struct Watched(());
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(linux_kernel))]
 impl Watched {
     /// Ends the registration: there is none.
     #[expect(clippy::unused_self, reason = "the registration of Linux has the same call")]
@@ -154,7 +154,7 @@ pub(crate) struct Descriptor {
     /// Data of a stream can wait: an event of its readiness registration came after the last
     /// receive took the mark, or that receive filled its buffer. Its waiter is the receive that
     /// waits for the next event (R429).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     readable: crate::wait::Mark,
     /// The driver whose port the socket joined at its first operation, [`UNJOINED`] before it, and
     /// [`NO_PORT`] when that port refused it. The socket stays on that port for its life.
@@ -288,7 +288,7 @@ impl Descriptor {
     /// An event of the readiness registration of the stream: data came, the peer ended its write
     /// side, or the socket failed. The receive that waits polls again, and each later receive
     /// calls the socket after an end of its reads.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     fn mark_readable(&self, ended: bool) {
         self.readable.publish(ended);
     }
@@ -296,13 +296,13 @@ impl Descriptor {
     /// Takes the mark of readable data before a receive calls the socket. Else the waker of `cx`
     /// waits for the next event of the readiness registration. An event between the take and
     /// the call marks again, so no data waits with no mark.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(crate) fn poll_readable(&self, cx: &Context<'_>) -> Poll<()> {
         self.readable.poll_take(cx)
     }
 
     /// Wakes the receive that waits for readiness, for example for its cancel.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(crate) fn wake_reader(&self) {
         self.readable.wake();
     }
@@ -348,7 +348,7 @@ impl Room {
             gate: gate::Gate::new(),
             _lock: lock,
             empty: AtomicBool::new(false),
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             readable: crate::wait::Mark::new(true),
             #[cfg(target_os = "windows")]
             port: core::sync::atomic::AtomicU64::new(UNJOINED),
@@ -1024,7 +1024,7 @@ impl Direction {
         fd: &PlainFd,
         buffer: Backing,
     ) -> Result<Option<Backing>, Refused<Backing>> {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if self.tail.is_none() && self.chain.is_none() && driver.queue.is_ring() && driver.control.is_none() {
             if !watch.is_some()
                 && let Some(watched) = driver.watch(fd)
@@ -1035,7 +1035,7 @@ impl Direction {
                 return Ok(Some(buffer));
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(linux_kernel))]
         let _unused = watch;
         self.recv(driver, fd, buffer).map(|()| None)
     }
@@ -1202,7 +1202,7 @@ impl Direction {
     /// their operations, and the readiness registration `watch` of a stream, and ends after each
     /// one ended. Gives the place of the close. A refusal gives each part back, and changes nothing.
     #[cfg_attr(
-        target_os = "linux",
+        linux_kernel,
         expect(clippy::result_large_err, reason = "a refusal gives each part of the resource back")
     )]
     pub(crate) fn close(
@@ -1517,7 +1517,7 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
 /// Receives into `loan` from the stream `fd` with no wait, on this thread (R429). Gives the result
 /// of the call, or its negated `errno`, and `None` when no data waits (`EAGAIN`). A full loan marks
 /// the stream readable again, because more data can wait.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(
     unsafe_code,
     reason = "the kernel wrote the bytes that the result counts into the loan"
@@ -1542,7 +1542,7 @@ pub(crate) fn recv_now(fd: &PlainFd, loan: &mut WriteLoan<Backing>) -> Option<i3
 
 /// The descriptor of the operation of `held` on a pipe end that no driver owns, for the next step
 /// of its call on a ring that waits for the readiness of a pipe first (`Driver::step_pipes`).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) fn pipe_fd(held: &Held) -> Option<RawFd> {
     held.plain
         .as_ref()
@@ -1863,9 +1863,7 @@ impl Driver {
     /// own.
     pub(super) fn polls_pipes(&self) -> bool {
         cfg_select! {
-            target_os = "linux" => {
-                !matches!(self.queue, super::queue::Queue::Ring(_)) || self.resources.waits_for_pipes()
-            }
+            linux_kernel => !matches!(self.queue, super::queue::Queue::Ring(_)) || self.resources.waits_for_pipes(),
             _ => true,
         }
     }

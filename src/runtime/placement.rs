@@ -73,13 +73,13 @@ impl CpuSet {
     }
 
     /// The words of the mask, for the system calls of affinity.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) const fn words(&self) -> &[u64; WORDS] {
         &self.words
     }
 
     /// The words of the mask, for `sched_getaffinity`.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) const fn words_mut(&mut self) -> &mut [u64; WORDS] {
         &mut self.words
     }

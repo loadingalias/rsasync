@@ -22,11 +22,11 @@ macos-private-batch = ["std"]
 ktls = ["std"]
 
 # The tests of datagram I/O through a socket that Tokio owns.
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dev-dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))'.dev-dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt"] }
 
 # The kTLS tests open and seal each record with the AEAD of rscrypto, independently of the kernel.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
 rscrypto = { workspace = true, features = ["alloc", "aes-gcm", "chacha20poly1305"] }
 
 [lints]

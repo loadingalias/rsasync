@@ -4,7 +4,7 @@ use core::mem::{offset_of, size_of};
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 /// `sa_family_t`, or `ADDRESS_FAMILY` of Windows: the type of an address family.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(linux_kernel, target_os = "windows"))]
 pub type SaFamily = u16;
 /// `sa_family_t`: the type of an address family.
 #[cfg(target_os = "macos")]
@@ -13,7 +13,7 @@ pub type SaFamily = u8;
 /// The address family of IPv4 (`AF_INET`).
 pub const AF_INET: SaFamily = 2;
 /// The address family of IPv6 (`AF_INET6`).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub const AF_INET6: SaFamily = 10;
 /// The address family of IPv6 (`AF_INET6`).
 #[cfg(target_os = "macos")]

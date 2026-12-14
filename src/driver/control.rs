@@ -16,7 +16,7 @@ use crate::uring::Cqe;
 /// The result that a cancel of an operation that already runs gives: `EALREADY` on Linux
 /// (`include/uapi/asm-generic/errno.h`) and macOS (`sys/errno.h`), and `WSAEALREADY` (`winerror.h`)
 /// on Windows.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const EALREADY: i32 = 114;
 #[cfg(target_os = "macos")]
 const EALREADY: i32 = 37;

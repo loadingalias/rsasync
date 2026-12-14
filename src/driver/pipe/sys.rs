@@ -8,7 +8,7 @@ use core::ffi::c_int;
 
 #[cfg(target_os = "macos")]
 pub(super) use super::super::poller::sys::{F_SETFL, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, fcntl};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) use super::super::sys::{
     F_GETFL, F_GETPIPE_SZ, F_SETFL, O_ACCMODE, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, fcntl,
 };
@@ -26,7 +26,7 @@ const S_IFMT: u16 = 0o170_000;
 const S_IFIFO: u16 = 0o010_000;
 
 /// Whether `fd` is a pipe or a FIFO: only those have a capacity of a pipe on Linux.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "fcntl names no memory with this command")]
 pub(super) fn is_pipe(fd: c_int) -> bool {
     // SAFETY: the command names no memory.

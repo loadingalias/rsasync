@@ -7,13 +7,13 @@
 #![expect(clippy::print_stdout, reason = "a measurement prints its table")]
 
 /// The reads of one cost sample.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")))]
 const READS: u32 = 10_000_000;
 /// The cost samples of each operation. The table gives their median.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")))]
 const SAMPLES: usize = 7;
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn main() {
     use core::ffi::{c_int, c_long};
     use core::hint::black_box;
@@ -97,7 +97,7 @@ fn main() {
 }
 
 /// Measured physical time needs Linux on x86_64 or aarch64.
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn main() {
     println!("measured physical time needs Linux on x86_64 or aarch64");
 }

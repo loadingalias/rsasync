@@ -14,7 +14,9 @@ components = ["clippy", "rustfmt", "rust-analyzer", "rust-src", "miri"]
 # host; a link, and thus a test, needs a Windows host (E4). On aarch64-apple-ios,
 # the same command lints the driver-only surface with kqueue, and on macOS
 # `cargo test --no-run --target aarch64-apple-ios` links its test binaries with
-# Xcode: a link shows a symbol that the iOS C library lacks. Nothing runs there.
+# Xcode: a link shows a symbol that the iOS C library lacks. On aarch64-linux-android,
+# the same commands lint and link the driver-only surface with epoll, with the linker of
+# the Android NDK. Nothing runs there.
 targets = [
     "wasm32v1-none",
     "wasm32-unknown-unknown",
@@ -25,4 +27,5 @@ targets = [
     "aarch64-pc-windows-msvc",
     "x86_64-apple-darwin",
     "aarch64-apple-ios",
+    "aarch64-linux-android",
 ]

@@ -40,14 +40,14 @@ use crate::uring::Sqe;
 /// `ENOBUFS` (`include/uapi/asm-generic/errno.h`, and `sys/errno.h` of macOS), on Windows
 /// `WSAENOBUFS` (`winerror.h`): a selecting receive found no free buffer, and the data stays in
 /// the socket.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const ENOBUFS: i32 = 105;
 #[cfg(target_os = "macos")]
 pub(super) const ENOBUFS: i32 = 55;
 #[cfg(target_os = "windows")]
 pub(super) const ENOBUFS: i32 = 10055;
 /// `EAGAIN`, on Windows `WSAEWOULDBLOCK`: a receive with no wait found no datagram.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const EAGAIN: i32 = 11;
 #[cfg(target_os = "macos")]
 pub(super) const EAGAIN: i32 = 35;
@@ -575,7 +575,7 @@ impl Regions {
         self.vectors();
         self.header = MsgHdr {
             msg_iov: self.vectors.as_mut_ptr(),
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             msg_iovlen: self.vectors.len(),
             // The kernel refuses a count above `IOV_MAX`, also one above `int`.
             #[cfg(target_os = "macos")]
@@ -4136,7 +4136,7 @@ pub(super) enum Path {
     /// A pipe end on a ring that reads a pipe that blocks only on a kernel worker thread: a poll
     /// for the direction of the operation, and then its read or write, which ends at once on the
     /// descriptor with `O_NONBLOCK` (`Driver::step_pipes`).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     PipeAfterPoll,
 }
 
@@ -4146,7 +4146,7 @@ impl Path {
     pub(super) fn of(medium: Medium, polls: bool) -> Self {
         match medium {
             Medium::Pipe if polls => cfg_select! {
-                target_os = "linux" => Self::PipeAfterPoll,
+                linux_kernel => Self::PipeAfterPoll,
                 _ => Self::Pipe,
             },
             Medium::Pipe => Self::Pipe,
@@ -4161,9 +4161,9 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
     let pipe = match path {
         Path::Socket => false,
         Path::Pipe => true,
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         Path::PipeAfterPoll if kind.writes() => return Sqe::poll_writable(fd),
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         Path::PipeAfterPoll => return Sqe::poll_readable(fd),
     };
     match (kind, &mut held.payload, held.loan.as_mut()) {
@@ -4385,7 +4385,7 @@ const _: () = assert!(size_of::<c_int>() == 4);
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "the C library gives a new descriptor")]
 pub(super) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<Handle> {
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let kind = kind | sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC;
     // SAFETY: the call takes no pointer.
     let fd = unsafe { sys::socket(c_int::from(family), kind, 0) };

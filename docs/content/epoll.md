@@ -16,6 +16,10 @@ rsasync is in development, and the epoll backend is not in a published release y
 | `Config::new().backend(Backend::Epoll)` | epoll | epoll |
 | `Config::new().backend(Backend::Kqueue)`, `Backend::Iocp`, or `Backend::IoRing` | `Driver::new` gives `Error::Refused` with the kind `Unsupported` | `Driver::new` gives `Error::Refused` with the kind `Unsupported` |
 
+On Android, the driver always runs epoll, because Android denies io_uring to apps. The driver makes
+no ring there, so `fallback()` is `None`, and `Config::new().backend(Backend::IoUring)` gives
+`Error::Refused` with the kind `Unsupported`.
+
 The [capability report](capability-report.md) states the selection:
 
 ```rust

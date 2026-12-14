@@ -46,7 +46,7 @@ use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::time::{ClockDomain, Instant, TimeError};
 
-#[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "ntp", any(linux_kernel, target_os = "macos")))]
 pub use measured::ChaCha20Rng;
 #[cfg(feature = "std")]
 pub use measured::{
@@ -152,7 +152,7 @@ impl fmt::Debug for InjectedClock {
     feature = "local",
     all(
         feature = "driver",
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(linux_kernel, target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -166,7 +166,7 @@ pub(crate) struct Until {
     feature = "local",
     all(
         feature = "driver",
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(linux_kernel, target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]

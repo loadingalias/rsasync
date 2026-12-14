@@ -2,9 +2,9 @@
 //! system. An item with the same name has the same meaning on each system, with the value and the layout of that
 //! system.
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub use linux::*;
 
 #[cfg(target_os = "macos")]

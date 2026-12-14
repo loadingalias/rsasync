@@ -88,7 +88,7 @@ struct Sample {
 
 cfg_select! {
     any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")),
         target_os = "macos",
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ) => {
@@ -107,7 +107,7 @@ cfg_select! {
                 }
 
                 pub(super) fn read(self) -> Sample {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(linux_kernel)]
                     if let Some(sample) = kernel::read() {
                         return sample;
                     }
@@ -120,7 +120,7 @@ cfg_select! {
 
             /// `adjtimex` of the C library, on Linux: the civil time and the maximum error of the
             /// kernel.
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             pub(super) mod kernel {
                 use core::ffi::{c_int, c_long, c_uint};
                 use core::time::Duration;
@@ -181,10 +181,13 @@ cfg_select! {
 
                 #[expect(unsafe_code, reason = "the C library of each Linux target gives this function")]
                 unsafe extern "C" {
-                    /// `int adjtimex(struct timex *buf)`. With `modes` 0 it only reads, and each user can
-                    /// call it.
-                    fn adjtimex(buf: *mut Timex) -> c_int;
+                    /// `long syscall(long number, ...)`: `adjtimex`, which Bionic gives only from API 24.
+                    fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
                 }
+
+                /// The system call number of `adjtimex`. With `modes` 0 it only reads, and each user
+                /// can call it.
+                const SYS_ADJTIMEX: core::ffi::c_long = if cfg!(target_arch = "aarch64") { 171 } else { 159 };
 
                 /// One call gives the time and its maximum error together. `None` when the call fails,
                 /// for example in a sandbox that refuses it.
@@ -192,7 +195,8 @@ cfg_select! {
                 pub(super) fn read() -> Option<Sample> {
                     let mut timex = Timex::default();
                     // SAFETY: `timex` is a valid `struct timex`, and `modes` 0 makes the call only read.
-                    let state = unsafe { adjtimex(&raw mut timex) };
+                    // The state of the clock is a small `int`.
+                    let state = c_int::try_from(unsafe { syscall(SYS_ADJTIMEX, &raw mut timex) }).unwrap_or(-1);
                     (state != -1).then(|| decode(state, &timex))
                 }
 

@@ -9,14 +9,14 @@ use core::num::NonZeroU32;
 use crate::udp::{Ecn, Metadata, ScopedIp, Transmit};
 
 use super::sys::{CMSG_HEADER, IP_PKTINFO, IP_TOS, IPPROTO_IP, IPPROTO_IPV6, IPV6_PKTINFO, IPV6_TCLASS};
-#[cfg(all(target_os = "linux", feature = "ktls"))]
+#[cfg(all(linux_kernel, feature = "ktls"))]
 use super::sys::{SOL_TLS, TLS_GET_RECORD_TYPE, TLS_SET_RECORD_TYPE};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use super::sys::{SOL_UDP, UDP_GRO, UDP_SEGMENT};
 
 /// The type of the control message with the traffic class of a received IPv4 datagram: Linux gives `IP_TOS`, and
 /// macOS gives `IP_RECVTOS`. Each gives one byte.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const RECEIVED_TOS: c_int = IP_TOS;
 /// The type of the control message with the traffic class of a received IPv4 datagram: Linux gives `IP_TOS`, and
 /// macOS gives `IP_RECVTOS`. Each gives one byte.
@@ -65,7 +65,7 @@ impl Control {
             SocketAddr::V6(address) => address.ip().to_ipv4_mapped().is_some(),
         });
         let mut len = 0;
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if let Some(size) = transmit.segment_size {
             len = self.push(len, SOL_UDP, UDP_SEGMENT, &size.to_ne_bytes());
         }
@@ -105,7 +105,7 @@ impl Control {
         let mut metadata = Metadata::default();
         for (level, kind, data) in self.messages(len) {
             match (level, kind) {
-                #[cfg(target_os = "linux")]
+                #[cfg(linux_kernel)]
                 (SOL_UDP, UDP_GRO) if data.len() >= 4 => {
                     metadata.segment_size = usize::try_from(c_int::from_ne_bytes(array(data))).ok();
                 }
@@ -133,14 +133,14 @@ impl Control {
 
     /// Writes the control message of a kernel TLS send: the content type of its records. Gives its
     /// length, for `msg_controllen`.
-    #[cfg(all(target_os = "linux", feature = "ktls"))]
+    #[cfg(all(linux_kernel, feature = "ktls"))]
     pub fn encode_record_type(&mut self, content_type: u8) -> usize {
         self.push(0, SOL_TLS, TLS_SET_RECORD_TYPE, &[content_type])
     }
 
     /// Reads the content type of a received kernel TLS record from the first `len` bytes, or
     /// `None` when they have no such message.
-    #[cfg(all(target_os = "linux", feature = "ktls"))]
+    #[cfg(all(linux_kernel, feature = "ktls"))]
     #[must_use]
     pub fn decode_record_type(&self, len: usize) -> Option<u8> {
         self.messages(len)
@@ -192,7 +192,7 @@ const fn aligned(len: usize) -> usize {
 }
 
 /// Reads `cmsg_len`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn length(field: &[u8]) -> usize {
     usize::from_ne_bytes(array(field))
 }
@@ -204,7 +204,7 @@ fn length(field: &[u8]) -> usize {
 }
 
 /// Writes `cmsg_len`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn put_length(field: &mut [u8], len: usize) {
     field.copy_from_slice(&len.to_ne_bytes());
 }

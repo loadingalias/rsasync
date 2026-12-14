@@ -6,6 +6,13 @@
 //! It is a test binary of its own, because a binary has one global allocator, and the unit tests
 //! of the crate have theirs.
 #![cfg(feature = "local")]
+#![cfg_attr(
+    target_os = "android",
+    expect(
+        clippy::missing_const_for_thread_local,
+        reason = "each initializer is const: Clippy misreads the emulated thread-locals of Android"
+    )
+)]
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::assert_matches;
@@ -158,7 +165,7 @@ fn a_refusal_report_completes_under_an_allocator_that_refuses_each_request() {
 /// fails this test.
 #[cfg(all(
     feature = "hook",
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]

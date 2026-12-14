@@ -15,10 +15,10 @@ use super::placement::CpuSet;
 use super::placement::MAX_CPUS;
 use crate::memory::push;
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod linux;
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) use linux::discover;
 
 /// The CPU limit of the cgroup of the process (`cpu.max` of cgroup v2), the smallest on its path.

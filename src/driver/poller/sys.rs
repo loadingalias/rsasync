@@ -16,7 +16,7 @@
 #[cfg(target_os = "macos")]
 use core::ffi::c_long;
 use core::ffi::{c_char, c_int, c_void};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::ffi::{c_long, c_uint};
 #[cfg(target_os = "macos")]
 use core::mem::{offset_of, size_of};
@@ -41,7 +41,7 @@ unsafe extern "C" {
     pub(super) fn shutdown(sockfd: c_int, how: c_int) -> c_int;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
     /// `int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)`.
@@ -245,22 +245,22 @@ const _: () = {
 
 /// The system call numbers of `preadv2`, `pwritev2`, and `renameat2`. The C library of each
 /// target does not always give these functions, so the poller enters the kernel directly.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(linux_kernel, target_arch = "x86_64"))]
 pub(super) const SYS_PREADV2: c_long = 327;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(linux_kernel, target_arch = "x86_64"))]
 pub(super) const SYS_PWRITEV2: c_long = 328;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(linux_kernel, target_arch = "x86_64"))]
 pub(super) const SYS_RENAMEAT2: c_long = 316;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(linux_kernel, target_arch = "aarch64"))]
 pub(super) const SYS_PREADV2: c_long = 286;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(linux_kernel, target_arch = "aarch64"))]
 pub(super) const SYS_PWRITEV2: c_long = 287;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(linux_kernel, target_arch = "aarch64"))]
 pub(super) const SYS_RENAMEAT2: c_long = 276;
 
 /// The option of the pending error of a socket (`include/uapi/asm-generic/socket.h`, and
 /// `sys/socket.h` of macOS).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const SO_ERROR: c_int = 4;
 #[cfg(target_os = "macos")]
 pub(super) const SO_ERROR: c_int = 0x1007;
@@ -270,11 +270,11 @@ pub(super) const ENOENT: i32 = 2;
 #[cfg(target_os = "macos")]
 pub(super) const ESRCH: i32 = 3;
 pub(super) const EINVAL: i32 = 22;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const EAGAIN: i32 = 11;
 #[cfg(target_os = "macos")]
 pub(super) const EAGAIN: i32 = 35;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const ENOBUFS: i32 = 105;
 #[cfg(target_os = "macos")]
 pub(super) const ENOBUFS: i32 = 55;
@@ -282,7 +282,7 @@ pub(super) const ENOBUFS: i32 = 55;
 /// `ENOBUFS`.
 #[cfg(target_os = "macos")]
 pub(super) const ENOMEM: i32 = 12;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const EINPROGRESS: i32 = 115;
 #[cfg(target_os = "macos")]
 pub(super) const EINPROGRESS: i32 = 36;

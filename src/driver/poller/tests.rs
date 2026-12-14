@@ -1,12 +1,12 @@
 use alloc::vec::Vec;
 use core::assert_matches;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::time::Duration;
 use std::io;
 use std::io::{Read as _, Write as _};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use std::os::unix::net::UnixStream;
 
 use super::super::tests::{drive, driver};
@@ -14,7 +14,7 @@ use super::super::{Backend, Call, Config, Delivery, Driver, Error, OpenOptions, 
 use crate::buffer::{Backing, Buffer as _, Lease};
 
 /// `EPERM` (`include/uapi/asm-generic/errno-base.h`).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const EPERM: i32 = 1;
 
 /// A refused registration gives the descriptor back, open, with [`Reason::Register`], and the
@@ -23,7 +23,7 @@ const EPERM: i32 = 1;
 /// file, which epoll does not take, before the registration, and the limit
 /// `fs.epoll.max_user_watches` is a setting of root for each user of the host.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_failed_registration_returns_the_descriptor_open_with_its_reason() {
     let mut driver = driver(Config::new().backend(Backend::Epoll).delivery(Delivery::Controlled));
     let (read, mut write) = io::pipe().unwrap();
@@ -53,7 +53,7 @@ fn a_failed_registration_returns_the_descriptor_open_with_its_reason() {
 /// child as a poll of its process descriptor. With no service, a file operation refuses before it
 /// starts, because no file call blocks the driver.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn an_epoll_driver_reports_its_backend_and_refuses_a_file_operation_with_no_service() {
     let mut driver = driver(Config::new().backend(Backend::Epoll));
     let report = driver.report();
@@ -72,7 +72,7 @@ fn an_epoll_driver_reports_its_backend_and_refuses_a_file_operation_with_no_serv
 /// A strict requirement of a backend that Linux does not have refuses before a driver exists, with
 /// the kind `Unsupported`.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_strict_backend_that_linux_does_not_have_refuses_before_a_driver_exists() {
     for other in [Backend::Kqueue, Backend::Iocp, Backend::IoRing] {
         let refused = Driver::new(Config::new().backend(other));
@@ -84,7 +84,7 @@ fn a_strict_backend_that_linux_does_not_have_refuses_before_a_driver_exists() {
 /// reports the `EPERM` of the ring, and a stream works on it. A strict requirement of io_uring
 /// refuses before a driver exists.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[ignore = "needs kernel.io_uring_disabled=2, which only root can set"]
 fn a_disabled_io_uring_runs_epoll_in_the_permissive_selection_and_refuses_the_strict_one() {
     let setting = std::fs::read_to_string("/proc/sys/kernel/io_uring_disabled").unwrap();
@@ -187,7 +187,7 @@ fn a_command_that_the_file_system_lacks_gives_unsupported() {
 
 /// The selector of a case, with room for the one-shot waits of `entries` entries. The first end of
 /// the pair is its wake, which no case writes.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn one_shots(entries: u32) -> (super::epoll::Selector, super::epoll::OneShots, [UnixStream; 2]) {
     let (wake, writer) = UnixStream::pair().unwrap();
     let selector = super::epoll::Selector::new(std::os::fd::AsFd::as_fd(&wake)).unwrap();
@@ -195,7 +195,7 @@ fn one_shots(entries: u32) -> (super::epoll::Selector, super::epoll::OneShots, [
 }
 
 /// The data of each wait that ends in one wait of the selector, of at most 100 ms, in order.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn ended(selector: &super::epoll::Selector, one_shots: &mut super::epoll::OneShots) -> Vec<u64> {
     let mut events = alloc::vec![super::epoll::Event::default(); 8];
     let count = selector.wait(&mut events, Some(Duration::from_millis(100))).unwrap();
@@ -213,7 +213,7 @@ fn ended(selector: &super::epoll::Selector, one_shots: &mut super::epoll::OneSho
 /// and it ends when the socket has room: here at once. A cancel that ended the one registration of
 /// the socket would leave the send waiting.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_wait_of_one_direction_ends_after_the_cancel_of_the_wait_of_the_other() {
     let (selector, mut one_shots, _wake) = one_shots(4);
     let (socket, _peer) = UnixStream::pair().unwrap();
@@ -229,7 +229,7 @@ fn a_wait_of_one_direction_ends_after_the_cancel_of_the_wait_of_the_other() {
 /// a place. A removal that only empties its place would end the probe of each later descriptor
 /// there, and their events would end no wait.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn each_wait_of_descriptors_at_one_place_ends_after_the_first_of_them_left() {
     let (selector, mut one_shots, _wake) = one_shots(4);
     // Each pair takes the next two numbers, so each fourth pair has the residue of the first.

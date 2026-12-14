@@ -26,6 +26,13 @@
 // not abort (docs/content/unstable-features.md).
 #![feature(allocator_ext)]
 #![cfg_attr(all(test, not(loom), target_os = "macos", feature = "driver"), feature(setgroups))]
+#![cfg_attr(
+    all(target_os = "android", any(feature = "local", all(test, feature = "std"))),
+    expect(
+        clippy::missing_const_for_thread_local,
+        reason = "each initializer is const: Clippy misreads the emulated thread-locals of Android"
+    )
+)]
 // The spawn of a child on Windows: overlapped parent ends of its pipes, and its Job Object at its
 // creation (docs/content/unstable-features.md).
 #![cfg_attr(
@@ -44,7 +51,7 @@ macro_rules! hook {
     ({ $($block:tt)* }) => {
         #[cfg(all(
             feature = "hook",
-            any(target_os = "linux", target_os = "macos", target_os = "windows"),
+            any(linux_kernel, target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         {
@@ -54,7 +61,7 @@ macro_rules! hook {
     (let $name:ident = $($call:tt)*) => {
         #[cfg(all(
             feature = "hook",
-            any(target_os = "linux", target_os = "macos", target_os = "windows"),
+            any(linux_kernel, target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         let $name = crate::hook::$($call)*;
@@ -62,7 +69,7 @@ macro_rules! hook {
     ($($call:tt)*) => {
         #[cfg(all(
             feature = "hook",
-            any(target_os = "linux", target_os = "macos", target_os = "windows"),
+            any(linux_kernel, target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         crate::hook::$($call)*
@@ -79,14 +86,14 @@ pub mod event;
 #[cfg(any(
     all(test, loom),
     all(
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(linux_kernel, target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64"),
         feature = "driver"
     )
 ))]
 #[cfg_attr(
     not(all(
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(linux_kernel, target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64"),
         feature = "driver"
     )),
@@ -100,7 +107,7 @@ mod memory;
 #[cfg(any(
     feature = "local",
     all(
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(linux_kernel, target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64"),
         feature = "driver"
     )
@@ -109,7 +116,7 @@ mod prefetch;
 mod sync;
 #[cfg_attr(
     not(all(
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(linux_kernel, target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64"),
         feature = "driver"
     )),
@@ -122,28 +129,28 @@ pub mod clock;
 /// The instrumentation hook: the events of the runtime for one consumer of the process.
 #[cfg(all(
     feature = "hook",
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod hook;
 /// The I/O types of a local owner, on Linux, macOS, and Windows, where the runtime has its workers.
 #[cfg(all(
     feature = "local",
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod local;
 /// The I/O types of a movable task, on Linux, macOS, and Windows.
 #[cfg(all(
     feature = "movable",
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod movable;
 /// Local workers and `block_on` on one lifecycle, on Linux, macOS, and Windows.
 #[cfg(all(
     feature = "local",
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod runtime;
@@ -154,7 +161,7 @@ pub mod timer;
 /// Driver-only use of the driver: on io_uring or epoll on Linux, on kqueue on macOS, and on IOCP,
 /// with IoRing for files where the system has it, on Windows.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64"),
     feature = "driver"
 ))]
@@ -165,12 +172,12 @@ pub mod driver;
 // kqueue and IOCP backends take the same submission entries and post the same completions, so they
 // use only those types of the module.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64"),
     feature = "driver"
 ))]
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(linux_kernel),
     expect(dead_code, reason = "on macOS and Windows, the driver uses only the entries")
 )]
 mod uring;
@@ -184,7 +191,7 @@ pub use rstypes::{buffer, capacity, time};
 // driver, so that their users add no dependency on `rssocket`. They have the targets of the driver,
 // which are the targets of `rssocket::udp`.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64"),
     feature = "driver"
 ))]

@@ -10,30 +10,30 @@
 //! On macOS, each item agrees with `sys/wait.h`, `sys/signal.h`, `signal.h`, and `unistd.h` of
 //! the macOS 27.2 SDK (`MacOSX27.2.sdk`) on aarch64.
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::ffi::c_long;
 use core::ffi::{c_int, c_uint};
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) use super::super::sys::syscall;
 
 /// `pidfd_open` and `pidfd_send_signal`: a new system call has one number on each architecture.
 /// Older C libraries do not have their functions.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const SYS_PIDFD_SEND_SIGNAL: c_long = 424;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const SYS_PIDFD_OPEN: c_long = 434;
 
 /// The kind of the identity of a `waitid` of the driver: a process descriptor on Linux, and a
 /// process ID on macOS, which has no process descriptor.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const P_PIDFD: c_int = 3;
 #[cfg(target_os = "macos")]
 pub(super) const P_PID: c_int = 1;
 /// The options of a `waitid`.
 pub(super) const WNOHANG: c_int = 0x1;
 pub(super) const WEXITED: c_int = 0x4;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const WNOWAIT: c_int = 0x0100_0000;
 #[cfg(target_os = "macos")]
 pub(super) const WNOWAIT: c_int = 0x20;
@@ -45,7 +45,7 @@ pub(super) const CLD_DUMPED: c_int = 3;
 
 /// `siginfo_t` of 128 bytes, which x86_64 and aarch64 both use: the fields of a `SIGCHLD`, which a
 /// `waitid` writes, and the others as spare words.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SigInfo {
@@ -59,7 +59,7 @@ pub(crate) struct SigInfo {
     spare: [c_int; 25],
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const _: () = {
     assert!(size_of::<SigInfo>() == 128);
     assert!(core::mem::offset_of!(SigInfo, code) == 8);
@@ -102,7 +102,7 @@ unsafe extern "C" {
     pub(super) fn getpgid(pid: c_int) -> c_int;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
     /// `pid_t getpid(void)`.
@@ -115,15 +115,15 @@ unsafe extern "C" {
 }
 
 /// The monotonic clock, and the flags of a timer that does not block and closes at an exec.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const CLOCK_MONOTONIC: c_int = 1;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const TFD_NONBLOCK: c_int = 0o4_000;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const TFD_CLOEXEC: c_int = 0o2_000_000;
 
 /// `struct timespec`, with a 64-bit `time_t` and `long` on both targets.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct Timespec {
@@ -132,7 +132,7 @@ pub(super) struct Timespec {
 }
 
 /// `struct itimerspec`: the period of a timer, 0 for one end, and the time to its first end.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct ITimerSpec {
@@ -140,7 +140,7 @@ pub(super) struct ITimerSpec {
     pub(super) it_value: Timespec,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const _: () = {
     assert!(size_of::<ITimerSpec>() == 32);
     assert!(core::mem::offset_of!(ITimerSpec, it_value) == 16);

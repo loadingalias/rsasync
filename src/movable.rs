@@ -89,7 +89,7 @@ use std::os::windows::io::OwnedSocket as OwnedFd;
 use std::path::Path;
 use std::process::Command;
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use crate::buffer::WriteLoan;
 use crate::buffer::{Backing, Lease};
 #[cfg(unix)]
@@ -473,7 +473,7 @@ impl TcpStream {
     /// A refusal, with the stream, when the driver has no room for the operation or when no driver
     /// runs on this thread.
     #[cfg_attr(
-        target_os = "linux",
+        linux_kernel,
         expect(
             clippy::result_large_err,
             reason = "a refusal gives the caller its whole stream back"
@@ -771,7 +771,7 @@ impl IpcStream {
     ///
     /// As for [`TcpStream::close`].
     #[cfg_attr(
-        any(target_os = "linux", target_os = "windows"),
+        any(linux_kernel, target_os = "windows"),
         expect(
             clippy::result_large_err,
             reason = "a refusal gives the caller its whole stream back"
@@ -1061,7 +1061,7 @@ impl Child {
     ///
     /// A refusal, with `process`, with the reasons of `Driver::adopt_pidfd`, or `Reason::NoDriver`
     /// when no driver runs on this thread.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub fn adopt_pidfd(process: OwnedFd, options: ChildOptions) -> Result<Self, Refused<OwnedFd>> {
         let parts = submit_any(process, |driver, process| driver.adopt_pidfd_movable(process, options))?;
         Ok(Self::with_rooms(parts, [None, None, None]))
@@ -1380,7 +1380,7 @@ enum Place<'a> {
     Single(Single),
     /// A receive of a stream that waits for readiness, with no operation: it calls the socket on
     /// the thread that polls it (R429). It keeps its direction, so no other operation starts there.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     Ready {
         direction: &'a mut Direction,
         socket: &'a PlainFd,
@@ -1443,7 +1443,7 @@ impl<'a, T> Operation<'a, T> {
             Place::Borrowed(direction) => direction.id(),
             Place::Owned(direction) => direction.id(),
             Place::Single(single) => Some(single.id()),
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Place::Ready { .. } => None,
         }
     }
@@ -1466,7 +1466,7 @@ impl<'a, T> Operation<'a, T> {
                 Place::Borrowed(direction) => direction.cancel(),
                 Place::Owned(direction) => direction.cancel(),
                 Place::Single(single) => single.cancel(),
-                #[cfg(target_os = "linux")]
+                #[cfg(linux_kernel)]
                 Place::Ready { socket, .. } => socket.wake_reader(),
             }
         }
@@ -1498,7 +1498,7 @@ impl<'a> Operation<'a, (io::Result<usize>, Backing)> {
     /// The receive of `read` on `socket`: its operation, or a receive that waits for readiness
     /// with the buffer that `waiting` gives back (R429).
     fn received(read: &'a mut Direction, socket: &'a PlainFd, waiting: Option<Backing>) -> Self {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if let Some(buffer) = waiting {
             return Self {
                 place: Place::Ready {
@@ -1512,7 +1512,7 @@ impl<'a> Operation<'a, (io::Result<usize>, Backing)> {
                 ready: None,
             };
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(linux_kernel))]
         {
             assert!(waiting.is_none(), "a receive waits for readiness only on Linux");
             let _unused = socket;
@@ -1524,7 +1524,7 @@ impl<'a> Operation<'a, (io::Result<usize>, Backing)> {
 /// Polls a receive that waits for readiness (R429): it takes the mark of readable data and calls
 /// the socket on this thread, until the call gives data, the end of the stream, or an error. A
 /// cancel ends it with `ECANCELED`, and the kernel never held its buffer.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn poll_ready<T>(
     socket: &PlainFd,
     loan: &mut Option<WriteLoan<Backing>>,
@@ -1576,7 +1576,7 @@ impl<T> Future for Operation<'_, T> {
             Place::Borrowed(direction) => direction.poll(cx, output),
             Place::Owned(direction) => direction.poll(cx, output),
             Place::Single(single) => single.poll(cx, output),
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Place::Ready { socket, loan, .. } => poll_ready(socket, loan, &this.cancelled, cx, output),
         });
         self.done = true;
@@ -1595,7 +1595,7 @@ impl<T> Drop for Operation<'_, T> {
                 Place::Borrowed(direction) => direction.forgo(cancelled),
                 Place::Owned(direction) => direction.forgo(cancelled),
                 Place::Single(_) => {}
-                #[cfg(target_os = "linux")]
+                #[cfg(linux_kernel)]
                 Place::Ready { .. } => {}
             }
         }
@@ -1609,7 +1609,7 @@ impl<T> fmt::Debug for Operation<'_, T> {
             Place::Borrowed(direction) => debug.field("direction", direction),
             Place::Owned(direction) => debug.field("direction", direction),
             Place::Single(single) => debug.field("operation", single),
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Place::Ready { direction, .. } => debug.field("direction", direction),
         };
         debug.finish_non_exhaustive()

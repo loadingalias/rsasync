@@ -22,7 +22,7 @@
 //! entries run as jobs of the blocking service ([`run_file`]), and each job posts its completion
 //! here when it returns.
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod epoll;
 #[cfg(target_os = "macos")]
 mod kqueue;
@@ -38,12 +38,12 @@ use core::task::{Context, Waker};
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use epoll::{Event, OneShots, Selector, Timer};
 #[cfg(target_os = "macos")]
 use kqueue::{Event, OneShots, Selector, Timer};
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use rssocket::sys::MmsgHdr;
 use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr};
 
@@ -573,7 +573,7 @@ impl Poller {
         } else {
             self.one_shots.arm(&self.selector, slot.sqe.fd, events, data)
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         let armed = self.one_shots.arm(&self.selector, slot.sqe.fd, events, data);
         match armed {
             Ok(()) => {}
@@ -1153,7 +1153,7 @@ fn pointer<T>(value: u64) -> *mut T {
 }
 
 /// The result of a system call that returns a count, a descriptor, or 0, or -1.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn long(result: core::ffi::c_long) -> Result<i32, i32> {
     if result < 0 {
         return Err(errno());
@@ -1203,7 +1203,7 @@ fn pending_error(fd: RawFd) -> i32 {
 /// # Safety
 ///
 /// Each header of `batch` names memory that the driver keeps until the completions of the batch.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the kernel reads the messages that the headers name")]
 unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
     let len = u32::try_from(batch.len()).unwrap_or(u32::MAX);
@@ -1218,7 +1218,7 @@ unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Resul
 /// # Safety
 ///
 /// Each header of `batch` names memory that the driver keeps until the completions of the batch.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the kernel writes the messages that the headers name")]
 unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
     let len = u32::try_from(batch.len()).unwrap_or(u32::MAX);
@@ -1322,11 +1322,11 @@ pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i3
                 }
                 counted(rssocket::sys::recvmsg(fd, header, flags))
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             ring::IORING_OP_ACCEPT => status(sys::accept4(fd, memory, pointer(sqe.off), sqe.rw_flags.cast_signed())),
             #[cfg(target_os = "macos")]
             ring::IORING_OP_ACCEPT => status(sys::accept(fd, memory, pointer(sqe.off))).and_then(prepare),
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             ring::IORING_OP_CONNECT => status(super::sys::connect(fd, memory, size)),
             #[cfg(target_os = "macos")]
             ring::IORING_OP_CONNECT => status(sys::connect(fd, memory, size)),
@@ -1360,7 +1360,7 @@ pub(crate) fn prepare(fd: RawFd) -> Result<RawFd, i32> {
 
 /// Runs a file entry as one blocking positional call: the job of the blocking service for the
 /// entry on this backend. Gives the result that a ring posts for the entry.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(
     unsafe_code,
     reason = "the entry names memory that the driver keeps until the completion"

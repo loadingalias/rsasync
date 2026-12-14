@@ -6,9 +6,9 @@ repository = "https://github.com/loadingalias/rsasync"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-# The crate is at the workspace root: the package holds only its sources, its license, and its
-# README.
-include = ["/src", "/LICENSE", "/README.md"]
+# The crate is at the workspace root: the package holds only its build script, its sources, its
+# license, and its README.
+include = ["/build.rs", "/src", "/LICENSE", "/README.md"]
 
 [features]
 default = ["std", "ntp", "local", "movable"]
@@ -38,13 +38,13 @@ rstypes = { path = "rstypes", version = "=0.1.0-alpha.2", default-features = fal
 # The kernel calls on a socket that the caller owns, which the runtime family shares: the datagram
 # calls of `rsasync::udp`, and the socket declarations of the driver. Only the targets of the driver
 # use it.
-[target.'cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+[target.'cfg(all(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 rssocket = { path = "rssocket", version = "=0.1.0-alpha.2", optional = true }
 
 # The seeded generator of the runtime and the nonces of the NTP publisher: the family's only
 # source of random values. This feature alone has no dependency. The runtime reads the seed from
 # the system itself. On Windows, only the runtime uses it: the NTP publisher has no Windows code.
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))'.dependencies]
 rscrypto = { workspace = true, features = ["chacha20-rng"], optional = true }
 
 # The exploration tests (`cargo xtask explore`) use loom. A build without
@@ -104,7 +104,7 @@ raw_borrows_via_references = "deny"
 suspicious_runtime_symbol_definitions = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 # `--cfg loom` selects the verification form of each `sync` module.
-unexpected_cfgs = { level = "deny", check-cfg = ["cfg(loom)"] }
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(loom)", "cfg(linux_kernel)"] }
 # Unsafe code is denied everywhere. Each necessary unsafe region is the
 # smallest private module or item, with a reasoned `#[expect(unsafe_code)]`.
 unsafe_code = "deny"

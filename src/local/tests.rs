@@ -1563,7 +1563,7 @@ fn a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job
 /// children, and console events are in `driver::process::windows_tests`.
 macro_rules! backends {
     ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)?) => {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         mod io_uring {
             $(
                 #[test]
@@ -1578,7 +1578,7 @@ macro_rules! backends {
                 }
             )*
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         mod epoll {
             $(
                 #[test]

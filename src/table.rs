@@ -84,7 +84,7 @@ impl OpId {
 
     /// The identity of slot `index` at `generation` in another table of a home that posts its
     /// requests in a [`Requests`]: the readiness registrations of a driver (R429).
-    #[cfg(all(feature = "movable", target_os = "linux"))]
+    #[cfg(all(feature = "movable", linux_kernel))]
     pub(crate) const fn new(index: u32, generation: u32) -> Self {
         Self { index, generation }
     }
@@ -401,10 +401,7 @@ impl<T> Table<T> {
     }
 
     /// The resources of the operation `id`, to change, while its slot holds them.
-    #[cfg(all(
-        feature = "local",
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
-    ))]
+    #[cfg(all(feature = "local", any(linux_kernel, target_os = "macos", target_os = "windows")))]
     pub(crate) fn resources_mut(&mut self, id: OpId) -> Option<&mut T> {
         match &mut self.live(id)?.state {
             State::Live { resources, .. } | State::Done { resources, .. } => Some(resources),

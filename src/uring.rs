@@ -17,26 +17,26 @@ mod buffers;
 pub(crate) mod sys;
 // Two attributes each, so that Clippy sees the test modules (`allow-unwrap-in-tests`).
 #[cfg(all(test, not(loom)))]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod table_tests;
 #[cfg(test)]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod tests;
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::ffi::{c_int, c_long, c_void};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::mem::size_of;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::ptr::{self, NonNull};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::sync::atomic::{AtomicU32, Ordering};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::time::Duration;
 use std::io;
 #[cfg(target_os = "macos")]
 use std::os::fd::RawFd;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 /// The descriptor number of an entry. On Windows it holds the low 32 bits of a socket handle, which
 /// are its significant bits: 64-bit Windows uses 32-bit handles for interoperability.
@@ -53,34 +53,34 @@ use rssocket::sys::{WsaBuf as Region, WsaMsg as Message};
 pub(crate) use buffers::{BufferRing, Group};
 pub(crate) use sys::{Cqe, Sqe};
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use crate::driver::Issuers;
 use crate::table::Event;
 
 /// The setup flags of a ring of [`Issuers::Owner`]. A ring of [`Issuers::Any`] has only
 /// `IORING_SETUP_CQSIZE`: the kernel refuses `IORING_SETUP_TASKRUN_FLAG` with no deferred or
 /// cooperative task work.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const FLAGS: u32 = sys::IORING_SETUP_SINGLE_ISSUER
     | sys::IORING_SETUP_DEFER_TASKRUN
     | sys::IORING_SETUP_TASKRUN_FLAG
     | sys::IORING_SETUP_CQSIZE;
 
 /// The buffer group that the probe of incremental buffer rings registers and removes again.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const PROBE_GROUP: u16 = u16::MAX;
 
 /// The user data of the message that the probe of ringless messages sends to its own ring.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const PROBE_MESSAGE: u64 = u64::MAX;
 
 /// The user data of the poll that the probe of the file table runs on a place of the table.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const PROBE_FILES: u64 = u64::MAX - 1;
 
 /// Why a ring was not created.
 #[derive(Debug)]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) enum SetupError {
     /// `EPERM` or `ENOSYS`: the kernel, a seccomp profile, or `kernel.io_uring_disabled` refuses
     /// io_uring. The runtime then selects epoll.
@@ -91,12 +91,12 @@ pub(crate) enum SetupError {
 
 /// Each entry of the submission queue waits for the kernel.
 #[derive(Debug)]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) struct Full;
 
 /// The later kernel features, each probed on the ring, not read from the kernel version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) struct Features {
     /// `IORING_OP_WAITID`: wait for a child (Linux 6.7).
     pub(crate) child_wait: bool,
@@ -321,7 +321,7 @@ impl Sqe {
             fd,
             addr: address.expose_provenance() as u64,
             off: len.expose_provenance() as u64,
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             rw_flags: sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC,
             ..Self::default()
         }
@@ -505,7 +505,7 @@ impl Sqe {
     /// for each wake of the socket by data or by the end of the peer's write side, until a cancel
     /// or an error posts the terminal completion. A completion that finds the completion queue full
     /// also ends it, with its bits as the result. It names no memory.
-    #[cfg(all(feature = "movable", target_os = "linux"))]
+    #[cfg(all(feature = "movable", linux_kernel))]
     pub(crate) fn poll_reads(fd: RawFd, user_data: u64) -> Self {
         Self {
             rw_flags: sys::POLLIN | sys::POLLRDHUP,
@@ -517,7 +517,7 @@ impl Sqe {
 
     /// A one-shot poll until `fd` is writable (`IORING_OP_POLL_ADD` with `POLLOUT`). It names no
     /// memory.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(crate) fn poll_writable(fd: RawFd) -> Self {
         Self {
             rw_flags: sys::POLLOUT,
@@ -570,7 +570,7 @@ impl Sqe {
 /// Whether the `result` of a completion of [`Sqe::poll_reads`] reports an end of the reads: the
 /// peer ended its write side, the socket hung up, or it has an error. A read gives that end or
 /// error after the data that waits, and no later event of the poll comes for it.
-#[cfg(all(feature = "movable", target_os = "linux"))]
+#[cfg(all(feature = "movable", linux_kernel))]
 pub(crate) const fn reads_ended(result: i32) -> bool {
     result > 0 && result.cast_unsigned() & (sys::POLLRDHUP | sys::POLLHUP | sys::POLLERR) != 0
 }
@@ -580,14 +580,14 @@ pub(crate) const fn reads_ended(result: i32) -> bool {
 #[derive(Debug)]
 struct Mapping {
     base: core::ptr::NonNull<u8>,
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     len: usize,
     /// The layout of the allocation, which its release needs.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(linux_kernel))]
     layout: core::alloc::Layout,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(linux_kernel))]
 impl Mapping {
     /// The alignment of the memory: a page, as a mapping has on Linux.
     const PAGE: usize = 4096;
@@ -608,7 +608,7 @@ impl Mapping {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(linux_kernel))]
 impl Drop for Mapping {
     #[expect(unsafe_code, reason = "the memory ends with its owner")]
     fn drop(&mut self) {
@@ -620,7 +620,7 @@ impl Drop for Mapping {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Mapping {
     /// A shared mapping of the ring descriptor `fd`.
     fn new(fd: &OwnedFd, len: usize, offset: i64) -> io::Result<Self> {
@@ -656,7 +656,7 @@ impl Mapping {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Drop for Mapping {
     #[expect(unsafe_code, reason = "the mapping ends with its owner")]
     fn drop(&mut self) {
@@ -668,7 +668,7 @@ impl Drop for Mapping {
 
 /// The io_uring ring of one driver. Its [`Issuers`] select its setup flags.
 #[derive(Debug)]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) struct Ring {
     /// The submission and completion rings, in one mapping (`IORING_FEAT_SINGLE_MMAP`).
     rings: Mapping,
@@ -695,7 +695,7 @@ pub(crate) struct Ring {
     clock: Option<crate::time::Suspend>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Ring {
     /// Creates a ring with `submissions` submission entries and `completions` completion entries,
     /// for `issuers`. The kernel rounds each up to a power of two.
@@ -1104,14 +1104,14 @@ impl Ring {
 
 /// The ready completions of a ring. See [`Ring::completions`].
 #[derive(Debug)]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) struct Completions<'ring> {
     ring: &'ring Ring,
     head: u32,
     tail: u32,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Completions<'_> {
     /// Gives `f` the user data of each of the next `count` ready completions at most, with no take.
     pub(crate) fn ahead(&self, count: u32, mut f: impl FnMut(u64)) {
@@ -1124,7 +1124,7 @@ impl Completions<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Iterator for Completions<'_> {
     type Item = Cqe;
 
@@ -1158,10 +1158,10 @@ impl Cqe {
 
 /// The opcode table that `IORING_REGISTER_PROBE` wrote.
 #[derive(Debug)]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 struct Opcodes(sys::Probe);
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Opcodes {
     fn supports(&self, opcode: u8) -> bool {
         opcode < self.0.ops_len && self.0.ops[usize::from(opcode)].flags & sys::IO_URING_OP_SUPPORTED != 0
@@ -1169,27 +1169,27 @@ impl Opcodes {
 }
 
 /// The byte offset of a kernel offset.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn offset(kernel: u32) -> usize {
     kernel as usize
 }
 
 /// The end of `count` items of `size` bytes from the kernel offset `start`. The kernel gives at
 /// most 32768 submission and 65536 completion entries, so the result cannot overflow.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn span(start: u32, count: u32, size: usize) -> usize {
     offset(start) + count as usize * size
 }
 
 /// A system call result: a negative result is the error in `errno`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn result(value: c_long) -> io::Result<u32> {
     u32::try_from(value).map_err(|_| io::Error::last_os_error())
 }
 
 /// `io_uring_setup(entries, params)`.
 #[expect(unsafe_code, reason = "the kernel returns a new descriptor")]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn setup(entries: u32, params: &mut sys::Params) -> io::Result<OwnedFd> {
     // SAFETY: `params` is a valid `io_uring_params` for reads and writes during the call.
     let fd = result(unsafe { sys::syscall(sys::SYS_IO_URING_SETUP, c_long::from(entries), ptr::from_mut(params)) })?;
@@ -1199,7 +1199,7 @@ fn setup(entries: u32, params: &mut sys::Params) -> io::Result<OwnedFd> {
 
 /// `io_uring_enter(fd, to_submit, min_complete, flags, NULL, 0)`.
 #[expect(unsafe_code, reason = "the kernel reads the published submission entries")]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn enter(fd: RawFd, to_submit: u32, min_complete: u32, flags: u32) -> io::Result<u32> {
     // SAFETY: with no argument pointer, the call uses only the ring of `fd`. Each published entry
     // obeys the contract of `Ring::push`.
@@ -1219,7 +1219,7 @@ fn enter(fd: RawFd, to_submit: u32, min_complete: u32, flags: u32) -> io::Result
 /// `io_uring_enter(fd, to_submit, min_complete, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG |
 /// flags, &arg, sizeof(arg))`, with no signal mask and the timeout `ts`: relative, or an instant
 /// with `IORING_ENTER_ABS_TIMER`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(
     unsafe_code,
     reason = "the kernel reads the published entries and the argument of the wait"
@@ -1258,7 +1258,7 @@ fn enter_timeout(
     unsafe_code,
     reason = "the kernel reads the update and the one descriptor that it names"
 )]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) fn update_file(ring: RawFd, place: u32, fd: RawFd) -> io::Result<()> {
     let mut fd = fd;
     let mut update = sys::RsrcUpdate {
@@ -1282,7 +1282,7 @@ pub(crate) fn update_file(ring: RawFd, place: u32, fd: RawFd) -> io::Result<()> 
 /// `arg` points to `nr_args` values of the type that `opcode` reads or writes, valid for that
 /// access during the call.
 #[expect(unsafe_code, reason = "the kernel reads or writes the argument of the operation")]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 unsafe fn register(fd: RawFd, opcode: u32, arg: *mut c_void, nr_args: u32) -> io::Result<u32> {
     // SAFETY: the caller makes `arg` valid for `opcode` and `nr_args`.
     result(unsafe {
@@ -1301,7 +1301,7 @@ unsafe fn register(fd: RawFd, opcode: u32, arg: *mut c_void, nr_args: u32) -> io
 /// kernel, such as Linux 6.1, refuses the flag with `EOPNOTSUPP`, and its ring reads such a pipe on
 /// a kernel worker thread (`io-wq`). A pipe that cannot open gives `false`: the driver then waits
 /// for readiness first, which is right on each kernel.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the call writes at most the one byte that the region names")]
 fn probe_pipe_nowait() -> bool {
     let Ok((read, _write)) = io::pipe() else {
@@ -1313,6 +1313,16 @@ fn probe_pipe_nowait() -> bool {
         iov_len: 1,
     };
     // SAFETY: the call writes at most one byte into `byte`, which the region names.
-    let read = unsafe { sys::preadv2(read.as_raw_fd(), &raw const region, 1, -1, sys::RWF_NOWAIT) };
+    let read = unsafe {
+        sys::syscall(
+            sys::SYS_PREADV2,
+            read.as_raw_fd(),
+            &raw const region,
+            1_usize,
+            -1_i64,
+            0_i64,
+            sys::RWF_NOWAIT,
+        )
+    };
     read < 0 && io::Error::last_os_error().raw_os_error() == Some(sys::EAGAIN)
 }

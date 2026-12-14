@@ -14,32 +14,33 @@
 //! `winerror.h` of the Windows 11 SDK. The runtime does not read or set the processor group
 //! affinity of a thread.
 
-#[cfg(target_os = "linux")]
-use core::ffi::{CStr, c_char, c_uint};
+#[cfg(linux_kernel)]
+use core::ffi::{CStr, c_char};
 #[cfg(unix)]
 use core::ffi::{c_int, c_void};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::ptr::NonNull;
 use std::io;
 
 use super::placement::CpuSet;
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
     /// `int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask)`.
     fn sched_getaffinity(pid: c_int, cpusetsize: usize, mask: *mut u64) -> c_int;
     /// `int sched_setaffinity(pid_t pid, size_t cpusetsize, const cpu_set_t *mask)`.
     fn sched_setaffinity(pid: c_int, cpusetsize: usize, mask: *const u64) -> c_int;
-    /// `ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)`.
-    fn getrandom(buf: *mut c_void, buflen: usize, flags: c_uint) -> isize;
+    /// `long syscall(long number, ...)`: `getrandom`, which Bionic gives only from API 28.
+    fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
     /// `DIR *opendir(const char *name)`.
     fn opendir(name: *const c_char) -> *mut c_void;
     /// `struct dirent *readdir(DIR *dirp)`.
     fn readdir(dir: *mut c_void) -> *mut c_void;
     /// `int closedir(DIR *dirp)`.
     fn closedir(dir: *mut c_void) -> c_int;
-    /// `int *__errno_location(void)`: the `errno` of the calling thread.
+    /// `int *__errno_location(void)`: the `errno` of the calling thread, `__errno` in Bionic.
+    #[cfg_attr(target_os = "android", link_name = "__errno")]
     fn __errno_location() -> *mut c_int;
 }
 
@@ -74,15 +75,15 @@ const ENTROPY_BYTES: usize = 256;
 
 /// The offset of `d_name` in `struct dirent` of glibc and musl on x86_64 and aarch64: after
 /// `d_ino` (8 bytes), `d_off` (8), `d_reclen` (2), and `d_type` (1).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const NAME_OFFSET: usize = 19;
 
 /// The most interrupted calls of `getrandom` in one fill.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const INTERRUPTS: u32 = 64;
 
 /// The CPU set of the calling thread.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the kernel writes at most the mask that the call names")]
 pub(super) fn affinity() -> io::Result<CpuSet> {
     let mut set = CpuSet::new();
@@ -95,7 +96,7 @@ pub(super) fn affinity() -> io::Result<CpuSet> {
 }
 
 /// Binds the calling thread to `set`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the kernel reads at most the mask that the call names")]
 pub(super) fn bind(set: &CpuSet) -> io::Result<()> {
     let words = set.words();
@@ -132,16 +133,20 @@ pub(super) fn bind(_: &CpuSet) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED))
 }
 
+/// The system call number of `getrandom` (Linux 3.17).
+#[cfg(linux_kernel)]
+const SYS_GETRANDOM: core::ffi::c_long = if cfg!(target_arch = "aarch64") { 278 } else { 318 };
+
 /// Fills `buffer` with random bytes of the kernel. The call waits until the kernel initialized
 /// its generator, at boot.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the kernel writes at most the bytes that the call names")]
 pub(super) fn random(buffer: &mut [u8]) -> io::Result<()> {
     let mut filled = 0;
     let mut interrupts = 0;
     while let Some(rest) = buffer.get_mut(filled..).filter(|rest| !rest.is_empty()) {
         // SAFETY: `rest` is `rest.len()` writable bytes.
-        let count = unsafe { getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        let count = unsafe { syscall(SYS_GETRANDOM, rest.as_mut_ptr(), rest.len(), 0_u32) };
         match usize::try_from(count) {
             // The kernel fills at least one byte of a nonempty buffer, so no call gives 0.
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -184,10 +189,10 @@ pub(super) fn random(buffer: &mut [u8]) -> io::Result<()> {
 }
 
 /// A directory that is open for [`Directory::next`]. A drop closes it.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) struct Directory(NonNull<c_void>);
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Directory {
     /// Opens the directory at `path`. The C library allocates its buffer, and a refusal gives
     /// `ENOMEM`.
@@ -223,7 +228,7 @@ impl Directory {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Drop for Directory {
     #[expect(unsafe_code, reason = "`closedir` closes the directory that `opendir` gave")]
     fn drop(&mut self) {

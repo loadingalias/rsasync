@@ -815,7 +815,7 @@ fn a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread(backend: 
 /// the readiness of a stream, with no cancel. The home arms the poll again, so the next receive of
 /// each stream still ends with its bytes. The one worker holds its thread while the peers write in
 /// rounds, so the polls post more completions than its queue of 32 entries holds.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[test]
 fn a_receive_ends_with_its_bytes_after_a_full_completion_queue_ended_its_readiness_poll() {
     const STREAMS: usize = 8;
@@ -900,7 +900,7 @@ fn a_receive_ends_with_its_bytes_after_a_full_completion_queue_ended_its_readine
 /// holds its thread, so one take of the readiness mark covers both events. The receive gives the
 /// bytes, and the next receive gives the end of the stream: a read gives the end after the data
 /// that waits, and no later event of the poll comes for it.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[test]
 fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them() {
     let driver = Config::new().backend(Backend::IoUring);
@@ -942,7 +942,7 @@ fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them() {
 /// R429 on io_uring: a stream whose reads have a readiness registration, and no other operation,
 /// closes while the budget of the runtime is held, because its close needs no memory. The peer
 /// then reads the end of the stream.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[test]
 fn an_idle_stream_with_a_readiness_registration_closes_with_the_budget_held() {
     let budget = crate::capacity::Budget::new(core::num::NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
@@ -985,7 +985,7 @@ fn an_idle_stream_with_a_readiness_registration_closes_with_the_budget_held() {
 
 /// R429 on io_uring: with room for one readiness registration at its home, a second stream
 /// receives through an operation, and each stream gets its bytes.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[test]
 fn a_stream_with_no_room_for_a_registration_receives_through_an_operation() {
     let driver = Config::new().backend(Backend::IoUring).resources(1);
@@ -1879,7 +1879,7 @@ fn a_preallocation_waits_for_a_write_of_another_home_and_holds_back_the_next_wri
 #[expect(unsafe_code, reason = "the C library gives these functions")]
 unsafe extern "C" {
     fn kill(pid: core::ffi::c_int, signal: core::ffi::c_int) -> core::ffi::c_int;
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
 }
 
@@ -2022,7 +2022,7 @@ fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Back
             let (status, _) = elsewhere(home, adopted.wait()).await;
             assert_eq!(status.unwrap().unwrap().code(), Some(3));
 
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             {
                 #[expect(
                     clippy::zombie_processes,
@@ -2319,7 +2319,7 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
 /// only, where a preallocation runs alone on its file.
 macro_rules! backends {
     ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)? $(; alone: $($alone:ident),* $(,)?)?) => {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         mod io_uring {
             $(
                 #[test]
@@ -2334,7 +2334,7 @@ macro_rules! backends {
                 }
             )*
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         mod epoll {
             $(
                 #[test]

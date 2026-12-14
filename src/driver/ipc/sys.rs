@@ -13,14 +13,14 @@
 #[cfg(target_os = "macos")]
 use core::ffi::c_char;
 use core::ffi::c_int;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::ffi::c_uint;
 
 use rssocket::SaFamily;
 
 #[cfg(target_os = "macos")]
 pub(super) use super::super::poller::sys::{connect, fcntl};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) use super::super::sys::connect;
 
 /// The family of Unix-domain sockets.
@@ -37,17 +37,17 @@ pub(super) const EBUSY: i32 = 16;
 /// `EINVAL`.
 pub(super) const EINVAL: i32 = 22;
 /// `EAGAIN`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const EAGAIN: i32 = 11;
 #[cfg(target_os = "macos")]
 pub(super) const EAGAIN: i32 = 35;
 /// `EADDRINUSE`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const EADDRINUSE: i32 = 98;
 #[cfg(target_os = "macos")]
 pub(super) const EADDRINUSE: i32 = 48;
 /// `ECONNREFUSED`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const ECONNREFUSED: i32 = 111;
 #[cfg(target_os = "macos")]
 pub(super) const ECONNREFUSED: i32 = 61;
@@ -55,13 +55,13 @@ pub(super) const ECONNREFUSED: i32 = 61;
 #[cfg(target_os = "macos")]
 pub(super) const ENOTCONN: i32 = 57;
 /// `ENAMETOOLONG`, which `std::io` reads as `InvalidFilename`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const ENAMETOOLONG: i32 = 36;
 #[cfg(target_os = "macos")]
 pub(super) const ENAMETOOLONG: i32 = 63;
 
 /// `struct sockaddr_un`: the family, and a path of at most 107 bytes and its NUL byte.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[repr(C)]
 pub(super) struct SockAddrUn {
     pub(super) sun_family: SaFamily,
@@ -78,15 +78,15 @@ pub(super) struct SockAddrUn {
     pub(super) sun_path: [u8; 104],
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const _: () = assert!(size_of::<SockAddrUn>() == 110);
 #[cfg(target_os = "macos")]
 const _: () = assert!(size_of::<SockAddrUn>() == 106);
 
 /// The open flag that refuses a symbolic link as the last part of the path.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(linux_kernel, target_arch = "x86_64"))]
 pub(super) const O_NOFOLLOW: c_int = 0o400_000;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(linux_kernel, target_arch = "aarch64"))]
 pub(super) const O_NOFOLLOW: c_int = 0o100_000;
 #[cfg(target_os = "macos")]
 pub(super) const O_NOFOLLOW: c_int = 0x100;
@@ -102,11 +102,11 @@ unsafe extern "C" {
 }
 
 /// The credentials of the peer of a Unix-domain socket.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const SO_PEERCRED: c_int = 17;
 
 /// `struct ucred`: the process, user, and group of a peer.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct Ucred {
@@ -116,10 +116,10 @@ pub(super) struct Ucred {
 }
 
 /// The size of `struct ucred`, as a `socklen_t`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) const UCRED_LEN: c_uint = 12;
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const _: () = assert!(size_of::<Ucred>() == UCRED_LEN as usize);
 
 /// The level of the options of a Unix-domain socket.
@@ -156,7 +156,7 @@ pub(super) struct Flock {
 #[cfg(target_os = "macos")]
 const _: () = assert!(size_of::<Flock>() == 24);
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
     /// `int fchmod(int fd, mode_t mode)`, with `mode_t` an `unsigned int`.

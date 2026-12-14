@@ -217,7 +217,7 @@ impl Config {
     /// The threads of these limits.
     #[cfg(all(
         feature = "local",
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(linux_kernel, target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) const fn thread_count(self) -> u32 {
@@ -874,7 +874,7 @@ impl<R> Waiter<R> {
     /// came first, and with no wait, [`WaitError::Foreign`] for a deadline of another domain than
     /// `clock`, or [`WaitError::Timer`] when the system gives no timer.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(linux_kernel, target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub fn wait_blocking_until(
@@ -906,7 +906,7 @@ impl<R> Waiter<R> {
     /// One poll of the wait, for the driver, which keeps the waiter of a job and no future. The
     /// waker of `cx` stays registered after a `Pending`, so the end of the job wakes it.
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(linux_kernel, target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64"),
         feature = "driver"
     ))]
@@ -945,12 +945,12 @@ fn result<R>(received: Result<Result<R, Failed>, Closed>) -> Result<R, Failed> {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(linux_kernel, target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) mod alarm;
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(linux_kernel, target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use alarm::WaitError;

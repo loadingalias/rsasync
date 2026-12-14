@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::io::{BufRead as _, BufReader};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, Stdio};
@@ -24,10 +24,10 @@ use std::thread;
 use std::time::Instant;
 
 use super::super::suite::{self, Backend};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use super::super::tests::driver;
 use super::super::tests::{Bound, drive, numbered};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use super::super::{Call, Route};
 use super::super::{Config, Driver, ECANCELED, PipeReader, Reason, Signal};
 use super::{Child, ChildOptions, End, SignalChildError, Tree, sys};
@@ -42,7 +42,7 @@ const P_ALL: c_int = 0;
 const P_PID: c_int = 1;
 
 /// `ESRCH` (`include/uapi/asm-generic/errno-base.h`).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const ESRCH: i32 = 3;
 
 /// A driver on `backend` with a blocking service of one thread and `jobs` job slots, for its
@@ -128,7 +128,7 @@ fn a_zombie_waits() -> bool {
 }
 
 /// The threads of this process.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn threads() -> usize {
     std::fs::read_dir("/proc/self/task")
         .expect("the test host has procfs")
@@ -165,7 +165,7 @@ fn threads() -> usize {
 
 /// Whether this process catches or ignores `SIGCHLD`: bit 16 of `SigCgt` or of `SigIgn` in
 /// `/proc/self/status`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn sigchld_changed() -> bool {
     let status = std::fs::read_to_string("/proc/self/status").expect("the test host has procfs");
     status
@@ -202,7 +202,7 @@ fn sigchld_changed() -> bool {
 
 /// Whether the process `pid`, which is no child of this process, ends within 10 s: its process
 /// descriptor becomes readable, or no process has its ID.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "a poll writes only the structure that it gets")]
 fn ends(pid: u32) -> bool {
     let fd = match super::unsafe_call::open(pid) {
@@ -438,7 +438,7 @@ pub(in crate::driver) fn a_kill_ends_the_child_and_a_signal_after_the_reap_refus
 /// Each child runs on until a kill of its own driver ends it.
 pub(in crate::driver) fn a_child_of_another_driver_refuses_and_no_child_gets_the_kill() {
     let backend = cfg_select! {
-        target_os = "linux" => Backend::Kernel,
+        linux_kernel => Backend::Kernel,
         _ => Backend::Kqueue,
     };
     let (first, _first_service) = with_service(Config::new(), 4, backend);
@@ -629,7 +629,7 @@ pub(in crate::driver) fn a_child_that_ends_before_its_registration_has_its_exit_
 /// with its bound.
 pub(in crate::driver) fn an_ignored_sigchld_ends_the_wait_with_echild(backend: Backend) {
     /// `SIGCHLD` and `ECHILD`.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     const SIGCHLD: c_int = 17;
     #[cfg(target_os = "macos")]
     const SIGCHLD: c_int = 20;
@@ -653,7 +653,7 @@ pub(in crate::driver) fn an_ignored_sigchld_ends_the_wait_with_echild(backend: B
 /// each 10 ms. A driver that polls again at once turns thousands of times in `WINDOW`. The child
 /// lets any process of its user trace it (`PR_SET_PTRACER_ANY`), so the tracer needs no
 /// privilege. On io_uring from Linux 6.7, `IORING_OP_WAITID` waits in the kernel and makes no poll.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the calls name no memory, or only the status that they write")]
 pub(in crate::driver) fn a_child_whose_status_a_tracer_holds_does_not_make_the_driver_spin(backend: Backend) {
     // The test of this case in the index of `driver::suite`, which the child and the tracer run.
@@ -773,7 +773,7 @@ pub(in crate::driver) fn a_child_whose_status_a_tracer_holds_does_not_make_the_d
 }
 
 /// The release of the kernel of the test host, and its major and minor numbers.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn kernel() -> (String, (u32, u32)) {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("the test host has procfs");
     let mut numbers = release.split(['.', '-']).map(|part| part.parse::<u32>().unwrap_or(0));
@@ -783,7 +783,7 @@ fn kernel() -> (String, (u32, u32)) {
 
 /// The report names the wait path of the kernel: `IORING_OP_WAITID` from Linux 6.7, and a poll of
 /// the process descriptor before.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[test]
 fn the_report_names_the_wait_path_of_the_kernel() {
     let (release, version) = kernel();
@@ -796,7 +796,7 @@ fn the_report_names_the_wait_path_of_the_kernel() {
 /// The report names the wait path of a pipe on the kernel: on Linux 6.1, whose ring reads a pipe
 /// that blocks only on a kernel worker thread, a poll and then a call, and on Linux 7.0 the ring.
 /// The kernels between them are on no host of the tests, so the test only prints their path.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[test]
 fn the_report_names_the_wait_path_of_a_pipe_on_the_kernel() {
     let (release, version) = kernel();
@@ -810,7 +810,7 @@ fn the_report_names_the_wait_path_of_a_pipe_on_the_kernel() {
 }
 
 /// The kernel worker threads of this process: `iou-wrk-<thread>` in `/proc/self/task/*/comm`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(in crate::driver) fn kernel_workers() -> usize {
     std::fs::read_dir("/proc/self/task")
         .expect("the test host has procfs")
@@ -819,11 +819,11 @@ pub(in crate::driver) fn kernel_workers() -> usize {
         .count()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 /// A future of a test, which borrows the driver of the test.
 type Task<'a, T> = Pin<alloc::boxed::Box<dyn Future<Output = T> + 'a>>;
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 /// Turns the driver and polls each of `tasks` until each one gave its output.
 fn drive_all<T>(driver: &RefCell<Driver>, tasks: &mut [Task<'_, T>]) -> Vec<T> {
     let mut outputs: Vec<Option<T>> = tasks.iter().map(|_| None).collect();
@@ -850,7 +850,7 @@ fn drive_all<T>(driver: &RefCell<Driver>, tasks: &mut [Task<'_, T>]) -> Vec<T> {
 /// kernel worker thread waits for them: the `iou-wrk` threads of the process are no more than
 /// with no child. Each output then arrives complete and in order. The children share one input
 /// pipe, so the test holds 3 descriptors for each child, below the usual limit of 1024.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(in crate::driver) fn waiting_receives_of_256_children_hold_no_kernel_worker_and_each_output_arrives_in_order(
     backend: Backend,
 ) {
@@ -1023,7 +1023,7 @@ pub(in crate::driver) fn a_tree_that_the_caller_made_ends_with_its_grandchild_an
 
 /// The Linux declarations of the tests that start a child with `clone3`, as the spawn path of a
 /// caller does.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod clone {
     use alloc::vec::Vec;
     use core::ffi::{CStr, c_char, c_int, c_long};
@@ -1110,7 +1110,7 @@ mod clone {
 /// A child that the caller starts with `clone3` and `CLONE_PIDFD` reports its exit status once
 /// through its adopted process descriptor: the driver reaps it once, and a second wait gives the
 /// same status at once.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(in crate::driver) fn a_child_that_clone3_starts_reports_its_exit_once_through_its_adopted_descriptor(
     backend: Backend,
 ) {
@@ -1131,7 +1131,7 @@ pub(in crate::driver) fn a_child_that_clone3_starts_reports_its_exit_once_throug
 
 /// A signal and a kill through an adopted descriptor reach the child. After its reap, a kill gives
 /// `Reaped` and reaches no process.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(in crate::driver) fn a_signal_and_a_kill_through_an_adopted_descriptor_reach_the_child_and_a_kill_after_the_reap_refuses(
     backend: Backend,
 ) {
@@ -1157,7 +1157,7 @@ pub(in crate::driver) fn a_signal_and_a_kill_through_an_adopted_descriptor_reach
 /// The process descriptor of the parent of the test, the descriptor of a child that the test
 /// reaped first, and a descriptor that is no process descriptor are each refused with `NotChild`
 /// and given back.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the calls name no memory, or only the status that they write")]
 pub(in crate::driver) fn a_descriptor_of_no_unreaped_child_is_refused_and_given_back() {
     #[expect(unsafe_code, reason = "the C library of each Linux target gives this function")]
@@ -1198,7 +1198,7 @@ pub(in crate::driver) fn a_descriptor_of_no_unreaped_child_is_refused_and_given_
 
 /// A child that the caller starts with `clone3` into a new control group (`CLONE_INTO_CGROUP`)
 /// runs in that group, and its adopted descriptor reports its exit once.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(in crate::driver) fn a_child_that_clone3_starts_in_a_new_control_group_reports_its_exit_once(backend: Backend) {
     let (mut driver, _service) = with_service(Config::new(), 4, backend);
     let group = std::path::PathBuf::from(format!("/sys/fs/cgroup/rsasync-test-{}", std::process::id()));

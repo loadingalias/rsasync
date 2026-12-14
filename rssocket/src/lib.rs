@@ -32,23 +32,19 @@
 extern crate std;
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod addr;
-#[cfg(all(
-    feature = "ktls",
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "ktls", linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod ktls;
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod udp;
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(linux_kernel, target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod unix;
@@ -56,12 +52,12 @@ mod unix;
 mod windows;
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use addr::{AF_INET, AF_INET6, SaFamily, SockAddrIn, SockAddrIn6, SockAddrInet, SockAddrStorage};
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(linux_kernel, target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use unix::{Control, sys};

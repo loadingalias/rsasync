@@ -10,6 +10,13 @@
 // `Arc::try_new` and `Box::try_new`: each allocation on a refusal path refuses, and does not abort
 // (docs/content/unstable-features.md).
 #![feature(allocator_ext)]
+#![cfg_attr(
+    all(target_os = "android", test),
+    expect(
+        clippy::missing_const_for_thread_local,
+        reason = "each initializer is const: Clippy misreads the emulated thread-locals of Android"
+    )
+)]
 
 extern crate alloc;
 #[cfg(feature = "std")]

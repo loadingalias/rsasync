@@ -3,7 +3,7 @@ use core::alloc::Layout;
 use core::future::Future as _;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::pin::Pin;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::super::suite::{self, Backend};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use super::super::tests::driver;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(linux_kernel, target_os = "windows"))]
 use super::super::tests::held;
 use super::super::tests::{Log, drive, hold, note, numbered, posted, recorded, taken};
 use super::super::{Call, Config, Delivery, Driver, Reason, Route};
@@ -250,7 +250,7 @@ pub(in crate::driver) fn a_misaligned_direct_io_buffer_refuses_before_submission
 }
 
 /// The kernel release, as `(major, minor)`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn kernel() -> (u32, u32) {
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").expect("Linux gives its release");
     let mut parts = release.trim().split(['.', '-']);
@@ -264,7 +264,7 @@ fn kernel() -> (u32, u32) {
 }
 
 /// The directory of this thread in `/proc`, at a path that another thread can read.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn this_thread() -> PathBuf {
     let link = fs::read_link("/proc/thread-self").expect("Linux names the thread");
     let thread = link.file_name().expect("the link ends with the thread");
@@ -272,7 +272,7 @@ fn this_thread() -> PathBuf {
 }
 
 /// The sleeps in the kernel of the thread of `status`: its voluntary context switches.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn sleeps(status: &Path) -> u64 {
     fs::read_to_string(status)
         .expect("Linux gives the status of a thread")
@@ -287,7 +287,7 @@ fn sleeps(status: &Path) -> u64 {
 /// call, such as a fault on a page of the code under memory pressure, does not enter the count.
 /// It wakes the wait when it has counted `slept` sleeps, or after `at_most`, so the count does not
 /// depend on the speed of the host. The wait must end at that wake, not before it.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn sleeps_of_a_wait(driver: &mut Driver, slept: u64, at_most: Duration) -> u64 {
     let thread = this_thread();
     let woken = Arc::new(AtomicBool::new(false));
@@ -373,13 +373,13 @@ pub(in crate::driver) fn a_length_change_runs_on_the_ring_from_linux_6_9_and_on_
     let scratch = Scratch::new("length");
     let mut driver = suite::driver(Config::new(), backend);
     // A readiness backend runs each file operation on the service of the case.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let (readiness, on_service) = (
         backend == Backend::Epoll,
         backend == Backend::Epoll || kernel() < (6, 9),
     );
     // On Windows, the length change has no overlapped form, and the open needs the service too.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(linux_kernel))]
     let (readiness, on_service) = (true, true);
     let route = driver.report().route(Call::SetFileLen);
     assert_eq!(route == Route::BlockingService, on_service);
@@ -509,7 +509,7 @@ pub(in crate::driver) fn an_open_and_a_rename_in_a_held_directory_follow_the_dir
         let device = drive(&mut driver, inspect).unwrap().unwrap();
         let dev = fs::metadata(scratch.join(path)).unwrap().dev();
         // `major` and `minor` of the C library of each system.
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         let (major, minor) = (
             ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff),
             ((dev >> 12) & 0xffff_ff00) | (dev & 0xff),
@@ -763,7 +763,7 @@ pub(in crate::driver) fn a_write_after_the_end_of_an_extending_allocation_keeps_
 }
 
 /// On ramfs, which has no `fallocate`, a hole punch gives `Unsupported`. A mount needs root.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[test]
 #[ignore = "mounts a ramfs, which only root can do"]
 fn a_file_system_without_hole_punching_refuses_with_unsupported() {
@@ -1063,7 +1063,7 @@ fn an_nvme_report_that_the_allocator_refuses_keeps_no_memory() {
 /// ends, a wait sleeps until its wake, so an idle driver does not wake the CPU. The control holds
 /// the completion of the read, so the driver counts the read as running, and only the wake ends
 /// the wait.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[test]
 fn a_wait_enters_the_kernel_again_after_a_short_timeout_only_while_a_file_operation_runs() {
     let scratch = Scratch::new("bounded-wait");
@@ -1089,7 +1089,7 @@ fn a_wait_enters_the_kernel_again_after_a_short_timeout_only_while_a_file_operat
 }
 
 /// The backends of this system that run the cases of the file-system table on each volume.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const BACKENDS: [Backend; 2] = [Backend::Kernel, Backend::Epoll];
 #[cfg(target_os = "macos")]
 const BACKENDS: [Backend; 1] = [Backend::Kqueue];
@@ -1186,9 +1186,9 @@ fn qualified(volume: &Volume, backend: Backend) {
     preallocation(backend);
     hole_punching(backend);
     durability(backend);
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     synced_bytes_and_names_stay_after_a_crash(volume, backend);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(linux_kernel))]
     let _ = volume;
 }
 
@@ -1218,7 +1218,7 @@ fn hfs(_volume: &Volume, backend: Backend) {
 fn exfat(_volume: &Volume, backend: Backend) {
     a_hole_punch_refuses_with_unsupported_and_changes_no_byte(backend);
     file_syncs(backend);
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     {
         let scratch = Scratch::new("exfat");
         let mut driver = suite::driver(Config::new(), backend);
@@ -1239,13 +1239,13 @@ fn exfat(_volume: &Volume, backend: Backend) {
 /// `FS_IOC_SHUTDOWN` (`_IOR('X', 125, __u32)`, `include/uapi/linux/fs.h`), which ext4 and xfs
 /// have, and its flag `FS_SHUTDOWN_FLAGS_NOLOGFLUSH`: the file system stops at once and writes
 /// nothing more, as at a power loss.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const FS_IOC_SHUTDOWN: core::ffi::c_ulong = 0x8004_587D;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const FS_SHUTDOWN_FLAGS_NOLOGFLUSH: u32 = 2;
 
 /// Stops the file system of `volume` as a power loss does.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the call reads one flag word of the test")]
 fn shut_down(volume: &Volume) {
     use std::os::fd::AsRawFd as _;
@@ -1263,7 +1263,7 @@ fn shut_down(volume: &Volume) {
 /// A sync of each mode, a data-sync write, and the sync of a directory after a create and after a
 /// rename keep their bytes and names when the file system stops at once after them, as at a power
 /// loss. A write and a rename after the last sync are lost, so the stop is a real crash.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn synced_bytes_and_names_stay_after_a_crash(volume: &Volume, backend: Backend) {
     let scratch = Scratch::new("crash");
     let bytes = numbered(0, 8192);
@@ -1313,7 +1313,7 @@ fn synced_bytes_and_names_stay_after_a_crash(volume: &Volume, backend: Backend) 
 
 /// On ext4, preallocation, hole punching, and each sync give the results of the table, also
 /// across a crash.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[test]
 #[ignore = "mounts a volume on a loop device, which only root can do"]
 fn on_ext4_space_and_syncs_give_the_results_of_the_table() {
@@ -1322,7 +1322,7 @@ fn on_ext4_space_and_syncs_give_the_results_of_the_table() {
 
 /// On xfs, preallocation, hole punching, and each sync give the results of the table, also
 /// across a crash.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[test]
 #[ignore = "mounts a volume on a loop device, which only root can do"]
 fn on_xfs_space_and_syncs_give_the_results_of_the_table() {
@@ -1366,10 +1366,7 @@ fn on_refs_space_and_syncs_give_the_results_of_the_table() {
 /// On exFAT, a hole punch refuses with `Unsupported`, and preallocation and each sync give the
 /// results of the table.
 #[test]
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "mounts a volume on a loop device, which only root can do"
-)]
+#[cfg_attr(linux_kernel, ignore = "mounts a volume on a loop device, which only root can do")]
 #[cfg_attr(target_os = "macos", ignore = "attaches a disk image")]
 #[cfg_attr(
     target_os = "windows",

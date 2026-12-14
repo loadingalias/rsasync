@@ -72,7 +72,7 @@ mod pipe;
 mod plain;
 #[cfg(unix)]
 mod poller;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod probe;
 mod process;
 mod queue;
@@ -81,7 +81,7 @@ mod signal;
 #[cfg(test)]
 #[cfg(not(loom))]
 mod suite;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod sys;
 mod tcp;
 #[cfg(test)]
@@ -93,7 +93,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::alloc::AllocError;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::cell::Cell;
 use core::fmt;
 use core::future::Future;
@@ -108,7 +108,7 @@ use std::fs;
 use std::io;
 #[cfg(unix)]
 use std::io::{Read as _, Write as _};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use std::os::fd::AsRawFd as _;
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd as _, OwnedFd};
@@ -128,7 +128,7 @@ use crate::table::{
     CONTROL, Cause, Ended as Done, Event, MAX_SLOTS, OpId, Outcome, Request, Requests, Shape, Table, Taken,
 };
 use crate::uring::{BufferRing, Cqe, Sqe};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use crate::uring::{Ring, SetupError};
 use queue::Queue;
 
@@ -177,7 +177,7 @@ pub(crate) use file::{
 pub(crate) use ipc::Listening;
 #[cfg(feature = "movable")]
 pub(crate) use pipe::End as PipeEnd;
-#[cfg(all(feature = "movable", target_os = "linux"))]
+#[cfg(all(feature = "movable", linux_kernel))]
 pub(crate) use plain::recv_now;
 #[cfg(feature = "movable")]
 pub(crate) use plain::{
@@ -223,12 +223,12 @@ pub struct Config {
     files: Files,
     receives: Shot,
     /// The threads that can turn a ring of the driver.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     issuers: Issuers,
 }
 
 /// The threads that can turn a ring of a driver.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Issuers {
     /// Only the thread that made it, which runs the deferred task work of the kernel: a local
@@ -257,13 +257,13 @@ impl Config {
             delivery: Delivery::Native,
             files: Files::Plain,
             receives: Shot::Multi,
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             issuers: Issuers::Owner,
         }
     }
 
     /// The threads that can turn a ring of the driver.
-    #[cfg(all(target_os = "linux", feature = "movable"))]
+    #[cfg(all(linux_kernel, feature = "movable"))]
     pub(crate) const fn issuers(self, issuers: Issuers) -> Self {
         Self { issuers, ..self }
     }
@@ -273,7 +273,7 @@ impl Config {
     /// the caller makes each order of completions and requests on demand.
     ///
     /// ```
-    /// # #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    /// # #[cfg(any(linux_kernel, target_os = "macos", target_os = "windows"))]
     /// # fn main() -> Result<(), rsasync::driver::Error> {
     /// // The same text as `docs/content/controlled-delivery.md`. Edit both.
     /// use rsasync::driver::{Config, Delivery, Driver};
@@ -282,7 +282,7 @@ impl Config {
     /// assert!(driver.control().is_some());
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    /// # #[cfg(not(any(linux_kernel, target_os = "macos", target_os = "windows")))]
     /// # fn main() {}
     /// ```
     #[must_use]
@@ -515,7 +515,7 @@ pub(crate) struct Held {
     /// The call of a pipe operation on a ring that waits for readiness first is in the kernel,
     /// after the end of its poll ([`tcp::Path::PipeAfterPoll`]). The poll and the call have the
     /// user data of the operation, so this flag tells their completions apart.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(crate) called: bool,
     /// An error of the home that the future gives in place of the result of the kernel.
     pub(crate) error: Option<io::ErrorKind>,
@@ -553,7 +553,7 @@ impl Held {
             closed: None,
             copied: 0,
             cancelled: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             called: false,
             error: None,
             #[cfg(feature = "movable")]
@@ -858,7 +858,7 @@ pub enum Reason {
     /// The process descriptor names no unreaped child of this process: the descriptor of another
     /// process, of a child that something reaped, or a descriptor that is no process descriptor
     /// ([`Driver::adopt_pidfd`]).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     NotChild,
     /// The child does not lead its process group, so it has no tree that the caller made
     /// ([`Tree::Made`]).
@@ -1118,7 +1118,7 @@ struct Owned {
     generation: u32,
     fd: Option<Handle>,
     /// The descriptor is in the place of this slot in the file table of the ring.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     registered: bool,
     /// What the descriptor is, which selects the calls of its operations.
     medium: Medium,
@@ -1147,7 +1147,7 @@ struct Owned {
     #[cfg(target_os = "windows")]
     client: Option<ipc::Client>,
     /// The lock file of an IPC listener, whose lock lives while the socket lives.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(linux_kernel, target_os = "macos"))]
     lock: Option<OwnedFd>,
 }
 
@@ -1170,11 +1170,11 @@ impl Owned {
     /// The place of the descriptor in the file table of the ring, when it is there: the index of
     /// the slot of `resource`.
     #[cfg_attr(
-        not(target_os = "linux"),
+        not(linux_kernel),
         expect(clippy::unused_self, reason = "only io_uring has a file table")
     )]
     const fn place(&self, resource: Resource) -> Option<u32> {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if self.registered {
             return Some(resource.index);
         }
@@ -1225,12 +1225,12 @@ struct Resources {
     /// each entry of the kernel while one runs (`FILE_WAIT`).
     file_operations: u32,
     /// The descriptor of the ring whose file table has a place for each slot ([`Files::Registered`]).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     files: Option<std::os::fd::RawFd>,
     /// The ring reads a pipe that blocks only on a kernel worker thread, so each pipe end has
     /// `O_NONBLOCK`, and each of its operations waits for readiness in the ring first
     /// ([`Route::Poll`] of [`Call::PipeData`]).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pipes_poll: bool,
     /// The free slots that spawns keep for the pipe ends of their children.
     reserved: u32,
@@ -1273,9 +1273,9 @@ impl Resources {
             first_free: if count > 0 { 0 } else { NO_SLOT },
             free: count,
             file_operations: 0,
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             files: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             pipes_poll: false,
             reserved: 0,
             registrar,
@@ -1289,7 +1289,7 @@ impl Resources {
     /// Whether each pipe operation waits for readiness in the ring first ([`tcp::Path::PipeAfterPoll`]).
     const fn waits_for_pipes(&self) -> bool {
         cfg_select! {
-            target_os = "linux" => self.pipes_poll,
+            linux_kernel => self.pipes_poll,
             _ => false,
         }
     }
@@ -1298,7 +1298,7 @@ impl Resources {
     /// with a file table registers each resource.
     #[cfg(unix)]
     const fn registers(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if self.files.is_some() {
             return true;
         }
@@ -1409,7 +1409,7 @@ impl Resources {
         }
         // On a ring that waits for the readiness of a pipe, the call after the wait must end at
         // once, so the pipe end gets `O_NONBLOCK`, as on a poller.
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if self.pipes_poll && medium == Medium::Pipe && !pipe::set_nonblocking(fd.as_fd(), true) {
             return Err((Reason::Unsupported, fd));
         }
@@ -1426,7 +1426,7 @@ impl Resources {
             }
         }
         // A failed update leaves the resource on its plain descriptor.
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if let Some(ring) = self.files {
             slot.registered = !mem::take(&mut self.fail_registration)
                 && crate::uring::update_file(ring, index, fd.as_raw_fd()).is_ok();
@@ -1572,13 +1572,13 @@ impl Resources {
             slot.listening = None;
             slot.client = None;
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         {
             slot.lock = None;
         }
         // The table holds its own reference of the file, so the place empties before the close, and
         // the close then closes the file. A failed update keeps the file open until the ring ends.
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if mem::take(&mut slot.registered)
             && let Some(ring) = self.files
         {
@@ -1605,11 +1605,11 @@ const GROUP: u16 = 0;
 pub const KEPT_BUFFERS: u32 = 4;
 
 /// The user data of the poll of the wake descriptor that a wait keeps in the ring.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const WAKE: u64 = CONTROL;
 
 /// The most completions whose records a harvest asks the CPU to load before it reads the first.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const RECORDS_AHEAD: u32 = 16;
 
 /// The user data of a completion of the record of a stream: this tag, the half of the stream in
@@ -1646,11 +1646,11 @@ enum Half {
 /// state whose target residency is longer, such as C6 of an Intel Xeon server: a residency of
 /// 600 µs and an exit of 190 µs. The device wakes the CPU at once when the operation ends, and
 /// most file operations end before this time. A longer one costs one more entry for each 250 µs.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const FILE_WAIT: core::time::Duration = core::time::Duration::from_micros(250);
 
 /// The next entry of a pipe operation on a ring that waits for the readiness of a pipe first.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     /// The poll again: the call found the pipe not ready (`EAGAIN`).
@@ -1661,7 +1661,7 @@ enum Step {
 
 /// The user data of the poll of the timer of the children whose poll found no status, on the
 /// ring or on epoll.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const CHILD_TIMER: u64 = CONTROL | 1;
 
 /// The provided buffers: the slots of a pool, which the kernel selects for a receive. Each one is
@@ -1803,7 +1803,7 @@ struct Shared {
     requests: Requests,
     /// The removals of the readiness registrations of movable streams that other threads ask for
     /// ([`plain::Watched`], R429).
-    #[cfg(all(feature = "movable", target_os = "linux"))]
+    #[cfg(all(feature = "movable", linux_kernel))]
     watches: Requests,
     /// The closes that the drops of local resources record ([`home::Cleanup`]).
     #[cfg(feature = "local")]
@@ -1898,7 +1898,7 @@ impl Shared {
 
     /// Clears the wake descriptor. Gives `true` when it had a wake. A wake that comes after the
     /// read completes the next poll of the ring at once, and wakes the poller or a host again.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     fn clear(&self) -> bool {
         let mut count = [0; 8];
         // A descriptor with no wake gives `WouldBlock`, which is the clear state.
@@ -1948,22 +1948,22 @@ pub struct Driver {
     completions_per_turn: u32,
     /// The ring polls the wake descriptor, so that a request or wake from another thread ends a
     /// wait.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     waking: bool,
     /// Something reads the wake descriptor outside a wait: the poller, from the start, or the
     /// reactor of a host, from the first `AsFd` of a ring. Each turn then clears the descriptor.
     /// A ring that only its caller waits in never sets it: the kernel then signals no descriptor
     /// at a completion, and no turn reads one. Only the thread of the driver uses the flag.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     watched: Cell<bool>,
     /// The kernel signals the wake descriptor for deferred work only one time in each
     /// registration, or a signal of the probe came late (`probe`). Each turn that takes a wake thus
     /// registers it again. The first use of the descriptor sets it.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     rearm_wake: Cell<bool>,
     /// The failure of the registration of the wake descriptor at its first use, which the next
     /// turn gives.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     wake_failed: Cell<Option<io::Error>>,
     /// The signal streams whose home is this driver.
     signals: signal::Homes,
@@ -1990,12 +1990,12 @@ pub struct Driver {
     #[cfg(feature = "movable")]
     following: Vec<OpId>,
     /// The readiness registrations of movable streams at this home (R429).
-    #[cfg(all(feature = "movable", target_os = "linux"))]
+    #[cfg(all(feature = "movable", linux_kernel))]
     watches: plain::Watches,
     /// The pipe operations whose next entry the home pushes after the harvest, on a ring that waits
     /// for the readiness of a pipe first ([`tcp::Path::PipeAfterPoll`]). At most one entry for each
     /// operation.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     stepping: Vec<(OpId, Step)>,
     /// The consumers of the home operations: the operations of local types.
     #[cfg(feature = "local")]
@@ -2012,7 +2012,7 @@ impl fmt::Debug for Driver {
             .field("resources", &self.resources.slots.len())
             .field("selected", &self.selected)
             .field("completions_per_turn", &self.completions_per_turn);
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         debug.field("rearm_wake", &self.rearm_wake.get());
         debug.finish_non_exhaustive()
     }
@@ -2214,15 +2214,16 @@ impl Driver {
     }
 
     /// Starts the backend of a valid `config` with room for `completions` completions: io_uring,
-    /// or epoll where the kernel refuses io_uring.
-    #[cfg(target_os = "linux")]
+    /// or epoll where the kernel refuses io_uring, and epoll on Android.
+    #[cfg(linux_kernel)]
     fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
         let refused = |error| Error::System(out_of_memory(error));
-        // io_uring and epoll are the backends of Linux.
-        if config
-            .backend
-            .is_some_and(|backend| !matches!(backend, Backend::IoUring | Backend::Epoll))
-        {
+        // io_uring and epoll are the backends of Linux. Android denies io_uring to apps, so the
+        // driver starts no ring there.
+        let rings = cfg!(not(target_os = "android"));
+        if config.backend.is_some_and(|backend| {
+            !matches!(backend, Backend::Epoll) && !(rings && matches!(backend, Backend::IoUring))
+        }) {
             return Err(Error::Refused(io::ErrorKind::Unsupported.into()));
         }
         let wake = fs::File::from(eventfd().map_err(Error::System)?);
@@ -2233,6 +2234,7 @@ impl Driver {
         };
         let ring = match config.backend {
             Some(Backend::Epoll) => None,
+            _ if !rings => None,
             requested => match Ring::new(config.submissions, completions, config.issuers) {
                 Ok(ring) => Some(ring),
                 // The permissive selection runs epoll where the kernel refuses io_uring.
@@ -2361,9 +2363,9 @@ impl Driver {
     /// first use of the wake descriptor found, and `false` before it.
     #[must_use]
     pub fn report(&self) -> Report {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         return self.report.with_rearms_wake(self.rearm_wake.get());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(linux_kernel))]
         self.report
     }
 
@@ -2388,7 +2390,7 @@ impl Driver {
     /// readiness registration runs, so that a completion can still come.
     pub(crate) fn busy(&self) -> bool {
         let busy = self.table.busy() || self.resources.in_flight > 0;
-        #[cfg(all(feature = "movable", target_os = "linux"))]
+        #[cfg(all(feature = "movable", linux_kernel))]
         let busy = busy || self.watches.busy();
         busy
     }
@@ -2513,7 +2515,7 @@ impl Driver {
     /// One turn, which enters the kernel for its pushed entries and the deferred work of the kernel
     /// at `enter`.
     fn turn_with(&mut self, enter: Enter) -> io::Result<Turn> {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if let Some(error) = self.wake_failed.take() {
             return Err(error);
         }
@@ -2534,7 +2536,7 @@ impl Driver {
             }
         }
         let completed = self.harvest(self.completions_per_turn);
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if !self.stepping.is_empty() {
             more |= self.step_pipes();
         }
@@ -2547,13 +2549,13 @@ impl Driver {
         self.attend();
         #[cfg(feature = "movable")]
         self.follow();
-        #[cfg(all(feature = "movable", target_os = "linux"))]
+        #[cfg(all(feature = "movable", linux_kernel))]
         self.arm_again();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.start_waiting();
         // Clear the wake descriptor, then look again: work that came after the harvest has woken
         // the descriptor already, so this turn reports it, or a later wake comes.
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if self.watched.get()
             && self.queue.take_woken()
             && self.shared.clear()
@@ -2591,7 +2593,7 @@ impl Driver {
             || !self.shared.requests.is_empty()
             || self.control.as_ref().is_some_and(control::Controlled::due);
         // A removal of a readiness registration that found the queue full waits for the next turn.
-        #[cfg(all(feature = "movable", target_os = "linux"))]
+        #[cfg(all(feature = "movable", linux_kernel))]
         {
             more |= !self.shared.watches.is_empty();
         }
@@ -2672,7 +2674,7 @@ impl Driver {
     /// that stays there ends each later wait at once.
     #[cfg(unix)]
     fn clear_watched(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if self.watched.get() && self.queue.take_woken() {
             self.shared.clear();
         }
@@ -2695,7 +2697,7 @@ impl Driver {
         // does not signal it, so no completion ends the poll. After the first use by a host, each
         // completion signals it: such a wait can end one time more for a completion. The poller
         // watches the descriptor itself.
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         #[expect(unsafe_code, reason = "a poll names no memory")]
         if self.queue.as_ring().is_some() && !self.waking {
             let poll = Sqe::poll_readable(self.shared.wake.as_raw_fd()).with_user_data(WAKE);
@@ -2721,7 +2723,7 @@ impl Driver {
     /// operation runs on the ring, each entry ends after `FILE_WAIT` at most, and the wait enters
     /// again: so the CPU sleeps in no idle state that wakes later than the device ends.
     fn enter_wait(&mut self, until: Option<crate::clock::Until>) -> io::Result<u32> {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if self.resources.file_operations > 0
             && let Some(ring) = self.queue.ring()
         {
@@ -2775,7 +2777,7 @@ impl Driver {
         // and no cancel reaches an operation with no entry in the kernel.
         #[cfg(feature = "movable")]
         self.end_following();
-        #[cfg(all(feature = "movable", target_os = "linux"))]
+        #[cfg(all(feature = "movable", linux_kernel))]
         self.end_watches()?;
         // An operation that waits for the one before it never ran, so it ends now.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2834,7 +2836,7 @@ impl Driver {
             self.poll_jobs();
             // A pipe operation between its poll and its call has no entry in the kernel, and its
             // cancel ends it here.
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             self.step_pipes();
             if !self.busy() {
                 break;
@@ -3051,7 +3053,7 @@ impl Driver {
     /// a cancel request ends with `ECANCELED`, because its cancel found no entry in the kernel.
     /// Gives `true` when work remains for the next turn: an entry that it pushed, which the next
     /// turn submits, or a step that found no room in the queue.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     #[expect(unsafe_code, reason = "a call names the memory of the resources of its operation")]
     fn step_pipes(&mut self) -> bool {
         let group = self.selected.as_ref().map_or(0, |selected| selected.ring.group());
@@ -3195,7 +3197,7 @@ impl Driver {
         if mem::take(&mut self.resources.recancel) {
             self.recancel();
         }
-        #[cfg(all(feature = "movable", target_os = "linux"))]
+        #[cfg(all(feature = "movable", linux_kernel))]
         self.take_removals();
         self.attend();
     }
@@ -3435,7 +3437,7 @@ impl Driver {
                 let completions = self.queue.completions();
                 // The records of the first completions load together, before the harvest reads
                 // the first of them.
-                #[cfg(target_os = "linux")]
+                #[cfg(linux_kernel)]
                 completions.ahead(limit.min(RECORDS_AHEAD), |user_data| {
                     if let Some((resource, _)) = self.resources.of_record(user_data) {
                         self.resources.prefetch(resource);
@@ -3447,20 +3449,20 @@ impl Driver {
         };
         let (shared, table, pending) = (&self.shared, &mut self.table, &mut self.pending);
         let (resources, selected) = (&mut self.resources, &mut self.selected);
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         let (waking, watched) = (&mut self.waking, self.watched.get());
         #[cfg(feature = "local")]
         let (wakes, consumers) = (&mut self.wakes, &mut self.consumers);
         let (children, ring_wait) = (&mut self.children, self.report.route(Call::WaitChild) == Route::Ring);
         #[cfg(feature = "movable")]
         let following = &mut self.following;
-        #[cfg(all(feature = "movable", target_os = "linux"))]
+        #[cfg(all(feature = "movable", linux_kernel))]
         let watches = &mut self.watches;
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         let stepping = &mut self.stepping;
         // Under controlled delivery, the pipe steps ran when the control took the completions. A
         // ring that does not poll its pipes first has no step.
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         let native_steps = matches!(source, Source::Native(_)) && resources.pipes_poll;
         while completed < limit
             && let Some(cqe) = source.next()
@@ -3530,12 +3532,12 @@ impl Driver {
             }
             // A completion of the readiness registration of a movable stream goes to the table of
             // the registrations, with no operation slot (R429).
-            #[cfg(all(feature = "movable", target_os = "linux"))]
+            #[cfg(all(feature = "movable", linux_kernel))]
             if watches.complete(cqe.user_data, cqe.res, event.more) {
                 continue;
             }
             // A pipe operation has no record, so its step comes after the records.
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             if native_steps && pipe_step(&cqe, table, resources, shared, stepping) {
                 continue;
             }
@@ -3644,7 +3646,7 @@ impl Driver {
                 // The poll of the wake descriptor ended: the next wait polls it again. When
                 // something watches the descriptor, the turn clears it after the harvest, and
                 // registers it again on a kernel with the defect of `probe`.
-                #[cfg(target_os = "linux")]
+                #[cfg(linux_kernel)]
                 (Outcome::Control(WAKE), _) => {
                     *waking = false;
                     if !watched {
@@ -3653,7 +3655,7 @@ impl Driver {
                     continue;
                 }
                 // The timer of the children ended: the poll of each child whose time came follows.
-                #[cfg(target_os = "linux")]
+                #[cfg(linux_kernel)]
                 (Outcome::Control(CHILD_TIMER), _) => {
                     children.timed();
                     continue;
@@ -3705,7 +3707,7 @@ impl Driver {
             }
         }
         if let Some(control) = &mut self.control {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             {
                 let (table, resources, shared) = (&self.table, &mut self.resources, &self.shared);
                 let stepping = &mut self.stepping;
@@ -3715,7 +3717,7 @@ impl Driver {
                         .filter(|cqe| !pipe_step(cqe, table, resources, shared, stepping)),
                 );
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(linux_kernel))]
             control.take(self.queue.completions());
         }
         self.poll_again();
@@ -3747,7 +3749,7 @@ impl Source<'_> {
 /// operation. Gives whether `cqe` is a step, which the caller drops: `false` for the end of its
 /// operation. It runs where the driver takes a completion from the backend, so a hold of the
 /// control and the table see only the end of the call.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn pipe_step(
     cqe: &Cqe,
     table: &Table<Tag>,
@@ -3797,7 +3799,7 @@ fn pipe_step(
 }
 
 /// The descriptor of the operation of `held` on a pipe end that no driver owns.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn plain_pipe(held: &Held) -> Option<std::os::fd::RawFd> {
     cfg_select! {
         feature = "movable" => plain::pipe_fd(held),
@@ -3811,7 +3813,7 @@ fn plain_pipe(held: &Held) -> Option<std::os::fd::RawFd> {
 /// The error of an operation that a cancel ended: `ECANCELED` (`include/uapi/asm-generic/errno.h`)
 /// on Linux, `ECANCELED` (`sys/errno.h`) on macOS, and `ERROR_OPERATION_ABORTED` (`winerror.h`),
 /// which is also `WSA_OPERATION_ABORTED`, on Windows.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) const ECANCELED: i32 = 125;
 #[cfg(target_os = "macos")]
 pub(crate) const ECANCELED: i32 = 89;
@@ -3984,7 +3986,7 @@ impl AsFd for Driver {
     /// wake, so the descriptor still becomes readable for each completion and each deferred work.
     /// A kernel with no defect makes no extra system call.
     fn as_fd(&self) -> BorrowedFd<'_> {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         {
             self.use_wake();
             self.queue.readable(self.shared.wake.as_fd())
@@ -3994,7 +3996,7 @@ impl AsFd for Driver {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Driver {
     /// The first use of the wake descriptor of a ring: the reactor of a host reads it from now on.
     /// Registers it with the ring, so that the kernel signals it at each completion, and finds
@@ -4026,7 +4028,7 @@ impl Drop for Driver {
         // The file table holds its own reference of each file in it. The kernel ends the table
         // with the ring, after this drop, so the table ends here, and the close of each descriptor
         // then closes its file at once, as a plain descriptor does.
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if self.resources.files.take().is_some()
             && let Some(ring) = self.queue.ring()
         {
@@ -4108,7 +4110,7 @@ unsafe fn push_now(ring: &mut Queue, entry: &Sqe) -> io::Result<()> {
 
 /// Ends the registration of the wake descriptor and makes a new one, which starts with no
 /// deferred signal (`probe`).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn rearm(ring: &Ring, wake: &fs::File) -> io::Result<()> {
     ring.unregister_eventfd()?;
     ring.register_eventfd(wake.as_raw_fd())
@@ -4124,7 +4126,7 @@ fn retryable(error: &io::Error) -> bool {
 }
 
 /// A new nonblocking `eventfd`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the C library returns a new descriptor")]
 fn eventfd() -> io::Result<OwnedFd> {
     // SAFETY: the call takes no pointer.

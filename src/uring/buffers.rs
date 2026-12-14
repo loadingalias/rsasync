@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use std::io;
 
 use super::{Mapping, sys};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use super::{Ring, register};
 
 /// A provided buffer ring that is registered with one ring.
@@ -30,7 +30,7 @@ pub(crate) struct BufferRing {
 impl BufferRing {
     /// Registers a buffer ring of `entries` entries, a power of two up to 32768, as the buffer
     /// group `group` of `ring`.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     #[expect(unsafe_code, reason = "the kernel reads the registration")]
     pub(crate) fn register(ring: &Ring, entries: u16, group: u16) -> io::Result<Self> {
         let memory = Mapping::anonymous(usize::from(entries) * sys::BUF_SIZE)?;
@@ -121,7 +121,7 @@ impl BufferRing {
     /// Removes the ring from `ring`, after which the kernel takes no buffer of it, and frees its
     /// memory.
     /// A failure leaves the ring registered, and its memory leaks.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     #[expect(unsafe_code, reason = "the kernel reads the registration")]
     pub(crate) fn unregister(self, ring: &Ring) -> io::Result<()> {
         let mut registration = sys::BufReg {

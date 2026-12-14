@@ -23,9 +23,9 @@ use crate::wait::tests::counter;
 
 const SIGINT: c_int = 2;
 const SIGTERM: c_int = 15;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const SIGUSR1: c_int = 10;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const SIGUSR2: c_int = 12;
 #[cfg(target_os = "macos")]
 const SIGUSR1: c_int = 30;
@@ -44,7 +44,7 @@ struct PollFd {
 const POLLIN: c_short = 0x1;
 
 /// `nfds_t`: an `unsigned long` on Linux, and an `unsigned int` on macOS.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 type Nfds = core::ffi::c_ulong;
 #[cfg(target_os = "macos")]
 type Nfds = core::ffi::c_uint;
@@ -157,7 +157,7 @@ pub(in crate::driver) fn a_fault_an_uncatchable_or_a_reserved_signal_and_a_full_
     let mut driver = Driver::new(Config::new()).unwrap();
     let refusal = |driver: &mut Driver, number| driver.signal(Signal::from_raw(number), Escalation::Never).unwrap_err();
     // SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, and SIGSYS, and SIGEMT on macOS.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let faults = [4, 5, 7, 8, 11, 31].as_slice();
     #[cfg(target_os = "macos")]
     let faults = [4, 5, 7, 8, 10, 11, 12].as_slice();
@@ -165,7 +165,7 @@ pub(in crate::driver) fn a_fault_an_uncatchable_or_a_reserved_signal_and_a_full_
         assert_eq!(refusal(&mut driver, fault), SignalError::Fault);
     }
     // SIGKILL and SIGSTOP.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let uncatchable = [9, 19];
     #[cfg(target_os = "macos")]
     let uncatchable = [9, 17];
@@ -175,7 +175,7 @@ pub(in crate::driver) fn a_fault_an_uncatchable_or_a_reserved_signal_and_a_full_
     // The default action of these signals ignores them or stops the process: SIGCHLD, SIGCONT,
     // SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, and SIGWINCH, and SIGIO and SIGINFO on macOS.
     let first = Escalation::At(NonZeroU32::MIN);
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let not_ending = [17, 18, 20, 21, 22, 23, 28].as_slice();
     #[cfg(target_os = "macos")]
     let not_ending = [16, 18, 19, 20, 21, 22, 23, 28, 29].as_slice();
@@ -282,7 +282,7 @@ fn the_handler_keeps_errno() {
 #[expect(unsafe_code, reason = "each write reads only the 8 bytes of its value")]
 fn fill_wake(driver: &Driver) {
     let fd = driver.shared.wake.as_raw_fd();
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let full = u64::MAX - 1;
     #[cfg(target_os = "macos")]
     let full = 1_u64;

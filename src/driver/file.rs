@@ -43,7 +43,7 @@ use super::iocp::sys::{self, WsaBuf as Region};
 use super::poller;
 #[cfg(target_os = "macos")]
 use super::poller::sys;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use super::sys;
 use super::tcp::{Regions, count};
 use super::{
@@ -59,7 +59,7 @@ use crate::uring::Sqe;
 use crate::uring::sys::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, RWF_DSYNC};
 
 /// The empty path of a call on the descriptor itself.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const EMPTY: &core::ffi::CStr = c"";
 
 /// `EIO` (`include/uapi/asm-generic/errno-base.h` of Linux, and `sys/errno.h` of macOS), for a job
@@ -159,7 +159,7 @@ impl Opening {
 }
 
 /// The alignment of direct I/O when the file system does not report it: one page.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const PAGE: Alignment = Alignment {
     memory: 4096,
     offset: 4096,
@@ -167,7 +167,7 @@ const PAGE: Alignment = Alignment {
 
 /// The structure that the length inspection of a file fills: `struct statx` on Linux,
 /// `struct stat` on macOS, and `FILE_STANDARD_INFO` on Windows.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) type Stat = sys::Statx;
 #[cfg(target_os = "macos")]
 pub(crate) type Stat = sys::Stat;
@@ -618,7 +618,7 @@ impl OpenOptions {
             flags |= sys::O_TRUNC;
         }
         // macOS has no such flag: the open turns the cache of the file off after the call.
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if self.cache == Cache::Direct {
             flags |= sys::O_DIRECT;
         }
@@ -900,7 +900,7 @@ pub(super) fn ended(resources: &mut Resources, pending: &mut Vec<Resource>, tag:
 
 /// The alignment of direct I/O of the open file `fd`. It keeps the attributes that the kernel
 /// has, so it never waits for a remote server.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the call writes only the structure")]
 fn alignment(fd: &OwnedFd) -> Result<Alignment, io::ErrorKind> {
     let mut stat = sys::Statx::default();
@@ -954,7 +954,7 @@ fn alignment(fd: &OwnedFd) -> Result<Alignment, io::ErrorKind> {
 }
 
 /// The length of a file in the structure of its inspection.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn length(stat: &Stat) -> io::Result<u64> {
     if stat.mask & sys::STATX_SIZE == 0 {
         return Err(io::ErrorKind::Unsupported.into());
@@ -1072,7 +1072,7 @@ fn device_of(result: i32, held: &mut Held) -> Option<io::Result<Device>> {
     let Payload::Stat(stat) = &held.payload else {
         return None;
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let device = Device {
         major: stat.dev_major,
         minor: stat.dev_minor,
@@ -1514,7 +1514,7 @@ impl Driver {
             payload: Payload::Stat(Stat::default()),
             ..Held::default()
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         let entry = |fd, held: &mut Held| match &mut held.payload {
             Payload::Stat(stat) => Sqe::statx(
                 fd,
@@ -1527,7 +1527,7 @@ impl Driver {
         };
         // The job makes an `fstat` of the descriptor of the entry into its structure, and on Windows
         // a `GetFileInformationByHandleEx` of the handle.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(linux_kernel))]
         let entry = |fd, held: &mut Held| match &mut held.payload {
             Payload::Stat(stat) => Sqe::statx(fd, core::ptr::null(), 0, 0, (&raw mut *stat).cast()),
             _ => Sqe::nop(),
@@ -1622,7 +1622,7 @@ impl Driver {
         // the job reads both first, and no write of the driver can end between the calls.
         #[cfg(target_os = "windows")]
         let op = Op::Alone;
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         let op = Op::Plain;
         self.begin_fallocate(file, op, mode, offset, len)
     }

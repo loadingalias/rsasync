@@ -214,7 +214,7 @@ use crate::capacity::Budget;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Backend {
     /// The io_uring ring, as the kernel posts them.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     Kernel,
     /// The backend of the target under `Delivery::Controlled`: each completion comes at the turn
     /// after the one that took it, unless the case holds, fails, or repeats it. On Windows, no
@@ -222,16 +222,16 @@ pub(super) enum Backend {
     Controlled,
     /// The epoll poller, as its nonblocking calls end. Each file operation runs on a blocking
     /// service of the case.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     Epoll,
     /// The io_uring ring with its file table (`Files::Registered`): each operation of a socket or a
     /// pipe names its place in the table. A kernel that keeps the file of an emptied place open
     /// gives the ring no table, so the cases there check that the setting keeps each contract.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     Registered,
     /// The io_uring ring with one submission for each receive of a stream (`Shot::Single`). The
     /// default is one multishot receive for each stream, which `Kernel` runs.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     Single,
     /// The completion port, where each socket that passes the installed-provider check skips the
     /// packet of a call that ends at once: the return of that call is its terminal event. Each file
@@ -274,7 +274,7 @@ pub(super) fn driver(config: Config, backend: Backend) -> Driver {
 }
 
 /// A driver of `config` that takes its completions from `backend`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) fn driver(config: Config, backend: Backend) -> Driver {
     let (selected, config) = match backend {
         Backend::Kernel => (super::Backend::IoUring, config),
@@ -320,11 +320,11 @@ macro_rules! cases {
         }
     };
     (@all [$($files:tt)*] [$($others:tt)*]) => {
-        cases!(@backend kernel, target_os = "linux", Kernel; $($files)* $($others)*);
+        cases!(@backend kernel, linux_kernel, Kernel; $($files)* $($others)*);
         cases!(@backend controlled, all(), Controlled; $($files)* $($others)*);
-        cases!(@backend epoll, target_os = "linux", Epoll; $($files)* $($others)*);
-        cases!(@backend registered, target_os = "linux", Registered; $($files)* $($others)*);
-        cases!(@backend single, target_os = "linux", Single; $($files)* $($others)*);
+        cases!(@backend epoll, linux_kernel, Epoll; $($files)* $($others)*);
+        cases!(@backend registered, linux_kernel, Registered; $($files)* $($others)*);
+        cases!(@backend single, linux_kernel, Single; $($files)* $($others)*);
         cases!(@backend iocp, target_os = "windows", Iocp; $($files)* $($others)*);
         cases!(@backend io_ring, target_os = "windows", IoRing; $($files)*);
         cases!(@backend kqueue, target_os = "macos", Kqueue; $($files)* $($others)*);
@@ -398,13 +398,13 @@ mod law {
         #[cfg(unix)]
         tests => a_stream_that_one_driver_releases_runs_on_the_driver_that_adopts_it,
         // A send that waits in the driver at close and at teardown.
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         tests => close_ends_a_waiting_send_unsent_and_releases_its_lease_once,
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         tests => teardown_ends_a_waiting_send_unsent_and_releases_its_lease_once,
         #[cfg(unix)]
         pipe::tests => a_numbered_stream_crosses_a_pipe_with_no_gap_and_ends_at_the_close_of_the_writer,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         ipc::tests => a_numbered_stream_crosses_an_ipc_stream_with_no_gap_through_the_abandoned_operations,
         #[cfg(target_os = "windows")]
         ipc::windows::tests => a_numbered_stream_crosses_a_named_pipe_with_no_gap_through_the_abandoned_operations,
@@ -606,31 +606,31 @@ mod operation {
         #[cfg(target_os = "windows")]
         #[ignore = "needs a second OS user with a password, which the Windows run makes"]
         ipc::windows::tests => a_client_reads_the_process_and_user_of_a_server_of_a_second_os_user,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         ipc::tests => the_socket_file_of_an_ipc_listener_has_mode_0600_when_its_bind_ends,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         ipc::tests => a_bind_refuses_a_live_listener_path_and_replaces_only_a_stale_socket_file,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         ipc::tests => a_bind_refuses_while_a_listener_holds_the_lock_of_its_path,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         ipc::tests => a_bind_does_not_replace_the_socket_file_of_a_live_listener_with_no_lock,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         ipc::tests => a_connect_to_a_full_listener_is_busy_and_to_a_closed_one_is_refused,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         ipc::tests => a_bind_does_not_replace_the_socket_file_of_a_busy_listener_that_holds_the_lock,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         ipc::tests => a_path_with_no_room_in_a_socket_address_gives_invalid_filename,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         ipc::tests => an_accepted_stream_reports_the_user_group_and_process_of_this_process,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         ipc::tests => an_accepted_stream_of_a_closed_peer_reports_its_user_and_group,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         #[ignore = "starts a process as a second OS user, which only root can do"]
         ipc::tests => a_connect_of_a_second_os_user_is_refused,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         #[ignore = "starts a process as a second OS user, which only root can do"]
         ipc::tests => an_accepted_stream_reports_the_user_group_and_process_of_its_peer,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_os = "macos"))]
         #[ignore = "changes the owner of a file to a second OS user, which only root can do"]
         ipc::tests => a_bind_does_not_replace_a_stale_socket_file_of_another_user,
         // UDP.
@@ -658,7 +658,7 @@ mod operation {
         pipe::tests => idle_read_ends_with_a_waiting_selecting_receive_hold_no_buffer,
         #[cfg(unix)]
         pipe::tests => a_half_close_of_a_pipe_writer_refuses_and_changes_nothing,
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         pipe::tests => a_send_of_more_than_a_pipe_holds_ends_with_the_count_that_fits_and_holds_no_kernel_worker,
         // Child process.
         #[cfg(unix)]
@@ -673,18 +673,18 @@ mod operation {
         process::tests => a_tree_kill_ends_a_grandchild_and_a_tree_signal_after_the_reap_refuses,
         #[cfg(unix)]
         process::tests => a_tree_that_the_caller_made_ends_with_its_grandchild_and_a_child_with_no_group_is_refused,
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         process::tests => a_child_that_clone3_starts_reports_its_exit_once_through_its_adopted_descriptor,
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         process::tests => a_signal_and_a_kill_through_an_adopted_descriptor_reach_the_child_and_a_kill_after_the_reap_refuses,
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         #[ignore = "makes a control group, which needs root and a writable cgroup2 file system"]
         process::tests => a_child_that_clone3_starts_in_a_new_control_group_reports_its_exit_once,
         #[cfg(unix)]
         process::tests => the_caller_writes_the_input_while_both_outputs_drain,
         #[cfg(unix)]
         process::tests => a_cancel_ends_a_waiting_pipe_receive_at_once_and_the_next_receive_gets_the_later_bytes,
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         process::tests => waiting_receives_of_256_children_hold_no_kernel_worker_and_each_output_arrives_in_order,
         #[cfg(unix)]
         process::tests => the_kill_policy_close_kills_and_reaps_the_child,
@@ -692,7 +692,7 @@ mod operation {
         process::tests => a_child_that_ends_before_its_registration_has_its_exit_reported_once,
         #[cfg(unix)]
         process::tests => an_ignored_sigchld_ends_the_wait_with_echild,
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         process::tests => a_child_whose_status_a_tracer_holds_does_not_make_the_driver_spin,
         // Signal: the delivery to the wake of the home of each backend.
         #[cfg(unix)]
@@ -705,9 +705,9 @@ mod operation {
     once! {
         #[cfg(unix)]
         pipe::tests => an_adoption_refuses_a_socket_a_wrong_direction_and_a_full_driver,
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         process::tests => a_descriptor_of_no_unreaped_child_is_refused_and_given_back,
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         tests => a_stream_with_no_place_in_the_file_table_runs_on_its_plain_descriptor,
         #[cfg(unix)]
         signal::tests => a_close_restores_the_earlier_disposition_and_other_signals_keep_theirs,

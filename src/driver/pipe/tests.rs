@@ -91,7 +91,7 @@ pub(in crate::driver) fn a_send_after_the_reader_closed_gives_broken_pipe(backen
 #[expect(unsafe_code, reason = "the call writes only the one `int`")]
 fn queued(fd: &impl std::os::fd::AsRawFd) -> usize {
     /// `FIONREAD` (`include/uapi/asm-generic/ioctls.h` of Linux, and `sys/filio.h` of macOS).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     const FIONREAD: core::ffi::c_ulong = 0x541B;
     #[cfg(target_os = "macos")]
     const FIONREAD: core::ffi::c_ulong = 0x4004_667F;
@@ -145,7 +145,7 @@ pub(in crate::driver) fn a_close_returns_while_the_other_end_is_idle_and_reports
 /// states no capacity, but the poller makes one nonblocking write on the thread of the driver, so
 /// the first byte in the pipe shows that the write ended. The send of 1 MiB is larger than a pipe
 /// of macOS: one took 64 KiB on macOS 27.2.1 (measured).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "fcntl names no memory with this command")]
 fn full_pipe(read: &io::PipeReader) -> (usize, usize) {
     // SAFETY: the command names no memory.
@@ -270,7 +270,7 @@ pub(in crate::driver) fn an_adopted_nonblocking_read_end_waits_for_data(backend:
 /// worker thread: it ends with the count of the bytes that fit, as a send of a stream does. On
 /// Linux 6.1, a ring that wrote the pipe on a descriptor that blocks would run the write on an
 /// `iou-wrk` thread, which would wait until the reader took the rest.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(in crate::driver) fn a_send_of_more_than_a_pipe_holds_ends_with_the_count_that_fits_and_holds_no_kernel_worker(
     backend: Backend,
 ) {

@@ -4,10 +4,17 @@
 //! because a handler can interrupt the allocator. It is a test binary of its own, because a binary
 //! has one global allocator, and the unit tests of the crate have theirs.
 #![cfg(all(
-    target_os = "linux",
+    linux_kernel,
     any(target_arch = "x86_64", target_arch = "aarch64"),
     feature = "driver"
 ))]
+#![cfg_attr(
+    target_os = "android",
+    expect(
+        clippy::missing_const_for_thread_local,
+        reason = "each initializer is const: Clippy misreads the emulated thread-locals of Android"
+    )
+)]
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;

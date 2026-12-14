@@ -2,48 +2,48 @@
 //! file, and a [`MeasuredClock`] reads the model files with no system call.
 
 #[cfg(all(
-    target_os = "linux",
+    linux_kernel,
     any(target_arch = "x86_64", target_arch = "aarch64"),
     not(all(test, loom))
 ))]
 mod file;
 #[cfg(all(
-    target_os = "linux",
+    linux_kernel,
     any(target_arch = "x86_64", target_arch = "aarch64"),
     not(all(test, loom))
 ))]
 mod map;
 #[cfg(all(
-    target_os = "linux",
+    linux_kernel,
     any(target_arch = "x86_64", target_arch = "aarch64"),
     not(all(test, loom))
 ))]
 mod model;
 #[cfg(all(
     feature = "ntp",
-    target_os = "linux",
+    linux_kernel,
     any(target_arch = "x86_64", target_arch = "aarch64"),
     not(all(test, loom))
 ))]
 mod ntp;
 #[cfg(all(
-    target_os = "linux",
+    linux_kernel,
     any(target_arch = "x86_64", target_arch = "aarch64"),
     not(all(test, loom))
 ))]
 mod ptp;
 #[cfg(any(
     all(test, loom),
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+    all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 mod sequence;
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).
 #[cfg(test)]
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"), not(loom)))]
+#[cfg(all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64"), not(loom)))]
 mod tests;
 
 use core::fmt;
-#[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "ntp", any(linux_kernel, target_os = "macos")))]
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::io;
@@ -51,7 +51,7 @@ use std::path::Path;
 
 /// The generator of the nonces of an NTP publisher: rscrypto's, with the `ntp` feature, on Linux and
 /// macOS.
-#[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "ntp", any(linux_kernel, target_os = "macos")))]
 pub use rscrypto::ChaCha20Rng;
 
 use crate::time::{Instant, Reading};
@@ -402,7 +402,7 @@ impl Publisher {
     /// [`OpenError::Settings`] when the settings have a reference error or a time ahead of UTC,
     /// [`OpenError::Socket`] when the socket does not open or connect, and the other variants as
     /// for [`ptp`](Self::ptp). On macOS, [`OpenError::Unsupported`].
-    #[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(feature = "ntp", any(linux_kernel, target_os = "macos")))]
     pub fn ntp(
         server: SocketAddr,
         model: &Path,
@@ -487,7 +487,7 @@ impl MeasuredClock {
 
 cfg_select! {
     all(
-        target_os = "linux",
+        linux_kernel,
         any(target_arch = "x86_64", target_arch = "aarch64"),
         not(all(test, loom))
     ) => {
@@ -499,10 +499,10 @@ cfg_select! {
             use core::time::Duration;
             use std::path::Path;
 
-            #[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
+            #[cfg(all(feature = "ntp", any(linux_kernel, target_os = "macos")))]
             use core::net::SocketAddr;
 
-            #[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
+            #[cfg(all(feature = "ntp", any(linux_kernel, target_os = "macos")))]
             use super::ChaCha20Rng;
             use super::{
                 Check, Confirmation, Elapsed, Mark, OpenError, PublisherSettings, PublisherState, SampleError,
@@ -522,7 +522,7 @@ cfg_select! {
                     Err(OpenError::Unsupported)
                 }
 
-                #[cfg(all(feature = "ntp", any(target_os = "linux", target_os = "macos")))]
+                #[cfg(all(feature = "ntp", any(linux_kernel, target_os = "macos")))]
                 pub(super) fn ntp(
                     _server: SocketAddr,
                     _model: &Path,

@@ -20,7 +20,7 @@ use crate::buffer::{Backing, Buffer as _, Lease};
 
 /// The user and the group `nobody`, the second OS user of the tests that run as root: 65534 on
 /// Debian and Ubuntu, and -2 on macOS.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const NOBODY: u32 = 65_534;
 #[cfg(target_os = "macos")]
 const NOBODY: u32 = 4_294_967_294;
@@ -309,7 +309,7 @@ pub(in crate::driver) fn a_bind_does_not_replace_the_socket_file_of_a_busy_liste
 /// byte shorter binds.
 pub(in crate::driver) fn a_path_with_no_room_in_a_socket_address_gives_invalid_filename(backend: Backend) {
     /// The size of `sun_path`: `include/uapi/linux/un.h` of Linux, and `sys/un.h` of macOS.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     const SUN_PATH: usize = 108;
     #[cfg(target_os = "macos")]
     const SUN_PATH: usize = 104;
@@ -392,7 +392,7 @@ pub(in crate::driver) fn an_accepted_stream_of_a_closed_peer_reports_its_user_an
     let stream = drive(&mut driver, accept).unwrap().unwrap();
     let peer = driver.ipc_peer(&stream).unwrap();
     assert_eq!((peer.user(), peer.group()), effective_ids());
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     assert_eq!(peer.process(), Some(std::process::id()));
     #[cfg(target_os = "macos")]
     assert_eq!(peer.process(), None);

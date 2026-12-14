@@ -12,14 +12,14 @@ use std::os::fd::OwnedFd;
 use super::iocp::{self, Port, Token};
 #[cfg(unix)]
 use super::poller::{self, Poller, Token};
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use crate::uring::Ring;
 use crate::uring::{BufferRing, Cqe, Sqe};
 
 /// The queues of the backend of a driver.
 #[derive(Debug)]
 pub(crate) enum Queue {
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     Ring(Ring),
     #[cfg(unix)]
     Poller(Poller),
@@ -29,7 +29,7 @@ pub(crate) enum Queue {
 
 /// The ready completions of a backend, in order.
 pub(crate) enum Completions<'a> {
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     Ring(crate::uring::Completions<'a>),
     #[cfg(unix)]
     Poller(poller::Completions<'a>),
@@ -37,7 +37,7 @@ pub(crate) enum Completions<'a> {
     Port(iocp::Completions<'a>),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Completions<'_> {
     /// Gives `f` the user data of each of the next `count` ready completions of a ring at most,
     /// with no take. The other backends give none: no completion of theirs names a record.
@@ -53,7 +53,7 @@ impl Iterator for Completions<'_> {
 
     fn next(&mut self) -> Option<Cqe> {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(completions) => completions.next(),
             #[cfg(unix)]
             Self::Poller(completions) => completions.next(),
@@ -73,7 +73,7 @@ impl Queue {
     pub(crate) unsafe fn push(&mut self, entry: &Sqe, token: Option<Token>) -> Result<(), ()> {
         match self {
             // SAFETY: the caller's contract.
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => unsafe { ring.push(entry) }.map_err(drop),
             #[cfg(unix)]
             Self::Poller(poller) => poller.push(entry, token).map_err(drop),
@@ -86,7 +86,7 @@ impl Queue {
     /// also when a wake came. Gives the number of entries that the backend took.
     pub(crate) fn submit(&mut self, wait: u32) -> io::Result<u32> {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.submit(wait),
             #[cfg(unix)]
             Self::Poller(poller) => poller.submit(wait),
@@ -100,7 +100,7 @@ impl Queue {
     /// ends early and starts again does not start the time again.
     pub(crate) fn submit_until(&mut self, wait: u32, until: crate::clock::Until) -> io::Result<u32> {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.submit_until(wait, until),
             #[cfg(unix)]
             Self::Poller(poller) => poller.submit_until(wait, until),
@@ -113,7 +113,7 @@ impl Queue {
     /// events.
     pub(crate) fn needs_enter(&self) -> bool {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.needs_enter(),
             #[cfg(unix)]
             Self::Poller(_) => true,
@@ -126,7 +126,7 @@ impl Queue {
     /// kernel, or events that the last wait of the poller or the port did not take.
     pub(crate) fn more(&self) -> bool {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.needs_enter(),
             #[cfg(unix)]
             Self::Poller(poller) => poller.more(),
@@ -137,7 +137,7 @@ impl Queue {
 
     pub(crate) fn entries(&self) -> u32 {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.entries(),
             #[cfg(unix)]
             Self::Poller(poller) => poller.entries(),
@@ -148,7 +148,7 @@ impl Queue {
 
     pub(crate) fn room(&self) -> u32 {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.room(),
             #[cfg(unix)]
             Self::Poller(poller) => poller.room(),
@@ -159,7 +159,7 @@ impl Queue {
 
     pub(crate) fn unsubmitted(&self) -> u32 {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.unsubmitted(),
             #[cfg(unix)]
             Self::Poller(poller) => poller.unsubmitted(),
@@ -170,7 +170,7 @@ impl Queue {
 
     pub(crate) fn ready(&self) -> bool {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.ready(),
             #[cfg(unix)]
             Self::Poller(poller) => poller.ready(),
@@ -181,7 +181,7 @@ impl Queue {
 
     pub(crate) fn completions(&mut self) -> Completions<'_> {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => Completions::Ring(ring.completions()),
             #[cfg(unix)]
             Self::Poller(poller) => Completions::Poller(poller.completions()),
@@ -192,7 +192,7 @@ impl Queue {
 
     /// The descriptor that a host reactor waits for: the wake descriptor of a ring, which the
     /// kernel signals, or the epoll descriptor.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(crate) fn readable<'a>(&'a self, wake: BorrowedFd<'a>) -> BorrowedFd<'a> {
         match self {
             Self::Ring(_) => wake,
@@ -211,7 +211,7 @@ impl Queue {
     #[cfg(feature = "local")]
     pub(crate) const fn is_ring(&self) -> bool {
         cfg_select! {
-            target_os = "linux" => matches!(self, Self::Ring(_)),
+            linux_kernel => matches!(self, Self::Ring(_)),
             _ => false,
         }
     }
@@ -221,7 +221,7 @@ impl Queue {
     #[cfg(all(feature = "local", unix))]
     pub(crate) fn duplicate(&self) -> io::Result<OwnedFd> {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.duplicate(),
             Self::Poller(poller) => poller.fd().try_clone_to_owned(),
         }
@@ -230,7 +230,7 @@ impl Queue {
     /// Registers a buffer ring of `entries` entries as the buffer group `group`.
     pub(crate) fn provide(&mut self, entries: u16, group: u16) -> io::Result<BufferRing> {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => BufferRing::register(ring, entries, group),
             #[cfg(unix)]
             Self::Poller(poller) => {
@@ -251,7 +251,7 @@ impl Queue {
     /// registered, and its memory leaks.
     pub(crate) fn release(&mut self, buffers: BufferRing) -> io::Result<()> {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => buffers.unregister(ring),
             #[cfg(unix)]
             Self::Poller(poller) => {
@@ -269,7 +269,7 @@ impl Queue {
     }
 
     /// The ring, for a call that changes none of its queues, such as a registration.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(crate) const fn as_ring(&self) -> Option<&Ring> {
         match self {
             Self::Ring(ring) => Some(ring),
@@ -281,14 +281,14 @@ impl Queue {
     #[cfg(unix)]
     pub(crate) fn take_woken(&mut self) -> bool {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(_) => true,
             Self::Poller(poller) => poller.take_woken(),
         }
     }
 
     /// The ring, for the parts of the driver and the tests that only io_uring has.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(crate) fn ring(&mut self) -> Option<&mut Ring> {
         match self {
             Self::Ring(ring) => Some(ring),
@@ -307,7 +307,7 @@ impl Queue {
     #[cfg(unix)]
     pub(crate) fn poller(&mut self) -> Option<&mut Poller> {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ring(_) => None,
             Self::Poller(poller) => Some(poller),
         }

@@ -109,7 +109,7 @@ impl<T> Gate<T> {
 #[inline(always)]
 fn light_barrier() {
     cfg_select! {
-        all(target_os = "linux", not(all(test, loom))) => core::sync::atomic::compiler_fence(Ordering::SeqCst),
+        all(linux_kernel, not(all(test, loom))) => core::sync::atomic::compiler_fence(Ordering::SeqCst),
         _ => crate::sync::atomic::fence(Ordering::SeqCst),
     }
 }
@@ -117,14 +117,14 @@ fn light_barrier() {
 /// Makes the slow, one-time part of the heavy barrier, before a harvest needs it: on Linux, the
 /// registration of the process for `membarrier`.
 pub(super) fn prepare() {
-    #[cfg(all(target_os = "linux", not(all(test, loom))))]
+    #[cfg(all(linux_kernel, not(all(test, loom))))]
     let _registered = membarrier::register();
 }
 
 /// The barrier of the harvester. Gives `false` when it did not run.
 fn heavy_barrier() -> bool {
     cfg_select! {
-        all(target_os = "linux", not(all(test, loom))) => membarrier::expedited(),
+        all(linux_kernel, not(all(test, loom))) => membarrier::expedited(),
         _ => {
             crate::sync::atomic::fence(Ordering::SeqCst);
             true
@@ -133,7 +133,7 @@ fn heavy_barrier() -> bool {
 }
 
 /// The heavy barrier of Linux, from `include/uapi/linux/membarrier.h` of Linux 7.0.
-#[cfg(all(target_os = "linux", not(all(test, loom))))]
+#[cfg(all(linux_kernel, not(all(test, loom))))]
 mod membarrier {
     use core::ffi::{c_int, c_long, c_uint};
     use std::sync::OnceLock;

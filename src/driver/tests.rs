@@ -13,7 +13,7 @@ use core::pin::Pin;
 #[cfg(unix)]
 use core::pin::pin;
 use core::ptr::NonNull;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 #[cfg(unix)]
@@ -45,13 +45,13 @@ use super::{
     Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Operation, OperationId, Reason, Refused,
     SendCount, SendLimits, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket, WriteFailed,
 };
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use super::{Call, Error, Feature, Features, Files, KEPT_BUFFERS, Route, Shot, eventfd, probe, sys};
 #[cfg(unix)]
 use super::{Ended, PipeReader};
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, LocalPool, Release, WriteLoan};
 use crate::capacity::Budget;
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use crate::uring::Ring;
 
 /// `struct pollfd` and `poll` of macOS (`sys/poll.h` of the macOS 27.2 SDK), with `nfds_t` an
@@ -120,7 +120,7 @@ pub(crate) fn pipe() -> (OwnedFd, File) {
 /// which these tests do not do.
 #[cfg(all(feature = "local", unix))]
 pub(crate) fn interrupts(driver: &Driver) -> File {
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let wake = &driver.shared.wake;
     #[cfg(target_os = "macos")]
     let wake = &driver.shared.wake_read;
@@ -133,7 +133,7 @@ pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
 /// The bytes of one send that fills the socket buffers.
 #[cfg(all(
     feature = "local",
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) const FILL: usize = 64 << 20;
@@ -143,7 +143,7 @@ pub(crate) const FILL: usize = 64 << 20;
 /// buffer.
 #[cfg(all(
     feature = "local",
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) async fn until_window_closes(peer: &std::net::TcpStream) {
@@ -340,10 +340,10 @@ fn drive_until_completed(driver: &mut Driver) {
 
 /// Counts its wakes.
 #[derive(Default)]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 struct Count(AtomicUsize);
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Wake for Count {
     fn wake(self: Arc<Self>) {
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -372,7 +372,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 /// A future polled with waker A, then with waker B, wakes only B at the completion.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_completion_wakes_only_the_waker_of_its_latest_poll() {
     let mut driver = driver(Config::new());
     let (read, mut writer) = pipe();
@@ -420,7 +420,7 @@ pub(in crate::driver) fn a_forgotten_future_releases_its_buffer_only_after_the_t
 
 /// A future on a second thread completes while the first thread drives the home.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_future_on_a_second_thread_completes_while_the_first_drives() {
     let log = Log::default();
     let mut driver = driver(Config::new());
@@ -441,7 +441,7 @@ fn a_future_on_a_second_thread_completes_while_the_first_drives() {
 /// A turn gives at most its bound of completions, and it reports the work that remains. Each send
 /// of one byte finds room in its socket buffer, so the kernel completes it when it takes it.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_turn_stops_at_its_bound_and_reports_the_remaining_work() {
     let mut driver = driver(Config::new().completions_per_turn(2));
     let mut streams: Vec<_> = (0..3).map(|_| connected(&mut driver, "127.0.0.1:0")).collect();
@@ -464,7 +464,7 @@ fn a_turn_stops_at_its_bound_and_reports_the_remaining_work() {
 /// reaches the receive in that work. The test waits for the wake descriptor, as a host reactor
 /// does, because `Driver::wait` runs the deferred work itself.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_turn_enters_the_kernel_for_deferred_work_with_nothing_to_submit() {
     let mut driver = driver(Config::new());
     let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
@@ -496,7 +496,7 @@ fn a_wake_from_another_thread_ends_a_wait() {
 /// watches the wake descriptor, which only the other threads signal while no host uses it: the
 /// ring registers it with the kernel only at its first use by a host.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_completion_during_a_wait_adds_no_other_completion() {
     let mut driver = driver(Config::new());
     let (read, mut writer) = pipe();
@@ -593,7 +593,7 @@ fn the_debug_of_a_refused_send_shows_its_reason_and_none_of_its_bytes() {
 /// buffer, so the kernel completes it when it takes it, and the receive waits for data that does
 /// not come.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_submission_completes_after_the_requests_that_it_takes_fill_the_queue() {
     let mut driver = driver(Config::new().operations(9).submissions(8));
     let byte = || Lease::from(b"x".to_vec());
@@ -826,7 +826,7 @@ fn a_host_reactor_wakes_for_two_selecting_receives_that_wait_for_data() {
 /// signal that does not come, so the first use by the second driver is then far shorter than the
 /// first use by the first. Before that use, a driver has no registration, and its report says so.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn only_the_first_use_of_a_wake_descriptor_in_a_process_probes_the_kernel() {
     let (first, second) = (driver(Config::new()), driver(Config::new()));
     assert!(!first.report().rearms_wake());
@@ -851,7 +851,7 @@ fn only_the_first_use_of_a_wake_descriptor_in_a_process_probes_the_kernel() {
 /// first deferred signal comes after the first wait, as after a slow grace period. On another
 /// kernel, only the first use of the wake descriptor is checked.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn the_probe_finds_the_eventfd_defect_on_the_kernels_that_have_it() {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
     let driver = driver(Config::new());
@@ -878,7 +878,7 @@ fn the_probe_finds_the_eventfd_defect_on_the_kernels_that_have_it() {
 /// for the work that came before. The descriptor is readable at that first use, and the turn of
 /// the reactor then takes that work. Here, the bytes of the receive come before the first use.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn the_wake_descriptor_is_readable_at_its_first_use_for_the_work_that_came_before_it() {
     let mut driver = suite::driver(Config::new(), Backend::Kernel);
     let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
@@ -896,7 +896,7 @@ fn the_wake_descriptor_is_readable_at_its_first_use_for_the_work_that_came_befor
 /// that only the ring polls does not do this: the kernel defers the signal of the wake descriptor
 /// for that poll, and on Linux 7.0.14 it gave the first wake 11 ms late and the second one never.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn each_wake_of_another_thread_makes_the_wake_descriptor_of_a_ring_readable() {
     let mut driver = suite::driver(Config::new(), Backend::Kernel);
     let wake = driver.wake_handle();
@@ -925,7 +925,7 @@ fn each_wake_of_another_thread_makes_the_wake_descriptor_of_a_ring_readable() {
 /// The waits do not spin: after a completion, a loop waits a few times in 100 ms with no work. A
 /// wake descriptor that no turn clears ends thousands of waits in that time.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn the_waits_of_a_ring_whose_host_uses_the_wake_descriptor_do_not_spin() {
     let mut driver = suite::driver(Config::new(), Backend::Kernel);
     let _host = driver.as_fd();
@@ -983,7 +983,7 @@ fn connected(driver: &mut Driver, address: &str) -> (TcpStream, std::net::TcpStr
 /// and copies the kept bytes, also a part of one buffer. With no receive, the direction keeps its
 /// most buffers, the receive ends, the pool runs out, and each later receive arms it again.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn the_bytes_of_a_stream_cross_its_multishot_receive_in_order_through_its_bound_and_an_empty_pool() {
     let budget = pool_budget();
     let slot = Layout::from_size_align(64, 64).unwrap();
@@ -1026,7 +1026,7 @@ fn the_bytes_of_a_stream_cross_its_multishot_receive_in_order_through_its_bound_
 /// A receive that drops while it waits loses no byte: the multishot receive of its direction
 /// fills a buffer with the bytes that come after the drop, and the next receive gets that buffer.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn the_next_receive_gets_the_bytes_that_the_multishot_receive_took_after_a_dropped_receive() {
     let budget = pool_budget();
     let slot = Layout::from_size_align(64, 64).unwrap();
@@ -1051,7 +1051,7 @@ fn the_next_receive_gets_the_bytes_that_the_multishot_receive_took_after_a_dropp
 /// A stream that closes gives the buffers that its multishot receive kept to the ring again, so the
 /// next stream receives into each slot of the pool at one time.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_stream_that_closes_gives_the_buffers_that_it_kept_to_the_ring_again() {
     let budget = pool_budget();
     let slot = Layout::from_size_align(64, 64).unwrap();
@@ -1088,7 +1088,7 @@ fn a_stream_that_closes_gives_the_buffers_that_it_kept_to_the_ring_again() {
 /// The kernel never writes a buffer that a caller holds: the multishot receive fills only the
 /// buffers of the ring, and a held buffer goes back to the ring only after its drop.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn the_multishot_receive_never_writes_a_buffer_that_a_caller_holds() {
     let budget = pool_budget();
     let slot = Layout::from_size_align(64, 64).unwrap();
@@ -1114,7 +1114,7 @@ fn the_multishot_receive_never_writes_a_buffer_that_a_caller_holds() {
 /// while other operations of the table run: Linux 6.13 and later, where each file of the table has
 /// its own count of references. The version is the expectation of the probe of the ring, which
 /// tests the release itself.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(in crate::driver) fn kernel_frees_a_removed_file_at_once() -> bool {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("Linux gives its release");
     let mut numbers = release.split(['.', '-']).map(|number| number.trim().parse::<u32>());
@@ -1126,7 +1126,7 @@ pub(in crate::driver) fn kernel_frees_a_removed_file_at_once() -> bool {
 }
 
 /// The files that a ring with `Files::Registered` names on the kernel of the host.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(in crate::driver) fn registered_files() -> Files {
     if kernel_frees_a_removed_file_at_once() {
         Files::Registered
@@ -1138,7 +1138,7 @@ pub(in crate::driver) fn registered_files() -> Files {
 /// A stream that gets no place in the file table of the ring, as at a refusal of the kernel,
 /// keeps its plain descriptor: its send and its receive run on it, and its close closes it. A
 /// kernel that keeps the file of an emptied place open gives the ring no table.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(in crate::driver) fn a_stream_with_no_place_in_the_file_table_runs_on_its_plain_descriptor() {
     let mut driver = driver(Config::new().files(Files::Registered).delivery(Delivery::Controlled));
     assert_eq!(driver.report().files(), registered_files());
@@ -1373,7 +1373,7 @@ pub(in crate::driver) fn a_stream_that_one_driver_releases_runs_on_the_driver_th
 }
 
 /// `ECONNRESET` (`include/uapi/asm-generic/errno.h`, and `sys/errno.h` of macOS).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 const ECONNRESET: i32 = 104;
 #[cfg(target_os = "macos")]
 const ECONNRESET: i32 = 54;
@@ -1606,7 +1606,7 @@ pub(in crate::driver) fn two_dropped_sends_and_a_third_send_run_in_start_order(b
 }
 
 /// A lease of 4096 numbered bytes from `start`, whose release records "released" in `log`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn recorded_lease(log: &Log, start: usize) -> Lease {
     let mut loan = WriteLoan::new(recorded(log, 4096));
     assert_eq!(loan.fill_from(&numbered(start, 4096)), 4096);
@@ -1616,7 +1616,7 @@ fn recorded_lease(log: &Log, start: usize) -> Lease {
 /// A dropped send that waits in the driver behind a send in the kernel never runs when the close
 /// comes first: the close ends it with no submission, and its lease returns once, through its
 /// release hook, before the close returns. The peer reads none of its bytes.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(in crate::driver) fn close_ends_a_waiting_send_unsent_and_releases_its_lease_once(backend: Backend) {
     let log = Log::default();
     let mut driver = suite::driver(Config::new(), backend);
@@ -1646,7 +1646,7 @@ pub(in crate::driver) fn close_ends_a_waiting_send_unsent_and_releases_its_lease
 /// A send that waits in the driver behind a send in the kernel never runs when teardown comes
 /// first: teardown ends it with no submission and cancels only the send in the kernel. The lease
 /// of the waiting send returns once, through its release hook, and its future gives `Ended`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(in crate::driver) fn teardown_ends_a_waiting_send_unsent_and_releases_its_lease_once(backend: Backend) {
     let log = Log::default();
     let mut driver = suite::driver(Config::new(), backend);
@@ -1909,11 +1909,7 @@ fn settle(driver: &mut Driver) {
 /// `/dev/fd`.
 #[cfg(unix)]
 fn descriptors() -> usize {
-    let directory = if cfg!(target_os = "linux") {
-        "/proc/self/fd"
-    } else {
-        "/dev/fd"
-    };
+    let directory = if cfg!(linux_kernel) { "/proc/self/fd" } else { "/dev/fd" };
     std::fs::read_dir(directory)
         .expect("the system lists the descriptors of a process")
         .count()
@@ -2102,7 +2098,7 @@ pub(in crate::driver) fn a_dropped_partial_vectored_send_fails_the_write_directi
 pub(in crate::driver) fn each_socket_option_reads_back_the_value_that_was_set(backend: Backend) {
     // Linux doubles each buffer size for its own bookkeeping, and macOS and Windows keep it.
     // Windows has no `SO_REUSEPORT`, so the option reads `None` there.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let (scale, reuse_port) = (2, |off| Some(off));
     #[cfg(target_os = "macos")]
     let (scale, reuse_port) = (1, |off| Some(off));
@@ -2249,7 +2245,7 @@ fn no_end_of_stream_after(mut peer: std::net::TcpStream, sent: usize) {
 /// `Route::Ring`, and as system calls with a future that is ready at once elsewhere. On IPv4 and IPv6, the
 /// listener then accepts.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn bind_and_listen_run_on_the_ring_exactly_where_the_report_gives_the_ring() {
     let mut driver = driver(Config::new().delivery(Delivery::Controlled));
     let ring = driver.report().route(Call::Bind) == Route::Ring;
@@ -2340,7 +2336,7 @@ pub(in crate::driver) fn a_segmented_send_arrives_as_its_datagrams_and_a_coalesc
         let mut expected = contents.chunks(1000);
         for _ in 0..expected.len() {
             let (received, bytes) = receive(&mut driver, &mut coalescing, 8000);
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             assert_eq!(received.len, contents.len(), "Linux loopback combines this send");
             assert_eq!(received.len, bytes.len());
             assert!(!bytes.is_empty() && !received.truncated);
@@ -2433,7 +2429,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
 /// cannot segment it, so the batch gives `Refused::NoSegmentation`. The control gives the `EIO` of
 /// the first datagram, because the loopback device segments each datagram.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_batch_that_fails_at_its_first_segmented_datagram_gives_no_segmentation() {
     let mut driver = suite::driver(Config::new(), Backend::Controlled);
     let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
@@ -2467,9 +2463,9 @@ pub(in crate::driver) fn send_metadata_sets_the_source_and_ecn_that_the_receive_
     let mut driver = suite::driver(Config::new(), backend);
     // macOS has one IPv4 loopback address unless an administrator adds more, and so does
     // Windows, so the source there is that address.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let ipv4 = "127.0.0.2";
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(linux_kernel))]
     let ipv4 = "127.0.0.1";
     for (any, receiver, source) in [("0.0.0.0:0", "127.0.0.1:0", ipv4), ("[::]:0", "[::1]:0", "::1")] {
         let mut sender = udp(&mut driver, any, UdpOptions::default());
@@ -2502,7 +2498,7 @@ pub(in crate::driver) fn a_link_local_destination_keeps_the_index_of_its_interfa
     // added (`rssocket/src/udp/tests.rs`, `loopback_link_local`).
     let name = if cfg!(target_os = "macos") {
         "fe80::1%lo0"
-    } else if cfg!(target_os = "linux") {
+    } else if cfg!(linux_kernel) {
         "fe80::1%lo"
     } else {
         "fe80::1%1"
@@ -2975,7 +2971,7 @@ pub(in crate::driver) fn a_dropped_receive_leaves_its_datagram_metadata_and_trun
 /// A batch of datagrams of different sizes goes in one kernel entry, one linked send for each, and
 /// arrives as those datagrams, each with its own size. Its report counts them.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_batch_of_datagrams_arrives_as_each_datagram_after_one_kernel_entry() {
     let mut driver = driver(Config::new());
     let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
@@ -3229,7 +3225,7 @@ pub(in crate::driver) fn a_selected_datagram_arrives_in_the_slot_of_the_pool_whi
 /// `Error::Unsupported` with that feature. A kernel with it gives a driver whose report states the
 /// requirement. The test prints the report of the kernel.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_strict_requirement_refuses_before_the_driver_is_ready() {
     let report = driver(Config::new()).report();
     std::println!("capability report: {report:#?}");
@@ -3302,7 +3298,7 @@ fn each_windows_backend_reports_the_route_of_each_file_call() {
 /// A new driver registers no file and no buffer, and it starts no submission poller: the view of
 /// the kernel of its ring (`/proc/self/fdinfo`) shows none.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn a_new_driver_registers_no_file_or_buffer_and_starts_no_poller() {
     let mut driver = driver(Config::new());
     let ring = driver.queue.ring().expect("the test driver runs io_uring").fd();
@@ -3475,7 +3471,7 @@ pub(in crate::driver) fn signals_do_not_delay_the_deadline_of_a_timed_wait(backe
     use std::sync::mpsc;
 
     /// `SIGUSR1` (`asm-generic/signal.h` of Linux, `sys/signal.h` of macOS).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     const SIGUSR1: c_int = 10;
     #[cfg(target_os = "macos")]
     const SIGUSR1: c_int = 30;

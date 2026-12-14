@@ -3,7 +3,7 @@
 //! the test binary, and its drop unmounts the volume and removes the directory. A volume needs
 //! root on Linux and an administrator on Windows.
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use alloc::borrow::ToOwned as _;
 use alloc::string::String;
 use std::ffi::OsStr;
@@ -18,9 +18,9 @@ const SIZE: u64 = 2 << 30;
 /// A file system of the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FileSystem {
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     Ext4,
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     Xfs,
     #[cfg(target_os = "macos")]
     Apfs,
@@ -36,9 +36,9 @@ pub(super) enum FileSystem {
 impl FileSystem {
     const fn name(self) -> &'static str {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Ext4 => "ext4",
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             Self::Xfs => "xfs",
             #[cfg(target_os = "macos")]
             Self::Apfs => "apfs",
@@ -55,13 +55,13 @@ impl FileSystem {
 
 /// A mounted volume of one file system.
 pub(super) struct Volume {
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     file_system: FileSystem,
     /// The directory of the volume: its image and its mount point.
     base: PathBuf,
     mount: PathBuf,
     /// The loop device of the image.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     device: String,
 }
 
@@ -106,7 +106,7 @@ fn run<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(program: &str, args: I) -> St
     text(&output.stdout)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Volume {
     /// A new volume of `file_system` on a loop device. ext4 commits its journal only each 600 s,
     /// so only a sync commits it while a test runs.
@@ -157,7 +157,7 @@ impl Volume {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 impl Drop for Volume {
     fn drop(&mut self) {
         drop(Command::new("umount").arg(&self.mount).output());

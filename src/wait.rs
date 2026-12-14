@@ -251,7 +251,7 @@ unsafe impl Sync for Waiter {}
 /// end of a stream, or its error, after the data that waits, and no later event comes for it. Only
 /// the consumer writes its own words, and nothing clears the end, so no word that one thread
 /// clears races the write of another.
-#[cfg(any(all(test, loom), all(feature = "movable", target_os = "linux")))]
+#[cfg(any(all(test, loom), all(feature = "movable", linux_kernel)))]
 pub(crate) struct Mark {
     /// The publications so far.
     published: crate::sync::atomic::AtomicU64,
@@ -264,7 +264,7 @@ pub(crate) struct Mark {
     waiter: Waiter,
 }
 
-#[cfg(any(all(test, loom), all(feature = "movable", target_os = "linux")))]
+#[cfg(any(all(test, loom), all(feature = "movable", linux_kernel)))]
 impl Mark {
     /// A mark that the consumer `kept` or not, with no publication and no waker.
     pub(crate) fn new(kept: bool) -> Self {
@@ -289,7 +289,7 @@ impl Mark {
     }
 
     /// Keeps a mark for the next attempt of the consumer, with no wake.
-    #[cfg(all(feature = "movable", target_os = "linux"))]
+    #[cfg(all(feature = "movable", linux_kernel))]
     pub(crate) fn keep(&self) {
         // Ordering: `Relaxed`: only the consumer reads and writes it, and the executor orders its
         // polls on different threads.
@@ -314,7 +314,7 @@ impl Mark {
     }
 
     /// Wakes the consumer with no mark, for example for its cancel.
-    #[cfg(all(feature = "movable", target_os = "linux"))]
+    #[cfg(all(feature = "movable", linux_kernel))]
     pub(crate) fn wake(&self) {
         self.waiter.wake();
     }

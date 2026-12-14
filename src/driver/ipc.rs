@@ -573,7 +573,7 @@ fn new_instance(resources: &mut super::Resources, listener: Resource) -> Option<
 }
 
 /// The OS identity of the peer of the connected socket `fd`, from `SO_PEERCRED`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[expect(
     unsafe_code,
     reason = "the kernel writes one `struct ucred` that lives during the call"
@@ -706,7 +706,7 @@ fn listen(
     // Linux makes the socket file with the mode of the socket, less the umask, so the file never
     // has more permissions.
     // SAFETY: the call takes no pointer.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     if unsafe { sys::fchmod(socket.as_raw_fd(), OWNER_ONLY.into()) } < 0 {
         return Err(last_errno());
     }
