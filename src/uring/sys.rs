@@ -73,6 +73,8 @@ pub(super) const IORING_SQ_TASKRUN: u32 = 1 << 2;
 pub(super) const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
 /// The argument of the call is an `io_uring_getevents_arg`, Linux 5.11.
 pub(super) const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
+/// The timeout of the argument is an instant of the clock of the ring, Linux 6.12.
+pub(super) const IORING_ENTER_ABS_TIMER: u32 = 1 << 5;
 
 pub(super) const IORING_OFF_SQ_RING: i64 = 0;
 pub(super) const IORING_OFF_SQES: i64 = 0x1000_0000;
@@ -89,6 +91,12 @@ pub(super) const IORING_REGISTER_EVENTFD: u32 = 4;
 pub(super) const IORING_UNREGISTER_EVENTFD: u32 = 5;
 pub(super) const IORING_REGISTER_PROBE: u32 = 8;
 pub(super) const IORING_REGISTER_PBUF_RING: u32 = 22;
+/// The clock of the timeouts of the waits of the ring (`struct io_uring_clock_register`), Linux
+/// 6.12.
+pub(super) const IORING_REGISTER_CLOCK: u32 = 29;
+/// `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` (`include/uapi/linux/time.h`).
+pub(super) const CLOCK_MONOTONIC: u32 = 1;
+pub(super) const CLOCK_BOOTTIME: u32 = 7;
 pub(super) const IORING_UNREGISTER_PBUF_RING: u32 = 23;
 /// A cross-ring message from a thread with no ring, Linux 6.13.
 pub(super) const IORING_REGISTER_SEND_MSG_RING: u32 = 31;

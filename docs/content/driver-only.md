@@ -202,12 +202,19 @@ Rules for the loop:
 - Read the clock after each return. The wait can end before the deadline with no work for you.
 - Take the work of other threads after the turn and before the wait. A turn takes each wake that
   came before it. A wake that comes after the turn ends the wait.
-- Use a clock of `Suspend::Pauses`. The kernel measures the wait on a clock that pauses while the
-  system is suspended. With a clock of `Suspend::Advances`, a suspend during the wait can end the
-  wait later than the deadline.
-- On epoll and IOCP, the kernel counts the wait in milliseconds, so the driver rounds the time up.
 
-The timed wait has the same form on io_uring, epoll, kqueue, and IOCP.
+The timed wait has the same form on io_uring, epoll, kqueue, and IOCP. Each backend sets one kernel
+timer in nanoseconds, so a wait with no work ends at its deadline, never before it. The clock of
+the deadline counts the time: with `Suspend::Advances`, a suspend during the wait counts, except
+where the table gives a limit.
+
+| Backend | Timer of the wait | Limit |
+| --- | --- | --- |
+| io_uring, Linux 6.12 and later | An absolute timeout on the clock of the deadline: `CLOCK_MONOTONIC`, or `CLOCK_BOOTTIME` for `Suspend::Advances` (`IORING_ENTER_ABS_TIMER` with `IORING_REGISTER_CLOCK`). The capability report gives `Feature::AbsoluteTimer` | None |
+| io_uring, earlier kernels | The time that is left, on `CLOCK_MONOTONIC` | With `Suspend::Advances`, a suspend during the wait ends the wait late by the time of the suspend |
+| epoll | A `timerfd` on `CLOCK_MONOTONIC`, or `CLOCK_BOOTTIME` for `Suspend::Advances`, set to the deadline | None |
+| kqueue | An absolute `EVFILT_TIMER` on `mach_absolute_time`, or `mach_continuous_time` for `Suspend::Advances`, with `NOTE_CRITICAL`, so macOS adds no coalescing delay | None |
+| IOCP and IoRing | A high-resolution waitable timer, set to the time that is left. Its wait completion packet ends the wait of the port, so the wait does not end at the tick of the system timer (15.6 ms by default). A timer that ends before the deadline sets the time that is left again | The timer counts no time in a low-power state (Windows 8 and later). With `Suspend::Advances`, a suspend during the wait ends the wait late by the time of the suspend |
 
 ### Wake latency of a wait
 

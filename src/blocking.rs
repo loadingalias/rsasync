@@ -948,7 +948,7 @@ fn result<R>(received: Result<Result<R, Failed>, Closed>) -> Result<R, Failed> {
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-mod alarm;
+pub(crate) mod alarm;
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")

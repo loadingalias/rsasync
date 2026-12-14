@@ -362,6 +362,11 @@ unsafe extern "system" {
 
 /// `GENERIC_ALL` (`winnt.h`): the access of a wait completion packet.
 pub(crate) const GENERIC_ALL: u32 = 0x1000_0000;
+/// A waitable timer that ends at the resolution of the hardware, not at the tick of the system
+/// (Windows 10 1803).
+pub(crate) const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x2;
+/// `TIMER_ALL_ACCESS`.
+pub(crate) const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 
 #[expect(unsafe_code, reason = "ws2_32.dll gives these functions")]
 #[link(name = "ws2_32")]
@@ -708,6 +713,19 @@ unsafe extern "system" {
     /// `HANDLE CreateEventW(LPSECURITY_ATTRIBUTES lpEventAttributes, BOOL bManualReset, BOOL
     /// bInitialState, LPCWSTR lpName)`.
     pub(crate) fn CreateEventW(security: *mut c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
+    /// `HANDLE CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES lpTimerAttributes, LPCWSTR lpTimerName,
+    /// DWORD dwFlags, DWORD dwDesiredAccess)`.
+    pub(crate) fn CreateWaitableTimerExW(security: *mut c_void, name: *const u16, flags: u32, access: u32) -> Handle;
+    /// `BOOL SetWaitableTimer(HANDLE hTimer, const LARGE_INTEGER *lpDueTime, LONG lPeriod,
+    /// PTIMERAPCROUTINE pfnCompletionRoutine, LPVOID lpArgToCompletionRoutine, BOOL fResume)`.
+    pub(crate) fn SetWaitableTimer(
+        timer: Handle,
+        due: *const i64,
+        period: i32,
+        routine: *const c_void,
+        argument: *mut c_void,
+        resume: i32,
+    ) -> i32;
     /// `HMODULE GetModuleHandleW(LPCWSTR lpModuleName)`.
     pub(crate) fn GetModuleHandleW(name: *const u16) -> Handle;
     /// `FARPROC GetProcAddress(HMODULE hModule, LPCSTR lpProcName)`: the address of an export, or

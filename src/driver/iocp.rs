@@ -135,6 +135,9 @@ const RING: usize = 2;
 /// no port.
 const EVENT: usize = 3;
 
+/// The key of the packet of the timer of a timed wait.
+const TIMER: usize = 4;
+
 /// The packets that one wait removes at most.
 const EVENTS: usize = 128;
 
@@ -436,6 +439,78 @@ impl Wait {
     }
 }
 
+/// The timer of a timed wait: a high-resolution waitable timer, and a wait that queues a packet
+/// with the key [`TIMER`] on the port at its end. The port waits with no limit, so the wait ends
+/// at the resolution of the timer, not at the tick of the system (15.6 ms by default). A relative
+/// timer counts no time in a low-power state (Windows 8 and later), as the clock of
+/// [`Suspend::Pauses`](crate::time::Suspend::Pauses) does.
+#[derive(Debug)]
+struct Timer {
+    timer: OwnedHandle,
+    wait: Wait,
+    /// The wait watches the timer: its packet did not come yet.
+    watched: bool,
+}
+
+impl Timer {
+    /// Sets the timer to end after `left`, rounded up to 100 ns, and makes it queue its packet on
+    /// `port`. A timer that the port has no packet of yet keeps its association.
+    ///
+    /// # Errors
+    ///
+    /// The error of the creation of the timer or its wait, of `SetWaitableTimer`, or of the
+    /// association.
+    #[expect(unsafe_code, reason = "the calls take open handles and memory of this frame")]
+    fn arm(timer: &mut Option<Self>, port: sys::Handle, left: core::time::Duration) -> io::Result<()> {
+        let timer = match timer {
+            Some(timer) => timer,
+            None => {
+                // SAFETY: the call names no memory, and gives a new handle or null.
+                let handle = unsafe {
+                    sys::CreateWaitableTimerExW(
+                        ptr::null_mut(),
+                        ptr::null(),
+                        sys::CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        sys::TIMER_ALL_ACCESS,
+                    )
+                };
+                if handle.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                timer.insert(Self {
+                    // SAFETY: the call gave a new handle.
+                    timer: unsafe { OwnedHandle::from_raw_handle(handle) },
+                    wait: Wait::new()?,
+                    watched: false,
+                })
+            }
+        };
+        // A negative due time is relative, in units of 100 ns.
+        let due = i64::try_from(left.as_nanos().div_ceil(100)).map_or(i64::MIN, i64::wrapping_neg);
+        // SAFETY: the timer is open, and `due` is valid for reads during the call.
+        if unsafe {
+            sys::SetWaitableTimer(
+                timer.timer.as_raw_handle(),
+                &raw const due,
+                0,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if !timer.watched {
+            timer
+                .wait
+                .watch(timer.timer.as_raw_handle(), port, TIMER, ptr::null_mut())?;
+            timer.watched = true;
+        }
+        Ok(())
+    }
+}
+
 /// The result of an NT call that returned `status`: a negative status is a warning or an error.
 #[expect(unsafe_code, reason = "the call takes a status and names no memory")]
 fn nt(status: i32) -> io::Result<()> {
@@ -576,6 +651,8 @@ pub(crate) struct Port {
     overlapped: Box<[UnsafeCell<Overlapped>]>,
     /// The event and the wait of each slot that a call on a socket of another port used.
     waits: Box<[Option<Wait>]>,
+    /// The timer of a timed wait, from the first one.
+    timer: Option<Timer>,
     /// The slots of the calls on a socket of another port whose event the port could not wait for
     /// with a packet. Each turn looks at the event of each one ([`Port::look`]). Each slot is in it
     /// at most once, so it never grows past its room.
@@ -643,6 +720,7 @@ impl Port {
             entries,
             overlapped: items(completions, |_| UnsafeCell::new(idle())).map_err(out_of_memory)?,
             waits: items(completions, |_| None).map_err(out_of_memory)?,
+            timer: None,
             unarmed: room(completions as usize).map_err(out_of_memory)?,
             #[cfg(feature = "movable")]
             fail_association: false,
@@ -755,38 +833,37 @@ impl Port {
     ///
     /// An error of `GetQueuedCompletionStatusEx` other than the end of its time.
     pub(crate) fn submit(&mut self, wait: u32) -> io::Result<u32> {
-        self.enter(wait, || None)
+        self.enter(wait, None)
     }
 
-    /// Submits as [`submit`](Self::submit) does, and waits at most until `until`. The end of the
-    /// time is no error.
+    /// Submits as [`submit`](Self::submit) does, and waits at most until `until`, on a
+    /// high-resolution timer. The end of the time is no error.
     pub(crate) fn submit_until(&mut self, wait: u32, until: crate::clock::Until) -> io::Result<u32> {
-        self.enter(wait, || Some(until.remaining()))
+        self.enter(wait, Some(until))
     }
 
-    /// The submit of [`submit`](Self::submit). Before each wait, `left` gives the time left, or
-    /// `None` for no limit. No time left ends the submit.
-    fn enter(&mut self, wait: u32, mut left: impl FnMut() -> Option<core::time::Duration>) -> io::Result<u32> {
+    /// The submit of [`submit`](Self::submit), with no limit or until `until`. A deadline that
+    /// passed ends the submit. The timer counts the time that is left at each wait, so a wait that
+    /// it ends before the deadline on the clock of the deadline waits again.
+    fn enter(&mut self, wait: u32, until: Option<crate::clock::Until>) -> io::Result<u32> {
         let taken = self.take();
         self.submit_ring()?;
         self.poll_jobs();
         let mut woke = self.poll(0)?;
         self.look();
         while wait > 0 && !woke && self.completions.len() < wait as usize {
-            let timeout = match left() {
-                None => sys::INFINITE,
-                Some(left) if left.is_zero() => break,
-                // Rounded up, so the wait does not end a millisecond before its time. The largest
-                // value is `INFINITE`, so a longer time waits in parts.
-                Some(left) => u32::try_from(left.as_nanos().div_ceil(1_000_000))
-                    .unwrap_or(u32::MAX)
-                    .min(sys::INFINITE - 1),
-            };
+            if let Some(until) = until {
+                let left = until.remaining();
+                if left.is_zero() {
+                    break;
+                }
+                Timer::arm(&mut self.timer, self.shared.handle(), left)?;
+            }
             // A call with no packet ends at a look, so the wait ends often while one runs.
             let timeout = if self.unarmed.is_empty() {
-                timeout
+                sys::INFINITE
             } else {
-                timeout.min(LOOK_MS)
+                LOOK_MS
             };
             woke = self.poll(timeout)?;
             self.look();
@@ -1133,6 +1210,12 @@ impl Port {
             }
             if key == RING {
                 self.drain()?;
+                continue;
+            }
+            if key == TIMER {
+                if let Some(timer) = &mut self.timer {
+                    timer.watched = false;
+                }
                 continue;
             }
             if let Some(index) = self.index_of(overlapped) {

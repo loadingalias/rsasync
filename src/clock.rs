@@ -187,3 +187,26 @@ impl Until {
         self.instant.duration_since(self.clock.now()).unwrap_or(Duration::ZERO)
     }
 }
+
+/// The Mach ticks of `nanos` nanoseconds of a native clock of macOS, rounded up, so a kernel timer
+/// at those ticks never ends before the instant that the clock reads.
+#[cfg(all(feature = "std", target_os = "macos"))]
+#[expect(unsafe_code, reason = "the call writes only the timebase")]
+pub(crate) fn mach_ticks(nanos: u64) -> u64 {
+    /// `struct mach_timebase_info`: nanoseconds are ticks times `numer` over `denom`.
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> core::ffi::c_int;
+    }
+    let mut base = Timebase { numer: 1, denom: 1 };
+    // SAFETY: the call writes only `base`.
+    unsafe { mach_timebase_info(&raw mut base) };
+    let ticks = u128::from(nanos)
+        .saturating_mul(u128::from(base.denom))
+        .div_ceil(u128::from(base.numer.max(1)));
+    u64::try_from(ticks).unwrap_or(u64::MAX)
+}

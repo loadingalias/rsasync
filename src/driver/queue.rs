@@ -101,7 +101,7 @@ impl Queue {
     pub(crate) fn submit_until(&mut self, wait: u32, until: crate::clock::Until) -> io::Result<u32> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Ring(ring) => ring.submit_timeout(wait, until.remaining()),
+            Self::Ring(ring) => ring.submit_until(wait, until),
             #[cfg(unix)]
             Self::Poller(poller) => poller.submit_until(wait, until),
             #[cfg(target_os = "windows")]

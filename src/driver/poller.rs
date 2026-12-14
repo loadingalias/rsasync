@@ -39,9 +39,9 @@ use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
 
 #[cfg(target_os = "linux")]
-use epoll::{Event, OneShots, Selector};
+use epoll::{Event, OneShots, Selector, Timer};
 #[cfg(target_os = "macos")]
-use kqueue::{Event, OneShots, Selector};
+use kqueue::{Event, OneShots, Selector, Timer};
 
 #[cfg(target_os = "linux")]
 use rssocket::sys::MmsgHdr;
@@ -60,6 +60,10 @@ const WAKE: u64 = u64::MAX;
 /// the registration has the number of its descriptor in the low bits, and [`OneShots`] gives
 /// each event to the waits of that descriptor.
 const ONE_SHOT: u64 = 1 << 63;
+
+/// The data of the timer of a timed wait. It has the bit of a one-shot registration, so the poller
+/// reads it first.
+const DEADLINE: u64 = u64::MAX - 2;
 
 /// The data of the timer of the retry of the stream sends that macOS refused for its memory. It
 /// has the bit of a one-shot registration, so the poller reads it first.
@@ -220,6 +224,8 @@ pub(crate) struct Poller {
     selector: Selector,
     /// The one-shot registrations of the entries of descriptors that are no resource.
     one_shots: OneShots,
+    /// The timer of a timed wait, on the clock of its deadline.
+    timer: Timer,
     /// The entries that the driver pushed, with their resources, which the next submit takes.
     queue: VecDeque<(Sqe, Option<Token>)>,
     entries: u32,
@@ -274,6 +280,7 @@ impl Poller {
         Ok(Self {
             selector,
             one_shots: OneShots::new(completions)?,
+            timer: Timer::new(),
             queue: VecDeque::from(room(entries as usize).map_err(out_of_memory)?),
             entries,
             slots: filled(completions as usize, || None).map_err(out_of_memory)?,
@@ -382,18 +389,18 @@ impl Poller {
     ///
     /// An error of the wait of the selector, such as `Interrupted`.
     pub(crate) fn submit(&mut self, wait: u32) -> io::Result<u32> {
-        self.enter(wait, || None)
+        self.enter(wait, None)
     }
 
-    /// Submits as [`submit`](Self::submit) does, and waits at most until `until`. The end of the
-    /// time is no error.
+    /// Submits as [`submit`](Self::submit) does, and waits at most until `until`, on a kernel
+    /// timer at that instant of the clock of the deadline. The end of the time is no error.
     pub(crate) fn submit_until(&mut self, wait: u32, until: crate::clock::Until) -> io::Result<u32> {
-        self.enter(wait, || Some(until.remaining()))
+        self.enter(wait, Some(until))
     }
 
-    /// The submit of [`submit`](Self::submit). Before each wait, `left` gives the time left, or
-    /// `None` for no limit. No time left ends the submit.
-    fn enter(&mut self, wait: u32, mut left: impl FnMut() -> Option<core::time::Duration>) -> io::Result<u32> {
+    /// The submit of [`submit`](Self::submit), with no limit or until `until`. A deadline that
+    /// passed ends the submit.
+    fn enter(&mut self, wait: u32, until: Option<crate::clock::Until>) -> io::Result<u32> {
         let taken = self.take();
         self.poll_jobs();
         // A submit that waits polls once with the time of its wait, which ends at once on an event
@@ -401,14 +408,13 @@ impl Poller {
         let mut woke = if wait > 0 && self.completions.len() < wait as usize {
             false
         } else {
-            self.poll(Some(core::time::Duration::ZERO))?
+            self.poll(Some(core::time::Duration::ZERO), None)?
         };
         while wait > 0 && !woke && self.completions.len() < wait as usize {
-            let timeout = left();
-            if timeout.is_some_and(|left| left.is_zero()) {
+            if until.is_some_and(|until| until.remaining().is_zero()) {
                 break;
             }
-            woke = self.poll(timeout)?;
+            woke = self.poll(None, until)?;
             self.poll_jobs();
         }
         Ok(taken)
@@ -679,10 +685,13 @@ impl Poller {
         }
     }
 
-    /// Waits at most for `timeout`, or with no limit, for events, and runs the entries that they
-    /// make ready. Gives whether a wake came.
-    fn poll(&mut self, timeout: Option<core::time::Duration>) -> io::Result<bool> {
-        let count = self.selector.wait(&mut self.events, timeout)?;
+    /// Waits for events at most for `timeout`, or until `until` when it is given, or with no limit,
+    /// and runs the entries that they make ready. Gives whether a wake came.
+    fn poll(&mut self, timeout: Option<core::time::Duration>, until: Option<crate::clock::Until>) -> io::Result<bool> {
+        let count = match until {
+            Some(until) => self.timer.wait(&self.selector, &mut self.events, until)?,
+            None => self.selector.wait(&mut self.events, timeout)?,
+        };
         self.full = count == self.events.len();
         let mut woke = false;
         for event in 0..count {
@@ -709,6 +718,9 @@ impl Poller {
         }
         if data == WAKE {
             return true;
+        }
+        if data == DEADLINE {
+            return false;
         }
         if data & ONE_SHOT != 0 {
             self.fired(u32::try_from(data & !ONE_SHOT).unwrap_or(u32::MAX), events);

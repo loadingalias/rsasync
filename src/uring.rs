@@ -118,6 +118,9 @@ pub(crate) struct Features {
     /// A pipe that ends a read at once with no data (`FMODE_NOWAIT`), so the ring waits on a pipe
     /// with a poll of its own, and no kernel worker thread reads it.
     pub(crate) pipe_nowait: bool,
+    /// `IORING_ENTER_ABS_TIMER` and `IORING_REGISTER_CLOCK`: a timed wait ends at an instant of
+    /// the clock of its deadline (Linux 6.12).
+    pub(crate) absolute_timer: bool,
 }
 
 // Each address of an entry exposes its provenance: the poller and IOCP backends make the pointer
@@ -687,6 +690,9 @@ pub(crate) struct Ring {
     cq_head: usize,
     cq_tail: usize,
     cqes: usize,
+    /// The clock of the absolute timeouts of the waits (`IORING_REGISTER_CLOCK`), or `None` before
+    /// the probe and on a kernel with no absolute timeout, before Linux 6.12.
+    clock: Option<crate::time::Suspend>,
 }
 
 #[cfg(target_os = "linux")]
@@ -745,6 +751,7 @@ impl Ring {
             cq_head: offset(cq.head),
             cq_tail: offset(cq.tail),
             cqes: offset(cq.cqes),
+            clock: None,
         };
         // Queue position `i` names entry `i` for the life of the ring, so a push only moves the
         // tail. The kernel reads the array only at a submit.
@@ -800,12 +807,59 @@ impl Ring {
     /// Submits as [`submit`](Self::submit) does, and waits for `wait` completions at most for
     /// `timeout` (`IORING_ENTER_EXT_ARG`). The end of the time is no error.
     pub(crate) fn submit_timeout(&mut self, wait: u32, timeout: Duration) -> io::Result<u32> {
+        self.enter_until(wait, timeout, 0)
+    }
+
+    /// Submits as [`submit`](Self::submit) does, and waits at most until `until`. On a ring with
+    /// an absolute timeout (Linux 6.12), the kernel ends the wait at that instant of the clock of
+    /// the deadline, which the ring registers when it changes. Else the wait counts the time that
+    /// is left on `CLOCK_MONOTONIC`. The end of the time is no error.
+    #[cfg(feature = "driver")]
+    pub(crate) fn submit_until(&mut self, wait: u32, until: crate::clock::Until) -> io::Result<u32> {
+        let suspend = until.instant.domain().suspend();
+        if self.clock.is_some_and(|clock| clock != suspend) {
+            self.register_clock(suspend);
+        }
+        if self.clock == Some(suspend) {
+            let at = Duration::from_nanos(until.instant.as_nanos());
+            return self.enter_until(wait, at, sys::IORING_ENTER_ABS_TIMER);
+        }
+        self.submit_timeout(wait, until.remaining())
+    }
+
+    /// Makes the absolute timeouts of the waits count on the clock of `suspend`
+    /// (`IORING_REGISTER_CLOCK`). Gives whether the kernel took it: a kernel before Linux 6.12
+    /// refuses, and the clock stays.
+    #[expect(unsafe_code, reason = "the kernel reads the clock that the argument names")]
+    fn register_clock(&mut self, suspend: crate::time::Suspend) -> bool {
+        // `struct io_uring_clock_register`: the clock and three reserved words.
+        let mut clock = [
+            match suspend {
+                crate::time::Suspend::Advances => sys::CLOCK_BOOTTIME,
+                crate::time::Suspend::Pauses => sys::CLOCK_MONOTONIC,
+            },
+            0,
+            0,
+            0,
+        ];
+        // SAFETY: `clock` is valid for reads during the call, and `nr_args` is 0.
+        let registered =
+            unsafe { register(self.fd(), sys::IORING_REGISTER_CLOCK, clock.as_mut_ptr().cast(), 0) }.is_ok();
+        if registered {
+            self.clock = Some(suspend);
+        }
+        registered
+    }
+
+    /// The wait of [`submit_timeout`](Self::submit_timeout), with the `IORING_ENTER_*` flags
+    /// `flags` for the meaning of `timeout`.
+    fn enter_until(&mut self, wait: u32, timeout: Duration, flags: u32) -> io::Result<u32> {
         self.word(self.sq_tail).store(self.sq_pushed, Ordering::Release);
         let ts = sys::KernelTimespec {
             tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
             tv_nsec: i64::from(timeout.subsec_nanos()),
         };
-        match enter_timeout(self.fd(), self.unsubmitted(), wait, &ts) {
+        match enter_timeout(self.fd(), self.unsubmitted(), wait, &ts, flags) {
             Err(error) if error.raw_os_error() == Some(sys::ETIME) => Ok(0),
             entered => entered,
         }
@@ -958,6 +1012,7 @@ impl Ring {
             ringless_messages: self.probe_ringless_message()?,
             zero_copy_receive: opcodes.supports(sys::IORING_OP_RECV_ZC),
             pipe_nowait: probe_pipe_nowait(),
+            absolute_timer: self.register_clock(crate::time::Suspend::Pauses),
         })
     }
 
@@ -1161,14 +1216,21 @@ fn enter(fd: RawFd, to_submit: u32, min_complete: u32, flags: u32) -> io::Result
     })
 }
 
-/// `io_uring_enter(fd, to_submit, min_complete, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
-/// &arg, sizeof(arg))`, with no signal mask and the relative timeout `ts`.
+/// `io_uring_enter(fd, to_submit, min_complete, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG |
+/// flags, &arg, sizeof(arg))`, with no signal mask and the timeout `ts`: relative, or an instant
+/// with `IORING_ENTER_ABS_TIMER`.
 #[cfg(target_os = "linux")]
 #[expect(
     unsafe_code,
     reason = "the kernel reads the published entries and the argument of the wait"
 )]
-fn enter_timeout(fd: RawFd, to_submit: u32, min_complete: u32, ts: &sys::KernelTimespec) -> io::Result<u32> {
+fn enter_timeout(
+    fd: RawFd,
+    to_submit: u32,
+    min_complete: u32,
+    ts: &sys::KernelTimespec,
+    flags: u32,
+) -> io::Result<u32> {
     let arg = sys::GeteventsArg {
         ts: ptr::from_ref(ts).expose_provenance() as u64,
         ..sys::GeteventsArg::default()
@@ -1182,7 +1244,7 @@ fn enter_timeout(fd: RawFd, to_submit: u32, min_complete: u32, ts: &sys::KernelT
             c_long::from(fd),
             c_long::from(to_submit),
             c_long::from(min_complete),
-            c_long::from(sys::IORING_ENTER_GETEVENTS | sys::IORING_ENTER_EXT_ARG),
+            c_long::from(sys::IORING_ENTER_GETEVENTS | sys::IORING_ENTER_EXT_ARG | flags),
             ptr::from_ref(&arg),
             size_of::<sys::GeteventsArg>(),
         )

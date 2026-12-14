@@ -3372,20 +3372,37 @@ fn deadline_after(clock: crate::clock::NativeClock, time: core::time::Duration) 
 /// A deadline that no case reaches: a wait that ends there fails its test at the time limit.
 const NEVER: core::time::Duration = core::time::Duration::from_secs(600);
 
-/// R530: a loop that owns the driver waits in it until its next timer. With no work, no wake, and
-/// no signal, the wait blocks until the deadline: a wait that does not block returns thousands of
-/// times in that time.
-pub(in crate::driver) fn a_timed_wait_with_no_work_blocks_until_its_deadline(backend: Backend) {
+/// R532: a timed wait with no work ends at its deadline, never before it, on each clock: a ring
+/// wait returns after one entry, so an absolute timeout in the wrong unit ends it early. The case
+/// prints the lateness of 500 waits of 2 to 2.9 ms on each clock, the evidence of the bound on a
+/// quiet host. A timer on the wrong clock needs a suspend to show: the clocks differ only by the
+/// time of each suspend.
+pub(in crate::driver) fn a_timed_wait_with_no_work_ends_at_its_deadline_on_its_clock(backend: Backend) {
+    use core::time::Duration;
+
     let mut driver = suite::driver(Config::new(), backend);
-    let clock = deadline_clock();
-    let deadline = deadline_after(clock, core::time::Duration::from_millis(50));
-    let mut waits = 0;
-    while !deadline.is_reached(clock.now()).unwrap() {
-        driver.turn().unwrap();
-        driver.wait_until(deadline, clock).unwrap();
-        waits += 1;
+    driver.turn().unwrap();
+    for suspend in [crate::time::Suspend::Pauses, crate::time::Suspend::Advances] {
+        let clock = crate::clock::NativeClock::new(suspend).expect("the test host has each native clock");
+        let mut late: Vec<Duration> = (0..500_u32)
+            .map(|wait| {
+                let deadline = deadline_after(clock, Duration::from_micros(2_000 + u64::from(wait % 10) * 100));
+                driver.wait_until(deadline, clock).unwrap();
+                clock
+                    .now()
+                    .duration_since(deadline.instant())
+                    .unwrap_or_else(|_| panic!("a wait on {suspend:?} ended before its deadline"))
+            })
+            .collect();
+        late.sort_unstable();
+        std::println!(
+            "{backend:?} {suspend:?} (probed {:?}): late p50 {:?}, p99 {:?}, max {:?}",
+            driver.report().probed(),
+            late[late.len() / 2],
+            late[late.len() * 99 / 100],
+            late[late.len() - 1]
+        );
     }
-    assert!(waits <= 8, "the wait returned {waits} times in 50 ms");
 }
 
 /// R530: a deadline that passed gives no block, also with no work that could end a wait. A

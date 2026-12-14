@@ -16,8 +16,10 @@ use core::time::Duration;
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 
-use super::{ONE_SHOT, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, WAKE};
+use super::{DEADLINE, ONE_SHOT, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, WAKE};
+use crate::blocking::alarm::Alarm;
 use crate::driver::{filled, out_of_memory};
+use crate::time::Suspend;
 
 /// `EBUSY` and `ENOSPC` (`include/uapi/asm-generic/errno-base.h`).
 const EBUSY: i32 = 16;
@@ -104,6 +106,43 @@ impl Selector {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+/// The timer of a timed wait: a `timerfd` on the clock of the deadline, `CLOCK_BOOTTIME` for
+/// [`Suspend::Advances`] and `CLOCK_MONOTONIC` for [`Suspend::Pauses`], set to the deadline as an
+/// absolute instant in nanoseconds. It has an edge-triggered registration, so its end ends one wait.
+#[derive(Debug)]
+pub(super) struct Timer(Option<(Alarm, Suspend)>);
+
+impl Timer {
+    /// The timer of a poller, which creates its `timerfd` at its first wait.
+    pub(super) const fn new() -> Self {
+        Self(None)
+    }
+
+    /// Waits for events as [`Selector::wait`] does, until `until`. The kernel counts the time on
+    /// the clock of the deadline, and ends the wait at the deadline or later.
+    ///
+    /// # Errors
+    ///
+    /// The error of the creation, the registration, or the setting of the timer, or of the wait.
+    pub(super) fn wait(
+        &mut self,
+        selector: &Selector,
+        events: &mut [Event],
+        until: crate::clock::Until,
+    ) -> io::Result<usize> {
+        let (suspend, at) = (until.instant.domain().suspend(), until.instant.as_nanos());
+        match &self.0 {
+            Some((alarm, clock)) if *clock == suspend => alarm.at(at)?,
+            _ => {
+                let alarm = Alarm::new(suspend, at)?;
+                selector.control(EPOLL_CTL_ADD, alarm.fd().as_raw_fd(), POLLIN | EPOLLET, DEADLINE)?;
+                self.0 = Some((alarm, suspend));
+            }
+        }
+        selector.wait(events, None)
     }
 }
 
@@ -232,7 +271,7 @@ impl OneShots {
     /// too, and each one runs its call again: it ends, or its next wait gives the error.
     pub(super) fn decode(&mut self, selector: &Selector, event: Event) -> [Option<(u64, u32)>; 2] {
         let (data, events) = (event.data, event.events);
-        if data == WAKE || data & ONE_SHOT == 0 {
+        if data == WAKE || data == DEADLINE || data & ONE_SHOT == 0 {
             return [Some((data, events)), None];
         }
         let fd = u32::try_from(data & u64::from(u32::MAX))

@@ -24,8 +24,9 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 
 use super::sys::{F_SETFD, FD_CLOEXEC, fcntl};
-use super::{ELAPSED, EXITED, POLLIN, POLLOUT, WAKE};
+use super::{DEADLINE, ELAPSED, EXITED, POLLIN, POLLOUT, WAKE};
 use crate::driver::out_of_memory;
+use crate::time::Suspend;
 
 /// The kqueue of a poller. A clone refers to the same kqueue.
 #[derive(Debug, Clone)]
@@ -112,7 +113,6 @@ impl Selector {
     /// # Errors
     ///
     /// An error of `kevent`, such as `Interrupted`.
-    #[expect(unsafe_code, reason = "the kernel writes the event array")]
     pub(super) fn wait(&self, events: &mut [Event], timeout: Option<Duration>) -> io::Result<usize> {
         let timeout = timeout.map(|timeout| Timespec {
             // A wait of more than 136 years has no end in practice.
@@ -121,21 +121,66 @@ impl Selector {
                 .min(c_long::from(u32::MAX)),
             tv_nsec: c_long::from(timeout.subsec_nanos()),
         });
-        let timeout = timeout.as_ref().map_or(ptr::null(), ptr::from_ref);
+        self.wait_with(events, None, timeout.as_ref())
+    }
+
+    /// One `kevent` with at most one `change`, which waits for events at most for `timeout`, or
+    /// with no limit.
+    #[expect(unsafe_code, reason = "the kernel reads the change and writes the event array")]
+    fn wait_with(
+        &self,
+        events: &mut [Event],
+        change: Option<&Kevent>,
+        timeout: Option<&Timespec>,
+    ) -> io::Result<usize> {
         let capacity = c_int::try_from(events.len()).unwrap_or(c_int::MAX);
         // SAFETY: the array has `capacity` events, and the kernel writes at most that many. The
-        // call reads no change, and `timeout` is null or valid during the call.
+        // change and `timeout` are null or valid during the call.
         let count = unsafe {
             kevent(
                 self.0.as_raw_fd(),
-                ptr::null(),
-                0,
+                change.map_or(ptr::null(), ptr::from_ref),
+                c_int::from(change.is_some()),
                 events.as_mut_ptr(),
                 capacity,
-                timeout,
+                timeout.map_or(ptr::null(), ptr::from_ref),
             )
         };
         usize::try_from(count).map_err(|_| io::Error::last_os_error())
+    }
+}
+
+/// The timer of a timed wait: an absolute `EVFILT_TIMER` on the Mach clock of the deadline, which
+/// the call of the wait adds. It needs no state.
+#[derive(Debug)]
+pub(super) struct Timer;
+
+impl Timer {
+    /// The timer of a poller.
+    pub(super) const fn new() -> Self {
+        Self
+    }
+
+    /// Waits for events as [`Selector::wait`] does, until `until`. The kernel counts the time on
+    /// the clock of the deadline: `mach_continuous_time` for [`Suspend::Advances`], which also
+    /// counts a sleep, and `mach_absolute_time` for [`Suspend::Pauses`]. The timer is one-shot and
+    /// ends at the deadline or later, and each wait adds it again.
+    pub(super) fn wait(
+        &mut self,
+        selector: &Selector,
+        events: &mut [Event],
+        until: crate::clock::Until,
+    ) -> io::Result<usize> {
+        let continuous = match until.instant.domain().suspend() {
+            Suspend::Advances => NOTE_MACH_CONTINUOUS_TIME,
+            Suspend::Pauses => 0,
+        };
+        let timer = Kevent {
+            fflags: NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_CRITICAL | continuous,
+            data: isize::try_from(crate::clock::mach_ticks(until.instant.as_nanos())).unwrap_or(isize::MAX),
+            ..registration(DEADLINE_TIMER, EVFILT_TIMER, EV_ADD | EV_ONESHOT, DEADLINE)
+        };
+        selector.wait_with(events, Some(&timer), None)
     }
 }
 
@@ -345,3 +390,12 @@ const EV_ERROR: u16 = 0x4000;
 /// microseconds.
 const NOTE_EXIT: u32 = 0x8000_0000;
 const NOTE_USECONDS: u32 = 0x2;
+const NOTE_ABSOLUTE: u32 = 0x8;
+/// The timer takes no leeway of the coalescing of timers, which ends it about 1 ms late.
+const NOTE_CRITICAL: u32 = 0x20;
+const NOTE_MACH_CONTINUOUS_TIME: u32 = 0x80;
+const NOTE_MACHTIME: u32 = 0x100;
+
+/// The identifier of the timer of a timed wait: no process ID of macOS, as for the timer of the
+/// retry.
+const DEADLINE_TIMER: RawFd = RawFd::MAX - 1;

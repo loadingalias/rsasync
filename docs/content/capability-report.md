@@ -34,7 +34,9 @@ println!("{report:#?}");
 | Applied | `rearms_wake()` | Whether the driver registers its wake descriptor again in each turn that takes a wake. It does so on a kernel whose registered event descriptor signals deferred work one time, such as Ubuntu 26.04 `7.0.0-1016-aws`. It also does so when a deferred signal came late during the probe of the kernel. A driver registers its wake descriptor only at its first use (`AsFd`), so this gives `false` before that use. It always gives `false` for a driver whose caller waits only in `Driver::wait` or `Driver::wait_until`, such as the driver of a runtime worker |
 
 The features are `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bundles` (6.10), `Bind` and `Listen`
-(6.11), `IncrementalBufferRings` (6.12), `RinglessMessages` (6.13), and `ZeroCopyReceive` (6.15).
+(6.11), `IncrementalBufferRings` and `AbsoluteTimer` (6.12), `RinglessMessages` (6.13), and
+`ZeroCopyReceive` (6.15). With `AbsoluteTimer`, a timed wait ends at its deadline on the clock of
+the deadline (see [Wait until a deadline](driver-only.md#wait-until-a-deadline)).
 `PipeNowait` is no operation of the ring: a read of an empty pipe with `RWF_NOWAIT` ends with
 `EAGAIN`, so the ring waits on a pipe with a poll of its own. Linux 6.1 refuses the flag.
 
@@ -134,7 +136,9 @@ On Ubuntu 26.04, `7.0.0-1016-aws`, the probes find each feature:
 probed: {ChildWait, Truncate, Bundles, Bind, Listen, IncrementalBufferRings, RinglessMessages, ZeroCopyReceive}
 ```
 
-There, each call has `Route::Ring`, and `rearms_wake` is `true`.
+There, each call has `Route::Ring`, and `rearms_wake` is `true`. That run came before the probe of
+`AbsoluteTimer`. On `7.0.0-1021-aws`, on 2026-12-14, the probes found each feature of the list
+above, `PipeNowait`, and `AbsoluteTimer`.
 
 On Windows Server 2025, build 10.0.26100.33822, the permissive selection runs IoRing, and the report
 gives the routes of [IoRing files](iocp.md#ioring-files):

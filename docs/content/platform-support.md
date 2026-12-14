@@ -182,6 +182,24 @@ The cases check a wait with no work, a deadline that passed, an earlier completi
 another thread. On Linux and macOS, one more case checks signals that come faster than the time of
 the wait.
 
+On 2026-12-14, the timer of each backend changed to a timer on the clock of the deadline (see
+[Wait until a deadline](driver-only.md#wait-until-a-deadline)). The cases passed on io_uring and
+epoll on x86_64 Debian 12 (`6.1.0-58-cloud-amd64`) and Ubuntu 26.04 (`7.0.0-1021-aws`), on kqueue
+on macOS 27.2 (aarch64), and on IOCP on Windows Server 2025 x86_64 (build `10.0.26100.34034`). In
+500 waits of 2 to 2.9 ms on each clock, no wait ended before its deadline. The p99 of the time
+after the deadline was:
+
+| Backend | Host | p99 after the deadline |
+| --- | --- | --- |
+| io_uring, relative timeout | Linux 6.1, c8i.4xlarge | 14 µs |
+| epoll | Linux 6.1, c8i.4xlarge | 12 µs |
+| io_uring, `AbsoluteTimer` | Linux 7.0, c8i.4xlarge | 153 µs |
+| epoll | Linux 7.0, c8i.4xlarge | 145 µs |
+| kqueue | macOS 27.2, this Mac, debug build | 91 µs |
+| IOCP | Windows Server 2025, c8i.2xlarge | 725 µs |
+
+No run suspended the system during a wait. Windows 11 on aarch64 has no run of these timers.
+
 ## macOS
 
 The Intel macOS target (`x86_64-apple-darwin`) compiles and links with the macOS 27.2 SDK.

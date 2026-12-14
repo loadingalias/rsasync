@@ -10,7 +10,8 @@ use std::task::Wake;
 use crate::time::Suspend;
 
 /// The timer of one timed wait.
-pub(super) struct Alarm {
+#[derive(Debug)]
+pub(crate) struct Alarm {
     fd: OwnedFd,
     /// The deadline, in nanoseconds of the clock of `suspend`.
     #[cfg(target_os = "macos")]
@@ -62,6 +63,8 @@ mod sys {
     pub(super) const EV_CLEAR: u16 = 0x20;
     pub(super) const NOTE_TRIGGER: u32 = 0x0100_0000;
     pub(super) const NOTE_ABSOLUTE: u32 = 0x8;
+    /// The timer takes no leeway of the coalescing of timers, which ends it about 1 ms late.
+    pub(super) const NOTE_CRITICAL: u32 = 0x20;
     pub(super) const NOTE_MACH_CONTINUOUS_TIME: u32 = 0x80;
     pub(super) const NOTE_MACHTIME: u32 = 0x100;
 
@@ -83,14 +86,6 @@ mod sys {
         tv_nsec: c_long,
     }
 
-    /// `struct mach_timebase_info`: nanoseconds are ticks times `numer` over `denom`.
-    #[repr(C)]
-    #[derive(Default)]
-    pub(super) struct Timebase {
-        pub(super) numer: u32,
-        pub(super) denom: u32,
-    }
-
     #[expect(unsafe_code, reason = "the C library of macOS gives these functions")]
     unsafe extern "C" {
         pub(super) fn kqueue() -> c_int;
@@ -102,7 +97,6 @@ mod sys {
             nevents: c_int,
             timeout: *const Timespec,
         ) -> c_int;
-        pub(super) fn mach_timebase_info(info: *mut Timebase) -> c_int;
     }
 
     /// The event `filter` of `ident` with `flags` and `fflags`.
@@ -135,7 +129,7 @@ fn owned(fd: core::ffi::c_int) -> io::Result<OwnedFd> {
 )]
 impl Alarm {
     /// A timer at `at` nanoseconds of the native clock of `suspend`.
-    pub(super) fn new(suspend: Suspend, at: u64) -> io::Result<Self> {
+    pub(crate) fn new(suspend: Suspend, at: u64) -> io::Result<Self> {
         let clock = match suspend {
             Suspend::Advances => sys::CLOCK_BOOTTIME,
             Suspend::Pauses => sys::CLOCK_MONOTONIC,
@@ -143,11 +137,23 @@ impl Alarm {
         // SAFETY: the call takes no pointer.
         let fd = unsafe { sys::timerfd_create(clock, sys::TFD_CLOEXEC) };
         let alarm = Self { fd: owned(fd)? };
+        alarm.at(at)?;
+        Ok(alarm)
+    }
+
+    /// Sets the timer to `at` nanoseconds of its clock. A driver waits for it in its poller, which
+    /// watches [`Alarm::fd`].
+    pub(crate) fn at(&self, at: u64) -> io::Result<()> {
         // An instant of 0 would disarm the timer: it passed, as 1 has.
-        if alarm.set(sys::TFD_TIMER_ABSTIME, at.max(1)) < 0 {
+        if self.set(sys::TFD_TIMER_ABSTIME, at.max(1)) < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(alarm)
+        Ok(())
+    }
+
+    /// The `timerfd`: it is readable after the timer ends.
+    pub(crate) fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.fd)
     }
 
     /// Sets the timer to `at` nanoseconds, from the origin of its clock or from now. Gives the
@@ -210,13 +216,7 @@ impl Alarm {
     /// Blocks until the deadline or a wake. A signal ends it early. An absolute timer is one-shot,
     /// so each wait adds it again with the same deadline.
     pub(super) fn wait(&self) {
-        let mut base = sys::Timebase::default();
-        // SAFETY: the call writes only `base`.
-        unsafe { sys::mach_timebase_info(&raw mut base) };
-        // Ticks, rounded up, so the timer never ends before the deadline that the clock reads.
-        let ticks = u128::from(self.at)
-            .saturating_mul(u128::from(base.denom))
-            .div_ceil(u128::from(base.numer.max(1)));
+        let ticks = crate::clock::mach_ticks(self.at);
         let continuous = match self.suspend {
             Suspend::Advances => sys::NOTE_MACH_CONTINUOUS_TIME,
             Suspend::Pauses => 0,
@@ -225,7 +225,7 @@ impl Alarm {
             1,
             sys::EVFILT_TIMER,
             sys::EV_ADD,
-            sys::NOTE_ABSOLUTE | sys::NOTE_MACHTIME | continuous,
+            sys::NOTE_ABSOLUTE | sys::NOTE_MACHTIME | sys::NOTE_CRITICAL | continuous,
             isize::try_from(ticks).unwrap_or(isize::MAX),
         );
         let mut event = sys::event(0, 0, 0, 0, 0);
