@@ -7,7 +7,7 @@ use std::vec::Vec;
 
 use super::{Ring, Sqe};
 use crate::table::tests::{ECANCELED, ENOENT, Log, Recorded, apply, budget};
-use crate::table::{CONTROL, OpId, Request, Shape, Table, Taken};
+use crate::table::{CONTROL, Cause, OpId, Request, Shape, Table, Taken};
 
 /// The opcodes and flags of the test operations (`include/uapi/linux/io_uring.h` of Linux 6.1),
 /// and `POLLIN` (`include/uapi/asm-generic/poll.h`).
@@ -55,7 +55,7 @@ impl Driver {
         let mut cancels = Vec::new();
         let log = &self.log;
         self.table.take_requests(|taken| match taken {
-            Taken::Cancel(id) => cancels.push(id),
+            Taken::Cancel(id, _) => cancels.push(id),
             Taken::Abandoned(_, ended) => {
                 log.note("abandoned");
                 drop(ended);
@@ -156,7 +156,7 @@ fn a_cancel_result_waits_for_the_completion_of_its_target() {
     let reading = driver.start(resources, Shape::Single, entry);
     assert!(driver.turn(0).is_empty());
     driver.table.requests().post(reading, Request::EndInterest);
-    driver.table.requests().post(reading, Request::Cancel);
+    driver.table.requests().post(reading, Request::Cancel(Cause::Consumer));
     driver.take_requests();
     assert_eq!(driver.turn(2), [-ECANCELED, 0]);
     assert!(released_after_the_target(&driver.log));
@@ -168,7 +168,7 @@ fn a_cancel_result_waits_for_the_completion_of_its_target() {
         Sqe::nop(),
     );
     driver.table.requests().post(nop, Request::EndInterest);
-    driver.table.requests().post(nop, Request::Cancel);
+    driver.table.requests().post(nop, Request::Cancel(Cause::Consumer));
     driver.take_requests();
     assert_eq!(driver.turn(2), [-ENOENT, 0]);
     assert!(released_after_the_target(&driver.log));
@@ -197,7 +197,7 @@ fn a_multishot_operation_releases_at_its_last_completion() {
         assert_eq!(driver.turn(1), [i32::try_from(POLLIN).unwrap()]);
     }
     driver.table.requests().post(id, Request::EndInterest);
-    driver.table.requests().post(id, Request::Cancel);
+    driver.table.requests().post(id, Request::Cancel(Cause::Consumer));
     driver.take_requests();
     assert_eq!(driver.turn(2), [-ECANCELED, 0]);
     let log = driver.log.take();

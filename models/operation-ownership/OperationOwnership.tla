@@ -22,8 +22,10 @@
 (* The kernel reports the error of a failed stream, such as a reset, to    *)
 (* one receive, and then it gives the end of the stream. An abandoned      *)
 (* receive keeps that error for the next receive (selected on 2026-11-14). *)
-(* On IOCP, a cancel that reaches a running send aborts the connection,    *)
-(* and its result gives no count (selected on 2026-11-17).                 *)
+(* On IOCP, an explicit cancel of a running send makes no kernel cancel:   *)
+(* the send ends at its packet with its exact count (selected on           *)
+(* 2026-11-19). Only a close aborts the connection, and its result gives   *)
+(* no count (selected on 2026-11-17).                                      *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -44,7 +46,7 @@ ASSUME Bug \in {"none", "dropRelease", "win32", "exitLive", "submitFirst",
                 "closeNoCancel", "noGeneration", "reportTwice", "staleWaker",
                 "zcWait", "noDrainLimit", "noGraceReset", "zcEarlyRelease",
                 "dropRxTail", "omitReport", "omitDebt", "abortCount",
-                "dropRxError"}
+                "dropRxError", "explicitAbort", "cancelMarks"}
 
 Ch == {"rx", "tx", "ac"}            \* One operation slot for each direction.
 Res == {"s", "l"}                   \* The stream and the listener.
@@ -442,15 +444,24 @@ Claim(c) ==
 
 \* An explicit cancellation of a receive or a send. The future keeps its
 \* interest and later receives the original buffer with its exact progress.
-\* On IOCP, a cancel that finds a running send can abort the connection
-\* (CompleteTx): the send then gives no count.
+\* On IOCP, CancelIoEx of a running send aborts the connection, so an
+\* explicit cancel of a running send has no step: the home takes it and
+\* changes nothing, and the send ends at its packet with its exact count
+\* (selected on 2026-11-19). Only a close cancels it (EndTask). The
+\* "explicitAbort" variant, the design of 2026-11-17, cancels it in the
+\* kernel. The "cancelMarks" variant marks it cancelled with no request,
+\* so the close does not ask again.
 Cancel(c) ==
   /\ Runs
   /\ c # "ac"
   /\ fut[c] = "att"
   /\ st[c] = "live"
   /\ ~cx[c]
-  /\ Ask({c})
+  /\ IF Backend = "iocp" /\ c = "tx" /\ Bug # "explicitAbort"
+       THEN /\ Bug = "cancelMarks"
+            /\ cx' = [cx EXCEPT !["tx"] = TRUE]
+            /\ UNCHANGED rq
+       ELSE Ask({c})
   /\ UNCHANGED <<lifeVars, futVars, gen, st, home, k, bk, rxVars, txVars,
                  acVars, zcVars>>
 
@@ -506,10 +517,11 @@ CompleteRx ==
 \* zero-copy notice to come: the send ends, its slot frees, and its backing
 \* joins the pending notices with the home of the send. A failed send is a
 \* partial send, and it can also have IORING_CQE_F_MORE. On IOCP, "tail" is
-\* the packet after an immediate return. On IOCP, a cancel that finds the
-\* send running can abort the connection (selected on 2026-11-17): the
-\* packet gives an error and no count, so the send fails with unknown
-\* progress. The next receive result is then the error (ks = "fail").
+\* the packet after an immediate return. On IOCP, only the cancel of a close
+\* finds a running send (Cancel), and it can abort the connection (selected
+\* on 2026-11-17): the packet gives an error and no count, so the send fails
+\* with unknown progress. The next receive result is then the error
+\* (ks = "fail").
 CompleteTx ==
   /\ st["tx"] = "live" /\ Driven("tx") /\ k["tx"] # "none"
   /\ k' = [k EXCEPT !["tx"] = "none"]
@@ -827,6 +839,11 @@ ReportOnce ==
 \* is unknown, and a count would be false.
 ExactCount == ab => wd # "owe"
 
+\* On IOCP, only a close aborts the connection. An explicit cancel of a
+\* running send never aborts it, so the stream stays usable while it is
+\* open (selected on 2026-11-19).
+NoExplicitAbort == ab => cl["s"] # "open"
+
 \* A receive never gives the end of the stream in place of its error. The
 \* peer of the model never ends the stream: it resets it, or it keeps it
 \* open. So the first result with no bytes that the caller receives, other
@@ -929,7 +946,7 @@ UnreachedSendError == [][~ReachSendError]_vars
 \* The next receive returns the error that an abandoned receive kept.
 ReachKeptError == re /\ ~re' /\ ce' = "err" /\ cl["s"] = "open"
 UnreachedKeptError == [][~ReachKeptError]_vars
-\* IOCP: a cancel of a running send aborts the connection.
+\* IOCP: the cancel of a close aborts the connection of a running send.
 ReachIocpAbort == ~ab /\ ab'
 UnreachedIocpAbort == [][~ReachIocpAbort]_vars
 \* The next accept returns a connection that the listener holds.

@@ -36,9 +36,7 @@ use super::{Directory, File, IpcListener, IpcStream, TcpListener, TcpStream, Udp
 use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::Budget;
 use crate::channel::oneshot;
-use crate::driver::tests::FILL;
-#[cfg(unix)]
-use crate::driver::tests::until_window_closes;
+use crate::driver::tests::{FILL, until_window_closes};
 use crate::driver::{
     Backend, Close, Config, Datagram, OpenOptions, Reason, SendCount, SendLimits, Shot, Stale, SyncMode, TcpOptions,
     UdpOptions, WriteFailed, WriteMode,
@@ -714,11 +712,11 @@ fn drain(mut peer: std::net::TcpStream, until: usize) -> thread::JoinHandle<(usi
     })
 }
 
-/// A cancel of a local send that waits in the kernel ends it with `ECANCELED` and sends no byte of
-/// it, and the stream sends on. A send that drops while it waits runs on, and the next send follows
-/// it: the peer reads the bytes of both, in order. On IOCP, the cancel of a send that runs aborts
-/// the connection until R524.
-#[cfg(unix)]
+/// A cancel of a local send that waits in the kernel gives its exact count, and the stream sends
+/// on. A send that drops while it waits runs on, and the next send follows it: the peer reads the
+/// bytes of each send, in order. Off Windows the cancel ends the send at once with `ECANCELED` and
+/// no byte of it. On IOCP it calls nothing in the kernel, which would abort the connection, so the
+/// send ends at its packet when the peer reads, with each byte.
 fn a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -733,6 +731,15 @@ fn a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream(backend: Back
                 .unwrap();
             let peer = std::net::TcpStream::connect(listener.local_addr()).unwrap();
             let (mut stream, _peer) = listener.accept().unwrap().await.unwrap().unwrap();
+            // On Windows a send goes whole or fails, so only a send buffer of no bytes keeps it in
+            // the kernel while the peer does not read.
+            if cfg!(target_os = "windows") {
+                let options = TcpOptions {
+                    send_buffer: Some(0),
+                    ..TcpOptions::default()
+                };
+                stream.set_options(options).unwrap();
+            }
             let (_read, mut write) = stream.split();
             let (mut sent, mut waits) = (0, None);
             for _ in 0..16 {
@@ -748,18 +755,36 @@ fn a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream(backend: Back
             }
             let send = waits.expect("a send waits in the kernel");
             send.cancel();
-            let (cancelled, _lease) = send.await.unwrap();
-            assert_eq!(cancelled.unwrap_err().raw_os_error(), Some(crate::driver::ECANCELED));
+            // The bytes that the peer read already.
+            let read = if cfg!(target_os = "windows") {
+                let reader = drain(peer.try_clone().unwrap(), sent + FILL);
+                let (cancelled, _lease) = send.await.unwrap();
+                assert_eq!(cancelled.unwrap(), FILL);
+                sent += FILL;
+                assert_eq!(reader.join().unwrap().0, sent);
+                sent
+            } else {
+                let (cancelled, _lease) = send.await.unwrap();
+                assert_eq!(cancelled.unwrap_err().raw_os_error(), Some(crate::driver::ECANCELED));
+                0
+            };
 
-            let mut dropped = write.send(Lease::from(b"dropped:".to_vec())).unwrap();
+            // Off Windows the window stays closed, and a short send waits. On Windows the peer read
+            // the cancelled send, so only a send of a whole fill waits, and it goes whole.
+            let len = if cfg!(target_os = "windows") { FILL } else { 8 };
+            let mut dropped = write.send(Lease::from(vec![8; len])).unwrap();
             let polled = poll_fn(|cx| Poll::Ready(Pin::new(&mut dropped).poll(cx).is_pending())).await;
             assert!(polled, "the send waits for room");
             drop(dropped);
             let next = write.send(Lease::from(b"next".to_vec())).unwrap();
-            let reader = drain(peer, sent + 12);
+            let rest = sent + len + 4 - read;
+            let reader = drain(peer, rest);
             assert_eq!(next.await.unwrap().0.unwrap(), 4);
             let (total, last) = reader.join().unwrap();
-            assert_eq!((total, &last[last.len() - 12..]), (sent + 12, &b"dropped:next"[..]));
+            assert_eq!(
+                (total, &last[last.len() - 12..]),
+                (rest, &b"\x08\x08\x08\x08\x08\x08\x08\x08next"[..])
+            );
         })
         .unwrap();
 }
@@ -1628,9 +1653,9 @@ backends! {
     a_file_and_a_directory_run_their_operations_with_no_driver_argument,
     the_close_of_a_file_returns_after_its_dropped_write_ends,
     an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive,
+    a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream,
     ;
     unix:
-    a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream,
     a_tcp_group_of_four_workers_accepts_connections_on_each_worker,
     a_udp_group_of_four_workers_receives_datagrams_on_each_worker,
     a_group_start_that_the_budget_or_the_allocator_refuses_gives_a_typed_refusal,

@@ -34,7 +34,8 @@
 //! cases run on Windows: its pipes, processes, and signals have no IOCP form yet. The cases whose
 //! kernel facts differ on Windows state the
 //! difference beside their bodies: a send there goes whole or fails, so a send goes in part only at
-//! a reset of its connection, and a cancel of a send that runs aborts the connection. The two cases
+//! a reset of its connection, and only a close aborts a send that runs: an explicit cancel of it
+//! waits for its packet. The two cases
 //! of a send that waits in the driver at close and at teardown run only on Linux: the wait queue
 //! is in the driver core, and a waiting operation reaches no backend.
 //!
@@ -424,7 +425,7 @@ mod law {
         tests => close_cancels_each_dropped_operation_by_its_own_request_and_reports_the_send,
         // The cancel of a send that runs, and the ownership after `CancelIoEx`, on Windows.
         #[cfg(target_os = "windows")]
-        tests => a_cancel_of_a_send_that_runs_aborts_the_connection_and_gives_no_count,
+        tests => an_explicit_cancel_of_a_send_in_the_kernel_waits_for_its_packet_and_a_close_aborts_it,
         #[cfg(target_os = "windows")]
         tests => a_cancelled_receive_keeps_its_buffer_until_its_packet,
         #[cfg(unix)]

@@ -276,7 +276,8 @@ In a loopback echo on an AWS EC2 c8i.4xlarge with Windows Server 2025, at 1,000 
 for each request, as local streams did, with a p99 of 75 µs against 73 µs. An event for each
 operation had cost 24.0 µs and a p99 of 99 µs. The same echo from movable tasks used 28.8 µs, with
 a p99 of 102 µs: the work of the pool, as on Linux.
-- A cancel, a drop, or a close sends its request to the home, which calls `CancelIoEx` there.
+- A cancel, a drop, or a close sends its request to the home, which calls `CancelIoEx` there. The
+  cancel of a send that runs is the exception: see [Differences from Linux](#differences-from-linux).
 - When a worker holds its thread in a long poll, another worker takes the packets of its port, as
   on the other backends ([A task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker)).
 
@@ -311,15 +312,15 @@ inspection and change, preallocation, sync, rename, unlink, and the NVMe report.
   send ends with part of its bytes only when the connection fails, for example at a reset: the
   packet then gives the count of the bytes that went, and the driver reports it as the progress of
   the send, as on Linux.
-- A cancel of a send that runs in the kernel aborts the connection, and its packet gives no count of
-  the bytes that went. So the driver never reports a count for it: an explicit cancel gives the
-  error `WSAECONNABORTED` with the whole lease, and the read direction fails too: a receive that
-  waits at the abort ends with `WSAECONNABORTED` (10053), never with the end of the stream. When a cancel
-  aborts a dropped send that runs, at close or before its future dropped, the write direction
-  fails with no count: the next send gives `WriteFailed` and the close gives `Closed`, whose
-  `sent()` is `SendCount::Unknown`. A send that waits behind another send in the
-  driver has not started, so its cancel gives the lease back with `ERROR_OPERATION_ABORTED`, and
-  the direction stays usable.
+- `CancelIoEx` of a send that runs in the kernel aborts the connection, and its packet gives no
+  count of the bytes that went. So `cancel()` of such a send calls nothing in the kernel. The send
+  ends at its packet with its exact count, and the stream stays usable. While the peer does not
+  read and the send buffer has no room, for example with `send_buffer: Some(0)`, the cancel waits.
+- To stop a send that runs at once, close the stream. The close cancels the send, which aborts
+  the connection, and `Closed::sent()` gives `SendCount::Unknown`. A drop of the stream and the
+  teardown of the driver abort such a send in the same way.
+- A send that waits behind another send in the driver has not started, so its cancel gives the
+  lease back with `ERROR_OPERATION_ABORTED`, and the direction stays usable.
 - `TcpOptions::reuse_port` has no Windows option: a value gives the error `WSAENOPROTOOPT` (10042),
   and `Driver::options` gives `None`. Windows keeps the buffer sizes that you set, with no doubling.
 - The driver has no `AsFd` on Windows: a port handle is not a handle that another reactor can wait

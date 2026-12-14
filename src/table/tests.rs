@@ -4,7 +4,7 @@ use core::assert_matches;
 use core::cell::RefCell;
 use core::num::NonZeroU64;
 
-use super::{Event, Full, Outcome, Request, Shape, Table, Taken};
+use super::{Cause, Event, Full, Outcome, Request, Shape, Table, Taken};
 use crate::capacity::{Budget, Permit};
 
 /// `ENOENT`, `EALREADY`, and `ECANCELED` (`include/uapi/asm-generic/errno-base.h` and `errno.h`).
@@ -127,7 +127,7 @@ fn a_stale_identity_after_slot_reuse_changes_nothing() {
     assert!(table.claim(old).is_none());
     assert!(table.end_interest(old).is_none());
     assert!(table.withdraw(old).is_none());
-    table.requests().post(old, Request::Cancel);
+    table.requests().post(old, Request::Cancel(Cause::Consumer));
     table.requests().post(old, Request::EndInterest);
     assert!(taken(&mut table).is_empty());
     assert_eq!(log.take(), ["stale"]);
@@ -152,8 +152,8 @@ fn each_cancel_result_waits_for_the_completion_of_its_target() {
                 .unwrap();
             // A dropped receive ends its interest and asks for a cancel.
             table.requests().post(id, Request::EndInterest);
-            table.requests().post(id, Request::Cancel);
-            assert_matches!(taken(&mut table)[..], [Taken::Cancel(cancel)] if cancel == id);
+            table.requests().post(id, Request::Cancel(Cause::Consumer));
+            assert_matches!(taken(&mut table)[..], [Taken::Cancel(cancel, Cause::Consumer)] if cancel == id);
             let cancel_result = done(result);
             if result_first {
                 apply(table.complete(id.cancel_user_data(), cancel_result), &log);
@@ -247,7 +247,7 @@ pub(crate) mod allocations {
     use std::thread;
 
     use super::{Log, Recorded, apply, budget, done, taken};
-    use crate::table::{Request, Shape, Table, Taken};
+    use crate::table::{Cause, Request, Shape, Table, Taken};
 
     /// The allocations of the current thread, and their bytes. It refuses each allocation from
     /// the count in `REFUSE_FROM` on.
@@ -354,14 +354,14 @@ pub(crate) mod allocations {
             drop(Vec::<u8>::with_capacity(1));
             let counted = count() - before;
             let before = count();
-            requests.post(id, Request::Cancel);
+            requests.post(id, Request::Cancel(Cause::Consumer));
             requests.post(id, Request::EndInterest);
             (counted, count() - before)
         })
         .join()
         .unwrap();
         assert_eq!((counted, allocations), (1, 0));
-        assert_matches!(taken(&mut table)[..], [Taken::Cancel(cancel)] if cancel == id);
+        assert_matches!(taken(&mut table)[..], [Taken::Cancel(cancel, Cause::Consumer)] if cancel == id);
         assert!(table.claim(id).is_none(), "the end of interest applied");
         apply(table.complete(id.user_data(), done(0)), &log);
         assert_eq!(log.take(), ["abandoned", "released"]);

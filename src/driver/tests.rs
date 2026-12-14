@@ -143,7 +143,7 @@ pub(crate) const FILL: usize = 64 << 20;
 /// buffer.
 #[cfg(all(
     feature = "local",
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) async fn until_window_closes(peer: &std::net::TcpStream) {
@@ -1790,47 +1790,50 @@ pub(in crate::driver) fn close_cancels_each_dropped_operation_by_its_own_request
     assert_eq!(drive(&mut driver, close).unwrap().sent(), sent);
 }
 
-/// `WSAECONNABORTED` (`winerror.h`): the stack aborted the connection.
+/// On Windows, an explicit cancel of a send that runs in the kernel calls no `CancelIoEx`, which
+/// would abort the connection: the send ends at its packet when the peer reads, with its exact
+/// count, and a next send and a receive on the stream succeed. With no send buffer and a peer that
+/// does not read, the cancel waits, and a close then aborts the dropped send and reports no count.
 #[cfg(target_os = "windows")]
-const WSAECONNABORTED: i32 = 10053;
-
-/// On Windows, a cancel of a send that runs in the kernel aborts the connection, and the kernel
-/// gives no count, also when bytes went. So the send gives the abort with its whole lease and no
-/// count, and the read direction fails too: a receive that waits at the abort ends with the abort,
-/// never with the end of the stream. When the future of the aborted send dropped, the next send
-/// gives `WriteFailed` with the unknown count.
-#[cfg(target_os = "windows")]
-pub(in crate::driver) fn a_cancel_of_a_send_that_runs_aborts_the_connection_and_gives_no_count(backend: Backend) {
+pub(in crate::driver) fn an_explicit_cancel_of_a_send_in_the_kernel_waits_for_its_packet_and_a_close_aborts_it(
+    backend: Backend,
+) {
+    const LEN: usize = 64 << 20;
     let mut driver = suite::driver(Config::new(), backend);
-    let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
     unbuffered(&mut driver, &stream);
-    let (read, write) = stream.split();
-    let waiting = driver.recv(read, Backing::from(Vec::with_capacity(8))).unwrap();
-    let mut send = driver.send(write, Lease::from(numbered(0, 64 << 20))).unwrap();
+    let mut send = driver.send(&mut stream, Lease::from(numbered(0, LEN))).unwrap();
     assert!(waits(&mut driver, &mut send), "the send did not wait");
     send.cancel();
-    let (result, lease) = drive(&mut driver, send).unwrap();
-    assert_eq!(result.unwrap_err().raw_os_error(), Some(WSAECONNABORTED));
-    assert_eq!(lease.initialized(), 64 << 20);
-    let (received, _) = drive(&mut driver, waiting).unwrap();
-    assert_eq!(received.unwrap_err().raw_os_error(), Some(WSAECONNABORTED));
-
+    assert!(waits(&mut driver, &mut send), "the cancel ended the send that runs");
+    let reader = thread::spawn(move || {
+        let mut received = alloc::vec![0; LEN + 4];
+        peer.read_exact(&mut received).unwrap();
+        peer.write_all(b"up").unwrap();
+        (received, peer)
+    });
+    let (sent, lease) = drive(&mut driver, send).unwrap();
+    assert_eq!(sent.unwrap(), LEN);
+    assert_eq!(lease.initialized(), LEN);
+    let next = driver.send(&mut stream, Lease::from(b"next".to_vec())).unwrap();
+    assert_eq!(drive(&mut driver, next).unwrap().0.unwrap(), 4);
+    let (received, _peer) = reader.join().unwrap();
+    assert!(
+        received == [numbered(0, LEN), b"next".to_vec()].concat(),
+        "the peer read other bytes"
+    );
     let receive = driver.recv(&mut stream, Backing::from(Vec::with_capacity(8))).unwrap();
-    let (received, _) = drive(&mut driver, receive).unwrap();
-    assert!(received.is_err(), "the read direction did not fail: {received:?}");
+    assert_eq!(drive(&mut driver, receive).unwrap().1.bytes(), b"up");
 
     let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
     unbuffered(&mut driver, &stream);
-    let mut send = driver.send(&mut stream, Lease::from(numbered(0, 64 << 20))).unwrap();
+    let mut send = driver.send(&mut stream, Lease::from(numbered(0, LEN))).unwrap();
     assert!(waits(&mut driver, &mut send), "the second send did not wait");
     send.cancel();
+    assert!(waits(&mut driver, &mut send), "the cancel ended the second send");
     drop(send);
-    let next = driver.send(&mut stream, Lease::from(b"next".to_vec())).unwrap();
-    let failed = drive(&mut driver, next).unwrap().0.unwrap_err();
-    assert_eq!(
-        WriteFailed::of(&failed).map(WriteFailed::sent),
-        Some(SendCount::Unknown)
-    );
+    let close = driver.close(stream).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().sent(), SendCount::Unknown);
 }
 
 /// On Windows, a buffer stays owned after `CancelIoEx` until the packet of its operation: the

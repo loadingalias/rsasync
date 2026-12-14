@@ -21,7 +21,7 @@ use super::PlainFd;
 use crate::driver::{Driver, MAX_RESOURCES, Shared, push_now};
 use crate::memory::items;
 use crate::sync::Arc;
-use crate::table::{CONTROL, OpId, Request};
+use crate::table::{CONTROL, Cause, OpId, Request};
 use crate::uring::{Sqe, reads_ended};
 
 /// The tag of the user data of a completion of a registration: a control completion with bit 60,
@@ -186,7 +186,7 @@ fn cancel(driver: &mut Driver, id: OpId) -> io::Result<()> {
 
 /// Asks for the removal of registration `id` at the home of `shared`, from another thread.
 fn post_removal(shared: &Shared, id: OpId) {
-    shared.watches.post(id, Request::Cancel);
+    shared.watches.post(id, Request::Cancel(Cause::Close));
     shared.wake();
 }
 
@@ -222,7 +222,7 @@ impl Driver {
                     self.watches.removing += 1;
                 } else {
                     // The queue stays full: the next turn takes the removal again.
-                    self.shared.watches.post(id, Request::Cancel);
+                    self.shared.watches.post(id, Request::Cancel(Cause::Close));
                 }
             }
             State::Removing | State::Free => {}
@@ -236,7 +236,7 @@ impl Driver {
         }
         let removals = self.shared.watches.clone();
         removals.take(|id, request| {
-            if request == Request::Cancel {
+            if matches!(request, Request::Cancel(_)) {
                 self.unwatch(id);
             }
         });

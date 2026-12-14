@@ -124,7 +124,9 @@ use rssocket::SockAddrStorage;
 use crate::buffer::{Arm, Backing, BufferMut as _, Lease, LocalPool, WriteLoan};
 use crate::memory::{items, room};
 use crate::sync::{Arc, try_arc};
-use crate::table::{CONTROL, Ended as Done, Event, MAX_SLOTS, OpId, Outcome, Request, Requests, Shape, Table, Taken};
+use crate::table::{
+    CONTROL, Cause, Ended as Done, Event, MAX_SLOTS, OpId, Outcome, Request, Requests, Shape, Table, Taken,
+};
 use crate::uring::{BufferRing, Cqe, Sqe};
 #[cfg(target_os = "linux")]
 use crate::uring::{Ring, SetupError};
@@ -1038,7 +1040,7 @@ impl<'a, T> Operation<'a, T> {
     /// that it received before the cancel took effect, with no copy, and a send leaves its
     /// direction usable.
     pub fn cancel(&self) {
-        self.completion.cancel();
+        self.completion.cancel(Cause::Consumer);
     }
 }
 
@@ -3200,7 +3202,7 @@ impl Driver {
         self.table.take_requests(|request| taken.push(request));
         for request in taken.drain(..) {
             match request {
-                Taken::Cancel(id) => self.cancel(id),
+                Taken::Cancel(id, cause) => self.cancel(id, cause),
                 Taken::Abandoned(id, ended) => self.claimed(id, ended),
             }
         }
@@ -3305,9 +3307,9 @@ impl Driver {
         true
     }
 
-    /// Asks the kernel to cancel the running operation `id`, once. An operation that waits for
-    /// the one before it never ran, so it ends now.
-    fn cancel(&mut self, id: OpId) {
+    /// Asks the kernel to cancel the running operation `id` for `cause`, once. An operation that
+    /// waits for the one before it never ran, so it ends now.
+    fn cancel(&mut self, id: OpId, cause: Cause) {
         let Some(&tag) = self.table.resources(id) else {
             return;
         };
@@ -3337,6 +3339,10 @@ impl Driver {
         if self.unwait(id) {
             return;
         }
+        #[cfg(target_os = "windows")]
+        if cause == Cause::Consumer && self.keeps_send(tag, id) {
+            return;
+        }
         let mut first = false;
         if let Some(slot) = self.shared.entries.get(id.index() as usize) {
             slot.update(id, |held| {
@@ -3355,7 +3361,49 @@ impl Driver {
                     }
                 });
             }
-            self.shared.requests.post(id, Request::Cancel);
+            self.shared.requests.post(id, Request::Cancel(cause));
+        }
+    }
+
+    /// Whether IOCP keeps the running operation `id` of `tag` at the cancel of its consumer: a
+    /// send of a stream socket. `CancelIoEx` of such a send in the kernel aborts the connection,
+    /// and its packet gives no count. So the send ends at its packet with its exact count, and
+    /// only a close cancels it (the decision of the user of 2026-11-19). The cancel leaves no
+    /// mark, so the cancel of a later close still reaches the kernel.
+    #[cfg(target_os = "windows")]
+    fn keeps_send(
+        &self,
+        tag: Tag,
+        #[cfg_attr(
+            not(feature = "movable"),
+            expect(unused_variables, reason = "only a movable send names no resource of the driver")
+        )]
+        id: OpId,
+    ) -> bool {
+        if !matches!(tag.kind, Kind::Send | Kind::SendAll | Kind::Vectored) {
+            return false;
+        }
+        if let Some(resource) = tag.resource {
+            return self
+                .resources
+                .slot(resource)
+                .is_some_and(|owned| owned.medium == Medium::Stream);
+        }
+        // A movable send names no resource of the driver: its resources hold its descriptor.
+        cfg_select! {
+            feature = "movable" => {
+                let mut stream = false;
+                if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+                    slot.update(id, |held| {
+                        stream = held
+                            .as_ref()
+                            .and_then(|held| held.plain.as_ref())
+                            .is_some_and(plain::Plain::stream);
+                    });
+                }
+                stream
+            }
+            _ => false,
         }
     }
 

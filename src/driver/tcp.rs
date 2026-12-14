@@ -34,7 +34,7 @@ use super::{
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::sync::Arc;
-use crate::table::{OpId, Shape};
+use crate::table::{Cause, OpId, Shape};
 use crate::uring::Sqe;
 
 /// `ENOBUFS` (`include/uapi/asm-generic/errno.h`, and `sys/errno.h` of macOS), on Windows
@@ -730,7 +730,7 @@ pub enum SendCount {
     /// The dropped sends sent this many bytes, and the peer can have read them.
     Sent(usize),
     /// The kernel gave no count, so you cannot know which bytes reached the peer: this occurs only
-    /// on IOCP, after a cancel of a send that ran aborted the connection.
+    /// on IOCP, when the connection aborted while a send ran, for example at a close.
     Unknown,
 }
 
@@ -3274,7 +3274,7 @@ impl Driver {
         self.consumers.clear(id);
         match self.table.end_interest(id) {
             Some(ended) => self.claimed(id, ended),
-            None if cancel => self.cancel(id),
+            None if cancel => self.cancel(id, Cause::Consumer),
             None => {}
         }
         true
@@ -3507,7 +3507,7 @@ impl Driver {
                 if let Some(&tag) = self.table.resources(id)
                     && !tag.kind.writes()
                 {
-                    self.cancel(id);
+                    self.cancel(id, Cause::Consumer);
                 }
             }
         }
@@ -4051,7 +4051,7 @@ impl Driver {
                 match self.table.end_interest(operation) {
                     Some(ended) => self.claimed(operation, ended),
                     // The close cancels each operation that runs, a dropped send too.
-                    None => self.cancel(operation),
+                    None => self.cancel(operation, Cause::Close),
                 }
             }
         }

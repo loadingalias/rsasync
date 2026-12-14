@@ -1129,9 +1129,9 @@ impl Port {
             return;
         }
         // A send that failed after it transferred bytes gives their count, so the driver reports
-        // the exact progress: a dropped send fails its direction. A cancel of a send that runs
-        // aborts the connection, and its packet gives no count, also when bytes went, so the send
-        // gives the abort and no count.
+        // the exact progress: a dropped send fails its direction. The cancel of a close aborts the
+        // connection of a send that runs (the cancel of a consumer reaches no such send), and its
+        // packet gives no count, also when bytes went, so the send gives the abort and no count.
         let sends = matches!(opcode, ring::IORING_OP_SEND | ring::IORING_OP_WRITEV);
         if sys::nt_warning(status) {
             self.truncated(index);

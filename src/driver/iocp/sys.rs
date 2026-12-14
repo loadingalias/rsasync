@@ -183,7 +183,7 @@ pub(crate) const ERROR_NOT_FOUND: c_int = 1168;
 pub(crate) const WAIT_TIMEOUT: c_int = 258;
 /// `WSAEWOULDBLOCK`: a nonblocking call would wait.
 pub(crate) const WSAEWOULDBLOCK: c_int = 10035;
-/// `WSAECONNABORTED`: the stack aborted the connection, for example at the cancel of a send that
+/// `WSAECONNABORTED`: the stack aborted the connection, for example when a close cancels a send that
 /// runs.
 pub(crate) const WSAECONNABORTED: c_int = 10053;
 /// `WSAENOPROTOOPT`: the socket has no such option, for example `SO_REUSEPORT` on Windows.

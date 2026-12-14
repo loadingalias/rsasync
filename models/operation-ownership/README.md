@@ -3,15 +3,17 @@
 This is the design model of task R000. It checks the rules that the operation table (R203), the
 TCP rules (R206), and zero-copy close (R603, R604) build on, before that code exists. The sources
 are in the local design `docs/specs/dual-async-runtime.md`: Driver Topology and Operation Home
-(with the kept receive error of 2026-11-14 and the IOCP abort of 2026-11-17), Completion I/O and
+(with the kept receive error of 2026-11-14, the IOCP abort of 2026-11-17, and the explicit IOCP
+send cancel of 2026-11-19), Completion I/O and
 Buffers (the terminal-event table and the cancel rule), Future and Wake Contract (generations), and
 Startup, Shutdown, and Failures. The Design Models section of `docs/specs/family-policy.md` sets the
 acceptance.
 
-**Status (2026-11-17): all 59 profiles pass at the current inputs.** This change adds the kept
-receive error and the IOCP abort. The 12 positive searches complete, and all 18 fault variants and
-29 witnesses give their required violations. See [Evidence record](#evidence-record). The design
-decisions of 2026-11-07 and 2026-11-08 stay below.
+**Status (2026-12-14): all 61 profiles pass at the current inputs.** R524 changes one rule: on
+IOCP, an explicit cancel of a running send waits for its packet, and only a close aborts it. The 12
+positive searches complete, and all 20 fault variants and 29 witnesses give their required
+violations. See [Evidence record](#evidence-record). The design decisions of 2026-11-07,
+2026-11-08, and 2026-11-19 stay below.
 
 ## The promise and a concrete failure
 
@@ -24,7 +26,7 @@ stream. A report of send progress gives a count only when the count is exact. A 
 each notice releases its own backing once. Close never waits on a peer. Shutdown waits on a peer
 for no longer than its grace period. Detached debt ends while the runtime runs.
 
-Six concrete failures:
+Eight concrete failures:
 
 - A receive future drops while its kernel request is in flight, and the runtime frees the buffer
   at the drop. The kernel then writes into freed memory.
@@ -39,6 +41,11 @@ Six concrete failures:
   takes a reset connection for a complete one (`DropRxError_bad`).
 - On IOCP, a cancel aborts the connection during a send, and the packet gives no count. A report
   of a count then names bytes that the peer perhaps never got (`AbortCount_bad`).
+- On IOCP, an explicit cancel of a running send calls `CancelIoEx`. The connection aborts while
+  the caller still uses the stream (`ExplicitAbort_bad`, the design before 2026-11-19).
+- On IOCP, an explicit cancel of a running send marks the send cancelled, but sends no request.
+  The close then does not ask again, and it waits for a peer that does not read
+  (`CancelMarks_bad`).
 
 ## Run it
 
@@ -251,11 +258,11 @@ which R520 and R521 extend for their backends. R603 adds its transitions when it
 | `Submit` (in `Begin*`) | Completion I/O: accepted submission gives the backing to the driver. Terminal-event table: an io_uring request waits for its completion; IOCP classifies the NT status of the return (pending, `NT_ERROR`, other, skip-on-success) | The submission and the return of the initiating call are one step | `Table::begin` records the resources and the `Shape` before the push. A refused push takes them back with `Table::withdraw` | — | `Driver::open` records the operation and its resources; `start` pushes its entry (`Driver::push`). An operation that waits pushes at the end of the one before it | `Driver::spawn`, `Driver::adopt_child`, `Driver::adopt_pidfd`, and on Windows `Driver::adopt_process` begin the exit operation of the child (`Kind::Exit`). `Driver::register` pushes its entry at the end of the spawn job, or at the adoption: `IORING_OP_WAITID`, a poll of the process descriptor, or on Windows the wait completion packet of the process handle. An adopted descriptor or handle takes the exit operation and the reap of a spawned child, so no rule changes. The wait is a single-completion operation |
 | `Repoll` | Future and Wake Contract: a pending poll gives a new waker, and the future honors the latest one | One poll | R204 | `Completion::poll` registers the waker of each poll (`Entry::poll_take`, through `Waiter::poll_wait`), so the wake goes to the latest waker | — | — |
 | `Claim` | Future and Wake Contract: the owned result and the slot return exactly once each. The claim of a zero-copy send returns its progress; its notice releases the backing | One step for both returns | `Table::claim`: the result and the resources, once. A zero-copy send gives its result, and `Table::complete` gives its resources at the notice | `Completion::poll` takes the result and the resources once (`Entry`: `READY` to `TAKEN`), then posts `Request::EndInterest`, so that the home frees the slot | `tcp::taken`: a send result that a future took ends the unreported count of the direction | `Wait::poll` takes the status once and keeps it in the `Child`, so a later wait takes no second result |
-| `Cancel` | Driver Topology: an explicit cancellation returns the original buffer with its exact progress; a send direction stays usable. On IOCP, a cancel that reaches a running send aborts the connection, and the send gives no count (selected on 2026-11-17) | Posts one request entry | `Requests::post` with `Request::Cancel` | — | `Operation::cancel` posts `Request::Cancel`. An operation that waits ends at the home with `ECANCELED` (`Driver::unqueue`). A running one gets one kernel cancel (`Held::cancelled`). The IOCP abort is in the backend table below | A kill is a cancel request: `Driver::cancel` of an exit operation kills the child by its `End`, through the process descriptor, and pushes no kernel cancel. The operation ends when the child ends |
-| `Drop` | Driver Topology: a dropped future ends interest, not the operation. A receive and an accept ask their home to cancel; a send is not cancelled. A terminal result goes by the abandoned rule | Posts at most one request entry | `Requests::post` with `Request::EndInterest`, and with `Request::Cancel` for a receive or an accept (R206) | `Completion::drop` posts `Request::EndInterest`, and `Request::Cancel` with a wake for an operation that asks for it | A send future asks no cancel (`cancel_on_drop` is false for `Kind::Send`) | A drop of a `Child` posts `Request::EndInterest`, and `Request::Cancel` (a kill) only with `End::Kill`. The exit operation runs on, and the home reaps the child at its end |
+| `Cancel` | Driver Topology: an explicit cancellation returns the original buffer with its exact progress; a send direction stays usable. On IOCP, an explicit cancel of a running send has no step: the send ends at its packet with its exact count, and only a close cancels it (selected on 2026-11-19) | Posts one request entry, or on IOCP for a running send no step | `Requests::post` with `Request::Cancel(Cause::Consumer)`. On IOCP, `Driver::keeps_send` takes it at the home with no kernel cancel and no mark | — | `Operation::cancel` posts `Request::Cancel(Cause::Consumer)`. An operation that waits ends at the home with `ECANCELED` (`Driver::unqueue`). A running one gets one kernel cancel (`Held::cancelled`). The IOCP abort is in the backend table below | A kill is a cancel request: `Driver::cancel` of an exit operation kills the child by its `End`, through the process descriptor, and pushes no kernel cancel. The operation ends when the child ends |
+| `Drop` | Driver Topology: a dropped future ends interest, not the operation. A receive and an accept ask their home to cancel; a send is not cancelled. A terminal result goes by the abandoned rule | Posts at most one request entry | `Requests::post` with `Request::EndInterest`, and with `Request::Cancel(Cause::Consumer)` for a receive or an accept (R206) | `Completion::drop` posts `Request::EndInterest`, and `Request::Cancel(Cause::Consumer)` with a wake for an operation that asks for it | A send future asks no cancel (`cancel_on_drop` is false for `Kind::Send`) | A drop of a `Child` posts `Request::EndInterest`, and `Request::Cancel(Cause::Consumer)` (a kill) only with `End::Kill`. The exit operation runs on, and the home reaps the child at its end |
 | `Forget` | Driver Topology: a forgotten future ends interest with no destructor, so no request; `mem::forget` ends the exclusive borrow | One step | `Table::end_interest` when the next operation of the direction starts (R206) | No step: the result waits in its `Entry` until `Driver::teardown` releases it | `forgo` in `begin`: `Table::end_interest` on each earlier operation of the direction, then the abandoned rule (`claimed`), or a cancel of a receive or an accept that runs | — |
 | `Complete` | Terminal-event table: one event at the home. Single completion; multishot item with `IORING_CQE_F_MORE` and its final completion; IOCP packet. A zero-copy send result ends the send and frees its direction (selected on 2026-11-08); with `IORING_CQE_F_MORE`, its backing joins the pending notices. With no waiting future, the abandoned rule applies | The kernel posts the event and the home harvests it in one step | `Table::complete` with the `Event` of the backend (`Cqe::event`): `Outcome::Item`, `Ready`, or `Abandoned`. The zero-copy result: R603 | `Driver::turn` gives up to its bound of completions to `Table::complete`, then publishes each result (`Entry::publish`) or drops the resources of an abandoned operation (`Entry::reclaim`) | `tcp::abandon` at an abandoned terminal event: kept bytes (`Kept::Bytes`) or a kept receive error (`Kept::Error`; a cancel and a result of 0 bytes keep nothing), a kept connection, or a failed write direction: `Sent::Owe` with the count of the bytes that went, or, after an IOCP abort, `Sent::Lost` with no count | `harvest` gives the completion of an exit operation to `Children::exited` before `Table::complete`: the reap and the status, with one nonblocking `waitid` after a poll. A poll with no status yet is pushed again and is no event of the table. An exit before the start is an immediate completion |
-| `Process` | Driver Topology: the request travels to the home through its entry, and close cancels each operation by its own `user_data`. Future and Wake Contract: the generation check rejects a stale identity. Completion I/O: a cancel result is not a terminal event; "done" and "already running" make the target's own event certain; "not found" changes nothing | One step at the home | `Table::take_requests`: the generation check, then `Taken::Cancel` for a running target. The backend cancels it by its own user data (`Sqe::cancel` with `OpId::cancel_user_data`), and the result is `Outcome::CancelResult`, which changes nothing | `Driver::turn` takes the requests first in each turn | `Driver::cancel`: one kernel cancel for each operation, by its own user data, once | — |
+| `Process` | Driver Topology: the request travels to the home through its entry, and close cancels each operation by its own `user_data`. Future and Wake Contract: the generation check rejects a stale identity. Completion I/O: a cancel result is not a terminal event; "done" and "already running" make the target's own event certain; "not found" changes nothing | One step at the home | `Table::take_requests`: the generation check, then `Taken::Cancel` with its cause for a running target. A close posts `Cause::Close`. The backend cancels it by its own user data (`Sqe::cancel` with `OpId::cancel_user_data`), and the result is `Outcome::CancelResult`, which changes nothing | `Driver::turn` takes the requests first in each turn | `Driver::cancel`: one kernel cancel for each operation, by its own user data, once | — |
 | `TakeOver` | Driver Topology: close takes each result that a dropped future left, by the abandoned rule | One step | R206 | — | `close_resource`: `Table::end_interest` on each operation of the resource, then `claimed` for one that ended, and `Driver::cancel` for one that runs | — |
 | `CloseDone` | Driver Topology: close waits for the terminal event of each operation, releases the data that no receive took, reports each owed and each cancelled send's progress, and closes each connection that no accept took. It does not wait for the pending notices: it half-closes, returns, and turns every pending notice of the stream into detached debt | One step after the last terminal event | R206 | — | `close_if_idle`: when no operation of the resource runs, it reports `Closed::sent`, the count that the direction owes (`SendCount::Unknown` after an IOCP abort), releases the kept bytes and connections and the descriptor (`Resources::release`), and completes the close | — |
 | `Reset` | Driver Topology: `connect` with `AF_UNSPEC` at the drain limit, under budget pressure, or at grace expiry | One step: the purge of the send queue, for every pending notice of the connection | R603 | — | — | — |
@@ -312,7 +319,7 @@ entry ends it at once, which is `Process` and then `Complete`.
 | --- | --- | --- |
 | `Submit` | `Port::call` runs one overlapped call, and `terminal` classifies its return by the NT status: pending; an error, or a status that is still `STATUS_PENDING` (no packet); success or a warning, with skip-on-success (no packet) or without it (a packet) | `Poller::run`: one nonblocking call when the direction is ready. `EAGAIN` waits in the list of the direction until the next edge |
 | `Complete` | `Port::poll` takes each packet, reads its NT status, and gives the result to `Port::ended`. After a cancel, the packet of a send with an error status and 0 bytes gives `WSAECONNABORTED`: the abort | The return of the nonblocking call is the terminal event (`Poller::post`) |
-| `Process` | `Port::cancel`: `CancelIoEx` with the `OVERLAPPED` of the target, which ends at its own packet | `Poller::cancel` takes the waiting entry out of its list and posts `ECANCELED` at once |
+| `Process` | `Port::cancel`: `CancelIoEx` with the `OVERLAPPED` of the target, which ends at its own packet. The cancel of a consumer of a running send of a stream socket reaches no `Port::cancel` (`Driver::keeps_send`); only the cancel of a close (`Cause::Close`) does | `Poller::cancel` takes the waiting entry out of its list and posts `ECANCELED` at once |
 | The abort (`CompleteTx` with `abort`) | `tcp::abandon` sets `Sent::Lost` for an abort that no future took. `WriteFailed::sent` and `Closed::sent` then give `SendCount::Unknown` | — |
 | `Submit`, `Complete`, and `Process` of a pipe operation on a ring that reads a pipe that blocks only on a kernel worker thread (R237, Linux 6.1) | — | The same transitions in the ring (`tcp::Path::PipeAfterPoll`): `Submit` is a one-shot poll of the pipe end, with the user data of the operation, so `Process` finds it, and a cancel ends it at once. At the end of the poll, `Driver::step_pipes` pushes the call, which the kernel runs at once on the descriptor with `O_NONBLOCK`. Its return is the terminal event, and `EAGAIN` polls again (no event of the table). An operation that a cancel request ended between the poll and the call ends with `ECANCELED` at the home |
 | `Submit` and `Complete` of an exit operation (R219) | — | `Poller::arm`: epoll has a one-shot registration of the process descriptor. kqueue has a one-shot `EVFILT_PROC` registration with `NOTE_EXIT`, and a registration that gives `ESRCH` (the child ended first) posts its completion at once: the immediate completion of an exit before the start. A poll with no status yet waits in a one-shot `EVFILT_TIMER` on kqueue (`again_poll` in `src/driver/process.rs`) and is no event of the table |
@@ -324,10 +331,10 @@ starts it. The table above applies, with these transitions for the actions of a 
 | Action | R402 transition |
 | --- | --- |
 | `BeginRx`, `BeginTx`, `BeginAc` | `Direction::begin` gives the operation the state of the direction and the earlier operation whose result no future took, in a `Chain`. `Driver::begin_plain` records the operation at the home of the caller. `Chain::settle` takes the result of the earlier operation from its own home (`Completion::take`) and applies the abandoned rule (`Directions::abandon`). Then `Chain::result` gives the kept result (`Directions::resume`), or `Driver::advance` submits. This is the "next operation in the direction" of reduction 3. An operation whose earlier operation still runs waits in `Driver::following`, which is reduction 13 with two homes |
-| `Drop`, `Forget` | The direction keeps the `Completion`, so no interest ends. `Operation::drop` posts `Request::Cancel` for a receive, an accept, or a connect (`Direction::forgo`). The next operation posts it for a forgotten one |
-| `Cancel` | `Operation::cancel` posts `Request::Cancel`. An operation that waits ends at its home with `ECANCELED` (`Driver::unfollow`), and its consumer takes the earlier operation of its chain over |
+| `Drop`, `Forget` | The direction keeps the `Completion`, so no interest ends. `Operation::drop` posts `Request::Cancel(Cause::Consumer)` for a receive, an accept, or a connect (`Direction::forgo`). The next operation posts it for a forgotten one |
+| `Cancel` | `Operation::cancel` posts `Request::Cancel(Cause::Consumer)`. An operation that waits ends at its home with `ECANCELED` (`Driver::unfollow`), and its consumer takes the earlier operation of its chain over |
 | `TakeOver`, `CloseDone` | `Direction::close` gives the close the operations of both directions, with a cancel for each. `Chain::settle` takes each result, and `step` reports `Closed::sent` and drops the descriptor |
-| `EndTask` | The drop of the resource drops each `Tail`: `Request::Cancel` and `Request::EndInterest` go to the home of each operation, which releases its resources and its hold of the descriptor at its terminal event |
+| `EndTask` | The drop of the resource drops each `Tail`: `Request::Cancel(Cause::Consumer)` and `Request::EndInterest` go to the home of each operation, which releases its resources and its hold of the descriptor at its terminal event |
 
 ## Properties
 
@@ -339,6 +346,7 @@ starts it. The table above applies, with these transitions for the actions of a 
 | `NoStaleEffect` | A stale identity never changes a reused slot | Invariant |
 | `ReportOnce` | Each abandoned send that fails or transfers only part of its bytes, and each send that close cancels, has its progress reported exactly once | Invariant |
 | `ExactCount` | After an IOCP abort, no report of send progress gives a count | Invariant |
+| `NoExplicitAbort` | On IOCP, only a close aborts the connection: while the stream is open, no abort occurs | Invariant |
 | `NoFalseEnd` | A receive never gives the end of the stream in place of the error of a failed stream: the first result with no bytes that the caller gets, other than a cancel, is the error | Invariant |
 | `CloseReturns` | Close returns | `[]<>`, equal to `closing ~> closed` |
 | `ShutdownJoins` | Shutdown joins every worker | `[]<>`, equal to `down ~> Done` |
@@ -429,6 +437,8 @@ bounds of reduction 11.
 | `NoDrainLimit_bad` | Option C as first proposed: no drain limit | `DetachedReleased` |
 | `NoGraceReset_bad` | Grace expiry does not reset detached debt | `ShutdownJoins` |
 | `AbortCount_bad` | After an IOCP abort, the driver takes the abort as an ordinary cancel and owes the count of the send | `ExactCount` |
+| `ExplicitAbort_bad` | The design before 2026-11-19: an explicit cancel of a running send cancels it in the kernel on IOCP | `NoExplicitAbort` |
+| `CancelMarks_bad` | On IOCP, an explicit cancel of a running send marks it cancelled with no request, and the peer refuses to read | `CloseReturns` |
 | `DropRxError_bad` | The design before 2026-11-14: the abandoned rule keeps no error, so the next receive submits and reads the end of the stream | `NoFalseEnd` |
 
 The counterexamples, as actions and observations:
@@ -451,6 +461,12 @@ The counterexamples, as actions and observations:
 - `AbortCount_bad` (`ExactCount`): `BeginTx` on IOCP (pending); `EndTask` (close cancels the
   dropped send); `Process("tx", 1)`; `Complete("tx")` (the abort, no future). The variant owes
   the count (`wd = "owe"`) of a send whose progress is unknown.
+- `ExplicitAbort_bad` (`NoExplicitAbort`): `BeginRx`; `BeginTx` on IOCP (pending);
+  `Cancel("tx")`; `Process("tx", 1)`; `Complete("tx")` (the abort). The stream is still open.
+- `CancelMarks_bad` (`CloseReturns`): `BeginTx` on IOCP (pending); `Cancel("tx")` (the mark,
+  no request); `Shutdown`; `EndTask` (the close asks no cancel of the marked send);
+  `CloseDone("l")`; `Exit(w2)`; then stuttering. The peer does not read, so the stream stays
+  "closing".
 - `DropRxError_bad` (`NoFalseEnd`): `BeginRx`; `Complete("rx")` (the error of a reset);
   `Drop("rx")` (the abandoned rule, and the variant keeps no error); `BeginRx`;
   `Complete("rx")` (the end of the stream); `Claim("rx")`. The caller gets the end of the
@@ -483,7 +499,7 @@ Each witness profile must reach its target.
 | `CloseReport_reach` | io_uring | Close returns and reports an abandoned send's progress | Close with an abandoned send |
 | `CancelledData_reach` | io_uring | An explicit cancellation returns received bytes in the original buffer | Explicit cancellation |
 | `KeptError_reach` | io_uring | The next receive returns the error that an abandoned receive kept | Abandoned receive with an error |
-| `IocpAbort_reach` | IOCP | A cancel of a running send aborts the connection | The IOCP abort |
+| `IocpAbort_reach` | IOCP | The cancel of a close aborts the connection of a running send | The IOCP abort |
 | `CloseLive_reach` | io_uring | The stream closes with a live receive and a live send | Close with live operations |
 | `ShutdownCross_reach` | io_uring | After shutdown, a close request waits at one home while the other home holds a live operation | Shutdown with live operations across workers |
 | `DetachedClose_reach` | io_uring | Close returns with a zero-copy notice pending | Detached debt |
@@ -621,6 +637,21 @@ resets of 2026-11-07, and a reset purges every pending notice of the connection.
   The IOCP profiles must still run again, because the module text changed; each one should give
   the state count of the record of 2026-11-07.
 
+## Decision of 2026-11-19 (R524)
+
+**An explicit cancel of a running send on IOCP waits for its packet (the user, 2026-11-19).**
+`CancelIoEx` of a send that runs in the kernel aborts the connection. So the cancel of a consumer
+for such a send has no step in the model: the home takes the request and changes nothing. The send
+ends at its packet with its exact count. The cancel of a close still aborts it. `NoExplicitAbort`
+states the rule, and `ExplicitAbort_bad` violates it.
+
+- The cancel leaves no mark. A mark stops the cancel of the close, which then waits for a peer
+  that does not read (`CancelMarks_bad`). The code keeps the cause of each cancel request
+  (`Cause::Consumer` or `Cause::Close`), and only a close sends such a send to `CancelIoEx`.
+- Rejected: the abort of 2026-11-17 for an explicit cancel. A consumer that frames many streams on
+  one connection, such as HTTP/2, would lose the connection when it cancels one send.
+- io_uring: no step changes. `Cancel` changes only for the send slot when `Backend = "iocp"`.
+
 ## The send queue (R419)
 
 `SendQueue.tla` refines the send direction (`tx`) of `OperationOwnership.tla`, which counts no
@@ -676,81 +707,57 @@ result: `SendQueue.cfg` explored 152 distinct states to depth 12, and `SendQueue
 
 ## Evidence record
 
-All 59 profiles pass for
-`sha256:8ddd06c769d39dd85170f94a7eadd8492fb6649125bd4c4d9ee98dc620d9a1d1` (60 files), at
-commit `7e3c6de`. The rebase onto main left each model file the same, so the digest is that of
-the merged files. SANY parsed the module before TLC. The checks use Temurin JRE 21.0.13+9,
-tla2tools 1.8.0+bc1b506bdcad (TLC2 Version 2026.11.15.002146, rev bc1b506), and
-`cargo xtask model operation-ownership/<profile>`, one command for each profile, each with a
-cap of 3600 seconds.
+All 61 profiles pass (R524, 2026-12-14). The 12 positive searches checked
+`sha256:eb008e8e732f686e5919eeda00e8717779be312f7b4a827f7016a121e29ed0d1` (73 files), the model
+of the scratch commit `dea1668` of the R524 tree. After them, only this file and
+`ExplicitAbort_bad.cfg` changed: that profile moved to the declared bounds, and it ran again. The
+checks use Temurin JRE 21.0.13+9, tla2tools 1.8.0+3ebc60cede06, and `models/remote.sh`, which runs
+`cargo xtask model` with a cap of 3600 seconds for each profile.
 
-Two quiet ephemeral EC2 hosts, each with 16 vCPUs and Ubuntu 26.04 on kernel 7.0.0-1016-aws,
-ran the profiles at the same time: a c8g.4xlarge (aarch64, 32 GiB, run `20261117T030545Z-51205`)
-and a c8i.4xlarge (x86_64, 32 GiB, run `20261117T030619Z-55084`). Each host first ran smaller
-searches of each backend. The time of each such probe, divided by its recorded time, scaled the
-recorded time of each large profile, and a large profile ran only with an estimate of at most
-3300 seconds. Every estimate was below that limit, and every profile finished within the
-one-hour limit.
+Two quiet ephemeral EC2 hosts, each with 16 vCPUs, 32 GiB, and Ubuntu 26.04 on kernel
+7.0.0-1021-aws, ran the profiles at the same time: a c8i.4xlarge (x86_64, run
+`20261214T051026Z-63225`) and a c8g.4xlarge (aarch64, run `20261214T051027Z-63243`). After the
+runs, `dev-machine status` showed no instance or volume for each target.
 
 The 12 positive searches finish with no violation, an empty queue, and exit 0:
 
-| Profile | Distinct states | Recorded on 2026-11-11 | Change | Depth | Time | Host |
+| Profile | Distinct states | Recorded on 2026-11-17 | Change | Depth | Time | Host |
 | --- | --- | --- | --- | --- | --- | --- |
-| `OperationOwnership.Iocp.cfg` | 815,370 | 648,946 | +25.6 % | 22 | 55 s | x86_64 |
-| `OperationOwnership.IocpBytes4.cfg` | 1,075,142 | 873,266 | +23.1 % | 22 | 1 min 17 s | x86_64 |
-| `OperationOwnership.IocpConns2.cfg` | 1,083,608 | 861,278 | +25.8 % | 24 | 1 min 17 s | x86_64 |
-| `OperationOwnership.IocpOps3.cfg` | 12,097,132 | 9,357,002 | +29.3 % | 29 | 19 min 27 s | aarch64 |
-| `OperationOwnership.IocpWide.cfg` | 10,159,624 | 7,752,242 | +31.1 % | 30 | 14 min 28 s | x86_64 |
-| `OperationOwnership.IocpWorkers3.cfg` | 1,392,448 | 1,100,658 | +26.5 % | 23 | 2 min 05 s | aarch64 |
-| `OperationOwnership.Uring.cfg` | 1,075,462 | 970,534 | +10.8 % | 23 | 1 min 32 s | aarch64 |
-| `OperationOwnership.UringBytes4.cfg` | 1,391,202 | 1,282,956 | +8.4 % | 23 | 1 min 56 s | aarch64 |
-| `OperationOwnership.UringConns2.cfg` | 2,052,838 | 1,852,358 | +10.8 % | 25 | 2 min 17 s | x86_64 |
-| `OperationOwnership.UringOps3.cfg` | 22,667,262 | 19,962,870 | +13.5 % | 30 | 31 min 53 s | x86_64 |
-| `OperationOwnership.UringWide.cfg` | 25,858,420 | 22,058,438 | +17.2 % | 31 | 42 min 44 s | aarch64 |
-| `OperationOwnership.UringWorkers3.cfg` | 2,429,840 | 2,198,912 | +10.5 % | 24 | 3 min 29 s | aarch64 |
+| `OperationOwnership.Iocp.cfg` | 454,662 | 815,370 | -44.2 % | 21 | 32 s | x86_64 |
+| `OperationOwnership.IocpBytes4.cfg` | 610,330 | 1,075,142 | -43.2 % | 21 | 43 s | x86_64 |
+| `OperationOwnership.IocpConns2.cfg` | 605,488 | 1,083,608 | -44.1 % | 23 | 44 s | x86_64 |
+| `OperationOwnership.IocpOps3.cfg` | 5,346,830 | 12,097,132 | -55.8 % | 28 | 7 min 56 s | aarch64 |
+| `OperationOwnership.IocpWide.cfg` | 3,246,160 | 10,159,624 | -68.0 % | 26 | 4 min 08 s | x86_64 |
+| `OperationOwnership.IocpWorkers3.cfg` | 839,634 | 1,392,448 | -39.7 % | 22 | 1 min 11 s | aarch64 |
+| `OperationOwnership.Uring.cfg` | 1,075,462 | 1,075,462 | 0 | 23 | 1 min 32 s | aarch64 |
+| `OperationOwnership.UringBytes4.cfg` | 1,391,202 | 1,391,202 | 0 | 23 | 1 min 53 s | aarch64 |
+| `OperationOwnership.UringConns2.cfg` | 2,052,838 | 2,052,838 | 0 | 25 | 2 min 45 s | aarch64 |
+| `OperationOwnership.UringOps3.cfg` | 22,667,262 | 22,667,262 | 0 | 30 | 35 min 28 s | aarch64 |
+| `OperationOwnership.UringWide.cfg` | 25,858,420 | 25,858,420 | 0 | 31 | 40 min 45 s | x86_64 |
+| `OperationOwnership.UringWorkers3.cfg` | 2,429,840 | 2,429,840 | 0 | 24 | 3 min 21 s | aarch64 |
 
-The io_uring counts differ from the record only through the receive results. The abort needs
-`Backend = "iocp"`, so on io_uring `ab` stays false, `wd` never becomes `lost`, and each send
-step is the step of the record. The receive results changed in three ways. A result with no bytes
-and no cancel is now the error of a failed stream, and it ends the stream, so later bytes no
-longer follow it. Each later result is the end of the stream, a state that the record did not
-have. An abandoned error stays in the stream (`re`) until the next receive or close, and the
-state records the kind of the result (`ro`) and the first result with no bytes that the caller
-got (`ce`). The net change is +8 % to +17 %, and it grows with the receive submissions. The IOCP
-counts also have the abort, and its later sends and receives, so they grow more.
+The io_uring counts equal the record, because `Cancel` changes only for the send slot on IOCP. The
+IOCP counts fall: an explicit cancel of a running send has no step, so the states of its abort, and
+of the sends and receives after that abort on an open stream, are gone.
 
-All 18 known-bad variants violate their named property, and all 29 witnesses reach their named
-target, on the x86_64 host, in 34.95 seconds of checker time. The four new profiles:
+All 20 known-bad variants violate their named property, and all 29 witnesses reach their named
+target, on this Mac (macOS 27.2, arm64) for the same digest. `ExplicitAbort_bad` then ran again at
+the declared bounds. The two new profiles:
 
 | Profile | Required result | Seconds |
 | --- | --- | --- |
-| `AbortCount_bad` | `ExactCount` violated | 0.68 |
-| `DropRxError_bad` | `NoFalseEnd` violated | 0.90 |
-| `IocpAbort_reach` | `UnreachedIocpAbort` violated: the target is reached | 0.76 |
-| `KeptError_reach` | `UnreachedKeptError` violated: the target is reached | 0.64 |
+| `ExplicitAbort_bad` | `NoExplicitAbort` violated | 0.79 |
+| `CancelMarks_bad` | `CloseReturns` violated | 4.17 |
 
-The traces of the two new variants are the ones in [Known-bad variants](#known-bad-variants).
+Their traces are the ones in [Known-bad variants](#known-bad-variants).
 
-The tests that check the premise of reduction 13 ran on the x86_64 host before the profiles, 6
-of 6, at `7e3c6de`. The rebase onto main and the change to `assert_matches!` made that result
-invalid, so the six tests ran again at the rebased commit on an ephemeral c8i.4xlarge with
-Ubuntu 26.04 (run `20261117T041755Z-57337`, clean tree):
-`cargo xtask test -E 'test(waiting_send_unsent)'`, 6 tests run, 6 passed, on the kernel, the
-injection, and epoll.
-
-The two collected archives keep the logs, traces, manifests, and source copies of each profile,
-and the job and the coordinator of each host. They are in
-`~/.local/state/model-evidence/rsasync/R000/20261117-iocp-abort/` of the evidence Mac:
-`arm64-20261117T030545Z-51205.tar.gz` (SHA-256
-`be33ce047052f9e4085a6a33970ce65035b68e31e7db8264cea5330b100fb3c9`) and
-`x64-20261117T030619Z-55084.tar.gz` (SHA-256
-`7f47002ae94e841ea5e92b9db9bc4af7c47eeb06977dd364f7a6a7a7a3201f69`). The archives exclude
-TLC state caches. Collection and teardown exit 0 for each host, and `dev-machine status` shows
-no instance or volume for each target.
-
-The earlier record, of 2026-11-11, checked
+The record of 2026-11-17 checked
+`sha256:8ddd06c769d39dd85170f94a7eadd8492fb6649125bd4c4d9ee98dc620d9a1d1` (60 files) at commit
+`7e3c6de` with TLC rev bc1b506, on a c8g.4xlarge (run `20261117T030545Z-51205`) and a c8i.4xlarge
+(run `20261117T030619Z-55084`). Its archives are in
+`~/.local/state/model-evidence/rsasync/R000/20261117-iocp-abort/` of the evidence Mac, and its
+counts are the "Recorded" column above. The record of 2026-11-11 checked
 `sha256:9519fd9c04854f42cb016adb867e3671e135a2ab8bb6333b3073855b31ca6beb` (56 files) with TLC
-rev d8fb231. It is a historical baseline: its counts are the "Recorded" column above. Durations
-from different hosts are not a speed comparison.
+rev d8fb231. Durations from different hosts are not a speed comparison.
 
 [FP Design Models]: ../../docs/specs/family-policy.md#design-models

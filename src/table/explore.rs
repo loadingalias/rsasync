@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use super::{Event, Request, Shape, Table, Taken};
+use super::{Cause, Event, Request, Shape, Table, Taken};
 
 /// The risk: a request that another thread posts is lost, or it changes the operation that reused
 /// its slot. Two posters race the home, which takes requests, ends the first operation, and
@@ -13,7 +13,7 @@ fn a_posted_request_reaches_its_operation_and_never_the_next_one_of_its_slot() {
         let mut table = Table::new(1).unwrap();
         let first = table.begin(1_u8, Shape::Single).expect("one free slot");
         let requests = table.requests();
-        let early = loom::thread::spawn(move || requests.post(first, Request::Cancel));
+        let early = loom::thread::spawn(move || requests.post(first, Request::Cancel(Cause::Consumer)));
 
         let mut taken_early = Vec::new();
         table.take_requests(|taken| taken_early.push(taken));
@@ -22,7 +22,7 @@ fn a_posted_request_reaches_its_operation_and_never_the_next_one_of_its_slot() {
         assert!(table.claim(first).is_some());
         let second = table.begin(2_u8, Shape::Single).expect("the slot is free again");
         let requests = table.requests();
-        let late = loom::thread::spawn(move || requests.post(second, Request::Cancel));
+        let late = loom::thread::spawn(move || requests.post(second, Request::Cancel(Cause::Consumer)));
 
         early.join().expect("the first poster ends");
         late.join().expect("the second poster ends");
@@ -30,9 +30,13 @@ fn a_posted_request_reaches_its_operation_and_never_the_next_one_of_its_slot() {
         table.take_requests(|taken| taken_late.push(taken));
 
         // The first cancel applies only while the first operation runs, and at most once.
-        assert!(taken_early.iter().all(|taken| *taken == Taken::Cancel(first)));
+        assert!(
+            taken_early
+                .iter()
+                .all(|taken| *taken == Taken::Cancel(first, Cause::Consumer))
+        );
         assert!(taken_early.len() <= 1);
         // The second cancel is never lost, and nothing else reaches the second operation.
-        assert_eq!(taken_late, [Taken::Cancel(second)]);
+        assert_eq!(taken_late, [Taken::Cancel(second, Cause::Consumer)]);
     });
 }

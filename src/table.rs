@@ -55,6 +55,7 @@ const NIL: u32 = u32::MAX;
 /// The request bits of a request entry. The upper 32 bits hold the generation of the target.
 const CANCEL: u64 = 1 << 0;
 const END_INTEREST: u64 = 1 << 1;
+const CLOSE: u64 = 1 << 2;
 /// The entry is in the list of the home.
 const QUEUED: u64 = 1 << 31;
 
@@ -167,11 +168,23 @@ pub(crate) struct Ended<T> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Full<T>(pub(crate) T);
 
+/// What asks the home to cancel an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// The consumer, which stays and takes the result with its exact progress. On IOCP the backend
+    /// does not cancel a send of a stream socket that runs in the kernel, because `CancelIoEx`
+    /// aborts the connection: the send ends at its packet with its exact count.
+    Consumer,
+    /// The close or the drop of the resource, which stops the operation at once. On IOCP this
+    /// aborts the connection of a send of a stream socket that runs in the kernel.
+    Close,
+}
+
 /// A request that another thread posts to the home of an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Request {
-    /// Ask the backend to cancel the operation. Its consumer stays.
-    Cancel,
+    /// Ask the backend to cancel the operation, for `Cause`. Its consumer stays.
+    Cancel(Cause),
     /// The consumer ends its interest. The operation and its resources stay until the terminal
     /// event.
     EndInterest,
@@ -180,8 +193,8 @@ pub(crate) enum Request {
 /// What [`Table::take_requests`] gives to the driver.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Taken<T> {
-    /// Submit a cancel of the operation, with [`OpId::cancel_user_data`].
-    Cancel(OpId),
+    /// Submit a cancel of the operation for `Cause`, with [`OpId::cancel_user_data`].
+    Cancel(OpId, Cause),
     /// The consumer ended its interest after the operation ended.
     Abandoned(OpId, Ended<T>),
 }
@@ -360,7 +373,7 @@ impl<T> Table<T> {
                     on(Taken::Abandoned(id, ended));
                 }
             }
-            Request::Cancel => {
+            Request::Cancel(cause) => {
                 if matches!(
                     self.live(id),
                     Some(Slot {
@@ -368,7 +381,7 @@ impl<T> Table<T> {
                         ..
                     })
                 ) {
-                    on(Taken::Cancel(id));
+                    on(Taken::Cancel(id, cause));
                 }
             }
         });
@@ -490,8 +503,8 @@ impl Requests {
     }
 
     /// Takes each entry that holds requests, at the home, and gives `on` the identity that it
-    /// names with each of its requests: an end of interest first, then a cancel. The home checks
-    /// that the identity is still live.
+    /// names with each of its requests: an end of interest first, then the cancel of the consumer,
+    /// then the cancel of a close. The home checks that the identity is still live.
     pub(crate) fn take(&self, mut on: impl FnMut(OpId, Request)) {
         // Acquire: each poster wrote the `next` of its entry before its release of the head.
         let mut index = self.0.head.swap(NIL, Ordering::Acquire);
@@ -506,7 +519,10 @@ impl Requests {
                 on(id, Request::EndInterest);
             }
             if word & CANCEL != 0 {
-                on(id, Request::Cancel);
+                on(id, Request::Cancel(Cause::Consumer));
+            }
+            if word & CLOSE != 0 {
+                on(id, Request::Cancel(Cause::Close));
             }
             index = next;
         }
@@ -524,7 +540,8 @@ impl Requests {
             return;
         };
         let bit = match request {
-            Request::Cancel => CANCEL,
+            Request::Cancel(Cause::Consumer) => CANCEL,
+            Request::Cancel(Cause::Close) => CLOSE,
             Request::EndInterest => END_INTEREST,
         };
         let own = u64::from(id.generation) << 32 | QUEUED;

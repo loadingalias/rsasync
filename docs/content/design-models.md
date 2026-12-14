@@ -97,16 +97,16 @@ input options for explicit settings.
 
 ## Large profiles
 
-The operation-ownership gate has 59 profiles. Its 47 fault and witness checks take about 35
-seconds of checker time on a quiet EC2 c8i.4xlarge. The complete searches take longer. The
-largest profiles have these results on quiet EC2 hosts with 16 vCPUs and 32 GiB (2026-11-17):
+The operation-ownership gate has 61 profiles. Its 49 fault and witness checks take seconds each.
+The complete searches take longer. The largest profiles have these results on quiet EC2 hosts with
+16 vCPUs and 32 GiB (2026-12-14):
 
 | Profile | Distinct states | Time | Host |
 | --- | --- | --- | --- |
-| `OperationOwnership.UringWide.cfg` | 25,858,420 | 42.7 minutes | c8g.4xlarge |
-| `OperationOwnership.UringOps3.cfg` | 22,667,262 | 31.9 minutes | c8i.4xlarge |
-| `OperationOwnership.IocpOps3.cfg` | 12,097,132 | 19.5 minutes | c8g.4xlarge |
-| `OperationOwnership.IocpWide.cfg` | 10,159,624 | 14.5 minutes | c8i.4xlarge |
+| `OperationOwnership.UringWide.cfg` | 25,858,420 | 40.8 minutes | c8i.4xlarge |
+| `OperationOwnership.UringOps3.cfg` | 22,667,262 | 35.5 minutes | c8g.4xlarge |
+| `OperationOwnership.IocpOps3.cfg` | 5,346,830 | 7.9 minutes | c8g.4xlarge |
+| `OperationOwnership.IocpWide.cfg` | 3,246,160 | 4.1 minutes | c8i.4xlarge |
 
 The [model evidence record](../../models/operation-ownership/README.md#evidence-record)
 gives every positive profile, its host, and its retained evidence.

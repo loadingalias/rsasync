@@ -4,7 +4,7 @@ use core::task::{Context, Poll};
 
 use crate::completion::{Entry, Gone};
 use crate::sync::Arc;
-use crate::table::{OpId, Request};
+use crate::table::{Cause, OpId, Request};
 
 #[cfg(feature = "local")]
 use super::Consumer;
@@ -58,11 +58,11 @@ impl Completion {
         }
     }
 
-    /// Asks the home to cancel the operation. The consumer keeps its interest, and later takes
-    /// the result.
-    pub(super) fn cancel(&self) {
+    /// Asks the home to cancel the operation, for `cause`. The consumer keeps its interest, and
+    /// later takes the result.
+    pub(super) fn cancel(&self, cause: Cause) {
         if !self.done {
-            self.shared.requests.post(self.id, Request::Cancel);
+            self.shared.requests.post(self.id, Request::Cancel(cause));
             self.shared.wake();
         }
     }
@@ -174,7 +174,7 @@ impl Drop for Completion {
         }
         self.shared.requests.post(self.id, Request::EndInterest);
         if self.cancel_on_drop {
-            self.shared.requests.post(self.id, Request::Cancel);
+            self.shared.requests.post(self.id, Request::Cancel(Cause::Consumer));
             self.shared.wake();
         }
     }

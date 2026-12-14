@@ -259,7 +259,7 @@ No byte and no connection is lost. These rules apply:
 | Operation | Its future drops or is forgotten | `Operation::cancel` |
 | --- | --- | --- |
 | Receive | The driver asks the kernel to cancel. The bytes that the receive got before the cancel took effect stay with the stream, in the receive's own buffer. The next receive gives them before it submits: `recv` copies as many as fit its buffer, and the stream keeps the rest; `recv_selected` gives that buffer. An error of the receive also stays, and the next receive gives it. Close releases the bytes that no receive took. A dropped `recv_selected` asks for no cancel when the stream has a [multishot receive](driver-only.md#one-multishot-receive-for-each-stream) (`Shot::Multi`, the default on io_uring) or is a [movable stream](#use-tcp-from-a-movable-task): the next `recv_selected` takes its bytes with no submission. So a protocol can drop a selected receive at the end of each call and lose nothing. With `Shot::Single`, the drop asks for a cancel, and the next receive submits again | The future gives the original buffer with the bytes that came before the cancel took effect, with no copy, or `ECANCELED` |
-| Send, send of each byte, vectored send, and half-close | The operation is not cancelled, and a send of each byte sends each byte. If a send sends all its bytes, it reports nothing. If it fails, sends only part of its bytes, or was cancelled, the write direction fails: see below | The future gives the lease or the regions with the exact count, or `ECANCELED`. The direction stays usable. On Windows, a cancel of a send that runs in the kernel aborts the connection: see [IOCP backend](iocp.md#differences-from-linux) |
+| Send, send of each byte, vectored send, and half-close | The operation is not cancelled, and a send of each byte sends each byte. If a send sends all its bytes, it reports nothing. If it fails, sends only part of its bytes, or was cancelled, the write direction fails: see below | The future gives the lease or the regions with the exact count, or `ECANCELED`. The direction stays usable. On Windows, the kernel ends a send that runs: the cancel waits for that end, also while the peer does not read. To stop such a send at once, close the stream: see [IOCP backend](iocp.md#differences-from-linux) |
 | Accept | The driver asks the kernel to cancel. A connection that the accept took before the cancel took effect stays with the listener, and the next accept gives it, with its peer address, before it submits. Close of the listener closes it | The future gives the connection that the accept took before the cancel took effect, or `ECANCELED` |
 | Connect | The driver asks the kernel to cancel. A connection that completes after the drop is closed at its end, so no descriptor stays open, and the peer reads the end of the stream | The future gives the stream that the connect made before the cancel took effect, or `ECANCELED` |
 | Bind | The driver asks the kernel to cancel, and it closes the listener that the bind made | The future gives the listener that the bind made before the cancel took effect, or `ECANCELED` |
@@ -280,7 +280,7 @@ first byte of the first send whose result no future took. Each later send gives 
 | --- | --- |
 | `Settled` | No count is owed: each dropped send sent all its bytes, or an earlier result gave the count |
 | `Sent(n)` | The dropped sends sent `n` bytes, and the peer can have read them |
-| `Unknown` | The kernel gave no count, so you cannot know which bytes reached the peer. Only on [IOCP](iocp.md), after a cancel of a send that ran aborted the connection |
+| `Unknown` | The kernel gave no count, so you cannot know which bytes reached the peer. Only on [IOCP](iocp.md), when the connection aborted while a send ran, for example at a close |
 
 A next send that succeeds shows that each earlier dropped send sent all its bytes.
 
@@ -400,7 +400,9 @@ that completion wakes the future. The rules of a send stay the same:
   starts after it ends. If the dropped send sent only part of its bytes, the write direction fails,
   as [A failed write direction](#a-failed-write-direction) tells.
 - `cancel()` asks the kernel to cancel the send. The future then gives the exact count of the
-  bytes that went, or the error `ECANCELED`, and the stream can send again.
+  bytes that went, or the error `ECANCELED`, and the stream can send again. On IOCP the kernel
+  ends a send that runs, and the future gives its count then
+  ([IOCP backend](iocp.md#differences-from-linux)).
 - On epoll, after a failed write direction, or while a dropped send still runs, the `Transmit` is
   an operation of `Driver::send`.
 

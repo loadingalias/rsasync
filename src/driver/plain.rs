@@ -64,7 +64,7 @@ use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use crate::capacity::Permit;
 use crate::completion::Gone;
 use crate::sync::Arc;
-use crate::table::OpId;
+use crate::table::{Cause, OpId};
 use crate::uring::Sqe;
 use crate::wait::Waiter;
 
@@ -535,6 +535,12 @@ impl Plain {
         self.fd.medium == Medium::Pipe
     }
 
+    /// Whether the operation is on a stream socket.
+    #[cfg(target_os = "windows")]
+    pub(super) fn stream(&self) -> bool {
+        self.fd.medium == Medium::Stream
+    }
+
     /// What an operation of the movable file `fd` keeps: the file counts the operation until its
     /// terminal event ([`file_ended`]).
     pub(super) fn file(fd: &PlainFd) -> Self {
@@ -603,7 +609,7 @@ impl Drop for Tail {
     /// [`runs_alone`].
     fn drop(&mut self) {
         if !runs_alone(self.kind) {
-            self.completion.cancel();
+            self.completion.cancel(Cause::Close);
         }
     }
 }
@@ -660,7 +666,7 @@ impl Chain {
                     self.flow.inherit(&mut earlier.flow, kind);
                     *place = earlier.before[0].take();
                     if cancel && let Some(tail) = place {
-                        tail.completion.cancel();
+                        tail.completion.cancel(Cause::Close);
                     }
                 }
                 self.flow.abandon(kind, result, held);
@@ -753,7 +759,7 @@ impl Queue {
         let mut state = self.lock();
         state.closing = true;
         if let Some((home, id)) = &state.drain {
-            home.requests.post(*id, super::Request::Cancel);
+            home.requests.post(*id, super::Request::Cancel(Cause::Close));
             home.wake();
         }
     }
@@ -961,7 +967,7 @@ impl Single {
 
     /// Asks the home of the operation to cancel it.
     pub(crate) fn cancel(&self) {
-        self.0.cancel();
+        self.0.cancel(Cause::Consumer);
     }
 
     /// Polls the operation: makes its output with `output` from its result and its resources.
@@ -1174,7 +1180,7 @@ impl Direction {
                 if let Some(earlier) = &chain.before[0]
                     && !earlier.kind.writes()
                 {
-                    earlier.completion.cancel();
+                    earlier.completion.cancel(Cause::Consumer);
                 }
                 chain
             });
@@ -1229,7 +1235,7 @@ impl Direction {
             if let Some(chain) = &mut chain {
                 chain.before = [read.tail.take(), write.tail.take()];
                 for tail in chain.before.iter().flatten() {
-                    tail.completion.cancel();
+                    tail.completion.cancel(Cause::Close);
                 }
                 // The close cancels the drain of the send queue and waits for its end.
                 if let Some(QueueHandle(queue)) = &queue {
@@ -1314,7 +1320,7 @@ impl Direction {
     /// operation, and a consumer later takes its result.
     pub(crate) fn cancel(&self) {
         if let Some(tail) = &self.tail {
-            tail.completion.cancel();
+            tail.completion.cancel(Cause::Consumer);
         }
     }
 
@@ -1330,7 +1336,7 @@ impl Direction {
             if tail.kind == Kind::Selected && !cancelled {
                 tail.kept = true;
             } else {
-                tail.completion.cancel();
+                tail.completion.cancel(Cause::Consumer);
             }
         }
     }
