@@ -2628,10 +2628,10 @@ impl Driver {
     /// Each backend sets one kernel timer in nanoseconds on the clock of the deadline, so a wait with
     /// no work ends at its deadline, never before it: an absolute timeout of io_uring on its
     /// registered clock ([`Feature::AbsoluteTimer`]), a `timerfd` on epoll, an absolute timer of
-    /// kqueue, and a high-resolution waitable timer on IOCP. On IOCP, and on a ring with no absolute
-    /// timeout (before Linux 6.12), the kernel counts the time that is left on a clock that pauses
-    /// in a suspend. There, with a clock of [`Suspend::Advances`](crate::time::Suspend::Advances),
-    /// a suspend during the wait ends the wait late.
+    /// kqueue, and a high-resolution waitable timer on IOCP. On a ring with no absolute timeout,
+    /// before Linux 6.12, the kernel counts the time that is left on a clock that pauses in a
+    /// suspend. There, with a clock of [`Suspend::Advances`](crate::time::Suspend::Advances), a
+    /// suspend during the wait ends the wait late.
     ///
     /// ```no_run
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {

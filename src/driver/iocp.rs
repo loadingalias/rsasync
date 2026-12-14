@@ -439,11 +439,10 @@ impl Wait {
     }
 }
 
-/// The timer of a timed wait: a high-resolution waitable timer, and a wait that queues a packet
-/// with the key [`TIMER`] on the port at its end. The port waits with no limit, so the wait ends
-/// at the resolution of the timer, not at the tick of the system (15.6 ms by default). A relative
-/// timer counts no time in a low-power state (Windows 8 and later), as the clock of
-/// [`Suspend::Pauses`](crate::time::Suspend::Pauses) does.
+/// A timer of a timed wait: a high-resolution waitable timer, and a wait that queues a packet with
+/// the key [`TIMER`] and the index of the timer on the port at its end. The port waits with no
+/// limit, so the wait ends at the resolution of the timer, not at the tick of the system (15.6 ms
+/// by default).
 #[derive(Debug)]
 struct Timer {
     timer: OwnedHandle,
@@ -453,16 +452,18 @@ struct Timer {
 }
 
 impl Timer {
-    /// Sets the timer to end after `left`, rounded up to 100 ns, and makes it queue its packet on
-    /// `port`. A timer that the port has no packet of yet keeps its association.
+    /// Sets the timer `index` of `timers` to `due`, in units of 100 ns: a negative value is a time
+    /// from now, and a positive one a system time. Makes it queue its packet on `port`. A timer
+    /// that the port has no packet of yet keeps its association.
     ///
     /// # Errors
     ///
     /// The error of the creation of the timer or its wait, of `SetWaitableTimer`, or of the
     /// association.
     #[expect(unsafe_code, reason = "the calls take open handles and memory of this frame")]
-    fn arm(timer: &mut Option<Self>, port: sys::Handle, left: core::time::Duration) -> io::Result<()> {
-        let timer = match timer {
+    fn arm(timers: &mut [Option<Self>; 2], index: usize, port: sys::Handle, due: i64) -> io::Result<()> {
+        let slot = &mut timers[index];
+        let timer = match slot {
             Some(timer) => timer,
             None => {
                 // SAFETY: the call names no memory, and gives a new handle or null.
@@ -477,7 +478,7 @@ impl Timer {
                 if handle.is_null() {
                     return Err(io::Error::last_os_error());
                 }
-                timer.insert(Self {
+                slot.insert(Self {
                     // SAFETY: the call gave a new handle.
                     timer: unsafe { OwnedHandle::from_raw_handle(handle) },
                     wait: Wait::new()?,
@@ -485,8 +486,6 @@ impl Timer {
                 })
             }
         };
-        // A negative due time is relative, in units of 100 ns.
-        let due = i64::try_from(left.as_nanos().div_ceil(100)).map_or(i64::MIN, i64::wrapping_neg);
         // SAFETY: the timer is open, and `due` is valid for reads during the call.
         if unsafe {
             sys::SetWaitableTimer(
@@ -502,13 +501,26 @@ impl Timer {
             return Err(io::Error::last_os_error());
         }
         if !timer.watched {
-            timer
-                .wait
-                .watch(timer.timer.as_raw_handle(), port, TIMER, ptr::null_mut())?;
+            timer.wait.watch(
+                timer.timer.as_raw_handle(),
+                port,
+                TIMER,
+                ptr::without_provenance_mut(index),
+            )?;
             timer.watched = true;
         }
         Ok(())
     }
+}
+
+/// The system time, in units of 100 ns since 1601: the clock of a positive due time of a waitable
+/// timer.
+#[expect(unsafe_code, reason = "the call writes only the time")]
+fn system_time() -> i64 {
+    let mut time = 0_u64;
+    // SAFETY: the call writes one `FILETIME`, which has the layout of a `u64` here.
+    unsafe { sys::GetSystemTimePreciseAsFileTime(&raw mut time) };
+    i64::try_from(time).unwrap_or(i64::MAX)
 }
 
 /// The result of an NT call that returned `status`: a negative status is a warning or an error.
@@ -651,8 +663,9 @@ pub(crate) struct Port {
     overlapped: Box<[UnsafeCell<Overlapped>]>,
     /// The event and the wait of each slot that a call on a socket of another port used.
     waits: Box<[Option<Wait>]>,
-    /// The timer of a timed wait, from the first one.
-    timer: Option<Timer>,
+    /// The timers of a timed wait, from the first one: the time that is left, and for a clock of
+    /// [`Suspend::Advances`](crate::time::Suspend::Advances) the system time of the deadline.
+    timers: [Option<Timer>; 2],
     /// The slots of the calls on a socket of another port whose event the port could not wait for
     /// with a packet. Each turn looks at the event of each one ([`Port::look`]). Each slot is in it
     /// at most once, so it never grows past its room.
@@ -720,7 +733,7 @@ impl Port {
             entries,
             overlapped: items(completions, |_| UnsafeCell::new(idle())).map_err(out_of_memory)?,
             waits: items(completions, |_| None).map_err(out_of_memory)?,
-            timer: None,
+            timers: [None, None],
             unarmed: room(completions as usize).map_err(out_of_memory)?,
             #[cfg(feature = "movable")]
             fail_association: false,
@@ -857,7 +870,17 @@ impl Port {
                 if left.is_zero() {
                     break;
                 }
-                Timer::arm(&mut self.timer, self.shared.handle(), left)?;
+                let (port, ticks) = (
+                    self.shared.handle(),
+                    i64::try_from(left.as_nanos().div_ceil(100)).unwrap_or(i64::MAX),
+                );
+                Timer::arm(&mut self.timers, 0, port, -ticks)?;
+                // A relative timer counts no time in a low-power state (Windows 8 and later). The
+                // system time does, so this timer ends the wait at a resume after the deadline. A
+                // change of the civil time can end it early, never late: the wait sets both again.
+                if until.instant.domain().suspend() == crate::time::Suspend::Advances {
+                    Timer::arm(&mut self.timers, 1, port, system_time().saturating_add(ticks))?;
+                }
             }
             // A call with no packet ends at a look, so the wait ends often while one runs.
             let timeout = if self.unarmed.is_empty() {
@@ -1213,7 +1236,7 @@ impl Port {
                 continue;
             }
             if key == TIMER {
-                if let Some(timer) = &mut self.timer {
+                if let Some(Some(timer)) = self.timers.get_mut(overlapped.addr()) {
                     timer.watched = false;
                 }
                 continue;

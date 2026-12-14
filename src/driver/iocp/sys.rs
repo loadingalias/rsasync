@@ -713,6 +713,8 @@ unsafe extern "system" {
     /// `HANDLE CreateEventW(LPSECURITY_ATTRIBUTES lpEventAttributes, BOOL bManualReset, BOOL
     /// bInitialState, LPCWSTR lpName)`.
     pub(crate) fn CreateEventW(security: *mut c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
+    /// `void GetSystemTimePreciseAsFileTime(LPFILETIME lpSystemTimeAsFileTime)`.
+    pub(crate) fn GetSystemTimePreciseAsFileTime(time: *mut u64);
     /// `HANDLE CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES lpTimerAttributes, LPCWSTR lpTimerName,
     /// DWORD dwFlags, DWORD dwDesiredAccess)`.
     pub(crate) fn CreateWaitableTimerExW(security: *mut c_void, name: *const u16, flags: u32, access: u32) -> Handle;
