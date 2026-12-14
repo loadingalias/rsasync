@@ -38,6 +38,39 @@ const SYNCHRONIZE: u32 = 0x0010_0000;
 const PROCESS_TERMINATE: u32 = 0x1;
 const TH32CS_SNAPTHREAD: u32 = 4;
 const WAIT_OBJECT_0: u32 = 0;
+/// `CREATE_SUSPENDED` (`winbase.h`), `THREAD_SUSPEND_RESUME`, and
+/// `PROCESS_QUERY_LIMITED_INFORMATION` (`winnt.h`).
+const CREATE_SUSPENDED: u32 = 0x4;
+const THREAD_SUSPEND_RESUME: u32 = 0x2;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+/// `JobObjectExtendedLimitInformation` of `JOBOBJECTINFOCLASS`, and `JOB_OBJECT_LIMIT_JOB_MEMORY`
+/// (`winnt.h`).
+const EXTENDED_LIMITS: u32 = 9;
+const LIMIT_JOB_MEMORY: u32 = 0x200;
+/// The memory limit that a test gives its Job Object: 1 GiB.
+const JOB_MEMORY: usize = 1 << 30;
+
+/// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` (`winnt.h`) of a 64-bit target.
+#[repr(C)]
+#[derive(Default)]
+struct ExtendedLimits {
+    times: [i64; 2],
+    flags: u32,
+    working_set: [usize; 2],
+    active: u32,
+    affinity: usize,
+    classes: [u32; 2],
+    io: [u64; 6],
+    process_memory: usize,
+    job_memory: usize,
+    peaks: [usize; 2],
+}
+
+const _: () = assert!(
+    size_of::<ExtendedLimits>() == 144
+        && core::mem::offset_of!(ExtendedLimits, flags) == 16
+        && core::mem::offset_of!(ExtendedLimits, job_memory) == 120
+);
 
 /// `THREADENTRY32` (`tlhelp32.h`).
 #[repr(C)]
@@ -62,6 +95,17 @@ unsafe extern "system" {
     fn TerminateProcess(process: Handle, code: u32) -> i32;
     fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
     fn AllocConsole() -> i32;
+    fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+    fn SetInformationJobObject(job: Handle, class: u32, information: *const ExtendedLimits, length: u32) -> i32;
+    fn QueryInformationJobObject(
+        job: Handle,
+        class: u32,
+        information: *mut ExtendedLimits,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+    fn OpenThread(access: u32, inherit: i32, thread: u32) -> Handle;
+    fn ResumeThread(thread: Handle) -> u32;
 }
 
 /// Runs the role of this process when it is a child of a test, and then ends the process.
@@ -159,9 +203,14 @@ fn spawn(driver: &mut Driver, command: Command, options: ChildOptions) -> Child 
         .expect("the test host starts the command")
 }
 
-/// The threads of this process.
-#[expect(unsafe_code, reason = "the calls write only the entry that they get")]
+/// The count of the threads of this process.
 fn threads() -> usize {
+    threads_of(std::process::id()).len()
+}
+
+/// The threads of the process `pid`.
+#[expect(unsafe_code, reason = "the calls write only the entry that they get")]
+fn threads_of(pid: u32) -> Vec<u32> {
     // SAFETY: the call names no memory, and gives a new handle.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     assert!(snapshot.addr() != usize::MAX, "the snapshot of the threads");
@@ -171,15 +220,75 @@ fn threads() -> usize {
         size: u32::try_from(size_of::<ThreadEntry>()).expect("a small structure"),
         ..ThreadEntry::default()
     };
-    let mut count = 0;
+    let mut found = Vec::new();
     // SAFETY: the entry has its size, and the calls write only it.
     let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) } != 0;
     while more {
-        count += usize::from(entry.owner == std::process::id());
+        if entry.owner == pid {
+            found.push(entry.thread);
+        }
         // SAFETY: as above.
         more = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) } != 0;
     }
-    count
+    found
+}
+
+/// Starts `command` as a caller with a spawn path of its own does: suspended, then in a new Job
+/// Object with a memory limit, then resumed. Gives the child and the job.
+#[expect(
+    unsafe_code,
+    reason = "the calls take open handles and read only the structure that they get"
+)]
+fn start_in_job(mut command: Command) -> (std::process::Child, OwnedHandle) {
+    let child = command
+        .creation_flags(CREATE_SUSPENDED)
+        .spawn()
+        .expect("the test host starts the child");
+    let job = super::sys::job().expect("the test host makes a job");
+    let limits = ExtendedLimits {
+        flags: LIMIT_JOB_MEMORY,
+        job_memory: JOB_MEMORY,
+        ..ExtendedLimits::default()
+    };
+    let first = threads_of(child.id());
+    assert_eq!(first.len(), 1, "a suspended child has its first thread");
+    // SAFETY: the handles are open, the call reads the 144 bytes of `limits`, and `OpenThread`
+    // gives a new handle, which nothing else owns, or null.
+    unsafe {
+        assert!(SetInformationJobObject(job.as_raw_handle(), EXTENDED_LIMITS, &raw const limits, 144) != 0);
+        let joined = AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle());
+        assert!(
+            joined != 0,
+            "the child joins the job: {}",
+            std::io::Error::last_os_error()
+        );
+        let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, first[0]);
+        assert!(!thread.is_null(), "the first thread opens");
+        let thread = OwnedHandle::from_raw_handle(thread);
+        assert_eq!(ResumeThread(thread.as_raw_handle()), 1, "the child was suspended once");
+    }
+    (child, job)
+}
+
+/// The memory limit of `job`.
+#[expect(unsafe_code, reason = "the call writes only the structure that it gets")]
+fn job_memory(job: &OwnedHandle) -> usize {
+    let mut limits = ExtendedLimits::default();
+    // SAFETY: the handle is open, and the call writes at most the 144 bytes of `limits`.
+    let read = unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            EXTENDED_LIMITS,
+            &raw mut limits,
+            144,
+            core::ptr::null_mut(),
+        )
+    };
+    assert!(
+        read != 0 && limits.flags & LIMIT_JOB_MEMORY != 0,
+        "the job has a memory limit"
+    );
+    limits.job_memory
 }
 
 /// Whether the process `pid` ends within `ms` milliseconds. With `kill`, the test ends it first.
@@ -287,6 +396,105 @@ fn a_tree_kill_ends_a_grandchild_that_the_child_starts_at_once() {
     let status = drive(&mut driver, child.wait()).expect("the driver runs");
     assert_eq!(status.expect("the wait works").code(), Some(1));
     assert!(ends(grandchild, 10_000, false), "the grandchild ends with the tree");
+}
+
+/// A caller starts a child suspended, puts it in its own Job Object with a memory limit, and
+/// resumes it. The adopted process handle reports the exit code once through the wait completion
+/// packet of the port, and the job keeps its limit: the driver changes nothing of it.
+#[test]
+fn an_adopted_process_handle_reports_its_exit_once_and_the_job_of_the_caller_keeps_its_limit() {
+    run_role();
+    let mut driver = Driver::new(Config::new()).expect("the test host makes a driver");
+    assert_eq!(driver.report().route(Call::WaitChild), Route::Port);
+    let mut command = role(
+        &name("an_adopted_process_handle_reports_its_exit_once_and_the_job_of_the_caller_keeps_its_limit"),
+        "exit",
+    );
+    command.stdin(Stdio::piped());
+    let (mut started, job) = start_in_job(command);
+    let (pid, stdin) = (started.id(), started.stdin.take());
+    let kept = job.try_clone().expect("the test keeps a handle of its job");
+    let mut child = driver
+        .adopt_process(OwnedHandle::from(started), Some(job), End::Keep)
+        .expect("the handles have the access, and the job holds the child");
+    assert_eq!(child.id(), pid);
+    assert!(poll_ready(pin!(child.wait())).is_none(), "the child runs");
+    assert_eq!(
+        job_memory(&kept),
+        JOB_MEMORY,
+        "the job keeps its limit after the adoption"
+    );
+
+    drop(stdin);
+    let status = drive(&mut driver, child.wait())
+        .expect("the driver runs")
+        .expect("the wait works");
+    assert_eq!(status.code(), Some(3));
+    assert_matches!(poll_ready(pin!(child.wait())), Some(Ok(Ok(again))) if again == status);
+}
+
+/// A tree kill of an adopted child ends the Job Object that the caller gave, so it also ends a
+/// grandchild, which a kill of the child alone leaves.
+#[test]
+fn a_tree_kill_ends_the_job_that_the_caller_gave_with_its_grandchild() {
+    run_role();
+    let mut driver = Driver::new(Config::new()).expect("the test host makes a driver");
+    let (reader, writer) = std::io::pipe().expect("the test host makes a pipe");
+    let mut command = role(
+        &name("a_tree_kill_ends_the_job_that_the_caller_gave_with_its_grandchild"),
+        "tree",
+    );
+    command.stdout(writer);
+    let (started, job) = start_in_job(command);
+    let grandchild = BufReader::new(reader)
+        .lines()
+        .find_map(|line| line.ok()?.strip_prefix("grandchild ")?.parse::<u32>().ok())
+        .expect("the child gives its grandchild");
+    let mut child = driver
+        .adopt_process(OwnedHandle::from(started), Some(job), End::Keep)
+        .expect("the handles have the access, and the job holds the child");
+    assert!(!ends(grandchild, 0, false), "the grandchild runs before the kill");
+
+    driver.kill_tree(&child).expect("the child runs");
+    let status = drive(&mut driver, child.wait()).expect("the driver runs");
+    assert_eq!(status.expect("the wait works").code(), Some(1));
+    assert!(ends(grandchild, 10_000, false), "the grandchild ends with the tree");
+}
+
+/// An adoption refuses a process handle with no access for a wait and a kill, and a Job Object that
+/// does not hold the child, and gives each handle back.
+#[test]
+#[expect(unsafe_code, reason = "the call names no memory")]
+fn an_adoption_refuses_a_handle_with_too_little_access_and_a_job_that_does_not_hold_the_child() {
+    run_role();
+    let mut driver = Driver::new(Config::new()).expect("the test host makes a driver");
+    let started = role(
+        &name("an_adoption_refuses_a_handle_with_too_little_access_and_a_job_that_does_not_hold_the_child"),
+        "sleep",
+    )
+    .spawn()
+    .expect("the test host starts the child");
+    let pid = started.id();
+    // SAFETY: the call names no memory.
+    let limited = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    assert!(!limited.is_null(), "the child opens");
+    // SAFETY: the call gave a new handle, which nothing else owns.
+    let limited = unsafe { OwnedHandle::from_raw_handle(limited) };
+    let raw = limited.as_raw_handle();
+    let refused = driver
+        .adopt_process(limited, None, End::Keep)
+        .expect_err("a handle with no access for a wait and a kill");
+    assert_eq!(refused.reason(), Reason::Access);
+    assert_matches!(refused.into_inner(), (process, None) if process.as_raw_handle() == raw);
+
+    let other = super::sys::job().expect("the test host makes a job");
+    let refused = driver
+        .adopt_process(OwnedHandle::from(started), Some(other), End::Keep)
+        .expect_err("a job that does not hold the child");
+    assert_eq!(refused.reason(), Reason::NoJob);
+    assert_matches!(refused.into_inner(), (_, Some(_)));
+    // No driver owns the child, so the test ends it.
+    assert!(ends(pid, 10_000, true));
 }
 
 /// The input and both outputs are pipe ends of the port, so the caller writes the input while both

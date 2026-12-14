@@ -850,6 +850,16 @@ pub enum Reason {
     /// ([`Tree::Made`]).
     #[cfg(unix)]
     NoGroup,
+    /// The handle names no process with the access that the driver needs (`SYNCHRONIZE`,
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`, and `PROCESS_TERMINATE`), or the handle of the tree
+    /// names no Job Object with `JOB_OBJECT_QUERY` and `JOB_OBJECT_TERMINATE`
+    /// ([`Driver::adopt_process`]).
+    #[cfg(target_os = "windows")]
+    Access,
+    /// The Job Object that the caller gave as the tree does not hold the child
+    /// ([`Driver::adopt_process`]).
+    #[cfg(target_os = "windows")]
+    NoJob,
     /// The backend did not take the descriptor: on epoll, `epoll_ctl` failed, for example at the
     /// limit of `fs.epoll.max_user_watches`. On kqueue, `kevent` refused a registration, for
     /// example with no kernel memory. On IOCP, the association of the socket with the port failed

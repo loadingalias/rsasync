@@ -5,6 +5,8 @@
 //! reaps each child that it owns once, and a wait can run on any thread.
 
 use std::io;
+#[cfg(target_os = "windows")]
+use std::os::windows::io::OwnedHandle;
 use std::process::Command;
 
 use super::{Home, Operation, PipeReader, PipeWriter, rewrap, submit};
@@ -97,6 +99,26 @@ impl Child {
     ) -> Result<Self, Refused<std::os::fd::OwnedFd>> {
         submit(process, |driver, process| {
             let child = driver.adopt_pidfd(process, options)?;
+            Ok(Self::new(child, |resource| driver.cleanup(resource)))
+        })
+    }
+
+    /// Takes the child of the process handle `process`, which you started with a spawn path of
+    /// your own, with the end `end`, as [`Driver::adopt_process`] does. With `job`, the Job Object
+    /// that holds the child is its tree.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `process` and `job`, with the reason of [`Driver::adopt_process`], or
+    /// `Reason::NoDriver` when no driver runs on this thread.
+    #[cfg(target_os = "windows")]
+    pub fn adopt_process(
+        process: OwnedHandle,
+        job: Option<OwnedHandle>,
+        end: driver::End,
+    ) -> Result<Self, Refused<(OwnedHandle, Option<OwnedHandle>)>> {
+        submit((process, job), |driver, (process, job)| {
+            let child = driver.adopt_process(process, job, end)?;
             Ok(Self::new(child, |resource| driver.cleanup(resource)))
         })
     }

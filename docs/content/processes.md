@@ -127,7 +127,31 @@ An adoption refuses, gives the descriptor back open, and changes nothing:
 | `Reason::Children` | Each child slot of the driver is in use |
 | `Reason::Operations`, `Reason::Queue` | The driver has no room for the operation |
 
-macOS has no process descriptor. There, and on Windows, adopt a `std::process::Child`.
+macOS has no process descriptor. There, adopt a `std::process::Child`.
+
+On Windows, a caller with its own spawn path gives the process handle of the child to
+`Driver::adopt_process(process, job, end)`. An example is `CreateProcessW` with `CREATE_SUSPENDED`,
+for a child that joins your Job Object before it runs. The driver reports the exit through the wait
+completion packet of the port, kills the child through the handle, and closes the handle at the
+reap.
+
+1. Start the child, and keep its process handle, an `OwnedHandle`. The handle needs `SYNCHRONIZE`,
+   `PROCESS_QUERY_LIMITED_INFORMATION`, and `PROCESS_TERMINATE`.
+2. For a tree, give the Job Object that holds the child as `job`. Its handle needs
+   `JOB_OBJECT_QUERY` and `JOB_OBJECT_TERMINATE`. To keep a handle of the job, give a duplicate
+   (`OwnedHandle::try_clone`).
+3. Call `driver.adopt_process(process, job, end)`. It gives a `Child` with no standard streams.
+4. Give each pipe end of the child to `Driver::adopt_reader` or `Driver::adopt_writer`.
+
+The handle of a child that ended passes: its wait gives the exit code at once. An adoption refuses,
+gives both handles back open, and changes nothing:
+
+| `Refused::reason()` | Cause |
+| --- | --- |
+| `Reason::Access` | `process` names no process or lacks one of its three access rights, or `job` lacks one of its two |
+| `Reason::NoJob` | `job` does not hold the child |
+| `Reason::Children` | Each child slot of the driver is in use |
+| `Reason::Operations`, `Reason::Queue` | The driver has no room for the operation |
 
 ## Wait for the exit
 
@@ -225,8 +249,13 @@ child starts at once is in the tree too. Each process that a process of the job 
 job, unless the job lets it leave. `Driver::kill_tree` and `End::Kill` end the job. The spawn keeps
 the creation flags of your `Command`. A child that cannot join the job does not run, and the future
 of the spawn gives the error of the system. An adoption refuses `Tree::New` with
-`Reason::Unsupported`. `Tree::Made` is for Linux and macOS: on Windows, the Job Object of the
-caller is a later operation.
+`Reason::Unsupported`.
+
+`Tree::Made` is for Linux and macOS. On Windows, give your own Job Object to
+`Driver::adopt_process`: `Driver::kill_tree` and `End::Kill` then end that job. The driver changes
+no limit of your job. It closes its handle of the job when it reaps the child, and at teardown. A
+job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ends when its last handle closes, so keep a duplicate
+when its other processes must run on.
 
 ## End policy and teardown
 
@@ -265,6 +294,7 @@ the runtime](runtime.md#the-blocking-service), so a runtime with `blocking(None)
 | `Child::spawn(command, options)` | `Driver::spawn` |
 | `Child::adopt(child, options)` | `Driver::adopt_child` |
 | `Child::adopt_pidfd(process, options)` (Linux) | `Driver::adopt_pidfd` |
+| `Child::adopt_process(process, job, end)` (Windows) | `Driver::adopt_process` |
 | `child.wait()` | `Child::wait` |
 | `child.signal(signal)` (Linux and macOS), `kill()` | `Driver::signal_child`, `kill_child` |
 | `child.signal_tree(signal)` (Linux and macOS), `kill_tree()` | `Driver::signal_tree`, `kill_tree` |

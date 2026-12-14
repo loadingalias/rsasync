@@ -1,7 +1,7 @@
 //! Child processes on the driver: a spawn of a [`Command`] on the blocking service, or the adoption
-//! of a [`std::process::Child`] or, on Linux, of a process descriptor; the exit, which the driver
-//! reaps once and reports once; signals that never reach a reused process ID; a process tree; and
-//! the end policy.
+//! of a [`std::process::Child`], of a process descriptor on Linux, or of a process handle on
+//! Windows; the exit, which the driver reaps once and reports once; signals that never reach a
+//! reused process ID; a process tree; and the end policy.
 //!
 //! On Linux, the driver holds a process descriptor (pidfd) for each child. The exit is an operation
 //! with a home: on Linux 6.7 and later, `IORING_OP_WAITID` takes the status in the ring; before
@@ -168,9 +168,10 @@ pub enum End {
 
 /// The process tree of a child. On Linux and macOS, the process group that it leads, with the group
 /// ID equal to its process ID: `Driver::signal_tree` and [`Driver::kill_tree`] signal each
-/// process of the group. On Windows, a Job Object that the child joins before it runs:
-/// [`Driver::kill_tree`] ends the job. [`End::Kill`] kills each process of the tree. A descendant
-/// that leaves the group or the job is outside the tree.
+/// process of the group. On Windows, a Job Object that the child joins before it runs, or the one
+/// that the caller gives to `Driver::adopt_process`: [`Driver::kill_tree`] ends the job.
+/// [`End::Kill`] kills each process of the tree. A descendant that leaves the group or the job is
+/// outside the tree.
 ///
 /// The driver signals the group, or ends the job, only while it holds the child unreaped, so the
 /// group ID cannot name another group.
@@ -1196,6 +1197,25 @@ fn adopted_pidfd(process: OwnedFd, tree: Tree) -> Result<Spawned, (Reason, Owned
     }
 }
 
+/// Takes the child of the process handle `handle`, with `job`, the Job Object of its tree. A
+/// refusal gives both back.
+#[cfg(target_os = "windows")]
+fn adopted_process(
+    (handle, job): (OwnedHandle, Option<OwnedHandle>),
+    _tree: Tree,
+) -> Result<Spawned, (Reason, (OwnedHandle, Option<OwnedHandle>))> {
+    match unsafe_call::adopted(&handle, job.as_ref()) {
+        Ok(pid) => Ok(Spawned {
+            process: Process { handle, job },
+            pid,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+        }),
+        Err(reason) => Err((reason, (handle, job))),
+    }
+}
+
 /// What a caller gives for an adoption: the count of its piped standard streams.
 pub(crate) trait Streams {
     fn streams(&self) -> u32;
@@ -1213,6 +1233,14 @@ impl Streams for std::process::Child {
 /// A process descriptor has no standard streams for the driver.
 #[cfg(target_os = "linux")]
 impl Streams for OwnedFd {
+    fn streams(&self) -> u32 {
+        0
+    }
+}
+
+/// A process handle and its Job Object have no standard streams for the driver.
+#[cfg(target_os = "windows")]
+impl Streams for (OwnedHandle, Option<OwnedHandle>) {
     fn streams(&self) -> u32 {
         0
     }
@@ -1470,6 +1498,38 @@ impl Driver {
         Ok(self.driver_child(registration, 0))
     }
 
+    /// Takes the child of the process handle `process`, with the end `end`: a child that the
+    /// caller started with a spawn path of its own, such as `CreateProcessW` with
+    /// `CREATE_SUSPENDED`. The driver reports its exit through the wait completion packet of the
+    /// port, kills it through `process`, and closes `process` at the reap. The handle can name a
+    /// process that ended: its wait gives the exit code at once. The child has no piped standard
+    /// streams for the driver: adopt each pipe end with [`Driver::adopt_reader`] or
+    /// [`Driver::adopt_writer`].
+    ///
+    /// With `job`, the Job Object that holds the child is its tree: [`Driver::kill_tree`] and
+    /// [`End::Kill`] end the job. The caller keeps the limits and the accounting of its job, and
+    /// the driver changes neither. The driver closes `job` with `process`, at the reap or at
+    /// teardown: to keep a handle of the job, give a duplicate ([`OwnedHandle::try_clone`]).
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `process` and `job`, that gives [`Reason::Access`] when `process` names no
+    /// process or lacks `SYNCHRONIZE`, `PROCESS_QUERY_LIMITED_INFORMATION`, or `PROCESS_TERMINATE`,
+    /// or when `job` lacks `JOB_OBJECT_QUERY` or `JOB_OBJECT_TERMINATE`, [`Reason::NoJob`] when
+    /// `job` does not hold the child, [`Reason::Children`] when each child slot is in use, or
+    /// [`Reason::Operations`] or [`Reason::Queue`] when the driver has no room for the operation.
+    #[cfg(target_os = "windows")]
+    pub fn adopt_process(
+        &mut self,
+        process: OwnedHandle,
+        job: Option<OwnedHandle>,
+        end: End,
+    ) -> Result<Child, Refused<(OwnedHandle, Option<OwnedHandle>)>> {
+        let options = ChildOptions::new().end(end);
+        let registration = self.adopt_into_slot((process, job), options, Owner::Driver, adopted_process)?;
+        Ok(self.driver_child(registration, 0))
+    }
+
     /// Takes the child that `take` gives from `value` and the tree of `options`, with each of its
     /// piped standard streams, into a free child slot, for `owner`. A child of the driver reserves
     /// a resource slot for each stream. A refusal of `take` gives `value` back with its reason.
@@ -1620,6 +1680,11 @@ impl Driver {
             .map_or((End::Keep, Owner::Driver), |slot| (slot.end, slot.owner));
         let generation = self.children.unreaped(index).map_or(0, |unreaped| {
             let mut unreaped = lock(unreaped);
+            // The tree of a child on Windows is its Job Object, also one that the caller gave.
+            #[cfg(target_os = "windows")]
+            {
+                unreaped.tree = process.job.is_some();
+            }
             (unreaped.process, unreaped.pid) = (Some(process), pid.cast_signed());
             unreaped.generation
         });
