@@ -25,7 +25,7 @@
 // `Arc::try_new` and `Box::try_new_uninit`: each allocation on a refusal path refuses, and does
 // not abort (docs/content/unstable-features.md).
 #![feature(allocator_ext)]
-#![cfg_attr(all(test, target_os = "macos", feature = "driver"), feature(setgroups))]
+#![cfg_attr(all(test, not(loom), target_os = "macos", feature = "driver"), feature(setgroups))]
 // The spawn of a child on Windows: overlapped parent ends of its pipes, and its Job Object at its
 // creation (docs/content/unstable-features.md).
 #![cfg_attr(
