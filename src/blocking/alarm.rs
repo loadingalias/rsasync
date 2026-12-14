@@ -152,6 +152,7 @@ impl Alarm {
     }
 
     /// The `timerfd`: it is readable after the timer ends.
+    #[cfg(feature = "driver")]
     pub(crate) fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
         std::os::fd::AsFd::as_fd(&self.fd)
     }
