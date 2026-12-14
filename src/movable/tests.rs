@@ -23,20 +23,24 @@ use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use super::{Child, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket};
+use super::{Child, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket};
 #[cfg(unix)]
-use super::{Directory, File, IpcListener, IpcStream};
+use super::{Directory, File};
 use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::driver::{
     Backend, Close, Config, Datagram, Datagrams, ECANCELED, Reason, SendCount, SendLimits, TcpOptions, UdpOptions,
 };
-use crate::driver::{ChildOptions, End, Escalation, Regions, Signal, SignalChildError, Tree};
+use crate::driver::{ChildOptions, End, Escalation, Regions, Signal, SignalChildError, Stale, Tree};
 #[cfg(unix)]
-use crate::driver::{Length, OpenOptions, Stale, SyncMode, WriteMode};
+use crate::driver::{Length, OpenOptions, SyncMode, WriteMode};
 use crate::runtime::Runtime;
 use crate::sync::Arc;
 use crate::task::tests::{next_wake, wake_after};
 use crate::task::{self, JoinHandle, Outcome};
+
+/// The prefix of the name of a pipe.
+#[cfg(target_os = "windows")]
+const PIPE_PREFIX: &str = r"\\.\pipe\";
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
@@ -1248,11 +1252,18 @@ fn the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_pee
 /// R412: each call of the movable IPC types runs while its task moves, with the outcome of the
 /// local types. The accept and the receive start at one worker and end on the other one, while the
 /// peer of the standard library connects and sends only after the task moved.
-#[cfg(unix)]
 fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
     let runtime = runtime(backend);
     // A short path: the path of a Unix-domain socket has at most 103 bytes on macOS.
+    #[cfg(unix)]
     let path = std::env::temp_dir().join(alloc::format!("rsasync-ipc-{}-{backend:?}", std::process::id()));
+    // The name of a pipe.
+    #[cfg(target_os = "windows")]
+    let path = std::path::PathBuf::from(alloc::format!(
+        "{}rsasync-ipc-{}-{backend:?}",
+        PIPE_PREFIX,
+        std::process::id()
+    ));
     let (steps, step) = mpsc::channel::<&'static str>();
     let server_path = path.clone();
     let server = runtime
@@ -1273,7 +1284,6 @@ fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
             steps.send("accepting").unwrap();
             let (accepted, _) = elsewhere(home, accept).await;
             let mut stream = accepted.unwrap().unwrap();
-            assert_eq!(stream.peer().unwrap().process(), Some(std::process::id()));
 
             let home = thread::current().id();
             let mut receive = stream.recv(buffer(64)).unwrap();
@@ -1284,13 +1294,19 @@ fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
             let (output, _) = elsewhere(home, receive).await;
             let (received, bytes) = output.unwrap();
             assert_eq!((received.unwrap(), bytes.bytes()), (4, &b"ping"[..]));
+            // A client of `std::fs` on Windows gives its user only with its first data.
+            assert_eq!(stream.peer().unwrap().process(), Some(std::process::id()));
 
             let (_read, mut write) = stream.split();
             let mut regions = crate::driver::Regions::with_capacity(2);
             regions.push(Lease::from(b"po".to_vec()));
             regions.push(Lease::from(b"ng".to_vec()));
             assert_eq!(write.send_vectored(regions).unwrap().await.unwrap().0.unwrap(), 4);
+            #[cfg(unix)]
             stream.shutdown_write().unwrap().await.unwrap().unwrap();
+            // A pipe has no half-close.
+            #[cfg(target_os = "windows")]
+            assert_eq!(stream.shutdown_write().unwrap_err().reason(), Reason::Unsupported);
 
             // A movable client of the movable listener, which another worker can poll.
             let mut client = IpcStream::connect(&path).unwrap().await.unwrap().unwrap();
@@ -1306,20 +1322,30 @@ fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
         })
         .unwrap();
     assert_eq!(step.recv().unwrap(), "accepting");
-    let mut peer = std::os::unix::net::UnixStream::connect(&path).unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    #[cfg(unix)]
+    let mut peer = {
+        let peer = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        peer
+    };
+    #[cfg(target_os = "windows")]
+    let mut peer = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
     assert_eq!(step.recv().unwrap(), "receiving");
     peer.write_all(b"ping").unwrap();
     let mut pong = [0; 4];
     peer.read_exact(&mut pong).unwrap();
     assert_eq!(&pong, b"pong");
+    #[cfg(unix)]
     assert_eq!(peer.read(&mut [0; 8]).unwrap(), 0, "the half-close ends the stream");
     assert_matches!(server.join_blocking(), Outcome::Completed(()));
     // The socket file stays at its path after the close, as for a local listener.
-    std::fs::remove_file(&path).unwrap();
-    let mut lock = path.into_os_string();
-    lock.push(".lock");
-    std::fs::remove_file(lock).unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&path).unwrap();
+        let mut lock = path.into_os_string();
+        lock.push(".lock");
+        std::fs::remove_file(lock).unwrap();
+    }
 }
 
 /// R412: each call of the movable pipe ends runs while its task moves, with the outcome of the
@@ -2254,6 +2280,7 @@ backends! {
     movable_pipe_ends_run_each_call_while_their_task_moves,
     a_movable_child_runs_each_call_while_its_task_moves,
     a_movable_task_adopts_children_and_closes_one_by_its_end_policy,
+    a_movable_ipc_stream_runs_each_call_while_its_task_moves,
     ;
     unix:
     // A Windows send goes whole or fails, so the kernel never takes only a prefix of a region.
@@ -2261,7 +2288,6 @@ backends! {
     a_close_owes_the_bytes_of_a_dropped_send_that_the_stream_took_in_part_in_its_call,
     // The one registration of a socket in a poller, for both directions.
     a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends,
-    a_movable_ipc_stream_runs_each_call_while_its_task_moves,
     a_movable_file_runs_each_call_while_its_task_moves,
     the_close_of_a_movable_file_waits_for_the_operations_of_each_home,
 }

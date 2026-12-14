@@ -1,7 +1,6 @@
 //! The I/O types of a movable task: TCP resources, UDP sockets, IPC streams, pipe ends, files and
 //! directories, and child processes that are `Send`, so that a task keeps them on each worker that
-//! polls it, and `signal` streams. Windows has the TCP and UDP types, the pipe ends, the child
-//! processes, and the `signal` streams.
+//! polls it, and `signal` streams. Windows has each type but the files and the directories.
 //!
 //! A call of this module submits its operation to the driver of the owner of the thread that makes
 //! the call: a worker of a [`Runtime`](crate::runtime::Runtime), or the owner of
@@ -87,7 +86,6 @@ use std::os::fd::OwnedFd;
 use std::os::windows::io::OwnedHandle;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::OwnedSocket as OwnedFd;
-#[cfg(unix)]
 use std::path::Path;
 use std::process::Command;
 
@@ -98,9 +96,9 @@ use crate::driver::{
     self, Accepted, Closed, Direction, Ended, Held, PlainFd, QueueHandle, Refused, Regions, SendLimits, TcpOptions,
     Watched,
 };
-use crate::driver::{ChildOptions, MovableChild, PipeEnd, Room, SignalChildError, Wait};
+use crate::driver::{ChildOptions, MovableChild, Peer, PipeEnd, Room, SignalChildError, Stale, Wait};
 #[cfg(unix)]
-use crate::driver::{Peer, Signal, Single, Stale};
+use crate::driver::{Signal, Single};
 use crate::local::{rewrap, submit_any};
 
 #[cfg(unix)]
@@ -508,19 +506,42 @@ impl TcpStream {
 /// An accept borrows the listener, so one accept runs at a time. A connection that a dropped
 /// accept took stays with the listener, and the next accept gives it. A drop of the listener
 /// cancels its accept and closes the socket when the accept ended. The socket file stays at its
-/// path, and the lock of the path ends with the socket.
-#[cfg(unix)]
+/// path, and the lock of the path ends with the socket. On Windows, the listener is a named pipe:
+/// it holds the instances that wait for a client, and the stream of an accept takes one.
 #[derive(Debug)]
 pub struct IpcListener {
+    /// The listening socket, or on Windows the first instance of the pipe.
     socket: PlainFd,
     accepts: Direction,
+    /// What makes the next instances of the pipe, and the instances that wait after the first.
+    #[cfg(target_os = "windows")]
+    listening: alloc::boxed::Box<driver::Listening>,
 }
 
-#[cfg(unix)]
 impl IpcListener {
+    /// The listener of the socket that its bind made.
+    #[cfg(unix)]
+    fn made(socket: PlainFd) -> io::Result<Self> {
+        Ok(Self {
+            socket,
+            accepts: Direction::default(),
+        })
+    }
+
+    /// The listener of the first pipe instance that its bind made, with its next instances.
+    #[cfg(target_os = "windows")]
+    fn made((socket, listening): (PlainFd, Option<alloc::boxed::Box<driver::Listening>>)) -> io::Result<Self> {
+        Ok(Self {
+            socket,
+            accepts: Direction::default(),
+            listening: listening.ok_or(io::ErrorKind::InvalidData)?,
+        })
+    }
+
     /// Binds an IPC listener at `path`, as
     /// [`local::IpcListener::bind`](crate::local::IpcListener::bind) does: the socket file has
-    /// mode 0600, and `stale` tells what to do with a file that a closed listener left.
+    /// mode 0600, and `stale` tells what to do with a file that a closed listener left. On
+    /// Windows, `path` is the name of a pipe.
     ///
     /// # Errors
     ///
@@ -531,12 +552,7 @@ impl IpcListener {
     pub fn bind(path: &Path, stale: Stale) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let place = submit_any((), |driver, ()| driver.bind_ipc_plain(path, stale))?;
         Ok(Operation::owned(place, |result, held| {
-            driver::plain_made(result, held).map(|made| {
-                made.map(|socket| Self {
-                    socket,
-                    accepts: Direction::default(),
-                })
-            })
+            driver::plain_made(result, held).map(|made| made.and_then(Self::made))
         }))
     }
 
@@ -546,12 +562,23 @@ impl IpcListener {
     ///
     /// # Errors
     ///
-    /// As for [`TcpListener::accept`].
+    /// As for [`TcpListener::accept`]. On Windows, also `Reason::Budget` or `Reason::Allocation`
+    /// when the next instance of the pipe gets no memory or the system makes none.
     pub fn accept(&mut self) -> Result<Operation<'_, io::Result<IpcStream>>, Refused<()>> {
-        let Self { socket, accepts } = self;
+        // The stream of the last accept took the first instance, so the next one is the first now.
+        #[cfg(target_os = "windows")]
+        if self.socket.taken() {
+            let room = Room::new().map_err(|reason| Refused::new(reason, ()))?;
+            let next = self
+                .listening
+                .next()
+                .map_err(|_| Refused::new(driver::Reason::Allocation, ()))?;
+            self.socket = room.pipe(next);
+        }
+        let Self { socket, accepts, .. } = self;
         submit_any((), |driver, ()| accepts.accept(driver, socket))?;
         Ok(Operation::borrowed(accepts, |result, held| {
-            driver::plain_connection(result, held).map(|made| made.map(IpcStream::new))
+            driver::plain_connection(result, held).map(|made| made.map(IpcStream::accepted))
         }))
     }
 
@@ -561,18 +588,27 @@ impl IpcListener {
     ///
     /// As for [`TcpListener::close`].
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self { socket, accepts } = self;
+        let Self {
+            socket,
+            accepts,
+            #[cfg(target_os = "windows")]
+            listening,
+        } = self;
         let parts = (socket, accepts, Direction::default(), None, Watched::default());
         match submit_any(parts, Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, accepts, _, _, _)| Self { socket, accepts })),
+            Err(refused) => Err(rewrap(refused, |(socket, accepts, _, _, _)| Self {
+                socket,
+                accepts,
+                #[cfg(target_os = "windows")]
+                listening,
+            })),
         }
     }
 }
 
-/// A connected IPC stream that moves with its task: a Unix-domain stream socket, with the stream
-/// rules of a [`TcpStream`].
-#[cfg(unix)]
+/// A connected IPC stream that moves with its task: a Unix-domain stream socket, and on Windows a
+/// named pipe, with the stream rules of a [`TcpStream`].
 #[derive(Debug)]
 pub struct IpcStream {
     socket: PlainFd,
@@ -580,9 +616,12 @@ pub struct IpcStream {
     write: Direction,
     /// The readiness registration of the reads of the stream (R429).
     watch: Watched,
+    /// The user of the client of an accepted stream, after the first read of it, on Windows. A
+    /// connected stream has none.
+    #[cfg(target_os = "windows")]
+    user: Option<std::sync::OnceLock<driver::Sid>>,
 }
 
-#[cfg(unix)]
 impl IpcStream {
     fn new(socket: PlainFd) -> Self {
         Self {
@@ -590,6 +629,38 @@ impl IpcStream {
             read: Direction::default(),
             write: Direction::default(),
             watch: Watched::default(),
+            #[cfg(target_os = "windows")]
+            user: None,
+        }
+    }
+
+    /// The stream of the socket that its connect made.
+    #[cfg(unix)]
+    fn connected(socket: PlainFd) -> Self {
+        Self::new(socket)
+    }
+
+    /// The stream of the pipe client that its connect made, which has no listener state.
+    #[cfg(target_os = "windows")]
+    fn connected((socket, _): (PlainFd, Option<alloc::boxed::Box<driver::Listening>>)) -> Self {
+        Self::new(socket)
+    }
+
+    /// The stream of an accept.
+    #[cfg(unix)]
+    fn accepted(socket: PlainFd) -> Self {
+        Self::new(socket)
+    }
+
+    /// The stream of an accept. It reads the user of its client now, as the driver does at an
+    /// accept: a client that gives its user only with its data has none yet.
+    #[cfg(target_os = "windows")]
+    fn accepted(socket: PlainFd) -> Self {
+        let user = std::sync::OnceLock::new();
+        drop(driver::plain_ipc_peer(&socket, Some(&user)));
+        Self {
+            user: Some(user),
+            ..Self::new(socket)
         }
     }
 
@@ -606,7 +677,7 @@ impl IpcStream {
     pub fn connect(path: &Path) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let place = submit_any((), |driver, ()| driver.connect_ipc_plain(path))?;
         Ok(Operation::owned(place, |result, held| {
-            driver::plain_made(result, held).map(|made| made.map(Self::new))
+            driver::plain_made(result, held).map(|made| made.map(Self::connected))
         }))
     }
 
@@ -654,9 +725,13 @@ impl IpcStream {
     ///
     /// # Errors
     ///
-    /// As for [`TcpStream::recv`].
+    /// As for [`TcpStream::recv`]. On Windows, a refusal with `Reason::Unsupported`: a pipe has no
+    /// half-close.
     pub fn shutdown_write(&mut self) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
-        shutdown_write(&self.socket, &mut self.write, None)
+        cfg_select! {
+            unix => shutdown_write(&self.socket, &mut self.write, None),
+            _ => Err(Refused::new(driver::Reason::Unsupported, ())),
+        }
     }
 
     /// Gives a read half and a write half, as [`TcpStream::split`] does.
@@ -666,6 +741,7 @@ impl IpcStream {
             read,
             write,
             watch,
+            ..
         } = self;
         (
             ReadHalf { socket, read, watch },
@@ -684,7 +760,10 @@ impl IpcStream {
     ///
     /// An error of the system.
     pub fn peer(&self) -> io::Result<Peer> {
-        driver::plain_ipc_peer(&self.socket)
+        cfg_select! {
+            unix => driver::plain_ipc_peer(&self.socket),
+            _ => driver::plain_ipc_peer(&self.socket, self.user.as_ref()),
+        }
     }
 
     /// Closes the stream, as [`TcpStream::close`] does.
@@ -693,7 +772,7 @@ impl IpcStream {
     ///
     /// As for [`TcpStream::close`].
     #[cfg_attr(
-        target_os = "linux",
+        any(target_os = "linux", target_os = "windows"),
         expect(
             clippy::result_large_err,
             reason = "a refusal gives the caller its whole stream back"
@@ -705,6 +784,8 @@ impl IpcStream {
             read,
             write,
             watch,
+            #[cfg(target_os = "windows")]
+            user,
         } = self;
         match submit_any((socket, read, write, None, watch), Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
@@ -713,6 +794,8 @@ impl IpcStream {
                 read,
                 write,
                 watch,
+                #[cfg(target_os = "windows")]
+                user,
             })),
         }
     }

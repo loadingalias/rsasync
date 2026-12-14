@@ -144,10 +144,42 @@ pub(crate) struct Listening {
     pub(crate) waiting: VecDeque<OwnedHandle>,
 }
 
+#[cfg(feature = "movable")]
+impl Listening {
+    /// The next first instance of a listener whose first instance a stream took: the oldest
+    /// instance that waits, or a new one, or the negative error of its make. The listener then
+    /// makes new instances up to its backlog. With no new instance, it waits with fewer.
+    pub(crate) fn next(&mut self) -> Result<OwnedHandle, i32> {
+        let first = match self.waiting.pop_front() {
+            Some(first) => first,
+            None => instance(self, 0)?,
+        };
+        // Each step makes one instance or stops, so the loop ends after at most `BACKLOG` steps.
+        while self.waiting.len() + 1 < BACKLOG {
+            let Ok(next) = instance(self, 0) else {
+                break;
+            };
+            self.waiting.push_back(next);
+        }
+        Ok(first)
+    }
+}
+
 /// A self-relative security descriptor that `LocalAlloc` gave, which grants access only to the
 /// user of this process. Its drop frees it.
 #[derive(Debug)]
 struct Descriptor(NonNull<c_void>);
+
+#[expect(
+    unsafe_code,
+    reason = "the descriptor is unchanged heap memory, which any thread can read and free"
+)]
+// SAFETY: the descriptor is memory of the process heap that nothing writes after its make, and
+// `LocalFree` frees it on any thread. A movable listener takes it to each worker that polls it.
+unsafe impl Send for Descriptor {}
+#[expect(unsafe_code, reason = "no thread writes the descriptor after its make")]
+// SAFETY: as for `Send`: no thread writes the descriptor.
+unsafe impl Sync for Descriptor {}
 
 impl Drop for Descriptor {
     #[expect(

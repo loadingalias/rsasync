@@ -171,6 +171,8 @@ pub(crate) use file::{
     Target, finished, length_of, read as file_read, read_exact as file_read_exact, read_vectored as file_read_vectored,
     written as file_written, written_regions as file_written_regions,
 };
+#[cfg(all(feature = "movable", target_os = "windows"))]
+pub(crate) use ipc::Listening;
 #[cfg(feature = "movable")]
 pub(crate) use pipe::End as PipeEnd;
 #[cfg(all(feature = "movable", target_os = "linux"))]
@@ -184,10 +186,9 @@ pub(crate) use plain::{
 #[cfg(feature = "movable")]
 pub(crate) use plain::{Room, unroomed};
 #[cfg(all(feature = "movable", unix))]
-pub(crate) use plain::{
-    Single, connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made,
-    opened_file as plain_opened_file,
-};
+pub(crate) use plain::{Single, opened_file as plain_opened_file};
+#[cfg(feature = "movable")]
+pub(crate) use plain::{connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made};
 #[cfg(feature = "movable")]
 pub(crate) use process::{Exit, MovableChild, Signals, spawned_movable};
 #[cfg(feature = "movable")]
@@ -595,6 +596,13 @@ pub(crate) enum Payload {
     /// lock of a listener ([`plain::made`]).
     #[cfg(all(feature = "movable", unix))]
     Made { socket: Handle, lock: Option<Handle> },
+    /// The pipe instance or client that the bind or the connect of a movable IPC resource made at
+    /// once on Windows, and what a listener keeps for its next instances ([`plain::made`]).
+    #[cfg(all(feature = "movable", target_os = "windows"))]
+    Made {
+        socket: std::os::windows::io::OwnedHandle,
+        listening: Option<Box<ipc::Listening>>,
+    },
     /// The address of a connect or a bind, the local address that a bind gives, or the peer
     /// address that an accept writes, with its length.
     Socket {
@@ -3866,6 +3874,10 @@ fn finish(
         {
             ipc::accepted(held, tag, cqe.res, abandoned, resources);
         }
+        // The accept of a movable pipe listener made no descriptor: its instance has its client,
+        // and the stream takes that instance (`plain::connection`).
+        #[cfg(all(feature = "movable", target_os = "windows"))]
+        Kind::Accept if held.plain.as_ref().is_some_and(plain::Plain::pipe) => {}
         Kind::Accept => {
             if cqe.res >= 0 {
                 // SAFETY: the kernel gave a new descriptor that nothing else owns.

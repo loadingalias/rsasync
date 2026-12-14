@@ -285,7 +285,11 @@ operation, and an operation at another worker ends at the event of its slot. A m
 its exit wait at the worker that spawned or adopted it, and a kill runs at once on any worker. A
 movable signal stream has its home at the worker that registered it.
 
-IPC streams and files have no movable type on Windows.
+A movable IPC listener holds the instances of its pipe that wait for a client. The stream of an
+accept takes one instance, which joins the port of the worker of its first operation, as a pipe end
+does.
+
+Files have no movable type on Windows.
 
 ## Helper threads
 

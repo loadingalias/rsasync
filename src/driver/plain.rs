@@ -154,6 +154,10 @@ pub(crate) struct Descriptor {
     /// The socket skips the packet of a call that ends at once on its port.
     #[cfg(target_os = "windows")]
     skips: AtomicBool,
+    /// The pipe instance of a listener has its client, and a stream took it: the listener makes
+    /// its next accept on its next instance.
+    #[cfg(target_os = "windows")]
+    taken: AtomicBool,
     _charge: Permit,
 }
 
@@ -192,6 +196,14 @@ impl Descriptor {
                 Fd::File(file) => super::file::windows::number(file.as_raw_handle()).unwrap_or(-1),
             },
         }
+    }
+
+    /// Whether a stream took this pipe instance of a listener.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn taken(&self) -> bool {
+        // Ordering: `Relaxed`: the task of the listener takes the stream and starts the next
+        // accept, and the runtime orders the two.
+        self.taken.load(Ordering::Relaxed)
     }
 
     /// The socket of the descriptor.
@@ -331,6 +343,8 @@ impl Room {
             port: core::sync::atomic::AtomicU64::new(UNJOINED),
             #[cfg(target_os = "windows")]
             skips: AtomicBool::new(false),
+            #[cfg(target_os = "windows")]
+            taken: AtomicBool::new(false),
             _charge: self.charge,
         };
         crate::memory::init(self.memory, descriptor)
@@ -471,6 +485,12 @@ impl Plain {
             ring: false,
             away: !joined,
         })
+    }
+
+    /// Whether the operation is on a pipe: on Windows, also an instance of a pipe listener.
+    #[cfg(target_os = "windows")]
+    pub(super) fn pipe(&self) -> bool {
+        self.fd.medium == Medium::Pipe
     }
 
     /// What an operation of the movable file `fd` keeps: the file counts the operation until its
@@ -1349,6 +1369,40 @@ pub(crate) fn made(result: i32, held: &mut Held) -> Option<io::Result<PlainFd>> 
     }))
 }
 
+/// The output of a plain IPC bind or connect on Windows: the pipe instance or client that the
+/// operation made, which no driver owns, and what a listener keeps for its next instances.
+#[cfg(target_os = "windows")]
+pub(crate) fn made(result: i32, held: &mut Held) -> Option<io::Result<(PlainFd, Option<Box<super::ipc::Listening>>)>> {
+    Some(tcp::count(result).and_then(|_| {
+        let Payload::Made { socket, listening } = mem::take(&mut held.payload) else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        Ok((Room::new().map_err(unroomed)?.pipe(socket), listening))
+    }))
+}
+
+/// The output of a plain accept of a pipe listener on Windows: the instance of the accept, which
+/// has its client now. The stream takes it, and the listener then makes its next accept on its
+/// next instance.
+#[cfg(target_os = "windows")]
+pub(crate) fn connection(result: i32, held: &mut Held) -> Option<io::Result<PlainFd>> {
+    Some(tcp::count(result).and_then(|_| {
+        let plain = held.plain.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+        plain.fd.taken.store(true, Ordering::Relaxed);
+        Ok(PlainFd::clone(&plain.fd))
+    }))
+}
+
+/// The OS identity of the peer of the IPC stream `socket` on Windows, as [`Driver::ipc_peer`]
+/// gives it. An accepted stream keeps the user of its client in `user` after the first read of it.
+#[cfg(target_os = "windows")]
+pub(crate) fn ipc_peer(socket: &PlainFd, user: Option<&std::sync::OnceLock<super::Sid>>) -> io::Result<super::Peer> {
+    match &socket.fd {
+        Fd::File(pipe) => super::ipc::plain_peer(pipe, user),
+        Fd::Socket(_) => Err(io::ErrorKind::InvalidInput.into()),
+    }
+}
+
 /// The output of the open of a movable file or directory: its descriptor, which no driver owns,
 /// and the alignment of its direct I/O. Its memory comes from the budget of the owner of this
 /// thread, and a refusal closes the descriptor with the error of [`unroomed`].
@@ -1716,6 +1770,32 @@ impl Driver {
             .resources(completion.op())
             .map_or(Kind::Other, |tag| tag.kind);
         Ok(Direction::of(completion, kind))
+    }
+}
+
+/// The operations of the movable IPC resources, on Windows.
+#[cfg(target_os = "windows")]
+impl Driver {
+    /// Records an operation of `kind` whose system calls `make` ends at once, and ends it with the
+    /// pipe instance or client that `make` gives, which no driver owns, and what a listener keeps
+    /// for its next instances, or with the negative error of `make`. [`made`] gives its output,
+    /// and the handle closes when the operation has no consumer.
+    pub(crate) fn made_plain(
+        &mut self,
+        kind: Kind,
+        make: impl FnOnce() -> Result<(OwnedHandle, Option<Box<super::ipc::Listening>>), i32>,
+    ) -> Result<Direction, Refused<()>> {
+        let id = self
+            .open(Tag::new(None, kind), 0, (), |()| Held::default())
+            .map_err(|(reason, value)| Refused { reason, value })?;
+        match make() {
+            Ok((socket, listening)) => {
+                self.hold(id, |held| held.payload = Payload::Made { socket, listening });
+                self.complete_now(id, 0);
+            }
+            Err(error) => self.complete_now(id, error),
+        }
+        Ok(Direction::of(self.completion(id, false), kind))
     }
 }
 

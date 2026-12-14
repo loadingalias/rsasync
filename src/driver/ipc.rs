@@ -778,6 +778,54 @@ impl Driver {
     }
 }
 
+/// The movable IPC resources of Windows: a pipe instance or client that no driver owns.
+#[cfg(all(feature = "movable", target_os = "windows"))]
+impl Driver {
+    pub(crate) fn bind_ipc_plain(&mut self, path: &Path, _stale: Stale) -> Result<super::Direction, Refused<()>> {
+        // No pipe name is stale, so the mode changes nothing.
+        self.made_plain(Kind::Bind, || {
+            let (first, listening) = windows::name(path).and_then(windows::listen)?;
+            let listening = alloc::boxed::Box::try_new(listening).map_err(|_| NOT_ENOUGH_MEMORY.saturating_neg())?;
+            Ok((first, Some(listening)))
+        })
+    }
+
+    pub(crate) fn connect_ipc_plain(&mut self, path: &Path) -> Result<super::Direction, Refused<()>> {
+        self.made_plain(Kind::Connect, || {
+            let client = windows::name(path).and_then(|name| windows::connect(&name))?;
+            Ok((client, None))
+        })
+    }
+}
+
+/// The OS identity of the peer of the pipe `pipe`, which no driver owns: for an accepted stream,
+/// with `user`, the process and the user of its client, and else the process and the owner of the
+/// server. The stream keeps the user of its client in `user` after the first read of it.
+#[cfg(all(feature = "movable", target_os = "windows"))]
+pub(super) fn plain_peer(
+    pipe: &std::os::windows::io::OwnedHandle,
+    user: Option<&std::sync::OnceLock<Sid>>,
+) -> io::Result<Peer> {
+    let (process, user) = match user {
+        None => windows::server(pipe)?,
+        Some(kept) => {
+            let user = match kept.get() {
+                Some(user) => *user,
+                None => match Client::at_accept(pipe) {
+                    Client::Known(user) => *kept.get_or_init(|| user),
+                    Client::Pending => return Err(io::Error::from_raw_os_error(windows::ERROR_CANNOT_IMPERSONATE)),
+                    Client::Failed(error) => return Err(io::Error::from_raw_os_error(error)),
+                },
+            };
+            (windows::client_process(pipe)?, user)
+        }
+    };
+    Ok(Peer {
+        user,
+        process: Some(process),
+    })
+}
+
 /// The lock file of the listener at `path`: the path with `.lock` after it.
 #[cfg(unix)]
 fn lock_path(path: &Path) -> PathBuf {

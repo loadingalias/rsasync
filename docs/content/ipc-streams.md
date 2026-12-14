@@ -263,7 +263,8 @@ another owner.
 ## Use IPC streams from a movable task
 
 A [movable task](runtime.md#spawn-movable-work) uses `rsasync::movable::IpcListener` and
-`rsasync::movable::IpcStream` (io_uring and epoll on Linux, kqueue on macOS). They are `Send`, so
+`rsasync::movable::IpcStream` (io_uring and epoll on Linux, kqueue on macOS, and IOCP and IoRing
+on Windows). They are `Send`, so
 the task keeps them on each worker that polls it. The rules of
 [TCP from a movable task](tcp.md#use-tcp-from-a-movable-task) apply: each operation has the driver
 of the worker that started it as its home, and the task can move while the operation runs.
@@ -281,3 +282,10 @@ of the worker that started it as its home, and the task can move while the opera
 A movable IPC stream has no send queue and no `recv_selected`, as the local IPC stream has none.
 The socket of each stream and listener charges the one budget of the runtime, as for a movable TCP
 stream.
+
+On Windows, `path` is the name of a pipe, as for the driver. The listener holds the instances of
+the pipe that wait for a client, and the stream of an accept takes one instance.
+`stream.shutdown_write()` refuses with `Reason::Unsupported`, because a pipe has no half-close. An
+accepted stream reads the user of its client at the accept. For a client that gives its user only
+with its data, `stream.peer()` reads it at the first call after the first receive that took data,
+and gives `ERROR_CANNOT_IMPERSONATE` (1368) before that. The stream then keeps the user.
