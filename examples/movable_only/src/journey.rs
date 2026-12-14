@@ -263,8 +263,11 @@ async fn tcp() -> Result<Vec<String>, String> {
         ));
 
         // The server closes with bytes that it did not read, so the kernel resets the connection:
-        // the receive of the client fails, and then its send fails and gives its lease back.
+        // the receive of the client fails, and then its send fails and gives its lease back. The
+        // server first receives 2 of the bytes, so the rest are in its socket at the close. A send
+        // ends when the kernel of the client takes its bytes, which can come to the peer later.
         client.send(Lease::from(b"unread".to_vec()))?.await?.0?;
+        server.recv(Backing::from(Vec::with_capacity(2)))?.await?.0?;
         server.close()?.await?;
         let (reset, _buffer) = client.recv(Backing::from(Vec::with_capacity(8)))?.await?;
         reset.err().ok_or("the reset did not fail the receive")?;
