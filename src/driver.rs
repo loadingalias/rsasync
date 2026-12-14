@@ -166,7 +166,7 @@ pub(crate) use completion::Completion;
 #[cfg(feature = "local")]
 pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
 // The operations of the movable I/O types, and their outputs.
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 pub(crate) use file::{
     Target, finished, length_of, read as file_read, read_exact as file_read_exact, read_vectored as file_read_vectored,
     written as file_written, written_regions as file_written_regions,
@@ -185,7 +185,7 @@ pub(crate) use plain::{
 };
 #[cfg(feature = "movable")]
 pub(crate) use plain::{Room, unroomed};
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 pub(crate) use plain::{Single, opened_file as plain_opened_file};
 #[cfg(feature = "movable")]
 pub(crate) use plain::{connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made};
@@ -3141,7 +3141,7 @@ impl Driver {
             _ => None,
         } {
             // An operation of a movable file ends its count here, as in a harvest (`file::finish`).
-            #[cfg(all(feature = "movable", unix))]
+            #[cfg(feature = "movable")]
             if matches!(tag.kind, Kind::File(_)) {
                 slot.update(id, |held| {
                     if let Some(held) = held {

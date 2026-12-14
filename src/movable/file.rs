@@ -180,8 +180,10 @@ impl File {
 
     /// Allocates the blocks of `len` bytes at `offset`, as
     /// [`local::File::allocate`](crate::local::File::allocate) does. On macOS, an allocation that
-    /// extends the length runs alone on the file: no other operation of the file runs while it
-    /// runs, on any worker.
+    /// extends the length runs alone on the file, and on Windows each allocation does: it starts
+    /// when each other operation of the file ended, on each worker, also an operation whose future
+    /// dropped, and each later operation waits until it ends. Each operation waits at the driver of
+    /// its worker, with no thread.
     ///
     /// # Errors
     ///

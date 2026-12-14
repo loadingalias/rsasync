@@ -23,16 +23,15 @@ use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use super::{Child, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket};
-#[cfg(unix)]
-use super::{Directory, File};
-use crate::buffer::{Backing, Buffer as _, Lease};
+use super::{
+    Child, Directory, File, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket,
+};
+use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use crate::driver::{
     Backend, Close, Config, Datagram, Datagrams, ECANCELED, Reason, SendCount, SendLimits, TcpOptions, UdpOptions,
 };
+use crate::driver::{Cache, Length, OpenOptions, SyncMode, WriteMode};
 use crate::driver::{ChildOptions, End, Escalation, Regions, Signal, SignalChildError, Stale, Tree};
-#[cfg(unix)]
-use crate::driver::{Length, OpenOptions, SyncMode, WriteMode};
 use crate::runtime::Runtime;
 use crate::sync::Arc;
 use crate::task::tests::{next_wake, wake_after};
@@ -1585,7 +1584,6 @@ fn a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker(ba
 }
 
 /// A directory beside the test binary, on the file system of the build, which the test removes.
-#[cfg(unix)]
 fn scratch(name: &str, backend: Backend) -> std::path::PathBuf {
     let mut path = std::env::current_exe().unwrap();
     path.pop();
@@ -1599,7 +1597,6 @@ fn scratch(name: &str, backend: Backend) -> std::path::PathBuf {
 }
 
 /// Gives the output of `future`, which must end within 10 s, also while another worker is blocked.
-#[cfg(unix)]
 async fn within<F: Future + Unpin>(mut future: F) -> F::Output {
     let start = Instant::now();
     loop {
@@ -1614,28 +1611,56 @@ async fn within<F: Future + Unpin>(mut future: F) -> F::Output {
     }
 }
 
-/// R412: each call of a movable file and directory runs while its task moves, with the outcome of
-/// the local types. A write starts at the worker of the open and ends on the other worker. The
-/// home test: while the worker of the open stays blocked, a write and a read of the file on the
-/// other worker end, because each operation runs at the driver of the worker that starts it. A
-/// file whose operations need the driver of its open fails it.
-#[cfg(unix)]
+/// R412 and R541: each call of a movable file and directory runs while its task moves, with the
+/// outcome of the local types. A write starts at the worker of the open and ends on the other
+/// worker. The home test: while the worker of the open stays blocked, a write and a read of the
+/// file on the other worker end, because each operation runs at the driver of the worker that
+/// starts it. A file whose operations need the driver of its open fails it. A write with no cache
+/// inside the length of a file goes to the device, so its call waits in the system: on IOCP, the
+/// file is on the port of the worker of its first operation, and that write on the other worker
+/// ends at the event of its call.
 fn a_movable_file_runs_each_call_while_its_task_moves(backend: Backend) {
+    // A multiple of the alignment of direct I/O of each system.
+    const DIRECT: usize = 1 << 20;
     let runtime = runtime(backend);
     let directory = scratch("file", backend);
     let path = directory.join("data");
+    // The bytes of the file are on the device, so a write inside its length waits for no flush.
+    let direct_path = directory.join("direct");
+    let direct = std::fs::File::create(&direct_path).unwrap();
+    direct.set_len(4 * DIRECT as u64).unwrap();
+    direct.sync_all().unwrap();
+    drop(direct);
+    let budget = crate::capacity::Budget::new(core::num::NonZeroU64::new(2 * DIRECT as u64).unwrap());
+    let layout = core::alloc::Layout::from_size_align(DIRECT, 1 << 16).unwrap();
+    let mut pool = Pool::new(&budget, core::num::NonZeroU32::new(1).unwrap(), layout).unwrap();
+    let mut loan = WriteLoan::new(pool.acquire().unwrap());
+    loan.fill_from(&alloc::vec![9; DIRECT]);
+    let lease = Lease::from(loan.into_inner());
     let task = runtime
         .handle()
         .unwrap()
         .spawn_movable(async move {
             let options = OpenOptions::new().read(true).write(true).create(true);
             let file = File::open(&path, options).unwrap().await.unwrap().unwrap();
+            let options = OpenOptions::new().write(true).cache(Cache::Direct);
+            let direct = File::open(&direct_path, options).unwrap().await.unwrap().unwrap();
+            let alignment = direct.alignment().unwrap();
+            assert!((1_u32 << 16).is_multiple_of(alignment.memory().max(alignment.offset())));
+            // The first call of the file with no cache runs at this worker.
+            let (written, lease) = direct.write_at(lease, 0, WriteMode::Plain).unwrap().await.unwrap();
+            assert_eq!(written.unwrap(), DIRECT);
             let home = thread::current().id();
             let mut write = file
                 .write_at(Lease::from(b"hello world".to_vec()), 0, WriteMode::Plain)
                 .unwrap();
             let blocked = leave().await;
             assert!(poll_once(&mut write).await.is_pending());
+            let (written, _) = within(direct.write_at(lease, DIRECT as u64, WriteMode::Plain).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(written.unwrap(), DIRECT);
+            direct.close().unwrap().await.unwrap();
             let moved = Lease::from(b"moved".to_vec());
             let (written, _) = within(file.write_at(moved, 100, WriteMode::Plain).unwrap())
                 .await
@@ -1702,7 +1727,6 @@ fn a_movable_file_runs_each_call_while_its_task_moves(backend: Backend) {
 /// worker of the open, and that worker is blocked, so the close waits until it runs again. A write
 /// whose future the task forgot does not stop the close: its terminal event ends its count. After
 /// the close, the file holds each byte of both writes.
-#[cfg(unix)]
 #[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
 fn the_close_of_a_movable_file_waits_for_the_operations_of_each_home(backend: Backend) {
     const LEN: usize = 1 << 20;
@@ -1739,6 +1763,56 @@ fn the_close_of_a_movable_file_waits_for_the_operations_of_each_home(backend: Ba
         bytes[..LEN].iter().all(|&byte| byte == 7) && bytes[LEN..].iter().all(|&byte| byte == 8),
         "the close came before the end of a write"
     );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// R541: on macOS and Windows, a preallocation runs alone on its movable file. It waits for a write
+/// that runs at another home, and a write that starts after it waits until it ends. The worker of
+/// the first write stays blocked, so that write runs until the block ends, while the preallocation
+/// and the second write wait on the other worker, which turns its driver.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn a_preallocation_waits_for_a_write_of_another_home_and_holds_back_the_next_write(backend: Backend) {
+    const LEN: u64 = 1 << 20;
+    let runtime = runtime(backend);
+    let directory = scratch("alone", backend);
+    let path = directory.join("data");
+    let task_path = path.clone();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let options = OpenOptions::new().write(true).create(true);
+            let file = File::open(&task_path, options).unwrap().await.unwrap().unwrap();
+            let first = file
+                .write_at(Lease::from(b"first".to_vec()), 0, WriteMode::Plain)
+                .unwrap();
+            let blocked = leave().await;
+            let mut allocate = file.allocate(0, LEN, Length::Extend).unwrap();
+            let mut second = file
+                .write_at(Lease::from(b"second".to_vec()), 8, WriteMode::Plain)
+                .unwrap();
+            wake_after(Duration::from_millis(100)).await;
+            assert!(
+                poll_once(&mut allocate).await.is_pending(),
+                "the preallocation ran beside a write of another home"
+            );
+            assert!(
+                poll_once(&mut second).await.is_pending(),
+                "a write ran beside a waiting preallocation"
+            );
+            drop(blocked);
+            let (written, _) = within(first).await.unwrap();
+            assert_eq!(written.unwrap(), 5);
+            within(allocate).await.unwrap().unwrap();
+            let (written, _) = within(second).await.unwrap();
+            assert_eq!(written.unwrap(), 6);
+            file.close().unwrap().await.unwrap();
+        })
+        .unwrap();
+    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len() as u64, LEN);
+    assert_eq!((&bytes[..5], &bytes[8..14]), (&b"first"[..], &b"second"[..]));
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -2183,9 +2257,10 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
 
 /// Each case runs on each backend of a movable worker: `io_uring::<case>` and `epoll::<case>` on
 /// Linux, `kqueue::<case>` on macOS, and `iocp::<case>` and `io_ring::<case>` on Windows. The cases
-/// after `unix:` run on Linux and macOS only.
+/// after `unix:` run on Linux and macOS only, and the cases after `alone:` on macOS and Windows
+/// only, where a preallocation runs alone on its file.
 macro_rules! backends {
-    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)?) => {
+    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)? $(; alone: $($alone:ident),* $(,)?)?) => {
         #[cfg(target_os = "linux")]
         mod io_uring {
             $(
@@ -2230,6 +2305,12 @@ macro_rules! backends {
                     super::$unix(super::Backend::Kqueue);
                 }
             )*
+            $($(
+                #[test]
+                fn $alone() {
+                    super::$alone(super::Backend::Kqueue);
+                }
+            )*)?
         }
         #[cfg(target_os = "windows")]
         mod iocp {
@@ -2239,6 +2320,12 @@ macro_rules! backends {
                     super::$case(super::Backend::Iocp);
                 }
             )*
+            $($(
+                #[test]
+                fn $alone() {
+                    super::$alone(super::Backend::Iocp);
+                }
+            )*)?
         }
         #[cfg(target_os = "windows")]
         mod io_ring {
@@ -2248,6 +2335,12 @@ macro_rules! backends {
                     super::$case(super::Backend::IoRing);
                 }
             )*
+            $($(
+                #[test]
+                fn $alone() {
+                    super::$alone(super::Backend::IoRing);
+                }
+            )*)?
         }
     };
 }
@@ -2281,6 +2374,8 @@ backends! {
     a_movable_child_runs_each_call_while_its_task_moves,
     a_movable_task_adopts_children_and_closes_one_by_its_end_policy,
     a_movable_ipc_stream_runs_each_call_while_its_task_moves,
+    a_movable_file_runs_each_call_while_its_task_moves,
+    the_close_of_a_movable_file_waits_for_the_operations_of_each_home,
     ;
     unix:
     // A Windows send goes whole or fails, so the kernel never takes only a prefix of a region.
@@ -2288,8 +2383,9 @@ backends! {
     a_close_owes_the_bytes_of_a_dropped_send_that_the_stream_took_in_part_in_its_call,
     // The one registration of a socket in a poller, for both directions.
     a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends,
-    a_movable_file_runs_each_call_while_its_task_moves,
-    the_close_of_a_movable_file_waits_for_the_operations_of_each_home,
+    ;
+    alone:
+    a_preallocation_waits_for_a_write_of_another_home_and_holds_back_the_next_write,
 }
 
 mod surfaces;

@@ -271,9 +271,9 @@ pipe ends, child processes, and signal streams of console control events
 The [runtime](runtime.md) runs on Windows x86_64: local workers, `block_on`, and the TCP, UDP,
 file, IPC stream, pipe, child, and signal types of `rsasync::local`
 ([Local workers](iocp.md#local-workers)). Movable
-workers run movable tasks with the TCP, UDP, IPC stream, pipe, child, and signal types of
-`rsasync::movable`, on IOCP and IoRing ([Movable workers](iocp.md#movable-workers)). Windows has no
-movable file and no reuse-port groups. The lints of the runtime pass for ARM64 Windows, but no ARM64 host ran it.
+workers run movable tasks with the TCP, UDP, IPC stream, pipe, child, signal, file, and directory
+types of `rsasync::movable`, on IOCP and IoRing ([Movable workers](iocp.md#movable-workers)). Windows
+has no reuse-port groups. The lints of the runtime pass for ARM64 Windows, but no ARM64 host ran it.
 
 
 On NTFS, the IoRing backend reads, writes, and syncs files on a version 3 ring.

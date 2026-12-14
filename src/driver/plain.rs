@@ -1,12 +1,13 @@
-//! Operations on a socket or a pipe end that no driver owns: the operations of a movable resource
-//! (`rsasync::movable`).
+//! Operations on a socket, a pipe end, or a file that no driver owns: the operations of a movable
+//! resource (`rsasync::movable`).
 //!
 //! A movable resource owns its descriptor and the state of its directions, and both move with its
 //! task. Each operation is one submission with the plain descriptor at the driver of the thread
 //! that starts it: on its ring, in its poller, which waits for the descriptor in a one-shot
-//! registration, or on its port: the port of the first operation of the socket, or else the event
-//! of the call with a wait completion packet (`iocp::Wait`). That driver is the home of the operation until its terminal event,
-//! and the consumer of the operation takes the result on any thread. The resources of the operation
+//! registration, or on its port: the port of the first operation of the handle, or else the event
+//! of the call with a wait completion packet (`iocp::Wait`). That driver is the home of the
+//! operation until its terminal event, and the consumer of the operation takes the result on any
+//! thread. The resources of the operation
 //! hold the descriptor, so it stays open until that event.
 //!
 //! # The direction keeps its operation
@@ -38,9 +39,7 @@
 use alloc::boxed::Box;
 use core::mem::{self, MaybeUninit};
 use core::net::SocketAddr;
-#[cfg(unix)]
-use core::sync::atomic::AtomicU32;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll, ready};
 use std::io;
 #[cfg(unix)]
@@ -52,6 +51,8 @@ use rssocket::SockAddrStorage;
 #[cfg(unix)]
 use rssocket::sys;
 
+#[cfg(target_os = "windows")]
+use super::file::Handles;
 #[cfg(target_os = "windows")]
 use super::iocp::sys;
 use super::tcp::{self, Accepted, Directions, Regions, SendLimits, TcpOptions};
@@ -65,9 +66,10 @@ use crate::completion::Gone;
 use crate::sync::Arc;
 use crate::table::OpId;
 use crate::uring::Sqe;
-#[cfg(unix)]
 use crate::wait::Waiter;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod gate;
 #[cfg(target_os = "linux")]
 mod watch;
 #[cfg(target_os = "linux")]
@@ -92,12 +94,13 @@ impl Watched {
 #[cfg(unix)]
 type Fd = Handle;
 
-/// The handle of a movable resource on Windows: a socket, or the handle of a pipe.
+/// The handle of a movable resource on Windows: a socket, or the handles of a pipe end, a pipe
+/// instance, or a file. Only a file with writes has a write-through handle.
 #[cfg(target_os = "windows")]
 #[derive(Debug)]
 enum Fd {
     Socket(Handle),
-    File(OwnedHandle),
+    File(Handles),
 }
 
 #[cfg(target_os = "windows")]
@@ -110,14 +113,21 @@ impl From<Handle> for Fd {
 #[cfg(target_os = "windows")]
 impl From<OwnedHandle> for Fd {
     fn from(file: OwnedHandle) -> Self {
-        Self::File(file)
+        Self::File(Handles { file, through: None })
     }
 }
 
-/// A socket or a pipe end that no driver owns. Its resource and each of its operations hold it,
-/// so it closes after the resource dropped and each operation ended. It is not the `Arc` of the
-/// `sync` shims: no protocol that loom checks reads its count, and the size of [`Held`] then does
-/// not depend on the build.
+#[cfg(target_os = "windows")]
+impl From<Handles> for Fd {
+    fn from(handles: Handles) -> Self {
+        Self::File(handles)
+    }
+}
+
+/// A socket, a pipe end, or a file that no driver owns. Its resource and each of its operations
+/// hold it, so it closes after the resource dropped and each operation ended. It is not the `Arc`
+/// of the `sync` shims: no protocol that loom checks reads its count, and the size of [`Held`] then
+/// does not depend on the build.
 pub(crate) type PlainFd = alloc::sync::Arc<Descriptor>;
 
 /// The descriptor of a movable resource, with the charge of its memory to the budget of the owner
@@ -126,17 +136,16 @@ pub(crate) struct Descriptor {
     fd: Fd,
     /// A socket, a pipe end, or a file: it picks the calls of the operations (`tcp::Path`).
     medium: Medium,
-    /// The operations of a file that run, on each home, from their start to their terminal event.
-    /// Operations of a file run at one time, so no direction orders them.
-    #[cfg(unix)]
+    /// The operations of a file that run, on each home, from their start to their terminal event,
+    /// also while one waits at the gate. Operations of a file run at one time, so no direction
+    /// orders them.
     operations: AtomicU32,
     /// The close of a file, which waits until no operation of the file runs.
-    #[cfg(unix)]
     closer: Waiter,
-    /// The gate that each job of a file takes on macOS: exclusive for an operation that runs alone
-    /// on its file, and shared for each other one.
-    #[cfg(target_os = "macos")]
-    gate: std::sync::RwLock<()>,
+    /// The gate that each operation of a file passes at its home on macOS and Windows, where a
+    /// preallocation runs alone on its file.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    gate: gate::Gate,
     /// The lock of an IPC listener, which keeps the path of the listener while the socket lives.
     _lock: Option<Lock>,
     /// The last receive did not fill its buffer, so the socket is likely empty: the next receive
@@ -169,7 +178,7 @@ const UNJOINED: u64 = 0;
 #[cfg(target_os = "windows")]
 const NO_PORT: u64 = u64::MAX;
 
-/// The lock of the path of an IPC listener: a descriptor. Windows has no movable IPC listener.
+/// The lock of the path of an IPC listener: a descriptor. A named pipe has no such lock.
 #[cfg(unix)]
 type Lock = OwnedFd;
 #[cfg(target_os = "windows")]
@@ -178,9 +187,10 @@ type Lock = !;
 impl core::fmt::Debug for Descriptor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut debug = f.debug_struct("Descriptor");
-        debug.field("fd", &self.fd).field("medium", &self.medium);
-        #[cfg(unix)]
-        debug.field("operations", &self.operations);
+        debug
+            .field("fd", &self.fd)
+            .field("medium", &self.medium)
+            .field("operations", &self.operations);
         debug.finish_non_exhaustive()
     }
 }
@@ -193,8 +203,17 @@ impl Descriptor {
             _ => match &self.fd {
                 Fd::Socket(socket) => number(borrow(socket)),
                 // A handle of a pipe is below 2^26, so the number holds it.
-                Fd::File(file) => super::file::windows::number(file.as_raw_handle()).unwrap_or(-1),
+                Fd::File(handles) => super::file::windows::number(handles.file.as_raw_handle()).unwrap_or(-1),
             },
+        }
+    }
+
+    /// The handles of a pipe end, a pipe instance, or a file, and `None` for a socket.
+    #[cfg(target_os = "windows")]
+    pub(crate) const fn handles(&self) -> Option<&Handles> {
+        match &self.fd {
+            Fd::File(handles) => Some(handles),
+            Fd::Socket(_) => None,
         }
     }
 
@@ -233,9 +252,18 @@ impl Descriptor {
         self.fd.try_clone()
     }
 
+    /// A duplicate of the handle of the file, for a job of the blocking service, which owns it.
+    ///
+    /// # Errors
+    ///
+    /// The error of `DuplicateHandle`, or `InvalidInput` for a socket.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn duplicate(&self) -> io::Result<OwnedHandle> {
+        self.handles().ok_or(io::ErrorKind::InvalidInput)?.file.try_clone()
+    }
+
     /// Counts an operation of the file that starts. Its terminal event uncounts it
     /// ([`file_ended`]).
-    #[cfg(unix)]
     pub(crate) fn start_operation(&self) {
         // Ordering: `Relaxed`: the task that starts the operation starts the close later, and the
         // runtime orders the two.
@@ -244,7 +272,6 @@ impl Descriptor {
 
     /// Uncounts an operation of the file that reached its terminal event, and wakes the close of
     /// the file after the last one.
-    #[cfg(unix)]
     fn end_operation(&self) {
         // Ordering: `AcqRel` orders the end of each operation before the close that reads 0.
         if self.operations.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -253,7 +280,6 @@ impl Descriptor {
     }
 
     /// Whether no operation of the file runs. Else the waker of `cx` is the waker of the close.
-    #[cfg(unix)]
     fn poll_idle(&self, cx: &Context<'_>) -> Poll<()> {
         self.closer
             .poll_wait(cx, || (self.operations.load(Ordering::Acquire) == 0).then_some(()))
@@ -279,19 +305,6 @@ impl Descriptor {
     #[cfg(target_os = "linux")]
     pub(crate) fn wake_reader(&self) {
         self.readable.wake();
-    }
-
-    /// Runs `f` under the gate of the file: exclusive when the operation runs `alone` on its
-    /// file, and else shared. The job of the blocking service waits for the gate.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn gated<T>(&self, alone: bool, f: impl FnOnce() -> T) -> T {
-        if alone {
-            let _alone = self.gate.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            f()
-        } else {
-            let _shared = self.gate.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-            f()
-        }
     }
 }
 
@@ -329,12 +342,10 @@ impl Room {
         let descriptor = Descriptor {
             fd: fd.into(),
             medium,
-            #[cfg(unix)]
             operations: AtomicU32::new(0),
-            #[cfg(unix)]
             closer: Waiter::new(),
-            #[cfg(target_os = "macos")]
-            gate: std::sync::RwLock::new(()),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            gate: gate::Gate::new(),
             _lock: lock,
             empty: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
@@ -440,30 +451,61 @@ pub(crate) struct Plain {
     fd: PlainFd,
     /// The state of the direction, and the earlier operations that the operation waits for.
     chain: Option<Box<Chain>>,
+    /// Where an operation of a file is in the gate of the file.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    gate: gate::Phase,
 }
 
 impl Plain {
+    /// What an operation on `fd` keeps, with the chain of its direction.
+    const fn new(fd: PlainFd, chain: Option<Box<Chain>>) -> Self {
+        Self {
+            fd,
+            chain,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            gate: gate::Phase::Out,
+        }
+    }
+
     /// The token of the entry of this operation at `driver`, whose port `registrar` holds: the facts
     /// of the handle when it is on that port, so the call takes the path of a handle of the driver.
     /// The first operation of the handle puts it on the port of its driver, for the life of the
     /// handle. At each other driver, the call ends at the event of its slot (`iocp`), and no packet
-    /// of it reaches another port: a socket has no token there, and a pipe has one with that mark,
-    /// because an entry with no token is a socket call.
+    /// of it reaches another port: a socket has no token there, and a pipe or a file has one with
+    /// that mark, because an entry with no token is a socket call. A file of a driver with a ring
+    /// joins no port, because the ring refuses a file on a port: each ring takes its handle.
     #[cfg(target_os = "windows")]
     pub(super) fn token(
         &self,
         driver: super::DriverId,
         registrar: &super::iocp::Registrar,
     ) -> Option<super::iocp::Token> {
+        if self.fd.medium == Medium::File && registrar.ring {
+            return Some(super::iocp::Token {
+                skips: false,
+                file: true,
+                ring: true,
+                away: false,
+            });
+        }
         let (port, driver) = (&self.fd.port, driver.0.get());
         let file = matches!(self.fd.fd, Fd::File(_));
         // Ordering: `Relaxed`: only the driver that joined reads the mode, after it stored it.
         let joined = match port.compare_exchange(UNJOINED, driver, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => {
+                // A pipe or a file never skips its packets. A file that the port took in part
+                // joins no port, and each call ends at its event, which queues no packet.
                 let added = match &self.fd.fd {
                     Fd::Socket(socket) => registrar.add(socket),
-                    // A pipe never skips its packets.
-                    Fd::File(file) => registrar.add_file(file).map(|()| false),
+                    Fd::File(handles) => registrar
+                        .add_file(&handles.file)
+                        .and_then(|()| {
+                            handles
+                                .through
+                                .as_ref()
+                                .map_or(Ok(()), |through| registrar.add_file(through))
+                        })
+                        .map(|()| false),
                 };
                 match added {
                     Ok(skips) => {
@@ -495,22 +537,31 @@ impl Plain {
 
     /// What an operation of the movable file `fd` keeps: the file counts the operation until its
     /// terminal event ([`file_ended`]).
-    #[cfg(unix)]
     pub(super) fn file(fd: &PlainFd) -> Self {
-        Self {
-            fd: PlainFd::clone(fd),
-            chain: None,
-        }
+        Self::new(PlainFd::clone(fd), None)
+    }
+
+    /// Passes the gate of the file of this operation at its home, as an operation that runs
+    /// `alone` on its file or as a shared one, or else the waker of `cx`, the waker of the home,
+    /// waits for a change of the gate. Its memory is charged to the budget of the owner of this
+    /// thread. Gives the refusal of that memory.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(super) fn enter(&mut self, alone: bool, cx: &Context<'_>) -> Poll<Result<(), Reason>> {
+        self.fd
+            .gate
+            .poll_enter(&mut self.gate, alone, cx, || charge(gate::ROOM))
     }
 }
 
-/// The terminal event of an operation of a movable file: the operation drops its hold of the
-/// descriptor, and the file counts it no more, so the close of the file can end. A future that
-/// was forgotten keeps its result, and still stops no close. An operation of the driver holds
-/// nothing here, and a second call finds nothing.
-#[cfg(unix)]
+/// The terminal event of an operation of a movable file, also an end before its start: the
+/// operation leaves the gate of the file, drops its hold of the descriptor, and the file counts it
+/// no more, so the close of the file can end. A future that was forgotten keeps its result, and
+/// still stops no close. An operation of the driver holds nothing here, and a second call finds
+/// nothing.
 pub(super) fn file_ended(held: &mut Held) {
     if let Some(plain) = held.plain.take() {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        plain.fd.gate.exit(plain.gate);
         plain.fd.end_operation();
     }
 }
@@ -899,11 +950,9 @@ pub(super) fn drained(held: &mut Held, result: i32) -> bool {
 /// An operation of a movable file or directory, or on a path, which no direction orders: its
 /// future owns it. A drop of the future ends the interest, and asks for a cancel when the
 /// operation asks for one at a drop, as for the driver: a read, or an open that changes nothing.
-#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct Single(Completion);
 
-#[cfg(unix)]
 impl Single {
     /// The identity of the operation.
     pub(crate) fn id(&self) -> super::OperationId {
@@ -925,7 +974,6 @@ impl Single {
     }
 }
 
-#[cfg(unix)]
 impl From<Completion> for Single {
     fn from(completion: Completion) -> Self {
         Self(completion)
@@ -1131,10 +1179,7 @@ impl Direction {
                 chain
             });
             Held {
-                plain: Some(Plain {
-                    fd: PlainFd::clone(fd),
-                    chain,
-                }),
+                plain: Some(Plain::new(PlainFd::clone(fd), chain)),
                 ..held(value)
             }
         })?;
@@ -1193,7 +1238,7 @@ impl Direction {
                 chain.queue = queue;
             }
             Held {
-                plain: Some(Plain { fd, chain }),
+                plain: Some(Plain::new(fd, chain)),
                 ..Held::default()
             }
         });
@@ -1398,7 +1443,7 @@ pub(crate) fn connection(result: i32, held: &mut Held) -> Option<io::Result<Plai
 #[cfg(target_os = "windows")]
 pub(crate) fn ipc_peer(socket: &PlainFd, user: Option<&std::sync::OnceLock<super::Sid>>) -> io::Result<super::Peer> {
     match &socket.fd {
-        Fd::File(pipe) => super::ipc::plain_peer(pipe, user),
+        Fd::File(pipe) => super::ipc::plain_peer(&pipe.file, user),
         Fd::Socket(_) => Err(io::ErrorKind::InvalidInput.into()),
     }
 }
@@ -1406,7 +1451,6 @@ pub(crate) fn ipc_peer(socket: &PlainFd, user: Option<&std::sync::OnceLock<super
 /// The output of the open of a movable file or directory: its descriptor, which no driver owns,
 /// and the alignment of its direct I/O. Its memory comes from the budget of the owner of this
 /// thread, and a refusal closes the descriptor with the error of [`unroomed`].
-#[cfg(unix)]
 pub(crate) fn opened_file(result: i32, held: &mut Held) -> Option<io::Result<(PlainFd, Option<super::Alignment>)>> {
     Some(super::file::movable_opened(result, held).and_then(|(fd, alignment)| {
         let room = Room::new().map_err(unroomed)?;
@@ -1436,7 +1480,6 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
     }
     // A movable file closes when each of its operations ended, at each home, and a stream when
     // the home of its readiness registration dropped its hold (R429).
-    #[cfg(unix)]
     if kind == Kind::Close && plain.fd.poll_idle(cx).is_pending() {
         return Step::Wait;
     }
@@ -1527,10 +1570,7 @@ impl Driver {
         (regions, queue): (Regions, Arc<Queue>),
     ) -> Result<Drain, Refused<(Regions, Arc<Queue>)>> {
         let completion = self.begin_plain(Kind::Queued, 1, (regions, queue), |(regions, queue)| Held {
-            plain: Some(Plain {
-                fd: PlainFd::clone(socket),
-                chain: None,
-            }),
+            plain: Some(Plain::new(PlainFd::clone(socket), None)),
             ..Held::with_payload(Payload::Queued { regions, queue })
         })?;
         let drain = (Arc::clone(&completion.shared), completion.op());
@@ -1756,6 +1796,16 @@ impl Driver {
         Ok(room.pipe(fd))
     }
 
+    /// Starts the close of the movable file or directory `fd`, with this driver as its home. The
+    /// close ends when no operation of the file runs, at each home, and closes the descriptor
+    /// when the last operation dropped it.
+    pub(crate) fn close_plain_file(&mut self, fd: PlainFd) -> Result<Completion, Refused<PlainFd>> {
+        self.begin_plain(Kind::Close, 0, fd, |fd| Held {
+            plain: Some(Plain::new(fd, None)),
+            ..Held::default()
+        })
+    }
+
     /// Starts the spawn of `command` with `options` for a movable child, as [`Driver::spawn`] does.
     /// Gives the place of the spawn, whose output `spawned_movable` gives.
     #[expect(clippy::result_large_err, reason = "a refusal gives the caller its `Command` back")]
@@ -1812,16 +1862,6 @@ impl Driver {
             }
             _ => true,
         }
-    }
-
-    /// Starts the close of the movable file or directory `fd`, with this driver as its home. The
-    /// close ends when no operation of the file runs, at each home, and closes the descriptor
-    /// when the last operation dropped it.
-    pub(crate) fn close_plain_file(&mut self, fd: PlainFd) -> Result<Completion, Refused<PlainFd>> {
-        self.begin_plain(Kind::Close, 0, fd, |fd| Held {
-            plain: Some(Plain { fd, chain: None }),
-            ..Held::default()
-        })
     }
 
     /// Records an operation of `kind` whose system calls `make` ends at once, and ends it with the

@@ -289,7 +289,13 @@ A movable IPC listener holds the instances of its pipe that wait for a client. T
 accept takes one instance, which joins the port of the worker of its first operation, as a pipe end
 does.
 
-Files have no movable type on Windows.
+A movable file or directory takes the routes of a file of the driver. On `Backend::Iocp`, its
+handles join the port of the worker of its first read, write, or hole punch, and such a call at
+another worker ends at the event of its slot, as for a pipe end. On `Backend::IoRing`, the file
+joins no port, and the ring of each worker takes its handle. Each other call is a job of the
+blocking service, with a duplicate of the handle. A preallocation runs alone on the file at each
+home: it starts when each other operation of the file ended, and each later operation waits for it
+at its worker, with no thread ([Use files from a movable task](files.md#use-files-from-a-movable-task)).
 
 ## Helper threads
 

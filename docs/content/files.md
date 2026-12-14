@@ -399,10 +399,16 @@ operation runs at the driver of the worker that starts it, which is its home unt
   dropped. A forgotten future does not stop the close: the count of an operation ends at its
   terminal event. A drop of the file closes the descriptor after the same operations, with no
   future.
-- On macOS, an allocation that extends the length runs alone on its file. While it runs, no other
-  operation of the file runs, at any home: each job of the file takes a gate of the file, shared,
-  and that allocation takes it alone. The job waits for the gate on its thread of the
-  [blocking service](runtime.md#the-blocking-service).
+- An allocation that runs alone on its file does so at each home: on macOS an allocation with
+  `Length::Extend`, and on Windows each allocation ([Length and space](#length-and-space)). It
+  starts when each other operation of the file ended, at each home, also an operation whose future
+  dropped. Each operation that starts after it waits until it ends. An operation that waits stays
+  at the driver of its worker and holds no thread, and the driver starts it when it can run. When
+  the budget of the runtime has no room for that wait, the operation gives `OutOfMemory`.
 
 On epoll and kqueue, each file call runs on the blocking service of the runtime, as for a local
-file.
+file. On Windows, each file call takes the route of a local file
+([Files](iocp.md#files) and [IoRing files](iocp.md#ioring-files)). On `Backend::Iocp`, a movable
+file joins the port of the worker of its first read, write, or hole punch, and such a call on
+another worker ends at the event of its call ([Movable workers](iocp.md#movable-workers)). On
+`Backend::IoRing`, the ring of each worker takes the handle of the file.

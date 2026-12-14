@@ -49,6 +49,9 @@ pub(crate) struct Opening {
     pub(super) through: Option<OwnedHandle>,
     /// The alignment of direct I/O, which the job reads for a file that the cache does not hold.
     pub(super) alignment: Option<Alignment>,
+    /// The handles that the open of a movable file gave, which its output takes.
+    #[cfg(feature = "movable")]
+    pub(super) made: Option<super::Handles>,
 }
 
 impl Opening {

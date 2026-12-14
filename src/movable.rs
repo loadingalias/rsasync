@@ -92,20 +92,19 @@ use std::process::Command;
 #[cfg(target_os = "linux")]
 use crate::buffer::WriteLoan;
 use crate::buffer::{Backing, Lease};
+#[cfg(unix)]
+use crate::driver::Signal;
+use crate::driver::Single;
 use crate::driver::{
     self, Accepted, Closed, Direction, Ended, Held, PlainFd, QueueHandle, Refused, Regions, SendLimits, TcpOptions,
     Watched,
 };
 use crate::driver::{ChildOptions, MovableChild, Peer, PipeEnd, Room, SignalChildError, Stale, Wait};
-#[cfg(unix)]
-use crate::driver::{Signal, Single};
 use crate::local::{rewrap, submit_any};
 
-#[cfg(unix)]
 pub mod file;
 pub mod udp;
 
-#[cfg(unix)]
 pub use file::{Directory, File, rename, unlink};
 pub use udp::UdpSocket;
 
@@ -1378,7 +1377,6 @@ fn accepted(queue: Option<&QueueHandle>) -> io::Result<Accepted> {
 enum Place<'a> {
     Borrowed(&'a mut Direction),
     Owned(Direction),
-    #[cfg(unix)]
     Single(Single),
     /// A receive of a stream that waits for readiness, with no operation: it calls the socket on
     /// the thread that polls it (R429). It keeps its direction, so no other operation starts there.
@@ -1423,7 +1421,6 @@ impl<'a, T> Operation<'a, T> {
     }
 
     /// The operation of a file or of a path, which the future owns.
-    #[cfg(unix)]
     const fn single(single: Single, output: fn(i32, &mut Held) -> Option<T>) -> Self {
         Self {
             place: Place::Single(single),
@@ -1445,7 +1442,6 @@ impl<'a, T> Operation<'a, T> {
         match &self.place {
             Place::Borrowed(direction) => direction.id(),
             Place::Owned(direction) => direction.id(),
-            #[cfg(unix)]
             Place::Single(single) => Some(single.id()),
             #[cfg(target_os = "linux")]
             Place::Ready { .. } => None,
@@ -1469,7 +1465,6 @@ impl<'a, T> Operation<'a, T> {
             match &self.place {
                 Place::Borrowed(direction) => direction.cancel(),
                 Place::Owned(direction) => direction.cancel(),
-                #[cfg(unix)]
                 Place::Single(single) => single.cancel(),
                 #[cfg(target_os = "linux")]
                 Place::Ready { socket, .. } => socket.wake_reader(),
@@ -1580,7 +1575,6 @@ impl<T> Future for Operation<'_, T> {
         let taken = ready!(match &mut this.place {
             Place::Borrowed(direction) => direction.poll(cx, output),
             Place::Owned(direction) => direction.poll(cx, output),
-            #[cfg(unix)]
             Place::Single(single) => single.poll(cx, output),
             #[cfg(target_os = "linux")]
             Place::Ready { socket, loan, .. } => poll_ready(socket, loan, &this.cancelled, cx, output),
@@ -1600,7 +1594,6 @@ impl<T> Drop for Operation<'_, T> {
             match &mut self.place {
                 Place::Borrowed(direction) => direction.forgo(cancelled),
                 Place::Owned(direction) => direction.forgo(cancelled),
-                #[cfg(unix)]
                 Place::Single(_) => {}
                 #[cfg(target_os = "linux")]
                 Place::Ready { .. } => {}
@@ -1615,7 +1608,6 @@ impl<T> fmt::Debug for Operation<'_, T> {
         match &self.place {
             Place::Borrowed(direction) => debug.field("direction", direction),
             Place::Owned(direction) => debug.field("direction", direction),
-            #[cfg(unix)]
             Place::Single(single) => debug.field("operation", single),
             #[cfg(target_os = "linux")]
             Place::Ready { direction, .. } => debug.field("direction", direction),
