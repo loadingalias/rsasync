@@ -101,6 +101,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
+#[cfg(feature = "movable")]
+use core::mem;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Waker};
@@ -135,6 +137,10 @@ const EVENT: usize = 3;
 
 /// The packets that one wait removes at most.
 const EVENTS: usize = 128;
+
+/// The longest wait of the port, in milliseconds, while a call ends at a look and not at a packet
+/// ([`Port::look`]).
+const LOOK_MS: u32 = 1;
 
 /// The room for one address in the output of `AcceptEx`: the largest address of the family,
 /// `SOCKADDR_IN6`, and 16 bytes.
@@ -570,6 +576,14 @@ pub(crate) struct Port {
     overlapped: Box<[UnsafeCell<Overlapped>]>,
     /// The event and the wait of each slot that a call on a socket of another port used.
     waits: Box<[Option<Wait>]>,
+    /// The slots of the calls on a socket of another port whose event the port could not wait for
+    /// with a packet. Each turn looks at the event of each one ([`Port::look`]). Each slot is in it
+    /// at most once, so it never grows past its room.
+    unarmed: Vec<u32>,
+    /// The next association of an event fails, as a refusal of the system would
+    /// ([`Control::fail_next_association`](super::Control::fail_next_association)).
+    #[cfg(feature = "movable")]
+    fail_association: bool,
     slots: Vec<Option<Slot>>,
     free: Vec<u32>,
     completions: VecDeque<Cqe>,
@@ -629,6 +643,9 @@ impl Port {
             entries,
             overlapped: items(completions, |_| UnsafeCell::new(idle())).map_err(out_of_memory)?,
             waits: items(completions, |_| None).map_err(out_of_memory)?,
+            unarmed: room(completions as usize).map_err(out_of_memory)?,
+            #[cfg(feature = "movable")]
+            fail_association: false,
             slots: filled(completions as usize, || None).map_err(out_of_memory)?,
             free,
             completions: VecDeque::from(room((completions + jobs) as usize).map_err(out_of_memory)?),
@@ -754,6 +771,7 @@ impl Port {
         self.submit_ring()?;
         self.poll_jobs();
         let mut woke = self.poll(0)?;
+        self.look();
         while wait > 0 && !woke && self.completions.len() < wait as usize {
             let timeout = match left() {
                 None => sys::INFINITE,
@@ -764,7 +782,14 @@ impl Port {
                     .unwrap_or(u32::MAX)
                     .min(sys::INFINITE - 1),
             };
+            // A call with no packet ends at a look, so the wait ends often while one runs.
+            let timeout = if self.unarmed.is_empty() {
+                timeout
+            } else {
+                timeout.min(LOOK_MS)
+            };
             woke = self.poll(timeout)?;
+            self.look();
             self.poll_jobs();
         }
         Ok(taken)
@@ -1023,30 +1048,50 @@ impl Port {
     /// Gives the event of the call of `index`, which runs on a socket of another port, to this port: the
     /// wait of the slot queues a packet with [`EVENT`] at the signal of the event, also when the
     /// call ended before this association. When the association fails, no packet comes, so the
-    /// call ends here: a cancel, and a wait for its event.
-    #[expect(
-        unsafe_code,
-        reason = "the socket and the OVERLAPPED of the call stay until its terminal event"
-    )]
+    /// port keeps the call in `unarmed`, and a look ends it at the signal of its event. A cancel
+    /// of the call would abort the connection of a send that runs, so no failure cancels it.
     fn arm(&mut self, index: u32, overlapped: *mut Overlapped) {
         let Some(wait) = &self.waits[index as usize] else {
             return;
         };
-        if wait.arm(self.shared.handle(), EVENT, overlapped).is_ok() {
+        #[cfg(feature = "movable")]
+        let refused = mem::take(&mut self.fail_association);
+        #[cfg(not(feature = "movable"))]
+        let refused = false;
+        if !refused && wait.arm(self.shared.handle(), EVENT, overlapped).is_ok() {
             return;
         }
-        let event = wait.event.as_raw_handle();
-        let Some(fd) = self.slots[index as usize].as_ref().map(|slot| slot.sqe.fd) else {
-            return;
-        };
-        // SAFETY: the socket stays open until the terminal event of the call, and the event and
-        // the `OVERLAPPED` stay in place. The event signals at the end of the call, also of a call
-        // that ended before the cancel.
-        unsafe {
-            sys::CancelIoEx(handle(socket(fd)), overlapped);
-            sys::WaitForSingleObject(event, sys::INFINITE);
+        assert!(
+            self.unarmed.len() < self.unarmed.capacity(),
+            "a slot is in the list twice"
+        );
+        self.unarmed.push(index);
+    }
+
+    /// Ends each call of `unarmed` whose event signaled: the call ended, and no packet of it comes.
+    #[expect(unsafe_code, reason = "the call takes the open event of the slot")]
+    fn look(&mut self) {
+        let mut at = 0;
+        while let Some(&index) = self.unarmed.get(at) {
+            let signaled = self.waits[index as usize].as_ref().is_some_and(|wait| {
+                // SAFETY: the event of the slot is open, and a wait of no time names no memory.
+                let waited = unsafe { sys::WaitForSingleObject(wait.event.as_raw_handle(), 0) };
+                waited == sys::WAIT_OBJECT_0
+            });
+            if signaled {
+                self.unarmed.swap_remove(at);
+                self.packet(index, None);
+            } else {
+                at += 1;
+            }
         }
-        self.packet(index, None);
+    }
+
+    /// The next association of an event fails, as a refusal of the system would
+    /// ([`Control::fail_next_association`](super::Control::fail_next_association)).
+    #[cfg(feature = "movable")]
+    pub(crate) const fn fail_next_association(&mut self) {
+        self.fail_association = true;
     }
 
     /// Waits up to `timeout` milliseconds for packets, and ends the calls of their slots. Gives

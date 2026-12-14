@@ -193,6 +193,8 @@ pub(crate) const WSAEINVAL: c_int = 10022;
 
 /// `INFINITE`: a wait with no limit.
 pub(crate) const INFINITE: u32 = u32::MAX;
+/// `WAIT_OBJECT_0` (`synchapi.h`): `WaitForSingleObject` found the object signaled.
+pub(crate) const WAIT_OBJECT_0: u32 = 0;
 
 /// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`: a call that returns at once queues no packet.
 pub(crate) const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 0x1;

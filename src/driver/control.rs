@@ -245,6 +245,8 @@ impl Controlled {
 pub struct Control<'a> {
     pub(super) state: &'a mut Controlled,
     pub(super) resources: &'a mut Resources,
+    #[cfg(all(feature = "movable", target_os = "windows"))]
+    pub(super) queue: &'a mut super::queue::Queue,
 }
 
 impl Control<'_> {
@@ -348,6 +350,16 @@ impl Control<'_> {
         }
         self.resources.fail_registration = true;
         Ok(())
+    }
+
+    /// On IOCP, the next association of the event of a call at another port fails, as a refusal of
+    /// the system would: a call of a movable resource at a worker that is not the home of its
+    /// socket then has no packet. The port keeps the call, and it ends the call at a look at its
+    /// event in a later turn, with no abort of the connection and no wait that holds the thread.
+    #[cfg(all(feature = "movable", target_os = "windows"))]
+    pub fn fail_next_association(&mut self) {
+        let super::queue::Queue::Port(port) = &mut *self.queue;
+        port.fail_next_association();
     }
 
     /// The results of the completions of `id` that the driver took from the backend and did not

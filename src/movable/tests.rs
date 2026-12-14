@@ -1426,6 +1426,64 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     assert_eq!(rest, b"pong");
 }
 
+/// R543: on IOCP, when the port of a worker cannot wait for the event of a send on a socket of
+/// the port of the other worker, it keeps the send and looks at its event at each turn. The send
+/// waits while the peer reads nothing, the worker runs its timers meanwhile, and the send then ends
+/// with each byte, with no abort of the connection: the next send works.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_send_whose_event_the_port_cannot_wait_for_ends_with_its_count_and_no_abort() {
+    const LEN: usize = 1 << 20;
+    let config = Config::new()
+        .backend(Backend::Iocp)
+        .delivery(crate::driver::Delivery::Controlled);
+    let runtime = Runtime::builder().movable_workers(2).driver(config).build().unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (steps, step) = mpsc::channel::<&'static str>();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let options = TcpOptions {
+                send_buffer: Some(0),
+                ..TcpOptions::default()
+            };
+            let mut stream = TcpStream::connect(address, options).unwrap().await.unwrap().unwrap();
+            // The first send joins the socket to the port of this worker.
+            let first = thread::current().id();
+            let (sent, _lease) = stream.send(Lease::from(b"first".to_vec())).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap(), 5);
+            let blocked = away_from(first).await;
+            task::with_driver((), |driver, ()| driver.control().unwrap().fail_next_association()).unwrap();
+            let mut send = stream.send(Lease::from(alloc::vec![7; LEN])).unwrap();
+            assert!(poll_once(&mut send).await.is_pending(), "the send did not wait");
+            wake_after(Duration::from_millis(20)).await;
+            assert!(
+                poll_once(&mut send).await.is_pending(),
+                "the send ended before the peer read"
+            );
+            steps.send("waiting").unwrap();
+            let (sent, _lease) = send.await.unwrap();
+            let next = stream.send(Lease::from(b"next".to_vec())).unwrap().await.unwrap().0;
+            drop(blocked);
+            (sent.unwrap(), next.unwrap())
+        })
+        .unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    assert_eq!(step.recv().unwrap(), "waiting");
+    let mut bytes = alloc::vec![0; 5 + LEN + 4];
+    peer.read_exact(&mut bytes).unwrap();
+    let Outcome::Completed(sent) = task.join_blocking() else {
+        panic!("the task did not complete");
+    };
+    assert_eq!(sent, (LEN, 4));
+    let (first, rest) = bytes.split_at(5);
+    let (body, next) = rest.split_at(LEN);
+    assert_eq!((first, next), (&b"first"[..], &b"next"[..]));
+    assert!(body.iter().all(|&byte| byte == 7));
+}
+
 /// The gap of rsnetwork N319, on a movable task: as
 /// `a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls`, and the receive that
 /// waits ends after the task moved to the other worker.

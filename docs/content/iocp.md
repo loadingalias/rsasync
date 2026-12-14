@@ -268,6 +268,9 @@ starts it, which is its home:
   that waits returns, a wait completion packet gives the event to the port of the home, and its
   packet is the terminal event of the call. That costs one system call more, and on
   Windows Server 2025 it also adds latency, up to about 2 ms at p99 with 10,000 connections.
+- If the system refuses that wait completion packet, the home keeps the call and looks at its
+  event at each turn. The call then ends at its event with its exact result, and a send that runs
+  keeps its connection. While such a call runs, each wait of the port ends after at most 1 ms.
 - No packet of an operation reaches the port of another worker, so a worker that ends leaves no
   operation of another worker without its terminal event.
 

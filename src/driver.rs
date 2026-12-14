@@ -2400,6 +2400,8 @@ impl Driver {
         Some(Control {
             state,
             resources: &mut self.resources,
+            #[cfg(all(feature = "movable", target_os = "windows"))]
+            queue: &mut self.queue,
         })
     }
 
