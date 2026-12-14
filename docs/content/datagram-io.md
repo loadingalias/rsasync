@@ -7,6 +7,8 @@ that you own, which the rsasync runtime and the networking family share. Its `ud
 place of quinn-udp. With its `driver` feature, which is on by default, rsasync gives this module as
 `rsasync::udp`, so a user of rsasync adds no dependency. The io_uring driver of rsasync gives
 the same datagrams, metadata, and control messages as operations: see [UDP on the driver](udp.md).
+The `ktls` module of `rssocket` moves the record layer of a TLS connection into the kernel: see
+[Kernel TLS on any socket](kernel-tls.md).
 
 The crate is in development, and the calls on this page are not in a published release yet. It
 supports Linux on x86_64 and aarch64, with glibc or musl, macOS on aarch64, and Windows on

@@ -17,6 +17,8 @@ Linux support includes two C libraries, glibc and musl, on x86_64 and aarch64:
 
 The pinned toolchain in `rust-toolchain.toml` includes the two musl targets. The datagram calls of
 `rssocket` support the same four targets: see [Datagram I/O on any socket](datagram-io.md).
+The kernel TLS calls of `rssocket` (its `ktls` feature) also support the same four targets: see
+[Kernel TLS on any socket](kernel-tls.md).
 
 ## The io_uring driver on Linux
 

@@ -1,6 +1,6 @@
 //! The one encoding of the control messages of a datagram: the segment size, the ECN codepoint,
 //! and the local address on send; the segment size, the ECN codepoint, and the local address on
-//! receive.
+//! receive. With the `ktls` feature on Linux, also the content type of a kernel TLS record.
 
 use core::ffi::c_int;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -9,6 +9,8 @@ use core::num::NonZeroU32;
 use crate::udp::{Ecn, Metadata, ScopedIp, Transmit};
 
 use super::sys::{CMSG_HEADER, IP_PKTINFO, IP_TOS, IPPROTO_IP, IPPROTO_IPV6, IPV6_PKTINFO, IPV6_TCLASS};
+#[cfg(all(target_os = "linux", feature = "ktls"))]
+use super::sys::{SOL_TLS, TLS_GET_RECORD_TYPE, TLS_SET_RECORD_TYPE};
 #[cfg(target_os = "linux")]
 use super::sys::{SOL_UDP, UDP_GRO, UDP_SEGMENT};
 
@@ -101,19 +103,7 @@ impl Control {
     #[must_use]
     pub fn decode(&self, len: usize) -> Metadata {
         let mut metadata = Metadata::default();
-        let end = len.min(Self::LEN);
-        let mut start = 0;
-        while start + CMSG_HEADER <= end {
-            let message_len = length(&self.bytes[start..start + LEN_SIZE]);
-            let Some(stop) = start
-                .checked_add(message_len)
-                .filter(|&stop| message_len >= CMSG_HEADER && stop <= end)
-            else {
-                break;
-            };
-            let level = c_int::from_ne_bytes(array(&self.bytes[start + LEN_SIZE..start + LEN_SIZE + 4]));
-            let kind = c_int::from_ne_bytes(array(&self.bytes[start + LEN_SIZE + 4..start + CMSG_HEADER]));
-            let data = &self.bytes[start + CMSG_HEADER..stop];
+        for (level, kind, data) in self.messages(len) {
             match (level, kind) {
                 #[cfg(target_os = "linux")]
                 (SOL_UDP, UDP_GRO) if data.len() >= 4 => {
@@ -137,9 +127,46 @@ impl Control {
                 }
                 _ => {}
             }
-            start += aligned(message_len);
         }
         metadata
+    }
+
+    /// Writes the control message of a kernel TLS send: the content type of its records. Gives its
+    /// length, for `msg_controllen`.
+    #[cfg(all(target_os = "linux", feature = "ktls"))]
+    pub fn encode_record_type(&mut self, content_type: u8) -> usize {
+        self.push(0, SOL_TLS, TLS_SET_RECORD_TYPE, &[content_type])
+    }
+
+    /// Reads the content type of a received kernel TLS record from the first `len` bytes, or
+    /// `None` when they have no such message.
+    #[cfg(all(target_os = "linux", feature = "ktls"))]
+    #[must_use]
+    pub fn decode_record_type(&self, len: usize) -> Option<u8> {
+        self.messages(len)
+            .find(|&(level, kind, data)| level == SOL_TLS && kind == TLS_GET_RECORD_TYPE && !data.is_empty())
+            .map(|(_, _, data)| data[0])
+    }
+
+    /// The level, the type, and the data of each complete message in the first `len` bytes, in
+    /// order. The walk ends at a message that is not complete.
+    fn messages(&self, len: usize) -> impl Iterator<Item = (c_int, c_int, &[u8])> {
+        let end = len.min(Self::LEN);
+        let mut start = 0;
+        core::iter::from_fn(move || {
+            if start + CMSG_HEADER > end {
+                return None;
+            }
+            let message_len = length(&self.bytes[start..start + LEN_SIZE]);
+            let stop = start
+                .checked_add(message_len)
+                .filter(|&stop| message_len >= CMSG_HEADER && stop <= end)?;
+            let level = c_int::from_ne_bytes(array(&self.bytes[start + LEN_SIZE..start + LEN_SIZE + 4]));
+            let kind = c_int::from_ne_bytes(array(&self.bytes[start + LEN_SIZE + 4..start + CMSG_HEADER]));
+            let data = &self.bytes[start + CMSG_HEADER..stop];
+            start += aligned(message_len);
+            Some((level, kind, data))
+        })
     }
 
     /// Writes one control message at `start`, and gives the start of the next one.

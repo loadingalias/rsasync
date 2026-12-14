@@ -4,6 +4,8 @@
 //!
 //! - `udp` sends and receives datagrams with no wait, with segmentation offload, ECN, packet
 //!   information, and truncation.
+//! - `ktls`, with the `ktls` feature on Linux, installs the TLS 1.3 record layer of a TCP socket in
+//!   the kernel, and sends and receives records of a content type.
 //! - `SockAddrStorage`, `SockAddrInet`, `SockAddrIn`, and `SockAddrIn6` are the socket addresses
 //!   of the kernel, with their conversions to and from `SocketAddr`.
 //! - `Control` is the one encoding of the control messages, which a completion backend also uses.
@@ -11,6 +13,10 @@
 //!
 //! The declarations, the addresses, and `Control` need only `core`. The calls need the `std`
 //! feature, which is on by default.
+//!
+//! The `ktls` feature, which is off by default, adds `ktls` on Linux: kernel TLS on a TCP socket
+//! that the caller owns. The kernel then seals and opens the TLS records, an exception of the
+//! dependency contract of the family, so a build has it only by selection.
 //!
 //! The `macos-private-batch` feature, which is off by default, makes `udp::send_batch` and
 //! `udp::recv_batch` of macOS use one call for the batch: the private system calls `sendmsg_x` and
@@ -30,6 +36,12 @@ extern crate std;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod addr;
+#[cfg(all(
+    feature = "ktls",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod ktls;
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")

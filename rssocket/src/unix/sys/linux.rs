@@ -1,7 +1,7 @@
 //! The declarations of the datagram calls, their message headers, and their control messages on
 //! Linux, and of the socket calls and options that the networking family and its runtimes share.
 //!
-//! Each item agrees with `include/uapi/linux/socket.h`, `in.h`, `in6.h`, `udp.h`, `tcp.h`, `uio.h`,
+//! Each item agrees with `include/uapi/linux/socket.h`, `in.h`, `in6.h`, `udp.h`, `tcp.h`, `tls.h`, `uio.h`,
 //! `include/uapi/asm-generic/socket.h`, `include/linux/socket.h`, `include/linux/net.h`, and
 //! `include/uapi/asm-generic/errno.h` of Linux 6.1, on x86_64 and aarch64. The structures have the layout of the kernel. glibc and musl give the functions; musl
 //! declares the `size_t` length fields as an `int` and padding, which is the same memory on these
@@ -193,6 +193,141 @@ pub const EINTR: c_int = 4;
 pub const EIO: c_int = 5;
 /// `EMSGSIZE`: the datagram is larger than the path MTU, and it cannot be fragmented.
 pub const EMSGSIZE: c_int = 90;
+
+/// `TCP_ULP` (`include/uapi/linux/tcp.h`): the upper-layer protocol of a TCP socket, by its name,
+/// such as `tls`.
+#[cfg(feature = "ktls")]
+pub const TCP_ULP: c_int = 31;
+/// `SOL_TLS` (`include/linux/socket.h`), the level of the kernel TLS options and control messages.
+#[cfg(feature = "ktls")]
+pub const SOL_TLS: c_int = 282;
+/// `TLS_TX` (`include/uapi/linux/tls.h`): the crypto state of the send direction.
+#[cfg(feature = "ktls")]
+pub const TLS_TX: c_int = 1;
+/// `TLS_RX`: the crypto state of the receive direction.
+#[cfg(feature = "ktls")]
+pub const TLS_RX: c_int = 2;
+/// `TLS_SET_RECORD_TYPE`: the control message of a send, with the content type of its records.
+#[cfg(feature = "ktls")]
+pub const TLS_SET_RECORD_TYPE: c_int = 1;
+/// `TLS_GET_RECORD_TYPE`: the control message of a receive, with the content type of its record.
+#[cfg(feature = "ktls")]
+pub const TLS_GET_RECORD_TYPE: c_int = 2;
+/// `TLS_1_3_VERSION`: the protocol version of a crypto state, TLS 1.3 (`0x0304`).
+#[cfg(feature = "ktls")]
+pub const TLS_1_3_VERSION: u16 = 0x0304;
+/// `TLS_CIPHER_AES_GCM_128`: the cipher of `TLS_AES_128_GCM_SHA256`.
+#[cfg(feature = "ktls")]
+pub const TLS_CIPHER_AES_GCM_128: u16 = 51;
+/// `TLS_CIPHER_AES_GCM_256`: the cipher of `TLS_AES_256_GCM_SHA384`.
+#[cfg(feature = "ktls")]
+pub const TLS_CIPHER_AES_GCM_256: u16 = 52;
+/// `TLS_CIPHER_CHACHA20_POLY1305`: the cipher of `TLS_CHACHA20_POLY1305_SHA256`.
+#[cfg(feature = "ktls")]
+pub const TLS_CIPHER_CHACHA20_POLY1305: u16 = 54;
+
+/// `struct tls_crypto_info`: the version and the cipher of a crypto state, its first field.
+#[cfg(feature = "ktls")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TlsCryptoInfo {
+    /// The protocol version, [`TLS_1_3_VERSION`].
+    pub version: u16,
+    /// The cipher, for example [`TLS_CIPHER_AES_GCM_128`].
+    pub cipher_type: u16,
+}
+
+/// `struct tls12_crypto_info_aes_gcm_128`: the crypto state of AES-128-GCM. The kernel forms the
+/// nonce of TLS 1.3 from `salt`, then `iv`, with the record sequence number in the last 8 bytes.
+#[cfg(feature = "ktls")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TlsCryptoInfoAesGcm128 {
+    /// The version and the cipher.
+    pub info: TlsCryptoInfo,
+    /// The last 8 bytes of the IV.
+    pub iv: [u8; 8],
+    /// The key.
+    pub key: [u8; 16],
+    /// The first 4 bytes of the IV.
+    pub salt: [u8; 4],
+    /// The sequence number of the next record, in network byte order.
+    pub rec_seq: [u8; 8],
+}
+
+/// `struct tls12_crypto_info_aes_gcm_256`: the crypto state of AES-256-GCM, with the IV split as for
+/// AES-128-GCM.
+#[cfg(feature = "ktls")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TlsCryptoInfoAesGcm256 {
+    /// The version and the cipher.
+    pub info: TlsCryptoInfo,
+    /// The last 8 bytes of the IV.
+    pub iv: [u8; 8],
+    /// The key.
+    pub key: [u8; 32],
+    /// The first 4 bytes of the IV.
+    pub salt: [u8; 4],
+    /// The sequence number of the next record, in network byte order.
+    pub rec_seq: [u8; 8],
+}
+
+/// `struct tls12_crypto_info_chacha20_poly1305`: the crypto state of ChaCha20-Poly1305, with the
+/// whole IV and no salt.
+#[cfg(feature = "ktls")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TlsCryptoInfoChaCha20Poly1305 {
+    /// The version and the cipher.
+    pub info: TlsCryptoInfo,
+    /// The IV.
+    pub iv: [u8; 12],
+    /// The key.
+    pub key: [u8; 32],
+    /// The sequence number of the next record, in network byte order.
+    pub rec_seq: [u8; 8],
+}
+
+#[cfg(feature = "ktls")]
+const _: () = {
+    assert!(size_of::<TlsCryptoInfo>() == 4);
+    assert!(size_of::<TlsCryptoInfoAesGcm128>() == 40);
+    assert!(offset_of!(TlsCryptoInfoAesGcm128, key) == 12);
+    assert!(offset_of!(TlsCryptoInfoAesGcm128, salt) == 28);
+    assert!(offset_of!(TlsCryptoInfoAesGcm128, rec_seq) == 32);
+    assert!(size_of::<TlsCryptoInfoAesGcm256>() == 56);
+    assert!(offset_of!(TlsCryptoInfoAesGcm256, salt) == 44);
+    assert!(offset_of!(TlsCryptoInfoAesGcm256, rec_seq) == 48);
+    assert!(size_of::<TlsCryptoInfoChaCha20Poly1305>() == 56);
+    assert!(offset_of!(TlsCryptoInfoChaCha20Poly1305, key) == 16);
+    assert!(offset_of!(TlsCryptoInfoChaCha20Poly1305, rec_seq) == 48);
+};
+
+/// `ENOENT`: at the install of the `tls` upper-layer protocol, the kernel has no `tls` module.
+#[cfg(feature = "ktls")]
+pub const ENOENT: c_int = 2;
+/// `EBUSY`: the direction has a crypto state, and the kernel takes no next keys.
+#[cfg(feature = "ktls")]
+pub const EBUSY: c_int = 16;
+/// `EEXIST`: the socket has an upper-layer protocol.
+#[cfg(feature = "ktls")]
+pub const EEXIST: c_int = 17;
+/// `EINVAL`.
+#[cfg(feature = "ktls")]
+pub const EINVAL: c_int = 22;
+/// `ENOPROTOOPT`.
+#[cfg(feature = "ktls")]
+pub const ENOPROTOOPT: c_int = 92;
+/// `EOPNOTSUPP`.
+#[cfg(feature = "ktls")]
+pub const EOPNOTSUPP: c_int = 95;
+/// `ENOTCONN`: the socket is not connected.
+#[cfg(feature = "ktls")]
+pub const ENOTCONN: c_int = 107;
+/// `EKEYEXPIRED`: the peer sent a KeyUpdate, and the receive direction waits for its next keys.
+#[cfg(feature = "ktls")]
+pub const EKEYEXPIRED: c_int = 127;
 
 #[cfg(feature = "std")]
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]

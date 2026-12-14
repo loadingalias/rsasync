@@ -229,6 +229,7 @@ checksum = "e104be3abddebfbeb6b789e869de2cfa8c9129ded62b076f3b9bfc7f0e8314bd"
 name = "rssocket"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "rscrypto",
  "tokio",
 ]
 

@@ -15,10 +15,19 @@ std = []
 # On macOS, `udp::send_batch` and `udp::recv_batch` use one system call for the batch: the private calls
 # `sendmsg_x` and `recvmsg_x`. It has no effect on another target, so iOS never builds them.
 macos-private-batch = ["std"]
+# On Linux, kernel TLS (kTLS) on a TCP socket that the caller owns: the install of the TLS 1.3
+# record layer, the sends and receives of a record type, and the report. The kernel then seals and
+# opens the records, an exception of the dependency contract of the family, so the feature is off by
+# default, and the feature graph of a build shows its absence. It has no effect on another target.
+ktls = ["std"]
 
 # The tests of datagram I/O through a socket that Tokio owns.
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dev-dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt"] }
+
+# The kTLS tests open and seal each record with the AEAD of rscrypto, independently of the kernel.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rscrypto = { workspace = true, features = ["alloc", "aes-gcm", "chacha20poly1305"] }
 
 [lints]
 workspace = true
