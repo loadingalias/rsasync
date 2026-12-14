@@ -280,7 +280,12 @@ a p99 of 102 µs: the work of the pool, as on Linux.
 - When a worker holds its thread in a long poll, another worker takes the packets of its port, as
   on the other backends ([A task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker)).
 
-IPC streams, pipe ends, files, children, and signal streams have no movable type on Windows.
+A movable pipe end takes the same two paths. Its handle joins the port of the worker of its first
+operation, and an operation at another worker ends at the event of its slot. A movable child has
+its exit wait at the worker that spawned or adopted it, and a kill runs at once on any worker. A
+movable signal stream has its home at the worker that registered it.
+
+IPC streams and files have no movable type on Windows.
 
 ## Helper threads
 

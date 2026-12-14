@@ -3102,6 +3102,7 @@ impl Driver {
             skips: owned.skips,
             file: owned.file.is_some(),
             ring: ring && owned.medium == Medium::File,
+            away: false,
         };
         let directions = &mut owned.directions;
         let clear = directions.kept.is_none()

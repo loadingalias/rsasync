@@ -151,6 +151,8 @@ pub(crate) struct Token {
     pub(crate) file: bool,
     /// The handle is a file of the ring, which no port holds.
     pub(crate) ring: bool,
+    /// The handle is on another port, or on none: its call ends at the event of its slot.
+    pub(crate) away: bool,
 }
 
 /// The most bytes that one file operation moves: a completion gives its count as an `i32`, so the
@@ -823,7 +825,7 @@ impl Port {
                     accepted: None,
                     link: None,
                     follows: previous.is_some(),
-                    plain: token.is_none(),
+                    plain: token.is_none_or(|token| token.away),
                 });
                 match previous.and_then(|previous| self.slots[previous as usize].as_mut()) {
                     Some(slot) => slot.link = Some(index),
@@ -1763,7 +1765,15 @@ unsafe fn file_call(slot: &Slot, overlapped: *mut Overlapped) -> Returned {
         ring::IORING_OP_ACCEPT => unsafe { sys::ConnectNamedPipe(file, overlapped) },
         _ => return Returned::Failed(sys::ERROR_INVALID_PARAMETER),
     };
-    returned(succeeded != 0, 0)
+    // A call that ended at its return wrote its count in the `OVERLAPPED`. A handle of another
+    // port queues no packet for it, so the count comes from there.
+    let bytes = if succeeded == 0 {
+        0
+    } else {
+        // SAFETY: the call ended, so the kernel writes its `OVERLAPPED` no more.
+        unsafe { transferred(overlapped) }
+    };
+    returned(succeeded != 0, bytes)
 }
 
 /// One `WSARecv` of up to `len` bytes at `buffer` on the socket `fd`, overlapped with

@@ -312,12 +312,13 @@ kill at a deadline when the child ignores `SIGTERM`.
 
 ## Use child processes from a movable task
 
-A movable task uses `rsasync::movable::Child`, on Linux and macOS. Windows has no movable child
-yet. The type is `Send`, so a child moves with its task
+A movable task uses `rsasync::movable::Child`, on Linux, macOS, and Windows. The type is `Send`,
+so a child moves with its task
 to each worker that polls it. The calls have the names and the outputs of the local calls:
 `Child::spawn(command, options)`, `Child::adopt(child, options)`,
-`Child::adopt_pidfd(process, options)` (Linux), `wait()`, `signal(signal)`, `kill()`,
-`signal_tree(signal)`, `kill_tree()`, and `close()`.
+`Child::adopt_pidfd(process, options)` (Linux), `Child::adopt_process(process, job, end)`
+(Windows), `wait()`, `kill()`, `kill_tree()`, and `close()`, and on Linux and macOS
+`signal(signal)` and `signal_tree(signal)`.
 
 The home of a child is the driver of the worker that spawns or adopts it, for the life of the
 child. That driver keeps the child slot, observes the exit, and reaps the child once. When the task

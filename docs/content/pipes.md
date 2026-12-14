@@ -145,8 +145,9 @@ calls. The rules of [TCP from a task](tcp.md#use-tcp-from-a-task) apply. The typ
 
 ## Use pipes from a movable task
 
-A movable task uses `rsasync::movable::PipeReader` and `rsasync::movable::PipeWriter`, on Linux
-and macOS. Windows has no movable pipe end yet. The types
+A movable task uses `rsasync::movable::PipeReader` and `rsasync::movable::PipeWriter`, on Linux,
+macOS, and Windows. On Windows, a pipe end is an `OwnedHandle` that is open for overlapped I/O, as
+for the driver. The types
 are `Send`, so a pipe end moves with its task to each worker that polls it. `PipeReader::adopt(fd)`
 and `PipeWriter::adopt(fd)` take a pipe end with the checks of `Driver::adopt_reader` and
 `Driver::adopt_writer`. The pipe end owns its descriptor and takes no resource slot of a driver.

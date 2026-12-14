@@ -1118,7 +1118,7 @@ fn again_poll(slot: &Slot, process: &Process) -> Sqe {
     }
 }
 
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 impl Driver {
     /// Takes `child` for a movable child, with `options`, as [`Driver::adopt_child`] does, with no
     /// resource slot for its pipe ends.
@@ -1148,6 +1148,24 @@ impl Driver {
         options: ChildOptions,
     ) -> Result<MovableChild, Refused<OwnedFd>> {
         let registration = self.adopt_into_slot(process, options, Owner::Movable, adopted_pidfd)?;
+        Ok(self.movable_child(registration))
+    }
+
+    /// Takes the child of the process handle `process` for a movable child, with `job` and `end`,
+    /// as [`Driver::adopt_process`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Driver::adopt_process`].
+    #[cfg(target_os = "windows")]
+    pub(crate) fn adopt_process_movable(
+        &mut self,
+        process: OwnedHandle,
+        job: Option<OwnedHandle>,
+        end: End,
+    ) -> Result<MovableChild, Refused<(OwnedHandle, Option<OwnedHandle>)>> {
+        let options = ChildOptions::new().end(end);
+        let registration = self.adopt_into_slot((process, job), options, Owner::Movable, adopted_process)?;
         Ok(self.movable_child(registration))
     }
 }
@@ -1252,7 +1270,7 @@ impl Owner {
     const fn streams(self, streams: u32) -> u32 {
         match self {
             Self::Driver => streams,
-            #[cfg(all(feature = "movable", unix))]
+            #[cfg(feature = "movable")]
             Self::Movable => 0,
         }
     }
@@ -1272,7 +1290,7 @@ pub(crate) struct Registration {
 #[derive(Debug)]
 pub(crate) enum Registered {
     Driver(Child),
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     Movable(MovableChild),
 }
 
@@ -1280,7 +1298,7 @@ pub(crate) enum Registered {
 /// through which a signal reaches it from any thread, and the parent ends of its piped standard
 /// streams, which no driver owns. Each pipe end has `O_NONBLOCK` as each worker of the backend
 /// needs it.
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 #[derive(Debug)]
 pub(crate) struct MovableChild {
     pub(crate) pid: u32,
@@ -1293,7 +1311,7 @@ pub(crate) struct MovableChild {
 
 /// The lock of the slot of a movable child at its home, through which a signal reaches the child
 /// from any thread ([`Unreaped`]).
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 #[derive(Debug)]
 pub(crate) struct Signals {
     locks: Locks,
@@ -1301,10 +1319,11 @@ pub(crate) struct Signals {
     generation: u32,
 }
 
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 impl Signals {
     /// Sends `signal` to the child, or to each process of its tree when `tree` holds, as
     /// [`Driver::signal_child`] and [`Driver::signal_tree`] do.
+    #[cfg(unix)]
     pub(crate) fn send(&self, signal: Signal, tree: bool) -> Result<(), SignalChildError> {
         self.raw(signal.as_raw(), tree)
     }
@@ -1324,14 +1343,14 @@ impl Signals {
 pub(crate) fn spawned_child(result: i32, held: &mut Held) -> Option<io::Result<Child>> {
     Some(match registered(result, held) {
         Ok(Registered::Driver(child)) => Ok(child),
-        #[cfg(all(feature = "movable", unix))]
+        #[cfg(feature = "movable")]
         Ok(Registered::Movable(_)) => Err(io::Error::from_raw_os_error(EIO)),
         Err(error) => Err(error),
     })
 }
 
 /// The output of the spawn of a movable child: its parts, or the error of the spawn.
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 pub(crate) fn spawned_movable(result: i32, held: &mut Held) -> Option<io::Result<MovableChild>> {
     Some(registered(result, held).and_then(|registered| match registered {
         Registered::Movable(child) => Ok(child),
@@ -1748,8 +1767,8 @@ impl Driver {
 
     /// The parts of the movable child of `registration`: each pipe end gets `O_NONBLOCK` as each
     /// worker of the backend needs it, and the lock of its slot lets a signal reach it from any
-    /// thread.
-    #[cfg(all(feature = "movable", unix))]
+    /// thread. On Windows, a pipe end with no overlapped I/O closes.
+    #[cfg(feature = "movable")]
     fn movable_child(&self, registration: Registration) -> MovableChild {
         let Registration {
             id,
@@ -1757,10 +1776,14 @@ impl Driver {
             exit,
             pipes: [stdin, stdout, stderr],
         } = registration;
+        #[cfg(unix)]
         let nonblocking = self.polls_pipes();
         // A pipe end whose flag does not change closes: no worker can wait on it.
         let flagged = |fd: Option<PipeEnd>| {
-            fd.filter(|fd| super::pipe::set_nonblocking(std::os::fd::AsFd::as_fd(fd), nonblocking))
+            cfg_select! {
+                unix => fd.filter(|fd| super::pipe::set_nonblocking(std::os::fd::AsFd::as_fd(fd), nonblocking)),
+                _ => fd.filter(super::pipe::waits),
+            }
         };
         MovableChild {
             pid,
@@ -1779,7 +1802,7 @@ impl Driver {
     /// The child of `registration` for the owner that its slot names: a child of the driver, or a
     /// movable child. The pipe ends of the child took `reserved` resource slots.
     fn registered(&mut self, registration: Registration, reserved: u32) -> Registered {
-        #[cfg(all(feature = "movable", unix))]
+        #[cfg(feature = "movable")]
         if self.children.owner(registration.id.index) == Owner::Movable {
             self.resources.unreserve(reserved);
             return Registered::Movable(self.movable_child(registration));
@@ -1939,4 +1962,4 @@ pub(super) mod tests;
 #[cfg(test)]
 #[cfg(all(not(loom), target_os = "windows"))]
 #[path = "process/windows_tests.rs"]
-mod windows_tests;
+pub(super) mod windows_tests;

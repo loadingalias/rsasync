@@ -26,9 +26,9 @@ use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::capacity::Budget;
 
 /// The variable that names the role of a child.
-const ROLE: &str = "RSASYNC_CHILD_ROLE";
+pub(crate) const ROLE: &str = "RSASYNC_CHILD_ROLE";
 /// `CREATE_NEW_PROCESS_GROUP` (`winbase.h`): the child leads a process group of the console.
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+pub(crate) const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
 /// `CTRL_BREAK_EVENT` (`wincon.h`).
 const CTRL_BREAK_EVENT: u32 = 1;
 /// `STATUS_CONTROL_C_EXIT`: the exit code that the default console handler gives.
@@ -109,7 +109,7 @@ unsafe extern "system" {
 }
 
 /// Runs the role of this process when it is a child of a test, and then ends the process.
-fn run_role() {
+pub(crate) fn run_role() {
     let Ok(role) = std::env::var(ROLE) else {
         return;
     };
@@ -120,6 +120,17 @@ fn run_role() {
             std::process::exit(3);
         }
         "sleep" => std::thread::sleep(Duration::from_secs(600)),
+        // Writes the first line of its input to its error stream, and ends with 3.
+        "line" => {
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .expect("the child reads its input");
+            std::io::stderr()
+                .write_all(line.as_bytes())
+                .expect("the error stream takes the line");
+            std::process::exit(3);
+        }
         // Copies its input to its output and its error stream.
         "copy" => {
             let mut input = std::io::stdin().lock();
@@ -167,7 +178,7 @@ fn run_role() {
 }
 
 /// A command of the test binary that runs the test `name` with `role`.
-fn role(name: &str, role: &str) -> Command {
+pub(crate) fn role(name: &str, role: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().expect("the test binary"));
     command
         .args(["--exact", name, "--nocapture"])
@@ -293,7 +304,7 @@ fn job_memory(job: &OwnedHandle) -> usize {
 
 /// Whether the process `pid` ends within `ms` milliseconds. With `kill`, the test ends it first.
 #[expect(unsafe_code, reason = "the calls name no memory")]
-fn ends(pid: u32, ms: u32, kill: bool) -> bool {
+pub(crate) fn ends(pid: u32, ms: u32, kill: bool) -> bool {
     // SAFETY: the call names no memory.
     let process = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
     if process.is_null() {
@@ -308,6 +319,65 @@ fn ends(pid: u32, ms: u32, kill: bool) -> bool {
         }
         WaitForSingleObject(process.as_raw_handle(), ms) == WAIT_OBJECT_0
     }
+}
+
+/// Gives this process a console when it has none: a child shares the console of the test.
+#[expect(unsafe_code, reason = "the call names no memory")]
+pub(crate) fn console() {
+    // SAFETY: the call names no memory, and fails when the process has a console.
+    unsafe { AllocConsole() };
+}
+
+/// Sends a Ctrl-Break to each process of the process group `group` of the console.
+#[expect(unsafe_code, reason = "the call names no memory")]
+pub(crate) fn send_break(group: u32) {
+    // SAFETY: the call names no memory.
+    let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group) };
+    assert!(sent != 0, "the event goes: {}", std::io::Error::last_os_error());
+}
+
+/// A named pipe of one instance: its server end, which is open for overlapped I/O and reads when
+/// `reads` holds and else writes, and its client end, a file whose calls wait. The tests of the
+/// movable pipe ends use it.
+#[cfg(feature = "movable")]
+#[expect(
+    unsafe_code,
+    reason = "the call reads the name during the call, and gives a new handle"
+)]
+pub(crate) fn overlapped_pipe(reads: bool) -> (OwnedHandle, std::fs::File) {
+    use super::super::iocp::sys;
+    static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let next = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let path = alloc::format!(r"\\.\pipe\rsasync-test-{}-{next}", std::process::id());
+    let name = path.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // `PIPE_ACCESS_INBOUND` and `PIPE_ACCESS_OUTBOUND` (`winbase.h`).
+    let access = if reads { 0x1 } else { 0x2 };
+    // SAFETY: the name ends with 0 and lives during the call, and null attributes are allowed.
+    let server = unsafe {
+        sys::CreateNamedPipeW(
+            name.as_ptr(),
+            access | sys::FILE_FLAG_OVERLAPPED | sys::FILE_FLAG_FIRST_PIPE_INSTANCE,
+            sys::PIPE_BYTES | sys::PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            1 << 16,
+            1 << 16,
+            0,
+            core::ptr::null_mut(),
+        )
+    };
+    assert!(
+        server.addr() != sys::INVALID_HANDLE_VALUE,
+        "the pipe: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: the call gave a new handle, which nothing else owns.
+    let server = unsafe { OwnedHandle::from_raw_handle(server) };
+    let client = std::fs::OpenOptions::new()
+        .read(!reads)
+        .write(reads)
+        .open(&path)
+        .expect("the client opens the pipe");
+    (server, client)
 }
 
 /// Receives on `reader` until the end of the stream.
@@ -655,12 +725,9 @@ fn an_adoption_refuses_a_read_end_with_no_overlapped_io_and_a_wrong_direction() 
 /// child. With an escalation from the second delivery, the handler declines the second, and the
 /// default handler of the system ends the child.
 #[test]
-#[expect(unsafe_code, reason = "the calls name no memory")]
 fn a_break_reaches_the_stream_of_a_child_and_the_second_ends_it_by_escalation() {
     run_role();
-    // A child shares the console of the test; with no console, the test makes one.
-    // SAFETY: the call names no memory, and fails when the process has a console.
-    unsafe { AllocConsole() };
+    console();
     let mut command = role(
         &name("a_break_reaches_the_stream_of_a_child_and_the_second_ends_it_by_escalation"),
         "break",
@@ -669,15 +736,10 @@ fn a_break_reaches_the_stream_of_a_child_and_the_second_ends_it_by_escalation() 
     let mut child = command.spawn().expect("the test host starts the child");
     let mut lines = BufReader::new(child.stdout.take().expect("the output")).lines();
     let mut until = |wanted: &str| lines.any(|line| line.is_ok_and(|line| line == wanted));
-    let send = || {
-        // SAFETY: the call names no memory.
-        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
-        assert!(sent != 0, "the event goes: {}", std::io::Error::last_os_error());
-    };
     assert!(until("ready"), "the child registers");
-    send();
+    send_break(child.id());
     assert!(until("first"), "the first event reaches the stream");
-    send();
+    send_break(child.id());
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().expect("the test waits") {

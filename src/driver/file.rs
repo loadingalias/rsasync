@@ -2254,6 +2254,7 @@ impl Driver {
                         skips: false,
                         file: true,
                         ring: self.resources.registrar.ring,
+                        away: false,
                     };
                     // SAFETY: the entry names only the resources of its operation, which the home
                     // keeps until its terminal event, and its file, which stays open until its

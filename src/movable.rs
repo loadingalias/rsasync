@@ -1,6 +1,7 @@
 //! The I/O types of a movable task: TCP resources, UDP sockets, IPC streams, pipe ends, files and
 //! directories, and child processes that are `Send`, so that a task keeps them on each worker that
-//! polls it, and `signal` streams. Windows has the TCP and UDP types.
+//! polls it, and `signal` streams. Windows has the TCP and UDP types, the pipe ends, the child
+//! processes, and the `signal` streams.
 //!
 //! A call of this module submits its operation to the driver of the owner of the thread that makes
 //! the call: a worker of a [`Runtime`](crate::runtime::Runtime), or the owner of
@@ -83,10 +84,11 @@ use std::io;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "windows")]
+use std::os::windows::io::OwnedHandle;
+#[cfg(target_os = "windows")]
 use std::os::windows::io::OwnedSocket as OwnedFd;
 #[cfg(unix)]
 use std::path::Path;
-#[cfg(unix)]
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
@@ -96,8 +98,9 @@ use crate::driver::{
     self, Accepted, Closed, Direction, Ended, Held, PlainFd, QueueHandle, Refused, Regions, SendLimits, TcpOptions,
     Watched,
 };
+use crate::driver::{ChildOptions, MovableChild, PipeEnd, Room, SignalChildError, Wait};
 #[cfg(unix)]
-use crate::driver::{ChildOptions, MovableChild, Peer, Room, Signal, SignalChildError, Single, Stale, Wait};
+use crate::driver::{Peer, Signal, Single, Stale};
 use crate::local::{rewrap, submit_any};
 
 #[cfg(unix)]
@@ -721,29 +724,28 @@ impl IpcStream {
 /// A receive borrows the reader, so one receive runs at a time. The stream rules of a
 /// [`TcpStream`] apply: a dropped receive leaves its bytes to the next receive. A drop of the
 /// reader cancels its receive, and closes the descriptor when the receive ended.
-#[cfg(unix)]
 #[derive(Debug)]
 pub struct PipeReader {
     pipe: PlainFd,
     read: Direction,
 }
 
-#[cfg(unix)]
 impl PipeReader {
     /// Takes `fd`, the read end of a pipe or a FIFO, as
     /// [`local::PipeReader::adopt`](crate::local::PipeReader::adopt) does, with no resource slot of
-    /// a driver: the reader owns the descriptor. The descriptor gets `O_NONBLOCK` where the backend
-    /// reads a pipe after a poll of its readiness, and loses it where the ring waits on the pipe,
-    /// so each worker of the runtime reads it with no thread that waits. The memory of the reader
-    /// is charged to the budget of the runtime.
+    /// a driver: the reader owns the descriptor. On Linux and macOS, the descriptor gets
+    /// `O_NONBLOCK` where the backend reads a pipe after a poll of its readiness, and loses it
+    /// where the ring waits on the pipe. On Windows, `fd` is a handle that is open for overlapped
+    /// I/O. So each worker of the runtime reads it with no thread that waits. The memory of the
+    /// reader is charged to the budget of the runtime.
     ///
     /// # Errors
     ///
     /// A refusal, with `fd`, that gives `Reason::NotPipe` or `Reason::Direction`,
-    /// `Reason::Unsupported` when the flag of the descriptor does not change, `Reason::Budget` or
-    /// `Reason::Allocation` for its memory, or `Reason::NoDriver` when no driver runs on this
-    /// thread.
-    pub fn adopt(fd: OwnedFd) -> Result<Self, Refused<OwnedFd>> {
+    /// `Reason::Unsupported` when the flag of the descriptor does not change or the handle has no
+    /// overlapped I/O, `Reason::Budget` or `Reason::Allocation` for its memory, or
+    /// `Reason::NoDriver` when no driver runs on this thread.
+    pub fn adopt(fd: PipeEnd) -> Result<Self, Refused<PipeEnd>> {
         let pipe = submit_any(fd, |driver, fd| driver.adopt_plain_pipe(fd, true))?;
         Ok(Self {
             pipe,
@@ -789,21 +791,19 @@ impl PipeReader {
 /// apply: a dropped send runs on, and a failed or partial dropped send fails the writer. A drop of
 /// the writer cancels its send and closes the descriptor when the send ended: the reader then reads
 /// the end of the stream.
-#[cfg(unix)]
 #[derive(Debug)]
 pub struct PipeWriter {
     pipe: PlainFd,
     write: Direction,
 }
 
-#[cfg(unix)]
 impl PipeWriter {
     /// Takes `fd`, the write end of a pipe or a FIFO, as [`PipeReader::adopt`] takes a read end.
     ///
     /// # Errors
     ///
     /// As for [`PipeReader::adopt`].
-    pub fn adopt(fd: OwnedFd) -> Result<Self, Refused<OwnedFd>> {
+    pub fn adopt(fd: PipeEnd) -> Result<Self, Refused<PipeEnd>> {
         let pipe = submit_any(fd, |driver, fd| driver.adopt_plain_pipe(fd, false))?;
         Ok(Self {
             pipe,
@@ -867,7 +867,6 @@ impl PipeWriter {
 ///
 /// Its end policy applies at [`Child::close`] and at its drop, at its home: a child with `End::Kill`
 /// dies, and a child with `End::Keep` runs on, and its home still reaps it.
-#[cfg(unix)]
 #[derive(Debug)]
 pub struct Child {
     /// The write end of the standard input, when the command piped it.
@@ -882,10 +881,8 @@ pub struct Child {
 }
 
 /// The memory of each piped standard stream of a child, in the order input, output, error.
-#[cfg(unix)]
 type Rooms = [Option<Room>; 3];
 
-#[cfg(unix)]
 impl Child {
     /// The memory of a pipe end for each stream that `piped` names.
     fn rooms(piped: [bool; 3]) -> Result<Rooms, driver::Reason> {
@@ -904,7 +901,7 @@ impl Child {
             stderr,
         } = parts;
         let [stdin_room, stdout_room, stderr_room] = rooms;
-        let pipe = |fd: Option<OwnedFd>, room: Option<Room>| fd.zip(room).map(|(fd, room)| room.pipe(fd));
+        let pipe = |fd: Option<PipeEnd>, room: Option<Room>| fd.zip(room).map(|(fd, room)| room.pipe(fd));
         let reader = |pipe| PipeReader {
             pipe,
             read: Direction::default(),
@@ -988,6 +985,28 @@ impl Child {
         Ok(Self::with_rooms(parts, [None, None, None]))
     }
 
+    /// Takes the child of the process handle `process`, which you started with a spawn path of
+    /// your own, with the end `end`, as
+    /// [`local::Child::adopt_process`](crate::local::Child::adopt_process) does, with the driver of
+    /// this worker as the home of the child. With `job`, the Job Object that holds the child is
+    /// its tree.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `process` and `job`, with the reasons of `Driver::adopt_process`, or
+    /// `Reason::NoDriver` when no driver runs on this thread.
+    #[cfg(target_os = "windows")]
+    pub fn adopt_process(
+        process: OwnedHandle,
+        job: Option<OwnedHandle>,
+        end: driver::End,
+    ) -> Result<Self, Refused<(OwnedHandle, Option<OwnedHandle>)>> {
+        let parts = submit_any((process, job), |driver, (process, job)| {
+            driver.adopt_process_movable(process, job, end)
+        })?;
+        Ok(Self::with_rooms(parts, [None, None, None]))
+    }
+
     /// The process ID of the child.
     #[must_use]
     pub const fn id(&self) -> u32 {
@@ -1008,15 +1027,19 @@ impl Child {
     ///
     /// `SignalChildError::Reaped` after the reap, also after a reap by another waiter of the
     /// process, and `SignalChildError::System` when the system refuses the signal.
+    #[cfg(unix)]
     pub fn signal(&self, signal: Signal) -> Result<(), SignalChildError> {
         self.signals.send(signal, false)
     }
 
-    /// Kills the child (`SIGKILL`), as [`Child::signal`] signals it. The wait then gives the status.
+    /// Kills the child, at once on this worker, as
+    /// [`local::Child::kill`](crate::local::Child::kill) does: with `SIGKILL`, and on Windows
+    /// through its process handle. The wait then gives the status.
     ///
     /// # Errors
     ///
-    /// As for [`Child::signal`].
+    /// `SignalChildError::Reaped` after the reap, also after a reap by another waiter of the
+    /// process, and `SignalChildError::System` when the system refuses the kill.
     pub fn kill(&self) -> Result<(), SignalChildError> {
         self.signals.kill(false)
     }
@@ -1027,15 +1050,18 @@ impl Child {
     /// # Errors
     ///
     /// As for [`Child::signal`], and `SignalChildError::NoTree` for a child with no tree.
+    #[cfg(unix)]
     pub fn signal_tree(&self, signal: Signal) -> Result<(), SignalChildError> {
         self.signals.send(signal, true)
     }
 
-    /// Kills (`SIGKILL`) each process of the tree of the child, as [`Child::signal_tree`] does.
+    /// Kills each process of the tree of the child, as
+    /// [`local::Child::kill_tree`](crate::local::Child::kill_tree) does: with `SIGKILL` to its
+    /// process group, and on Windows through its Job Object.
     ///
     /// # Errors
     ///
-    /// As for [`Child::signal_tree`].
+    /// As for [`Child::kill`], and `SignalChildError::NoTree` for a child with no tree.
     pub fn kill_tree(&self) -> Result<(), SignalChildError> {
         self.signals.kill(true)
     }
@@ -1058,7 +1084,6 @@ impl Child {
 ///
 /// The [`SignalError`](driver::SignalError) of the driver, and `NoDriver` when no driver runs on
 /// this thread.
-#[cfg(unix)]
 pub fn signal(
     signal: driver::Signal,
     escalation: driver::Escalation,

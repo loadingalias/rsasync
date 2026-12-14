@@ -171,6 +171,8 @@ pub(crate) use file::{
     Target, finished, length_of, read as file_read, read_exact as file_read_exact, read_vectored as file_read_vectored,
     written as file_written, written_regions as file_written_regions,
 };
+#[cfg(feature = "movable")]
+pub(crate) use pipe::End as PipeEnd;
 #[cfg(all(feature = "movable", target_os = "linux"))]
 pub(crate) use plain::recv_now;
 #[cfg(feature = "movable")]
@@ -179,12 +181,14 @@ pub(crate) use plain::{
     options as plain_options, peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
     udp_socket as plain_udp_socket,
 };
+#[cfg(feature = "movable")]
+pub(crate) use plain::{Room, unroomed};
 #[cfg(all(feature = "movable", unix))]
 pub(crate) use plain::{
-    Room, Single, connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made,
-    opened_file as plain_opened_file, unroomed,
+    Single, connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made,
+    opened_file as plain_opened_file,
 };
-#[cfg(all(feature = "movable", unix))]
+#[cfg(feature = "movable")]
 pub(crate) use process::{Exit, MovableChild, Signals, spawned_movable};
 #[cfg(feature = "movable")]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
@@ -197,7 +201,7 @@ pub(crate) use udp::{received_datagram, sent_batch, sent_datagram};
 pub(crate) enum Owner {
     #[default]
     Driver,
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(feature = "movable")]
     Movable,
 }
 
@@ -3015,6 +3019,7 @@ impl Driver {
                     skips: owned.skips,
                     file: owned.file.is_some(),
                     ring: ring && owned.medium == Medium::File,
+                    away: false,
                 });
             #[cfg(all(feature = "movable", target_os = "windows"))]
             let token = token.or(joined);

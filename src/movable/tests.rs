@@ -17,25 +17,22 @@ use std::net;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
 #[cfg(target_os = "windows")]
-use std::os::windows::io::{AsRawSocket as _, OwnedSocket as OwnedFd};
-#[cfg(unix)]
+use std::os::windows::io::{AsRawSocket as _, OwnedHandle, OwnedSocket as OwnedFd};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
+use super::{Child, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket};
 #[cfg(unix)]
-use super::{Child, Directory, File, IpcListener, IpcStream, PipeReader, PipeWriter};
-use super::{TcpListener, TcpStream, UdpSocket};
+use super::{Directory, File, IpcListener, IpcStream};
 use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::driver::{
     Backend, Close, Config, Datagram, Datagrams, ECANCELED, Reason, SendCount, SendLimits, TcpOptions, UdpOptions,
 };
+use crate::driver::{ChildOptions, End, Escalation, Regions, Signal, SignalChildError, Tree};
 #[cfg(unix)]
-use crate::driver::{
-    ChildOptions, End, Escalation, Length, OpenOptions, Regions, Signal, SignalChildError, Stale, SyncMode, Tree,
-    WriteMode,
-};
+use crate::driver::{Length, OpenOptions, Stale, SyncMode, WriteMode};
 use crate::runtime::Runtime;
 use crate::sync::Arc;
 use crate::task::tests::{next_wake, wake_after};
@@ -1330,18 +1327,27 @@ fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
 /// thread writes the bytes of the receive, and reads the bytes of the send, only after the task
 /// moved. The send has more bytes than a pipe holds, so it waits for the reader. Its count
 /// depends on the backend, and each count is exact.
-#[cfg(unix)]
 fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     let runtime = runtime(backend);
-    let (read, mut peer_write) = std::io::pipe().unwrap();
-    let (mut peer_read, write) = std::io::pipe().unwrap();
+    #[cfg(unix)]
+    let ((read, mut peer_write), (mut peer_read, write)) = {
+        let (read, peer_write) = std::io::pipe().unwrap();
+        let (peer_read, write) = std::io::pipe().unwrap();
+        ((OwnedFd::from(read), peer_write), (peer_read, OwnedFd::from(write)))
+    };
+    // A pipe end of Windows must be open for overlapped I/O, which `std::io::pipe` does not give.
+    #[cfg(target_os = "windows")]
+    let ((read, mut peer_write), (mut peer_read, write)) = {
+        let (write, peer_read) = crate::driver::tests::overlapped_pipe(false);
+        (crate::driver::tests::overlapped_pipe(true), (peer_read, write))
+    };
     let (steps, step) = mpsc::channel::<&'static str>();
     let task = runtime
         .handle()
         .unwrap()
         .spawn_movable(async move {
-            let mut reader = PipeReader::adopt(OwnedFd::from(read)).unwrap();
-            let mut writer = PipeWriter::adopt(OwnedFd::from(write)).unwrap();
+            let mut reader = PipeReader::adopt(read).unwrap();
+            let mut writer = PipeWriter::adopt(write).unwrap();
             let home = thread::current().id();
             let mut receive = reader.recv(buffer(64)).unwrap();
             let blocked = leave().await;
@@ -1352,8 +1358,17 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
             let (received, bytes) = output.unwrap();
             assert_eq!((received.unwrap(), bytes.bytes()), (4, &b"ping"[..]));
 
+            // The first send is at one worker: on Windows, the pipe joins its port. The next send
+            // starts at the other worker and waits there, because the peer reads nothing yet and
+            // the pipe holds less than its bytes. So it ends at that worker, not at the port that
+            // holds the pipe.
+            let first = thread::current().id();
+            let (sent, _lease) = writer.send(Lease::from(b"first".to_vec())).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap(), 5);
+            let first_blocked = away_from(first).await;
             let home = thread::current().id();
             let mut send = writer.send(Lease::from(alloc::vec![7; 1 << 20])).unwrap();
+            drop(first_blocked);
             let blocked = leave().await;
             assert!(poll_once(&mut send).await.is_pending());
             drop(blocked);
@@ -1379,7 +1394,9 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
         panic!("the task did not complete");
     };
     assert!(sent > 0);
-    let (sent_bytes, rest) = bytes.split_at(sent);
+    let (first, rest) = bytes.split_at(5);
+    let (sent_bytes, rest) = rest.split_at(sent);
+    assert_eq!(first, b"first");
     assert!(sent_bytes.iter().all(|&byte| byte == 7));
     assert_eq!(rest, b"pong");
 }
@@ -1716,83 +1733,128 @@ fn exists(pid: u32) -> bool {
     unsafe { kill(pid.cast_signed(), 0) == 0 }
 }
 
+/// Whether the process `pid` runs.
+#[cfg(target_os = "windows")]
+fn exists(pid: u32) -> bool {
+    !crate::driver::tests::ends(pid, 0, false)
+}
+
+/// The command of a child of the test `case` that runs `role`: `line` writes the first line of its
+/// input to its error stream and ends with 3, `exit` ends with 3 after its input ends, `sleep`
+/// waits, and `tree` starts a grandchild that waits. It is a shell on Linux and macOS, and on
+/// Windows the test binary again, which runs the role at the start of the test
+/// (`driver::tests::run_role`).
+#[cfg_attr(
+    unix,
+    expect(unused_variables, reason = "only a child of Windows runs the test again")
+)]
+fn child(backend: Backend, case: &str, role: &str) -> Command {
+    cfg_select! {
+        unix => {
+            let script = match role {
+                "line" => "read line; echo \"$line\" >&2; exit 3",
+                "exit" => "cat > /dev/null; exit 3",
+                "sleep" => "exec sleep 30",
+                _ => "sleep 30 & wait",
+            };
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        }
+        _ => {
+            let module = if backend == Backend::Iocp { "iocp" } else { "io_ring" };
+            crate::driver::tests::role(&alloc::format!("movable::tests::{module}::{case}"), role)
+        }
+    }
+}
+
+/// Whether `status` is the status of a killed child: `SIGKILL`, and on Windows the exit code 1.
+fn killed(status: std::process::ExitStatus) -> bool {
+    cfg_select! {
+        unix => std::os::unix::process::ExitStatusExt::signal(&status) == Some(9),
+        _ => status.code() == Some(1),
+    }
+}
+
 /// R412: each call of a movable child runs while its task moves, with the outcome of the local
 /// type. The home of each child is the worker that spawns it. The wait starts there and gives the
-/// status on the other worker, while the pipe ends of the child move with the task. Each signal
+/// status on the other worker, while the pipe ends of the child move with the task. Each kill
 /// runs on the other worker while the home is blocked, so it needs no turn of the home.
-#[cfg(unix)]
 fn a_movable_child_runs_each_call_while_its_task_moves(backend: Backend) {
+    const CASE: &str = "a_movable_child_runs_each_call_while_its_task_moves";
+    #[cfg(target_os = "windows")]
+    crate::driver::tests::run_role();
     let runtime = runtime(backend);
     let task = runtime
         .handle()
         .unwrap()
-        .spawn_movable(async {
+        .spawn_movable(async move {
             let home = thread::current().id();
-            let mut command = Command::new("/bin/sh");
-            command
-                .args(["-c", "read line; echo \"$line\"; exit 3"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped());
+            let mut command = child(backend, CASE, "line");
+            command.stdin(Stdio::piped()).stderr(Stdio::piped());
             let spawn = Child::spawn(command, ChildOptions::new()).unwrap();
-            let mut child = spawn.await.unwrap().unwrap();
-            let mut stdin = child.stdin.take().unwrap();
-            let mut stdout = child.stdout.take().unwrap();
-            let mut wait = child.wait();
+            let mut line = spawn.await.unwrap().unwrap();
+            let mut stdin = line.stdin.take().unwrap();
+            let mut stderr = line.stderr.take().unwrap();
+            let mut wait = line.wait();
             let blocked = away_from(home).await;
             assert!(poll_once(&mut wait).await.is_pending());
             let (sent, _lease) = stdin.send(Lease::from(b"moved\n".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 6);
-            let (received, bytes) = stdout.recv(buffer(64)).unwrap().await.unwrap();
+            let (received, bytes) = stderr.recv(buffer(64)).unwrap().await.unwrap();
             assert_eq!((received.unwrap(), bytes.bytes()), (6, &b"moved\n"[..]));
             drop(blocked);
             let (status, _) = elsewhere(home, wait).await;
             assert_eq!(status.unwrap().unwrap().code(), Some(3));
             stdin.close().unwrap().await.unwrap();
-            stdout.close().unwrap().await.unwrap();
+            stderr.close().unwrap().await.unwrap();
 
             let home = thread::current().id();
-            let mut sleep = Command::new("sleep");
-            sleep.arg("30");
-            let mut alone = Child::spawn(sleep, ChildOptions::new())
+            let mut alone = Child::spawn(child(backend, CASE, "sleep"), ChildOptions::new())
                 .unwrap()
                 .await
                 .unwrap()
                 .unwrap();
-            let mut tree = Command::new("/bin/sh");
-            tree.args(["-c", "sleep 30 & wait"]);
-            let spawn = Child::spawn(tree, ChildOptions::new().tree(Tree::New)).unwrap();
+            let spawn = Child::spawn(child(backend, CASE, "tree"), ChildOptions::new().tree(Tree::New)).unwrap();
             let mut tree = spawn.await.unwrap().unwrap();
             let blocked = away_from(home).await;
+            assert_matches!(alone.kill_tree(), Err(SignalChildError::NoTree));
+            #[cfg(unix)]
             assert_matches!(alone.signal_tree(Signal::TERMINATE), Err(SignalChildError::NoTree));
             alone.kill().unwrap();
             tree.kill_tree().unwrap();
             drop(blocked);
             for child in [&mut alone, &mut tree] {
-                let status = child.wait().await.unwrap().unwrap();
-                assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(9));
+                assert!(killed(child.wait().await.unwrap().unwrap()));
             }
+            assert_matches!(alone.kill(), Err(SignalChildError::Reaped));
+            #[cfg(unix)]
             assert_matches!(alone.signal(Signal::TERMINATE), Err(SignalChildError::Reaped));
         })
         .unwrap();
     assert_matches!(task.join_blocking(), Outcome::Completed(()));
 }
 
-/// R412: a movable task adopts a child that it started, and on Linux the process descriptor of
-/// one, and each one gives its status on the other worker. A close of a child with `End::Kill`
-/// kills it at its home, which then reaps it, also while the task runs on the other worker.
-#[cfg(unix)]
+/// R412: a movable task adopts a child that it started, on Linux the process descriptor of one,
+/// and on Windows the process handle of one, and each one gives its status on the other worker. A
+/// close of a child with `End::Kill` kills it at its home, which then reaps it, also while the task
+/// runs on the other worker.
 fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Backend) {
+    const CASE: &str = "a_movable_task_adopts_children_and_closes_one_by_its_end_policy";
+    #[cfg(target_os = "windows")]
+    crate::driver::tests::run_role();
     let runtime = runtime(backend);
     let task = runtime
         .handle()
         .unwrap()
-        .spawn_movable(async {
+        .spawn_movable(async move {
             let home = thread::current().id();
-            let started = Command::new("/bin/sh")
-                .args(["-c", "read line; exit 5"])
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap();
+            let mut command = child(backend, CASE, "exit");
+            command.stdin(Stdio::piped());
+            // The parent end of a pipe of Windows must be open for overlapped I/O.
+            #[cfg(target_os = "windows")]
+            std::os::windows::process::CommandExt::async_pipes(&mut command, true);
+            let started = command.spawn().unwrap();
             let mut adopted = Child::adopt(started, ChildOptions::new()).unwrap();
             let stdin = adopted.stdin.take().unwrap();
             let blocked = away_from(home).await;
@@ -1800,7 +1862,7 @@ fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Back
             stdin.close().unwrap().await.unwrap();
             drop(blocked);
             let (status, _) = elsewhere(home, adopted.wait()).await;
-            assert_eq!(status.unwrap().unwrap().code(), Some(5));
+            assert_eq!(status.unwrap().unwrap().code(), Some(3));
 
             #[cfg(target_os = "linux")]
             {
@@ -1821,17 +1883,29 @@ fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Back
                 adopted.kill().unwrap();
                 drop(blocked);
                 let (status, _) = elsewhere(home, adopted.wait()).await;
-                let status = status.unwrap().unwrap();
-                assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(9));
+                assert!(killed(status.unwrap().unwrap()));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let started = child(backend, CASE, "sleep").spawn().unwrap();
+                let home = thread::current().id();
+                let mut adopted = Child::adopt_process(OwnedHandle::from(started), None, End::Keep).unwrap();
+                let blocked = away_from(home).await;
+                adopted.kill().unwrap();
+                drop(blocked);
+                let (status, _) = elsewhere(home, adopted.wait()).await;
+                assert!(killed(status.unwrap().unwrap()));
             }
 
-            let mut sleep = Command::new("sleep");
-            sleep.arg("30");
             let options = ChildOptions::new().end(End::Kill);
-            let killed = Child::spawn(sleep, options).unwrap().await.unwrap().unwrap();
-            let pid = killed.id();
+            let closed = Child::spawn(child(backend, CASE, "sleep"), options)
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let pid = closed.id();
             let blocked = away_from(thread::current().id()).await;
-            killed.close();
+            closed.close();
             drop(blocked);
             pid
         })
@@ -1857,6 +1931,20 @@ unsafe extern "C" {
     fn raise(signal: core::ffi::c_int) -> core::ffi::c_int;
 }
 
+/// Registers a stream of `signal` at the worker of this poll, starts its receive there, and moves
+/// to the other worker. It then calls `receiving`, and gives whether the stream reported the signal
+/// on the other worker.
+async fn signal_reports_elsewhere(signal: Signal, receiving: impl FnOnce()) -> bool {
+    let mut stream = super::signal(signal, Escalation::Never).unwrap();
+    let home = thread::current().id();
+    let mut receive = stream.recv();
+    let blocked = leave().await;
+    assert!(poll_once(&mut receive).await.is_pending());
+    drop(blocked);
+    receiving();
+    elsewhere(home, receive).await.0.is_ok()
+}
+
 /// R412: a signal stream of a movable task reports on the other worker, while the worker that
 /// registered it is its home. The wait starts at that worker, the task moves, and the test thread
 /// raises the signal only then: its handler writes the wake descriptor of the home, and the turn of
@@ -1866,25 +1954,58 @@ unsafe extern "C" {
 fn a_movable_signal_stream_reports_on_the_other_worker(backend: Backend) {
     let runtime = runtime(backend);
     let (steps, step) = mpsc::channel::<&'static str>();
+    let receiving = move || steps.send("receiving").unwrap();
     let task = runtime
         .handle()
         .unwrap()
-        .spawn_movable(async move {
-            let mut stream = super::signal(Signal::WINDOW_CHANGE, Escalation::Never).unwrap();
-            let home = thread::current().id();
-            let mut receive = stream.recv();
-            let blocked = leave().await;
-            assert!(poll_once(&mut receive).await.is_pending());
-            drop(blocked);
-            steps.send("receiving").unwrap();
-            let (output, _) = elsewhere(home, receive).await;
-            output
-        })
+        .spawn_movable(signal_reports_elsewhere(Signal::WINDOW_CHANGE, receiving))
         .unwrap();
     assert_eq!(step.recv().unwrap(), "receiving");
     // SAFETY: `raise` names no memory.
     assert_eq!(unsafe { raise(Signal::WINDOW_CHANGE.as_raw()) }, 0);
-    assert_matches!(task.join_blocking(), Outcome::Completed(Ok(())));
+    assert_matches!(task.join_blocking(), Outcome::Completed(true));
+}
+
+/// R539: a signal stream of a movable task reports a console control event on the other worker,
+/// while the worker that registered it is its home. A console control event reaches each process of
+/// a process group, so the stream is in a child that leads a group of its own: the test binary
+/// again, which runs the movable task and ends with 0 when its stream reported the Ctrl-Break.
+#[cfg(target_os = "windows")]
+fn a_movable_signal_stream_reports_on_the_other_worker(backend: Backend) {
+    use std::io::BufRead as _;
+    use std::os::windows::process::CommandExt as _;
+    const CASE: &str = "a_movable_signal_stream_reports_on_the_other_worker";
+    if std::env::var(crate::driver::tests::ROLE).as_deref() == Ok("stream") {
+        let runtime = runtime(backend);
+        let receiving = || std::println!("receiving");
+        let task = runtime
+            .handle()
+            .unwrap()
+            .spawn_movable(signal_reports_elsewhere(Signal::BREAK, receiving))
+            .unwrap();
+        let reported = matches!(task.join_blocking(), Outcome::Completed(true));
+        std::process::exit(i32::from(!reported));
+    }
+    crate::driver::tests::console();
+    let mut command = child(backend, CASE, "stream");
+    command
+        .stdout(Stdio::piped())
+        .creation_flags(crate::driver::tests::CREATE_NEW_PROCESS_GROUP);
+    let mut started = command.spawn().unwrap();
+    let mut lines = std::io::BufReader::new(started.stdout.take().unwrap()).lines();
+    assert!(
+        lines.any(|line| line.is_ok_and(|line| line == "receiving")),
+        "the stream of the child waits on the other worker"
+    );
+    crate::driver::tests::send_break(started.id());
+    assert!(
+        crate::driver::tests::ends(started.id(), 10_000, false),
+        "the child ends after the event"
+    );
+    assert!(
+        started.wait().unwrap().success(),
+        "the stream reported on the other worker"
+    );
 }
 
 /// A receive and a send of one stream wait at one home at one time, and each one ends when its
@@ -2129,6 +2250,10 @@ backends! {
     the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime,
     a_movable_udp_socket_runs_each_call_while_its_task_moves,
     a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker,
+    a_movable_signal_stream_reports_on_the_other_worker,
+    movable_pipe_ends_run_each_call_while_their_task_moves,
+    a_movable_child_runs_each_call_while_its_task_moves,
+    a_movable_task_adopts_children_and_closes_one_by_its_end_policy,
     ;
     unix:
     // A Windows send goes whole or fails, so the kernel never takes only a prefix of a region.
@@ -2137,10 +2262,6 @@ backends! {
     // The one registration of a socket in a poller, for both directions.
     a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends,
     a_movable_ipc_stream_runs_each_call_while_its_task_moves,
-    a_movable_signal_stream_reports_on_the_other_worker,
-    movable_pipe_ends_run_each_call_while_their_task_moves,
-    a_movable_child_runs_each_call_while_its_task_moves,
-    a_movable_task_adopts_children_and_closes_one_by_its_end_policy,
     a_movable_file_runs_each_call_while_its_task_moves,
     the_close_of_a_movable_file_waits_for_the_operations_of_each_home,
 }

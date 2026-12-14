@@ -142,8 +142,8 @@ thread, and it gives the same `SignalStream`. A turn of that driver wakes the st
 stream can move to another thread. On a thread with no driver, the call gives
 `SignalError::NoDriver`.
 
-A movable task calls `rsasync::movable::signal(signal, escalation)`, on Linux and macOS. Windows
-has no movable signal stream yet. The home of the stream is the
+A movable task calls `rsasync::movable::signal(signal, escalation)`, on Linux, macOS, and Windows.
+The home of the stream is the
 driver of the worker that makes the call, for the life of the stream. The stream moves with its
 task, and a poll on any worker reads whether the signal arrived. The wake of a task that waits
 comes at a turn of the home. So while the worker of the home runs a task that does not yield, that

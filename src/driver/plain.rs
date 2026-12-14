@@ -45,6 +45,8 @@ use core::task::{Context, Poll, ready};
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+#[cfg(target_os = "windows")]
+use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 
 use rssocket::SockAddrStorage;
 #[cfg(unix)]
@@ -86,6 +88,32 @@ impl Watched {
     fn end(&mut self, _driver: &mut Driver) {}
 }
 
+/// The handle of a movable resource: its descriptor.
+#[cfg(unix)]
+type Fd = Handle;
+
+/// The handle of a movable resource on Windows: a socket, or the handle of a pipe.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+enum Fd {
+    Socket(Handle),
+    File(OwnedHandle),
+}
+
+#[cfg(target_os = "windows")]
+impl From<Handle> for Fd {
+    fn from(socket: Handle) -> Self {
+        Self::Socket(socket)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl From<OwnedHandle> for Fd {
+    fn from(file: OwnedHandle) -> Self {
+        Self::File(file)
+    }
+}
+
 /// A socket or a pipe end that no driver owns. Its resource and each of its operations hold it,
 /// so it closes after the resource dropped and each operation ended. It is not the `Arc` of the
 /// `sync` shims: no protocol that loom checks reads its count, and the size of [`Held`] then does
@@ -95,7 +123,7 @@ pub(crate) type PlainFd = alloc::sync::Arc<Descriptor>;
 /// The descriptor of a movable resource, with the charge of its memory to the budget of the owner
 /// that made it, which ends when the last holder drops.
 pub(crate) struct Descriptor {
-    fd: Handle,
+    fd: Fd,
     /// A socket, a pipe end, or a file: it picks the calls of the operations (`tcp::Path`).
     medium: Medium,
     /// The operations of a file that run, on each home, from their start to their terminal event.
@@ -156,7 +184,29 @@ impl core::fmt::Debug for Descriptor {
 impl Descriptor {
     /// The number of the descriptor in a submission entry.
     pub(crate) fn number(&self) -> i32 {
-        number(borrow(&self.fd))
+        cfg_select! {
+            unix => number(borrow(&self.fd)),
+            _ => match &self.fd {
+                Fd::Socket(socket) => number(borrow(socket)),
+                // A handle of a pipe is below 2^26, so the number holds it.
+                Fd::File(file) => super::file::windows::number(file.as_raw_handle()).unwrap_or(-1),
+            },
+        }
+    }
+
+    /// The socket of the descriptor.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for the handle of a pipe, on Windows.
+    fn socket(&self) -> io::Result<&Handle> {
+        cfg_select! {
+            unix => Ok(&self.fd),
+            _ => match &self.fd {
+                Fd::Socket(socket) => Ok(socket),
+                Fd::File(_) => Err(io::ErrorKind::InvalidInput.into()),
+            },
+        }
     }
 
     /// The number of the descriptor.
@@ -263,9 +313,9 @@ impl Room {
     }
 
     /// The descriptor `fd` of `medium`, with the lock of an IPC listener, in this memory.
-    fn fill(self, fd: Handle, medium: Medium, lock: Option<Lock>) -> PlainFd {
+    fn fill(self, fd: impl Into<Fd>, medium: Medium, lock: Option<Lock>) -> PlainFd {
         let descriptor = Descriptor {
-            fd,
+            fd: fd.into(),
             medium,
             #[cfg(unix)]
             operations: AtomicU32::new(0),
@@ -286,9 +336,9 @@ impl Room {
         crate::memory::init(self.memory, descriptor)
     }
 
-    /// The pipe end `fd`, whose `O_NONBLOCK` its home set as the backend needs it, in this memory.
-    #[cfg(unix)]
-    pub(crate) fn pipe(self, fd: OwnedFd) -> PlainFd {
+    /// The pipe end `fd` in this memory. On Linux and macOS, its home set its `O_NONBLOCK` as the
+    /// backend needs it, and on Windows, it is open for overlapped I/O.
+    pub(crate) fn pipe(self, fd: super::pipe::End) -> PlainFd {
         self.fill(fd, Medium::Pipe, None)
     }
 }
@@ -335,22 +385,22 @@ pub(crate) fn adopt_stream(fd: Handle) -> Result<PlainFd, Refused<Handle>> {
 
 /// Reads each TCP option of `socket`.
 pub(crate) fn options(socket: &PlainFd) -> io::Result<TcpOptions> {
-    TcpOptions::read(borrow(&socket.fd))
+    TcpOptions::read(borrow(socket.socket()?))
 }
 
 /// Sets each TCP option of `options` that is not `None` on `socket`.
 pub(crate) fn set_options(socket: &PlainFd, options: TcpOptions) -> io::Result<()> {
-    options.apply(borrow(&socket.fd))
+    options.apply(borrow(socket.socket()?))
 }
 
 /// The address of the peer of the stream `socket`, with the value of the kernel.
 pub(crate) fn peer_addr(socket: &PlainFd) -> io::Result<SocketAddr> {
-    tcp::socket_addr(tcp::peer_address(&socket.fd))
+    tcp::socket_addr(tcp::peer_address(socket.socket()?))
 }
 
 /// The local address of the stream `socket`, with the value of the kernel.
 pub(crate) fn local_addr(socket: &PlainFd) -> io::Result<SocketAddr> {
-    tcp::socket_addr(tcp::local_address(&socket.fd))
+    tcp::socket_addr(tcp::local_address(socket.socket()?))
 }
 
 /// The OS identity of the peer of the IPC stream `socket`, as [`Driver::ipc_peer`] gives it.
@@ -380,10 +430,11 @@ pub(crate) struct Plain {
 
 impl Plain {
     /// The token of the entry of this operation at `driver`, whose port `registrar` holds: the facts
-    /// of the socket when it is on that port, so the call takes the path of a socket of the driver.
-    /// The first operation of the socket puts it on the port of its driver, for the life of the
-    /// socket. At each other driver, `None`: the call ends at the event of its slot (`iocp`), and
-    /// no packet of it reaches another port.
+    /// of the handle when it is on that port, so the call takes the path of a handle of the driver.
+    /// The first operation of the handle puts it on the port of its driver, for the life of the
+    /// handle. At each other driver, the call ends at the event of its slot (`iocp`), and no packet
+    /// of it reaches another port: a socket has no token there, and a pipe has one with that mark,
+    /// because an entry with no token is a socket call.
     #[cfg(target_os = "windows")]
     pub(super) fn token(
         &self,
@@ -391,24 +442,34 @@ impl Plain {
         registrar: &super::iocp::Registrar,
     ) -> Option<super::iocp::Token> {
         let (port, driver) = (&self.fd.port, driver.0.get());
+        let file = matches!(self.fd.fd, Fd::File(_));
         // Ordering: `Relaxed`: only the driver that joined reads the mode, after it stored it.
         let joined = match port.compare_exchange(UNJOINED, driver, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => match registrar.add(&self.fd.fd) {
-                Ok(skips) => {
-                    self.fd.skips.store(skips, Ordering::Relaxed);
-                    true
+            Ok(_) => {
+                let added = match &self.fd.fd {
+                    Fd::Socket(socket) => registrar.add(socket),
+                    // A pipe never skips its packets.
+                    Fd::File(file) => registrar.add_file(file).map(|()| false),
+                };
+                match added {
+                    Ok(skips) => {
+                        self.fd.skips.store(skips, Ordering::Relaxed);
+                        true
+                    }
+                    Err(_) => {
+                        port.store(NO_PORT, Ordering::Relaxed);
+                        false
+                    }
                 }
-                Err(_) => {
-                    port.store(NO_PORT, Ordering::Relaxed);
-                    false
-                }
-            },
+            }
             Err(joined) => joined == driver,
         };
-        joined.then(|| super::iocp::Token {
-            skips: self.fd.skips.load(Ordering::Relaxed),
-            file: false,
+        (joined || file).then(|| super::iocp::Token {
+            // A call on a handle of another port queues no packet when it ends at once.
+            skips: !joined || self.fd.skips.load(Ordering::Relaxed),
+            file,
             ring: false,
+            away: !joined,
         })
     }
 
@@ -1599,22 +1660,32 @@ impl Driver {
     }
 }
 
-/// The operations of the movable pipe ends, IPC streams, files, and children, on Linux and macOS.
-#[cfg(unix)]
+/// The operations of the movable pipe ends and children.
 impl Driver {
     /// Takes `fd`, the read end of a pipe or a FIFO when `read` holds and else its write end, as the
-    /// descriptor of a movable pipe end, with the checks of [`Driver::adopt_reader`]. Its open file
-    /// description gets `O_NONBLOCK` where a read or a write of a pipe runs after a poll of its
-    /// readiness, and loses it where the ring waits on the pipe, as for a pipe end of the driver. Each
-    /// driver of one backend and kernel has the same path, so the flag holds on each worker. The
-    /// descriptor is charged to the budget of the owner of this thread.
+    /// descriptor of a movable pipe end, with the checks of [`Driver::adopt_reader`]. On Linux and
+    /// macOS, its open file description gets `O_NONBLOCK` where a read or a write of a pipe runs
+    /// after a poll of its readiness, and loses it where the ring waits on the pipe, as for a pipe
+    /// end of the driver. Each driver of one backend and kernel has the same path, so the flag
+    /// holds on each worker. The descriptor is charged to the budget of the owner of this thread.
     ///
     /// # Errors
     ///
     /// A refusal, with `fd`, that gives the reasons of [`Driver::adopt_reader`] other than the
     /// resource slots, [`Reason::Unsupported`] when the flag does not change, [`Reason::Budget`], or
     /// [`Reason::Allocation`].
-    pub(crate) fn adopt_plain_pipe(&self, fd: OwnedFd, read: bool) -> Result<PlainFd, Refused<OwnedFd>> {
+    #[cfg_attr(
+        target_os = "windows",
+        expect(
+            clippy::unused_self,
+            reason = "only Linux and macOS set a flag that the backend selects"
+        )
+    )]
+    pub(crate) fn adopt_plain_pipe(
+        &self,
+        fd: super::pipe::End,
+        read: bool,
+    ) -> Result<PlainFd, Refused<super::pipe::End>> {
         let refuse = |reason, value| Err(Refused { reason, value });
         let fd = match super::pipe::checked(fd, read) {
             Ok(fd) => fd,
@@ -1624,22 +1695,11 @@ impl Driver {
             Ok(room) => room,
             Err(reason) => return refuse(reason, fd),
         };
+        #[cfg(unix)]
         if !super::pipe::set_nonblocking(borrow(&fd), self.polls_pipes()) {
             return refuse(Reason::Unsupported, fd);
         }
         Ok(room.pipe(fd))
-    }
-
-    /// Whether a read or a write of a pipe end runs after a poll of its readiness, so that the
-    /// pipe end needs `O_NONBLOCK`: on a poller, and on a ring whose pipes have no wait of their
-    /// own.
-    pub(super) fn polls_pipes(&self) -> bool {
-        cfg_select! {
-            target_os = "linux" => {
-                !matches!(self.queue, super::queue::Queue::Ring(_)) || self.resources.waits_for_pipes()
-            }
-            _ => true,
-        }
     }
 
     /// Starts the spawn of `command` with `options` for a movable child, as [`Driver::spawn`] does.
@@ -1656,6 +1716,22 @@ impl Driver {
             .resources(completion.op())
             .map_or(Kind::Other, |tag| tag.kind);
         Ok(Direction::of(completion, kind))
+    }
+}
+
+/// The operations of the movable pipe ends, IPC streams, and files, on Linux and macOS.
+#[cfg(unix)]
+impl Driver {
+    /// Whether a read or a write of a pipe end runs after a poll of its readiness, so that the
+    /// pipe end needs `O_NONBLOCK`: on a poller, and on a ring whose pipes have no wait of their
+    /// own.
+    pub(super) fn polls_pipes(&self) -> bool {
+        cfg_select! {
+            target_os = "linux" => {
+                !matches!(self.queue, super::queue::Queue::Ring(_)) || self.resources.waits_for_pipes()
+            }
+            _ => true,
+        }
     }
 
     /// Starts the close of the movable file or directory `fd`, with this driver as its home. The

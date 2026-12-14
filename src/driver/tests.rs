@@ -35,6 +35,11 @@ use core::net::IpAddr;
 
 use rssocket::udp::{Ecn, Received};
 
+// The children, the console, and the pipes of a Windows test, for the tests of the movable types.
+#[cfg(all(feature = "movable", target_os = "windows"))]
+pub(crate) use super::process::windows_tests::{
+    CREATE_NEW_PROCESS_GROUP, ROLE, console, ends, overlapped_pipe, role, run_role, send_break,
+};
 use super::suite::{self, Backend};
 use super::{
     Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Operation, OperationId, Reason, Refused,
