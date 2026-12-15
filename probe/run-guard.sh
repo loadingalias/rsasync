@@ -17,10 +17,16 @@
 # `GUARD_REPORT` replaces the options of `perf report`, for example the callers of each symbol:
 # `--no-children -g caller,0.5,callee --percent-limit 2`.
 # `GUARD_ANNOTATE` gives symbols, separated by `;`, whose instructions each profile annotates.
-# `GUARD_EVENTS` replaces the counters, for example with the stalls of the front end and the back
-# end. On the c8g.4xlarge guest, perf multiplexed each event of the core already with 4 of them
-# (2026-11-30). `GUARD_SAMPLE` replaces the event of the profile, for example `l1i_cache_refill:u`
-# for the refills of each symbol.
+# The task clock, the context switches, and the system calls of each window count the server alone,
+# with software counters. The hardware counters count the server alone on bare metal, and the CPUs
+# of the server as a whole on a VM: there the guest programs the counters of a thread at each switch
+# of the thread, each access to the PMU traps to the hypervisor, and four counters of each thread
+# tripled the task clock of each echo on c8g.4xlarge (R428). A profile of a VM samples each thread,
+# so the p99 of its window has that cost too.
+# `GUARD_EVENTS` replaces the hardware counters, for example with the stalls of the front end and
+# the back end. On the c8g.4xlarge guest, perf multiplexed each event of the core already with 4 of
+# them (2026-11-30). `GUARD_SAMPLE` replaces the event of the profile, for example
+# `l1i_cache_refill:u` for the refills of each symbol.
 #
 # Each tree links its hot functions first, so the guard compares code and not where the link puts
 # it: one tree moved 3.4% between four layouts of its link (R418). A third field `plain` keeps the
@@ -85,8 +91,12 @@ on 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y linux-tools-aws >
     | tee "$evidence/perf-check.txt"
 on 'sudo sysctl -q -w net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="1024 65535"'
 extra="$(on "sudo perf list 2>/dev/null | grep -owE 'l1i_cache_refill|l1d_cache_refill|l2d_cache_refill|br_mis_pred_retired' | sort -u" | sed 's/$/:u/' | paste -sd, -)"
-events="${GUARD_EVENTS:-task-clock,cycles:u,instructions:u,cycles:k,instructions:k${extra:+,$extra}}"
-echo "events: $events" | tee "$evidence/events.txt"
+events="${GUARD_EVENTS:-cycles:u,instructions:u,cycles:k,instructions:k${extra:+,$extra}}"
+software=task-clock,context-switches,raw_syscalls:sys_enter
+scope="-p \$(cat /tmp/server.pid)"
+virtual="$(on 'systemd-detect-virt || true')"
+[ "$virtual" = none ] || scope="-C $server_cpus"
+echo "events: $software of the server, and $events of $scope ($virtual)" | tee "$evidence/events.txt"
 
 # The Tokio echo of the tree `tokio`, with the toolchain of the first tree.
 build_tokio() {
@@ -286,7 +296,8 @@ for cell in $cells; do
                 on "sudo perf annotate -q -i /tmp/$name.data --stdio --symbol='$symbol' 2>/dev/null | grep -v '^\s*0.00 *:' | head -120" >> "$evidence/$name.annotate.txt"
             done
         fi
-        on "sudo taskset -c 14-15 perf stat -x, -e $events -p \$(cat /tmp/server.pid) -- sleep 8 2>&1" > "$evidence/$name.perf.csv"
+        on "sudo taskset -c 14-15 perf stat -x, -e $software -p \$(cat /tmp/server.pid) -- sleep 8 2>&1 &
+            sudo taskset -c 14-15 perf stat -x, -e $events $scope -- sleep 8 2>&1; wait" > "$evidence/$name.perf.csv"
         wait "$client" || echo "the client of $name failed" | tee -a "$evidence/skipped.txt"
         on 'kill -TERM $(cat /tmp/server.pid); sleep 2; tail -3 /tmp/server.log' > "$evidence/$name.server.log" || true
         busy stop
