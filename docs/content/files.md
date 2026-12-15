@@ -246,6 +246,7 @@ this table gives:
 | Result | Call | Linux | macOS | Windows |
 | --- | --- | --- | --- | --- |
 | Durable contents | `Driver::sync(&file, SyncMode::Data)` or `SyncMode::All` after the writes, or each write with `WriteMode::DataSync` | `fdatasync`, `fsync`, and `RWF_DSYNC` | `F_FULLFSYNC` for each of them | `FlushFileBuffers` for a sync, or on IoRing a flush entry with `FILE_FLUSH_DEFAULT`, which the SDK defines as `FlushFileBuffers`, and a write through the write-through handle of the file (`FILE_FLAG_WRITE_THROUGH`) for `WriteMode::DataSync` |
+| Ordered contents: the writes before reach the media before each write after, and a power loss can lose only the last ones | `Driver::sync(&file, SyncMode::Ordered)` after the writes, or each write with `WriteMode::Ordered` | The calls of durable contents: Linux has no call that only orders | `F_BARRIERFSYNC`, which does not wait for the cache of the device: on an internal Apple SSD, about 0.25 ms against 5 ms for `F_FULLFSYNC` | The calls of durable contents |
 | Durable namespace change | `Driver::sync_directory(&directory)` on the parent directory, after a create, a rename, or an unlink | `fsync` of the directory | `F_FULLFSYNC` of the directory, on APFS and HFS+. On each other file system, the sync gives `Unsupported` with no sync | `FlushFileBuffers` of the directory, on NTFS. On each other file system, the sync gives `Unsupported` with no sync |
 
 `Driver::report().durability()` names these calls for the backend of the driver:
@@ -274,6 +275,12 @@ On Windows, the open of a file with writes makes the write-through handle, so th
 `WriteMode::DataSync` write is one overlapped call, or one entry of the ring on IoRing.
 
 A sync covers the writes that ended before it. Start it after their futures are ready.
+
+Syncs of one file share flushes (group commit). A sync that starts while a flush of the file runs
+waits for the next flush, and that one flush serves each sync that waits, with the strongest of
+their modes. So many tasks that each commit a write and a sync pay about one flush for each batch:
+on an internal Apple SSD, 64 commits at a time gave 3,306 commits each second, and the same commits
+in turn gave 146. A sync that waits holds its operation slot, as a sync that runs does.
 
 To learn the namespace result of a directory before your first commit, open the directory and sync
 it once when your program starts. A sync that gives `Unsupported` tells that the file system of the

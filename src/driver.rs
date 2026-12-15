@@ -1977,6 +1977,8 @@ pub struct Driver {
     waker: core::task::Waker,
     /// The operations that run on the blocking service, which each turn polls.
     jobs: Vec<OpId>,
+    /// The flushes of the files that run, and the syncs that wait for the next one.
+    group: file::Group,
     /// The file operations that wait for an operation that runs alone on their file, or that such
     /// an operation waits for, in start order: at most one entry for each operation.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2126,6 +2128,7 @@ impl Driver {
             blocking: None,
             waker,
             jobs: room(config.operations as usize).map_err(refused)?,
+            group: file::Group::new(config.operations).map_err(refused)?,
             waiting: room(config.operations as usize).map_err(refused)?,
             #[cfg(feature = "local")]
             wakes,
@@ -2202,6 +2205,7 @@ impl Driver {
             blocking: None,
             waker,
             jobs: room(config.operations as usize).map_err(refused)?,
+            group: file::Group::new(config.operations).map_err(refused)?,
             waiting: room(config.operations as usize).map_err(refused)?,
             #[cfg(feature = "local")]
             wakes,
@@ -2346,6 +2350,7 @@ impl Driver {
             blocking: None,
             waker,
             jobs: room(config.operations as usize).map_err(refused)?,
+            group: file::Group::new(config.operations).map_err(refused)?,
             #[cfg(feature = "local")]
             wakes,
             #[cfg(feature = "movable")]
@@ -2779,6 +2784,8 @@ impl Driver {
         self.end_following();
         #[cfg(all(feature = "movable", linux_kernel))]
         self.end_watches()?;
+        // A sync that waits for a flush that has not started ends now: no flush starts later.
+        self.end_waiting_syncs();
         // An operation that waits for the one before it never ran, so it ends now.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         for waiting in mem::take(&mut self.waiting) {
@@ -3131,6 +3138,7 @@ impl Driver {
     /// Applies the outcome of a terminal event of `id`: wakes the consumer, or applies the
     /// abandoned rule.
     fn ended(&mut self, id: OpId, result: i32, outcome: Outcome<Tag>) {
+        self.group.ended(id, result);
         let Some(slot) = self.shared.entries.get(id.index() as usize) else {
             return;
         };
@@ -3448,7 +3456,7 @@ impl Driver {
             Some(control) => Source::Kept(control),
         };
         let (shared, table, pending) = (&self.shared, &mut self.table, &mut self.pending);
-        let (resources, selected) = (&mut self.resources, &mut self.selected);
+        let (resources, selected, group) = (&mut self.resources, &mut self.selected, &mut self.group);
         #[cfg(linux_kernel)]
         let (waking, watched) = (&mut self.waking, self.watched.get());
         #[cfg(feature = "local")]
@@ -3691,6 +3699,9 @@ impl Driver {
                 }
             });
             file::ended(resources, pending, tag);
+            if tag.kind == Kind::File(file::Op::Sync) {
+                group.ended(id, event.result);
+            }
             if abandoned {
                 if let Some(held) = slot.reclaim(id) {
                     shared.add_dropped_sent(tcp::abandon(resources, tag, event.result, held));

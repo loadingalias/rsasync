@@ -192,6 +192,9 @@ pub(crate) const IORING_FSYNC_DATASYNC: u32 = 1 << 0;
 /// them. The pollers of epoll and kqueue read the same entries, so these values exist on each
 /// target.
 pub(crate) const RWF_DSYNC: u32 = 0x2;
+/// No flag of Linux: on macOS, a sync or a data-sync write with it ends with `F_BARRIERFSYNC`, which
+/// orders the writes, in place of `F_FULLFSYNC`. No entry of a ring holds it.
+pub(crate) const ORDERED: u32 = 1 << 31;
 pub(crate) const FALLOC_FL_KEEP_SIZE: u32 = 0x1;
 pub(crate) const FALLOC_FL_PUNCH_HOLE: u32 = 0x2;
 

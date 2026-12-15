@@ -1447,19 +1447,23 @@ pub(crate) fn run_file(sqe: &Sqe) -> i32 {
     let len = sqe.len.min(c_int::MAX.cast_unsigned()) as usize;
     let count = c_int::try_from(sqe.len).unwrap_or(c_int::MAX);
     let durable = sqe.rw_flags & ring::RWF_DSYNC != 0;
+    let command = if sqe.rw_flags & ring::ORDERED == 0 {
+        sys::F_FULLFSYNC
+    } else {
+        sys::F_BARRIERFSYNC
+    };
     // SAFETY: the driver keeps the memory that the entry names until the completion of the entry,
     // which comes after the return of this job, and the job owns its descriptor.
     let result = unsafe {
         match sqe.opcode {
             ring::IORING_OP_READ => counted(sys::pread(fd, memory, len, offset)),
             ring::IORING_OP_WRITE => {
-                counted(sys::pwrite(fd, memory, len, offset)).and_then(|written| synced(fd, written, durable))
+                counted(sys::pwrite(fd, memory, len, offset)).and_then(|written| synced(fd, written, durable, command))
             }
             ring::IORING_OP_READV => counted(sys::preadv(fd, memory.cast(), count, offset)),
-            ring::IORING_OP_WRITEV => {
-                counted(sys::pwritev(fd, memory.cast(), count, offset)).and_then(|written| synced(fd, written, durable))
-            }
-            ring::IORING_OP_FSYNC => namespace(fd).and_then(|()| synced(fd, 0, true)),
+            ring::IORING_OP_WRITEV => counted(sys::pwritev(fd, memory.cast(), count, offset))
+                .and_then(|written| synced(fd, written, durable, command)),
+            ring::IORING_OP_FSYNC => namespace(fd).and_then(|()| synced(fd, 0, true, command)),
             ring::IORING_OP_FALLOCATE if sqe.len & ring::FALLOC_FL_PUNCH_HOLE != 0 => punch(fd, sqe.off, sqe.addr),
             ring::IORING_OP_FALLOCATE => allocate(fd, sqe.off, sqe.addr, sqe.len & ring::FALLOC_FL_KEEP_SIZE == 0),
             ring::IORING_OP_FTRUNCATE => status(sys::ftruncate(fd, offset)),
@@ -1478,16 +1482,17 @@ pub(crate) fn run_file(sqe: &Sqe) -> i32 {
     result.unwrap_or_else(|errno| -errno)
 }
 
-/// Gives `written` after the write of `fd` became durable when `durable` holds: its bytes and
-/// those of each write before it go to the media of the device (`F_FULLFSYNC`).
+/// Gives `written` after the `fcntl` `command` of `fd` when `durable` holds: with `F_FULLFSYNC`, the
+/// bytes of the write and of each write before it go to the media of the device, and with
+/// `F_BARRIERFSYNC` they reach it before each later write.
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code, reason = "the command takes no argument")]
-fn synced(fd: RawFd, written: i32, durable: bool) -> Result<i32, i32> {
+fn synced(fd: RawFd, written: i32, durable: bool, command: c_int) -> Result<i32, i32> {
     if !durable {
         return Ok(written);
     }
     // SAFETY: the command takes no argument.
-    supported(unsafe { sys::fcntl(fd, sys::F_FULLFSYNC) }).map(|_| written)
+    supported(unsafe { sys::fcntl(fd, command) }).map(|_| written)
 }
 
 /// The file systems of macOS whose sync of a directory makes its creates, renames, and unlinks

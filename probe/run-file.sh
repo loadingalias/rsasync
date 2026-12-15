@@ -21,7 +21,9 @@
 # Each run prints one JSON line, with the change of the use count and the time of each idle state
 # of the CPU. Then the 4 KiB read of `PROBE_EVENTS` runs one more time under `perf stat`, for the
 # scheduler, interrupt, idle, and io_uring events of the CPU. `PROBE_CASES`, `PROBE_OPS`,
-# `PROBE_ROUNDS`, and `PROBE_COUNT` select a partial rerun.
+# `PROBE_ROUNDS`, and `PROBE_COUNT` select a partial rerun. With `PROBE_BENCH=1`, the durability
+# bench of the checkout runs on the device first (R533), with the count of its syncs that reach
+# the kernel (`IORING_OP_FSYNC`, opcode 3).
 set -euo pipefail
 
 target="${PROBE_TARGET:-aws-linux-x64-h1}"
@@ -32,7 +34,7 @@ host="$(~/dev-machines/dev-machine nodes rsasync "$target" --live | sed -n 's/^1
 # A command over SSH has no login shell, so the script gets the path of the toolchain here.
 ~/dev-machines/ssh-bin/ssh "ubuntu@$host" \
     "PATH=\$HOME/.cargo/bin:\$PATH CPU=${PROBE_CPU:-1} COUNT=${PROBE_COUNT:-40000} \
-     ROUNDS=${PROBE_ROUNDS:-5} CASES='${PROBE_CASES:-fio turn before}' \
+     ROUNDS=${PROBE_ROUNDS:-5} CASES='${PROBE_CASES:-fio turn before}' BENCH=${PROBE_BENCH:-0} \
      EVENTS='${PROBE_EVENTS:-fio turn before}' \
      OPS='${PROBE_OPS:-read:4096 read:65536 write:4096 write:65536}' bash -s" <<'EOF'
 set -euo pipefail
@@ -80,6 +82,13 @@ done
 fio --name=layout --filename="$file" --size="$size" --rw=write --bs=1m --direct=1 --ioengine=io_uring \
     --iodepth=8 > /dev/null
 ls -l "$file"
+
+if [ "$BENCH" = 1 ]; then
+    echo "== durability bench"
+    (cd ~/rsasync && cargo bench --quiet --locked --bench durability --no-run --target-dir ~/target-bench)
+    bench="$(ls -t ~/target-bench/release/build/rsasync/*/out/durability-* | head -1)"
+    sudo perf stat -e io_uring:io_uring_submit_req --filter 'opcode == 3' -- "$bench" /mnt/probe
+fi
 
 echo "== trees"
 trees=""

@@ -17,7 +17,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use super::super::suite::{self, Backend};
 #[cfg(linux_kernel)]
 use super::super::tests::driver;
-#[cfg(any(linux_kernel, target_os = "windows"))]
 use super::super::tests::held;
 use super::super::tests::{Log, drive, hold, note, numbered, posted, recorded, taken};
 use super::super::{Call, Config, Delivery, Driver, Reason, Route};
@@ -1150,16 +1149,56 @@ fn a_directory_sync_refuses_with_unsupported(backend: Backend) {
     drive(&mut driver, close).unwrap();
 }
 
-/// Each sync mode and a data-sync write give `Ok`.
+/// Each sync mode and each durable write gives `Ok`.
 fn syncs(driver: &mut Driver, file: &File) {
-    for mode in [SyncMode::Data, SyncMode::All] {
+    for mode in [SyncMode::Data, SyncMode::All, SyncMode::Ordered] {
         let sync = driver.sync(file, mode).unwrap();
         drive(driver, sync).unwrap().unwrap();
     }
-    let write = driver
-        .write_at(file, Lease::from(numbered(0, 4096)), 0, WriteMode::DataSync)
-        .unwrap();
-    assert_eq!(drive(driver, write).unwrap().0.unwrap(), 4096);
+    for mode in [WriteMode::DataSync, WriteMode::Ordered] {
+        let write = driver.write_at(file, Lease::from(numbered(0, 4096)), 0, mode).unwrap();
+        assert_eq!(drive(driver, write).unwrap().0.unwrap(), 4096);
+    }
+}
+
+/// R533: many syncs of one file that start together each end with `Ok`, in two flushes: the
+/// first, and one that serves each sync that waited for it.
+pub(in crate::driver) fn syncs_that_start_together_each_end(backend: Backend) {
+    let scratch = Scratch::new("together");
+    let mut driver = suite::driver(Config::new(), backend);
+    let file = open(&mut driver, &scratch.join("data"), writable());
+    write(&mut driver, &file, &numbered(0, 4096), 0);
+    let syncs: Vec<_> = (0..64).map(|_| driver.sync(&file, SyncMode::Data).unwrap()).collect();
+    for sync in syncs {
+        drive(&mut driver, sync).unwrap().unwrap();
+    }
+}
+
+/// R533: a sync that starts while a flush of its file runs waits for the next flush, so it covers
+/// each write that ended before it started. A group commit that gives it the result of the flush
+/// that ran at its start ends it in the turn that ends that flush, and fails.
+pub(in crate::driver) fn a_sync_that_starts_during_a_flush_waits_for_the_next_one(backend: Backend) {
+    let scratch = Scratch::new("grouped");
+    let mut driver = suite::driver(Config::new().delivery(Delivery::Controlled), backend);
+    let file = open(&mut driver, &scratch.join("data"), writable());
+    write(&mut driver, &file, &numbered(0, 4096), 0);
+    let mut first = driver.sync(&file, SyncMode::Data).unwrap();
+    let id = hold(&mut driver, &first);
+    held(&mut driver, id).unwrap();
+    let mut later = [SyncMode::Data, SyncMode::Ordered].map(|mode| driver.sync(&file, mode).unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    driver.turn().unwrap();
+    assert!(later.iter_mut().all(|sync| Pin::new(sync).poll(&mut cx).is_pending()));
+    driver.control().unwrap().deliver(id).unwrap();
+    driver.turn().unwrap();
+    assert!(matches!(Pin::new(&mut first).poll(&mut cx), Poll::Ready(Ok(Ok(())))));
+    assert!(
+        later.iter_mut().all(|sync| Pin::new(sync).poll(&mut cx).is_pending()),
+        "a sync took the result of the flush that ran at its start"
+    );
+    for sync in later {
+        drive(&mut driver, sync).unwrap().unwrap();
+    }
 }
 
 /// On a file system with no hole punching, a hole punch gives `Unsupported` and changes no byte.

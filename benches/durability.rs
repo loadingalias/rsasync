@@ -1,0 +1,223 @@
+//! The cost of the durability levels and of the group commit of the syncs of a file (R533), from a
+//! loop that owns its driver. Run it on a quiet host, on the file system to measure:
+//! `cargo bench --locked --bench durability -- <directory>`.
+//!
+//! 1. Depth 1: a 4 KiB write, then a sync of each level, against the bare call of the system after
+//!    a `pwrite`: the median of each, in microseconds.
+//! 2. `COMMITS` commits at a time on one file, each a 4 KiB write and a sync, against the same
+//!    commits in turn: commits each second.
+
+#![expect(clippy::print_stdout, reason = "a measurement prints its table")]
+
+use core::future::Future;
+use core::num::NonZeroU64;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use rsasync::blocking::{self, Service};
+use rsasync::buffer::Lease;
+use rsasync::capacity::Budget;
+use rsasync::driver::{Config, Driver, File, OpenOptions, Operation, SyncMode, WriteMode};
+
+/// The syncs of each median, and the commits of each rate.
+const SAMPLES: usize = 400;
+/// The commits that run at one time.
+const COMMITS: usize = 64;
+/// The bytes of each write.
+const BLOCK: usize = 4096;
+
+fn main() {
+    let directory = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| ".".to_owned()));
+    let path = directory.join("rsasync-durability");
+    let mut driver = Driver::new(Config::new()).expect("a driver starts");
+    // On epoll and kqueue, each file call is a job of a blocking service.
+    let budget = Budget::new(NonZeroU64::new(64 << 20).expect("the budget is not zero"));
+    let service = Service::new(
+        &budget,
+        blocking::Config::new()
+            .threads(8)
+            .jobs(u32::try_from(4 * COMMITS).expect("the jobs fit")),
+    )
+    .expect("the service starts");
+    driver.use_blocking(service.submitter());
+    let open = driver
+        .open_file(&path, OpenOptions::new().write(true).create(true))
+        .expect("the driver has room");
+    let file = drive(&mut driver, open)
+        .expect("the operation ends")
+        .expect("the call works");
+    println!("backend {:?}", driver.report().backend());
+    for (name, mode) in [("Ordered", SyncMode::Ordered), ("Data", SyncMode::Data)] {
+        let mut driven: Vec<u128> = (0..SAMPLES)
+            .map(|_| {
+                commit(&mut driver, &file, 0);
+                let start = Instant::now();
+                let sync = driver.sync(&file, mode).expect("the driver has room");
+                drive(&mut driver, sync)
+                    .expect("the operation ends")
+                    .expect("the call works");
+                start.elapsed().as_nanos()
+            })
+            .collect();
+        let mut bare: Vec<u128> = (0..SAMPLES).map(|_| bare(&path, mode)).collect();
+        println!(
+            "sync {name}: driver {} us, bare call {} us",
+            median(&mut driven) / 1000,
+            median(&mut bare) / 1000
+        );
+    }
+    let start = Instant::now();
+    for index in 0..SAMPLES {
+        commit(&mut driver, &file, index % COMMITS);
+        let sync = driver.sync(&file, SyncMode::Data).expect("the driver has room");
+        drive(&mut driver, sync)
+            .expect("the operation ends")
+            .expect("the call works");
+    }
+    let in_turn = rate(SAMPLES, start);
+    let start = Instant::now();
+    grouped(&mut driver, &file);
+    println!(
+        "{COMMITS} commits at a time: {:.0} commits/s, in turn {in_turn:.0} commits/s",
+        rate(SAMPLES, start)
+    );
+    let close = driver.close_file(file).expect("the driver has room");
+    drive(&mut driver, close).expect("the close ends");
+    fs::remove_file(path).expect("the file goes");
+}
+
+/// One commit of a write, or the step of one.
+enum Step<'a> {
+    Write(Operation<'a, (std::io::Result<usize>, Lease)>),
+    Sync(Operation<'a, std::io::Result<()>>),
+}
+
+/// Runs `SAMPLES` commits with `COMMITS` of them at a time: each starts its sync when its write
+/// ends, and a new commit starts when one ends.
+fn grouped(driver: &mut Driver, file: &File) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut steps: Vec<Option<Step<'_>>> = (0..COMMITS)
+        .map(|slot| Some(Step::Write(write(driver, file, slot))))
+        .collect();
+    let (mut started, mut ended) = (COMMITS, 0);
+    while ended < SAMPLES {
+        let more = driver.turn().expect("a turn works").more();
+        for (slot, step) in steps.iter_mut().enumerate() {
+            *step = match step.take() {
+                Some(Step::Write(mut write)) => match Pin::new(&mut write).poll(&mut cx) {
+                    Poll::Ready(written) => {
+                        assert_eq!(written.expect("the write ends").0.expect("the write works"), BLOCK);
+                        Some(Step::Sync(
+                            driver.sync(file, SyncMode::Data).expect("the driver has room"),
+                        ))
+                    }
+                    Poll::Pending => Some(Step::Write(write)),
+                },
+                Some(Step::Sync(mut sync)) => match Pin::new(&mut sync).poll(&mut cx) {
+                    Poll::Ready(synced) => {
+                        synced.expect("the operation ends").expect("the call works");
+                        ended += 1;
+                        (started < SAMPLES).then(|| {
+                            started += 1;
+                            Step::Write(write(driver, file, slot))
+                        })
+                    }
+                    Poll::Pending => Some(Step::Sync(sync)),
+                },
+                None => None,
+            };
+        }
+        if !more && ended < SAMPLES {
+            driver.wait().expect("a wait works");
+        }
+    }
+}
+
+/// The write of one block at block `slot` of `file`.
+fn write<'a>(driver: &mut Driver, file: &'a File, slot: usize) -> Operation<'a, (std::io::Result<usize>, Lease)> {
+    driver
+        .write_at(
+            file,
+            Lease::from(vec![0x5a; BLOCK]),
+            (slot * BLOCK) as u64,
+            WriteMode::Plain,
+        )
+        .expect("the driver has room")
+}
+
+/// Writes one block at block `slot` of `file`.
+fn commit(driver: &mut Driver, file: &File, slot: usize) {
+    let write = write(driver, file, slot);
+    let (written, _) = drive(driver, write).expect("the write ends");
+    assert_eq!(written.expect("the write works"), BLOCK);
+}
+
+/// The nanoseconds of the bare call of `mode` after a `pwrite` of one block of `path`.
+#[cfg(unix)]
+fn bare(path: &std::path::Path, mode: SyncMode) -> u128 {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::FileExt as _;
+
+    let file = fs::OpenOptions::new().write(true).open(path).expect("the file opens");
+    file.write_all_at(&[0x5a; BLOCK], 0).expect("the write ends");
+    let start = Instant::now();
+    #[cfg(target_os = "macos")]
+    {
+        #[expect(unsafe_code, reason = "the command takes no argument")]
+        unsafe extern "C" {
+            fn fcntl(fd: core::ffi::c_int, command: core::ffi::c_int, ...) -> core::ffi::c_int;
+        }
+        // `F_BARRIERFSYNC` and `F_FULLFSYNC` (`sys/fcntl.h`).
+        let command = if mode == SyncMode::Ordered { 85 } else { 51 };
+        // SAFETY: the command takes no argument.
+        #[expect(unsafe_code, reason = "the command takes no argument")]
+        let result = unsafe { fcntl(file.as_raw_fd(), command) };
+        assert_eq!(result, 0);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (mode, file.as_raw_fd());
+        file.sync_data().expect("the sync ends");
+    }
+    start.elapsed().as_nanos()
+}
+
+/// The nanoseconds of the bare call of `mode` after a write of one block of `path`.
+#[cfg(windows)]
+fn bare(path: &std::path::Path, _mode: SyncMode) -> u128 {
+    use std::os::windows::fs::FileExt as _;
+
+    let file = fs::OpenOptions::new().write(true).open(path).expect("the file opens");
+    file.seek_write(&[0x5a; BLOCK], 0).expect("the write ends");
+    let start = Instant::now();
+    file.sync_all().expect("the flush ends");
+    start.elapsed().as_nanos()
+}
+
+/// Polls `future` and drives `driver` until the future gives its output.
+fn drive<F: Future + Unpin>(driver: &mut Driver, mut future: F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        let more = driver.turn().expect("a turn works").more();
+        if let Poll::Ready(output) = Pin::new(&mut future).poll(&mut cx) {
+            return output;
+        }
+        if !more {
+            driver.wait().expect("a wait works");
+        }
+    }
+}
+
+/// The median of `samples`.
+fn median(samples: &mut [u128]) -> u128 {
+    samples.sort_unstable();
+    samples[samples.len() / 2]
+}
+
+/// The commits each second of `count` commits since `start`.
+fn rate(count: usize, start: Instant) -> f64 {
+    count as f64 / start.elapsed().as_secs_f64()
+}

@@ -70,6 +70,11 @@ name = "measured_read"
 harness = false
 required-features = ["std"]
 
+[[bench]]
+name = "durability"
+harness = false
+required-features = ["driver"]
+
 [lints]
 workspace = true
 

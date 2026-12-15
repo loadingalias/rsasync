@@ -141,6 +141,10 @@ pub(super) const F_PREALLOCATE: c_int = 42;
 pub(in crate::driver) const F_NOCACHE: c_int = 48;
 #[cfg(target_os = "macos")]
 pub(super) const F_FULLFSYNC: c_int = 51;
+/// `F_BARRIERFSYNC` (`sys/fcntl.h`): an `fsync` with a barrier, so the writes before it reach the
+/// media before each later write.
+#[cfg(target_os = "macos")]
+pub(super) const F_BARRIERFSYNC: c_int = 85;
 #[cfg(target_os = "macos")]
 pub(super) const F_PUNCHHOLE: c_int = 99;
 /// The flag of `F_PREALLOCATE` that allocates all the space or none, and its mode that allocates

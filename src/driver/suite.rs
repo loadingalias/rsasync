@@ -104,7 +104,8 @@
 //!   - Hole punching: `a_punched_hole_reads_as_zeros_keeps_the_length_and_frees_its_blocks` and
 //!     `an_unaligned_hole_reads_as_zeros_and_the_bytes_around_it_stay`.
 //!   - Sync, rename, unlink, directory open and sync, and close:
-//!     `a_rename_an_unlink_and_a_directory_sync_complete`.
+//!     `a_rename_an_unlink_and_a_directory_sync_complete`. Group commit (`law`):
+//!     `a_sync_that_starts_during_a_flush_waits_for_the_next_one`.
 //!   - An open, a rename, and the device of a file in a held directory, on Linux and macOS:
 //!     `an_open_and_a_rename_in_a_held_directory_follow_the_directory_not_its_path`.
 //!   - A file and a directory of another driver: `a_file_of_another_driver_refuses_before_each_other_check`.
@@ -368,6 +369,9 @@ mod law {
             file::tests => two_reads_started_in_one_turn_each_end_with_their_bytes,
             // An abandoned file write.
             file::tests => a_dropped_write_changes_the_file_and_keeps_its_lease_until_its_completion,
+            // The group commit of the syncs of a file.
+            file::tests => a_sync_that_starts_during_a_flush_waits_for_the_next_one,
+            file::tests => syncs_that_start_together_each_end,
             #[cfg(target_os = "windows")]
             file::tests => a_dropped_write_that_returns_pending_keeps_its_lease_until_its_packet,
         }

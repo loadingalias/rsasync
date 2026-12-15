@@ -212,12 +212,13 @@ impl Sqe {
         }
     }
 
-    /// A sync of the file `fd` (`IORING_OP_FSYNC`): `fdatasync` when `data` holds, else `fsync`.
-    pub(crate) fn fsync(fd: RawFd, data: bool) -> Self {
+    /// A sync of the file `fd` (`IORING_OP_FSYNC`) with `flags`: `fdatasync` with
+    /// `IORING_FSYNC_DATASYNC`, else `fsync`.
+    pub(crate) fn fsync(fd: RawFd, flags: u32) -> Self {
         Self {
             opcode: sys::IORING_OP_FSYNC,
             fd,
-            rw_flags: if data { sys::IORING_FSYNC_DATASYNC } else { 0 },
+            rw_flags: flags,
             ..Self::default()
         }
     }

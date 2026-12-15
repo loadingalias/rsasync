@@ -3906,6 +3906,9 @@ impl Driver {
         if !self.pending.is_empty() {
             self.attend_pending();
         }
+        if self.group.waits() {
+            self.settle_syncs();
+        }
     }
 
     /// The work of [`attend`](Self::attend) for a list with a resource.

@@ -12,6 +12,9 @@
 #[cfg(target_os = "windows")]
 pub(super) mod windows;
 
+mod group;
+pub(crate) use group::Group;
+
 use alloc::vec::Vec;
 use core::alloc::AllocError;
 #[cfg(unix)]
@@ -56,7 +59,7 @@ use crate::blocking::{Job, Submitter};
 use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use crate::sync::Arc;
 use crate::uring::Sqe;
-use crate::uring::sys::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, RWF_DSYNC};
+use crate::uring::sys::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, IORING_FSYNC_DATASYNC, ORDERED, RWF_DSYNC};
 
 /// The empty path of a call on the descriptor itself.
 #[cfg(linux_kernel)]
@@ -350,7 +353,7 @@ impl File {
 
 /// The file of a file operation: a file or a directory of the driver, the descriptor of a movable
 /// file or directory, or none for an operation on a path.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Target {
     /// An operation on a path, relative to the working directory.
     Path,
@@ -364,6 +367,16 @@ pub(crate) enum Target {
 }
 
 impl Target {
+    /// Whether `other` names the same file.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Resource(one, _), Self::Resource(two, _)) => one == two,
+            #[cfg(feature = "movable")]
+            (Self::Plain(one, _), Self::Plain(two, _)) => Arc::ptr_eq(one, two),
+            _ => false,
+        }
+    }
+
     /// The resource of the file, when the driver owns it.
     const fn resource(&self) -> Option<Resource> {
         match self {
@@ -632,16 +645,41 @@ impl Default for OpenOptions {
     }
 }
 
-/// What [`Driver::sync`] makes durable. On macOS, each mode is `F_FULLFSYNC`, which also writes the
-/// cache of the device to its media: a plain `fsync` of macOS leaves the bytes in that cache. On
-/// Windows, each mode is `FlushFileBuffers`, which writes the contents and the metadata of the
-/// file and the cache of the device.
+/// What [`Driver::sync`] makes durable. On macOS, `Data` and `All` are `F_FULLFSYNC`, which also
+/// writes the cache of the device to its media: a plain `fsync` of macOS leaves the bytes in that
+/// cache. On Windows, each mode is `FlushFileBuffers`, which writes the contents and the metadata
+/// of the file and the cache of the device.
+///
+/// Syncs of one file share flushes: a sync that starts while a flush of the file runs waits for
+/// the next flush, and that one flush serves each sync that waits, with the strongest of their
+/// modes. So each sync covers each write that ended before it started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMode {
     /// The contents, and the metadata that a later read needs, such as the length (`fdatasync`).
     Data,
     /// The contents and all metadata (`fsync`).
     All,
+    /// The writes before the sync reach the media before each write after it, with no wait for
+    /// the media: `F_BARRIERFSYNC` on macOS, much faster than `F_FULLFSYNC`. A power loss can lose
+    /// the last writes, never only an earlier one. Linux and Windows have no such call, so there
+    /// it is [`Data`](Self::Data), which is durable.
+    Ordered,
+}
+
+impl SyncMode {
+    /// The flags of the sync entry.
+    const fn flags(self) -> u32 {
+        match self {
+            Self::Data => IORING_FSYNC_DATASYNC,
+            Self::All => 0,
+            Self::Ordered => IORING_FSYNC_DATASYNC | ordered(),
+        }
+    }
+}
+
+/// The flag that makes a sync or a data-sync write ordered on macOS, and none elsewhere.
+const fn ordered() -> u32 {
+    if cfg!(target_os = "macos") { ORDERED } else { 0 }
 }
 
 /// How a write is durable.
@@ -655,6 +693,10 @@ pub enum WriteMode {
     /// through a second handle of the file with `FILE_FLAG_WRITE_THROUGH`, which the open makes for
     /// a file with writes.
     DataSync,
+    /// The write ends when its bytes are ordered before each later write, as with a
+    /// [`SyncMode::Ordered`] after it: on macOS, the job of the write makes an `F_BARRIERFSYNC`
+    /// after it. Elsewhere it is [`DataSync`](Self::DataSync).
+    Ordered,
 }
 
 impl WriteMode {
@@ -662,6 +704,7 @@ impl WriteMode {
         match self {
             Self::Plain => 0,
             Self::DataSync => RWF_DSYNC,
+            Self::Ordered => RWF_DSYNC | ordered(),
         }
     }
 }
@@ -1677,7 +1720,7 @@ impl Driver {
 
     /// Starts the sync of the writes of `file` by `mode`.
     pub(crate) fn begin_sync(&mut self, file: Target, mode: SyncMode) -> Result<Completion, Refused<()>> {
-        self.begin_fsync(file, Op::Sync, mode == SyncMode::Data)
+        self.begin_grouped(file, mode.flags())
     }
 
     /// Makes the creates, renames, and unlinks in `directory` that ended before it durable
@@ -1702,7 +1745,7 @@ impl Driver {
 
     /// Starts the sync of the names of `directory`.
     pub(crate) fn begin_sync_directory(&mut self, directory: Target) -> Result<Completion, Refused<()>> {
-        self.begin_fsync(directory, Op::SyncDirectory, false)
+        self.begin_fsync(directory, Op::SyncDirectory, 0)
     }
 
     /// Renames `from` to `to`, and replaces a file at `to` (`IORING_OP_RENAMEAT`). A sync of each
@@ -1977,8 +2020,8 @@ impl Driver {
     }
 
     /// Starts the sync `op` of `file`: `fdatasync` when `data` holds, else `fsync`.
-    fn begin_fsync(&mut self, file: Target, op: Op, data: bool) -> Result<Completion, Refused<()>> {
-        let entry = move |fd, _: &mut Held| Sqe::fsync(fd, data);
+    fn begin_fsync(&mut self, file: Target, op: Op, flags: u32) -> Result<Completion, Refused<()>> {
+        let entry = move |fd, _: &mut Held| Sqe::fsync(fd, flags);
         self.begin_file(file, op, (), |()| Held::default(), entry, false)
     }
 

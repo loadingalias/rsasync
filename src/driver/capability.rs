@@ -217,21 +217,25 @@ pub enum Route {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Durability {
-    /// Linux: `fdatasync` for [`SyncMode::Data`](super::SyncMode::Data), `fsync` for
+    /// Linux: `fdatasync` for [`SyncMode::Data`](super::SyncMode::Data) and
+    /// [`SyncMode::Ordered`](super::SyncMode::Ordered), `fsync` for
     /// [`SyncMode::All`](super::SyncMode::All) and for a directory, and `RWF_DSYNC` for a
-    /// [`WriteMode::DataSync`](super::WriteMode::DataSync) write. The sync of a directory makes its
-    /// creates, renames, and unlinks durable on each file system, as its `fsync` gives them.
+    /// [`WriteMode::DataSync`](super::WriteMode::DataSync) or
+    /// [`WriteMode::Ordered`](super::WriteMode::Ordered) write: Linux has no call that only
+    /// orders. The sync of a directory makes its creates, renames, and unlinks durable on each file
+    /// system, as its `fsync` gives them.
     Fsync,
-    /// macOS: `F_FULLFSYNC` for each sync and each data-sync write, which also writes the cache of
-    /// the device to its media. No path makes a plain `fsync`, which leaves the bytes in that cache.
-    /// The sync of a directory runs only on APFS and HFS+, and on each other file system it gives
-    /// `Unsupported` with no sync.
+    /// macOS: `F_FULLFSYNC` for each durable sync and write, which also writes the cache of the
+    /// device to its media, and `F_BARRIERFSYNC` for each ordered one, which only orders the
+    /// writes. No path makes a plain `fsync`, which leaves the bytes in that cache. The sync of a
+    /// directory runs only on APFS and HFS+, and on each other file system it gives `Unsupported`
+    /// with no sync.
     FullFsync,
-    /// Windows: `FlushFileBuffers` for each sync, which on [`Backend::IoRing`] is a flush entry with
-    /// `FILE_FLUSH_DEFAULT`, the same call in the SDK. A data-sync write goes through the
-    /// write-through handle of its file (`FILE_FLAG_WRITE_THROUGH`). The sync of a directory is
-    /// `FlushFileBuffers` of the directory, only on NTFS, and on each other file system it gives
-    /// `Unsupported` with no sync.
+    /// Windows: `FlushFileBuffers` for each sync, also an ordered one, which on
+    /// [`Backend::IoRing`] is a flush entry with `FILE_FLUSH_DEFAULT`, the same call in the SDK. A
+    /// durable or ordered write goes through the write-through handle of its file
+    /// (`FILE_FLAG_WRITE_THROUGH`). The sync of a directory is `FlushFileBuffers` of the directory,
+    /// only on NTFS, and on each other file system it gives `Unsupported` with no sync.
     FlushFileBuffers,
 }
 
