@@ -175,6 +175,17 @@ for tree in $trees; do
         builds="$builds $!"
         continue
     fi
+    # A tree of the commit and the layout of an earlier tree, such as `plain` beside `movable`,
+    # shares its build. The relinks below run one at a time, and each copies its binary out.
+    shared="$(for other in $trees; do
+        IFS=: read -r other_name other_commit other_layout <<<"$other"
+        [ "$other_name" = "$name" ] && break
+        [ "$other_name" != tokio ] && [ "$other_commit:$other_layout" = "$commit:$layout" ] && echo "$other_name" && break
+    done)"
+    if [ -n "$shared" ]; then
+        on "rm -rf ~/t-$name && ln -s t-$shared ~/t-$name"
+        continue
+    fi
     git -C "$repo" archive "$commit" | on "rm -rf ~/t-$name && mkdir ~/t-$name && tar -C ~/t-$name -xf -"
     on "cd ~/t-$name && $debug RUSTFLAGS='$flags' cargo build --quiet --release --locked -p probe $features" &
     builds="$builds $!"

@@ -1,5 +1,7 @@
 """The numbers of `probe/run-guard.sh`: the user instructions and cycles of each request in each
 window, against the windows of the tree `base` (and of `baseA` for a tree of the aligned layout).
+Each window also gives the kernel instructions, the context switches, and the system calls
+(`raw_syscalls:sys_enter`) of each request when `GUARD_EVENTS` counts them.
 `probe/run-guard.sh` links each tree with its hot functions first, so the verdict compares code, not
 where the link put it.
 
@@ -67,7 +69,7 @@ judged = False
 for cell, windows in cells.items():
     print(f'== {cell}')
     for session, window, tree, per in windows:
-        other = ' '.join(f'{name}={value:.2f}' for name, value in sorted(per.items()) if any(part in name for part in ('refill', 'mis_pred', 'stall', 'walk', 'cycles', 'user-time')))
+        other = ' '.join(f'{name}={value:.2f}' for name, value in sorted(per.items()) if any(part in name for part in ('refill', 'mis_pred', 'stall', 'walk', 'cycles', 'user-time', 'instructions:k', 'context-switches', 'sys_enter')))
         work = f"instructions:u={per['instructions:u']:8.1f} " if 'instructions:u' in per else ''
         print(f"s{session} {window:>3} {tree:5} {work}task-clock={per['task-clock'] * 1e3:.2f}us p99={per['p99'] / 1e3:.0f}us {other}")
     trees = {}
