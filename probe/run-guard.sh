@@ -214,12 +214,14 @@ drive() { # connections, rate, requests of each stream
 }
 # `GUARD_BUSY=1` runs a spin of the idle class on each CPU of the server in each window, so no CPU of
 # the server halts. On a VM, the change of the task clock against a session without it is the cost
-# of the halts and their wakes, which the counters of the guest do not see (R428).
+# of the halts and their wakes, which the counters of the guest do not see (R428). The spin yields
+# at each step: under lazy preemption (Linux 6.13), a spin with no system call keeps its CPU from a
+# woken thread until the next tick, and the p99 of each echo rose from 0.1 to 0.9 ms.
 busy() { # start or stop
     [ -n "${GUARD_BUSY:-}" ] || return 0
     if [ "$1" = start ]; then
         on "for _ in \$(seq \$(taskset -c $server_cpus nproc)); do
-                nohup chrt -i 0 taskset -c $server_cpus sh -c 'while :; do :; done' > /dev/null 2>&1 < /dev/null &
+                nohup chrt -i 0 taskset -c $server_cpus python3 -c 'import os; any(os.sched_yield() for _ in iter(int, 1))' > /dev/null 2>&1 < /dev/null &
                 echo \$! >> /tmp/busy.pids
             done"
     else
