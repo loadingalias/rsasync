@@ -38,8 +38,10 @@
 # session can run a cell with stalls and a cell without them (R519). A tree named `movable` serves
 # the movable echo in each session, and a tree named `plain` serves from local tasks with movable
 # streams, so trees of one commit, `base`, `plain`, and `movable`, give the cost of the path of a
-# movable operation and of the pool against the local echo (R538). `GUARD_BACKEND` (`io_uring` or
-# `epoll`) gives each rsasync tree that backend (R428).
+# movable operation and of the pool against the local echo (R538). A tree named `files` serves the
+# local echo with registered files (`--files registered`), so `base` and `files` of one commit give
+# the cost of the plain descriptors (R429). `GUARD_BACKEND` (`io_uring` or `epoll`) gives each
+# rsasync tree that backend (R428).
 #
 # A sixth field of a cell, `<connections>:<rate>:<workers>:<micros>:<every>:<requests>`, closes each
 # stream of the client after that many requests and connects again (`--per-stream`), so the cell
@@ -203,6 +205,7 @@ serve() { # binary, workers, stall
     local workers="--workers $2 --receives ${GUARD_RECEIVES:-multi}"
     { [ "${GUARD_ECHO:-local}" = movable ] || [ "$1" = movable ]; } && workers="--workers 0 --movable $2 --echo movable${3:+ --stall $3}"
     [ "$1" = plain ] && workers="--workers $2 --echo plain"
+    [ "$1" = files ] && workers="$workers --files registered"
     local command="server $workers --port 7000 --completions 64${GUARD_BACKEND:+ --backend $GUARD_BACKEND}"
     [ "$1" = tokio ] && command="$2 7000 ${3:-0:0}" && command="${command%:*} ${command##*:}"
     on "ulimit -n 65536; nohup taskset -c $server_cpus ~/bin/$1 $command > /tmp/server.log 2>&1 & echo \$! > /tmp/server.pid
