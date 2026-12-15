@@ -212,6 +212,20 @@ serve() { # binary, workers, stall
 drive() { # connections, rate, requests of each stream
     on "ulimit -n 65536; taskset -c 4-11 ~/bin/$first client --target 127.0.0.1:7000 --connections $1 --rate $2 --workers 8 --warmup 4 --window $seconds --seed 1${3:+ --per-stream $3}"
 }
+# `GUARD_BUSY=1` runs a spin of the idle class on each CPU of the server in each window, so no CPU of
+# the server halts. On a VM, the change of the task clock against a session without it is the cost
+# of the halts and their wakes, which the counters of the guest do not see (R428).
+busy() { # start or stop
+    [ -n "${GUARD_BUSY:-}" ] || return 0
+    if [ "$1" = start ]; then
+        on "for _ in \$(seq \$(taskset -c $server_cpus nproc)); do
+                nohup chrt -i 0 taskset -c $server_cpus sh -c 'while :; do :; done' > /dev/null 2>&1 < /dev/null &
+                echo \$! >> /tmp/busy.pids
+            done"
+    else
+        on 'kill $(cat /tmp/busy.pids); rm /tmp/busy.pids'
+    fi
+}
 
 # The hot functions of a tree are the user symbols of 0.05% or more in a profile of its build at
 # 1,000 connections, and `lld` links them first.
@@ -247,6 +261,7 @@ for cell in $cells; do
         window=$((window + 1))
         name="c$connections-r$rate${micros:+-s${micros}x$every}${per:+-n$per}-w$window-$tree"
         echo "== $name"
+        busy start
         serve "$tree" "$workers" "$stall"
         drive "$connections" "$rate" "$per" > "$evidence/$name.client.json" &
         client=$!
@@ -269,6 +284,7 @@ for cell in $cells; do
         on "sudo taskset -c 14-15 perf stat -x, -e $events -p \$(cat /tmp/server.pid) -- sleep 8 2>&1" > "$evidence/$name.perf.csv"
         wait "$client" || echo "the client of $name failed" | tee -a "$evidence/skipped.txt"
         on 'kill -TERM $(cat /tmp/server.pid); sleep 2; tail -3 /tmp/server.log' > "$evidence/$name.server.log" || true
+        busy stop
         tail -c 300 "$evidence/$name.client.json"; echo
     done
 done
