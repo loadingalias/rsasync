@@ -267,6 +267,42 @@ Report command CPU, the remaining worker CPU and the root CPU separately. Keep a
 `spawn_outside_command_ns` covers submission and return on both threads. It overlaps `worker_outside_command_ns`. Do not add them.
 This diagnostic changes the worker count. It cannot isolate the cost of switching threads or decide the two-worker qualification.
 
+### Does launch CPU stay higher after two jobs overlap?
+
+Use the same host and sampling rules as the warm worker diagnostic. Start workers on demand with two threads at most and 64 job slots.
+Keep one process, root, driver and service for two batches of 64 serial launches. Drain the first batch before starting the next.
+
+```bash
+set -eu
+mkdir target/service-transition
+for pair in {1..12}; do
+    order=(serial overlap)
+    if (( pair % 2 == 0 )); then order=(overlap serial); fi
+    for jobs in "${order[@]}"; do
+        python3 -I probe/build.py "target/service-transition/$pair-$jobs.json" epoll service 64 --trace cpu --transition "$jobs"
+    done
+done
+```
+
+Each batch starts with two unmeasured commands. The first batch runs both jobs in sequence on one worker.
+Between batches the first job gives the child to the root and waits up to five seconds for release.
+The root checks both pipe markers and keeps both children alive until the second command returns.
+
+- With `serial`, release the first job and take its reply before submitting the second job.
+- With `overlap`, wait for the second job and both pipe markers before releasing the first job.
+
+The jobs overlap in the second case. The two calls to `Command::spawn` run in sequence in both cases.
+Drain both children before the second warm sample. Exclude the transition and thread startup from both launch intervals.
+Require one worker before the transition, two after overlap and one after the serial control.
+Keep the original thread identities. Reject a failed job, a timeout or a worker that missed warmup.
+The recorder stores the first batch under `before` and the second at the top level.
+
+Use launch CPU per child as the primary measure. Divide the second mean by the first for each supervisor.
+For each pair, divide the overlap ratio by the serial ratio. This accounts for the effect of repeating a batch.
+Use the [common method](#common-method) for the 95% interval after all 12 pairs. Keep every record. Stop at the first failure.
+An interval above one shows higher CPU after overlap on this host. Report command, other worker and root CPU separately.
+Report worker changes, collection CPU and elapsed spawn time. Keep this service diagnostic outside the full supervision comparison.
+
 ### Locate the Linux exit event
 
 Use `--trace exits` for fork and exit events alone. The profile includes both events.

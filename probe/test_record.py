@@ -167,6 +167,24 @@ class Evidence(unittest.TestCase):
         self.assertEqual(data["trace"]["launches_per_worker"], [3])
         self.assertEqual(data["trace"]["worker_changes"], 0)
 
+    def test_only_overlap_can_add_a_worker_and_neither_batch_can_replace_one(self):
+        check = build["check_transition"]
+        worker = dict(name="rsasync-blockin", cpu_ns=10)
+        tasks = {"1": dict(name="probe", cpu_ns=2), "2": dict(name="probe", cpu_ns=20), "3": worker}
+        before = dict(drained=dict(monotonic_ns=40, supervisor=dict(tasks=tasks)))
+        after = dict(monotonic_ns=70, supervisor=dict(tasks=tasks.copy()))
+        check(before, after, "serial")
+        with self.assertRaisesRegex(ValueError, "worker start"):
+            check(before, after, "overlap")
+        threads = after["supervisor"]["tasks"]
+        threads["4"] = worker
+        check(before, after, "overlap")
+        with self.assertRaisesRegex(ValueError, "worker start"):
+            check(before, after, "serial")
+        threads["5"] = threads.pop("3")
+        with self.assertRaisesRegex(ValueError, "thread changed"):
+            check(before, after, "overlap")
+
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS resource accounting")
     def test_mac_exit_matches_the_kernel_timestamp_saved_before_reap(self):
         def sample(*pids):

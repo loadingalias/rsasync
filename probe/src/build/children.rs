@@ -364,6 +364,11 @@ fn direct(cpu: &mut Cpu, service: Option<&blocking::Submitter>) -> Result<(Direc
     };
     let elapsed = nanos(started.elapsed());
     cpu.end("spawn")?;
+    markers(&mut child)?;
+    Ok((child, elapsed, command_cpu))
+}
+
+fn markers(child: &mut Direct) -> Result<()> {
     let mut markers = [0; 2];
     child
         .0
@@ -380,7 +385,7 @@ fn direct(cpu: &mut Cpu, service: Option<&blocking::Submitter>) -> Result<(Direc
     if markers != *b"oe" {
         return Err("missing direct child pipe markers".into());
     }
-    Ok((child, elapsed, command_cpu))
+    Ok(())
 }
 
 fn finish(mut child: Direct, cpu: &mut Cpu) -> Result<()> {
@@ -408,96 +413,165 @@ fn finish(mut child: Direct, cpu: &mut Cpu) -> Result<()> {
     Ok(())
 }
 
-/// The service control runs only the command on a blocking worker. The caller still owns every pipe and wait.
 #[cfg(target_os = "linux")]
-pub(super) fn service(config: Config, count: u32, workers: u32) -> Result<()> {
-    if !(1..=2).contains(&workers) {
-        return Err("the service needs one or two workers".into());
+enum Order {
+    Serial,
+    Overlap,
+}
+
+/// Both children stay alive. Only the order of the first job's return and the second submission changes.
+#[cfg(target_os = "linux")]
+fn transition(cpu: &mut Cpu, service: &blocking::Submitter, order: Order) -> Result<()> {
+    use std::sync::mpsc::sync_channel;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    let mut command = command()?;
+    let (send, ready) = sync_channel(0);
+    let (release, gate) = sync_channel(0);
+    let mut job = service.submit(move || {
+        let child = command.spawn().map(Direct);
+        send.send((child, std::thread::current().id()))
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        gate.recv_timeout(LIMIT).map_err(io::Error::other)
+    })?;
+    let (first, worker) = ready.recv_timeout(LIMIT)?;
+    cpu.launches.push(worker);
+    let mut first = first?;
+    markers(&mut first)?;
+    let mut complete = || -> Result<()> {
+        release.send(())?;
+        job.wait_blocking()??;
+        Ok(())
+    };
+    if let Order::Serial = order {
+        complete()?;
     }
+    let (second, _, _) = direct(cpu, Some(service))?;
+    if let Order::Overlap = order {
+        complete()?;
+    }
+    finish(first, cpu)?;
+    finish(second, cpu)
+}
+
+/// The root owns every pipe and wait. A second batch uses the same driver, service and root.
+#[cfg(target_os = "linux")]
+pub(super) fn service(config: Config, count: u32, mode: &str) -> Result<()> {
+    let config = plan(config, count)?;
+    let (workers, order) = match mode {
+        "1" => (1, None),
+        "2" => (2, None),
+        "serial" => (2, Some(Order::Serial)),
+        "overlap" => (2, Some(Order::Overlap)),
+        _ => return Err("use 1, 2, serial or overlap for the blocking service".into()),
+    };
+    let started = if order.is_some() { 0 } else { workers };
+    let expected = if matches!(order, Some(Order::Serial)) {
+        1
+    } else {
+        workers
+    };
     let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).ok_or("empty budget")?);
     let service = blocking::Service::new(
         &budget,
-        blocking::Config::new().threads(workers).started(workers).jobs(64),
+        blocking::Config::new().threads(workers).started(started).jobs(64),
     )?;
-    let result = reference(config, count, Some(service.submitter()));
+    let submitter = service.submitter();
+    let result = root(move || {
+        let mut driver = Driver::new(config)?;
+        let prepare = || Cpu {
+            launches: Vec::with_capacity(count as usize + 2),
+            ..Cpu::default()
+        };
+        let mut cpu = prepare();
+        for _ in 0..2 {
+            finish(direct(&mut cpu, Some(&submitter))?.0, &mut cpu)?;
+        }
+        batch(&mut driver, count, Some(&submitter), cpu)?;
+        if let Some(order) = order {
+            let mut cpu = prepare();
+            transition(&mut cpu, &submitter, order)?;
+            batch(&mut driver, count, Some(&submitter), cpu)?;
+        }
+        Ok(())
+    });
     let report = service.teardown();
     result?;
-    if report.started() != workers || report.dropped() != 0 || budget.available() != budget.bound() {
+    if report.started() != expected || report.dropped() != 0 || budget.available() != budget.bound() {
         return Err("incomplete blocking service drain".into());
     }
     Ok(())
 }
 
 /// Only the calling thread gives the spawn floor. Both paths measure one driver event cycle.
-pub(super) fn reference(config: Config, count: u32, service: Option<blocking::Submitter>) -> Result<()> {
+pub(super) fn reference(config: Config, count: u32) -> Result<()> {
     let config = plan(config, count)?;
     root(move || {
         let mut driver = Driver::new(config)?;
-        let report = driver.report();
-        let wake = driver.wake_handle();
-        let mut children = Vec::with_capacity(count as usize);
-        let mut pids = Vec::with_capacity(count as usize);
-        let mut spawn = Vec::with_capacity(count as usize);
-        let mut event = Vec::with_capacity(count as usize);
         let mut cpu = Cpu::default();
-        let mut command_cpu = Vec::with_capacity(count as usize);
-        let mut reaps = Reaps::new(count);
-        if service.is_some() {
-            // Give both configurations two warm launches. Worker numbers follow first use.
-            cpu.launches.reserve_exact(count as usize + 2);
-            finish(direct(&mut cpu, service.as_ref())?.0, &mut cpu)?;
-        }
-        finish(direct(&mut cpu, service.as_ref())?.0, &mut cpu)?;
-        sample("warm", None, &[])?;
-        cpu.begin()?;
-        for _ in 0..count {
-            let (child, elapsed, used) = direct(&mut cpu, service.as_ref())?;
-            if let Some(used) = used {
-                command_cpu.push(used);
-            }
-            pids.push(child.0.id());
-            children.push(child);
-            spawn.push(elapsed);
-            cpu.end("markers")?;
-        }
-        sample("loaded", None, &pids)?;
-        cpu.end("observer")?;
-        for child in children {
-            // Child::id can make a system call on Windows. Only the macOS trace needs it again.
-            let pid = reaps.read.map(|_| child.0.id());
-            finish(child, &mut cpu)?;
-            cpu.end("finish")?;
-            let started = Instant::now();
-            wake.wake();
-            driver.wait()?;
-            driver.turn()?;
-            event.push(nanos(started.elapsed()));
-            cpu.end("event")?;
-            if let Some(pid) = pid {
-                reaps.record(pid)?;
-            }
-        }
-        sample("drained", None, &[])?;
-        let mut launches = Vec::with_capacity(cpu.launches.len());
-        for tid in &cpu.launches {
-            let worker = cpu
-                .launches
-                .iter()
-                .take(2)
-                .position(|id| id == tid)
-                .ok_or("a cold worker ran a command")?;
-            launches.push(worker);
-        }
-        writeln!(
-            io::stdout(),
-            r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"command_cpu_ns":{command_cpu:?},"launch_workers":{launches:?},"cpu_ns":{:?},"reaps":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
-            cpu.totals,
-            reaps.samples,
-            report.backend(),
-            report.route(Call::WaitChild)
-        )?;
-        Ok(())
+        finish(direct(&mut cpu, None)?.0, &mut cpu)?;
+        batch(&mut driver, count, None, cpu)
     })
+}
+
+fn batch(driver: &mut Driver, count: u32, service: Option<&blocking::Submitter>, mut cpu: Cpu) -> Result<()> {
+    let report = driver.report();
+    let wake = driver.wake_handle();
+    let mut children = Vec::with_capacity(count as usize);
+    let mut pids = Vec::with_capacity(count as usize);
+    let mut spawn = Vec::with_capacity(count as usize);
+    let mut event = Vec::with_capacity(count as usize);
+    let mut command_cpu = Vec::with_capacity(count as usize);
+    let mut reaps = Reaps::new(count);
+    sample("warm", None, &[])?;
+    cpu.begin()?;
+    for _ in 0..count {
+        let (child, elapsed, used) = direct(&mut cpu, service)?;
+        if let Some(used) = used {
+            command_cpu.push(used);
+        }
+        pids.push(child.0.id());
+        children.push(child);
+        spawn.push(elapsed);
+        cpu.end("markers")?;
+    }
+    sample("loaded", None, &pids)?;
+    cpu.end("observer")?;
+    for child in children {
+        // Child::id can make a system call on Windows. Only the macOS trace needs it again.
+        let pid = reaps.read.map(|_| child.0.id());
+        finish(child, &mut cpu)?;
+        cpu.end("finish")?;
+        let started = Instant::now();
+        wake.wake();
+        driver.wait()?;
+        driver.turn()?;
+        event.push(nanos(started.elapsed()));
+        cpu.end("event")?;
+        if let Some(pid) = pid {
+            reaps.record(pid)?;
+        }
+    }
+    sample("drained", None, &[])?;
+    let mut launches = Vec::with_capacity(cpu.launches.len());
+    for tid in &cpu.launches {
+        let worker = cpu
+            .launches
+            .iter()
+            .take(2)
+            .position(|id| id == tid)
+            .ok_or("a cold worker ran a command")?;
+        launches.push(worker);
+    }
+    writeln!(
+        io::stdout(),
+        r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"command_cpu_ns":{command_cpu:?},"launch_workers":{launches:?},"cpu_ns":{:?},"reaps":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
+        cpu.totals,
+        reaps.samples,
+        report.backend(),
+        report.route(Call::WaitChild)
+    )?;
+    Ok(())
 }
 
 pub(super) fn measure(config: Config, count: u32) -> Result<()> {

@@ -262,7 +262,23 @@ def exit_latency(data):
         trace["exit_to_resume_ns"] = latency
 
 
-def collect(data, probe, mode, backend, count, trace, workers):
+def check_transition(before, warm, order):
+    """Keep every existing thread. Only overlap may add a blocking worker."""
+    drained = before["drained"]
+    require(drained["monotonic_ns"] < warm["monotonic_ns"], "second batch preceded the first drain")
+    old = drained["supervisor"]["tasks"]
+    new = warm["supervisor"]["tasks"]
+    require(len(old) == 3 and all(tid in new and task["name"] == new[tid]["name"] and
+                                 task["cpu_ns"] <= new[tid]["cpu_ns"] for tid, task in old.items()),
+            "supervisor thread changed between batches")
+    added = new.keys() - old.keys()
+    expected = 1 if order == "overlap" else 0
+    require(len(added) == expected and
+            all(new[tid]["name"].startswith("rsasync-block") for tid in added),
+            "unexpected worker start between batches")
+
+
+def collect(data, probe, mode, backend, count, trace, workers, transition=None):
     args = [probe, "build", mode, backend]
     data.update(command=args, backend=backend, reference="174cf0e")
     # Identical hardware descriptions can come from different instances.
@@ -278,7 +294,7 @@ def collect(data, probe, mode, backend, count, trace, workers):
         return
     args.append(str(count))
     if mode == "service":
-        args.append(str(workers))
+        args.append(transition or str(workers))
     env = os.environ.copy()
     env.pop("PROBE_BUILD_CPU", None)
     env.pop("PROBE_BUILD_EXITS", None)
@@ -295,13 +311,14 @@ def collect(data, probe, mode, backend, count, trace, workers):
         # A blocking read of a pipe needs a deadline on Windows as well as on Unix.
         watchdog = threading.Timer(150, proc.kill)
         watchdog.start()
-        try:
+
+        def samples(batch):
             for phase in ("warm", "loaded", "drained"):
                 line = proc.stdout.readline(16384)
                 if not line:
                     data.update(status=proc.wait(timeout=5), stderr=proc.stderr.read().decode())
                     raise ValueError(f"missing {phase} sample: {data['stderr']}")
-                row = data[phase] = json.loads(line)
+                row = batch[phase] = json.loads(line)
                 require(row["phase"] == phase, "sample out of order")
                 pids = row["pids"]
                 expected = count if phase == "loaded" else 0
@@ -312,19 +329,43 @@ def collect(data, probe, mode, backend, count, trace, workers):
                 row.update(snapshot(proc.pid, pids))
                 if sys.platform == "linux":
                     row["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+                    if phase == "warm" and "before" in batch:
+                        check_transition(batch["before"], row, transition)
                 elif mac_trace:
                     row["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
                 if perf and phase == "drained":
                     monitors.close()
                 proc.stdin.write(b"+")
                 proc.stdin.flush()
+
+        try:
+            if transition:
+                before = data["before"] = dict(trace=dict(mode=trace))
+                samples(before)
+                # One line holds three timing arrays and the worker sequence for up to 1,024 children.
+                before["stdout"] = proc.stdout.readline(256 * 1024).decode()
+                before["result"] = json.loads(before["stdout"])
+                validate_batch(before, mode, count, trace, 1)
+                workers = 2 if transition == "overlap" else 1
+            samples(data)
             out, err = proc.communicate(timeout=10)
             data.update(status=proc.returncode, stderr=err.decode(), stdout=out.decode())
             data["result"] = json.loads(out)
             require(proc.returncode == 0, data["stderr"] or "supervisor failed")
         finally:
             watchdog.cancel()
+    validate_batch(data, mode, count, trace, workers)
+    if mac_trace:
+        mac_exits(data)
+    if perf:
+        kernel_exits(data)
+
+
+def validate_batch(data, mode, count, trace, workers):
     validate(data, mode, count)
+    if mode == "service":
+        warm, loaded, drained = (data[phase]["monotonic_ns"] for phase in ("warm", "loaded", "drained"))
+        require(warm < loaded < drained, "unordered service samples")
     stages = data["result"]["cpu_ns"]
     if trace in ("profile", "cpu"):
         expected = {"prepare", "spawn", "markers", "observer", "input", "finish"}
@@ -339,12 +380,8 @@ def collect(data, probe, mode, backend, count, trace, workers):
             command_cpu(data, mode, count, workers)
     else:
         require(not stages, "unexpected CPU profile")
-    if mac_trace:
-        mac_exits(data)
-    else:
+    if not (sys.platform == "darwin" and trace == "exits"):
         require(not data["result"]["reaps"], "unexpected child lifetime samples")
-    if perf:
-        kernel_exits(data)
 
 
 if __name__ == "__main__":
@@ -353,7 +390,10 @@ if __name__ == "__main__":
     parser.add_argument("backend", choices=["kqueue", "iocp", "uring", "epoll"])
     parser.add_argument("mode", choices=["costs", "children", "floor", "service"])
     parser.add_argument("count", nargs="?", type=int)
-    parser.add_argument("--workers", type=int, choices=(1, 2), help="blocking workers for service only (default 2)")
+    service = parser.add_mutually_exclusive_group()
+    service.add_argument("--workers", type=int, choices=(1, 2), help="warm blocking workers for service (default 2)")
+    service.add_argument("--transition", choices=("serial", "overlap"),
+                         help="start up to two workers on demand and measure before and after two service jobs")
     parser.add_argument("--trace", choices=["exits", "profile", "cpu"],
                         help="kernel exits on Linux or macOS, or Linux CPU diagnostics")
     args = parser.parse_args()
@@ -361,8 +401,8 @@ if __name__ == "__main__":
         parser.error("children, floor and service need a count in 1..=1024. Omit it for costs")
     if args.mode == "service" and args.trace != "cpu":
         parser.error("service is a diagnostic. Use --trace cpu")
-    if args.workers is not None and args.mode != "service":
-        parser.error("--workers requires service")
+    if (args.workers is not None or args.transition) and args.mode != "service":
+        parser.error("--workers and --transition require service")
     mac_exits_only = sys.platform == "darwin" and args.trace == "exits"
     if args.trace and (args.mode == "costs" or sys.platform != "linux" and not mac_exits_only):
         parser.error("use a child trace on Linux or --trace exits on macOS")
@@ -372,4 +412,4 @@ if __name__ == "__main__":
     probe = "target/release/probe" + (".exe" if os.name == "nt" else "")
     with common["record"](args.path, revision, "R812", args.mode) as record:
         record["executable"] = output("git", "hash-object", probe)
-        collect(record, probe, args.mode, args.backend, args.count, args.trace, args.workers or 2)
+        collect(record, probe, args.mode, args.backend, args.count, args.trace, args.workers or 2, args.transition)

@@ -38,14 +38,15 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     match (mode.as_str(), &rest[1..]) {
         ("costs", []) => costs(config),
         ("children", [count]) => children::measure(config, count.parse()?),
-        ("floor", [count]) => children::reference(config, count.parse()?, None),
+        ("floor", [count]) => children::reference(config, count.parse()?),
         #[cfg(target_os = "linux")]
-        ("service", [count]) => children::service(config, count.parse()?, 2),
+        ("service", [count]) => children::service(config, count.parse()?, "2"),
         #[cfg(target_os = "linux")]
-        ("service", [count, workers]) => children::service(config, count.parse()?, workers.parse()?),
-        _ => {
-            Err("use probe build costs BACKEND, children|floor BACKEND COUNT or service BACKEND COUNT [WORKERS]".into())
-        }
+        ("service", [count, plan]) => children::service(config, count.parse()?, plan),
+        _ => Err(
+            "use probe build costs BACKEND, children|floor BACKEND COUNT or service BACKEND COUNT [1|2|serial|overlap]"
+                .into(),
+        ),
     }
 }
 
