@@ -54,28 +54,40 @@ def linux(pid, parent):
     return sample
 
 
-def windows(pid, parent):
-    # PROCESS_MEMORY_COUNTERS_EX2 on 64-bit Windows. Reject an OS that returns only EX.
+@contextmanager
+def windows_process(pid):
     kernel = c.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.restype = c.c_void_p
-    handle = c.c_void_p(kernel.OpenProcess(0x410, False, pid))
+    # SYNCHRONIZE, PROCESS_QUERY_INFORMATION and PROCESS_VM_READ.
+    handle = c.c_void_p(kernel.OpenProcess(0x100410, False, pid))
     require(handle.value, f"cannot open process {pid}")
     try:
+        yield kernel, handle
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def windows_times(kernel, handle):
+    start, end, system, user = (c.c_uint64() for _ in range(4))
+    require(kernel.GetProcessTimes(handle, c.byref(start), c.byref(end), c.byref(system), c.byref(user)),
+            "cannot read process times")
+    return start.value, end.value, (system.value + user.value) * 100
+
+
+def windows(pid, parent):
+    with windows_process(pid) as (kernel, handle):
+        # PROCESS_MEMORY_COUNTERS_EX2 on 64-bit Windows. Reject an OS that returns only EX.
         counters = (c.c_uint64 * 12)()
         counters[0] = c.sizeof(counters)
         require(kernel.K32GetProcessMemoryInfo(handle, counters, c.sizeof(counters)) and counters[10],
                 "no private working set")
-        sample = dict(private_working_set_bytes=counters[10])
+        start, _, cpu = windows_times(kernel, handle)
+        sample = dict(pid=pid, start_ticks=start, private_working_set_bytes=counters[10])
         if parent:
-            start, end, system, user = (c.c_uint64() for _ in range(4))
-            require(kernel.GetProcessTimes(handle, c.byref(start), c.byref(end), c.byref(system),
-                                           c.byref(user)), "no process CPU time")
             ids = output("powershell.exe", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).Threads.Id")
             threads = [int(value) for value in ids.splitlines()]
-            sample.update(threads=len(threads), thread_ids=threads, cpu_ns=(system.value + user.value) * 100)
+            sample.update(threads=len(threads), thread_ids=threads, cpu_ns=cpu)
         return sample
-    finally:
-        kernel.CloseHandle(handle)
 
 
 def snapshot(pid, pids):
@@ -267,9 +279,29 @@ def mac_exits(data):
     exit_latency(data)
 
 
-def exit_latency(data):
+def windows_exits(data):
+    """The observer holds a handle to each live child until its exit time is final."""
     trace = data["trace"]
-    loaded, drained = (data[phase]["monotonic_ns"] for phase in ("loaded", "drained"))
+    require(trace["clock"] == "FILETIME" and trace["source"] == "GetProcessTimes", "wrong Windows exit clock")
+    warm, loaded, drained = (data[phase] for phase in ("warm", "loaded", "drained"))
+    previous = loaded["utc_ns"]
+    exits = []
+    # FILETIME counts 100 ns ticks since 1601. The probe uses the Unix epoch.
+    epoch = 116_444_736_000_000_000
+    for pid, child, (actual, start, end) in zip(loaded["pids"], loaded["children"], trace["times"], strict=True):
+        require(pid == child["pid"] == actual and start == child["start_ticks"], "wrong Windows child identity")
+        require(warm["utc_ns"] <= (start - epoch) * 100 <= loaded["utc_ns"], "mistimed Windows child start")
+        exit_ns = (end - epoch) * 100
+        require(previous < exit_ns <= drained["utc_ns"], "unordered or mistimed Windows exit")
+        exits.append(exit_ns)
+        previous = exit_ns
+    trace["exit_ns"] = exits
+    exit_latency(data, "utc_ns")
+
+
+def exit_latency(data, clock="monotonic_ns"):
+    trace = data["trace"]
+    loaded, drained = (data[phase][clock] for phase in ("loaded", "drained"))
     result = data["result"]
     if "resume_ns" in result:
         previous = loaded
@@ -335,6 +367,12 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
         data["boot_id"] = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     elif sys.platform == "darwin":
         data["boot_id"] = output("sysctl", "-n", "kern.bootsessionuuid")
+    elif sys.platform == "win32":
+        data["boot_id"] = output("powershell.exe", "-NoProfile", "-Command",
+                                 "(Get-WinEvent -FilterHashtable @{LogName='System';"
+                                 "ProviderName='Microsoft-Windows-Kernel-General';Id=12} -MaxEvents 1)"
+                                 ".TimeCreated.ToFileTimeUtc()")
+        require(data["boot_id"].isdigit(), "missing Windows boot event")
     if mode == "costs":
         run = subprocess.run(args, capture_output=True, text=True, timeout=90, check=False)
         data.update(status=run.returncode, stderr=run.stderr, stdout=run.stdout)
@@ -351,6 +389,7 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
     env.pop("PROBE_BUILD_EXITS", None)
     perf = sys.platform == "linux" and trace in ("profile", "exits")
     mac_trace = sys.platform == "darwin" and trace == "exits"
+    win_trace = sys.platform == "win32" and trace == "exits"
     if mac_trace:
         env["PROBE_BUILD_EXITS"] = "1"
     if trace in ("profile", "cpu"):
@@ -384,6 +423,17 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
                         check_transition(previous, row, transition or assignment)
                 elif mac_trace:
                     row["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
+                elif win_trace:
+                    if phase == "loaded":
+                        handles = [monitors.enter_context(windows_process(pid)) for pid in pids]
+                    elif phase == "drained":
+                        times = []
+                        for kernel, handle in handles:
+                            require(kernel.WaitForSingleObject(handle, 0) == 0, "Windows child still running")
+                            start, end, _ = windows_times(kernel, handle)
+                            times.append([kernel.GetProcessId(handle), start, end])
+                        data["trace"] = dict(mode="exits", clock="FILETIME", source="GetProcessTimes", times=times)
+                    row["utc_ns"] = time.time_ns()
                 if perf and phase == "drained":
                     monitors.close()
                 proc.stdin.write(b"+")
@@ -430,6 +480,8 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
     validate_batch(data, mode, count, trace, workers)
     if mac_trace:
         mac_exits(data)
+    if win_trace:
+        windows_exits(data)
     if perf:
         kernel_exits(data)
 
@@ -472,7 +524,7 @@ if __name__ == "__main__":
     parser.add_argument("--drains", type=int, choices=range(2, 9),
                         help="measure idle memory after each child batch in one supervisor")
     parser.add_argument("--trace", choices=["exits", "profile", "cpu"],
-                        help="kernel exits on Linux or macOS, or Linux CPU diagnostics")
+                        help="kernel exits on Linux, macOS or Windows, or Linux CPU diagnostics")
     args = parser.parse_args()
     if (args.mode == "costs") != (args.count is None) or args.count is not None and not 1 <= args.count <= 1024:
         parser.error("children, floor and service need a count in 1..=1024. Omit it for costs")
@@ -484,9 +536,8 @@ if __name__ == "__main__":
         parser.error("--assignment requires at least two launches per batch")
     if args.drains and (args.mode != "children" or args.trace):
         parser.error("--drains requires children without tracing")
-    mac_exits_only = sys.platform == "darwin" and args.trace == "exits"
-    if args.trace and (args.mode == "costs" or sys.platform != "linux" and not mac_exits_only):
-        parser.error("use a child trace on Linux or --trace exits on macOS")
+    if args.trace and (args.mode == "costs" or sys.platform != "linux" and args.trace != "exits"):
+        parser.error("use a child trace on Linux or --trace exits on macOS or Windows")
     os.environ["LC_ALL"] = "C"
     revision = output("git", "rev-parse", "HEAD")
     require(not output("git", "status", "--porcelain"), "record a clean revision")

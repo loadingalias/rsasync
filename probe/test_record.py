@@ -221,6 +221,24 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "placement"):
             check(batch, [2, 3], "alternate", 2, 4)
 
+    def test_windows_exit_requires_the_loaded_process_and_its_own_release_window(self):
+        # The Unix epoch plus one second in 100 ns units.
+        base = 116_444_736_010_000_000
+        child = dict(pid=85, start_ticks=base)
+        data = dict(warm=dict(utc_ns=999_999_000), loaded=dict(utc_ns=1_000_001_000, pids=[85], children=[child]),
+                    drained=dict(utc_ns=1_000_010_000), result=dict(resume_ns=[1_000_008_000], exit_upper_ns=[4000]))
+
+        def read(pid, start, end):
+            data["trace"] = dict(mode="exits", source="GetProcessTimes", clock="FILETIME", times=[[pid, start, end]])
+            build["windows_exits"](data)
+
+        read(85, base, base + 61)
+        self.assertEqual(data["trace"]["exit_to_resume_ns"], [1900])
+        for bad in [(86, base, base + 61), (85, base + 1, base + 61), (85, base, base + 39), (85, base, base + 81)]:
+            with self.subTest(times=bad), self.assertRaises(ValueError):
+                read(*bad)
+            self.assertNotIn("exit_to_resume_ns", data["trace"])
+
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS resource accounting")
     def test_mac_exit_matches_the_kernel_timestamp_saved_before_reap(self):
         def sample(*pids):

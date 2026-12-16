@@ -180,7 +180,7 @@ These batches share a process. Use fresh processes for the 4 KiB check.
 ### Compare a complete set of child records
 
 Keep one directory per host and backend. Use the same release binary and OS boot for every pair.
-The recorder stores the boot ID on Linux and macOS. Windows still needs a kernel exit recorder.
+The recorder stores the boot ID on Linux and macOS. On Windows it uses the system start event.
 Keep the five runtime costs and all diagnostics outside the directory.
 
 1. For each of 1, 64 and 1,024 children, collect 12 pairs of `children` and `floor` without tracing.
@@ -391,6 +391,18 @@ Match each process ID and start time to the loaded sample. Require the final cou
 Reject an exit outside the interval from the final child timestamp to root resume.
 Report `exit_to_resume_ns` separately. It includes the kernel work after the exit tick, before status becomes available.
 Run `python3 -I probe/test_record.py` on the target to check the timestamp against an exited child before reap.
+
+### Read the Windows exit time
+
+Use `--trace exits` with `iocp children` and `iocp floor` on the same boot.
+The observer keeps a [process handle](https://learn.microsoft.com/en-us/windows/win32/procthread/process-handles-and-identifiers) for each child from the loaded sample through drain.
+After the supervisor collects each status, the observer checks that each handle signals termination.
+It reads the process ID, creation time and exit time with [GetProcessId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocessid) and [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes).
+
+Match each process ID and creation time to the loaded sample. Convert the UTC file times to nanoseconds since the Unix epoch.
+The child and root use [precise UTC](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemtimepreciseasfiletime) through Rust `SystemTime`.
+Reject an exit outside its release window or out of order. A clock adjustment can invalidate a run.
+Only the exit comparison uses these records. Keep the normal spawn, CPU and memory observations free of observer handles at release.
 
 ## Recorder check
 

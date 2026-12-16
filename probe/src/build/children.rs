@@ -136,6 +136,16 @@ fn command() -> Result<Command> {
     Ok(command)
 }
 
+/// Windows reports process exit in UTC. Use the same epoch for the marker and the root.
+fn child_stamp(clock: NativeClock) -> Result<u64> {
+    if cfg!(windows) {
+        let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        Ok(u64::try_from(utc.as_nanos())?)
+    } else {
+        Ok(clock.now().as_nanos())
+    }
+}
+
 /// An end of input releases the process, also if the supervisor dies.
 pub(super) fn child() -> Result<()> {
     let clock = NativeClock::new(Suspend::Pauses)?;
@@ -147,7 +157,7 @@ pub(super) fn child() -> Result<()> {
         return Err("the supervisor sent unexpected input".into());
     }
     io::stderr().write_all(b"!")?;
-    out.write_all(&clock.now().as_nanos().to_le_bytes())?;
+    out.write_all(&child_stamp(clock)?.to_le_bytes())?;
     out.flush()?;
     Ok(())
 }
@@ -263,7 +273,7 @@ async fn release(child: Waiting, polls: &Polls, clock: NativeClock, cpu: &mut Cp
     child.input.close()?.await?;
     cpu.end("input")?;
     joined(child.wait).await?;
-    let resumed = clock.now().as_nanos();
+    let resumed = child_stamp(clock)?;
     cpu.end("wait")?;
     let out = joined(child.stdout).await?;
     let err = joined(child.stderr).await?;

@@ -12,7 +12,8 @@ build = runpy.run_path(str(Path(__file__).with_name("build.py")))
 require = build["require"]
 COUNTS = (1, 64, 1024)
 PAIRS = 12
-BACKENDS = {("Linux", "epoll"): "Epoll", ("Linux", "uring"): "IoUring", ("Darwin", "kqueue"): "Kqueue"}
+BACKENDS = {("Linux", "epoll"): "Epoll", ("Linux", "uring"): "IoUring",
+            ("Darwin", "kqueue"): "Kqueue", ("Windows", "iocp"): "Iocp"}
 
 
 def margin(values):
@@ -65,6 +66,8 @@ def observation(data, count):
             require(trace["events"] == ["sched:sched_process_fork", "sched:sched_process_exit"] and
                     "lost" not in trace["log"].lower() and "LOST" not in trace["samples"], "invalid exit trace")
             build["kernel_exits"](data)
+        elif data["os"] == "Windows":
+            build["windows_exits"](data)
         else:
             build["mac_exits"](data)
         samples = data["trace"]["exit_to_resume_ns"] if mode == "children" else result["event_ns"]
