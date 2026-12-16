@@ -1,9 +1,25 @@
-//! Sets `linux_kernel` for Linux and Android: one kernel and its system calls, with glibc, musl, or
-//! Bionic.
+//! Select the kernel and the I/O surfaces that the target and the requested features share.
+//! Linux and Android share the Linux kernel. iOS uses kqueue without runtime workers.
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    if matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("linux" | "android")) {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo supplies the target operating system");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo supplies the target architecture");
+    if matches!(os.as_str(), "linux" | "android") {
         println!("cargo::rustc-cfg=linux_kernel");
+    }
+    println!("cargo::rustc-check-cfg=cfg(io_driver, local_io, movable_io)");
+    if !cfg!(feature = "driver")
+        || !matches!(os.as_str(), "linux" | "android" | "macos" | "ios" | "windows")
+        || !matches!(arch.as_str(), "x86_64" | "aarch64")
+    {
+        return;
+    }
+    println!("cargo::rustc-cfg=io_driver");
+    if os != "ios" && cfg!(feature = "local") {
+        println!("cargo::rustc-cfg=local_io");
+        if cfg!(feature = "movable") {
+            println!("cargo::rustc-cfg=movable_io");
+        }
     }
 }

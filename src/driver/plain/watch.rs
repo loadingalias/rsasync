@@ -329,7 +329,7 @@ impl Drop for Watched {
             return;
         };
         // On the thread of the home, outside a turn, the driver ends it now, with no wake.
-        #[cfg(all(feature = "local", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(local_io, any(target_arch = "x86_64", target_arch = "aarch64")))]
         let registration = match crate::task::with_driver(registration, |driver, (shared, id)| {
             if Arc::ptr_eq(&shared, &driver.shared) {
                 driver.unwatch(id);

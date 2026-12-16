@@ -22,7 +22,7 @@ use crate::buffer::{Backing, Buffer as _, Lease};
 /// Debian and Ubuntu, and -2 on macOS.
 #[cfg(linux_kernel)]
 const NOBODY: u32 = 65_534;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const NOBODY: u32 = 4_294_967_294;
 
 /// A directory for socket files in the temporary directory, which each user can enter. Its path
@@ -311,7 +311,7 @@ pub(in crate::driver) fn a_path_with_no_room_in_a_socket_address_gives_invalid_f
     /// The size of `sun_path`: `include/uapi/linux/un.h` of Linux, and `sys/un.h` of macOS.
     #[cfg(linux_kernel)]
     const SUN_PATH: usize = 108;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const SUN_PATH: usize = 104;
     let scratch = Scratch::new("path");
     let mut driver = suite::driver(Config::new(), backend);
@@ -394,7 +394,7 @@ pub(in crate::driver) fn an_accepted_stream_of_a_closed_peer_reports_its_user_an
     assert_eq!((peer.user(), peer.group()), effective_ids());
     #[cfg(linux_kernel)]
     assert_eq!(peer.process(), Some(std::process::id()));
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     assert_eq!(peer.process(), None);
 }
 
@@ -409,7 +409,7 @@ fn connect_as_nobody(path: &Path) -> io::Result<Connected> {
     let mut command = Command::new("/bin/sleep");
     command.arg("60").uid(NOBODY).gid(NOBODY);
     // Without an explicit list, Command clears the groups after setgid. On macOS that sets the effective group to 0.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     command.groups(&[NOBODY]);
     // SAFETY: the hook allocates nothing and takes no lock: it makes a socket and connects it with
     // system calls, in the new process. The address is a copy that the hook owns. The socket has

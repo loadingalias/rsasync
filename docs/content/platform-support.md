@@ -52,6 +52,49 @@ different routes for some calls: see the [capability report](capability-report.m
 
 ## Evidence today
 
+### Native operations
+
+The table lists the backends that ran each group of operations. A local task stays on its worker.
+A movable task can resume on another worker. The driver keeps an operation and its buffers at the worker that started it.
+
+| Operations | Target | Driver only | Local task | Movable task |
+| --- | --- | --- | --- | --- |
+| TCP, UDP and IPC streams | Linux x86_64 and ARM64, glibc and musl | io_uring, epoll | io_uring, epoll | io_uring, epoll |
+| Files, directories, pipes, children and signals | Linux x86_64 and ARM64, glibc and musl | io_uring, epoll | io_uring, epoll | io_uring, epoll |
+| TCP, UDP, IPC streams, files, directories, pipes, children and signals | macOS ARM64 | kqueue | kqueue | kqueue |
+| TCP, UDP and IPC streams | Windows x86_64 and ARM64 | IOCP | IOCP | IOCP |
+| File reads, writes and syncs | Windows x86_64 and ARM64 | IOCP, IoRing | IOCP, IoRing | IOCP, IoRing |
+| Other file and directory operations | Windows x86_64 and ARM64 | IOCP, IoRing | IOCP, IoRing | IOCP, IoRing |
+| Pipes, children and console events | Windows x86_64 and ARM64 | IOCP | IOCP | IOCP |
+
+The [file system table](files.md#file-systems) gives the result of each space and durability operation.
+On Windows, [IoRing](iocp.md#ioring-files) handles only file reads, writes and syncs.
+Both Windows backends use the [blocking service](iocp.md#files) for directory operations.
+IOCP uses the port for a hole punch. The IoRing backend sends that call to the blocking service.
+The [datagram tests](datagram-io.md) also use sockets that Tokio owns on each native system.
+
+The runs on 2026-12-16 used the source, tests and dependency lock of `f30bab6`.
+[CI run 49731356900](https://github.com/loadingalias/rsasync/actions/runs/49731356900) includes both Windows systems and Linux x86_64.
+The suite counts exclude doctests and the additional volume tests.
+
+| System | Suite | Additional volume tests on the driver and both workers |
+| --- | --- | --- |
+| Linux x86_64 | [Linux job](https://github.com/loadingalias/rsasync/actions/runs/49731356900/job/153197971046), 1,024 tests per C library | `20261216T060036Z-28559`, ext4, XFS and exFAT |
+| Linux ARM64 | `20261216T060022Z-27823`, 1,024 tests per C library | Same run, ext4, XFS and exFAT |
+| macOS ARM64 | macOS 27.2.1, 562 tests | APFS, HFS+ and exFAT |
+| Windows x86_64 | [Windows Server 2025](https://github.com/loadingalias/rsasync/actions/runs/49731356900/job/153197970535), 548 tests | Same job, NTFS, ReFS and exFAT |
+| Windows ARM64 | [Windows 11](https://github.com/loadingalias/rsasync/actions/runs/49731356900/job/153197970957), 548 tests | Same job, NTFS, ReFS and exFAT |
+
+On both Windows systems a local worker sent a console event to a child and read its exit code.
+After a controlled registration refusal, the caller recovered the same [pipe](pipes.md) and read the bytes from its peer.
+
+On Linux 7.0.0-1021-aws, the kernel refused io_uring with `EPERM` when the host set `kernel.io_uring_disabled=2`.
+On both architectures and both C libraries, the default driver selected epoll and reported the reason.
+A driver that required io_uring refused to start.
+The [controlled delivery tests](controlled-delivery.md#control-calls) supply a registration refusal without exhausting the resources of the host.
+
+### Linux CI
+
 On each push to `main`, CI builds, links, and runs the tests on x86_64 Linux two times, with
 these commands:
 
@@ -270,13 +313,15 @@ cargo xtask test -p rssocket --features macos-private-batch
 
 ## iOS
 
-The iOS target (`aarch64-apple-ios`) compiles and links with the iPhoneOS 27.2 SDK of Xcode 27.2.
-It gives the driver-only surface on [kqueue](kqueue.md) and the portable subset. The runtime and
-the local and movable types are on Linux and macOS only. The target has no run evidence: no device and no
-simulator ran its tests. CI checks the target on each push to `main`. Use this command on a Mac to
-link its tests:
+The [driver-only example](driver-only.md#run-the-example) and the workspace tests link for `aarch64-apple-ios` with the iPhoneOS 27.2 SDK.
+The example selects `Backend::Kqueue` and links file, TCP and UDP calls.
+The build includes the portable subset and the driver. It excludes local and movable workers.
+No device or simulator ran these tests. CI checks the target on each push to `main`.
+
+On a Mac with Xcode, build the example first. Then link the workspace tests.
 
 ```sh
+cargo build --locked -p driver_only --target aarch64-apple-ios
 cargo test --locked --workspace --no-run --target aarch64-apple-ios
 ```
 
@@ -346,7 +391,8 @@ no skip, and the header check matched 41 values and layouts and 17 signatures of
 device declarations. On that host, the disk is an EBS volume behind the AWS NVMe adapter
 (`AWSNVMe`) and the disk class driver (`disk`), so `Driver::nvme_path` gives `NvmePath::Other`, as
 the driver service of the disk says. No run shows `NvmePath::Native`, which needs a host with the
-native NVMe path on. A directory sync gives `Unsupported` on Windows.
+native NVMe path on. At that revision a directory sync gave `Unsupported`.
+See the [file system table](files.md#file-systems) for current NTFS support.
 
 IoRing files then passed in run `20261119T130017Z-65169` of revision `ba8c9c5`, on the same
 instance type and OS build: `cargo xtask test` ran 285 tests of the workspace and the doctests.

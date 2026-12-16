@@ -1,13 +1,13 @@
 //! The batches of macOS: one system call for each datagram (`sendmsg` and `recvmsg`), or, with the
 //! `macos-private-batch` feature, one for the batch (the private `sendmsg_x` and `recvmsg_x`).
 
-#[cfg(not(feature = "macos-private-batch"))]
+#[cfg(not(all(target_os = "macos", feature = "macos-private-batch")))]
 pub use each::{recv_batch, send_batch};
-#[cfg(feature = "macos-private-batch")]
+#[cfg(all(target_os = "macos", feature = "macos-private-batch"))]
 pub use private::{recv_batch, send_batch};
 
 /// The batches of one system call for each datagram.
-#[cfg(not(feature = "macos-private-batch"))]
+#[cfg(not(all(target_os = "macos", feature = "macos-private-batch")))]
 mod each {
     use core::mem::{self, MaybeUninit};
     use std::io;
@@ -65,7 +65,7 @@ mod each {
 /// The batches of one system call. `sendmsg_x` and `recvmsg_x` are private calls of macOS, which
 /// can change in a release of the system. Each `msghdr_x` has the address and the control messages
 /// of its datagram.
-#[cfg(feature = "macos-private-batch")]
+#[cfg(all(target_os = "macos", feature = "macos-private-batch"))]
 mod private {
     use core::mem::{self, MaybeUninit};
     use core::ptr;

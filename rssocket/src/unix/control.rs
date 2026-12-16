@@ -20,7 +20,7 @@ use super::sys::{SOL_UDP, UDP_GRO, UDP_SEGMENT};
 const RECEIVED_TOS: c_int = IP_TOS;
 /// The type of the control message with the traffic class of a received IPv4 datagram: Linux gives `IP_TOS`, and
 /// macOS gives `IP_RECVTOS`. Each gives one byte.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const RECEIVED_TOS: c_int = super::sys::IP_RECVTOS;
 
 /// The size of `cmsg_len`, the first field of a control message: a `size_t` on Linux, a `socklen_t` on macOS. The
@@ -198,7 +198,7 @@ fn length(field: &[u8]) -> usize {
 }
 
 /// Reads `cmsg_len`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn length(field: &[u8]) -> usize {
     usize::try_from(u32::from_ne_bytes(array(field))).unwrap_or(usize::MAX)
 }
@@ -210,7 +210,7 @@ fn put_length(field: &mut [u8], len: usize) {
 }
 
 /// Writes `cmsg_len`. Each message of this crate is shorter than [`Control::LEN`].
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn put_length(field: &mut [u8], len: usize) {
     field.copy_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_ne_bytes());
 }

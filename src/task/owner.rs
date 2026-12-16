@@ -993,12 +993,9 @@ impl Local {
     /// the deadline of the next timer and the coarsening of the storage after it.
     #[cfg_attr(
         not(any(
-            all(
-                any(linux_kernel, target_os = "macos"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
             target_os = "macos",
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            target_os = "ios",
+            all(any(linux_kernel, windows), any(target_arch = "x86_64", target_arch = "aarch64"))
         )),
         expect(
             clippy::uninhabited_references,

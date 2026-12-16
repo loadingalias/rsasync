@@ -68,7 +68,7 @@ use crate::table::{Cause, OpId};
 use crate::uring::Sqe;
 use crate::wait::Waiter;
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
 mod gate;
 #[cfg(linux_kernel)]
 mod watch;
@@ -144,7 +144,7 @@ pub(crate) struct Descriptor {
     closer: Waiter,
     /// The gate that each operation of a file passes at its home on macOS and Windows, where a
     /// preallocation runs alone on its file.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     gate: gate::Gate,
     /// The lock of an IPC listener, which keeps the path of the listener while the socket lives.
     _lock: Option<Lock>,
@@ -344,7 +344,7 @@ impl Room {
             medium,
             operations: AtomicU32::new(0),
             closer: Waiter::new(),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_vendor = "apple", target_os = "windows"))]
             gate: gate::Gate::new(),
             _lock: lock,
             empty: AtomicBool::new(false),
@@ -452,7 +452,7 @@ pub(crate) struct Plain {
     /// The state of the direction, and the earlier operations that the operation waits for.
     chain: Option<Box<Chain>>,
     /// Where an operation of a file is in the gate of the file.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     gate: gate::Phase,
 }
 
@@ -462,7 +462,7 @@ impl Plain {
         Self {
             fd,
             chain,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_vendor = "apple", target_os = "windows"))]
             gate: gate::Phase::Out,
         }
     }
@@ -551,7 +551,7 @@ impl Plain {
     /// `alone` on its file or as a shared one, or else the waker of `cx`, the waker of the home,
     /// waits for a change of the gate. Its memory is charged to the budget of the owner of this
     /// thread. Gives the refusal of that memory.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     pub(super) fn enter(&mut self, alone: bool, cx: &Context<'_>) -> Poll<Result<(), Reason>> {
         self.fd
             .gate
@@ -566,7 +566,7 @@ impl Plain {
 /// nothing.
 pub(super) fn file_ended(held: &mut Held) {
     if let Some(plain) = held.plain.take() {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         plain.fd.gate.exit(plain.gate);
         plain.fd.end_operation();
     }

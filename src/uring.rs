@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 #[cfg(linux_kernel)]
 use core::time::Duration;
 use std::io;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use std::os::fd::RawFd;
 #[cfg(linux_kernel)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};

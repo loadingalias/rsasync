@@ -10,7 +10,7 @@
 //! On macOS, each item agrees with `sys/socket.h`, `sys/un.h`, `sys/stat.h`, `sys/fcntl.h`,
 //! `unistd.h`, and `sys/errno.h` of the macOS 27.2 SDK (`MacOSX27.2.sdk`) on aarch64.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use core::ffi::c_char;
 use core::ffi::c_int;
 #[cfg(linux_kernel)]
@@ -18,7 +18,7 @@ use core::ffi::c_uint;
 
 use rssocket::SaFamily;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) use super::super::poller::sys::{connect, fcntl};
 #[cfg(linux_kernel)]
 pub(super) use super::super::sys::connect;
@@ -39,25 +39,25 @@ pub(super) const EINVAL: i32 = 22;
 /// `EAGAIN`.
 #[cfg(linux_kernel)]
 pub(super) const EAGAIN: i32 = 11;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const EAGAIN: i32 = 35;
 /// `EADDRINUSE`.
 #[cfg(linux_kernel)]
 pub(super) const EADDRINUSE: i32 = 98;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const EADDRINUSE: i32 = 48;
 /// `ECONNREFUSED`.
 #[cfg(linux_kernel)]
 pub(super) const ECONNREFUSED: i32 = 111;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const ECONNREFUSED: i32 = 61;
 /// `ENOTCONN`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const ENOTCONN: i32 = 57;
 /// `ENAMETOOLONG`, which `std::io` reads as `InvalidFilename`.
 #[cfg(linux_kernel)]
 pub(super) const ENAMETOOLONG: i32 = 36;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const ENAMETOOLONG: i32 = 63;
 
 /// `struct sockaddr_un`: the family, and a path of at most 107 bytes and its NUL byte.
@@ -70,7 +70,7 @@ pub(super) struct SockAddrUn {
 
 /// `struct sockaddr_un`: the length of the address, the family, and a path of at most 103 bytes
 /// and its NUL byte.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[repr(C)]
 pub(super) struct SockAddrUn {
     pub(super) sun_len: u8,
@@ -80,7 +80,7 @@ pub(super) struct SockAddrUn {
 
 #[cfg(linux_kernel)]
 const _: () = assert!(size_of::<SockAddrUn>() == 110);
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const _: () = assert!(size_of::<SockAddrUn>() == 106);
 
 /// The open flag that refuses a symbolic link as the last part of the path.
@@ -88,7 +88,7 @@ const _: () = assert!(size_of::<SockAddrUn>() == 106);
 pub(super) const O_NOFOLLOW: c_int = 0o400_000;
 #[cfg(all(linux_kernel, target_arch = "aarch64"))]
 pub(super) const O_NOFOLLOW: c_int = 0o100_000;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const O_NOFOLLOW: c_int = 0x100;
 
 /// The operations of `flock`: an exclusive lock, and no wait for the lock.
@@ -123,27 +123,27 @@ pub(super) const UCRED_LEN: c_uint = 12;
 const _: () = assert!(size_of::<Ucred>() == UCRED_LEN as usize);
 
 /// The level of the options of a Unix-domain socket.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const SOL_LOCAL: c_int = 0;
 /// The process ID of the peer of a Unix-domain socket, a `pid_t`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const LOCAL_PEERPID: c_int = 2;
 /// The directory of the process, for `fchmodat`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const AT_FDCWD: c_int = -2;
 /// A change of the link itself, not of its target.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const AT_SYMLINK_NOFOLLOW: c_int = 0x20;
 /// The command of `fcntl` that reads the first lock that would block a lock, and the lock types.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const F_GETLK: c_int = 7;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const F_UNLCK: i16 = 2;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const F_WRLCK: i16 = 3;
 
 /// `struct flock`: the range of a lock, its owner, its type, and the origin of its range.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[repr(C)]
 pub(super) struct Flock {
     pub(super) l_start: i64,
@@ -153,7 +153,7 @@ pub(super) struct Flock {
     pub(super) l_whence: i16,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const _: () = assert!(size_of::<Flock>() == 24);
 
 #[cfg(linux_kernel)]
@@ -165,7 +165,7 @@ unsafe extern "C" {
     pub(super) fn geteuid() -> c_uint;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "libSystem of macOS gives these functions")]
 unsafe extern "C" {
     /// `int fchmodat(int, const char *, mode_t, int)`, with `mode_t` a `__uint16_t`.

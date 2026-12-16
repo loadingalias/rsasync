@@ -148,28 +148,14 @@ impl fmt::Debug for InjectedClock {
 }
 
 /// A deadline and the clock that reads it: the end of a timed wait of an owner or a driver.
-#[cfg(any(
-    feature = "local",
-    all(
-        feature = "driver",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(feature = "local", io_driver))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Until {
     pub(crate) instant: Instant,
     clock: NativeClock,
 }
 
-#[cfg(any(
-    feature = "local",
-    all(
-        feature = "driver",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(feature = "local", io_driver))]
 impl Until {
     /// The deadline `instant`, which `clock` reads.
     #[cfg(feature = "local")]
@@ -188,9 +174,9 @@ impl Until {
     }
 }
 
-/// The Mach ticks of `nanos` nanoseconds of a native clock of macOS, rounded up, so a kernel timer
+/// The Mach ticks of `nanos` nanoseconds of an Apple native clock, rounded up, so a kernel timer
 /// at those ticks never ends before the instant that the clock reads.
-#[cfg(all(feature = "std", target_os = "macos"))]
+#[cfg(any(all(feature = "std", target_os = "macos"), all(io_driver, target_os = "ios")))]
 #[expect(unsafe_code, reason = "the call writes only the timebase")]
 pub(crate) fn mach_ticks(nanos: u64) -> u64 {
     /// `struct mach_timebase_info`: nanoseconds are ticks times `numer` over `denom`.

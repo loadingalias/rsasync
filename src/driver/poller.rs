@@ -24,9 +24,9 @@
 
 #[cfg(linux_kernel)]
 mod epoll;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod kqueue;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod pieces;
 pub(super) mod sys;
 
@@ -40,7 +40,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
 
 #[cfg(linux_kernel)]
 use epoll::{Event, OneShots, Selector, Timer};
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use kqueue::{Event, OneShots, Selector, Timer};
 
 #[cfg(linux_kernel)]
@@ -67,20 +67,20 @@ const DEADLINE: u64 = u64::MAX - 2;
 
 /// The data of the timer of the retry of the stream sends that macOS refused for its memory. It
 /// has the bit of a one-shot registration, so the poller reads it first.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const RETRY: u64 = u64::MAX - 1;
 
 /// The identifier of that timer: no process ID of macOS (at most 99999), so no timer of the exit
 /// of a process has it.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const RETRY_TIMER: RawFd = RawFd::MAX;
 
 /// The first and the longest wait before a refused stream send runs again, in microseconds. The
 /// wait doubles at each refusal while no stream send makes progress. No event of the socket tells
 /// when the kernel has memory again.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const RETRY_US_FIRST: u64 = 1_000;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const RETRY_US_MAX: u64 = 10_000;
 
 /// The `poll` bits of the events that a selector reports (`include/uapi/asm-generic/poll.h` of
@@ -96,13 +96,13 @@ const POLLRDHUP: u32 = 0x2000;
 /// The bit of a poll of the exit of the process whose ID is the descriptor of the entry, which is
 /// no `poll` bit of either system. The kqueue selector waits for the exit event of the process
 /// (`EVFILT_PROC` with `NOTE_EXIT`), and reports it with this bit.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) const EXITED: u32 = 1 << 16;
 
 /// The bit of a poll that waits for the time in microseconds in the offset of its entry, which is
 /// no `poll` bit of either system. The kqueue selector arms a one-shot timer (`EVFILT_TIMER`) whose
 /// identifier is the descriptor of the entry, and reports its end with this bit.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) const ELAPSED: u32 = 1 << 17;
 
 /// The events that make the read direction ready.
@@ -191,15 +191,15 @@ struct Readiness {
     head: [Option<u32>; 2],
     tail: [Option<u32>; 2],
     /// How a send of the resource runs, from the probe at its first send.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     sends: pieces::Sends,
     /// A send of the resource waits for the retry after macOS refused its memory.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     refused: bool,
 }
 
 /// The retry of the stream sends that macOS refused for its memory.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[derive(Debug)]
 struct Retry {
     /// The timer of the retry runs.
@@ -247,7 +247,7 @@ pub(crate) struct Poller {
     /// A wait saw the wake since the last [`Poller::take_woken`].
     woken: bool,
     /// The retry of the stream sends that macOS refused for its memory.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     retry: Retry,
 }
 
@@ -300,7 +300,7 @@ impl Poller {
             events: filled(EVENTS, Event::default).map_err(out_of_memory)?,
             full: false,
             woken: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             retry: Retry {
                 armed: false,
                 delay_us: RETRY_US_FIRST,
@@ -567,7 +567,7 @@ impl Poller {
             return;
         };
         let data = ONE_SHOT | u64::from(index);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let armed = if events & ELAPSED != 0 {
             self.selector.delay(slot.sqe.fd, slot.sqe.off, data)
         } else {
@@ -579,7 +579,7 @@ impl Poller {
             Ok(()) => {}
             // A process that ended before the registration is no process for kqueue then, so its
             // exit came already: the poll ends as at the event, and the home takes the status.
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Err(error) if events & EXITED != 0 && error.raw_os_error() == Some(sys::ESRCH) => {
                 self.post(index, i32::try_from(EXITED).unwrap_or(i32::MAX), 0);
             }
@@ -711,7 +711,7 @@ impl Poller {
     /// Runs the entries that `events` of the registration of `data` make ready. Gives whether it
     /// is the wake.
     fn happened(&mut self, data: u64, events: u32) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if data == RETRY {
             self.retried();
             return false;
@@ -805,7 +805,7 @@ impl Poller {
         if slot.sqe.opcode == ring::IORING_OP_CONNECT {
             return self.connect(index, slot);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if matches!(slot.sqe.opcode, ring::IORING_OP_SEND | ring::IORING_OP_SENDMSG)
             && let Some(readiness) = slot.token.and_then(|token| self.readiness_of(token))
         {
@@ -851,7 +851,7 @@ impl Poller {
     /// that the socket does not take whole, after [`pieces::STEP_BYTES`], or at its last byte.
     /// With no byte sent, it waits for its next edge, and a refusal of memory (`ENOBUFS` or
     /// `ENOMEM`) also waits for the retry.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn send_stream(&mut self, index: u32, slot: &Slot, readiness: usize, piece: core::num::NonZeroUsize) -> Step {
         // SAFETY: the driver keeps the memory that the entry names until its completion, and
         // nothing writes it meanwhile.
@@ -880,7 +880,7 @@ impl Poller {
     /// The stream send of `index` sent no byte, because macOS refused its memory: it waits for its
     /// next edge or the retry. The send ends with that refusal, which sent no byte, when the timer
     /// of the retry does not start.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn refuse(&mut self, index: u32, readiness: usize) -> Step {
         if !self.retry.armed {
             if let Err(error) = self.selector.delay(RETRY_TIMER, self.retry.delay_us, RETRY) {
@@ -894,7 +894,7 @@ impl Poller {
     }
 
     /// The timer of the retry ended: each refused stream send runs again, as at an edge.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn retried(&mut self) {
         self.retry.armed = false;
         for readiness in 0..self.readiness.len() {
@@ -1230,7 +1230,7 @@ unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Resul
 
 /// One datagram of a batch, and the length that its call gave, as `struct mmsghdr` of Linux.
 /// macOS has no `sendmmsg` or `recvmmsg`, so the poller makes one call for each datagram.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[derive(Debug, Clone, Copy)]
 struct MmsgHdr {
     msg_hdr: MsgHdr,
@@ -1244,7 +1244,7 @@ struct MmsgHdr {
 /// # Safety
 ///
 /// Each header of `batch` names memory that the driver keeps until the completions of the batch.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the kernel reads the messages that the headers name")]
 unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
     for (sent, message) in batch.iter_mut().enumerate() {
@@ -1264,7 +1264,7 @@ unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Resul
 /// # Safety
 ///
 /// Each header of `batch` names memory that the driver keeps until the completions of the batch.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the kernel writes the messages that the headers name")]
 unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
     for (received, message) in batch.iter_mut().enumerate() {
@@ -1324,11 +1324,11 @@ pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i3
             }
             #[cfg(linux_kernel)]
             ring::IORING_OP_ACCEPT => status(sys::accept4(fd, memory, pointer(sqe.off), sqe.rw_flags.cast_signed())),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             ring::IORING_OP_ACCEPT => status(sys::accept(fd, memory, pointer(sqe.off))).and_then(prepare),
             #[cfg(linux_kernel)]
             ring::IORING_OP_CONNECT => status(super::sys::connect(fd, memory, size)),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             ring::IORING_OP_CONNECT => status(sys::connect(fd, memory, size)),
             ring::IORING_OP_SHUTDOWN => status(sys::shutdown(fd, sqe.len.cast_signed())),
             ring::IORING_OP_BIND => status(rssocket::sys::bind(fd, memory, size)),
@@ -1342,7 +1342,7 @@ pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i3
 /// the error: macOS has no flags of `socket` and `accept` for them. Another thread that forks
 /// between the calls can give the socket to its child, as for the sockets of the standard library
 /// on macOS.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the commands take one `int` argument")]
 pub(crate) fn prepare(fd: RawFd) -> Result<RawFd, i32> {
     // SAFETY: each command takes one `int` argument.
@@ -1435,7 +1435,7 @@ pub(crate) fn run_file(sqe: &Sqe) -> i32 {
 /// device. So each sync, of a file or a directory, and each durable write is `F_FULLFSYNC`, and a
 /// file system with no such command gives `ENOTSUP`, never a weaker sync. The sync of a directory
 /// runs only on a file system of [`NAMESPACES`].
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(
     unsafe_code,
     reason = "the entry names memory that the driver keeps until the completion"
@@ -1485,7 +1485,7 @@ pub(crate) fn run_file(sqe: &Sqe) -> i32 {
 /// Gives `written` after the `fcntl` `command` of `fd` when `durable` holds: with `F_FULLFSYNC`, the
 /// bytes of the write and of each write before it go to the media of the device, and with
 /// `F_BARRIERFSYNC` they reach it before each later write.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the command takes no argument")]
 fn synced(fd: RawFd, written: i32, durable: bool, command: c_int) -> Result<i32, i32> {
     if !durable {
@@ -1498,12 +1498,12 @@ fn synced(fd: RawFd, written: i32, durable: bool, command: c_int) -> Result<i32,
 /// The file systems of macOS whose sync of a directory makes its creates, renames, and unlinks
 /// durable: APFS and HFS+, which journal them (selected on 2026-11-26, the user). No source states
 /// it for another file system, such as exFAT, where `F_FULLFSYNC` of a directory also succeeds.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const NAMESPACES: [&[u8]; 2] = [b"apfs", b"hfs"];
 
 /// Gives `ENOTSUP` when `fd` is a directory on a file system that is not in [`NAMESPACES`], so the
 /// job makes no sync there. A file, and a directory of such a file system, give `Ok`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the calls write only the structures of this function")]
 fn namespace(fd: RawFd) -> Result<(), i32> {
     let mut stat = sys::Stat::default();
@@ -1521,14 +1521,14 @@ fn namespace(fd: RawFd) -> Result<(), i32> {
 
 /// The result of a command of `fcntl` that a file system can lack: it then gives `ENOTTY`, and
 /// the job gives `ENOTSUP`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn supported(result: c_int) -> Result<i32, i32> {
     status(result).map_err(unsupported)
 }
 
 /// The error of a command of `fcntl` that a file system does not have: `ENOTSUP` for `ENOTTY`, so
 /// that `std::io` reads it as `Unsupported`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const fn unsupported(errno: i32) -> i32 {
     if errno == sys::ENOTTY { sys::ENOTSUP } else { errno }
 }
@@ -1536,7 +1536,7 @@ const fn unsupported(errno: i32) -> i32 {
 /// The end of the `len` bytes from `offset`, which the calls take as an `off_t`. A range of 0
 /// bytes gives `EINVAL`, and a range past the largest offset gives `EFBIG`, as `fallocate` of
 /// Linux gives them.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn end(offset: u64, len: u64) -> Result<u64, i32> {
     if len == 0 {
         return Err(sys::EINVAL);
@@ -1553,7 +1553,7 @@ fn end(offset: u64, len: u64) -> Result<u64, i32> {
 /// whole blocks of the range, and then writes zeros into the bytes of the range in its first and
 /// last block, up to the length of the file. The punch comes first, also with no whole block, so a
 /// file system without it gives `ENOTSUP` before the job writes a byte.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the calls write only the structures of this function")]
 fn punch(fd: RawFd, offset: u64, len: u64) -> Result<i32, i32> {
     let end = end(offset, len)?;
@@ -1583,12 +1583,12 @@ fn punch(fd: RawFd, offset: u64, len: u64) -> Result<i32, i32> {
 
 /// The zeros that a hole punch writes into the bytes of its first and last block, in pieces of
 /// at most this size.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 static ZEROS: [u8; 16384] = [0; 16384];
 
 /// Writes zeros into the bytes from `from` to `to` of the file `fd`. Each call writes at least one
 /// byte, so the loop ends after at most `to - from` calls, fewer than the bytes of one block.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the call reads only the static zeros")]
 fn zero(fd: RawFd, mut from: u64, to: u64) -> Result<(), i32> {
     while from < to {
@@ -1609,7 +1609,7 @@ fn zero(fd: RawFd, mut from: u64, to: u64) -> Result<(), i32> {
 /// (`st_blocks`) to the end of the range, and all of them or none (`F_ALLOCATEALL`). Then
 /// `ftruncate` changes the length. The driver runs such an allocation alone on its file
 /// (`Driver::allocate`), so no write of the driver can end between the two calls.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the calls write only the structures of this function")]
 fn allocate(fd: RawFd, offset: u64, len: u64, extend: bool) -> Result<i32, i32> {
     let end = end(offset, len)?.cast_signed();

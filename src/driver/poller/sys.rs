@@ -13,12 +13,12 @@
 //! flags and its `struct stat` from here on macOS, because there only the file jobs make file
 //! calls.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use core::ffi::c_long;
 use core::ffi::{c_char, c_int, c_void};
 #[cfg(linux_kernel)]
 use core::ffi::{c_long, c_uint};
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use core::mem::{offset_of, size_of};
 
 use rssocket::sys::IoVec;
@@ -62,7 +62,7 @@ unsafe extern "C" {
     pub(super) fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "libSystem of macOS gives these functions")]
 unsafe extern "C" {
     /// `int accept(int, struct sockaddr *restrict, socklen_t *restrict)`.
@@ -75,16 +75,16 @@ unsafe extern "C" {
 
 /// The commands of `fcntl` that set the descriptor flags and the file status flags, the flag of a
 /// close at an exec, and the status flag of a descriptor that does not block.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const F_SETFD: c_int = 2;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const F_SETFL: c_int = 4;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const FD_CLOEXEC: c_int = 1;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const O_NONBLOCK: c_int = 0x4;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "libSystem of macOS gives these functions")]
 unsafe extern "C" {
     /// `ssize_t pread(int, void *, size_t, off_t)`.
@@ -113,60 +113,60 @@ unsafe extern "C" {
 }
 
 /// The open flags of a file, and the current directory as the directory of a path.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const O_RDONLY: c_int = 0x0;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const O_WRONLY: c_int = 0x1;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const O_RDWR: c_int = 0x2;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const O_CREAT: c_int = 0x200;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const O_TRUNC: c_int = 0x400;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const O_EXCL: c_int = 0x800;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const O_DIRECTORY: c_int = 0x10_0000;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const O_CLOEXEC: c_int = 0x100_0000;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const AT_FDCWD: c_int = -2;
 
 /// The commands of `fcntl` for the space and the durability of a file: allocate space after the
 /// physical end, write the cache of the device to its media too, turn the data cache off, and free
 /// a range.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const F_PREALLOCATE: c_int = 42;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const F_NOCACHE: c_int = 48;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const F_FULLFSYNC: c_int = 51;
 /// `F_BARRIERFSYNC` (`sys/fcntl.h`): an `fsync` with a barrier, so the writes before it reach the
 /// media before each later write.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const F_BARRIERFSYNC: c_int = 85;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const F_PUNCHHOLE: c_int = 99;
 /// The flag of `F_PREALLOCATE` that allocates all the space or none, and its mode that allocates
 /// after the physical end of the file.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const F_ALLOCATEALL: u32 = 0x4;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const F_PEOFPOSMODE: c_int = 3;
 /// The name of the size of a page in `sysconf` (`unistd.h`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) const _SC_PAGESIZE: c_int = 29;
 /// The unit of `st_blocks` (`S_BLKSIZE`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const S_BLKSIZE: i64 = 512;
 /// The type bits of `st_mode`, and the type of a directory (`sys/stat.h`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const S_IFMT: u16 = 0o170_000;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const S_IFDIR: u16 = 0o040_000;
 
 /// `fstore_t`: the request of `F_PREALLOCATE`, and the bytes that it allocated.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[repr(C)]
 #[derive(Debug, Default)]
 pub(super) struct Fstore {
@@ -178,7 +178,7 @@ pub(super) struct Fstore {
 }
 
 /// `fpunchhole_t`: the range of `F_PUNCHHOLE`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[repr(C)]
 #[derive(Debug, Default)]
 pub(super) struct Punchhole {
@@ -189,7 +189,7 @@ pub(super) struct Punchhole {
 }
 
 /// `struct stat`, 144 bytes: the fields that the driver reads, and the others as spare words.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Stat {
@@ -206,7 +206,7 @@ pub(crate) struct Stat {
 
 /// `struct statfs`, 2168 bytes: the block size and the type name of the file system, and the other
 /// fields as spare words.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[repr(C)]
 pub(super) struct Statfs {
     pub(super) f_bsize: u32,
@@ -216,7 +216,7 @@ pub(super) struct Statfs {
     _rest: [u64; 260],
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Statfs {
     pub(super) const fn new() -> Self {
         Self {
@@ -228,7 +228,7 @@ impl Statfs {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const _: () = {
     assert!(size_of::<Statfs>() == 2168);
     assert!(offset_of!(Statfs, f_bsize) == 0);
@@ -266,38 +266,38 @@ pub(super) const SYS_RENAMEAT2: c_long = 276;
 /// `sys/socket.h` of macOS).
 #[cfg(linux_kernel)]
 pub(super) const SO_ERROR: c_int = 4;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const SO_ERROR: c_int = 0x1007;
 
 pub(super) const ENOENT: i32 = 2;
 /// No process has the ID: a registration of the exit of a process that ended.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const ESRCH: i32 = 3;
 pub(super) const EINVAL: i32 = 22;
 #[cfg(linux_kernel)]
 pub(super) const EAGAIN: i32 = 11;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const EAGAIN: i32 = 35;
 #[cfg(linux_kernel)]
 pub(super) const ENOBUFS: i32 = 105;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const ENOBUFS: i32 = 55;
 /// A refusal of the memory accounting of macOS (`sosendcheck`), which a stream send treats as
 /// `ENOBUFS`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const ENOMEM: i32 = 12;
 #[cfg(linux_kernel)]
 pub(super) const EINPROGRESS: i32 = 115;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const EINPROGRESS: i32 = 36;
 /// A file system with no such command of `fcntl` gives `ENOTTY`. The job gives `ENOTSUP` for it,
 /// which `std::io` reads as `Unsupported`. A range above the largest offset gives `EFBIG`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const ENOTTY: i32 = 25;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const ENOTSUP: i32 = 45;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const EFBIG: i32 = 27;
 /// A write of zeros that wrote no byte gives `EIO`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const EIO: i32 = 5;

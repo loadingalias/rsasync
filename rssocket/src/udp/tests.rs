@@ -191,7 +191,7 @@ fn above_the_mtu(socket: &UdpSocket) -> (usize, usize) {
         set(socket.handle(), IPPROTO_IPV6, IPV6_MTU, 1280).unwrap();
         (1400, 1000)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         // `SOL_SOCKET` and `SO_SNDBUF` of `sys/socket.h` in the macOS 27.2 SDK.
         set(socket.handle(), 0xffff, 0x1001, 65536).unwrap();
@@ -341,7 +341,7 @@ fn ecn_and_the_local_addresses_round_trip() {
 /// that took it, and a reply from that address and index reaches the peer from them. The loopback
 /// address `::1` has no zone, as a global address has none (`ecn_and_the_local_addresses_round_trip`).
 #[cfg_attr(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     ignore = "needs `fe80::1` on the loopback interface, which only an administrator can add"
 )]
 #[test]
@@ -372,7 +372,7 @@ fn a_link_local_destination_keeps_the_index_of_its_interface() {
 /// it added: `ip -6 addr add fe80::1/64 dev lo`, or `netsh interface ipv6 add address
 /// "Loopback Pseudo-Interface 1" fe80::1`.
 fn loopback_link_local(port: u16) -> SocketAddr {
-    let name = if cfg!(target_os = "macos") {
+    let name = if cfg!(target_vendor = "apple") {
         "fe80::1%lo0"
     } else if cfg!(linux_kernel) {
         "fe80::1%lo"
@@ -409,7 +409,7 @@ fn an_oversized_datagram_reports_truncation() {
 /// test needs an IPv4 default route, and with none it fails with a message that names that need.
 #[test]
 fn the_dont_fragment_option_refuses_a_datagram_above_the_mtu() {
-    let families: &[&str] = if cfg!(target_os = "macos") {
+    let families: &[&str] = if cfg!(target_vendor = "apple") {
         &["127.0.0.1:0", "[::1]:0"]
     } else if cfg!(windows) {
         &["0.0.0.0:0"]
@@ -503,7 +503,7 @@ fn a_connected_socket_sends_to_its_peer_with_its_ecn_codepoint() {
 /// Waits until the receive buffer of `socket` holds `count` datagrams, for at most 2 s. macOS
 /// delivers a loopback datagram after its send returns, so the socket can be readable before the
 /// last datagram of a batch arrived, and one receive then gives only those that are ready.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the kernel writes one `int` option into owned storage")]
 fn wait_for_datagrams(socket: Borrowed<'_>, count: core::ffi::c_int) {
     use std::os::fd::AsRawFd as _;
@@ -560,7 +560,7 @@ fn a_batch_keeps_each_datagram_and_its_metadata() {
             .await
             .unwrap();
         assert_eq!(sent, 3);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         wait_for_datagrams(receiver.handle(), 3);
 
         // The third buffer holds 100 bytes of the third datagram. The fourth takes no datagram, so it
@@ -646,7 +646,7 @@ fn a_batch_reports_the_datagrams_before_a_refused_one() {
 /// macOS has no segmentation offload. A segment size is refused with a typed error, alone or in a
 /// batch, and nothing of it goes out; a batch sends the datagrams before it. So the send of a
 /// `Probe`, the first step of its validation, gives the typed error on each macOS path.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn a_segment_size_is_refused_and_sends_nothing() {
     use core::num::{NonZeroU8, NonZeroU16};

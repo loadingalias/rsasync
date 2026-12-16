@@ -5,7 +5,7 @@
 use std::io;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
-#[cfg(all(feature = "local", unix))]
+#[cfg(all(local_io, unix))]
 use std::os::fd::OwnedFd;
 
 #[cfg(target_os = "windows")]
@@ -201,14 +201,14 @@ impl Queue {
     }
 
     /// The descriptor that a host reactor waits for: the kqueue.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn readable(&self) -> BorrowedFd<'_> {
         let Self::Poller(poller) = self;
         poller.fd()
     }
 
     /// Whether the backend is an io_uring ring.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) const fn is_ring(&self) -> bool {
         cfg_select! {
             linux_kernel => matches!(self, Self::Ring(_)),
@@ -218,7 +218,7 @@ impl Queue {
 
     /// A new descriptor of the backend, the target of the wake messages of local tasks. A message
     /// to the descriptor of a poller fails, and the home is then woken by its wake descriptor.
-    #[cfg(all(feature = "local", unix))]
+    #[cfg(all(local_io, unix))]
     pub(crate) fn duplicate(&self) -> io::Result<OwnedFd> {
         match self {
             #[cfg(linux_kernel)]

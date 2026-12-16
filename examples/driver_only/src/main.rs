@@ -1,29 +1,41 @@
-//! The driver-only example of rsasync. The program owns an io_uring driver and drives it from its
+//! The driver-only example of rsasync. The program owns a driver and drives it from its
 //! own loop, with no scheduler in the build. It does file, TCP, and UDP I/O on owned buffers. It
 //! shows partial progress, a cancel, dropped futures, and the reuse of each buffer after a success
 //! and after a failure. Then it closes each resource and ends the driver with no live operation.
 //!
-//! Run it on Linux with `cargo run -p driver_only`. It prints one line for each outcome.
+//! Run it on Linux or macOS with `cargo run -p driver_only`. It prints one line for each outcome.
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "ios"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod journey;
 
 /// Runs the example, and prints its outcomes on standard output.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "ios"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     journey::run(&mut std::io::stdout().lock())
 }
 
-/// The driver needs Linux on x86_64 or aarch64.
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+/// The example builds on Linux, macOS and iOS on x86_64 or aarch64.
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "macos", target_os = "ios"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
-    Err("the driver-only example needs Linux on x86_64 or aarch64".into())
+    Err("the driver-only example needs Linux, macOS or iOS on x86_64 or aarch64".into())
 }
 
 /// The outcomes that the example prints on a kernel that has each feature of the capability
 /// report.
 #[cfg(test)]
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "ios"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 // The same text as the expected output in `docs/content/driver-only.md`. Edit both.
 const EXPECTED: &str = r#"report: 0 helper threads; set_file_len route: Ring
 file: wrote 11 bytes and made them durable
@@ -48,9 +60,12 @@ blocking service: teardown found 0 running jobs and dropped 0 jobs
 "#;
 
 /// The example prints the documented outcomes on this kernel. The route of `set_file_len` is
-/// the one line that depends on the kernel: before Linux 6.9, it is `BlockingService`.
+/// the one line that depends on the kernel: on kqueue and before Linux 6.9, it is `BlockingService`.
 #[cfg(test)]
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "ios"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn the_example_prints_its_documented_outcomes() {
     let mut output = Vec::new();

@@ -137,7 +137,7 @@ are already free of time adjustments (see the next section).
 | Target | `Suspend::Advances` | `Suspend::Pauses` | Resolution |
 | --- | --- | --- | --- |
 | Linux, x86_64 and aarch64, glibc and musl | `CLOCK_BOOTTIME` | `CLOCK_MONOTONIC` | `clock_getres` of the clock |
-| macOS | `CLOCK_MONOTONIC_RAW` | `CLOCK_UPTIME_RAW` | `clock_getres` of the clock |
+| macOS and [iOS (build only)](platform-support.md#ios) | `CLOCK_MONOTONIC_RAW` | `CLOCK_UPTIME_RAW` | `clock_getres` of the clock |
 | Windows 10 and later, x86_64 and aarch64 | `QueryInterruptTimePrecise` | `QueryUnbiasedInterruptTimePrecise` | 100 ns, the unit of the count |
 | Each other target | None | None | `NativeClock::new` gives `Unsupported` |
 

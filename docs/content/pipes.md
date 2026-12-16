@@ -21,8 +21,10 @@ The driver changes `O_NONBLOCK` of the open file description of the end, as
 [Backends](#backends) tells. Another descriptor of the same open file description, for example a
 duplicate, gets the same flag.
 
-An adoption refuses and gives the descriptor back in its `Refused`. Except as the table says, it
-changes nothing:
+If adoption fails, call `Refused::reason()` to find the cause.
+Call `Refused::into_inner()` to recover the same open descriptor or Windows handle.
+The table lists the flags that can change.
+Use [controlled delivery](controlled-delivery.md#control-calls) to check recovery from a registration failure on epoll, kqueue or IOCP.
 
 | `Refused::reason()` | Cause |
 | --- | --- |

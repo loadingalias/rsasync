@@ -174,9 +174,9 @@ pub(super) const SYS_PREADV2: c_long = if cfg!(target_arch = "aarch64") { 286 } 
 pub(super) const RWF_NOWAIT: c_int = 0x8;
 /// `MSG_NOSIGNAL` (`include/linux/socket.h`, and `sys/socket.h` of the macOS 27.2 SDK): a send to a
 /// closed peer gives `EPIPE` and raises no `SIGPIPE`.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(super) const MSG_NOSIGNAL: u32 = 0x4000;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const MSG_NOSIGNAL: u32 = 0x8_0000;
 /// The flags of a new descriptor, from their declarations in `rssocket::sys`, as the `u32`
 /// flags of an entry.

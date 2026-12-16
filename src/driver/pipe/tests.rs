@@ -93,7 +93,7 @@ fn queued(fd: &impl std::os::fd::AsRawFd) -> usize {
     /// `FIONREAD` (`include/uapi/asm-generic/ioctls.h` of Linux, and `sys/filio.h` of macOS).
     #[cfg(linux_kernel)]
     const FIONREAD: core::ffi::c_ulong = 0x541B;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const FIONREAD: core::ffi::c_ulong = 0x4004_667F;
     #[expect(unsafe_code, reason = "the C library of each target gives this function")]
     unsafe extern "C" {
@@ -153,7 +153,7 @@ fn full_pipe(read: &io::PipeReader) -> (usize, usize) {
     (capacity, capacity + 4096)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn full_pipe(_read: &io::PipeReader) -> (usize, usize) {
     (1, 1 << 20)
 }

@@ -342,7 +342,7 @@ pub(crate) mod allocations {
 
     /// Runs `f`, which this thread runs with each allocation refused. Its one user is a driver
     /// test, which loom does not build.
-    #[cfg(all(target_os = "macos", not(loom)))]
+    #[cfg(all(target_vendor = "apple", not(loom)))]
     pub(crate) fn refused<T>(f: impl FnOnce() -> T) -> T {
         REFUSE_FROM.set(ALLOCATIONS.get());
         let output = f();

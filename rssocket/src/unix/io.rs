@@ -19,9 +19,9 @@ mod linux;
 #[cfg(linux_kernel)]
 pub use linux::{recv_batch, send_batch, set_gro};
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use macos::{recv_batch, send_batch};
 
 /// Asks the kernel to deliver the ECN codepoint and the local address with each received
@@ -49,7 +49,7 @@ pub fn set_dont_fragment(socket: BorrowedFd<'_>) -> io::Result<()> {
     if ipv4 {
         set(socket, IPPROTO_IP, sys::IP_MTU_DISCOVER, sys::IP_PMTUDISC_DO)?;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if ipv4 && !ipv6 {
         set(socket, IPPROTO_IP, sys::IP_DONTFRAG, 1)?;
     }
@@ -70,7 +70,7 @@ pub fn set_dont_fragment(socket: BorrowedFd<'_>) -> io::Result<()> {
 /// `sendmsg`. On macOS, each segment size gives [`Refused::NoSegmentation`].
 #[expect(unsafe_code, reason = "the message header names memory that lives during the call")]
 pub fn send(socket: BorrowedFd<'_>, transmit: &Transmit<'_>) -> io::Result<usize> {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if transmit.segment_size.is_some() {
         return Err(io::Error::new(io::ErrorKind::Unsupported, Refused::NoSegmentation));
     }
@@ -120,7 +120,7 @@ pub(crate) fn receive<'a>(socket: BorrowedFd<'_>, buffer: &'a mut [MaybeUninit<u
         if let Ok(len) = usize::try_from(len) {
             #[cfg(linux_kernel)]
             let control_len = header.msg_controllen;
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             let control_len = usize::try_from(header.msg_controllen).unwrap_or(usize::MAX);
             let len = len.min(buffer.len());
             return match Received::from_message(&name, header.msg_namelen, header.msg_flags, &control, control_len, len)
@@ -176,7 +176,7 @@ fn header(
         },
         #[cfg(linux_kernel)]
         msg_controllen: control_len,
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         msg_controllen: c_uint_len(control_len),
         msg_flags: 0,
     }
@@ -219,7 +219,7 @@ impl Refused {
     pub fn of_send(error: io::Error, segmented: bool) -> io::Error {
         match error.raw_os_error() {
             // macOS has no segmentation offload, so a send with a segment size fails before its call.
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             _ if segmented => io::Error::new(io::ErrorKind::Unsupported, Self::NoSegmentation),
             Some(EMSGSIZE) => io::Error::new(io::ErrorKind::InvalidInput, Self::TooLarge),
             #[cfg(linux_kernel)]

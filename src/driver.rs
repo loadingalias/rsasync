@@ -60,15 +60,15 @@ mod capability;
 mod completion;
 mod control;
 mod file;
-#[cfg(feature = "local")]
+#[cfg(local_io)]
 mod home;
-#[cfg(feature = "local")]
+#[cfg(local_io)]
 pub(crate) use home::LocalTask;
 #[cfg(target_os = "windows")]
 mod iocp;
 mod ipc;
 mod pipe;
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 mod plain;
 #[cfg(unix)]
 mod poller;
@@ -151,13 +151,13 @@ pub use tcp::{
 };
 pub use udp::{Arrivals, Datagram, Datagrams, UdpOptions, UdpSocket};
 // The outputs of the operations that make a resource, which the local I/O types wrap.
-#[cfg(feature = "local")]
+#[cfg(local_io)]
 pub(crate) use process::spawned_child;
-#[cfg(feature = "local")]
+#[cfg(local_io)]
 pub(crate) use tcp::{accepted, bound as tcp_bound, connected};
-#[cfg(feature = "local")]
+#[cfg(local_io)]
 pub(crate) use udp::{ReceivedFrom, bound as udp_bound};
-#[cfg(feature = "local")]
+#[cfg(local_io)]
 pub(crate) use {
     file::{directory_opened, file_opened},
     ipc::{ipc_bound, ipc_connected},
@@ -165,37 +165,37 @@ pub(crate) use {
 
 use crate::completion::Entry;
 pub(crate) use completion::Completion;
-#[cfg(feature = "local")]
+#[cfg(local_io)]
 pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
 // The operations of the movable I/O types, and their outputs.
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(crate) use file::{
     Target, finished, length_of, read as file_read, read_exact as file_read_exact, read_vectored as file_read_vectored,
     written as file_written, written_regions as file_written_regions,
 };
-#[cfg(all(feature = "movable", target_os = "windows"))]
+#[cfg(all(movable_io, target_os = "windows"))]
 pub(crate) use ipc::Listening;
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(crate) use pipe::End as PipeEnd;
-#[cfg(all(feature = "movable", linux_kernel))]
+#[cfg(all(movable_io, linux_kernel))]
 pub(crate) use plain::recv_now;
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(crate) use plain::{
     Direction, PlainFd, QueueHandle, Watched, adopt_stream as adopt_plain_stream, local_addr as plain_local_addr,
     options as plain_options, peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
     udp_socket as plain_udp_socket,
 };
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(crate) use plain::{Room, unroomed};
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(crate) use plain::{Single, opened_file as plain_opened_file};
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(crate) use plain::{connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made};
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(crate) use process::{Exit, MovableChild, Signals, spawned_movable};
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(crate) use udp::{received_datagram, sent_batch, sent_datagram};
 
 /// The owner of what an operation makes: the caller of the driver or a local type, whose resources
@@ -204,7 +204,7 @@ pub(crate) use udp::{received_datagram, sent_batch, sent_datagram};
 pub(crate) enum Owner {
     #[default]
     Driver,
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     Movable,
 }
 
@@ -236,7 +236,7 @@ pub(crate) enum Issuers {
     Owner,
     /// Each thread, one at a time: a movable worker, whose driver a parked worker harvests while
     /// the worker runs a long poll (R537). The kernel posts a completion while the owner runs.
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     Any,
 }
 
@@ -263,7 +263,7 @@ impl Config {
     }
 
     /// The threads that can turn a ring of the driver.
-    #[cfg(all(linux_kernel, feature = "movable"))]
+    #[cfg(all(linux_kernel, movable_io))]
     pub(crate) const fn issuers(self, issuers: Issuers) -> Self {
         Self { issuers, ..self }
     }
@@ -273,7 +273,7 @@ impl Config {
     /// the caller makes each order of completions and requests on demand.
     ///
     /// ```
-    /// # #[cfg(any(linux_kernel, target_os = "macos", target_os = "windows"))]
+    /// # #[cfg(any(linux_kernel, target_vendor = "apple", target_os = "windows"))]
     /// # fn main() -> Result<(), rsasync::driver::Error> {
     /// // The same text as `docs/content/controlled-delivery.md`. Edit both.
     /// use rsasync::driver::{Config, Delivery, Driver};
@@ -282,7 +282,7 @@ impl Config {
     /// assert!(driver.control().is_some());
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(any(linux_kernel, target_os = "macos", target_os = "windows")))]
+    /// # #[cfg(not(any(linux_kernel, target_vendor = "apple", target_os = "windows")))]
     /// # fn main() {}
     /// ```
     #[must_use]
@@ -421,7 +421,7 @@ enum Enter {
     /// In the turn: [`Driver::turn`].
     Now,
     /// In the wait that follows a turn with no work, which submits and waits in one entry.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     AtWait,
 }
 
@@ -530,11 +530,11 @@ pub(crate) struct Held {
     /// The report of a close.
     pub(crate) closed: Option<Closed>,
     /// The descriptor and the chain of an operation of a movable resource, which no driver owns.
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     pub(crate) plain: Option<plain::Plain>,
     /// The receive waits for data before its first try (`IORING_RECVSEND_POLL_FIRST`): the receive
     /// before it on its direction did not fill its buffer, so the socket is likely empty.
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     pub(crate) poll_first: bool,
     /// The resources of the kind of the operation. Its start sets the variant, and nothing
     /// changes the variant before the terminal event.
@@ -556,9 +556,9 @@ impl Held {
             #[cfg(linux_kernel)]
             called: false,
             error: None,
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             plain: None,
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             poll_first: false,
         }
     }
@@ -592,15 +592,15 @@ pub(crate) enum Payload {
     Regions(Regions),
     /// The regions of the drain of the send queue of a movable stream, and that queue, which the
     /// end of each send of the drain updates ([`plain::drained`]).
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     Queued { regions: Regions, queue: Arc<plain::Queue> },
     /// The socket that the bind or the connect of a movable IPC resource made at once, and the
     /// lock of a listener ([`plain::made`]).
-    #[cfg(all(feature = "movable", unix))]
+    #[cfg(all(movable_io, unix))]
     Made { socket: Handle, lock: Option<Handle> },
     /// The pipe instance or client that the bind or the connect of a movable IPC resource made at
     /// once on Windows, and what a listener keeps for its next instances ([`plain::made`]).
-    #[cfg(all(feature = "movable", target_os = "windows"))]
+    #[cfg(all(movable_io, target_os = "windows"))]
     Made {
         socket: std::os::windows::io::OwnedHandle,
         listening: Option<Box<ipc::Listening>>,
@@ -788,7 +788,7 @@ pub(crate) enum Consumer {
     /// On the thread of the home, through its driver: the operation of a local type, whose future
     /// is not `Send`. The home takes the result in place and wakes the waiter that the driver
     /// keeps.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     Home,
 }
 
@@ -808,7 +808,7 @@ pub enum Reason {
     /// driver, or the driver of `Runtime::block_on` did not start, and `block_on` then gives its
     /// error. A turn of the driver also uses it, so a call in a destructor that the turn runs gets
     /// this refusal.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     NoDriver,
     /// The driver has no provided buffers ([`Driver::provide`]).
     Buffers,
@@ -889,7 +889,7 @@ pub struct Refused<T> {
 
 impl<T> Refused<T> {
     /// A refusal with `reason` that gives `value` back.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) const fn new(reason: Reason, value: T) -> Self {
         Self { reason, value }
     }
@@ -991,7 +991,7 @@ enum Output<T> {
     Driver(fn(i32, &mut Held) -> Option<T>),
     /// The output of a call of a local type, which also gets the operation: each resource that it
     /// makes keeps the home of its close ([`Completion::cleanup`]).
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     Local(fn(i32, &mut Held, &Completion) -> Option<T>),
 }
 
@@ -1009,7 +1009,7 @@ impl<'a, T> Operation<'a, T> {
 
     /// The same operation, with `output` in place of its output: the local I/O types give their own
     /// resources.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) fn with_output<U>(self, output: fn(i32, &mut Held, &Completion) -> Option<U>) -> Operation<'a, U> {
         Operation {
             completion: self.completion,
@@ -1020,7 +1020,7 @@ impl<'a, T> Operation<'a, T> {
 
     /// The same future with no borrow of its direction, for a local stream that keeps its receive
     /// between two polls. That stream ends the future before it starts another receive.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) fn detached(self) -> Operation<'static, T> {
         Operation {
             completion: self.completion,
@@ -1052,7 +1052,7 @@ impl<T> Future for Operation<'_, T> {
         this.completion
             .poll_with(cx, |result, held, _operation| match this.output {
                 Output::Driver(output) => output(result, held),
-                #[cfg(feature = "local")]
+                #[cfg(local_io)]
                 Output::Local(output) => output(result, held, _operation),
             })
             .map(|output| output.ok().flatten().ok_or(Ended))
@@ -1130,7 +1130,7 @@ struct Owned {
     running: u32,
     /// The last operation of the file that runs alone on it (`file::Op::Alone`), on macOS and
     /// Windows, while the table says that it runs.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     exclusive: Option<OpId>,
     /// The port queues no packet for an operation of the socket that ends at its call
     /// (skip-on-success).
@@ -1147,7 +1147,7 @@ struct Owned {
     #[cfg(target_os = "windows")]
     client: Option<ipc::Client>,
     /// The lock file of an IPC listener, whose lock lives while the socket lives.
-    #[cfg(any(linux_kernel, target_os = "macos"))]
+    #[cfg(any(linux_kernel, target_vendor = "apple"))]
     lock: Option<OwnedFd>,
 }
 
@@ -1459,6 +1459,9 @@ impl Resources {
         let Some(slot) = self.slots.get_mut(index as usize) else {
             return Err((Reason::Resources, file));
         };
+        if associate && medium == Medium::Pipe && mem::take(&mut self.fail_registration) {
+            return Err((Reason::Register, file));
+        }
         // The ring refuses a file on a port, so a driver with a ring keeps its files off the port.
         let associated = !associate
             || medium == Medium::File && self.registrar.ring
@@ -1560,7 +1563,7 @@ impl Resources {
         slot.next_free = self.first_free;
         self.first_free = resource.index;
         self.free += 1;
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         {
             slot.exclusive = None;
         }
@@ -1572,7 +1575,7 @@ impl Resources {
             slot.listening = None;
             slot.client = None;
         }
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         {
             slot.lock = None;
         }
@@ -1803,10 +1806,10 @@ struct Shared {
     requests: Requests,
     /// The removals of the readiness registrations of movable streams that other threads ask for
     /// ([`plain::Watched`], R429).
-    #[cfg(all(feature = "movable", linux_kernel))]
+    #[cfg(all(movable_io, linux_kernel))]
     watches: Requests,
     /// The closes that the drops of local resources record ([`home::Cleanup`]).
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     closes: home::Closes,
     /// The wake descriptor: the one descriptor that a wake of another thread writes, and a signal
     /// handler. On Linux, an `eventfd`. The poller watches it. A ring polls it during a wait, and
@@ -1819,7 +1822,7 @@ struct Shared {
     wake: fs::File,
     /// The read end of the wake pipe, which each turn clears. It lives as long as the write end,
     /// so a wake or a signal handler never writes a pipe with no reader, which raises `SIGPIPE`.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     wake_read: fs::File,
     /// The wake of the port: a packet that another thread posts, which ends a wait.
     #[cfg(target_os = "windows")]
@@ -1827,21 +1830,21 @@ struct Shared {
     /// The bytes that dropped sends had sent when the closes of their dropped resources ended
     /// them: of a resource of this driver, and at the home of a send of a movable resource. Only
     /// the thread of the driver adds, and the shutdown of a runtime reads it ([`DroppedSent`]).
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     dropped_sent: AtomicU64,
 }
 
 /// The count of the bytes that the dropped sends of one driver had sent ([`Shared::dropped_sent`]),
 /// which the shutdown of a runtime reads on its own thread: a mark at its start, and the count after
 /// the join of the worker of the driver.
-#[cfg(feature = "local")]
+#[cfg(local_io)]
 #[derive(Debug)]
 pub(crate) struct DroppedSent {
     shared: Arc<Shared>,
     mark: u64,
 }
 
-#[cfg(feature = "local")]
+#[cfg(local_io)]
 impl DroppedSent {
     /// Marks the count now: the shutdown counts from here.
     pub(crate) fn mark(&mut self) {
@@ -1864,14 +1867,14 @@ impl Shared {
     /// Adds `sent`, the bytes that the dropped sends of a dropped resource sent, to the count of
     /// the shutdown report. A driver of no runtime counts nothing.
     fn add_dropped_sent(&self, sent: usize) {
-        #[cfg(feature = "local")]
+        #[cfg(local_io)]
         {
             let sent = u64::try_from(sent).unwrap_or(u64::MAX);
             // Ordering: `Relaxed`: only the thread of the driver adds, as `DroppedSent::get` says.
             let total = self.dropped_sent.load(Ordering::Relaxed).saturating_add(sent);
             self.dropped_sent.store(total, Ordering::Relaxed);
         }
-        #[cfg(not(feature = "local"))]
+        #[cfg(not(local_io))]
         let _uncounted = sent;
     }
 
@@ -1907,7 +1910,7 @@ impl Shared {
 
     /// Clears the wake pipe. One read takes at most 64 wakes of 8 bytes, and bytes that remain
     /// keep the level-triggered registration readable, so the next wait ends at once.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn clear(&self) {
         let mut bytes = [0; 512];
         // An empty pipe gives `WouldBlock`, which is the clear state.
@@ -1981,18 +1984,18 @@ pub struct Driver {
     group: file::Group,
     /// The file operations that wait for an operation that runs alone on their file, or that such
     /// an operation waits for, in start order: at most one entry for each operation.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     waiting: Vec<file::Waiting>,
     /// The home of a local owner on this driver, and the wake messages that it sent.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     wakes: home::Wakes,
     /// The operations of movable resources that wait here before their submission: for an earlier
     /// operation of their direction, or for room in the queue. At most one entry for each
     /// operation.
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     following: Vec<OpId>,
     /// The readiness registrations of movable streams at this home (R429).
-    #[cfg(all(feature = "movable", linux_kernel))]
+    #[cfg(all(movable_io, linux_kernel))]
     watches: plain::Watches,
     /// The pipe operations whose next entry the home pushes after the harvest, on a ring that waits
     /// for the readiness of a pipe first ([`tcp::Path::PipeAfterPoll`]). At most one entry for each
@@ -2000,7 +2003,7 @@ pub struct Driver {
     #[cfg(linux_kernel)]
     stepping: Vec<(OpId, Step)>,
     /// The consumers of the home operations: the operations of local types.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     consumers: home::Consumers,
     /// The state of [`Delivery::Controlled`].
     control: Option<control::Controlled>,
@@ -2101,15 +2104,15 @@ impl Driver {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
             requests: table.requests(),
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             dropped_sent: AtomicU64::new(0),
         })
         .map_err(refused)?;
         let waker = file::driver_waker(&shared).map_err(refused)?;
-        #[cfg(feature = "local")]
+        #[cfg(local_io)]
         let wakes = home::Wakes::new(&shared).map_err(refused)?;
         Ok(Self {
             queue: Queue::Port(port),
@@ -2130,11 +2133,11 @@ impl Driver {
             jobs: room(config.operations as usize).map_err(refused)?,
             group: file::Group::new(config.operations).map_err(refused)?,
             waiting: room(config.operations as usize).map_err(refused)?,
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             wakes,
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             following: room(config.operations as usize).map_err(refused)?,
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             consumers: home::Consumers::new(config.operations).map_err(refused)?,
             control: None,
         })
@@ -2142,7 +2145,7 @@ impl Driver {
 
     /// Starts the kqueue poller of a valid `config` with room for `completions` operations in
     /// flight.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
         let refused = |error| Error::System(out_of_memory(error));
         // kqueue is the one backend of macOS, and a feature is a feature of io_uring.
@@ -2176,17 +2179,17 @@ impl Driver {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
             requests: table.requests(),
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
             wake_read,
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             dropped_sent: AtomicU64::new(0),
         })
         .map_err(refused)?;
         let waker = file::driver_waker(&shared).map_err(refused)?;
         let queue = Queue::Poller(poller);
-        #[cfg(feature = "local")]
+        #[cfg(local_io)]
         let wakes = home::Wakes::new(&queue, &shared).map_err(Error::System)?;
         Ok(Self {
             queue,
@@ -2207,11 +2210,11 @@ impl Driver {
             jobs: room(config.operations as usize).map_err(refused)?,
             group: file::Group::new(config.operations).map_err(refused)?,
             waiting: room(config.operations as usize).map_err(refused)?,
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             wakes,
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             following: room(config.operations as usize).map_err(refused)?,
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             consumers: home::Consumers::new(config.operations).map_err(refused)?,
             control: None,
         })
@@ -2315,17 +2318,17 @@ impl Driver {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
             requests: table.requests(),
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             watches: Requests::new(config.resources).map_err(refused)?,
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             dropped_sent: AtomicU64::new(0),
         })
         .map_err(refused)?;
         let waker = file::driver_waker(&shared).map_err(refused)?;
-        #[cfg(feature = "local")]
+        #[cfg(local_io)]
         let wakes = home::Wakes::new(&queue, &shared).map_err(Error::System)?;
         Ok(Self {
             queue,
@@ -2351,14 +2354,14 @@ impl Driver {
             waker,
             jobs: room(config.operations as usize).map_err(refused)?,
             group: file::Group::new(config.operations).map_err(refused)?,
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             wakes,
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             following: room(config.operations as usize).map_err(refused)?,
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             watches: plain::Watches::new(config.resources).map_err(refused)?,
             stepping: room(config.operations as usize).map_err(refused)?,
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             consumers: home::Consumers::new(config.operations).map_err(refused)?,
             control: None,
         })
@@ -2383,7 +2386,7 @@ impl Driver {
 
     /// The count of the bytes that the dropped sends of this driver had sent, for the shutdown of
     /// a runtime.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) fn dropped_sent(&self) -> DroppedSent {
         DroppedSent {
             shared: Arc::clone(&self.shared),
@@ -2395,7 +2398,7 @@ impl Driver {
     /// readiness registration runs, so that a completion can still come.
     pub(crate) fn busy(&self) -> bool {
         let busy = self.table.busy() || self.resources.in_flight > 0;
-        #[cfg(all(feature = "movable", linux_kernel))]
+        #[cfg(all(movable_io, linux_kernel))]
         let busy = busy || self.watches.busy();
         busy
     }
@@ -2407,7 +2410,7 @@ impl Driver {
         Some(Control {
             state,
             resources: &mut self.resources,
-            #[cfg(all(feature = "movable", target_os = "windows"))]
+            #[cfg(all(movable_io, target_os = "windows"))]
             queue: &mut self.queue,
         })
     }
@@ -2512,7 +2515,7 @@ impl Driver {
     /// # Errors
     ///
     /// As for [`turn`](Self::turn).
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) fn turn_before_wait(&mut self) -> io::Result<Turn> {
         self.turn_with(Enter::AtWait)
     }
@@ -2555,11 +2558,11 @@ impl Driver {
         }
         // Start the operations that waited for an operation that ended, and end the closes.
         self.attend();
-        #[cfg(feature = "movable")]
+        #[cfg(movable_io)]
         self.follow();
-        #[cfg(all(feature = "movable", linux_kernel))]
+        #[cfg(all(movable_io, linux_kernel))]
         self.arm_again();
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         self.start_waiting();
         // Clear the wake descriptor, then look again: work that came after the harvest has woken
         // the descriptor already, so this turn reports it, or a later wake comes.
@@ -2575,7 +2578,7 @@ impl Driver {
             // `IORING_SQ_TASKRUN` before it tries the signal, so the look below sees it.
             rearm(ring, &self.shared.wake)?;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.queue.take_woken() {
             self.shared.clear();
         }
@@ -2591,7 +2594,7 @@ impl Driver {
         {
             self.poll_jobs();
             self.attend();
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             self.follow();
         }
         // At `Enter::AtWait`, the pushed entries and the deferred work of the kernel wait for the
@@ -2601,13 +2604,13 @@ impl Driver {
             || !self.shared.requests.is_empty()
             || self.control.as_ref().is_some_and(control::Controlled::due);
         // A removal of a readiness registration that found the queue full waits for the next turn.
-        #[cfg(all(feature = "movable", linux_kernel))]
+        #[cfg(all(movable_io, linux_kernel))]
         {
             more |= !self.shared.watches.is_empty();
         }
         // A drop that this turn ran, for example of a buffer, can record a close. The owner turns
         // again before it waits, so the close needs no wake.
-        #[cfg(feature = "local")]
+        #[cfg(local_io)]
         {
             more |= self.shared.closes.posted();
         }
@@ -2686,7 +2689,7 @@ impl Driver {
         if self.watched.get() && self.queue.take_woken() {
             self.shared.clear();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.queue.take_woken() {
             self.shared.clear();
         }
@@ -2783,14 +2786,14 @@ impl Driver {
         // An operation that waits for an earlier one of its direction never ran, so it ends now.
         // After the last harvest before the cancels: a harvest can make an operation wait again,
         // and no cancel reaches an operation with no entry in the kernel.
-        #[cfg(feature = "movable")]
+        #[cfg(movable_io)]
         self.end_following();
-        #[cfg(all(feature = "movable", linux_kernel))]
+        #[cfg(all(movable_io, linux_kernel))]
         self.end_watches()?;
         // A sync that waits for a flush that has not started ends now: no flush starts later.
         self.end_waiting_syncs();
         // An operation that waits for the one before it never ran, so it ends now.
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         for waiting in mem::take(&mut self.waiting) {
             self.complete_now(waiting.id(), -ECANCELED);
         }
@@ -2819,7 +2822,7 @@ impl Driver {
             // A receive that waits for the multishot receive of its stream has no submission.
             self.end_awaiting(resource);
             self.cancel_armed(resource)?;
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             self.cancel_record_send(resource)?;
         }
         let mut cancelled = 0_u32;
@@ -2897,7 +2900,7 @@ impl Driver {
     /// says so.
     pub(crate) fn completion(&mut self, id: OpId, cancel_on_drop: bool) -> Completion {
         let completion = Completion::new(Arc::clone(&self.shared), id, cancel_on_drop);
-        #[cfg(feature = "local")]
+        #[cfg(local_io)]
         if self.consumers.calls
             && let Some(tag) = self.table.resources_mut(id)
         {
@@ -2908,7 +2911,7 @@ impl Driver {
     }
 
     /// The consumer of an operation that starts now.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     const fn consumer(&self) -> Consumer {
         if self.consumers.calls {
             Consumer::Home
@@ -3012,12 +3015,12 @@ impl Driver {
         // The socket that the operation made and holds, as a connect holds its new socket.
         let mut made = None;
         // On IOCP, the facts of a movable socket on the port of this driver (`plain::Plain::token`).
-        #[cfg(all(feature = "movable", target_os = "windows"))]
+        #[cfg(all(movable_io, target_os = "windows"))]
         let (mut joined, driver, registrar) = (None, self.resources.driver, &self.resources.registrar);
         slot.update(id, |held| {
             if let Some(held) = held {
                 made = held.accepted;
-                #[cfg(all(feature = "movable", target_os = "windows"))]
+                #[cfg(all(movable_io, target_os = "windows"))]
                 {
                     joined = held.plain.as_ref().and_then(|plain| plain.token(driver, registrar));
                 }
@@ -3048,7 +3051,7 @@ impl Driver {
                     ring: ring && owned.medium == Medium::File,
                     away: false,
                 });
-            #[cfg(all(feature = "movable", target_os = "windows"))]
+            #[cfg(all(movable_io, target_os = "windows"))]
             let token = token.or(joined);
             // SAFETY: the entry of the slot keeps the resources in place until the terminal event
             // of `id`, and nothing changes the variant of their payload before it. The caller keeps
@@ -3161,7 +3164,7 @@ impl Driver {
             _ => None,
         } {
             // An operation of a movable file ends its count here, as in a harvest (`file::finish`).
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             if matches!(tag.kind, Kind::File(_)) {
                 slot.update(id, |held| {
                     if let Some(held) = held {
@@ -3172,7 +3175,7 @@ impl Driver {
             file::ended(&mut self.resources, &mut self.pending, tag);
         }
         match outcome {
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             Outcome::Ready
                 if self
                     .table
@@ -3203,12 +3206,12 @@ impl Driver {
         if !self.shared.requests.is_empty() {
             self.apply_requests();
         }
-        #[cfg(feature = "local")]
+        #[cfg(local_io)]
         self.take_closes();
         if mem::take(&mut self.resources.recancel) {
             self.recancel();
         }
-        #[cfg(all(feature = "movable", linux_kernel))]
+        #[cfg(all(movable_io, linux_kernel))]
         self.take_removals();
         self.attend();
     }
@@ -3303,9 +3306,9 @@ impl Driver {
         };
         match tag.resource {
             Some(resource) => self.start(id, resource, tag.kind),
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             None => self.advance(id),
-            #[cfg(not(feature = "movable"))]
+            #[cfg(not(movable_io))]
             None => true,
         }
     }
@@ -3344,7 +3347,7 @@ impl Driver {
             self.complete_now(id, -ECANCELED);
             return;
         }
-        #[cfg(feature = "movable")]
+        #[cfg(movable_io)]
         if self.unfollow(id) {
             self.complete_now(id, -ECANCELED);
             return;
@@ -3353,7 +3356,7 @@ impl Driver {
             self.complete_now(id, -ECANCELED);
             return;
         }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         if self.unwait(id) {
             return;
         }
@@ -3393,7 +3396,7 @@ impl Driver {
         &self,
         tag: Tag,
         #[cfg_attr(
-            not(feature = "movable"),
+            not(movable_io),
             expect(unused_variables, reason = "only a movable send names no resource of the driver")
         )]
         id: OpId,
@@ -3409,7 +3412,7 @@ impl Driver {
         }
         // A movable send names no resource of the driver: its resources hold its descriptor.
         cfg_select! {
-            feature = "movable" => {
+            movable_io => {
                 let mut stream = false;
                 if let Some(slot) = self.shared.entries.get(id.index() as usize) {
                     slot.update(id, |held| {
@@ -3462,12 +3465,12 @@ impl Driver {
         let (resources, selected, group) = (&mut self.resources, &mut self.selected, &mut self.group);
         #[cfg(linux_kernel)]
         let (waking, watched) = (&mut self.waking, self.watched.get());
-        #[cfg(feature = "local")]
+        #[cfg(local_io)]
         let (wakes, consumers) = (&mut self.wakes, &mut self.consumers);
         let (children, ring_wait) = (&mut self.children, self.report.route(Call::WaitChild) == Route::Ring);
-        #[cfg(feature = "movable")]
+        #[cfg(movable_io)]
         let following = &mut self.following;
-        #[cfg(all(feature = "movable", linux_kernel))]
+        #[cfg(all(movable_io, linux_kernel))]
         let watches = &mut self.watches;
         #[cfg(linux_kernel)]
         let stepping = &mut self.stepping;
@@ -3518,7 +3521,7 @@ impl Driver {
                     // multishot receive again then.
                     starve(&mut self.starved, Starved::Multishot(resource), |_| true);
                 }
-                #[cfg(feature = "local")]
+                #[cfg(local_io)]
                 owned.directions.take_reader().wake();
                 if !event.more {
                     resources.in_flight -= 1;
@@ -3527,7 +3530,7 @@ impl Driver {
             }
             // The terminal completion of the send of a record wakes the future, or the abandoned
             // rule applies to it. A part of a send of each byte goes again after the harvest.
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             if let Some((resource, Half::Write)) = record {
                 if let Some(owned) = resources.get(resource) {
                     let (needs, waiter) = owned.directions.record_sent(cqe.res);
@@ -3543,7 +3546,7 @@ impl Driver {
             }
             // A completion of the readiness registration of a movable stream goes to the table of
             // the registrations, with no operation slot (R429).
-            #[cfg(all(feature = "movable", linux_kernel))]
+            #[cfg(all(movable_io, linux_kernel))]
             if watches.complete(cqe.user_data, cqe.res, event.more) {
                 continue;
             }
@@ -3598,7 +3601,7 @@ impl Driver {
                     // A send of the drain of a movable send queue goes again with the regions that
                     // wait, at this home, after the harvest: the table does not see this completion
                     // ([`plain::drained`]). Its last one ends it.
-                    #[cfg(feature = "movable")]
+                    #[cfg(movable_io)]
                     Kind::Queued if tag.resource.is_none() => {
                         let mut again = false;
                         slot.update(id, |held| {
@@ -3673,7 +3676,7 @@ impl Driver {
                 }
                 // A wake message of this driver completed. If it failed, it did not reach its
                 // home, and the wake descriptor wakes the home instead.
-                #[cfg(feature = "local")]
+                #[cfg(local_io)]
                 (Outcome::Control(data), _) if home::Wakes::is_message(data) => {
                     wakes.complete(data, cqe.res);
                     continue;
@@ -3711,7 +3714,7 @@ impl Driver {
                 }
                 tcp::after(resources, pending, tag);
             } else {
-                #[cfg(feature = "local")]
+                #[cfg(local_io)]
                 if tag.consumer == Consumer::Home {
                     slot.publish_home(id, event.result);
                     consumers.wake(id);
@@ -3816,7 +3819,7 @@ fn pipe_step(
 #[cfg(linux_kernel)]
 fn plain_pipe(held: &Held) -> Option<std::os::fd::RawFd> {
     cfg_select! {
-        feature = "movable" => plain::pipe_fd(held),
+        movable_io => plain::pipe_fd(held),
         _ => {
             let _ = held;
             None
@@ -3829,7 +3832,7 @@ fn plain_pipe(held: &Held) -> Option<std::os::fd::RawFd> {
 /// which is also `WSA_OPERATION_ABORTED`, on Windows.
 #[cfg(linux_kernel)]
 pub(crate) const ECANCELED: i32 = 125;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) const ECANCELED: i32 = 89;
 #[cfg(target_os = "windows")]
 pub(crate) const ECANCELED: i32 = 995;
@@ -3945,7 +3948,7 @@ fn finish(
         }
         // The accept of a movable pipe listener made no descriptor: its instance has its client,
         // and the stream takes that instance (`plain::connection`).
-        #[cfg(all(feature = "movable", target_os = "windows"))]
+        #[cfg(all(movable_io, target_os = "windows"))]
         Kind::Accept if held.plain.as_ref().is_some_and(plain::Plain::pipe) => {}
         Kind::Accept => {
             if cqe.res >= 0 {
@@ -4005,7 +4008,7 @@ impl AsFd for Driver {
             self.use_wake();
             self.queue.readable(self.shared.wake.as_fd())
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         return self.queue.readable();
     }
 }
@@ -4048,16 +4051,16 @@ impl Drop for Driver {
         {
             drop(ring.unregister_files());
         }
-        #[cfg(feature = "local")]
+        #[cfg(local_io)]
         self.settle_messages();
         // The kernel uses nothing of an operation that waits for its start, so it leaks nothing.
-        #[cfg(feature = "movable")]
+        #[cfg(movable_io)]
         self.end_following();
         let busy = self.busy();
         for entry in &self.shared.entries {
             entry.close();
         }
-        #[cfg(feature = "local")]
+        #[cfg(local_io)]
         {
             self.consumers.end();
             for owned in &mut self.resources.slots {
@@ -4089,7 +4092,7 @@ impl Drop for Driver {
 
 /// The wake pipe of a kqueue driver: its read end and its write end. Both ends close at an exec,
 /// and neither blocks, so a wake or a signal handler never waits for a full pipe.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn wake_pipe() -> io::Result<(fs::File, fs::File)> {
     let (read, write) = io::pipe()?;
     let (read, write) = (OwnedFd::from(read), OwnedFd::from(write));

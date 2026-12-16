@@ -7,7 +7,7 @@ use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 #[cfg(any(linux_kernel, target_os = "windows"))]
 pub type SaFamily = u16;
 /// `sa_family_t`: the type of an address family.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub type SaFamily = u8;
 
 /// The address family of IPv4 (`AF_INET`).
@@ -16,7 +16,7 @@ pub const AF_INET: SaFamily = 2;
 #[cfg(linux_kernel)]
 pub const AF_INET6: SaFamily = 10;
 /// The address family of IPv6 (`AF_INET6`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub const AF_INET6: SaFamily = 30;
 /// The address family of IPv6 (`AF_INET6`).
 #[cfg(target_os = "windows")]
@@ -28,7 +28,7 @@ pub const AF_INET6: SaFamily = 23;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SockAddrIn {
     /// The length of the address, 16.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub sin_len: u8,
     /// [`AF_INET`].
     pub sin_family: SaFamily,
@@ -46,7 +46,7 @@ pub struct SockAddrIn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SockAddrIn6 {
     /// The length of the address, 28.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub sin6_len: u8,
     /// [`AF_INET6`].
     pub sin6_family: SaFamily,
@@ -68,7 +68,7 @@ pub struct SockAddrIn6 {
 #[derive(Debug, Clone, Copy)]
 pub struct SockAddrStorage {
     /// The length of the address.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub ss_len: u8,
     /// The address family, which tells the layout of the bytes.
     pub ss_family: SaFamily,
@@ -78,7 +78,7 @@ pub struct SockAddrStorage {
 impl SockAddrStorage {
     /// Storage with no address.
     pub const EMPTY: Self = Self {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         ss_len: 0,
         ss_family: 0,
         data: [0; 126],
@@ -114,7 +114,7 @@ impl Default for SockAddrStorage {
 #[derive(Debug, Clone, Copy)]
 pub struct SockAddrInet {
     /// The length of the address.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub si_len: u8,
     /// The address family, which tells the layout of the bytes.
     pub si_family: SaFamily,
@@ -124,7 +124,7 @@ pub struct SockAddrInet {
 impl SockAddrInet {
     /// Storage with no address.
     pub const EMPTY: Self = Self {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         si_len: 0,
         si_family: 0,
         data: [0; 26],
@@ -192,7 +192,7 @@ fn store<S: Storage>(address: SocketAddr) -> (S, u32) {
             write(
                 &mut storage,
                 SockAddrIn {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     sin_len: 16,
                     sin_family: AF_INET,
                     sin_port: address.port().to_be(),
@@ -206,7 +206,7 @@ fn store<S: Storage>(address: SocketAddr) -> (S, u32) {
             write(
                 &mut storage,
                 SockAddrIn6 {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     sin6_len: 28,
                     sin6_family: AF_INET6,
                     sin6_port: address.port().to_be(),
@@ -275,7 +275,7 @@ const _: () = {
     // `SOCKADDR_INET` and `sockaddr_in6` have 28 bytes, and the alignment of their `u32` fields.
     assert!(size_of::<SockAddrInet>() == 28);
     assert!(align_of::<SockAddrInet>() == 4);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     assert!(
         offset_of!(SockAddrIn, sin_family) == 1
             && offset_of!(SockAddrIn6, sin6_family) == 1
@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn an_address_in_network_order_decodes_to_its_socket_address() {
         let v4 = storage(SockAddrIn {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             sin_len: 16,
             sin_family: AF_INET,
             sin_port: 8080_u16.to_be(),
@@ -319,7 +319,7 @@ mod tests {
         let mut addr = [0; 16];
         addr[15] = 1;
         let v6 = storage(SockAddrIn6 {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             sin6_len: 28,
             sin6_family: AF_INET6,
             sin6_port: 443_u16.to_be(),

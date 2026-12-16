@@ -14,7 +14,7 @@ use crate::time::{ClockDomain, Instant, Suspend};
 /// | Target | `Suspend::Advances` | `Suspend::Pauses` | Resolution |
 /// | --- | --- | --- | --- |
 /// | Linux, x86_64 and aarch64 | `CLOCK_BOOTTIME` | `CLOCK_MONOTONIC` | `clock_getres` |
-/// | macOS | `CLOCK_MONOTONIC_RAW` | `CLOCK_UPTIME_RAW` | `clock_getres` |
+/// | macOS and iOS | `CLOCK_MONOTONIC_RAW` | `CLOCK_UPTIME_RAW` | `clock_getres` |
 /// | Windows, x86_64 and aarch64 | `QueryInterruptTimePrecise` | `QueryUnbiasedInterruptTimePrecise` | 100 ns, the unit of the count |
 ///
 /// Each other target has no native clock, and [`NativeClock::new`] gives [`Unsupported`].
@@ -267,9 +267,10 @@ impl RawMark {
 cfg_select! {
     any(
         all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")),
-        target_os = "macos"
+        target_os = "macos",
+        target_os = "ios"
     ) => {
-        /// `clock_gettime` of the C library, on Linux and macOS.
+        /// `clock_gettime` of the C library, on Linux, macOS and iOS.
         mod sys {
             use core::ffi::{c_int, c_long};
             use core::time::Duration;
@@ -284,11 +285,11 @@ cfg_select! {
             const CLOCK_MONOTONIC: c_int = 1;
             #[cfg(linux_kernel)]
             const CLOCK_BOOTTIME: c_int = 7;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             const CLOCKS: [c_int; 2] = [CLOCK_MONOTONIC_RAW, CLOCK_UPTIME_RAW];
-            /// The same value on Linux and macOS.
+            /// The same value on Linux, macOS and iOS.
             const CLOCK_MONOTONIC_RAW: c_int = 4;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             const CLOCK_UPTIME_RAW: c_int = 8;
 
             /// `struct timespec`, with a `time_t` of `long` on these 64-bit targets: `time.h` of glibc
@@ -304,7 +305,7 @@ cfg_select! {
                 assert!(core::mem::offset_of!(Timespec, tv_nsec) == 8);
             };
 
-            #[expect(unsafe_code, reason = "the C library of Linux and of macOS gives these functions")]
+            #[expect(unsafe_code, reason = "the system C library provides both clock functions")]
             unsafe extern "C" {
                 /// `int clock_getres(clockid_t clock_id, struct timespec *res)`.
                 fn clock_getres(clock_id: c_int, res: *mut Timespec) -> c_int;

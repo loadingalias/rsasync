@@ -25,7 +25,10 @@
 // `Arc::try_new` and `Box::try_new_uninit`: each allocation on a refusal path refuses, and does
 // not abort (docs/content/unstable-features.md).
 #![feature(allocator_ext)]
-#![cfg_attr(all(test, not(loom), target_os = "macos", feature = "driver"), feature(setgroups))]
+#![cfg_attr(
+    all(test, not(loom), target_vendor = "apple", feature = "driver"),
+    feature(setgroups)
+)]
 #![cfg_attr(
     all(target_os = "android", any(feature = "local", all(test, feature = "std"))),
     expect(
@@ -83,20 +86,9 @@ pub mod blocking;
 pub mod channel;
 pub mod event;
 // The completion entries of the driver, which the exploration tests also check on each host.
-#[cfg(any(
-    all(test, loom),
-    all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64"),
-        feature = "driver"
-    )
-))]
+#[cfg(any(all(test, loom), io_driver))]
 #[cfg_attr(
-    not(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64"),
-        feature = "driver"
-    )),
+    not(io_driver),
     expect(dead_code, reason = "with no driver, only the exploration tests use the entries")
 )]
 mod completion;
@@ -104,22 +96,11 @@ mod completion;
 mod coop;
 mod memory;
 // The cache hints of the driver and of the scheduler of a local owner.
-#[cfg(any(
-    feature = "local",
-    all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64"),
-        feature = "driver"
-    )
-))]
+#[cfg(any(feature = "local", io_driver))]
 mod prefetch;
 mod sync;
 #[cfg_attr(
-    not(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64"),
-        feature = "driver"
-    )),
+    not(io_driver),
     expect(dead_code, reason = "only the driver uses the table, and this target has no driver")
 )]
 mod table;
@@ -134,51 +115,31 @@ pub mod clock;
 ))]
 pub mod hook;
 /// The I/O types of a local owner, on Linux, macOS, and Windows, where the runtime has its workers.
-#[cfg(all(
-    feature = "local",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub mod local;
 /// The I/O types of a movable task, on Linux, macOS, and Windows.
-#[cfg(all(
-    feature = "movable",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 pub mod movable;
 /// Local workers and `block_on` on one lifecycle, on Linux, macOS, and Windows.
-#[cfg(all(
-    feature = "local",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub mod runtime;
 #[cfg(feature = "local")]
 pub mod task;
 pub mod timer;
 
-/// Driver-only use of the driver: on io_uring or epoll on Linux, on kqueue on macOS, and on IOCP,
+/// Driver-only use of the driver: on io_uring or epoll on Linux, on kqueue on macOS and iOS, and on IOCP,
 /// with IoRing for files where the system has it, on Windows.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    feature = "driver"
-))]
+#[cfg(io_driver)]
 pub mod driver;
 
 // The io_uring declarations are checked against the kernel headers of these two architectures
-// only. Another architecture has different constants, so it gets no ring. On macOS and Windows, the
+// only. Another architecture has different constants, so it gets no ring. On Apple systems and Windows, the
 // kqueue and IOCP backends take the same submission entries and post the same completions, so they
 // use only those types of the module.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    feature = "driver"
-))]
+#[cfg(io_driver)]
 #[cfg_attr(
     not(linux_kernel),
-    expect(dead_code, reason = "on macOS and Windows, the driver uses only the entries")
+    expect(dead_code, reason = "on Apple systems and Windows, the driver uses only the entries")
 )]
 mod uring;
 
@@ -190,10 +151,6 @@ pub use rstypes::{buffer, capacity, time};
 // The datagram types of the UDP operations of the driver, and datagram I/O on any socket with no
 // driver, so that their users add no dependency on `rssocket`. They have the targets of the driver,
 // which are the targets of `rssocket::udp`.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    feature = "driver"
-))]
+#[cfg(io_driver)]
 #[doc(inline)]
 pub use rssocket::udp;

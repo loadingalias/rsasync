@@ -7,7 +7,7 @@ mod linux;
 #[cfg(linux_kernel)]
 pub use linux::*;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use macos::*;

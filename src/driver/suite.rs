@@ -30,10 +30,9 @@
 //! a blocking service of the case. Both pin `Config::backend(Backend::Iocp)`, so the file path of
 //! IOCP runs on a host that has an I/O ring too. `Backend::IoRing` pins the IoRing backend: the cases of the `files` block run there, with
 //! each read, write, and sync of a file as an entry of the ring, and each other file operation,
-//! also a hole punch, on a blocking service of the case. Only the TCP, UDP, IPC stream, and file
-//! cases run on Windows: its pipes, processes, and signals have no IOCP form yet. The cases whose
-//! kernel facts differ on Windows state the
-//! difference beside their bodies: a send there goes whole or fails, so a send goes in part only at
+//! also a hole punch, on a blocking service of the case. On Windows these suites cover TCP, UDP,
+//! IPC streams and files. `driver::process::windows_tests` covers pipes, children and console events
+//! on IOCP. The cases state where Windows differs. A send goes whole or fails, so it goes in part only at
 //! a reset of its connection, and only a close aborts a send that runs: an explicit cancel of it
 //! waits for its packet. The two cases
 //! of a send that waits in the driver at close and at teardown run only on Linux: the wait queue
@@ -245,12 +244,12 @@ pub(super) enum Backend {
     IoRing,
     /// The kqueue poller, as its nonblocking calls end. Each file operation runs on a blocking
     /// service of the case.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Kqueue,
 }
 
 /// A driver of `config` that takes its completions from `backend`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) fn driver(config: Config, backend: Backend) -> Driver {
     let config = match backend {
         Backend::Kqueue => config,
@@ -328,7 +327,7 @@ macro_rules! cases {
         cases!(@backend single, linux_kernel, Single; $($files)* $($others)*);
         cases!(@backend iocp, target_os = "windows", Iocp; $($files)* $($others)*);
         cases!(@backend io_ring, target_os = "windows", IoRing; $($files)*);
-        cases!(@backend kqueue, target_os = "macos", Kqueue; $($files)* $($others)*);
+        cases!(@backend kqueue, target_vendor = "apple", Kqueue; $($files)* $($others)*);
     };
     (@backend $name:ident, $cfg:meta, $backend:ident; $($(#[$meta:meta])* $($module:ident)::+ => $case:ident,)*) => {
         #[cfg($cfg)]
@@ -408,7 +407,7 @@ mod law {
         tests => teardown_ends_a_waiting_send_unsent_and_releases_its_lease_once,
         #[cfg(unix)]
         pipe::tests => a_numbered_stream_crosses_a_pipe_with_no_gap_and_ends_at_the_close_of_the_writer,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         ipc::tests => a_numbered_stream_crosses_an_ipc_stream_with_no_gap_through_the_abandoned_operations,
         #[cfg(target_os = "windows")]
         ipc::windows::tests => a_numbered_stream_crosses_a_named_pipe_with_no_gap_through_the_abandoned_operations,
@@ -610,43 +609,43 @@ mod operation {
         #[cfg(target_os = "windows")]
         #[ignore = "needs a second OS user with a password, which the Windows run makes"]
         ipc::windows::tests => a_client_reads_the_process_and_user_of_a_server_of_a_second_os_user,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         ipc::tests => the_socket_file_of_an_ipc_listener_has_mode_0600_when_its_bind_ends,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         ipc::tests => a_bind_refuses_a_live_listener_path_and_replaces_only_a_stale_socket_file,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         ipc::tests => a_bind_refuses_while_a_listener_holds_the_lock_of_its_path,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         ipc::tests => a_bind_does_not_replace_the_socket_file_of_a_live_listener_with_no_lock,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         ipc::tests => a_connect_to_a_full_listener_is_busy_and_to_a_closed_one_is_refused,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         ipc::tests => a_bind_does_not_replace_the_socket_file_of_a_busy_listener_that_holds_the_lock,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         ipc::tests => a_path_with_no_room_in_a_socket_address_gives_invalid_filename,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         ipc::tests => an_accepted_stream_reports_the_user_group_and_process_of_this_process,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         ipc::tests => an_accepted_stream_of_a_closed_peer_reports_its_user_and_group,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         #[ignore = "starts a process as a second OS user, which only root can do"]
         ipc::tests => a_connect_of_a_second_os_user_is_refused,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         #[ignore = "starts a process as a second OS user, which only root can do"]
         ipc::tests => an_accepted_stream_reports_the_user_group_and_process_of_its_peer,
-        #[cfg(any(linux_kernel, target_os = "macos"))]
+        #[cfg(any(linux_kernel, target_vendor = "apple"))]
         #[ignore = "changes the owner of a file to a second OS user, which only root can do"]
         ipc::tests => a_bind_does_not_replace_a_stale_socket_file_of_another_user,
         // UDP.
         tests => send_metadata_sets_the_source_and_ecn_that_the_receive_metadata_reports,
         #[cfg_attr(
-            not(target_os = "macos"),
+            not(target_vendor = "apple"),
             ignore = "needs `fe80::1` on the loopback interface, which only an administrator can add"
         )]
         tests => a_link_local_destination_keeps_the_index_of_its_interface,
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         tests => a_segmented_send_arrives_as_its_datagrams_and_a_coalesced_receive_reports_its_segment_size,
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         tests => a_segment_size_gives_no_segmentation_and_a_batch_sends_only_the_datagrams_before_it,
         tests => an_oversized_datagram_gives_the_truncation_outcome,
         tests => a_selected_datagram_arrives_in_the_slot_of_the_pool_which_returns_at_its_drop,

@@ -36,9 +36,9 @@ use core::net::IpAddr;
 use rssocket::udp::{Ecn, Received};
 
 // The console and the pipes of the movable tests, and the children of both worker types.
-#[cfg(all(feature = "movable", target_os = "windows"))]
+#[cfg(all(movable_io, target_os = "windows"))]
 pub(crate) use super::process::windows_tests::{CREATE_NEW_PROCESS_GROUP, ROLE, console, overlapped_pipe, send_break};
-#[cfg(all(feature = "local", target_os = "windows"))]
+#[cfg(all(local_io, target_os = "windows"))]
 pub(crate) use super::process::windows_tests::{ends, role, run_role};
 use super::suite::{self, Backend};
 use super::{
@@ -56,7 +56,7 @@ use crate::uring::Ring;
 
 /// `struct pollfd` and `poll` of macOS (`sys/poll.h` of the macOS 27.2 SDK), with `nfds_t` an
 /// `unsigned int`: the reactor of a host in `wait_readable`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod sys {
     use core::ffi::{c_int, c_short, c_uint};
 
@@ -118,11 +118,11 @@ pub(crate) fn pipe() -> (OwnedFd, File) {
 /// writes of the other threads since the last read: the `eventfd` on Linux, and the read end of
 /// the wake pipe on macOS. On Linux, the kernel signals the descriptor only after a host used it,
 /// which these tests do not do.
-#[cfg(all(feature = "local", unix))]
+#[cfg(all(local_io, unix))]
 pub(crate) fn interrupts(driver: &Driver) -> File {
     #[cfg(linux_kernel)]
     let wake = &driver.shared.wake;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let wake = &driver.shared.wake_read;
     wake.try_clone().expect("the test process has a free descriptor")
 }
@@ -132,8 +132,8 @@ pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
 
 /// The bytes of one send that fills the socket buffers.
 #[cfg(all(
-    feature = "local",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
+    local_io,
+    any(linux_kernel, target_vendor = "apple", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) const FILL: usize = 64 << 20;
@@ -142,8 +142,8 @@ pub(crate) const FILL: usize = 64 << 20;
 /// turns: the receive window of the peer is closed, so no acknowledgment frees room in the send
 /// buffer.
 #[cfg(all(
-    feature = "local",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
+    local_io,
+    any(linux_kernel, target_vendor = "apple", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) async fn until_window_closes(peer: &std::net::TcpStream) {
@@ -1392,7 +1392,7 @@ pub(in crate::driver) fn a_stream_that_one_driver_releases_runs_on_the_driver_th
 /// `ECONNRESET` (`include/uapi/asm-generic/errno.h`, and `sys/errno.h` of macOS).
 #[cfg(linux_kernel)]
 const ECONNRESET: i32 = 104;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const ECONNRESET: i32 = 54;
 #[cfg(target_os = "windows")]
 const ECONNRESET: i32 = 10054;
@@ -2117,7 +2117,7 @@ pub(in crate::driver) fn each_socket_option_reads_back_the_value_that_was_set(ba
     // Windows has no `SO_REUSEPORT`, so the option reads `None` there.
     #[cfg(linux_kernel)]
     let (scale, reuse_port) = (2, |off| Some(off));
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let (scale, reuse_port) = (1, |off| Some(off));
     #[cfg(target_os = "windows")]
     let (scale, reuse_port) = (1, |_| None);
@@ -2320,7 +2320,7 @@ fn receive(driver: &mut Driver, socket: &mut UdpSocket, capacity: usize) -> (Rec
 
 /// A segmented send reports the number of datagrams. Each datagram keeps its bytes on IPv4 and IPv6.
 /// A receive that combines datagrams reports their segment size.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(in crate::driver) fn a_segmented_send_arrives_as_its_datagrams_and_a_coalesced_receive_reports_its_segment_size(
     backend: Backend,
 ) {
@@ -2375,7 +2375,7 @@ pub(in crate::driver) fn a_segmented_send_arrives_as_its_datagrams_and_a_coalesc
 /// its report counts them: that datagram and each one after it stay unsent, and no part of them
 /// arrives. The next batch, which starts with that datagram, gives `NoSegmentation`. On IPv4 and
 /// IPv6.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_only_the_datagrams_before_it(
     backend: Backend,
 ) {
@@ -2513,7 +2513,7 @@ pub(in crate::driver) fn a_link_local_destination_keeps_the_index_of_its_interfa
     let mut client = udp(&mut driver, "[::1]:0", UdpOptions::default());
     // `fe80::1` on the loopback interface: `lo0` of macOS has it, and Linux and Windows need it
     // added (`rssocket/src/udp/tests.rs`, `loopback_link_local`).
-    let name = if cfg!(target_os = "macos") {
+    let name = if cfg!(target_vendor = "apple") {
         "fe80::1%lo0"
     } else if cfg!(linux_kernel) {
         "fe80::1%lo"
@@ -3148,7 +3148,7 @@ pub(in crate::driver) fn a_batch_receive_returns_several_datagrams_each_with_its
         let send = driver.send_to(&mut sender, datagram).unwrap();
         drive(&mut driver, send).unwrap().0.unwrap();
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     wait_datagrams(&mut driver, &mut receiver, 3);
     let receive = driver.recv_batch(&mut receiver, Arrivals::with_capacity(4)).unwrap();
     let (count, arrivals) = drive(&mut driver, receive).unwrap();
@@ -3179,7 +3179,7 @@ pub(in crate::driver) fn a_batch_receive_returns_several_datagrams_each_with_its
 /// Waits until `count` datagrams wait in `socket` (`SO_NUMRCVPKT` of `sys/socket.h`), for at most
 /// 5 seconds. The loopback of macOS can deliver a datagram after its send returns, so a case whose
 /// receive takes only the datagrams that wait first waits for them here.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the kernel writes one `int` that lives during the call")]
 fn wait_datagrams(driver: &mut Driver, socket: &mut UdpSocket, count: core::ffi::c_int) {
     const SO_NUMRCVPKT: core::ffi::c_int = 0x1112;
@@ -3490,7 +3490,7 @@ pub(in crate::driver) fn signals_do_not_delay_the_deadline_of_a_timed_wait(backe
     /// `SIGUSR1` (`asm-generic/signal.h` of Linux, `sys/signal.h` of macOS).
     #[cfg(linux_kernel)]
     const SIGUSR1: c_int = 10;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const SIGUSR1: c_int = 30;
     /// The time from the first wait to the deadline: many intervals of the signals.
     const TIMEOUT: Duration = Duration::from_millis(100);

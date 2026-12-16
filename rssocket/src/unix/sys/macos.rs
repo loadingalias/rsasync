@@ -193,7 +193,7 @@ unsafe extern "C" {
 
 /// `struct msghdr_x`: one datagram of a batch of `sendmsg_x` or `recvmsg_x`. A receive writes the length of
 /// the datagram in `msg_datalen`.
-#[cfg(feature = "macos-private-batch")]
+#[cfg(all(target_os = "macos", feature = "macos-private-batch"))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct MsgHdrX {
@@ -215,14 +215,14 @@ pub struct MsgHdrX {
     pub msg_datalen: usize,
 }
 
-#[cfg(feature = "macos-private-batch")]
+#[cfg(all(target_os = "macos", feature = "macos-private-batch"))]
 const _: () = {
     assert!(size_of::<MsgHdrX>() == 56);
     assert!(offset_of!(MsgHdrX, msg_flags) == 44);
     assert!(offset_of!(MsgHdrX, msg_datalen) == 48);
 };
 
-#[cfg(all(feature = "std", feature = "macos-private-batch"))]
+#[cfg(all(feature = "std", target_os = "macos", feature = "macos-private-batch"))]
 #[expect(unsafe_code, reason = "libsystem_kernel of macOS gives these private calls")]
 unsafe extern "C" {
     /// `ssize_t sendmsg_x(int s, const struct msghdr_x *msgp, u_int cnt, int flags)`: sends the `cnt` datagrams of

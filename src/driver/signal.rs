@@ -55,7 +55,7 @@ use crate::wait::Waiter;
 /// events 0 to 6 of Windows.
 #[cfg(linux_kernel)]
 const SIGNALS: usize = 65;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const SIGNALS: usize = 32;
 #[cfg(target_os = "windows")]
 const SIGNALS: usize = 7;
@@ -232,7 +232,7 @@ pub enum SignalError {
     Allocation,
     /// A call of `rsasync::local` has no driver on this thread, as for
     /// [`Reason::NoDriver`](super::Reason::NoDriver).
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     NoDriver,
 }
 
@@ -245,7 +245,7 @@ impl fmt::Display for SignalError {
             Self::Full => "each signal stream of the process is in use",
             Self::Escalation => "the default action of this signal does not end the process",
             Self::Allocation => "the allocator did not give the memory of the stream",
-            #[cfg(feature = "local")]
+            #[cfg(local_io)]
             Self::NoDriver => "no driver runs on this thread for the call",
         })
     }
@@ -524,7 +524,7 @@ mod sys {
     /// `SA_RESTART`: a call that the handler interrupts restarts.
     #[cfg(linux_kernel)]
     const SA_RESTART: c_int = 0x1000_0000;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const SA_RESTART: c_int = 0x2;
 
     /// The signals whose numbers differ between the systems.
@@ -534,29 +534,29 @@ mod sys {
     pub(super) const SIGUSR2: c_int = 12;
     #[cfg(linux_kernel)]
     pub(super) const SIGCHLD: c_int = 17;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) const SIGUSR1: c_int = 30;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) const SIGUSR2: c_int = 31;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) const SIGCHLD: c_int = 20;
 
     /// The fault signals: `SIGILL`, `SIGTRAP`, `SIGBUS`, `SIGFPE`, `SIGSEGV`, and `SIGSYS`, and
     /// `SIGEMT` on macOS.
     #[cfg(linux_kernel)]
     pub(super) const FAULTS: [c_int; 6] = [4, 5, 7, 8, 11, 31];
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) const FAULTS: [c_int; 7] = [4, 5, 7, 8, 10, 11, 12];
     /// `SIGKILL` and `SIGSTOP`.
     #[cfg(linux_kernel)]
     pub(super) const UNCATCHABLE: [c_int; 2] = [9, 19];
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) const UNCATCHABLE: [c_int; 2] = [9, 17];
     /// The signals whose default action ignores them or stops the process: `SIGCHLD`, `SIGCONT`,
     /// `SIGURG`, `SIGWINCH`, `SIGTSTP`, `SIGTTIN`, and `SIGTTOU`, and `SIGIO` and `SIGINFO` on macOS.
     #[cfg(linux_kernel)]
     pub(super) const NOT_ENDING: [c_int; 7] = [17, 18, 20, 21, 22, 23, 28];
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) const NOT_ENDING: [c_int; 9] = [16, 18, 19, 20, 21, 22, 23, 28, 29];
 
     /// `struct sigaction`: the handler, a `sigset_t` of 128 bytes, the flags, and the restorer,
@@ -591,7 +591,7 @@ mod sys {
     }
 
     /// `struct sigaction`: the handler, a `sigset_t` of 32 bits, and the flags.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[derive(Clone, Copy)]
     #[repr(C)]
     pub(super) struct SigAction {
@@ -600,14 +600,14 @@ mod sys {
         flags: c_int,
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const _: () = {
         assert!(size_of::<SigAction>() == 16);
         assert!(core::mem::offset_of!(SigAction, mask) == 8);
         assert!(core::mem::offset_of!(SigAction, flags) == 12);
     };
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     impl SigAction {
         pub(super) const fn new(handler: usize, flags: c_int) -> Self {
             Self {
@@ -635,7 +635,7 @@ mod sys {
         #[link_name = "__errno"]
         fn errno_location() -> *mut c_int;
         /// `int *__error(void)`: the `errno` of this thread.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         #[link_name = "__error"]
         fn errno_location() -> *mut c_int;
     }

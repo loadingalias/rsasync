@@ -7,7 +7,7 @@
 //! listener has the rules of a [`TcpListener`](super::TcpListener). A named pipe has no
 //! half-close.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use core::ffi::c_int;
 #[cfg(unix)]
 use core::ptr;
@@ -145,7 +145,7 @@ impl IpcStream {
     }
 
     /// The resource of the stream, whose close a local type records at its drop.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) const fn resource(&self) -> Resource {
         self.read.resource
     }
@@ -181,7 +181,7 @@ pub struct IpcListener {
 
 impl IpcListener {
     /// The resource of the listener, whose close a local type records at its drop.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) const fn resource(&self) -> Resource {
         self.resource
     }
@@ -604,7 +604,7 @@ pub(super) fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
 
 /// The OS identity of the peer of the connected socket `fd`: its user and group from
 /// `getpeereid`, and its process from `LOCAL_PEERPID`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the kernel writes integers that live during the calls")]
 pub(super) fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
     let (mut user, mut group) = (0, 0);
@@ -646,7 +646,7 @@ fn unix_address(path: &Path) -> Result<(SockAddrStorage, u32), i32> {
         return Err(EINVAL);
     }
     let mut address = sys::SockAddrUn {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         sun_len: 0,
         sun_family: sys::AF_UNIX,
         sun_path: [0; _],
@@ -660,7 +660,7 @@ fn unix_address(path: &Path) -> Result<(SockAddrStorage, u32), i32> {
         .ok_or(ENAMETOOLONG)?
         .copy_from_slice(bytes);
     let len = core::mem::offset_of!(sys::SockAddrUn, sun_path) + bytes.len() + 1;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         address.sun_len = u8::try_from(len).map_err(|_| ENAMETOOLONG)?;
     }
@@ -717,7 +717,7 @@ fn listen(
     // macOS makes the socket file with mode 0777 less the umask, and refuses a mode of a socket.
     // A connect gets `ECONNREFUSED` until the listen, so the mode is 0600 before a connect can
     // succeed.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
         // SAFETY: `path` is a string with a NUL byte that lives during the call.
@@ -755,7 +755,7 @@ fn connect_path(path: &Path) -> Result<OwnedFd, i32> {
             // `ECONNREFUSED`, as for a socket file with no listener. On macOS, the lock of the
             // listener tells the two apart.
             EAGAIN => EBUSY,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             ECONNREFUSED if locked(path) => EBUSY,
             errno => errno,
         })
@@ -765,7 +765,7 @@ fn connect_path(path: &Path) -> Result<OwnedFd, i32> {
 /// The bind and the connect of an IPC resource that no driver owns: the operations of
 /// `rsasync::movable`. The system calls end at once, as for [`Driver::bind_ipc`] and
 /// [`Driver::connect_ipc`], with their errors.
-#[cfg(all(feature = "movable", unix))]
+#[cfg(all(movable_io, unix))]
 impl Driver {
     pub(crate) fn bind_ipc_plain(&mut self, path: &Path, stale: Stale) -> Result<super::Direction, Refused<()>> {
         self.made_plain(Kind::Bind, || {
@@ -779,7 +779,7 @@ impl Driver {
 }
 
 /// The movable IPC resources of Windows: a pipe instance or client that no driver owns.
-#[cfg(all(feature = "movable", target_os = "windows"))]
+#[cfg(all(movable_io, target_os = "windows"))]
 impl Driver {
     pub(crate) fn bind_ipc_plain(&mut self, path: &Path, _stale: Stale) -> Result<super::Direction, Refused<()>> {
         // No pipe name is stale, so the mode changes nothing.
@@ -801,7 +801,7 @@ impl Driver {
 /// The OS identity of the peer of the pipe `pipe`, which no driver owns: for an accepted stream,
 /// with `user`, the process and the user of its client, and else the process and the owner of the
 /// server. The stream keeps the user of its client in `user` after the first read of it.
-#[cfg(all(feature = "movable", target_os = "windows"))]
+#[cfg(all(movable_io, target_os = "windows"))]
 pub(super) fn plain_peer(
     pipe: &std::os::windows::io::OwnedHandle,
     user: Option<&std::sync::OnceLock<Sid>>,
@@ -859,7 +859,7 @@ fn lock(path: &Path) -> Result<OwnedFd, i32> {
 
 /// Whether a listener holds the lock of `path`. `F_GETLK` reads the lock and takes none, so a
 /// bind of the path at the same time does not fail.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(
     unsafe_code,
     reason = "the call reads and writes one `struct flock` that lives during it"

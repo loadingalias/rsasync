@@ -18,6 +18,8 @@ x86_64 and aarch64, and on macOS on aarch64. Linux uses io_uring or [epoll](epol
 kernel refuses io_uring. macOS uses [kqueue](kqueue.md). Windows uses an
 [I/O completion port](iocp.md) for sockets, named pipes, child processes and console events.
 Where available, an [I/O ring](iocp.md#ioring-files) handles file reads, writes and syncs.
+The [Intel macOS](platform-support.md#macos) and [iOS](platform-support.md#ios) builds link the kqueue driver.
+Neither target has run evidence.
 
 The driver needs no `local` feature and starts no helper thread.
 Before Linux 6.9, a change of the length of a file runs on your
@@ -49,17 +51,17 @@ these outcomes:
 - Close of each resource. Then teardown cancels 0 operations, because no operation of the driver
   still runs.
 
-Its manifest takes rsasync with no scheduler:
+The manifest enables the driver without the scheduler.
 
 ```toml
-[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+[target.'cfg(all(any(target_os = "linux", target_os = "macos", target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 rsasync = { path = "../..", default-features = false, features = ["driver"] }
 ```
 
-Run it on Linux, from the root of the repository:
+On Linux or macOS, run the example from the root of the repository.
 
 ```sh
-cargo run -p driver_only
+cargo run --locked -p driver_only
 ```
 
 On Linux 7.0, it prints this text:
@@ -88,13 +90,11 @@ driver: teardown cancelled 0 operations and kept 0 children
 blocking service: teardown found 0 running jobs and dropped 0 jobs
 ```
 
-Before Linux 6.9, the first line ends with `set_file_len route: BlockingService`, because the kernel
-has no ring operation for the change of the length. The service then runs it, and each other line
-is the same. On another target, the program ends with an error, because the driver needs Linux on
-x86_64 or aarch64. On Linux, `cargo xtask test` runs the steps of the program and compares their
-output with this text.
+On macOS and before Linux 6.9, the first line ends with `set_file_len route: BlockingService`.
+The blocking service changes the length of the file. The other lines stay the same.
+On Linux and macOS, `cargo xtask test` runs the steps and checks the output.
 
-On Linux, `cargo tree -p driver_only -e features` shows `rsasync feature "driver"` and
+On Linux and macOS, `cargo tree --locked -p driver_only -e features` shows `rsasync feature "driver"` and
 `rsasync feature "std"`, and no `local` feature. On Linux, macOS, and
 Windows, `cargo tree -p rsasync --no-default-features --features driver -e normal` shows only `rstypes` and
 `rssocket`.

@@ -723,6 +723,88 @@ fn an_adoption_refuses_a_read_end_with_no_overlapped_io_and_a_wrong_direction() 
     let _handle: OwnedHandle = refused.into_inner();
 }
 
+/// A refused port association returns the same open handle. The caller can still use it
+/// to receive bytes that the peer sent before the refusal.
+#[test]
+fn a_refused_port_association_returns_the_open_pipe_with_its_reason() {
+    use crate::driver::{Backend, Delivery};
+
+    let config = Config::new().backend(Backend::Iocp).delivery(Delivery::Controlled);
+    let mut driver = Driver::new(config).unwrap();
+    let (read, mut write) = overlapped_pipe(true);
+    let raw = read.as_raw_handle();
+    write.write_all(b"kept").unwrap();
+    driver.control().unwrap().fail_next_registration().unwrap();
+    let refused = driver.adopt_reader(read).unwrap_err();
+    assert_eq!(refused.reason(), Reason::Register);
+    let read = refused.into_inner();
+    assert_eq!(read.as_raw_handle(), raw);
+    let mut reader = driver.adopt_reader(read).unwrap();
+    let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(4))).unwrap();
+    let (count, buffer) = drive(&mut driver, receive).unwrap();
+    assert_eq!((count.unwrap(), buffer.bytes()), (4, &b"kept"[..]));
+}
+
+/// A local worker sends the exit code through a pipe. The child waits on its own local worker
+/// for Ctrl-Break. Only its process group receives the event.
+#[cfg(feature = "local")]
+#[test]
+fn a_local_worker_gets_the_exit_code_after_the_child_receives_a_break() {
+    use crate::local;
+    use crate::runtime::{Runtime, WorkerId};
+    use crate::task::Outcome;
+
+    const CASE: &str = "a_local_worker_gets_the_exit_code_after_the_child_receives_a_break";
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(crate::driver::Backend::Iocp))
+        .local_workers(1)
+        .build()
+        .unwrap();
+    let mut handle = runtime.handle().unwrap();
+    if std::env::var(ROLE).as_deref() == Ok("local") {
+        let mut code = [0];
+        std::io::stdin().read_exact(&mut code).unwrap();
+        let task = handle
+            .spawn_on(WorkerId::new(0), || async {
+                let mut stream = local::signal(Signal::BREAK, Escalation::Never).unwrap();
+                std::io::stderr().write_all(b"!").unwrap();
+                stream.recv().await.unwrap();
+            })
+            .unwrap();
+        assert_matches!(task.join_blocking(), Outcome::Completed(()));
+        std::process::exit(i32::from(code[0]));
+    }
+
+    console();
+    let task = handle
+        .spawn_on(WorkerId::new(0), || async {
+            let mut command = role(&name(CASE), "local");
+            command
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NEW_PROCESS_GROUP);
+            let mut child = local::Child::spawn(command, ChildOptions::new().end(End::Kill))
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let mut output = child.stderr.take().unwrap();
+            let (sent, _) = input.send(Lease::from(alloc::vec![37])).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap(), 1);
+            let (read, ready) = output
+                .recv(Backing::from(Vec::with_capacity(1)))
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!((read.unwrap(), ready.bytes()), (1, &b"!"[..]));
+            send_break(child.id());
+            child.wait().await.unwrap().unwrap().code()
+        })
+        .unwrap();
+    assert_matches!(task.join_blocking(), Outcome::Completed(Some(37)));
+}
+
 /// A Ctrl-Break that the test sends to the process group of a child reaches the stream of the
 /// child. With an escalation from the second delivery, the handler declines the second, and the
 /// default handler of the system ends the child.

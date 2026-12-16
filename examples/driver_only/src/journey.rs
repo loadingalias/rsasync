@@ -19,11 +19,18 @@ use rsasync::driver::{
 };
 
 /// The error number of an operation that a cancel ended, on Linux.
+#[cfg(target_os = "linux")]
 const ECANCELED: i32 = 125;
+/// `ECANCELED` in the Apple SDK (`sys/errno.h`).
+#[cfg(target_vendor = "apple")]
+const ECANCELED: i32 = 89;
 
 /// Runs each step on one driver, then ends the driver and the blocking service.
 pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let mut driver = Driver::new(Config::new())?;
+    let config = Config::new();
+    #[cfg(target_vendor = "apple")]
+    let config = config.backend(rsasync::driver::Backend::Kqueue);
+    let mut driver = Driver::new(config)?;
     let report = driver.report();
     writeln!(
         out,

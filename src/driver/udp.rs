@@ -105,7 +105,7 @@ impl UdpSocket {
     }
 
     /// The resource of the socket, whose close a local type records at its drop.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) const fn resource(&self) -> Resource {
         self.read.resource
     }
@@ -148,13 +148,13 @@ pub struct UdpOptions {
 }
 
 /// `ENOTSUP` (`sys/errno.h` of macOS): the system has no such operation.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const ENOTSUP: i32 = 45;
 
 /// The result of a send that the system refuses before its call, because the datagram has a
 /// segment size: macOS has no segmentation offload. `udp::Refused::of_send` gives
 /// `Refused::NoSegmentation` for it.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const UNSEGMENTED: i32 = -ENOTSUP;
 
 impl UdpOptions {
@@ -182,7 +182,7 @@ impl UdpOptions {
         if self.gro {
             rssocket::udp::set_uro(socket, true)?;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.gro {
             return Err(io::Error::from_raw_os_error(ENOTSUP));
         }
@@ -403,7 +403,7 @@ impl Message {
             },
             #[cfg(linux_kernel)]
             msg_controllen: control_len,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             msg_controllen: u32::try_from(control_len).unwrap_or(u32::MAX),
             msg_flags: 0,
         };
@@ -427,7 +427,7 @@ impl Message {
             msg_control: self.control.as_mut_ptr().cast(),
             #[cfg(linux_kernel)]
             msg_controllen: Control::LEN,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             msg_controllen: u32::try_from(Control::LEN).unwrap_or(u32::MAX),
             msg_flags: 0,
         };
@@ -443,7 +443,7 @@ impl Message {
             &self.control,
             #[cfg(linux_kernel)]
             self.header.msg_controllen,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             usize::try_from(self.header.msg_controllen).unwrap_or(usize::MAX),
             len,
         )
@@ -510,7 +510,7 @@ impl Datagrams {
     /// segmentation offload, a batch ends before its first datagram with a segment size, and a
     /// batch that starts with one sends none: the error is then the result of the batch.
     pub(super) fn sendable(&self) -> Result<usize, i32> {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         match self
             .datagrams
             .iter()
@@ -943,7 +943,7 @@ pub(crate) fn sent_batch(result: i32, held: &mut Held) -> Option<(io::Result<usi
 
 /// The output of a receive of one datagram into a buffer of the caller: the datagram's facts, and
 /// the buffer.
-#[cfg(feature = "local")]
+#[cfg(local_io)]
 pub(crate) type ReceivedFrom = (io::Result<Received>, Backing);
 
 /// The output of a receive of one datagram: its facts, and the buffer with its bytes.
@@ -956,7 +956,7 @@ pub(crate) fn received_datagram(result: i32, held: &mut Held) -> Option<(io::Res
 
 /// Makes a UDP socket with `options`, and binds it to the address of `storage` at once. Gives the
 /// socket and its local address.
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(super) fn bound_now(
     (storage, len): (SockAddrStorage, u32),
     options: UdpOptions,

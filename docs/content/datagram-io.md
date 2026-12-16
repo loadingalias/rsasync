@@ -10,10 +10,11 @@ the same datagrams, metadata, and control messages as operations: see [UDP on th
 The `ktls` module of `rssocket` moves the record layer of a TLS connection into the kernel: see
 [Kernel TLS on any socket](kernel-tls.md).
 
-The crate is in development, and the calls on this page are not in a published release yet. It
-supports Linux on x86_64 and aarch64, with glibc or musl, macOS on aarch64, and Windows on
-x86_64. On other targets the crate has no item. The calls need the `std` feature, which is on by
-default.
+The calls need the `std` feature, which is on by default.
+The tests ran on Linux and Windows on x86_64 and aarch64, and on macOS on aarch64.
+Linux tests cover both glibc and musl.
+The [iOS build](platform-support.md#ios) links the public datagram calls and excludes the private macOS batch calls.
+The [Android build](platform-support.md#android) also links the datagram calls. Neither mobile target has run evidence.
 
 ## Calls
 

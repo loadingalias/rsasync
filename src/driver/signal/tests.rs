@@ -27,9 +27,9 @@ const SIGTERM: c_int = 15;
 const SIGUSR1: c_int = 10;
 #[cfg(linux_kernel)]
 const SIGUSR2: c_int = 12;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const SIGUSR1: c_int = 30;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const SIGUSR2: c_int = 31;
 const SIG_IGN: usize = 1;
 
@@ -46,7 +46,7 @@ const POLLIN: c_short = 0x1;
 /// `nfds_t`: an `unsigned long` on Linux, and an `unsigned int` on macOS.
 #[cfg(linux_kernel)]
 type Nfds = core::ffi::c_ulong;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 type Nfds = core::ffi::c_uint;
 
 #[expect(unsafe_code, reason = "the C library of each target gives these functions")]
@@ -159,7 +159,7 @@ pub(in crate::driver) fn a_fault_an_uncatchable_or_a_reserved_signal_and_a_full_
     // SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, and SIGSYS, and SIGEMT on macOS.
     #[cfg(linux_kernel)]
     let faults = [4, 5, 7, 8, 11, 31].as_slice();
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let faults = [4, 5, 7, 8, 10, 11, 12].as_slice();
     for &fault in faults {
         assert_eq!(refusal(&mut driver, fault), SignalError::Fault);
@@ -167,7 +167,7 @@ pub(in crate::driver) fn a_fault_an_uncatchable_or_a_reserved_signal_and_a_full_
     // SIGKILL and SIGSTOP.
     #[cfg(linux_kernel)]
     let uncatchable = [9, 19];
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let uncatchable = [9, 17];
     for uncatchable in uncatchable {
         assert_eq!(refusal(&mut driver, uncatchable), SignalError::Uncatchable);
@@ -177,7 +177,7 @@ pub(in crate::driver) fn a_fault_an_uncatchable_or_a_reserved_signal_and_a_full_
     let first = Escalation::At(NonZeroU32::MIN);
     #[cfg(linux_kernel)]
     let not_ending = [17, 18, 20, 21, 22, 23, 28].as_slice();
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let not_ending = [16, 18, 19, 20, 21, 22, 23, 28, 29].as_slice();
     for &number in not_ending {
         let refusal = driver.signal(Signal::from_raw(number), first).unwrap_err();
@@ -248,7 +248,7 @@ fn the_handler_takes_no_lock() {
 /// A signal stream and a wake handle that outlive their driver raise no `SIGPIPE` at their writes,
 /// which would end a process that does not ignore the signal, such as a C host. The wake pipe of
 /// macOS keeps its read end open while a stream or a handle lives.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[expect(unsafe_code, reason = "the call changes only the disposition of `SIGPIPE`")]
 fn a_stream_and_a_wake_handle_that_outlive_their_driver_raise_no_sigpipe() {
@@ -284,7 +284,7 @@ fn fill_wake(driver: &Driver) {
     let fd = driver.shared.wake.as_raw_fd();
     #[cfg(linux_kernel)]
     let full = u64::MAX - 1;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let full = 1_u64;
     // A pipe takes at most 64 KiB, 8192 writes of 8 bytes.
     for _ in 0..=8192 {

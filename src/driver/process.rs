@@ -119,7 +119,7 @@ type Process = OwnedFd;
 /// The handle of a child that the driver holds unreaped, through which it signals and reaps the
 /// child: its process ID on macOS, which has no process descriptor. The ID names the child only
 /// while the driver holds it unreaped.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[derive(Debug)]
 struct Process(c_int);
 
@@ -146,7 +146,7 @@ fn number(process: &Process) -> c_int {
 }
 
 /// The number that names the child of `process` in a system call: its process ID.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const fn number(process: &Process) -> c_int {
     process.0
 }
@@ -645,7 +645,7 @@ fn send(unreaped: &Mutex<Unreaped>, generation: u32, signal: c_int, tree: bool) 
     // between this look and the signal. On Windows, the handles name the process and its job until
     // the driver closes them at the reap.
     #[cfg(unix)]
-    if (tree || cfg!(target_os = "macos")) && !unsafe_call::held(process) {
+    if (tree || cfg!(target_vendor = "apple")) && !unsafe_call::held(process) {
         return Err(SignalChildError::Reaped);
     }
     if tree {
@@ -928,7 +928,7 @@ mod unsafe_call {
     }
 
     /// macOS needs no process descriptor.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) const fn descriptors() -> bool {
         true
     }
@@ -947,7 +947,7 @@ mod unsafe_call {
     }
 
     /// The handle of the child `pid`, which the caller holds unreaped: its process ID.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn open(pid: u32) -> io::Result<Process> {
         c_int::try_from(pid)
             .map(Process)
@@ -985,7 +985,7 @@ mod unsafe_call {
     fn identity(process: &Process) -> (c_int, u32) {
         #[cfg(linux_kernel)]
         let kind = sys::P_PIDFD;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let kind = sys::P_PID;
         (kind, super::number(process).cast_unsigned())
     }
@@ -1009,7 +1009,7 @@ mod unsafe_call {
 
     /// Sends `signal` to the child of `process`: through its process descriptor on Linux, and to
     /// its process ID on macOS.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn send_signal(process: &Process, signal: c_int) -> Result<(), i32> {
         kill(process.0, signal)
     }
@@ -1081,14 +1081,14 @@ fn exit_entry(_ring: bool, child: c_int, _held: &mut Held) -> Sqe {
 
 /// A poll of the exit of the child of the number `child`: on Linux, its process descriptor
 /// becomes readable, and on Windows, its process handle is signaled.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn exit_poll(child: c_int) -> Sqe {
     Sqe::poll_readable(child)
 }
 
 /// A poll of the exit of the child of the number `child`: on macOS, the exit event of its process
 /// ID, which the kqueue poller waits for.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn exit_poll(child: c_int) -> Sqe {
     Sqe {
         rw_flags: super::poller::EXITED,
@@ -1100,7 +1100,7 @@ fn exit_poll(child: c_int) -> Sqe {
 /// no status, at its due time. On Linux, the process descriptor stays readable after the exit, also
 /// while a tracer holds the status, so the driver waits for the due time with the timer of the
 /// children first. On Windows, a signaled process has its exit code, so no poll comes again.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn again_poll(_slot: &Slot, process: &Process) -> Sqe {
     exit_poll(number(process))
 }
@@ -1109,7 +1109,7 @@ fn again_poll(_slot: &Slot, process: &Process) -> Sqe {
 /// no status. On macOS, the exit event can come before the status: on macOS 27.2.1, the status was
 /// not ready at the event in 16 % to 56 % of the exits, in four runs of 2000. The exit event came
 /// already, so the kqueue waits the time of [`delay_us`] in a timer entry.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn again_poll(slot: &Slot, process: &Process) -> Sqe {
     Sqe {
         rw_flags: super::poller::ELAPSED,
@@ -1118,7 +1118,7 @@ fn again_poll(slot: &Slot, process: &Process) -> Sqe {
     }
 }
 
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 impl Driver {
     /// Takes `child` for a movable child, with `options`, as [`Driver::adopt_child`] does, with no
     /// resource slot for its pipe ends.
@@ -1270,7 +1270,7 @@ impl Owner {
     const fn streams(self, streams: u32) -> u32 {
         match self {
             Self::Driver => streams,
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             Self::Movable => 0,
         }
     }
@@ -1290,7 +1290,7 @@ pub(crate) struct Registration {
 #[derive(Debug)]
 pub(crate) enum Registered {
     Driver(Child),
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     Movable(MovableChild),
 }
 
@@ -1298,7 +1298,7 @@ pub(crate) enum Registered {
 /// through which a signal reaches it from any thread, and the parent ends of its piped standard
 /// streams, which no driver owns. Each pipe end has `O_NONBLOCK` as each worker of the backend
 /// needs it.
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 #[derive(Debug)]
 pub(crate) struct MovableChild {
     pub(crate) pid: u32,
@@ -1311,7 +1311,7 @@ pub(crate) struct MovableChild {
 
 /// The lock of the slot of a movable child at its home, through which a signal reaches the child
 /// from any thread ([`Unreaped`]).
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 #[derive(Debug)]
 pub(crate) struct Signals {
     locks: Locks,
@@ -1319,7 +1319,7 @@ pub(crate) struct Signals {
     generation: u32,
 }
 
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 impl Signals {
     /// Sends `signal` to the child, or to each process of its tree when `tree` holds, as
     /// [`Driver::signal_child`] and [`Driver::signal_tree`] do.
@@ -1343,14 +1343,14 @@ impl Signals {
 pub(crate) fn spawned_child(result: i32, held: &mut Held) -> Option<io::Result<Child>> {
     Some(match registered(result, held) {
         Ok(Registered::Driver(child)) => Ok(child),
-        #[cfg(feature = "movable")]
+        #[cfg(movable_io)]
         Ok(Registered::Movable(_)) => Err(io::Error::from_raw_os_error(EIO)),
         Err(error) => Err(error),
     })
 }
 
 /// The output of the spawn of a movable child: its parts, or the error of the spawn.
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(crate) fn spawned_movable(result: i32, held: &mut Held) -> Option<io::Result<MovableChild>> {
     Some(registered(result, held).and_then(|registered| match registered {
         Registered::Movable(child) => Ok(child),
@@ -1768,7 +1768,7 @@ impl Driver {
     /// The parts of the movable child of `registration`: each pipe end gets `O_NONBLOCK` as each
     /// worker of the backend needs it, and the lock of its slot lets a signal reach it from any
     /// thread. On Windows, a pipe end with no overlapped I/O closes.
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     fn movable_child(&self, registration: Registration) -> MovableChild {
         let Registration {
             id,
@@ -1802,7 +1802,7 @@ impl Driver {
     /// The child of `registration` for the owner that its slot names: a child of the driver, or a
     /// movable child. The pipe ends of the child took `reserved` resource slots.
     fn registered(&mut self, registration: Registration, reserved: u32) -> Registered {
-        #[cfg(feature = "movable")]
+        #[cfg(movable_io)]
         if self.children.owner(registration.id.index) == Owner::Movable {
             self.resources.unreserve(reserved);
             return Registered::Movable(self.movable_child(registration));

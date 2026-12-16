@@ -4,7 +4,6 @@ use core::assert_matches;
 use core::time::Duration;
 use std::io;
 use std::io::{Read as _, Write as _};
-#[cfg(linux_kernel)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
 #[cfg(linux_kernel)]
 use std::os::unix::net::UnixStream;
@@ -17,15 +16,15 @@ use crate::buffer::{Backing, Buffer as _, Lease};
 #[cfg(linux_kernel)]
 const EPERM: i32 = 1;
 
-/// A refused registration gives the descriptor back, open, with [`Reason::Register`], and the
-/// driver takes the same descriptor later. The control fails the registration, because no
-/// unprivileged path makes `epoll_ctl` fail on a pipe or a socket: each adoption refuses a regular
-/// file, which epoll does not take, before the registration, and the limit
-/// `fs.epoll.max_user_watches` is a setting of root for each user of the host.
+/// A refused registration returns the open descriptor with [`Reason::Register`].
+/// The control supplies the refusal without exhausting the registrations of the host.
 #[test]
-#[cfg(linux_kernel)]
 fn a_failed_registration_returns_the_descriptor_open_with_its_reason() {
-    let mut driver = driver(Config::new().backend(Backend::Epoll).delivery(Delivery::Controlled));
+    #[cfg(linux_kernel)]
+    let backend = Backend::Epoll;
+    #[cfg(target_vendor = "apple")]
+    let backend = Backend::Kqueue;
+    let mut driver = driver(Config::new().backend(backend).delivery(Delivery::Controlled));
     let (read, mut write) = io::pipe().unwrap();
     let read = OwnedFd::from(read);
     let raw = read.as_raw_fd();
@@ -118,7 +117,7 @@ fn a_disabled_io_uring_runs_epoll_in_the_permissive_selection_and_refuses_the_st
 /// the registration, because no unprivileged path makes the registration of a socket in a kqueue
 /// fail.
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn a_refused_registration_of_an_accepted_connection_keeps_it_for_the_next_accept() {
     let mut driver = driver(Config::new().delivery(Delivery::Controlled));
     let bind = driver
@@ -150,7 +149,7 @@ fn a_refused_registration_of_an_accepted_connection_keeps_it_for_the_next_accept
 /// blocks the driver. A strict requirement of a backend that macOS does not have refuses before a
 /// driver exists.
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn a_kqueue_driver_reports_its_backend_and_a_strict_other_backend_refuses() {
     for requested in [None, Some(Backend::Kqueue)] {
         let config = requested.map_or_else(Config::new, |backend| Config::new().backend(backend));
@@ -176,7 +175,7 @@ fn a_kqueue_driver_reports_its_backend_and_a_strict_other_backend_refuses() {
 /// A file system with no hole punching, such as exFAT or FAT32, gives `ENOTTY` (25, `sys/errno.h`)
 /// for `F_PUNCHHOLE`, and the caller gets `Unsupported`. Another error keeps its kind.
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn a_command_that_the_file_system_lacks_gives_unsupported() {
     const ENOTTY: i32 = 25;
     const EPERM: i32 = 1;

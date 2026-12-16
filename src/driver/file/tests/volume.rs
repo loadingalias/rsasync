@@ -22,9 +22,9 @@ pub(super) enum FileSystem {
     Ext4,
     #[cfg(linux_kernel)]
     Xfs,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Apfs,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Hfs,
     #[cfg(target_os = "windows")]
     Ntfs,
@@ -40,9 +40,9 @@ impl FileSystem {
             Self::Ext4 => "ext4",
             #[cfg(linux_kernel)]
             Self::Xfs => "xfs",
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Self::Apfs => "apfs",
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Self::Hfs => "hfs",
             #[cfg(target_os = "windows")]
             Self::Ntfs => "ntfs",
@@ -166,7 +166,7 @@ impl Drop for Volume {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Volume {
     /// A new volume of `file_system` in a disk image, which `hdiutil` makes and attaches with no
     /// root and out of the view of the Finder.
@@ -208,7 +208,7 @@ impl Volume {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Drop for Volume {
     fn drop(&mut self) {
         drop(

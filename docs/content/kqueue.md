@@ -10,6 +10,9 @@ The [runtime](runtime.md) runs its local workers, its movable workers, and `bloc
 too. Its local and movable I/O types call the operations of this page. macOS has no CPU binding:
 see [Placement on macOS](runtime.md#placement-on-macos-and-windows).
 
+The [iOS build](platform-support.md#ios) shares the kqueue driver and excludes runtime workers.
+Only macOS has run evidence for the operations on this page.
+
 ## Select the backend
 
 kqueue is the one backend of the driver on macOS on aarch64 (`aarch64-apple-darwin`).
@@ -206,4 +209,4 @@ watches it, for example with `poll`.
 - No zero-copy send yet.
 - The kernel probes of the capability report run only on io_uring, so `report().probed()` is empty on
   kqueue.
-- x86_64 macOS has no driver yet.
+- The [Intel macOS build](platform-support.md#macos) links the driver. No test ran on an Intel Mac.

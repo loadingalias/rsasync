@@ -513,7 +513,7 @@ pub(in crate::driver) fn an_open_and_a_rename_in_a_held_directory_follow_the_dir
             ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff),
             ((dev >> 12) & 0xffff_ff00) | (dev & 0xff),
         );
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let (major, minor) = ((dev >> 24) & 0xff, dev & 0xff_ffff);
         assert_eq!((u64::from(device.major), u64::from(device.minor)), (major, minor));
     }
@@ -988,7 +988,7 @@ pub(in crate::driver) fn a_file_at_a_path_longer_than_max_path_opens_writes_and_
 
 /// Each refusal of the allocator at the admission of a file job is `Allocation`, gives the lease
 /// back, and keeps no memory. A refusal that reads `Blocking` fails.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn a_file_job_that_the_allocator_refuses_gives_allocation_and_its_lease() {
     use crate::table::tests::allocations::each_refusal;
@@ -1013,7 +1013,7 @@ fn a_file_job_that_the_allocator_refuses_gives_allocation_and_its_lease() {
 /// A file operation that waits behind an operation that runs alone on its file keeps its
 /// admission, so it starts when that operation ends with no allocation. A start that reserves
 /// again then fails, and nothing wakes the driver after it: the drive never ends.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn a_waiting_file_operation_starts_with_the_admission_that_it_kept() {
     use crate::table::tests::allocations::refused;
@@ -1090,7 +1090,7 @@ fn a_wait_enters_the_kernel_again_after_a_short_timeout_only_while_a_file_operat
 /// The backends of this system that run the cases of the file-system table on each volume.
 #[cfg(linux_kernel)]
 const BACKENDS: [Backend; 2] = [Backend::Kernel, Backend::Epoll];
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const BACKENDS: [Backend; 1] = [Backend::Kqueue];
 #[cfg(target_os = "windows")]
 const BACKENDS: [Backend; 2] = [Backend::Iocp, Backend::IoRing];
@@ -1154,12 +1154,12 @@ fn file_syncs(backend: Backend, expected: Result<(), io::ErrorKind>) {
     );
     let close = driver.close_directory(directory).unwrap();
     drive(&mut driver, close).unwrap();
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     worker_syncs(driver.report().backend(), &scratch, expected);
 }
 
 /// R512. Pass the mount path to each worker. Only the test thread has `VOLUME`.
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 fn worker_syncs(backend: crate::driver::Backend, scratch: &Scratch, expected: Result<(), io::ErrorKind>) {
     use crate::runtime::{Runtime, WorkerId};
     use crate::task::Outcome;
@@ -1290,7 +1290,7 @@ fn refs(_volume: &Volume, backend: Backend) {
 }
 
 /// The cases of HFS+, which has preallocation and the sync of a directory, and no hole punching.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn hfs(_volume: &Volume, backend: Backend) {
     preallocation(backend);
     a_hole_punch_refuses_with_unsupported_and_changes_no_byte(backend);
@@ -1316,7 +1316,7 @@ fn exfat(_volume: &Volume, backend: Backend) {
             assert_eq!(allocated.unwrap_err().kind(), io::ErrorKind::Unsupported);
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     file_syncs(backend, Err(io::ErrorKind::Unsupported));
 }
 
@@ -1414,7 +1414,7 @@ fn on_xfs_space_and_syncs_give_the_results_of_the_table() {
 }
 
 /// On APFS, preallocation, hole punching, and each sync give the results of the table.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[ignore = "attaches a disk image"]
 fn on_apfs_space_and_syncs_give_the_results_of_the_table() {
@@ -1423,7 +1423,7 @@ fn on_apfs_space_and_syncs_give_the_results_of_the_table() {
 
 /// On HFS+, preallocation and each sync give the results of the table, and a hole punch refuses
 /// with `Unsupported`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[ignore = "attaches a disk image"]
 fn on_hfs_space_and_syncs_give_the_results_of_the_table() {
@@ -1451,7 +1451,7 @@ fn on_refs_space_and_syncs_give_the_results_of_the_table() {
 /// results of the table.
 #[test]
 #[cfg_attr(linux_kernel, ignore = "mounts a volume on a loop device, which only root can do")]
-#[cfg_attr(target_os = "macos", ignore = "attaches a disk image")]
+#[cfg_attr(target_vendor = "apple", ignore = "attaches a disk image")]
 #[cfg_attr(
     target_os = "windows",
     ignore = "attaches a virtual disk, which only an administrator can do"

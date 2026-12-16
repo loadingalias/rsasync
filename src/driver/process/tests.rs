@@ -137,7 +137,7 @@ fn threads() -> usize {
 
 /// The threads of this process: `pti_threadnum` of `struct proc_taskinfo` (`sys/proc_info.h`),
 /// which `proc_pidinfo` of `libproc.h` writes for `PROC_PIDTASKINFO`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the call writes only the structure that it gets")]
 fn threads() -> usize {
     const PROC_PIDTASKINFO: c_int = 4;
@@ -177,7 +177,7 @@ fn sigchld_changed() -> bool {
 
 /// Whether this process catches or ignores `SIGCHLD` (20): its handler is not `SIG_DFL` (0) in
 /// `struct sigaction` of `sys/signal.h`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "the call writes only the structure that it gets")]
 fn sigchld_changed() -> bool {
     #[repr(C)]
@@ -220,7 +220,7 @@ fn ends(pid: u32) -> bool {
 
 /// Whether the process `pid`, which is no child of this process, ends within 10 s: no process has
 /// its ID, after `launchd` reaped it. macOS has no process descriptor.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(unsafe_code, reason = "a kill of signal 0 names no memory")]
 fn ends(pid: u32) -> bool {
     let pid = c_int::try_from(pid).expect("a process ID");
@@ -631,7 +631,7 @@ pub(in crate::driver) fn an_ignored_sigchld_ends_the_wait_with_echild(backend: B
     /// `SIGCHLD` and `ECHILD`.
     #[cfg(linux_kernel)]
     const SIGCHLD: c_int = 17;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const SIGCHLD: c_int = 20;
     const ECHILD: i32 = 10;
     crate::driver::signal::tests::ignore(SIGCHLD);

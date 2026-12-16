@@ -44,7 +44,7 @@ use rssocket::sys::IoVec as Region;
 use super::iocp::sys::{self, WsaBuf as Region};
 #[cfg(unix)]
 use super::poller;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use super::poller::sys;
 #[cfg(linux_kernel)]
 use super::sys;
@@ -53,7 +53,7 @@ use super::{
     Call, Completion, Driver, ECANCELED, Held, Kind, Medium, Operation, Owner, Payload, Reason, Refused, Resource,
     Resources, Route, Tag,
 };
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
 use crate::blocking::Reservation;
 use crate::blocking::{Job, Submitter};
 use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
@@ -81,9 +81,9 @@ const EINVAL: i32 = sys::ERROR_INVALID_PARAMETER;
 /// `ENOMEM` (`sys/errno.h` of macOS), for an operation whose wait at the gate of its movable file
 /// got no memory. On Windows, `ERROR_NOT_ENOUGH_MEMORY` (`winerror.h`). Each reads as
 /// `OutOfMemory`.
-#[cfg(all(feature = "movable", target_os = "macos"))]
+#[cfg(all(movable_io, target_vendor = "apple"))]
 const ENOMEM: i32 = 12;
-#[cfg(all(feature = "movable", target_os = "windows"))]
+#[cfg(all(movable_io, target_os = "windows"))]
 const ENOMEM: i32 = sys::ERROR_NOT_ENOUGH_MEMORY;
 /// The descriptor of an entry that names no file: `AT_FDCWD` for a path relative to the working
 /// directory on Linux and macOS. A Windows call of a path takes no handle.
@@ -114,9 +114,9 @@ pub(crate) use windows::Opening;
 
 /// What the open of a movable file gives: its descriptor on Linux and macOS, and its handles on
 /// Windows.
-#[cfg(all(feature = "movable", unix))]
+#[cfg(all(movable_io, unix))]
 type Opened = OwnedFd;
-#[cfg(all(feature = "movable", target_os = "windows"))]
+#[cfg(all(movable_io, target_os = "windows"))]
 type Opened = Handles;
 
 /// The open of a file or a directory on Linux and macOS: the path and the flags of `openat`, its
@@ -129,7 +129,7 @@ pub(crate) struct Opening {
     mode: u32,
     alignment: Option<Alignment>,
     /// The descriptor that the open of a movable file gave, which its output takes.
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     made: Option<OwnedFd>,
 }
 
@@ -143,7 +143,7 @@ impl Opening {
             flags: options.flags()?,
             mode: options.mode,
             alignment: None,
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             made: None,
         })
     }
@@ -155,7 +155,7 @@ impl Opening {
             flags: sys::O_RDONLY | sys::O_DIRECTORY | sys::O_CLOEXEC,
             mode: 0,
             alignment: None,
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             made: None,
         })
     }
@@ -172,7 +172,7 @@ const PAGE: Alignment = Alignment {
 /// `struct stat` on macOS, and `FILE_STANDARD_INFO` on Windows.
 #[cfg(linux_kernel)]
 pub(crate) type Stat = sys::Statx;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) type Stat = sys::Stat;
 #[cfg(target_os = "windows")]
 pub(crate) type Stat = sys::FileStandardInfo;
@@ -203,7 +203,7 @@ pub(crate) enum Op {
     /// An operation that runs alone on its file, because it is more than one call
     /// ([`Driver::allocate`]): on macOS, a preallocation that extends the length, and on Windows,
     /// each preallocation.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     Alone,
 }
 
@@ -223,7 +223,7 @@ impl Op {
 /// A file operation that waits on macOS and Windows until it can run, because an operation runs
 /// alone on its file ([`Op::Alone`]): its operation, its file, and how it starts. A movable file
 /// has no resource: the gate of its descriptor orders its operations.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
 pub(super) struct Waiting {
     id: super::OpId,
     resource: Option<Resource>,
@@ -232,7 +232,7 @@ pub(super) struct Waiting {
 }
 
 /// What the gate of a movable file gives a file operation at its home, on macOS and Windows.
-#[cfg(all(feature = "movable", any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(movable_io, any(target_vendor = "apple", target_os = "windows")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Admission {
     /// The operation passed the gate, or it has no gate, and it starts.
@@ -245,7 +245,7 @@ enum Admission {
 
 /// How a waiting file operation starts: as a job of the blocking service, or on Windows as an
 /// overlapped entry of the port.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
 enum Start {
     /// The job, with its admission, which it keeps while it waits.
     Job(Reservation<FileJob>, FileJob),
@@ -253,7 +253,7 @@ enum Start {
     Port(Sqe),
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
 impl Waiting {
     /// The operation that waits.
     pub(super) const fn id(&self) -> super::OpId {
@@ -333,7 +333,7 @@ pub struct File {
 
 impl File {
     /// The resource of the file, whose close a local type records at its drop.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) const fn resource(&self) -> Resource {
         self.resource
     }
@@ -362,7 +362,7 @@ pub(crate) enum Target {
     /// The descriptor of a movable file or directory, which no driver owns, with the alignment of
     /// its direct I/O. Each operation holds the descriptor until its terminal event, and the
     /// descriptor counts the operation until then.
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     Plain(super::PlainFd, Option<Alignment>),
 }
 
@@ -371,7 +371,7 @@ impl Target {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Resource(one, _), Self::Resource(two, _)) => one == two,
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             (Self::Plain(one, _), Self::Plain(two, _)) => Arc::ptr_eq(one, two),
             _ => false,
         }
@@ -391,7 +391,7 @@ impl Target {
         let alignment = match self {
             Self::Path => None,
             Self::Resource(_, alignment) => *alignment,
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             Self::Plain(_, alignment) => *alignment,
         };
         alignment.is_none_or(|alignment| {
@@ -404,7 +404,7 @@ impl Target {
     /// `held`, which also holds the descriptor of a movable file, for the count of the operation.
     fn hold(&self, held: Held) -> Held {
         match self {
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             Self::Plain(fd, _) => Held {
                 plain: Some(super::plain::Plain::file(fd)),
                 ..held
@@ -434,7 +434,7 @@ pub struct Directory {
 
 impl Directory {
     /// The resource of the directory, whose close a local type records at its drop.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) const fn resource(&self) -> Resource {
         self.resource
     }
@@ -679,7 +679,7 @@ impl SyncMode {
 
 /// The flag that makes a sync or a data-sync write ordered on macOS, and none elsewhere.
 const fn ordered() -> u32 {
-    if cfg!(target_os = "macos") { ORDERED } else { 0 }
+    if cfg!(target_vendor = "apple") { ORDERED } else { 0 }
 }
 
 /// How a write is durable.
@@ -838,7 +838,7 @@ impl Buffers {
     reason = "the kernel gave the descriptor, and initialized the bytes that the result counts"
 )]
 pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, resources: &mut Resources) {
-    #[cfg(feature = "movable")]
+    #[cfg(movable_io)]
     super::plain::file_ended(held);
     let Ok(count) = usize::try_from(result) else {
         return;
@@ -860,14 +860,14 @@ pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, reso
                 }
             };
             // The descriptor of a movable file stays with the open, and its output takes it.
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             if owner == Owner::Movable {
                 if let Payload::Open(opening) = &mut held.payload {
                     (opening.made, opening.alignment) = (Some(fd), alignment);
                 }
                 return;
             }
-            #[cfg(not(feature = "movable"))]
+            #[cfg(not(movable_io))]
             let Owner::Driver = owner;
             match resources.adopt(fd, Medium::File) {
                 Ok(resource) => {
@@ -894,14 +894,14 @@ pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, reso
             }
             let handles = Handles { file, through };
             // The handles of a movable file stay with the open, and its output takes them.
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             if owner == Owner::Movable {
                 if let Payload::Open(opening) = &mut held.payload {
                     opening.made = Some(handles);
                 }
                 return;
             }
-            #[cfg(not(feature = "movable"))]
+            #[cfg(not(movable_io))]
             let Owner::Driver = owner;
             match resources.adopt_handles(handles, Medium::File, true) {
                 Ok(resource) => held.accepted = Some(resource),
@@ -921,7 +921,7 @@ pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, reso
             }
         }
         Op::Write(_) | Op::Punch | Op::Sync | Op::SyncDirectory | Op::Plain => {}
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         Op::Alone => {}
     }
 }
@@ -978,7 +978,7 @@ fn alignment(fd: &OwnedFd) -> Result<Alignment, io::ErrorKind> {
 /// Turns the data cache of the open file `fd` off (`F_NOCACHE`), and gives the alignment of its
 /// direct I/O: one page, as `sysconf` gives it. xnu moves a transfer whose address, offset, and
 /// length are multiples of a page between the device and the buffer, with no copy in the cache.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[expect(
     unsafe_code,
     reason = "the command takes one `int` argument, and `sysconf` takes no pointer"
@@ -1006,7 +1006,7 @@ fn length(stat: &Stat) -> io::Result<u64> {
 }
 
 /// The length of a file in the structure of its inspection.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn length(stat: &Stat) -> io::Result<u64> {
     u64::try_from(stat.st_size).map_err(|_| io::ErrorKind::InvalidData.into())
 }
@@ -1049,7 +1049,7 @@ pub(crate) fn directory_opened(result: i32, held: &mut Held) -> Option<io::Resul
 
 /// The output of the open of a movable file or directory: its descriptor or its handles, and the
 /// alignment of its direct I/O.
-#[cfg(feature = "movable")]
+#[cfg(movable_io)]
 pub(crate) fn movable_opened(result: i32, held: &mut Held) -> io::Result<(Opened, Option<Alignment>)> {
     count(result)?;
     if let Some(kind) = held.error {
@@ -1121,7 +1121,7 @@ fn device_of(result: i32, held: &mut Held) -> Option<io::Result<Device>> {
         minor: stat.dev_minor,
     };
     // `major` and `minor` of `<sys/types.h>` on macOS.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let device = Device {
         major: stat.st_dev.cast_unsigned() >> 24,
         minor: stat.st_dev.cast_unsigned() & 0xff_ffff,
@@ -1169,7 +1169,7 @@ fn poll_job(held: Option<&mut Held>, cx: &Context<'_>) -> Option<i32> {
 /// Whether the file operation `op` can start on the file of `owned` on macOS and Windows, with
 /// `waiting` of its operations that wait: no operation that runs alone runs, and such an operation
 /// starts only when no other operation of the file runs.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
 fn free(owned: &super::Owned, table: &crate::table::Table<Tag>, op: Op, waiting: usize) -> bool {
     let exclusive = owned.exclusive.is_some_and(|id| table.runs(id));
     let others = (owned.running as usize).saturating_sub(waiting);
@@ -1656,7 +1656,7 @@ impl Driver {
             Length::Keep => FALLOC_FL_KEEP_SIZE,
             Length::Extend => 0,
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let op = match length {
             Length::Keep => Op::Plain,
             Length::Extend => Op::Alone,
@@ -2051,9 +2051,9 @@ impl Driver {
         let fd = match &file {
             Target::Path => Some(CWD),
             Target::Resource(resource, _) => self.number(*resource, op),
-            #[cfg(all(feature = "movable", unix))]
+            #[cfg(all(movable_io, unix))]
             Target::Plain(fd, _) => Some(fd.as_raw_fd()),
-            #[cfg(all(feature = "movable", target_os = "windows"))]
+            #[cfg(all(movable_io, target_os = "windows"))]
             Target::Plain(fd, _) => fd
                 .handles()
                 .and_then(|handles| windows::number(handle(handles, op).as_raw_handle())),
@@ -2076,7 +2076,7 @@ impl Driver {
             .map_err(|(reason, value)| Refused { reason, value })?;
         self.count_start(&file);
         // An operation on the port or the ring waits while an operation runs alone on its file.
-        #[cfg(all(feature = "movable", target_os = "windows"))]
+        #[cfg(all(movable_io, target_os = "windows"))]
         let waits = match self.pass_gate(id, op) {
             Admission::Start => waits,
             Admission::Wait => true,
@@ -2186,7 +2186,7 @@ impl Driver {
             }
         };
         let resource = file.resource();
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         let waits = resource.is_some_and(|resource| self.waits(resource, op));
         let tag = Tag::new(resource, Kind::File(op));
         let id = self
@@ -2196,7 +2196,7 @@ impl Driver {
         let duplicate = match &file {
             Target::Path => Ok(None),
             Target::Resource(resource, _) => self.duplicate(*resource).transpose(),
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             Target::Plain(fd, _) => fd.duplicate().map(Some),
         };
         let (fd, raw) = match duplicate {
@@ -2214,13 +2214,13 @@ impl Driver {
             slot.update(id, |held| sqe = held.as_mut().map(|held| entry(raw, held)));
         }
         // A job waits while an operation runs alone on its file.
-        #[cfg(all(feature = "movable", any(target_os = "macos", target_os = "windows")))]
+        #[cfg(all(movable_io, any(target_vendor = "apple", target_os = "windows")))]
         let waits = match self.pass_gate(id, op) {
             Admission::Start => waits,
             Admission::Wait => true,
             Admission::Ended => return Ok(self.completion(id, cancel_on_drop)),
         };
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         if let (true, Some(sqe)) = (waits, sqe) {
             // At most one entry for each operation, so the capacity of the list holds it.
             self.waiting.push(Waiting {
@@ -2231,7 +2231,7 @@ impl Driver {
             });
             return Ok(self.completion(id, cancel_on_drop));
         }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         self.started(resource, op, id);
         #[cfg(unix)]
         let jobs = self.queue.poller();
@@ -2249,7 +2249,7 @@ impl Driver {
     /// Whether a new file operation `op` of `resource` waits on macOS and Windows: an earlier
     /// operation of the file waits, an operation that runs alone on the file runs, or `op` is such
     /// an operation and another operation of the file runs.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     fn waits(&mut self, resource: Resource, op: Op) -> bool {
         let waiting = self
             .waiting
@@ -2265,7 +2265,7 @@ impl Driver {
 
     /// Records that the file operation `id` of `resource` started on macOS and Windows: an
     /// operation of [`Op::Alone`] then runs alone on it.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     fn started(&mut self, resource: Option<Resource>, op: Op, id: super::OpId) {
         if op == Op::Alone
             && let Some(owned) = resource.and_then(|resource| self.resources.get(resource))
@@ -2279,7 +2279,7 @@ impl Driver {
     /// A job has its admission from its start, so it never refuses here. A full submission queue
     /// starts no entry: a later turn submits the queue, and a later turn tries again. A stopped
     /// service ends each job, as it ends a job that runs.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     pub(super) fn start_waiting(&mut self) {
         let mut index = 0;
         // Each step starts, ends, or skips one entry, and the list holds at most one entry for each
@@ -2304,7 +2304,7 @@ impl Driver {
                             .get(resource)
                             .is_none_or(|owned| free(owned, table, op, count))
                 }
-                #[cfg(feature = "movable")]
+                #[cfg(movable_io)]
                 None => match self.pass_gate(id, op) {
                     Admission::Start => true,
                     Admission::Wait => false,
@@ -2313,7 +2313,7 @@ impl Driver {
                         continue;
                     }
                 },
-                #[cfg(not(feature = "movable"))]
+                #[cfg(not(movable_io))]
                 None => true,
             };
             if !starts {
@@ -2358,7 +2358,7 @@ impl Driver {
     /// The gate wakes this driver when the operation can pass, and its next turn asks again
     /// ([`Driver::start_waiting`]). A refusal of the memory of the wait ends the operation with
     /// `OutOfMemory`.
-    #[cfg(all(feature = "movable", any(target_os = "macos", target_os = "windows")))]
+    #[cfg(all(movable_io, any(target_vendor = "apple", target_os = "windows")))]
     fn pass_gate(&mut self, id: super::OpId, op: Op) -> Admission {
         let Some(slot) = self.shared.entries.get(id.index() as usize) else {
             return Admission::Start;
@@ -2382,7 +2382,7 @@ impl Driver {
 
     /// Ends the waiting file operation `id` on macOS and Windows, which never ran. Gives whether it
     /// waited.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     pub(super) fn unwait(&mut self, id: super::OpId) -> bool {
         let Some(index) = self.waiting.iter().position(|waiting| waiting.id == id) else {
             return false;
@@ -2409,7 +2409,7 @@ impl Driver {
         let duplicate = match &file {
             Target::Path => None,
             Target::Resource(resource, _) => self.duplicate(*resource),
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             Target::Plain(fd, _) => Some(fd.duplicate()),
         };
         let fd = match duplicate {
@@ -2445,7 +2445,7 @@ impl Driver {
                     self.resources.file_operations += 1;
                 }
             }
-            #[cfg(feature = "movable")]
+            #[cfg(movable_io)]
             Target::Plain(fd, _) => fd.start_operation(),
         }
     }

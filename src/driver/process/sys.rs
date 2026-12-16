@@ -28,14 +28,14 @@ pub(super) const SYS_PIDFD_OPEN: c_long = 434;
 /// process ID on macOS, which has no process descriptor.
 #[cfg(linux_kernel)]
 pub(super) const P_PIDFD: c_int = 3;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const P_PID: c_int = 1;
 /// The options of a `waitid`.
 pub(super) const WNOHANG: c_int = 0x1;
 pub(super) const WEXITED: c_int = 0x4;
 #[cfg(linux_kernel)]
 pub(super) const WNOWAIT: c_int = 0x0100_0000;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) const WNOWAIT: c_int = 0x20;
 
 /// The codes of a `SIGCHLD` for an exit and for a core dump, which both systems share. The third
@@ -69,7 +69,7 @@ const _: () = {
 
 /// `siginfo_t` of 104 bytes: the fields of a `SIGCHLD`, which a `waitid` writes, and the address,
 /// value, band, and reserved words as spare words.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SigInfo {
@@ -82,7 +82,7 @@ pub(crate) struct SigInfo {
     spare: [u64; 10],
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const _: () = {
     assert!(size_of::<SigInfo>() == 104);
     assert!(core::mem::offset_of!(SigInfo, code) == 8);
