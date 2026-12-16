@@ -94,7 +94,7 @@ rust-version = "1.101"
 # Features off: the exploration tests use only the models of the `sync`
 # modules and `loom::model`.
 loom = { version = "0.7.2", default-features = false }
-rscrypto = { version = "0.13.0", default-features = false }
+rscrypto = { version = "0.15.0", default-features = false }
 
 [workspace.lints.cargo]
 unknown_lints = "deny"

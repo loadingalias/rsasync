@@ -451,8 +451,9 @@ restricted set also show this, and only the operator can tell them apart.
 
 ## Random values
 
-The runtime has one generator, rscrypto's `ChaCha20Rng`, which `rsasync::runtime::ChaCha20Rng`
-names. Each owner derives its own generator from it: worker `i` takes the child `worker\0\0` with
+The runtime uses `ChaCha20Rng` from rscrypto 0.15. Import it from `rsasync::runtime` to use the same
+type as the runtime. If you pass a generator between crates, use the same rscrypto version and source in both.
+Each owner derives its own generator from the runtime generator. Worker `i` takes the child `worker\0\0` with
 index `i`, and call `n` of `block_on` takes the child `block_on` with index `n`.
 
 `task::generator(label)` gives a new generator that the caller owns: a child of the generator of
@@ -463,7 +464,8 @@ the owner of the thread, with `label` and the next index of that owner. So:
   task.
 - With `seed(seed)`, two runtimes give each call the same generator again when the calls of each
   owner come in the same order. Use it to replay a run, and keep a production seed secret.
-- With no seed, the runtime reads a seed from the kernel with `getrandom(2)` at each start.
+- Without a supplied seed, the runtime reads one from the operating system at each start.
+  It uses `getrandom(2)` on Linux, `getentropy(2)` on macOS and `ProcessPrng` on Windows.
 
 Derive the generators of the connections or other children of a task from its own generator with
 `ChaCha20Rng::child`. `generator` refuses with `GeneratorRefused::NoOwner` on a thread with no
