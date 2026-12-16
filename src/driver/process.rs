@@ -1446,7 +1446,7 @@ impl Driver {
             tree: options.tree,
         };
         #[expect(clippy::result_large_err, reason = "the refusal of the service gives the job back")]
-        let held = move |job| match submitter.submit(job) {
+        let held = move |job| match submitter.submit_spawn(job) {
             Ok(waiter) => Ok(Held {
                 payload: Payload::Spawn { waiter, child: None },
                 ..Held::default()

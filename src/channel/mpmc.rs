@@ -111,6 +111,7 @@ use core::task::{Context, Poll};
 
 use alloc::boxed::Box;
 
+pub(crate) use super::ring::WakeOrder;
 use super::ring::{ABORTED, CLOSED, Line, MAX_CAPACITY, MAX_PLACES, POSITION, Places, Ring};
 use super::{
     Aborted, Closed, Refused, ReserveError, SendError, TooManyReceivers, TooManySenders, TryRecvError, TrySendError,
@@ -215,13 +216,13 @@ impl<T> Shared<T> {
 
     /// Swaps the stamp of the slot of `position` to `new`, and wakes one waiting endpoint for each
     /// wait bit that the swap clears. Gives the stamp before the swap.
-    fn change(&self, position: u64, new: u64) -> u64 {
+    fn change(&self, position: u64, new: u64, order: WakeOrder) -> u64 {
         // Ordering: `Release` orders the write or the read of the value before the next user of
         // the slot, which loads the stamp with `Acquire`. `Acquire` reads the release of each wait
         // that set a bit, so its waker is registered, and of an abort.
         let old = self.slot(position).stamp.swap(new, Ordering::AcqRel);
         if old & RECEIVER_WAITS != 0 {
-            self.receivers.wake_one();
+            self.receivers.wake_in(order);
         }
         if old & SENDER_WAITS != 0 {
             self.senders.wake_one();
@@ -231,14 +232,14 @@ impl<T> Shared<T> {
 
     /// Publishes the claimed slot of `position` with `state`. Gives `false` if the receivers are
     /// gone.
-    fn publish(&self, position: u64, state: u64) -> bool {
-        let old = self.change(position, stamp(self.ring.lap(position), state));
+    fn publish(&self, position: u64, state: u64, order: WakeOrder) -> bool {
+        let old = self.change(position, stamp(self.ring.lap(position), state), order);
         old & STATE != ABANDONED
     }
 
     /// Frees the slot of `position` for the claim of its next lap.
     fn free(&self, position: u64) {
-        self.change(position, stamp(self.ring.lap(position) + 1, FREE));
+        self.change(position, stamp(self.ring.lap(position) + 1, FREE), WakeOrder::Rotate);
     }
 
     /// If endpoints of the side of `bit` wait, sets `bit` in the stamp of the slot of `position`,
@@ -380,13 +381,13 @@ impl<T> Sender<T> {
 
     /// Sends `value` if a slot is free and the channel is open. Otherwise the value comes back.
     pub fn try_send(&mut self, value: T) -> Result<(), TrySendError<T>> {
-        self.try_send_shared(value)
+        self.try_send_shared(value, WakeOrder::Rotate)
     }
 
     /// [`Self::try_send`] through a shared borrow. It never waits and uses no sender place, so
     /// several threads can send through one sender at the same time.
-    pub(crate) fn try_send_shared(&self, value: T) -> Result<(), TrySendError<T>> {
-        self.send_now(value).map_err(|(refusal, value)| match refusal {
+    pub(crate) fn try_send_shared(&self, value: T, order: WakeOrder) -> Result<(), TrySendError<T>> {
+        self.send_now(value, order).map_err(|(refusal, value)| match refusal {
             Refusal::Full => TrySendError::Full(value),
             Refusal::Closed => TrySendError::Closed(value),
         })
@@ -486,10 +487,10 @@ impl<T> Sender<T> {
     }
 
     /// Claims a slot, writes `value` into it, and publishes it.
-    fn send_now(&self, value: T) -> Result<(), (Refusal, T)> {
+    fn send_now(&self, value: T, order: WakeOrder) -> Result<(), (Refusal, T)> {
         match self.claim(1) {
             Ok(position) => self
-                .send_claimed(position, value)
+                .send_claimed(position, value, order)
                 .map_err(|value| (Refusal::Closed, value)),
             Err(refusal) => Err((refusal, value)),
         }
@@ -498,11 +499,11 @@ impl<T> Sender<T> {
     /// Writes `value` into the claimed slot of `position`, and publishes it. Gives the value back
     /// when the receivers are gone.
     #[expect(unsafe_code, reason = "the claim gives the sender the slot until its publication")]
-    fn send_claimed(&self, position: u64, value: T) -> Result<(), T> {
+    fn send_claimed(&self, position: u64, value: T, order: WakeOrder) -> Result<(), T> {
         let shared = &*self.shared;
         // SAFETY: the sender claimed the slot, and did not publish it.
         unsafe { shared.write(position, value) };
-        if shared.publish(position, FULL) {
+        if shared.publish(position, FULL, order) {
             Ok(())
         } else {
             // SAFETY: the receivers are gone, and no claim follows the abort, so the sender has
@@ -520,7 +521,7 @@ impl<T> Sender<T> {
         register: impl FnOnce(&Waiter),
     ) -> Result<Result<(), SendError<T>>, T> {
         let shared = &*self.shared;
-        let result = match self.send_now(value) {
+        let result = match self.send_now(value, WakeOrder::Rotate) {
             Err((Refusal::Full, value)) => {
                 register(shared.senders.waiter(self.place));
                 *waits = true;
@@ -534,7 +535,7 @@ impl<T> Sender<T> {
                 if tail & CLOSED == 0 && turn(stamp, shared.ring.lap(position)) == Turn::Previous {
                     return Err(value);
                 }
-                match self.send_now(value) {
+                match self.send_now(value, WakeOrder::Rotate) {
                     // Another sender took the free slot. Its publication reads the bit that this
                     // wait set, and wakes a waiting sender.
                     Err((Refusal::Full, value)) => return Err(value),
@@ -680,7 +681,7 @@ impl<T> Reservation<'_, T> {
             self.settled += 1;
             let written = offset < self.written;
             if written && publish {
-                if !shared.publish(position, FULL) {
+                if !shared.publish(position, FULL, WakeOrder::Rotate) {
                     received = false;
                     // SAFETY: the receivers are gone, and no claim follows the abort, so the
                     // sender has the only access to the slot again.
@@ -691,7 +692,7 @@ impl<T> Reservation<'_, T> {
                 // pass the slot, and another claim can write it.
                 // SAFETY: the reservation wrote the slot and did not publish it.
                 let value = written.then(|| unsafe { shared.take(position) });
-                if !shared.publish(position, SKIP) {
+                if !shared.publish(position, SKIP, WakeOrder::Rotate) {
                     received = false;
                 }
                 drop(value);
@@ -867,7 +868,7 @@ impl<T> Drop for Receiver<T> {
         let tail = shared.tail.0.load(Ordering::Relaxed) & POSITION;
         let mut position = head;
         while position != tail {
-            let old = shared.change(position, stamp(0, ABANDONED));
+            let old = shared.change(position, stamp(0, ABANDONED), WakeOrder::Rotate);
             if old & STATE == FULL {
                 // SAFETY: the slot holds a published value, the sender is done with it, and no
                 // receiver is left.

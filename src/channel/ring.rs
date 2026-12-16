@@ -112,6 +112,14 @@ fn first_place(word: usize) -> u32 {
     word as u32 * BITS
 }
 
+/// Where the search for one waiting receiver starts. Both orders search every place.
+#[derive(Clone, Copy)]
+pub(crate) enum WakeOrder {
+    Rotate,
+    #[cfg(io_driver)]
+    PreferLast,
+}
+
 /// The places of one kind of endpoint.
 pub(super) struct Places {
     waiters: Box<[Waiter]>,
@@ -232,12 +240,22 @@ impl Places {
 
     /// Wakes one waiting place that has a registered waker, in rotating order. Gives the place.
     pub(super) fn wake_one(&self) -> Option<u32> {
+        self.wake_in(WakeOrder::Rotate)
+    }
+
+    pub(super) fn wake_in(&self, order: WakeOrder) -> Option<u32> {
         if !self.waiting() {
             return None;
         }
         let words = self.waiting.len();
         // Ordering: `Relaxed`: the place only selects where the search starts.
-        let from = self.next.load(Ordering::Relaxed);
+        let next = self.next.load(Ordering::Relaxed);
+        let from = match order {
+            WakeOrder::Rotate => next,
+            // A successful wake stores place + 1. Zero means that no wake has succeeded yet.
+            #[cfg(io_driver)]
+            WakeOrder::PreferLast => next.saturating_sub(1),
+        };
         let first = place_bit(from).0 % words;
         let from_bit = from % BITS;
         // The first word two times: its bits from `from` on, and at the end its bits before.

@@ -136,6 +136,43 @@ fn a_value_wakes_one_waiting_receiver_and_a_dropped_wait_passes_the_wake_on() {
     assert_eq!(poll(&mut other, other_waker), Poll::Ready(Ok(1)));
 }
 
+#[cfg(io_driver)]
+#[test]
+fn a_spawn_prefers_the_last_waiter_but_never_waits_for_a_busy_worker() {
+    use super::WakeOrder::PreferLast;
+
+    let (mut sender, mut first) = channel(&budget(), 2, 1, 2).unwrap();
+    let mut second = first.try_clone().unwrap();
+    let (a, waker_a) = counter();
+    let (b, waker_b) = counter();
+
+    // Only the first worker waits for the initial job.
+    let mut wait = first.recv();
+    assert!(poll(&mut wait, &waker_a).is_pending());
+    sender.try_send_shared(1, PreferLast).unwrap();
+    assert_eq!(poll(&mut wait, &waker_a), Poll::Ready(Ok(1)));
+    drop(wait);
+
+    let mut other = second.recv();
+    assert!(poll(&mut other, &waker_b).is_pending());
+    let mut wait = first.recv();
+    assert!(poll(&mut wait, &waker_a).is_pending());
+    sender.try_send_shared(2, PreferLast).unwrap();
+    assert_eq!((a.get(), b.get()), (2, 0));
+    assert_eq!(poll(&mut wait, &waker_a), Poll::Ready(Ok(2)));
+    drop(wait);
+
+    // An ordinary send rotates. A second spawn must reach the worker that is still waiting.
+    let mut wait = first.recv();
+    assert!(poll(&mut wait, &waker_a).is_pending());
+    sender.try_send(3).unwrap();
+    assert_eq!((a.get(), b.get()), (2, 1));
+    assert_eq!(poll(&mut other, &waker_b), Poll::Ready(Ok(3)));
+    sender.try_send_shared(4, PreferLast).unwrap();
+    assert_eq!(a.get(), 3);
+    assert_eq!(poll(&mut wait, &waker_a), Poll::Ready(Ok(4)));
+}
+
 #[test]
 fn two_values_reach_two_waiting_receivers() {
     let budget = budget();

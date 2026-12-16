@@ -749,14 +749,29 @@ impl Submitter {
     /// when no thread lives and the system does not start one, and [`Reason::Ended`] when the
     /// service stopped.
     pub fn submit<J: Job>(&self, job: J) -> Result<Waiter<J::Output>, Refused<J>> {
+        self.submit_with(job, mpmc::WakeOrder::Rotate)
+    }
+
+    /// Try the last worker first for a Linux spawn. Never wait for a busy worker.
+    #[cfg(io_driver)]
+    pub(crate) fn submit_spawn<J: Job>(&self, job: J) -> Result<Waiter<J::Output>, Refused<J>> {
+        let order = if cfg!(target_os = "linux") {
+            mpmc::WakeOrder::PreferLast
+        } else {
+            mpmc::WakeOrder::Rotate
+        };
+        self.submit_with(job, order)
+    }
+
+    fn submit_with<J: Job>(&self, job: J, order: mpmc::WakeOrder) -> Result<Waiter<J::Output>, Refused<J>> {
         match self.reserve() {
-            Ok(reservation) => Ok(reservation.send(job)),
+            Ok(reservation) => Ok(reservation.send_with(job, order)),
             Err(reason) => Err(Refused { reason, job }),
         }
     }
 
     /// Admits one job of type `J` that comes later: it takes the job slot, the charge, the
-    /// one-shot, and the memory of the job now, so the [`Reservation::send`] of the job cannot fail. A drop of the
+    /// one-shot, and the memory of the job now, so sending the job cannot fail. A drop of the
     /// reservation gives them back. It never waits.
     pub(crate) fn reserve<J: Job>(&self) -> Result<Reservation<J>, Reason> {
         let shared = &self.0;
@@ -808,7 +823,12 @@ pub(crate) struct Reservation<J: Job> {
 
 impl<J: Job> Reservation<J> {
     /// Sends `job` to the service, and gives the waiter of its result.
+    #[cfg(io_driver)]
     pub(crate) fn send(self, job: J) -> Waiter<J::Output> {
+        self.send_with(job, mpmc::WakeOrder::Rotate)
+    }
+
+    fn send_with(self, job: J, order: mpmc::WakeOrder) -> Waiter<J::Output> {
         let task = Box::write(
             self.task,
             Task {
@@ -820,7 +840,7 @@ impl<J: Job> Reservation<J> {
         );
         // The queue has a slot for each job slot, so only the stop refuses the task. The stop came
         // after the reservation: the task drops, and its waiter gives `Failed::Ended`.
-        drop(self.shared.queue.try_send_shared(task));
+        drop(self.shared.queue.try_send_shared(task, order));
         Shared::take_thread(&self.shared);
         Waiter { reply: self.waiter }
     }
