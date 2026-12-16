@@ -211,7 +211,7 @@ where the table gives a limit.
 | --- | --- | --- |
 | io_uring, Linux 6.12 and later | An absolute timeout on the clock of the deadline: `CLOCK_MONOTONIC`, or `CLOCK_BOOTTIME` for `Suspend::Advances` (`IORING_ENTER_ABS_TIMER` with `IORING_REGISTER_CLOCK`). The capability report gives `Feature::AbsoluteTimer` | None |
 | io_uring, earlier kernels | The time that is left, on `CLOCK_MONOTONIC` | With `Suspend::Advances`, a suspend during the wait ends the wait late by the time of the suspend |
-| epoll | A `timerfd` on `CLOCK_MONOTONIC`, or `CLOCK_BOOTTIME` for `Suspend::Advances`, set to the deadline | None |
+| epoll | A `timerfd` on `CLOCK_MONOTONIC`, or `CLOCK_BOOTTIME` for `Suspend::Advances`. The driver keeps the timer armed across wakes for the same clock and deadline | None |
 | kqueue | An absolute `EVFILT_TIMER` on `mach_absolute_time`, or `mach_continuous_time` for `Suspend::Advances`, with `NOTE_CRITICAL`, so macOS adds no coalescing delay | None |
 | IOCP and IoRing | A high-resolution waitable timer, set to the time that is left. Its wait completion packet ends the wait of the port, so the wait does not end at the tick of the system timer (15.6 ms by default). This timer counts no time in a low-power state, so for `Suspend::Advances` a second timer at the system time of the deadline ends the wait at a resume after the deadline. A timer that ends before the deadline, for example at a change of the civil time, sets both timers again | None |
 

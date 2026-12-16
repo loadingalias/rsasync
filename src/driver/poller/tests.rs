@@ -10,6 +10,8 @@ use std::os::unix::net::UnixStream;
 
 use super::super::tests::{drive, driver};
 use super::super::{Backend, Call, Config, Delivery, Driver, Error, OpenOptions, Reason, Route, TcpOptions};
+#[cfg(linux_kernel)]
+use super::Sqe;
 use crate::buffer::{Backing, Buffer as _, Lease};
 
 /// `EPERM` (`include/uapi/asm-generic/errno-base.h`).
@@ -209,18 +211,23 @@ fn ended(selector: &super::epoll::Selector, one_shots: &mut super::epoll::OneSho
 }
 
 /// A send that waits on a socket beside a receive goes on waiting after the cancel of the receive,
-/// and it ends when the socket has room: here at once. A cancel that ended the one registration of
-/// the socket would leave the send waiting.
+/// and it ends when the socket has room. A new receive must then enable the same registration again.
 #[test]
 #[cfg(linux_kernel)]
 fn a_wait_of_one_direction_ends_after_the_cancel_of_the_wait_of_the_other() {
     let (selector, mut one_shots, _wake) = one_shots(4);
-    let (socket, _peer) = UnixStream::pair().unwrap();
+    let (socket, mut peer) = UnixStream::pair().unwrap();
     let fd = socket.as_raw_fd();
-    one_shots.arm(&selector, fd, super::POLLIN, 1).unwrap();
-    one_shots.arm(&selector, fd, super::POLLOUT, 2).unwrap();
+    let read = Sqe::poll_readable(fd);
+    one_shots.arm(&selector, &read, super::POLLIN, 1).unwrap();
+    one_shots
+        .arm(&selector, &Sqe::poll_writable(fd), super::POLLOUT, 2)
+        .unwrap();
     one_shots.disarm(&selector, fd, super::POLLIN);
     assert_eq!(ended(&selector, &mut one_shots), [2]);
+    one_shots.arm(&selector, &read, super::POLLIN, 3).unwrap();
+    peer.write_all(b"x").unwrap();
+    assert_eq!(ended(&selector, &mut one_shots), [3]);
 }
 
 /// The waits of descriptors at one place of the table each end after the first of them left it.
@@ -242,7 +249,7 @@ fn each_wait_of_descriptors_at_one_place_ends_after_the_first_of_them_left() {
     assert_eq!(sharing.len(), 3, "three descriptors share a place");
     for (data, (socket, _)) in (10..).zip(&sharing) {
         one_shots
-            .arm(&selector, socket.as_raw_fd(), super::POLLIN, data)
+            .arm(&selector, &Sqe::poll_readable(socket.as_raw_fd()), super::POLLIN, data)
             .unwrap();
     }
     one_shots.disarm(&selector, sharing[0].0.as_raw_fd(), super::POLLIN);

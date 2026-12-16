@@ -574,7 +574,7 @@ impl Poller {
             self.one_shots.arm(&self.selector, slot.sqe.fd, events, data)
         };
         #[cfg(linux_kernel)]
-        let armed = self.one_shots.arm(&self.selector, slot.sqe.fd, events, data);
+        let armed = self.one_shots.arm(&self.selector, &slot.sqe, events, data);
         match armed {
             Ok(()) => {}
             // A process that ended before the registration is no process for kqueue then, so its

@@ -687,9 +687,8 @@ The rules of this page apply, with these differences from the local types:
 - A call never refuses with `Reason::Resource`, because no driver owns the resource. A call on a
   thread with no driver refuses with `Reason::NoDriver`. A call when the allocator gives no
   memory for the wait refuses with `Reason::Allocation`.
-- On [epoll](epoll.md), an operation that must wait waits at its home in a one-shot
-  registration of the socket, with one `epoll_ctl` call for each wait. The rules above are the
-  same on io_uring and on epoll.
+- On [epoll](epoll.md), the home driver uses a one-shot registration for a socket wait.
+  It can enable an existing registration with one `epoll_ctl` call. The rules above apply to io_uring and epoll.
 - A drop of a listener or a stream cancels each of its operations, a dropped send too. It needs
   no driver, so it also works after the task moved or on a thread with no driver. The socket
   closes when each operation ended.

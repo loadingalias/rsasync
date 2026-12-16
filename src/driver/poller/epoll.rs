@@ -8,8 +8,8 @@
 //! x86_64 (`EPOLL_PACKED`) and has its natural layout on aarch64. The event bits of epoll are the
 //! `poll` bits that the poller reads.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
-use alloc::vec::Vec;
 use core::ffi::c_int;
 use core::mem::{offset_of, size_of};
 use core::time::Duration;
@@ -20,6 +20,7 @@ use super::{DEADLINE, ONE_SHOT, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, WA
 use crate::blocking::alarm::Alarm;
 use crate::driver::{filled, out_of_memory};
 use crate::time::Suspend;
+use crate::uring::{Sqe, sys::IORING_OP_POLL_ADD};
 
 /// `EBUSY` and `ENOSPC` (`include/uapi/asm-generic/errno-base.h`).
 const EBUSY: i32 = 16;
@@ -71,12 +72,15 @@ impl Selector {
     }
 
     /// Waits one time for the `poll` bits `events` of `fd`, with `data`.
-    pub(super) fn arm(&self, fd: RawFd, events: u32, data: u64) -> io::Result<()> {
+    fn arm(&self, first: c_int, fd: RawFd, events: u32, data: u64) -> io::Result<()> {
         let events = events | EPOLLONESHOT;
-        // A descriptor keeps its one-shot registration after its event, disabled, so the next
-        // wait changes it.
-        self.control(EPOLL_CTL_MOD, fd, events, data)
-            .or_else(|_| self.control(EPOLL_CTL_ADD, fd, events, data))
+        // A one-shot registration stays in epoll after delivery. A later wait must enable it again.
+        self.control(first, fd, events, data)
+            .or_else(|error| match (first, error.kind()) {
+                (EPOLL_CTL_MOD, io::ErrorKind::NotFound) => self.control(EPOLL_CTL_ADD, fd, events, data),
+                (EPOLL_CTL_ADD, io::ErrorKind::AlreadyExists) => self.control(EPOLL_CTL_MOD, fd, events, data),
+                _ => Err(error),
+            })
     }
 
     /// Waits at most for `timeout`, or with no limit, for events, and writes them into `events`.
@@ -109,11 +113,10 @@ impl Selector {
     }
 }
 
-/// The timer of a timed wait: a `timerfd` on the clock of the deadline, `CLOCK_BOOTTIME` for
-/// [`Suspend::Advances`] and `CLOCK_MONOTONIC` for [`Suspend::Pauses`], set to the deadline as an
-/// absolute instant in nanoseconds. It has an edge-triggered registration, so its end ends one wait.
+/// The timer, its clock and its absolute deadline in nanoseconds. The timer uses `CLOCK_BOOTTIME`
+/// for [`Suspend::Advances`] and `CLOCK_MONOTONIC` for [`Suspend::Pauses`].
 #[derive(Debug)]
-pub(super) struct Timer(Option<(Alarm, Suspend)>);
+pub(super) struct Timer(Option<(Alarm, Suspend, u64)>);
 
 impl Timer {
     /// The timer of a poller, which creates its `timerfd` at its first wait.
@@ -134,12 +137,19 @@ impl Timer {
         until: crate::clock::Until,
     ) -> io::Result<usize> {
         let (suspend, at) = (until.instant.domain().suspend(), until.instant.as_nanos());
-        match &self.0 {
-            Some((alarm, clock)) if *clock == suspend => alarm.at(at)?,
+        match &mut self.0 {
+            // The poller checks that the deadline is still ahead before each wait. A wake or
+            // an I/O event leaves the absolute timer armed for that same instant.
+            Some((alarm, clock, armed)) if *clock == suspend => {
+                if *armed != at {
+                    alarm.at(at)?;
+                    *armed = at;
+                }
+            }
             _ => {
                 let alarm = Alarm::new(suspend, at)?;
                 selector.control(EPOLL_CTL_ADD, alarm.fd().as_raw_fd(), POLLIN | EPOLLET, DEADLINE)?;
-                self.0 = Some((alarm, suspend));
+                self.0 = Some((alarm, suspend, at));
             }
         }
         selector.wait(events, None)
@@ -155,7 +165,7 @@ impl Timer {
 pub(super) struct OneShots {
     /// The entries that wait on each descriptor, at the place of its number, with linear probing.
     /// It has room for twice the entries in flight, so a probe always ends at an empty place.
-    places: Vec<Option<Waiting>>,
+    places: Box<[Option<Waiting>]>,
 }
 
 /// The entries that wait on one descriptor: the data and the events of the entry of each
@@ -191,7 +201,7 @@ impl OneShots {
     pub(super) fn new(entries: u32) -> io::Result<Self> {
         let places = (entries as usize).saturating_mul(2).next_power_of_two();
         Ok(Self {
-            places: filled(places, || None).map_err(out_of_memory)?,
+            places: filled(places, || None).map_err(out_of_memory)?.into_boxed_slice(),
         })
     }
 
@@ -225,14 +235,14 @@ impl OneShots {
         }
     }
 
-    /// Waits one time for the `poll` bits `events` of `fd`, with `data`, beside the entry of the
-    /// other direction that waits on `fd`.
+    /// Waits once for `events` on the descriptor of `sqe`. The other direction can wait with it.
     ///
     /// # Errors
     ///
     /// `EBUSY` when another entry of the same direction waits on `fd`, else the error of
     /// `epoll_ctl`. Nothing changes then.
-    pub(super) fn arm(&mut self, selector: &Selector, fd: RawFd, events: u32, data: u64) -> io::Result<()> {
+    pub(super) fn arm(&mut self, selector: &Selector, sqe: &Sqe, events: u32, data: u64) -> io::Result<()> {
+        let fd = sqe.fd;
         let place = self.place(fd).ok_or_else(|| io::Error::from_raw_os_error(ENOSPC))?;
         let mut waiting = self.places[place].unwrap_or(Waiting {
             fd,
@@ -243,7 +253,13 @@ impl OneShots {
             return Err(io::Error::from_raw_os_error(EBUSY));
         }
         *entry = Some((data, events));
-        selector.arm(fd, waiting.events(), ONE_SHOT | u64::from(fd.cast_unsigned()))?;
+        // A child poll brings a new process descriptor. A stream usually waits again on the same descriptor.
+        let first = if sqe.opcode == IORING_OP_POLL_ADD && self.places[place].is_none() {
+            EPOLL_CTL_ADD
+        } else {
+            EPOLL_CTL_MOD
+        };
+        selector.arm(first, fd, waiting.events(), ONE_SHOT | u64::from(fd.cast_unsigned()))?;
         self.places[place] = Some(waiting);
         Ok(())
     }
@@ -293,7 +309,7 @@ impl OneShots {
             }
         }
         let rest = waiting.events();
-        if rest != 0 && selector.arm(fd, rest, data).is_err() {
+        if rest != 0 && selector.arm(EPOLL_CTL_MOD, fd, rest, data).is_err() {
             for (end, entry) in ended.iter_mut().zip(&mut waiting.entries) {
                 *end = entry.take().or(*end);
             }
