@@ -343,6 +343,10 @@ Keep all launches, including descriptor growth. This control cannot decide a pro
 
 Use `--trace exits` for fork and exit events alone. The profile includes both events.
 The recorder starts [perf](https://man7.org/linux/man-pages/man1/perf-record.1.html) after warmup and waits for its acknowledgement.
+Use a dedicated host. The exit recorder uses per-CPU events with [kernel filters](https://docs.kernel.org/trace/events.html#event-filtering).
+Filter forks by the thread IDs of the warm supervisor. Filter exits by the executable name `probe`.
+Check every event against the supervisor and child IDs. Reject foreign events or a change of filter.
+Keep the per-process profile for system call attribution separate. It attaches events to the supervisor and its descendants.
 Use `CLOCK_MONOTONIC` for both perf and the probe. Match each fork and exit to one child in release order.
 Reject a missing or duplicate event, a lost record or an exit outside the final write and root resume.
 Report `exit_to_resume_ns` separately from `exit_upper_ns`.

@@ -149,6 +149,11 @@ def command_cpu(data, mode, count, workers=2):
     data["trace"]["spawn_outside_command_ns"] = remaining
 
 
+def exit_filters(tids):
+    """Only the warm supervisor threads fork. Each child runs the same probe executable."""
+    return [" || ".join(f"common_pid == {tid}" for tid in sorted(map(int, tids))), 'comm == "probe"']
+
+
 @contextmanager
 def linux_trace(data, mode):
     """Attach after warmup. Keep the root stopped until perf acknowledges the clocked events."""
@@ -160,8 +165,17 @@ def linux_trace(data, mode):
         control, ack, path = (Path(directory) / name for name in ("control", "ack", "perf.data"))
         os.mkfifo(control)
         os.mkfifo(ack)
-        args = ["sudo", "-n", "perf", "record", "--clockid", trace["clock"], "-p", str(data["supervisor_pid"]),
-                "-e", ",".join(events), "--delay=-1", f"--control=fifo:{control},{ack}", "-o", str(path)]
+        args = ["sudo", "-n", "perf", "record", "--clockid", trace["clock"],
+                "--delay=-1", f"--control=fifo:{control},{ack}", "-o", str(path)]
+        if mode == "exits":
+            # Keep per-task perf events out of the children's fork and exit paths.
+            tasks = Path("/proc") / str(data["supervisor_pid"]) / "task"
+            trace["filters"] = exit_filters(task.name for task in tasks.iterdir())
+            args.append("--all-cpus")
+            for event, expression in zip(events, trace["filters"], strict=True):
+                args.extend(["-e", event, "--filter", expression])
+        else:
+            args.extend(["-p", str(data["supervisor_pid"]), "-e", ",".join(events)])
         with control.open("r+b", buffering=0) as send, ack.open("r+b", buffering=0) as reply, \
                 common["process"](*args, stderr=-1, text=True) as perf:
             send.write(b"enable\n")
@@ -184,6 +198,8 @@ def kernel_exits(data):
     require(trace["clock"] == "mono", "incompatible exit clock")
     parent = data["supervisor_pid"]
     workers = data["warm"]["supervisor"]["tasks"]
+    if trace["mode"] == "exits":
+        require(trace.get("filters") == exit_filters(workers), "wrong exit filters for the warm supervisor")
     warm, loaded, drained = (data[phase]["monotonic_ns"] for phase in ("warm", "loaded", "drained"))
     pids = data["loaded"]["pids"]
     forks, exits = {}, {}
@@ -195,16 +211,19 @@ def kernel_exits(data):
         ns = int(seconds) * 1_000_000_000 + int(nanos)
         if event == "sched:sched_process_fork":
             child = re.search(r"\bchild_pid=(\d+)\b", fields)
-            require(int(pid) == parent and tid in workers and child and warm <= ns <= loaded,
+            require(int(pid) == parent and tid in workers and child and re.search(rf"\bpid={tid}\b", fields)
+                    and warm <= ns <= loaded,
                     "foreign or mistimed child fork")
             child = int(child[1])
             require(child not in forks, "duplicate child fork")
             forks[child] = ns
         elif event == "sched:sched_process_exit":
-            require(pid == tid and re.search(rf"\bpid={pid}\b", fields) and loaded <= ns <= drained,
+            require(pid == tid and re.search(rf"\bcomm=probe pid={pid}\b", fields) and loaded <= ns <= drained,
                     "foreign or mistimed child exit")
             require(int(pid) not in exits, "duplicate child exit")
             exits[int(pid)] = ns
+        elif trace["mode"] == "exits":
+            raise ValueError(f"unexpected exit trace event {event}")
         elif int(pid) == parent and warm <= ns <= drained:
             phase = "launch" if ns <= loaded else "collection"
             if event == "raw_syscalls:sys_enter":

@@ -264,6 +264,18 @@ class Evidence(unittest.TestCase):
         read(samples)
         self.assertEqual(data["trace"]["exit_to_resume_ns"], [29, 24])
         self.assertEqual(data["trace"]["by_thread"]["launch"], {"43": {"syscall_53": 1}})
+        events = "\n".join(line for line in samples.splitlines() if "sched_process_" in line)
+        filters = ["common_pid == 43 || common_pid == 44", 'comm == "probe"']
+        data["trace"] = dict(clock="mono", mode="exits", samples=events, filters=filters)
+        build["kernel_exits"](data)
+        self.assertEqual(data["trace"]["exit_to_resume_ns"], [29, 24])
+        for text, rules in ((events, None), (events, ["common_pid == 43", filters[1]]), (samples, filters),
+                            (events.replace("pid=44 child", "pid=43 child"), filters),
+                            (events.replace("comm=probe pid=86", "comm=other pid=86"), filters)):
+            data["trace"] = dict(clock="mono", mode="exits", samples=text, filters=rules)
+            with self.subTest(events=text, filters=rules), self.assertRaises(ValueError):
+                build["kernel_exits"](data)
+            self.assertNotIn("exit_to_resume_ns", data["trace"])
         with self.assertRaisesRegex(ValueError, "clock"):
             read(samples, "mono_raw")
         for bad in (samples.rsplit("\n", 1)[0], samples + "\n" + samples.splitlines()[-1],
