@@ -13,15 +13,14 @@ files, and child processes. The other operations come in later changes. [TCP on 
 [Child processes on the driver](processes.md) are the references for each operation and its
 results.
 
-The driver needs the `driver` feature, which turns on `std` and is on by default, and Linux on
-x86_64 or aarch64, macOS on aarch64, or Windows on x86_64. On Linux, it runs on io_uring, and on [epoll](epoll.md) where the kernel refuses io_uring,
-with the same operations. On macOS, it runs TCP, UDP, and files on [kqueue](kqueue.md), and on
-Windows TCP, UDP, files, and IPC streams (named pipes) on an [I/O completion port](iocp.md), with
-the reads, writes, and syncs of files on an [I/O ring](iocp.md#ioring-files) where the system has
-one. The other operations of this page
-have no macOS or Windows form yet. It does not need
-the `local` feature, which holds the local tasks of `rsasync::task`, a scheduler. It starts no helper
-thread. Before Linux 6.9, a change of the length of a file runs on your
+The `driver` feature is on by default and enables `std`. The driver runs on Linux and Windows on
+x86_64 and aarch64, and on macOS on aarch64. Linux uses io_uring or [epoll](epoll.md) if the
+kernel refuses io_uring. macOS uses [kqueue](kqueue.md). Windows uses an
+[I/O completion port](iocp.md) for sockets, named pipes, child processes and console events.
+Where available, an [I/O ring](iocp.md#ioring-files) handles file reads, writes and syncs.
+
+The driver needs no `local` feature and starts no helper thread.
+Before Linux 6.9, a change of the length of a file runs on your
 [blocking service](blocking-service.md), on epoll and kqueue each file call does, on IOCP each
 file call with no overlapped form does, and on IoRing each file call that the ring does not have
 does. `Driver::report` gives the features of the kernel and the

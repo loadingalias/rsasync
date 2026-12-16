@@ -328,9 +328,10 @@ inspection and change, preallocation, sync, rename, unlink, and the NVMe report.
   teardown of the driver abort such a send in the same way.
 - A send that waits behind another send in the driver has not started, so its cancel gives the
   lease back with `ERROR_OPERATION_ABORTED`, and the direction stays usable.
-- A named pipe, an IPC stream or a pipe end, is not a TCP connection. `CancelIoEx` of its send
-  that waits for the reader ends the send at once with `ERROR_OPERATION_ABORTED`, no byte of it
-  went, and the end stays usable. This ran on Windows Server 2025 x86_64 only.
+- For a named pipe, check the exact count after a cancellation. The pipe stays usable.
+  On Windows Server 2025 x86_64, a send that waited for the reader ended with
+  `ERROR_OPERATION_ABORTED` and zero bytes sent. The ARM64 test checked the count against
+  the bytes that the peer received.
 - `TcpOptions::reuse_port` has no Windows option: a value gives the error `WSAENOPROTOOPT` (10042),
   and `Driver::options` gives `None`. Windows keeps the buffer sizes that you set, with no doubling.
 - The driver has no `AsFd` on Windows: a port handle is not a handle that another reactor can wait
@@ -340,9 +341,6 @@ inspection and change, preallocation, sync, rename, unlink, and the NVMe report.
 
 ## Limits
 
-- The driver-only and local forms of pipe ends, child processes, and signal streams run on Windows
-  x86_64 only.
-- The driver-only API has run evidence on Windows Server 2025 x86_64 and Windows 11 ARM64. The
-  runtime and its local types have run evidence on Windows Server 2025 x86_64 only
-  ([Platform support](platform-support.md#windows)).
+- The driver, local workers and movable workers have run on Windows Server 2025 x86_64 and
+  Windows 11 ARM64. See [Platform support](platform-support.md#windows) for the builds and operations.
 - The ring registers no file handle and no buffer: each entry names its handle and its buffer.

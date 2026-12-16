@@ -198,7 +198,8 @@ after the deadline was:
 | kqueue | macOS 27.2, this Mac, debug build | 91 µs |
 | IOCP | Windows Server 2025, c8i.2xlarge | 725 µs |
 
-No run suspended the system during a wait. Windows 11 on aarch64 has no run of these timers.
+No run suspended the system during a wait. The [Windows 11 ARM64 run](#windows) also passed the
+four timed wait cases. It did not measure p99.
 
 ## macOS
 
@@ -301,27 +302,19 @@ cargo test --locked --workspace --no-run --target aarch64-linux-android
 
 ## Windows
 
-The datagram API and the driver-only API run on Windows x86_64 and ARM64.
+The datagram API, driver and [runtime](runtime.md) run on Windows x86_64 and ARM64.
 The targets are `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`.
-The driver runs TCP, UDP, files, and IPC streams on an I/O completion port.
-[Datagram I/O](datagram-io.md#windows) and [I/O completion ports](iocp.md). On x86_64, it also runs
-pipe ends, child processes, and signal streams of console control events
-([Pipe ends, children, and console events](iocp.md#pipe-ends-children-and-console-events)).
-
-The [runtime](runtime.md) runs on Windows x86_64: local workers, `block_on`, and the TCP, UDP,
-file, IPC stream, pipe, child, and signal types of `rsasync::local`
-([Local workers](iocp.md#local-workers)). Movable
-workers run movable tasks with the TCP, UDP, IPC stream, pipe, child, signal, file, and directory
-types of `rsasync::movable`, on IOCP and IoRing ([Movable workers](iocp.md#movable-workers)). Windows
-has no reuse-port groups. The lints of the runtime pass for ARM64 Windows, but no ARM64 host ran it.
-
+The driver uses an [I/O completion port](iocp.md) for TCP, [UDP](datagram-io.md#windows),
+files, IPC streams, [pipe ends, children and console events](iocp.md#pipe-ends-children-and-console-events).
+The runtime supports `block_on`, [local workers](iocp.md#local-workers) and
+[movable workers](iocp.md#movable-workers). Windows has no reuse-port groups.
 
 On NTFS, the IoRing backend reads, writes, and syncs files on a version 3 ring.
 The route for each other file operation depends on the call.
 [IoRing files](iocp.md#ioring-files) and [IOCP files](iocp.md#files).
 
-CI checks the build for `x86_64-pc-windows-msvc` on each push to `main`, and runs no test on
-Windows.
+CI checks the build for `x86_64-pc-windows-msvc` on each push to `main`. The native runs below
+used separate Windows hosts.
 
 On 2026-11-15, these runs passed on an AWS EC2 c8i.2xlarge instance with
 Windows Server 2025, OS build 10.0.26100.33822. The tests use Tokio sockets. Revision `285cc44` has
@@ -428,8 +421,20 @@ ignored cases. The doctests passed in run `20261213T041134Z-63669`. The tests in
   the default handler of the system, with an escalation from the second delivery.
 - The refusal of a read end with no overlapped I/O, and of a write end as a read end.
 
-The ARM64 host did not start on 2026-12-09, so the runtime has no ARM64 run evidence. The pipe ends,
-child processes, and console control events have their lints on ARM64 Windows only.
+On 2026-12-16 UTC, each of these native runs passed 546 tests and 63 doctests.
+Each run skipped 10 tests and ignored 2 doctests.
+The driver, local workers and movable workers ran the IOCP and IoRing cases.
+The tests covered process trees, pipe cancellation, console interrupts, job wakes and the shutdown count of children that still ran.
+
+| System | OS build | Runtime revision | Run |
+| --- | --- | --- | --- |
+| Windows 11 ARM64 | `10.0.26200.10251` | `9b90c22` | [49720699902](https://github.com/loadingalias/rsasync/actions/runs/49720699902) |
+| Windows 11 ARM64 | `10.0.26200.9974` | `2360da1` | [49722023364](https://github.com/loadingalias/rsasync/actions/runs/49722023364) |
+| Windows Server 2025 x86_64 | `10.0.26100.34034` | `2360da1` | `20261216T045155Z-83334` |
+
+The ARM64 workflow revisions `c41b0ef` and `cd8f0a5` differ from the listed revisions only in the workflow.
+Both runs of `2360da1` used rscrypto 0.15.0.
+The 64-child pipe test passed 200 additional runs on ARM64 at `9b90c22` and 200 on x86_64 at `2360da1`.
 
 ## WebAssembly
 

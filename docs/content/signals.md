@@ -4,8 +4,9 @@ A signal stream reports that a Unix signal arrived, for example `SIGTERM` from a
 `SIGINT` from Ctrl-C, or on Windows a console control event, for example Ctrl-C or Ctrl-Break. Its
 home is an I/O driver that you own and turn (see [Drive the I/O driver yourself](driver-only.md)).
 The type is `rsasync::driver::SignalStream`. rsasync is in development, and its alpha releases are
-on crates.io. Signal streams need the `driver` feature, which is on by default, and Linux on x86_64
-or aarch64 (io_uring and epoll), macOS on aarch64 (kqueue), or Windows on x86_64 (the port).
+on crates.io. Signal streams need the `driver` feature, which is on by default.
+They run on Linux and Windows on x86_64 and aarch64, and on macOS on aarch64.
+Linux uses io_uring or epoll, macOS uses kqueue and Windows uses a completion port.
 
 `Signal::INTERRUPT` is Ctrl-C on each system: `SIGINT` on Linux and macOS, and `CTRL_C_EVENT` on
 Windows. So a program that stops on an interrupt has one code path.

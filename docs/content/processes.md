@@ -1,9 +1,8 @@
 # Child processes on the driver
 
-This page is the reference for child processes on the driver, `rsasync::driver::Driver`, on
-io_uring and epoll on Linux, on kqueue on macOS, and on the completion port of Windows (x86_64): how
-to start a child or give one to the driver, also a child of your own spawn path, the wait for its
-exit, signals and kills, a process tree, and the end policy.
+`rsasync::driver::Driver` can start a child or take ownership of a child that you started.
+It uses io_uring or epoll on Linux, kqueue on macOS and a completion port on Windows x86_64 and ARM64.
+This page covers the wait for exit, signals, process trees and the end policy.
 [Drive the I/O driver yourself](driver-only.md) tells how to start, turn, and end the driver.
 
 On Linux, the driver holds a process descriptor (pidfd) for each child. macOS has no process
