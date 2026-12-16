@@ -390,6 +390,39 @@ pub(in crate::driver) fn the_driver_never_reaps_a_child_that_the_test_starts_its
     assert!(own.wait().expect("the test's own wait takes the status").success());
 }
 
+/// A refused pipe of an adopted child must leave all three slots of a pending spawn intact.
+#[test]
+fn a_failed_pipe_registration_preserves_another_spawns_reservations() {
+    #[cfg(linux_kernel)]
+    let backend = Backend::Epoll;
+    #[cfg(target_vendor = "apple")]
+    let backend = Backend::Kqueue;
+    let config = Config::new().resources(4).delivery(super::super::Delivery::Controlled);
+    let (mut driver, _service) = with_service(config, 1, backend);
+    let mut command = sh("exit 0");
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let options = ChildOptions::new().end(End::Kill);
+    let pending = driver.spawn(command, options).unwrap();
+
+    // No turn can collect the spawn before the adoption. Closing the refused input releases the child.
+    let child = sh("read line; exit 0").stdin(Stdio::piped()).spawn().unwrap();
+    driver.control().unwrap().fail_next_registration().unwrap();
+    let mut adopted = driver.adopt_child(child, options).unwrap();
+    let (read, write) = std::io::pipe().unwrap();
+    let _reader = driver.adopt_reader(read.into()).unwrap();
+    let refused = driver.adopt_writer(write.into()).unwrap_err();
+    assert_eq!(refused.reason(), Reason::Resources);
+
+    let mut spawned = drive(&mut driver, pending).unwrap().unwrap();
+    assert!(spawned.stdin.is_some() && spawned.stdout.is_some() && spawned.stderr.is_some());
+    for child in [&mut spawned, &mut adopted] {
+        assert!(drive(&mut driver, child.wait()).unwrap().unwrap().success());
+    }
+}
+
 /// A spawn that finds each child slot in use, and one that finds the service full, refuse and
 /// give the command back.
 pub(in crate::driver) fn a_full_child_table_and_a_full_blocking_service_give_the_command_back(backend: Backend) {

@@ -77,12 +77,12 @@ service.teardown();
 
 ## Adopt a child
 
-A caller that must start the child itself, for example suspended or with its own launcher, gives
-the `std::process::Child` to `Driver::adopt_child(child, options)`. The driver takes its piped
-standard streams as pipe ends, and it clears `O_NONBLOCK` of each one, as
-[Pipes on the driver](pipes.md) does. On Windows, the standard library makes each piped end with
-overlapped I/O, as the driver needs it. The tree of an adopted child is `Tree::Alone`, or on Linux
-and macOS `Tree::Made` when your hook made the child lead a group.
+If you start the child yourself, give the `std::process::Child` to `Driver::adopt_child(child, options)`.
+The driver takes the piped standard streams as pipe ends.
+On Unix, the [pipe backend](pipes.md#backends) determines the mode of each end.
+The driver sets `O_NONBLOCK` for readiness polling and clears it for direct io_uring reads and writes.
+On Windows, the driver needs pipe handles that support overlapped I/O.
+Use `Tree::Alone` or, on Linux and macOS, `Tree::Made` if your hook made the child lead a group.
 
 An adoption refuses, gives the `std::process::Child` back, and changes nothing:
 

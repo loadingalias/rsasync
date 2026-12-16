@@ -6,7 +6,7 @@
 mod sys;
 
 #[cfg(unix)]
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
+use std::os::fd::{AsRawFd as _, BorrowedFd};
 // The descriptor of a pipe end, as the platform names it.
 #[cfg(unix)]
 pub(crate) use std::os::fd::OwnedFd as End;
@@ -197,9 +197,6 @@ impl Driver {
             Ok(end) => end,
             Err((reason, end)) => return refuse(reason, end),
         };
-        if !waits(&end) {
-            return refuse(Reason::Unsupported, end);
-        }
         self.resources
             .adopt_pipe(end)
             .or_else(|(reason, end)| refuse(reason, end))
@@ -245,13 +242,6 @@ pub(super) fn checked(handle: End, read: bool) -> Result<End, (Reason, End)> {
         Ok(access) if access & wanted != 0 => Ok(handle),
         _ => Err((Reason::Direction, handle)),
     }
-}
-
-/// Clears `O_NONBLOCK` of the open file description of `fd`, because a nonblocking read or write
-/// ends at once instead of waiting. Gives whether a read or a write of the description waits now.
-#[cfg(unix)]
-pub(super) fn waits(fd: &End) -> bool {
-    set_nonblocking(fd.as_fd(), false)
 }
 
 /// Whether a read or a write of `handle` waits on the port: the handle is open for overlapped I/O.

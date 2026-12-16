@@ -1343,6 +1343,9 @@ impl Resources {
         cfg_select! {
             unix => self.adopt(end, Medium::Pipe),
             _ => {
+                if !pipe::waits(&end) {
+                    return Err((Reason::Unsupported, end));
+                }
                 let handles = file::Handles {
                     file: end,
                     through: None,
@@ -1353,14 +1356,7 @@ impl Resources {
         }
     }
 
-    /// Takes the pipe end `end` into a slot that [`Resources::reserve`] kept.
-    fn adopt_reserved(&mut self, end: pipe::End) -> Option<Resource> {
-        self.reserved = self.reserved.checked_sub(1)?;
-        self.adopt_pipe(end).ok()
-    }
-
-    /// Keeps `count` free slots for [`Resources::adopt_reserved`]. Gives whether that many are
-    /// free.
+    /// Keeps `count` free slots for the pipes of one child.
     fn reserve(&mut self, count: u32) -> bool {
         let free = self.free().saturating_sub(self.reserved);
         if free < count {
@@ -1372,7 +1368,8 @@ impl Resources {
 
     /// Ends the keep of `count` slots.
     fn unreserve(&mut self, count: u32) {
-        self.reserved = self.reserved.saturating_sub(count);
+        assert!(count <= self.reserved);
+        self.reserved -= count;
     }
 
     /// The free slots.
@@ -1407,10 +1404,9 @@ impl Resources {
                 return Err((Reason::Register, fd));
             }
         }
-        // On a ring that waits for the readiness of a pipe, the call after the wait must end at
-        // once, so the pipe end gets `O_NONBLOCK`, as on a poller.
+        // A ring needs a nonblocking end only when it polls before the pipe call.
         #[cfg(linux_kernel)]
-        if self.pipes_poll && medium == Medium::Pipe && !pipe::set_nonblocking(fd.as_fd(), true) {
+        if self.registrar.is_none() && medium == Medium::Pipe && !pipe::set_nonblocking(fd.as_fd(), self.pipes_poll) {
             return Err((Reason::Unsupported, fd));
         }
         #[cfg(target_os = "windows")]

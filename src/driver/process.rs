@@ -1469,8 +1469,8 @@ impl Driver {
     }
 
     /// Takes `child`, which the caller started, for example suspended or with its own launcher,
-    /// with `options`. The driver takes its piped standard streams as pipe ends, and clears
-    /// `O_NONBLOCK` of each one. On Windows, a pipe end with no overlapped I/O closes, as
+    /// with `options`. The driver sets the mode of each piped stream as for [`Driver::adopt_reader`]
+    /// and [`Driver::adopt_writer`]. On Windows, a pipe end with no overlapped I/O closes, as
     /// [`Driver::adopt_reader`] refuses it. Its tree is [`Tree::Alone`], or on Linux and macOS
     /// `Tree::Made` when the hook of the caller made the child lead a group.
     ///
@@ -1736,15 +1736,10 @@ impl Driver {
             exit,
             pipes: [stdin, stdout, stderr],
         } = registration;
-        let mut used = 0;
-        let mut pipe = |end: Option<PipeEnd>| {
-            // A pipe end that a caller made nonblocking ends each read and write at once, and a
-            // handle with no overlapped I/O blocks the thread of the driver.
-            let end = end.filter(super::pipe::waits)?;
-            let resource = self.resources.adopt_reserved(end)?;
-            used += 1;
-            Some(resource)
-        };
+        // The home has exclusive access through all three adoptions. Release this reservation once,
+        // even if the backend refuses a pipe. Other spawns keep their reservations.
+        self.resources.unreserve(reserved);
+        let mut pipe = |end: Option<PipeEnd>| self.resources.adopt_pipe(end?).ok();
         let stdin = pipe(stdin).map(|resource| PipeWriter {
             write: WriteHalf { resource },
         });
@@ -1754,7 +1749,6 @@ impl Driver {
         let stderr = pipe(stderr).map(|resource| PipeReader {
             read: ReadHalf { resource },
         });
-        self.resources.unreserve(reserved.saturating_sub(used));
         Child {
             stdin,
             stdout,
