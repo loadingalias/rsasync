@@ -2525,9 +2525,6 @@ impl Driver {
             return Err(error);
         }
         self.take_requests();
-        // A packet of the port wakes the next wait for a job that ends later, and no turn clears it.
-        #[cfg(target_os = "windows")]
-        self.poll_jobs();
         if let Some(selected) = &mut self.selected {
             selected.refill(&mut self.resources.shelf);
         }
@@ -2539,6 +2536,12 @@ impl Driver {
                 Err(error) if retryable(&error) => more = true,
                 Err(error) => return Err(error),
             }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // The submit can take the only wake of a spawn. Check its result after that packet.
+            self.queue.port().clear_wake();
+            self.poll_jobs();
         }
         let completed = self.harvest(self.completions_per_turn);
         #[cfg(linux_kernel)]

@@ -244,6 +244,10 @@ removes up to 128 packets from the port with no wait. A wait blocks in
 `GetQueuedCompletionStatusEx`, and a wake from another thread (`WakeHandle::wake`) posts a packet
 that ends it. At most one wake packet waits in the port.
 
+The turn checks the results of file and spawn jobs after it takes the packets.
+If a submission takes a wake between a turn and a wait, the wait returns without blocking.
+Check the work of other threads after each turn, before you wait.
+
 ## Local workers
 
 The [runtime](runtime.md) gives each local worker, and each call of `block_on`, a driver with its own

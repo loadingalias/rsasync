@@ -152,11 +152,7 @@ impl RingOwner {
         Ok(Ended {
             cancelled,
             debt: teardown.cancelled(),
-            // A port has no child yet (R521).
-            kept: cfg_select! {
-                unix => teardown.kept(),
-                _ => 0,
-            },
+            kept: teardown.kept(),
             expired,
         })
     }

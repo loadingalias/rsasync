@@ -1159,20 +1159,31 @@ fn zombie(pid: u32) -> Option<bool> {
 /// At the shutdown, a child with the kill policy dies and the driver reaps it, so its process entry
 /// goes. A child with the keep policy runs on, and the report counts it.
 #[test]
-#[cfg(unix)]
 fn a_kill_child_dies_and_a_keep_child_runs_on_and_the_report_counts_it() {
+    #[cfg(unix)]
     use std::process::Command;
 
     use crate::driver::{ChildOptions, End};
 
+    #[cfg(target_os = "windows")]
+    crate::driver::tests::run_role();
     let runtime = Runtime::builder().local_workers(1).build().unwrap();
     let mut handle = runtime.handle().unwrap();
     let (ids, received) = mpsc::channel();
     let _task = handle
         .spawn_on(WorkerId::new(0), move || async move {
             let mut children = [End::Kill, End::Keep].map(|end| {
-                let mut command = Command::new("sleep");
-                command.arg("600");
+                #[cfg(unix)]
+                let command = {
+                    let mut command = Command::new("sleep");
+                    command.arg("600");
+                    command
+                };
+                #[cfg(target_os = "windows")]
+                let command = crate::driver::tests::role(
+                    "runtime::tests::a_kill_child_dies_and_a_keep_child_runs_on_and_the_report_counts_it",
+                    "sleep",
+                );
                 crate::local::Child::spawn(command, ChildOptions::new().end(end)).unwrap()
             });
             let mut held = Vec::new();
@@ -1188,14 +1199,26 @@ fn a_kill_child_dies_and_a_keep_child_runs_on_and_the_report_counts_it() {
         .unwrap();
     let [killed, kept] = [(); 2].map(|()| received.recv().unwrap());
     let report = runtime.shutdown();
+    #[cfg(unix)]
+    {
+        assert_eq!(zombie(killed), None, "the child of the kill policy was not reaped");
+        assert_eq!(zombie(kept), Some(false), "the child of the keep policy ended");
+        let killed = Command::new("kill")
+            .args(["-9", &alloc::format!("{kept}")])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use crate::driver::tests::ends;
+
+        let running = !ends(kept, 0, false);
+        assert!(ends(kept, 10_000, true));
+        assert!(running, "the child of the keep policy ended");
+        assert!(ends(killed, 0, false), "the child of the kill policy still runs");
+    }
     assert_eq!(report.workers()[0].kept(), 1);
-    assert_eq!(zombie(killed), None, "the child of the kill policy was not reaped");
-    assert_eq!(zombie(kept), Some(false), "the child of the keep policy ended");
-    let killed = Command::new("kill")
-        .args(["-9", &alloc::format!("{kept}")])
-        .status()
-        .unwrap();
-    assert!(killed.success());
 }
 
 /// The report of a plan gives the mode of each worker, and the CPUs that it shares with another

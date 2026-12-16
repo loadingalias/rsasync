@@ -35,11 +35,11 @@ use core::net::IpAddr;
 
 use rssocket::udp::{Ecn, Received};
 
-// The children, the console, and the pipes of a Windows test, for the tests of the movable types.
+// The console and the pipes of the movable tests, and the children of both worker types.
 #[cfg(all(feature = "movable", target_os = "windows"))]
-pub(crate) use super::process::windows_tests::{
-    CREATE_NEW_PROCESS_GROUP, ROLE, console, ends, overlapped_pipe, role, run_role, send_break,
-};
+pub(crate) use super::process::windows_tests::{CREATE_NEW_PROCESS_GROUP, ROLE, console, overlapped_pipe, send_break};
+#[cfg(all(feature = "local", target_os = "windows"))]
+pub(crate) use super::process::windows_tests::{ends, role, run_role};
 use super::suite::{self, Backend};
 use super::{
     Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Operation, OperationId, Reason, Refused,
@@ -490,6 +490,23 @@ fn a_wake_from_another_thread_ends_a_wait() {
     let waker = thread::spawn(move || wake.wake());
     driver.wait().unwrap();
     waker.join().unwrap();
+}
+
+/// A submit to make room can take the only packet of a wake after the caller checked its work.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_submit_between_a_turn_and_a_wait_preserves_the_wake_once() {
+    let mut driver = Driver::new(Config::new()).unwrap();
+    driver.turn().unwrap();
+    driver.wake_handle().wake();
+    driver.queue.submit(0).unwrap();
+    driver.queue.submit(0).unwrap();
+    Bound::new().wait(&mut driver, || String::from("the wait after a wake"));
+
+    let clock = deadline_clock();
+    let until = deadline_after(clock, core::time::Duration::from_millis(2));
+    driver.wait_until(until, clock).unwrap();
+    assert!(until.is_reached(clock.now()).unwrap(), "one packet ended two waits");
 }
 
 /// A completion during a wait adds no other completion. The poll that a wait keeps in the ring

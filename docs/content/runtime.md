@@ -617,7 +617,7 @@ channel, before you call `shutdown()`. The 5 s default fits inside the 10 s stop
 | `worker.cancelled()` | The local tasks of the worker that the shutdown cancelled |
 | `worker.debt()` | The operations that still ran at the end of the grace period. Each one ended before the shutdown returned |
 | `worker.sent()` | The bytes that dropped sends had sent when the shutdown closed their resources, counted from the start of the shutdown: of the resources of the tasks of the worker, and of each movable resource whose send started on the worker. A count that a send or a half-close already gave you with [`WriteFailed`](tcp.md#a-failed-write-direction) is not in it. With `Failed` or `Panicked`, 0 |
-| `worker.kept()` | The children with `End::Keep` that run on. Nothing reaps them now |
+| `worker.kept()` | The children with `End::Keep` that still ran at teardown. On Unix, the driver no longer reaps them. On Windows, the driver closed its process handles. See [End policy](processes.md#end-policy-and-teardown). |
 
 `report.workers()` gives one entry for each worker, in the order of their indexes.
 

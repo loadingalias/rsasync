@@ -670,7 +670,6 @@ fn a_close_kills_a_kill_child_and_teardown_counts_a_keep_child_that_runs_on() {
 fn waiting_receives_of_64_children_add_no_thread() {
     run_role();
     let (mut driver, _service) = with_service(Config::new());
-    let before = threads();
     let children = (0..64)
         .map(|_| {
             let mut command = role(&name("waiting_receives_of_64_children_add_no_thread"), "exit");
@@ -684,6 +683,8 @@ fn waiting_receives_of_64_children_add_no_thread() {
         ends.push(child.stdin.take().expect("the command pipes its input"));
         receives.push(child.stderr.take().expect("the command pipes its error"));
     }
+    // Process creation can start a system thread. Measure only the threads that the reads add.
+    let before = threads_of(std::process::id());
     let mut waiting = receives
         .iter_mut()
         .map(|reader| {
@@ -693,7 +694,9 @@ fn waiting_receives_of_64_children_add_no_thread() {
         .collect::<Vec<_>>();
     let _turn = driver.turn().expect("a turn works");
     assert!(waiting.iter_mut().all(|receive| poll_ready(receive.as_mut()).is_none()));
-    assert!(threads() <= before, "no thread waits for a receive");
+    for thread in threads_of(std::process::id()) {
+        assert!(before.contains(&thread), "new thread {thread} during the pipe waits");
+    }
 
     for stdin in ends {
         let close = driver.close_writer(stdin).expect("the test driver has room");

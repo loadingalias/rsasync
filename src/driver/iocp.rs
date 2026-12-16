@@ -101,7 +101,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
-#[cfg(feature = "movable")]
 use core::mem;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -681,6 +680,8 @@ pub(crate) struct Port {
     events: Vec<OverlappedEntry>,
     /// The last wait filled the event array, so packets can remain.
     full: bool,
+    /// A submission took a wake since the last turn or wait.
+    woken: bool,
     /// The jobs of the blocking service that run file entries, and the waker of the driver.
     jobs: Vec<(u64, Waiter<i32>)>,
     waker: Option<Waker>,
@@ -749,6 +750,7 @@ impl Port {
             })
             .map_err(out_of_memory)?,
             full: false,
+            woken: false,
             jobs: room(jobs as usize).map_err(out_of_memory)?,
             waker: None,
         })
@@ -811,6 +813,11 @@ impl Port {
         self.full
     }
 
+    /// The driver now checks the work of each source of a wake.
+    pub(crate) fn clear_wake(&mut self) {
+        self.woken = false;
+    }
+
     /// Takes the ready completions, in order.
     pub(crate) fn completions(&mut self) -> Completions<'_> {
         Completions(&mut self.completions)
@@ -861,10 +868,16 @@ impl Port {
     fn enter(&mut self, wait: u32, until: Option<crate::clock::Until>) -> io::Result<u32> {
         let taken = self.take();
         self.submit_ring()?;
-        self.poll_jobs();
         let mut woke = self.poll(0)?;
         self.look();
-        while wait > 0 && !woke && self.completions.len() < wait as usize {
+        self.poll_jobs();
+        // A submit to make room can take a wake between the last turn and the wait.
+        if wait == 0 {
+            self.woken |= woke;
+            return Ok(taken);
+        }
+        woke |= mem::take(&mut self.woken);
+        while !woke && self.completions.len() < wait as usize {
             if let Some(until) = until {
                 let left = until.remaining();
                 if left.is_zero() {
@@ -1226,8 +1239,8 @@ impl Port {
                 key, overlapped, bytes, ..
             } = self.events[event];
             if key == WAKE {
-                // A wake that comes after this store posts a new packet.
-                self.shared.posted.store(false, Ordering::Release);
+                // Acquire the work of each wake that shared this packet. A later wake posts again.
+                self.shared.posted.swap(false, Ordering::Acquire);
                 woke = true;
                 continue;
             }
@@ -1666,7 +1679,7 @@ impl Port {
             ring.arm(self.shared.handle()).map_err(io::Error::from_raw_os_error)?;
         }
         // The list keeps its capacity for the next drain.
-        let mut later = core::mem::take(&mut self.later);
+        let mut later = mem::take(&mut self.later);
         for index in later.drain(..) {
             self.ring_call(index);
         }
@@ -1720,7 +1733,7 @@ impl Drop for Port {
     /// its socket closes, so the array leaks then.
     fn drop(&mut self) {
         if self.slots.iter().flatten().any(|slot| slot.queued && !slot.ring) {
-            Box::leak(core::mem::take(&mut self.overlapped));
+            Box::leak(mem::take(&mut self.overlapped));
         }
     }
 }
