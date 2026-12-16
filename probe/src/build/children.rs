@@ -91,16 +91,28 @@ impl Reaps {
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code, reason = "libproc writes one rusage_info_v1 into the supplied 18 words")]
 fn child_elapsed_ticks() -> io::Result<u64> {
+    // macOS 27.2 SDK, sys/resource.h and libproc.h. Only the last field of rusage_info_v1 is needed.
+    #[derive(Default)]
+    #[repr(C)]
+    struct Usage {
+        preceding: [u64; 17],
+        child_elapsed_abstime: u64,
+    }
+    const _: () = {
+        assert!(size_of::<Usage>() == 144);
+        assert!(align_of::<Usage>() == 8);
+        assert!(core::mem::offset_of!(Usage, child_elapsed_abstime) == 136);
+    };
     unsafe extern "C" {
         fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut *mut core::ffi::c_void) -> i32;
     }
     let pid = i32::try_from(process::id()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut usage = [0_u64; 18];
-    // SAFETY: sys/resource.h gives this size and alignment for RUSAGE_INFO_V1. The last word counts child ticks.
-    if unsafe { proc_pid_rusage(pid, 1, usage.as_mut_ptr().cast()) } != 0 {
+    let mut usage = Usage::default();
+    // SAFETY: The writable buffer has the layout of RUSAGE_INFO_V1 for the duration of the call.
+    if unsafe { proc_pid_rusage(pid, 1, (&raw mut usage).cast()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(usage[17])
+    Ok(usage.child_elapsed_abstime)
 }
 
 fn plan(config: Config, count: u32) -> Result<Config> {
