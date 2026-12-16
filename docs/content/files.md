@@ -294,6 +294,12 @@ of the system: io_uring and epoll on Linux, kqueue on macOS, and IOCP and IoRing
 "Qualified" means that the cases gave the result that this page states. "Unsupported" means that the
 operation gave `Unsupported` and changed no byte.
 
+With the default features, the volume tests check the driver, a local worker and a movable worker.
+Each writes one block with `WriteMode::DataSync` and one with `WriteMode::Ordered`.
+Each calls `sync` with `SyncMode::Data`, `SyncMode::All` and `SyncMode::Ordered`.
+The tests check both blocks after close and the result of a directory sync after a worker renames the file.
+The separate crash tests below check which changes survive a loss of power.
+
 | File system | System | Preallocation | Hole punching | Durable contents | Durable namespace change |
 | --- | --- | --- | --- | --- | --- |
 | ext4 | Linux | Qualified | Qualified | Qualified, also across a crash | Qualified, also across a crash |

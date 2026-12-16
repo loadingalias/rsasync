@@ -1118,46 +1118,95 @@ fn hole_punching(backend: Backend) {
     an_unaligned_hole_reads_as_zeros_and_the_bytes_around_it_stay(backend);
 }
 
-/// Each sync mode and a data-sync write give `Ok`: the durable contents of the table. A rename, an
-/// unlink, and the sync of their directory complete on a file system whose table qualifies the
-/// sync of a directory.
+/// A rename, an unlink, and the sync of their directory complete on a qualified file system.
 fn durability(backend: Backend) {
     a_rename_an_unlink_and_a_directory_sync_complete(backend);
-    file_syncs(backend);
+    file_syncs(backend, Ok(()));
 }
 
-/// Each sync mode and a data-sync write of a new file give `Ok`.
-fn file_syncs(backend: Backend) {
+const SYNCS: [SyncMode; 3] = [SyncMode::Data, SyncMode::All, SyncMode::Ordered];
+const WRITES: [(usize, WriteMode); 2] = [(0, WriteMode::DataSync), (4096, WriteMode::Ordered)];
+
+/// The driver and both workers must give the result of the table for the same volume.
+fn file_syncs(backend: Backend, expected: Result<(), io::ErrorKind>) {
     let scratch = Scratch::new("syncs");
     let mut driver = suite::driver(Config::new(), backend);
     let file = open(&mut driver, &scratch.join("data"), writable());
-    syncs(&mut driver, &file);
-}
-
-/// On a file system whose table does not qualify the sync of a directory, the sync gives
-/// `Unsupported`.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn a_directory_sync_refuses_with_unsupported(backend: Backend) {
-    let scratch = Scratch::new("no-namespace");
-    let mut driver = suite::driver(Config::new(), backend);
+    for (offset, mode) in WRITES {
+        let write = driver
+            .write_at(&file, Lease::from(numbered(offset, 4096)), offset as u64, mode)
+            .unwrap();
+        assert_eq!(drive(&mut driver, write).unwrap().0.unwrap(), 4096);
+    }
+    for mode in SYNCS {
+        let sync = driver.sync(&file, mode).unwrap();
+        drive(&mut driver, sync).unwrap().unwrap();
+    }
+    let close = driver.close_file(file).unwrap();
+    drive(&mut driver, close).unwrap();
+    assert_eq!(fs::read(scratch.join("data")).unwrap(), numbered(0, 8192));
     let open = driver.open_directory(&scratch.0).unwrap();
     let directory = drive(&mut driver, open).unwrap().unwrap();
     let sync = driver.sync_directory(&directory).unwrap();
-    let synced = drive(&mut driver, sync).unwrap();
-    assert_eq!(synced.unwrap_err().kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        drive(&mut driver, sync).unwrap().map_err(|error| error.kind()),
+        expected
+    );
     let close = driver.close_directory(directory).unwrap();
     drive(&mut driver, close).unwrap();
+    #[cfg(feature = "movable")]
+    worker_syncs(driver.report().backend(), &scratch, expected);
 }
 
-/// Each sync mode and each durable write gives `Ok`.
-fn syncs(driver: &mut Driver, file: &File) {
-    for mode in [SyncMode::Data, SyncMode::All, SyncMode::Ordered] {
-        let sync = driver.sync(file, mode).unwrap();
-        drive(driver, sync).unwrap().unwrap();
+/// R512. Pass the mount path to each worker. Only the test thread has `VOLUME`.
+#[cfg(feature = "movable")]
+fn worker_syncs(backend: crate::driver::Backend, scratch: &Scratch, expected: Result<(), io::ErrorKind>) {
+    use crate::runtime::{Runtime, WorkerId};
+    use crate::task::Outcome;
+
+    macro_rules! check {
+        ($surface:ident, $root:ident) => {
+            async move {
+                use crate::$surface::{Directory, File, rename};
+
+                let path = $root.join(concat!(stringify!($surface), ".tmp"));
+                let file = File::open(&path, writable()).unwrap().await.unwrap().unwrap();
+                for (offset, mode) in WRITES {
+                    let bytes = Lease::from(numbered(offset, 4096));
+                    let (written, _) = file.write_at(bytes, offset as u64, mode).unwrap().await.unwrap();
+                    assert_eq!(written.unwrap(), 4096);
+                }
+                for mode in SYNCS {
+                    file.sync(mode).unwrap().await.unwrap().unwrap();
+                }
+                file.close().unwrap().await.unwrap();
+                let target = $root.join(stringify!($surface));
+                rename(&path, &target).unwrap().await.unwrap().unwrap();
+                let directory = Directory::open(&$root).unwrap().await.unwrap().unwrap();
+                let synced = directory.sync().unwrap().await.unwrap();
+                assert_eq!(synced.map_err(|error| error.kind()), expected);
+                directory.close().unwrap().await.unwrap();
+                target
+            }
+        };
     }
-    for mode in [WriteMode::DataSync, WriteMode::Ordered] {
-        let write = driver.write_at(file, Lease::from(numbered(0, 4096)), 0, mode).unwrap();
-        assert_eq!(drive(driver, write).unwrap().0.unwrap(), 4096);
+
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .movable_workers(1)
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
+    let mut handle = runtime.handle().unwrap();
+    let root = scratch.0.clone();
+    let local = handle.spawn_on(WorkerId::new(0), move || check!(local, root)).unwrap();
+    let root = scratch.0.clone();
+    let movable = handle.spawn_movable(check!(movable, root)).unwrap();
+    for task in [local, movable] {
+        let Outcome::Completed(path) = task.join_blocking() else {
+            panic!("the worker did not complete the syncs");
+        };
+        assert_eq!(fs::read(path).unwrap(), numbered(0, 8192));
     }
 }
 
@@ -1237,8 +1286,7 @@ fn qualified(volume: &Volume, backend: Backend) {
 fn refs(_volume: &Volume, backend: Backend) {
     preallocation(backend);
     hole_punching(backend);
-    file_syncs(backend);
-    a_directory_sync_refuses_with_unsupported(backend);
+    file_syncs(backend, Err(io::ErrorKind::Unsupported));
 }
 
 /// The cases of HFS+, which has preallocation and the sync of a directory, and no hole punching.
@@ -1256,9 +1304,9 @@ fn hfs(_volume: &Volume, backend: Backend) {
 /// `Unsupported` there. The table does not qualify preallocation on exFAT on macOS and Windows.
 fn exfat(_volume: &Volume, backend: Backend) {
     a_hole_punch_refuses_with_unsupported_and_changes_no_byte(backend);
-    file_syncs(backend);
     #[cfg(linux_kernel)]
     {
+        file_syncs(backend, Ok(()));
         let scratch = Scratch::new("exfat");
         let mut driver = suite::driver(Config::new(), backend);
         let file = open(&mut driver, &scratch.join("data"), writable());
@@ -1267,12 +1315,9 @@ fn exfat(_volume: &Volume, backend: Backend) {
             let allocated = drive(&mut driver, allocate).unwrap();
             assert_eq!(allocated.unwrap_err().kind(), io::ErrorKind::Unsupported);
         }
-        let open = driver.open_directory(&scratch.0).unwrap();
-        let directory = drive(&mut driver, open).unwrap().unwrap();
-        sync_directory(&mut driver, &directory);
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    a_directory_sync_refuses_with_unsupported(backend);
+    file_syncs(backend, Err(io::ErrorKind::Unsupported));
 }
 
 /// `FS_IOC_SHUTDOWN` (`_IOR('X', 125, __u32)`, `include/uapi/linux/fs.h`), which ext4 and xfs
