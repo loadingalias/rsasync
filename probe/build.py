@@ -123,7 +123,7 @@ def validate(data, mode, count):
         data["uncharged_bytes_per_child"] = (delta - charge) / count
 
 
-def command_cpu(data, mode, count):
+def command_cpu(data, mode, count, workers=2):
     """Command CPU is part of the spawn interval. A worker can start before submission returns."""
     result = data["result"]
     times = result["command_cpu_ns"]
@@ -134,9 +134,18 @@ def command_cpu(data, mode, count):
     require(remaining >= 0, "command CPU exceeds the process interval")
     if mode == "service":
         threads = data["warm"]["supervisor"]["tasks"]
-        workers = [tid for tid, task in threads.items() if task["name"].startswith("rsasync-block")]
-        require(len(workers) == 2 and sum(data["launch"]["thread_cpu_ns"][tid] for tid in workers) >= sum(times),
-                "blocking workers do not account for the command CPU")
+        tids = [tid for tid, task in threads.items() if task["name"].startswith("rsasync-block")]
+        require(len(tids) == workers, "wrong number of blocking workers")
+        ids = result["launch_workers"]
+        require(len(ids) == count + 2 and all(type(i) is int and 0 <= i < workers for i in ids),
+                "invalid launch worker sequence")
+        require(ids[:2] == [0, workers - 1], "each blocking worker must run a warmup command")
+        runs = ids[2:]
+        worker_ns = sum(data["launch"]["thread_cpu_ns"][tid] for tid in tids)
+        require(worker_ns >= sum(times), "blocking workers do not account for the command CPU")
+        data["trace"].update(launches_per_worker=[runs.count(i) for i in range(workers)],
+                             worker_changes=sum(a != b for a, b in zip(runs, runs[1:])),
+                             worker_outside_command_ns=worker_ns - sum(times))
     data["trace"]["spawn_outside_command_ns"] = remaining
 
 
@@ -253,7 +262,7 @@ def exit_latency(data):
         trace["exit_to_resume_ns"] = latency
 
 
-def collect(data, probe, mode, backend, count, trace):
+def collect(data, probe, mode, backend, count, trace, workers):
     args = [probe, "build", mode, backend]
     data.update(command=args, backend=backend, reference="174cf0e")
     # Identical hardware descriptions can come from different instances.
@@ -268,6 +277,8 @@ def collect(data, probe, mode, backend, count, trace):
         require(run.returncode == 0, run.stderr or "no cost verdict")
         return
     args.append(str(count))
+    if mode == "service":
+        args.append(str(workers))
     env = os.environ.copy()
     env.pop("PROBE_BUILD_CPU", None)
     env.pop("PROBE_BUILD_EXITS", None)
@@ -325,7 +336,7 @@ def collect(data, probe, mode, backend, count, trace):
         total = data["launch"]["cpu_ns"] + data["collection"]["cpu_ns"]
         data["trace"]["outside_stages_ns"] = total - sum(stages.values())
         if trace == "cpu" and mode != "children":
-            command_cpu(data, mode, count)
+            command_cpu(data, mode, count, workers)
     else:
         require(not stages, "unexpected CPU profile")
     if mac_trace:
@@ -342,6 +353,7 @@ if __name__ == "__main__":
     parser.add_argument("backend", choices=["kqueue", "iocp", "uring", "epoll"])
     parser.add_argument("mode", choices=["costs", "children", "floor", "service"])
     parser.add_argument("count", nargs="?", type=int)
+    parser.add_argument("--workers", type=int, choices=(1, 2), help="blocking workers for service only (default 2)")
     parser.add_argument("--trace", choices=["exits", "profile", "cpu"],
                         help="kernel exits on Linux or macOS, or Linux CPU diagnostics")
     args = parser.parse_args()
@@ -349,6 +361,8 @@ if __name__ == "__main__":
         parser.error("children, floor and service need a count in 1..=1024. Omit it for costs")
     if args.mode == "service" and args.trace != "cpu":
         parser.error("service is a diagnostic. Use --trace cpu")
+    if args.workers is not None and args.mode != "service":
+        parser.error("--workers requires service")
     mac_exits_only = sys.platform == "darwin" and args.trace == "exits"
     if args.trace and (args.mode == "costs" or sys.platform != "linux" and not mac_exits_only):
         parser.error("use a child trace on Linux or --trace exits on macOS")
@@ -358,4 +372,4 @@ if __name__ == "__main__":
     probe = "target/release/probe" + (".exe" if os.name == "nt" else "")
     with common["record"](args.path, revision, "R812", args.mode) as record:
         record["executable"] = output("git", "hash-object", probe)
-        collect(record, probe, args.mode, args.backend, args.count, args.trace)
+        collect(record, probe, args.mode, args.backend, args.count, args.trace, args.workers or 2)

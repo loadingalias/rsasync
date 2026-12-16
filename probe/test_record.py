@@ -128,7 +128,7 @@ class Evidence(unittest.TestCase):
             build["supervisor_cpu"](data, 2)
 
     def test_command_cpu_must_fit_the_worker_time_and_the_whole_submission(self):
-        data = dict(result=dict(command_cpu_ns=[30, 50], cpu_ns=dict(submit=12, spawn=75)),
+        data = dict(result=dict(command_cpu_ns=[30, 50], cpu_ns=dict(submit=12, spawn=75), launch_workers=[0, 1, 0, 1]),
                     warm=dict(supervisor=dict(tasks={"1": dict(name="probe"), "2": dict(name="rsasync-blockin"),
                                                      "3": dict(name="rsasync-blockin")})),
                     launch=dict(thread_cpu_ns={"1": 200, "2": 32, "3": 54}), trace={})
@@ -142,6 +142,30 @@ class Evidence(unittest.TestCase):
         data["result"]["cpu_ns"] = dict(spawn=79)
         with self.assertRaisesRegex(ValueError, "exceeds"):
             build["command_cpu"](data, "floor", 2)
+
+    def test_service_counts_only_measured_launches_and_rejects_a_cold_worker(self):
+        data = dict(result=dict(command_cpu_ns=[11, 24, 35], cpu_ns=dict(submit=8, spawn=85),
+                                launch_workers=[0, 1, 0, 0, 1]),
+                    warm=dict(supervisor=dict(tasks={"2": dict(name="rsasync-blockin"),
+                                                     "3": dict(name="rsasync-blockin")})),
+                    launch=dict(thread_cpu_ns={"2": 42, "3": 45}), trace={})
+        check = build["command_cpu"]
+        check(data, "service", 3, 2)
+        self.assertEqual(data["trace"], dict(launches_per_worker=[2, 1], worker_changes=1,
+                                             worker_outside_command_ns=17, spawn_outside_command_ns=23))
+        data["result"]["launch_workers"] = [0, 0, 1, 0, 1]
+        with self.assertRaisesRegex(ValueError, "warmup"):
+            check(data, "service", 3, 2)
+        with self.assertRaisesRegex(ValueError, "number of blocking workers"):
+            check(data, "service", 3, 1)
+        del data["warm"]["supervisor"]["tasks"]["3"]
+        data["launch"]["thread_cpu_ns"] = {"2": 87}
+        with self.assertRaisesRegex(ValueError, "sequence"):
+            check(data, "service", 3, 1)
+        data["result"]["launch_workers"] = [0] * 5
+        check(data, "service", 3, 1)
+        self.assertEqual(data["trace"]["launches_per_worker"], [3])
+        self.assertEqual(data["trace"]["worker_changes"], 0)
 
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS resource accounting")
     def test_mac_exit_matches_the_kernel_timestamp_saved_before_reap(self):

@@ -40,8 +40,12 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         ("children", [count]) => children::measure(config, count.parse()?),
         ("floor", [count]) => children::reference(config, count.parse()?, None),
         #[cfg(target_os = "linux")]
-        ("service", [count]) => children::service(config, count.parse()?),
-        _ => Err("use probe build costs BACKEND or probe build children|floor|service BACKEND COUNT".into()),
+        ("service", [count]) => children::service(config, count.parse()?, 2),
+        #[cfg(target_os = "linux")]
+        ("service", [count, workers]) => children::service(config, count.parse()?, workers.parse()?),
+        _ => {
+            Err("use probe build costs BACKEND, children|floor BACKEND COUNT or service BACKEND COUNT [WORKERS]".into())
+        }
     }
 }
 

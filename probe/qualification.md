@@ -239,6 +239,34 @@ Full supervision uses the normal async reply, process descriptor, exit watch and
 Its process clock gives stage totals. It has no clock inside the production job.
 Compare whole launch intervals as well as stages. Keep each result out of the qualification ratios.
 
+### Does a second blocking worker change launch CPU?
+
+Use one idle Linux ARM64 host, epoll and one release binary. Run 12 pairs of fresh supervisors without perf.
+Use 64 serial launches per supervisor and 64 job slots in both services. Stop at the first failure. Keep every record.
+
+```bash
+set -eu
+mkdir target/service-pairs
+for pair in {1..12}; do
+    order=(1 2)
+    if (( pair % 2 == 0 )); then order=(2 1); fi
+    for workers in "${order[@]}"; do
+        python3 -I probe/build.py "target/service-pairs/$pair-$workers.json" epoll service 64 --trace cpu --workers "$workers"
+    done
+done
+```
+
+Only `service` accepts `--workers`. It defaults to two. Both services launch and reap two children before the warm sample.
+The first two entries of `launch_workers` identify these launches. Each worker must run a warmup command.
+Worker numbers follow first use. The job reads its thread identity after the command clock stops and before it returns the reply.
+The recorder excludes warmup from `launches_per_worker` and `worker_changes`. A change means that consecutive launches ran on different threads.
+
+Use launch CPU per child as the primary measure. Divide the two-worker mean by the one-worker mean within each pair.
+Use the [common method](#common-method) for the 95% interval after all 12 pairs. A value above one means that two workers used more CPU.
+Report command CPU, the remaining worker CPU and the root CPU separately. Keep any gap between the thread and process clocks.
+`spawn_outside_command_ns` covers submission and return on both threads. It overlaps `worker_outside_command_ns`. Do not add them.
+This diagnostic changes the worker count. It cannot isolate the cost of switching threads or decide the two-worker qualification.
+
 ### Locate the Linux exit event
 
 Use `--trace exits` for fork and exit events alone. The profile includes both events.

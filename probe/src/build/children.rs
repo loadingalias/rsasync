@@ -35,6 +35,7 @@ struct Cpu {
     command_clock: Option<fn() -> io::Result<u64>>,
     last: u64,
     totals: BTreeMap<&'static str, u64>,
+    launches: Vec<std::thread::ThreadId>,
 }
 
 impl Cpu {
@@ -353,9 +354,11 @@ fn direct(cpu: &mut Cpu, service: Option<&blocking::Submitter>) -> Result<(Direc
     };
     let started = Instant::now();
     let (mut child, command_cpu) = if let Some(service) = service {
-        let mut reply = service.submit(spawn)?;
+        let mut reply = service.submit(move || (spawn(), std::thread::current().id()))?;
         cpu.end("submit")?;
-        reply.wait_blocking()??
+        let (result, worker) = reply.wait_blocking()?;
+        cpu.launches.push(worker);
+        result?
     } else {
         spawn()?
     };
@@ -407,13 +410,19 @@ fn finish(mut child: Direct, cpu: &mut Cpu) -> Result<()> {
 
 /// The service control runs only the command on a blocking worker. The caller still owns every pipe and wait.
 #[cfg(target_os = "linux")]
-pub(super) fn service(config: Config, count: u32) -> Result<()> {
+pub(super) fn service(config: Config, count: u32, workers: u32) -> Result<()> {
+    if !(1..=2).contains(&workers) {
+        return Err("the service needs one or two workers".into());
+    }
     let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).ok_or("empty budget")?);
-    let service = blocking::Service::new(&budget, blocking::Config::new().threads(2).started(2))?;
+    let service = blocking::Service::new(
+        &budget,
+        blocking::Config::new().threads(workers).started(workers).jobs(64),
+    )?;
     let result = reference(config, count, Some(service.submitter()));
     let report = service.teardown();
     result?;
-    if report.started() != 2 || report.dropped() != 0 || budget.available() != budget.bound() {
+    if report.started() != workers || report.dropped() != 0 || budget.available() != budget.bound() {
         return Err("incomplete blocking service drain".into());
     }
     Ok(())
@@ -433,6 +442,11 @@ pub(super) fn reference(config: Config, count: u32, service: Option<blocking::Su
         let mut cpu = Cpu::default();
         let mut command_cpu = Vec::with_capacity(count as usize);
         let mut reaps = Reaps::new(count);
+        if service.is_some() {
+            // Give both configurations two warm launches. Worker numbers follow first use.
+            cpu.launches.reserve_exact(count as usize + 2);
+            finish(direct(&mut cpu, service.as_ref())?.0, &mut cpu)?;
+        }
         finish(direct(&mut cpu, service.as_ref())?.0, &mut cpu)?;
         sample("warm", None, &[])?;
         cpu.begin()?;
@@ -464,9 +478,19 @@ pub(super) fn reference(config: Config, count: u32, service: Option<blocking::Su
             }
         }
         sample("drained", None, &[])?;
+        let mut launches = Vec::with_capacity(cpu.launches.len());
+        for tid in &cpu.launches {
+            let worker = cpu
+                .launches
+                .iter()
+                .take(2)
+                .position(|id| id == tid)
+                .ok_or("a cold worker ran a command")?;
+            launches.push(worker);
+        }
         writeln!(
             io::stdout(),
-            r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"command_cpu_ns":{command_cpu:?},"cpu_ns":{:?},"reaps":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
+            r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"command_cpu_ns":{command_cpu:?},"launch_workers":{launches:?},"cpu_ns":{:?},"reaps":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
             cpu.totals,
             reaps.samples,
             report.backend(),
