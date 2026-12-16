@@ -32,6 +32,8 @@ use crate::{SIZE, value};
 
 /// The time from the start of the process to the start of the schedules, for the connects.
 const CONNECT_TIME: Duration = Duration::from_secs(3);
+/// Each byte of a request and its reply.
+const PAYLOAD: u8 = 0x5a;
 
 /// The settings of a run.
 #[derive(Clone, Copy)]
@@ -87,6 +89,8 @@ struct Stats {
     latency: Histogram,
     /// The send lag of each request that the window scheduled.
     lag: Histogram,
+    /// With slices, compare the beginning and end of the window for a growing backlog.
+    lag_halves: [Histogram; 2],
     /// The responses that came during the window.
     completed: u64,
     /// The slice and the latency of each request that the window scheduled, with slices: the
@@ -98,6 +102,9 @@ impl Stats {
     fn merge(&mut self, other: &Self) {
         self.latency.merge(&other.latency);
         self.lag.merge(&other.lag);
+        for (half, more) in self.lag_halves.iter_mut().zip(&other.lag_halves) {
+            half.merge(more);
+        }
         self.completed = self.completed.saturating_add(other.completed);
         self.samples.extend_from_slice(&other.samples);
     }
@@ -174,15 +181,20 @@ pub(crate) fn run(plan: Plan) -> Result<(), String> {
     let sliced = if plan.slice.is_zero() {
         String::new()
     } else {
-        format!(",\"slices\":{}", slices(&mut total.samples, plan.slice))
+        let halves = total.lag_halves.each_ref().map(|lag| lag.percentile(99, 100));
+        format!(
+            ",\"lag_p99_ns_by_half\":{halves:?},\"slices\":{}",
+            slices(&mut total.samples, plan.slice)
+        )
     };
     writeln!(
         std::io::stdout().lock(),
         "{{\"connections\":{},\"workers\":{},\"offered\":{:.0},\"achieved\":{achieved:.0},\
-         \"requests\":{},\"latency_ns\":{},\"lag_ns\":{}{sliced}}}",
+         \"scheduled\":{},\"requests\":{},\"latency_ns\":{},\"lag_ns\":{}{sliced}}}",
         plan.connections,
         plan.workers,
         plan.rate,
+        total.lag.total(),
         total.latency.total(),
         percentiles(&total.latency),
         percentiles(&total.lag),
@@ -325,6 +337,9 @@ impl Connection {
                 let _closed = close.await;
             }
             result?;
+            if !waiting.into_inner().is_empty() {
+                return Err("the stream closed with replies outstanding".into());
+            }
             if at >= self.schedule.end {
                 return Ok(());
             }
@@ -343,17 +358,20 @@ impl Connection {
         next: &mut u64,
     ) -> Result<(), String> {
         let schedule = &self.schedule;
-        let mut lease = Lease::from(vec![0x5a; SIZE]);
+        let mut lease = Lease::from(vec![PAYLOAD; SIZE]);
         let mut at = *next;
         let mut sent = 0_u64;
         let mut result = Ok(());
         while at < schedule.end && (self.per_stream == 0 || sent < self.per_stream) {
             self.pacer.until(self.slot, at, schedule.start).await;
             if at >= schedule.warm {
-                self.stats
-                    .borrow_mut()
-                    .lag
-                    .record(elapsed(schedule.start).saturating_sub(at));
+                let lag = elapsed(schedule.start).saturating_sub(at);
+                let mut stats = self.stats.borrow_mut();
+                stats.lag.record(lag);
+                if schedule.slice != 0 {
+                    let late = at >= schedule.warm.midpoint(schedule.end);
+                    stats.lag_halves[usize::from(late)].record(lag);
+                }
             }
             waiting.borrow_mut().push_back(at);
             match send_all(&mut write, lease).await {
@@ -392,9 +410,12 @@ impl Connection {
             buffer = back;
             let count = count.map_err(|error| format!("recv: {error}"))?;
             if count == 0 {
-                return Ok(());
+                return (partial == 0).ok_or_else(|| "the stream closed in a reply".into());
             }
             let now = elapsed(schedule.start);
+            if buffer.bytes().iter().any(|&byte| byte != PAYLOAD) {
+                return Err("the reply differs from the request".into());
+            }
             partial = partial.saturating_add(count);
             while let Some(rest) = partial.checked_sub(SIZE) {
                 partial = rest;

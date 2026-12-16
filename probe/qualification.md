@@ -1,0 +1,151 @@
+# Measurement plans for the runtime
+
+Freeze this file, the baseline snapshot and both source revisions before the first observation.
+A group below defines a separate comparison for each workload, target, mode and reference.
+R801 owns the method. The task of each group owns its benchmark and its results.
+
+## Common method
+
+1. Use the safe application API. Match payloads, results, admission limits, durability, cancellation and completion boundaries.
+   Count only verified completed work. Keep failed operations, their latency and their causes separately.
+2. Report quiet bare metal and a cloud VM separately. Use the same machine for both implementations of each paired comparison.
+   Build the Tokio reference outside the repository. Compare against the fixed public records separately.
+   An unknown or different CPU class, OS, kernel class, workload or measurement method makes a public comparison directional.
+   Retain it with the mismatch. Never use it to decide a gate.
+3. For each setting use 12 independent trials with fresh processes. Alternate the order of paired runs, six pairs each way.
+   Do not inspect interim verdicts. Use every trial. Stop on invalid data and retain the failed run.
+   Do not replace an observation. A new revision starts a new series.
+4. Divide candidate throughput by reference throughput. For time, work and memory divide the reference by the candidate.
+   For a public number, hold the reference constant. For a measured reference use one ratio per pair.
+   Take the natural log of each positive ratio. Compute the mean and sample standard deviation of these 12 values.
+   Exponentiate the mean plus and minus 2.201 times the standard error for a two-sided 95% Student interval.
+   Test an exact zero floor directly. Never divide by zero.
+5. Require the lower bound to reach 0.95 for p99 and p999 latency and 0.97 for other metrics.
+   For a named win require 1.10 for throughput per core or CPU efficiency and 1.25 for tail latency or memory.
+   Each other metric must pass its no-loss threshold. An upper bound below the threshold means a loss.
+   A crossing interval is inconclusive. Preserve both outcomes with their cause and owner.
+6. For each request require at most the user plus kernel instructions of work-stealing Tokio.
+   Use software counters for task time. On VMs count instructions on the isolated server CPUs, never per thread.
+   Include each kernel polling core in the CPU denominator. Report the counters, scope and running time.
+7. For open-loop work, schedule independently of completion. Count from the scheduled time through the entire reply.
+   Verify generator headroom with a separate offer at 1.25 times the planned rate. Keep send lag and completions for both.
+   Stop if replies are missing, send lag grows across the window or the generator saturates.
+   Fix the load from a separate calibration before comparison. Use the lower sustainable rate of the pair.
+8. Measure the warmed and loaded process tree with Linux PSS, macOS physical footprint or Windows private working set.
+   Record bytes after drain, OS threads and kernel socket bytes separately. Compare resident deltas with the same method.
+   For rsasync subtract the change in charged bytes from the resident delta. Divide by the units below.
+   Use the arithmetic mean plus 2.201 standard errors as the upper 95% endpoint over the 12 observations.
+   A memory result fails if that endpoint exceeds its declared headroom. A charge alone cannot show physical release.
+
+The following headroom limits cover allocation overhead, caller storage and touched stack pages outside the charge.
+They are prospective limits for these plans. Report the difference in every group.
+
+## R802 — Local TCP
+
+Use 1 KiB requests and replies at 1,000 and 10,000 connections. Measure saturation per core and p99 and p999 at 70%.
+Require both named wins. Use a separate generator, a 10 s warmup and a 60 s window.
+Limit server cores before the NIC limits the result. Compare Tokio on the same host.
+RT-T1 and T3 use HTTP on Threadripper. RT-T2 uses closed-loop Xeon or Graviton4.
+All three differ from this shape. Report the RT-T4 NIC and kernel floors separately.
+Allow 4 KiB per connection after worker warmup.
+
+## R803 — Mixed mode
+
+Measure a local 1 KiB TCP path and a separate 4 KiB direct-read path.
+Use RT-M1 with 120 s per phase and 20 ms slices. Measure alone, with CPU work, with I/O and with both.
+Alternate 100 ms of CPU work and 100 ms idle. Use 128 KiB sequential reads at depth 32 for storage interference.
+Match completed background bytes and compute work, foreground rate and CPU limits across implementations.
+Compare total CPU and foreground p999 against Tokio alone and split, Compio plus Tokio and Monoio plus Tokio under equal load.
+Require both named wins. Report the change from each foreground-only run separately.
+RT-M2 uses Broadwell and memcached. RT-M3 measures a kernel hazard. Neither decides this comparison.
+Allow 4 KiB per connection or outstanding read. Report worker cost separately.
+
+## R804 — Random reads
+
+Read 4 KiB at depths 1, 32 and 128 with identical direct I/O, file size and seeded offsets.
+Measure IOPS per core, CPU per read, p99 and the gap to fio on the same device.
+Require a throughput win and p99 win. Use CPU efficiency in place of throughput on a device-limited run.
+Use E2 NVMe and a separate core ceiling on null_blk or NVMe metal.
+RT-F1 uses EPYC 9575F storage. RT-F2 gives device ratings. RT-F3 through F6 differ in device, application or method.
+Use Tokio on the same host. Compare IOCP and IoRing at each depth on one Windows host.
+Allow 4 KiB per outstanding read beyond charged buffers.
+
+## R805 — Task scheduling
+
+Use RT-S1 for local and remote spawn, busy and idle targets, yield, ping-pong and chained spawn.
+Include 12,800 remote spawns with 1, 2, 4, 8, 16, 32 and 64 producers. Measure time and CPU per completed operation.
+Compare local and movable modes separately with the corresponding Tokio scheduler.
+RT-S2 and S5 lack host details. RT-S3 uses 144 Grace workers and S4 uses Windows on Ryzen.
+Treat these as directional on Linux E7 and its VM. Allow 256 bytes per live task.
+
+## R806 — Channels
+
+Match RT-C1 for bounded SPSC, MPSC and MPMC, including creation, spawn and join.
+Use 10,000 native words at capacity 1 and one million at capacity 100. Separate async and blocking endpoints.
+Measure rate and latency. Match senders and receivers. Measure one-shot delivery against the RT-C5 cross-core transfer.
+Compare applicable Tokio channels. Report unsupported topologies separately.
+RT-C1 through C4 use mobile Intel, Neoverse N1, hybrid Intel or Ryzen. None matches E7.
+Keep RT-C6 separate. Its Ryzen 9950X run uses batches of 32 and 1 KiB messages from 40 producers.
+It measures amortized cost. It cannot decide single-message latency.
+Allow 128 bytes per occupied slot or one-shot pair.
+
+## R807 — Portable TCP
+
+Use the R802 open-loop shape and no-loss thresholds. Also measure a single connection on loopback.
+Test Linux epoll, Windows IOCP and macOS kqueue against Tokio. Include smol on macOS.
+RT-B1 uses Ryzen loopback. RT-B2 and T1 use HTTP. Record these differences.
+Measure RT-B3 on Windows with one completion cycle and RT-B4 on macOS with one kevent and read/write cycle.
+Keep both native floors separate from application throughput. Allow 4 KiB per connection.
+
+## R810 — Timers
+
+Use RT-K1 for 50,000 descending registrations one microsecond apart and 50,000 simultaneous expirations.
+Cancel 99,000 of 100,000 timers from 1, 8 and 32 producers. Record operation cost and delivery lateness.
+Compare synchronized and spread deadlines at equal resolution against Tokio.
+RT-K1 uses Ryzen 9950X3D on Linux 7.1.5. RT-K2 lacks a CPU model. Both are directional on E7.
+Allow 128 bytes per live timer.
+
+## R811 — Lifecycle
+
+Test both worker modes. Use RT-I4 for 60 s with no timers. Require zero unsolicited wakes.
+Measure CPU, parks and memory between N and N+1 workers. RT-I1 through I3 describe different workloads or hosts.
+Use RT-L1 thread and ring setup, RT-L2 one cancel through release and RT-L3 one abort through release times the count.
+Compare Tokio startup, shutdown with outstanding I/O and cancellation of 100,000 and one million parked tasks.
+Use 1, 8 and 32 producers. At fixed live operation counts of 1 and 64 compare 256 and 65,536 slots.
+Measure drain and teardown separately. Allow 256 KiB per added worker and 256 bytes per parked task.
+
+## R812 — Build commands
+
+Use a single root, two blocking threads and one compute thread. Compare Tokio with the same admission limits.
+Use Linux 6.1 and 7.0 with io_uring and epoll, macOS ARM64 with kqueue and both Windows architectures with IOCP.
+No matching public record exists. Measure the same command on the calling thread and one backend event cycle as floors.
+Hold capacity constant for 1, 64 and 1,024 children. Drain both pipes. Retain each buffer until terminal completion.
+Measure spawn, exit to resume, CPU per child, threads, other child polls and memory after drain.
+Require equal thread counts for one and 1,024 waiting children and zero unrelated wait polls at each exit.
+Allow 4 KiB per child in the supervisor after the fixed capacity charge. Report child processes separately.
+
+Preserve the method in Subrosa `174cf0e`. Include the 8 MiB root thread in the start time.
+The median of 201 empty starts must be at most 500 µs.
+Use the median of 15 means of 2,000 yields and the median of 2,001 empty compute jobs. Each limit is 20 µs.
+For 2,001 job returns, sort wake times and use index 1,980 from zero. Require at most 50 µs.
+A 200 ms job permits at most two root polls. Report each missed bound.
+Compare actual builds and tests separately with 1, 5 and 30 clients under one machine budget.
+
+## Recorder check
+
+Use one quiet Linux ARM64 VM with four CPUs, perf, iproute2 and the pinned Rust tools.
+Build the revision that the recorder names. Keep the record path unique.
+
+```sh
+cargo build --locked --release -p probe
+python3 -I probe/record.py "$revision" target/recorder.json
+```
+
+Use a loopback epoll server on one CPU and the open-loop client on another.
+Warm the server with a complete request. Offer 10,000 and 12,500 requests per second over 64 connections for four seconds each.
+Require every scheduled reply and at least 95% of each offered rate.
+Reject a send lag p99 above 1 ms in either half.
+Reject a second half above twice the first if it also exceeds 100 µs.
+The ten-second counters include connect, one memory sample during traffic, drain and idle time.
+The socket bytes cover queued data on the server endpoints. The copy count covers application payload copies on the server.
+This check cannot establish saturation, compare implementations or pass a release gate.

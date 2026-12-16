@@ -41,7 +41,9 @@ use rsasync::capacity::Budget;
 use rsasync::driver::{Backend, Config, Files, Reason, SendLimits, Shot, TcpOptions};
 use rsasync::local::{ReadHalf, TcpListener, TcpStream, WriteHalf};
 use rsasync::movable;
-use rsasync::runtime::{Handle, Placement, ReceiveBuffers, Runtime, Selection, WorkerId};
+#[cfg(target_os = "windows")]
+use rsasync::runtime::WorkerId;
+use rsasync::runtime::{Handle, Placement, ReceiveBuffers, Runtime, Selection};
 use rsasync::task::{self, Outcome};
 
 use crate::client::send_all;
@@ -112,6 +114,9 @@ pub(crate) struct Plan {
     stall: Option<Stall>,
     /// The backend of each driver, or the default of the host.
     backend: Option<Backend>,
+    /// The recorder reads the shared charge of the runtime and its buffer pool.
+    #[cfg(target_os = "linux")]
+    meter: Option<Budget>,
 }
 
 impl Plan {
@@ -197,8 +202,20 @@ impl Plan {
         } else {
             None
         };
+        let workers = value(arguments, "workers")?;
+        #[cfg(target_os = "linux")]
+        let meter = if given("--record") {
+            if workers != 1 || movable != 0 || echo != Echo::Local || bursts != Bursts::None {
+                return Err("--record needs one local echo worker and no movable work".into());
+            }
+            Some(Budget::new(
+                NonZeroU64::new(rsasync::runtime::DEFAULT_BUDGET).ok_or("budget")?,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
-            workers: value(arguments, "workers")?,
+            workers,
             port: value(arguments, "port")?,
             completions: value(arguments, "completions")?,
             movable,
@@ -208,6 +225,8 @@ impl Plan {
             echo,
             stall,
             backend,
+            #[cfg(target_os = "linux")]
+            meter,
         })
     }
 }
@@ -236,6 +255,10 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         .placement(Placement::Dedicated, Selection::Permissive)
         .task_slots(slots)
         .driver(driver);
+    #[cfg(target_os = "linux")]
+    if let Some(budget) = &plan.meter {
+        builder = builder.budget(budget.clone());
+    }
     if plan.receive != Receive::Pool {
         let slots = NonZeroU32::new(PROVIDED).ok_or("slots")?;
         builder = builder.receive_buffers(Some(ReceiveBuffers::new(slots, provided)));
@@ -291,15 +314,32 @@ fn serve_local(
     mut output: std::io::StdoutLock<'static>,
 ) -> Result<(), String> {
     let kind = Serve::of(plan);
+    let budget = plan.meter.clone();
+    let address = if budget.is_some() {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, plan.port))
+    } else {
+        address
+    };
     let group = runtime
         .block_on(async move {
             handle
-                .tcp_group(address, options, move |worker, listener| serve(worker, listener, kind))
+                .tcp_group(address, options, move |_, listener| {
+                    serve(listener, kind, budget.clone())
+                })
                 .await
         })
         .map_err(|error| format!("block_on: {error:?}"))?
         .map_err(|error| format!("group: {error:?}"))?;
     writeln!(output, "listening on {}", group.local_addr()).map_err(|error| format!("output: {error}"))?;
+    if let Some(budget) = &plan.meter {
+        // One byte requests one sample. EOF ends the server after the last measurement.
+        use std::io::Read as _;
+        let mut input = std::io::stdin().lock();
+        while input.read(&mut [0]).map_err(|error| error.to_string())? != 0 {
+            writeln!(output, "{}", budget.bound() - budget.available()).map_err(|error| error.to_string())?;
+        }
+        return Ok(());
+    }
     drop(output);
     if plan.bursts != Bursts::None {
         return burst(&runtime.handle().map_err(|error| format!("handle: {error:?}"))?, plan);
@@ -417,8 +457,11 @@ async fn adopted(fd: std::os::windows::io::OwnedSocket, budget: Budget, kind: Se
 /// Accepts each connection of `listener`, and spawns its echo task on this worker, served as `kind`
 /// gives. A plain echo task takes the connection as a movable stream with a pool of one buffer.
 #[cfg(target_os = "linux")]
-async fn serve(_worker: WorkerId, mut listener: TcpListener, kind: Serve) -> Result<(), String> {
-    let budget = Budget::new(NonZeroU64::new(256 << 20).ok_or("budget")?);
+async fn serve(mut listener: TcpListener, kind: Serve, budget: Option<Budget>) -> Result<(), String> {
+    let budget = match budget {
+        Some(shared) => shared,
+        None => Budget::new(NonZeroU64::new(256 << 20).ok_or("budget")?),
+    };
     let layout = core::alloc::Layout::from_size_align(BUFFER, 64).map_err(|error| error.to_string())?;
     let slots = NonZeroU32::new(CONNECTIONS).ok_or("slots")?;
     let pool = Rc::new(RefCell::new(
