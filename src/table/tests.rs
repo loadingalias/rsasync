@@ -139,6 +139,38 @@ fn a_stale_identity_after_slot_reuse_changes_nothing() {
     assert_eq!(log.take(), ["ready", "released"]);
 }
 
+/// A request from before rollover cannot displace a current cancel or end the new consumer's interest.
+#[test]
+fn a_stale_request_cannot_hide_a_cancel_across_generation_rollover() {
+    const REUSES: u32 = 4096;
+    let mut table = Table::new(1).unwrap();
+    // Start the free slot one operation before rollover.
+    table.slots.first_mut().unwrap().generation = u32::MAX;
+    let old = table.begin(u32::MAX, Shape::Single).unwrap();
+    assert_eq!(table.complete(old.user_data(), done(1)), Outcome::Ready);
+    assert_eq!(table.claim(old).unwrap().result, 1);
+
+    let requests = table.requests();
+    let mut previous = old;
+    for resource in 0..REUSES {
+        let id = table.begin(resource, Shape::Single).unwrap();
+        assert_eq!(table.complete(previous.user_data(), done(1)), Outcome::Stale);
+        requests.post(old, Request::EndInterest);
+        requests.post(id, Request::Cancel(Cause::Consumer));
+        requests.post(previous, Request::Cancel(Cause::Close));
+        let mut cancel = None;
+        table.take_requests(|request| assert!(cancel.replace(request).is_none()));
+        assert_eq!(cancel, Some(Taken::Cancel(id, Cause::Consumer)));
+
+        assert_eq!(table.complete(id.cancel_user_data(), done(0)), Outcome::CancelResult);
+        assert_eq!(table.claim(id), None);
+        assert_eq!(table.complete(id.user_data(), done(-ECANCELED)), Outcome::Ready);
+        assert_eq!(table.claim(old), None);
+        assert_eq!(table.claim(id).unwrap().resources, resource);
+        previous = id;
+    }
+}
+
 /// A cancel result is not a terminal event, whatever it reports and wherever it comes: only the
 /// completion of the target releases its buffer.
 #[test]
