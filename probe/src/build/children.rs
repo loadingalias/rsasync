@@ -277,7 +277,19 @@ async fn release(child: Waiting, polls: &Polls, clock: NativeClock, cpu: &mut Cp
     Ok((resumed, upper))
 }
 
-async fn supervise(count: u32, clock: NativeClock, budget: &Budget) -> Result<()> {
+async fn supervise(count: u32, drains: u32, clock: NativeClock, budget: &Budget) -> Result<()> {
+    // Start the lazy driver once. Keep the same root and services across all drains.
+    let warm = Rc::new(Polls::default());
+    let mut cpu = Cpu::default();
+    let (child, _) = start(&warm, &mut cpu).await?;
+    release(child, &warm, clock, &mut cpu).await?;
+    for _ in 0..drains {
+        supervised_batch(count, clock, budget).await?;
+    }
+    Ok(())
+}
+
+async fn supervised_batch(count: u32, clock: NativeClock, budget: &Budget) -> Result<()> {
     let polls = Rc::new(Polls::default());
     let mut children = Vec::with_capacity(count as usize);
     let mut pids = Vec::with_capacity(count as usize);
@@ -286,11 +298,7 @@ async fn supervise(count: u32, clock: NativeClock, budget: &Budget) -> Result<()
     let mut exit = Vec::with_capacity(count as usize);
     let mut others = Vec::with_capacity(count as usize);
     let mut reaps = Reaps::new(count);
-    // Pay for the lazy driver and a full spawn, wait and drain before the warm sample.
-    let warm = Rc::new(Polls::default());
     let mut cpu = Cpu::default();
-    let (child, _) = start(&warm, &mut cpu).await?;
-    release(child, &warm, clock, &mut cpu).await?;
     sample("warm", Some(budget), &[])?;
     cpu.begin()?;
     for _ in 0..count {
@@ -624,7 +632,11 @@ fn batch(driver: &mut Driver, count: u32, services: [Option<&blocking::Submitter
     Ok(())
 }
 
-pub(super) fn measure(config: Config, count: u32) -> Result<()> {
+pub(super) fn measure(config: Config, count: u32, drains: u32) -> Result<()> {
+    const MAX_DRAINS: u32 = 8;
+    if !(1..=MAX_DRAINS).contains(&drains) {
+        return Err("the drain count must be in 1..=8".into());
+    }
     let config = plan(config, count)?;
     let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).ok_or("empty budget")?);
     let runtime = builder(config)
@@ -637,7 +649,7 @@ pub(super) fn measure(config: Config, count: u32) -> Result<()> {
     root(move || {
         runtime
             .block_on(async {
-                let mut work = pin!(supervise(count, clock, &budget));
+                let mut work = pin!(supervise(count, drains, clock, &budget));
                 let mut limit = pin!(timer(Deadline::at(clock.now().checked_add(TIMEOUT)?))?);
                 poll_fn(|cx| {
                     if let Poll::Ready(done) = work.as_mut().poll(cx) {

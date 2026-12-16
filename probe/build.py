@@ -313,7 +313,21 @@ def check_assignment(batch, cpus, order, index, count):
                           cpu_changes=sum(a != b for a, b in placements))
 
 
-def collect(data, probe, mode, backend, count, trace, workers, transition=None, assignment=None):
+def check_drain(first, batch):
+    """Compare all idle samples with the original warm process, even after a large first allocation."""
+    for phase in ("warm", "loaded", "drained"):
+        row = batch[phase]
+        require(row["charged_bytes"] == first[phase]["charged_bytes"], "charge changed between batches")
+        initial, current = first["warm"]["supervisor"], row["supervisor"]
+        require(initial["threads"] == current["threads"], "thread count changed during repeated drains")
+        if "tasks" in initial:
+            require(initial["tasks"].keys() == current["tasks"].keys(), "supervisor thread replaced between batches")
+        if "thread_ids" in initial:
+            require(set(initial["thread_ids"]) == set(current["thread_ids"]), "supervisor thread replaced between batches")
+    batch["idle_delta_bytes"] = batch["drained"]["tree_bytes"] - first["warm"]["tree_bytes"]
+
+
+def collect(data, probe, mode, backend, count, trace, workers, transition=None, assignment=None, drains=None):
     args = [probe, "build", mode, backend]
     data.update(command=args, backend=backend, reference="174cf0e")
     # Identical hardware descriptions can come from different instances.
@@ -330,6 +344,8 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
     args.append(str(count))
     if mode == "service":
         args.append(assignment or transition or str(workers))
+    if drains:
+        args.append(str(drains))
     env = os.environ.copy()
     env.pop("PROBE_BUILD_CPU", None)
     env.pop("PROBE_BUILD_EXITS", None)
@@ -373,7 +389,7 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
                 proc.stdin.write(b"+")
                 proc.stdin.flush()
 
-        def service_batch(batch, expected, previous=None):
+        def read_batch(batch, expected, previous=None):
             samples(batch, previous)
             # One bounded line holds the timing, worker and placement arrays for up to 1,024 children.
             batch["stdout"] = proc.stdout.readline(256 * 1024).decode()
@@ -381,16 +397,23 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
             validate_batch(batch, mode, count, trace, expected)
 
         try:
-            if assignment:
+            if drains:
+                batches = data["batches"] = []
+                for _ in range(drains):
+                    batch = {}
+                    batches.append(batch)
+                    read_batch(batch, workers)
+                    check_drain(batches[0], batch)
+            elif assignment:
                 batches = data["batches"] = []
                 for index in range(4):
                     batch = dict(trace=dict(mode=trace))
                     batches.append(batch)
-                    service_batch(batch, 2, batches[index - 1] if index else None)
+                    read_batch(batch, 2, batches[index - 1] if index else None)
                     check_assignment(batch, data["cpus"], assignment, index, count)
             elif transition:
                 before = data["before"] = dict(trace=dict(mode=trace))
-                service_batch(before, 1)
+                read_batch(before, 1)
                 workers = 2 if transition == "overlap" else 1
                 samples(data, before)
             else:
@@ -398,8 +421,8 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
             out, err = proc.communicate(timeout=10)
             data.update(status=proc.returncode, stderr=err.decode(), stdout=out.decode())
             require(proc.returncode == 0, data["stderr"] or "supervisor failed")
-            if assignment:
-                require(not out, "unexpected output after the fourth batch")
+            if assignment or drains:
+                require(not out, "unexpected output after the last batch")
                 return
             data["result"] = json.loads(out)
         finally:
@@ -446,6 +469,8 @@ if __name__ == "__main__":
                          help="start up to two workers on demand and measure before and after two service jobs")
     service.add_argument("--assignment", choices=("reuse", "alternate"),
                          help="choose the first of four balanced batches on two live workers")
+    parser.add_argument("--drains", type=int, choices=range(2, 9),
+                        help="measure idle memory after each child batch in one supervisor")
     parser.add_argument("--trace", choices=["exits", "profile", "cpu"],
                         help="kernel exits on Linux or macOS, or Linux CPU diagnostics")
     args = parser.parse_args()
@@ -457,6 +482,8 @@ if __name__ == "__main__":
         parser.error("--workers, --transition and --assignment require service")
     if args.assignment and args.count < 2:
         parser.error("--assignment requires at least two launches per batch")
+    if args.drains and (args.mode != "children" or args.trace):
+        parser.error("--drains requires children without tracing")
     mac_exits_only = sys.platform == "darwin" and args.trace == "exits"
     if args.trace and (args.mode == "costs" or sys.platform != "linux" and not mac_exits_only):
         parser.error("use a child trace on Linux or --trace exits on macOS")
@@ -467,4 +494,4 @@ if __name__ == "__main__":
     with common["record"](args.path, revision, "R812", args.mode) as record:
         record["executable"] = output("git", "hash-object", probe)
         collect(record, probe, args.mode, args.backend, args.count, args.trace, args.workers or 2,
-                args.transition, args.assignment)
+                args.transition, args.assignment, args.drains)

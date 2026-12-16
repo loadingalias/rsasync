@@ -37,14 +37,15 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let config = Config::new().backend(backend);
     match (mode.as_str(), &rest[1..]) {
         ("costs", []) => costs(config),
-        ("children", [count]) => children::measure(config, count.parse()?),
+        ("children", [count]) => children::measure(config, count.parse()?, 1),
+        ("children", [count, drains]) => children::measure(config, count.parse()?, drains.parse()?),
         ("floor", [count]) => children::reference(config, count.parse()?),
         #[cfg(target_os = "linux")]
         ("service", [count]) => children::service(config, count.parse()?, "2"),
         #[cfg(target_os = "linux")]
         ("service", [count, plan]) => children::service(config, count.parse()?, plan),
         _ => Err(
-            "use probe build costs BACKEND, children|floor BACKEND COUNT or service BACKEND COUNT [1|2|serial|overlap|reuse|alternate]"
+            "use probe build costs BACKEND, children BACKEND COUNT [DRAINS], floor BACKEND COUNT or service BACKEND COUNT [1|2|serial|overlap|reuse|alternate]"
                 .into(),
         ),
     }

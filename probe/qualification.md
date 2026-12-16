@@ -159,6 +159,24 @@ The floor uses the same command on the calling thread. It times a driver wake, w
 It includes the final write and process teardown. A kernel exit timestamp is still necessary for the exit latency ratio.
 Two children can expose an unrelated poll. This short check gives no interval or verdict for the planned counts.
 
+### Check idle memory after repeated drains
+
+Use one warm process to distinguish the first increase in resident memory from growth across batches.
+Keep this diagnostic outside the paired series. Use a quiet host and the release build above.
+
+```sh
+python3 -I probe/build.py target/drains.json epoll children 1024 --drains 4
+```
+
+Use `kqueue` on macOS. The recorder accepts two to eight batches without tracing.
+The same root starts one warmup child before the first batch. All batches share one driver, capacity plan and 120-second deadline.
+Each batch has its own warm, loaded and drained samples. The recorder checks both pipes and every exit as usual.
+It rejects changes in thread count, available thread identities or the charge at corresponding samples.
+
+Read `idle_delta_bytes` in each entry of `batches`. It gives resident bytes after that drain minus the **first** warm reading.
+Keep negative values. Report the first increase and each later change. A stable charge alone cannot establish physical release.
+These batches share a process. Use fresh processes for the 4 KiB check.
+
 ### Compare a complete set of child records
 
 Keep one directory per host and backend. Use the same release binary and OS boot for every pair.

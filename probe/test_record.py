@@ -112,6 +112,25 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "charge remained"):
             validate(data, "children", 2)
 
+    def test_later_drains_cannot_hide_retained_memory_by_resetting_the_baseline(self):
+        def batch(warm, drained):
+            supervisor = dict(threads=2, tasks={"10": {}, "11": {}})
+            return dict(warm=dict(supervisor=supervisor, tree_bytes=warm, charged_bytes=400),
+                        loaded=dict(supervisor=supervisor, tree_bytes=2000, charged_bytes=600),
+                        drained=dict(supervisor=supervisor, tree_bytes=drained, charged_bytes=400))
+
+        check = build["check_drain"]
+        first, second = batch(1000, 1500), batch(1500, 1480)
+        check(first, second)
+        self.assertEqual(second["idle_delta_bytes"], 480)
+        second["warm"]["charged_bytes"] = second["drained"]["charged_bytes"] = 410
+        with self.assertRaisesRegex(ValueError, "charge changed"):
+            check(first, second)
+        replaced = batch(1500, 1480)
+        replaced["warm"]["supervisor"]["tasks"] = {"10": {}, "12": {}}
+        with self.assertRaisesRegex(ValueError, "replaced"):
+            check(first, replaced)
+
     def test_cpu_attribution_keeps_unassigned_time_and_rejects_a_replaced_worker(self):
         def snapshot(cpu, root, worker):
             return dict(supervisor=dict(cpu_ns=cpu, tasks={"2": dict(cpu_ns=root), "3": dict(cpu_ns=worker)}))
