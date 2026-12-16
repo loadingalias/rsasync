@@ -131,6 +131,34 @@ For 2,001 job returns, sort wake times and use index 1,980 from zero. Require at
 A 200 ms job permits at most two root polls. Report each missed bound.
 Compare actual builds and tests separately with 1, 5 and 30 clients under one machine budget.
 
+### Check the build probe
+
+Use a clean checkout on an idle host. Use `kqueue` on macOS, `uring` or `epoll` on Linux and `iocp` on Windows.
+Use a new file for each observation. Run these commands for one short check on macOS.
+
+```sh
+cargo build --locked --release -p probe
+python3 -I probe/build.py target/costs.json kqueue costs
+python3 -I probe/build.py target/children.json kqueue children 2
+python3 -I probe/build.py target/floor.json kqueue floor 2
+```
+
+The cost check starts services on demand. A yield wakes the root and gives control to the owner once.
+The child check reserves 1,024 child slots, 3,072 resources, 3,072 tasks and 3,080 operations at every count.
+It starts both blocking threads and the compute thread before the warm sample. Neither path needs selected receive buffers.
+The supervisor first spawns, releases and reaps one child. It then holds each measured child at a read of its input.
+Each child writes a marker to each output. The supervisor polls each exit wait in its own local task.
+It closes one input at a time and verifies both outputs through EOF and the exit status before the next release.
+An unrelated poll, a missing result or a charge that remains after drain invalidates the check.
+
+The observer takes three samples. It records the supervisor CPU time over the full interval and reports the children separately.
+On Windows the recorder reads the [private working set](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2).
+Keep the thread IDs for attribution. Reject a CPU interval below the clock resolution.
+The floor uses the same command on the calling thread. It times a driver wake, wait and turn for each child.
+`exit_upper_ns` starts just before the last child write and ends when the root resumes from the joined wait.
+It includes the final write and process teardown. A kernel exit timestamp is still necessary for the exit latency ratio.
+Two children can expose an unrelated poll. This short check gives no interval or verdict for the planned counts.
+
 ## Recorder check
 
 Use one quiet Linux ARM64 VM with four CPUs, perf, iproute2 and the pinned Rust tools.

@@ -24,6 +24,13 @@
 //! `probe/run-roofline.sh` compares its reads with fio and `t/io_uring` at each queue depth.
 //!
 //! `probe time` checks measured physical time against a PTP hardware clock (`probe/run-time.sh`).
+//! `probe build` measures one build root and the children that it supervises.
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod build;
 
 #[cfg(all(
     any(target_os = "linux", target_os = "windows"),
@@ -58,22 +65,25 @@ mod waits;
 ))]
 const SIZE: usize = 1024;
 
-/// Runs the subcommand of the arguments. Windows has the server and the client.
+/// Runs one probe on a supported target.
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn main() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.split_first() {
+        Some((command, rest)) if command == "build" => build::run(rest).map_err(|error| error.to_string()),
+        #[cfg(not(target_os = "macos"))]
         Some((command, rest)) if command == "server" => server::run(&server::Plan::parse(rest)?),
+        #[cfg(not(target_os = "macos"))]
         Some((command, rest)) if command == "client" => client::run(client::Plan::parse(rest)?),
         #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "file" => file::run(&file::Plan::parse(rest)?),
         #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "time" => time::run(rest),
         _ => Err(
-            "usage: probe server --workers N --port P --completions N [--movable N --bursts \
+            "usage: probe build | probe server --workers N --port P --completions N [--movable N --bursts \
                   none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND \
                   --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] | \
                   probe file --path FILE --op read|write --block BYTES --size BYTES \
@@ -83,13 +93,13 @@ fn main() -> Result<(), String> {
     }
 }
 
-/// The probe needs Linux or Windows on x86_64 or aarch64.
+/// No native driver of the probe runs here.
 #[cfg(not(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 fn main() -> Result<(), String> {
-    Err("the probe needs Linux or Windows on x86_64 or aarch64".to_owned())
+    Err("the probe needs Linux, macOS or Windows on x86_64 or aarch64".to_owned())
 }
 
 /// The value after `--name` in `arguments`, parsed.

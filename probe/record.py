@@ -1,4 +1,4 @@
-"""Collect one Linux rehearsal. Keep the raw counters even when a check fails."""
+"""Record one observation. Keep the raw counters even when a check fails."""
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -34,9 +34,16 @@ def record(path, revision, plan, workload):
         try:
             require(re.fullmatch("[0-9a-f]{40}", revision), "expected the full source revision")
             data.update(os=platform.system(), kernel=platform.release(), arch=platform.machine(),
-                        hardware=output("lscpu"), rustc=output("rustc", "-vV"),
-                        perf=output("perf", "--version"), cpus=sorted(os.sched_getaffinity(0)),
+                        rustc=output("rustc", "-vV"), os_version=platform.version(),
                         features=output("cargo", "tree", "--locked", "-p", "probe", "-e", "normal,features"))
+            if sys.platform == "linux":
+                data.update(hardware=output("lscpu"), perf=output("perf", "--version"),
+                            cpus=sorted(os.sched_getaffinity(0)))
+            elif sys.platform == "darwin":
+                data.update(hardware=output("sysctl", "machdep.cpu.brand_string", "hw.memsize"),
+                            system=output("sw_vers"), cpus=os.cpu_count())
+            else:
+                data.update(hardware=platform.processor(), cpus=os.cpu_count())
             yield data
         except BaseException as error:
             data["errors"].append(str(error) or type(error).__name__)
@@ -65,17 +72,22 @@ def line(server):
     return reply.decode().strip()
 
 
+def linux_pss(root):
+    pss = re.search(r"^Pss:\s+(\d+) kB$", (root / "smaps_rollup").read_text(), re.M)
+    require(pss, f"no PSS at {root}")
+    return int(pss[1]) * 1024
+
+
 def snapshot(server, port):
     """One server process. Count socket allocations, never the configured buffer limits."""
     root = Path("/proc") / str(server.pid)
-    pss = re.search(r"^Pss:\s+(\d+) kB$", (root / "smaps_rollup").read_text(), re.M)
-    require(pss, "no server PSS")
+    resident = linux_pss(root)
     sockets = output("ss", "-Hntm", "state", "established", "sport", "=", f":{port}")
     samples = re.findall(r"skmem:\(([^)]*)\)", sockets)
     # r and w count the receive and send queues. Do not add the overlapping transmit counter.
     queued = sum(int(n) for s in samples for n in re.findall(r"(?:^|,)[rw](\d+)", s))
     server.stdin.write(b"?")
-    return dict(pss_bytes=int(pss[1]) * 1024, charged_bytes=int(line(server)),
+    return dict(pss_bytes=resident, charged_bytes=int(line(server)),
                 threads=len(list((root / "task").iterdir())), connected=len(samples),
                 socket_queue_bytes=queued)
 

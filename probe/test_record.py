@@ -20,6 +20,22 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fell behind"):
             recorder["check_load"](full, 10000)
 
+    def test_an_exit_needs_its_own_result_and_no_poll_of_another_child(self):
+        validate = runpy.run_path(str(Path(__file__).with_name("build.py")))["validate"]
+        data = dict(warm=dict(charged_bytes=500, resident_bytes=200, supervisor=dict(cpu_ns=1)),
+                    loaded=dict(charged_bytes=560, resident_bytes=300),
+                    drained=dict(charged_bytes=500, supervisor=dict(cpu_ns=101)),
+                    result=dict(spawn_ns=[31, 32], exit_upper_ns=[40], other_polls=[0, 0]))
+        with self.assertRaisesRegex(ValueError, "incomplete exit"):
+            validate(data, "children", 2)
+        data["result"].update(exit_upper_ns=[40, 42], other_polls=[1, 0])
+        with self.assertRaisesRegex(ValueError, "another child"):
+            validate(data, "children", 2)
+        data["result"]["other_polls"] = [0, 0]
+        data["drained"]["charged_bytes"] = 501
+        with self.assertRaisesRegex(ValueError, "charge remained"):
+            validate(data, "children", 2)
+
 
 def reject_bad_echoes(probe):
     """Drive the real client against a peer that reads every request but loses the final reply."""
