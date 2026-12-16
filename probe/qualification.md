@@ -195,6 +195,27 @@ For example, a blocking worker can start the command during submission. The read
 Keep the CPU outside these stages separately. Count supervisor system calls, wakes and switches by thread and interval.
 Keep the raw events to distinguish a wake of a service thread from a wake of a child.
 
+### Separate command CPU from service CPU
+
+Use these three diagnostic observations on one idle Linux ARM64 host. Keep perf recording off.
+
+```sh
+python3 -I probe/build.py target/direct-cpu.json epoll floor 16 --trace cpu
+python3 -I probe/build.py target/service-cpu.json epoll service 16 --trace cpu
+python3 -I probe/build.py target/children-cpu.json epoll children 16 --trace cpu
+```
+
+The direct and service controls use the same command, pipe checks, release order and event cycle.
+Only the service control submits the command to two blocking workers. The root waits for the reply with `wait_blocking`.
+Each control reads `CLOCK_THREAD_CPUTIME_ID` around `Command::spawn` on the thread that runs it.
+Keep these readings inside the process CPU total. Subtract their sum once from the combined submit and spawn stages.
+The remainder includes clock reads and the work outside the command. The worker can start before submission returns.
+Check that the worker CPU covers all command readings. Keep the service control separate from the direct floor.
+
+Full supervision uses the normal async reply, process descriptor, exit watch and pipe registrations.
+Its process clock gives stage totals. It has no clock inside the production job.
+Compare whole launch intervals as well as stages. Keep each result out of the qualification ratios.
+
 ### Locate the Linux exit event
 
 Use `--trace exits` for fork and exit events alone. The profile includes both events.

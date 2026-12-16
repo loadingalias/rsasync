@@ -106,7 +106,7 @@ def supervisor_cpu(data, count):
 def validate(data, mode, count):
     warm, loaded, drained = (data[phase] for phase in ("warm", "loaded", "drained"))
     result = data["result"]
-    for key in ("spawn_ns", "event_ns" if mode == "floor" else "exit_upper_ns"):
+    for key in ("spawn_ns", "exit_upper_ns" if mode == "children" else "event_ns"):
         require(len(result[key]) == count and all(type(x) is int and x > 0 for x in result[key]),
                 f"incomplete {key}")
     supervisor_cpu(data, count)
@@ -120,6 +120,23 @@ def validate(data, mode, count):
         delta = loaded["resident_bytes"] - warm["resident_bytes"]
         charge = loaded["charged_bytes"] - warm["charged_bytes"]
         data["uncharged_bytes_per_child"] = (delta - charge) / count
+
+
+def command_cpu(data, mode, count):
+    """Command CPU is part of the spawn interval. A worker can start before submission returns."""
+    result = data["result"]
+    times = result["command_cpu_ns"]
+    require(len(times) == count and all(type(ns) is int and ns > 0 for ns in times),
+            "incomplete command CPU readings")
+    stages = result["cpu_ns"]
+    remaining = stages["spawn"] + stages.get("submit", 0) - sum(times)
+    require(remaining >= 0, "command CPU exceeds the process interval")
+    if mode == "service":
+        threads = data["warm"]["supervisor"]["tasks"]
+        workers = [tid for tid, task in threads.items() if task["name"].startswith("rsasync-block")]
+        require(len(workers) == 2 and sum(data["launch"]["thread_cpu_ns"][tid] for tid in workers) >= sum(times),
+                "blocking workers do not account for the command CPU")
+    data["trace"]["spawn_outside_command_ns"] = remaining
 
 
 @contextmanager
@@ -214,8 +231,11 @@ def collect(data, probe, mode, backend, count, trace):
     args.append(str(count))
     env = os.environ.copy()
     env.pop("PROBE_BUILD_CPU", None)
-    if trace == "profile":
-        env["PROBE_BUILD_CPU"] = "1"
+    perf = trace in ("profile", "exits")
+    if trace in ("profile", "cpu"):
+        env["PROBE_BUILD_CPU"] = trace
+    if trace == "cpu":
+        data["trace"] = dict(mode=trace)
     with common["process"](*args, stdin=-1, stdout=-1, stderr=-1, env=env) as proc, ExitStack() as monitors:
         data["supervisor_pid"] = proc.pid
         # A blocking read of a pipe needs a deadline on Windows as well as on Unix.
@@ -233,12 +253,12 @@ def collect(data, probe, mode, backend, count, trace):
                 expected = count if phase == "loaded" else 0
                 require(len(pids) == len(set(pids)) == expected and proc.pid not in pids,
                         "missing or duplicate child")
-                if trace and phase == "warm":
+                if perf and phase == "warm":
                     monitors.enter_context(linux_trace(data, trace))
                 row.update(snapshot(proc.pid, pids))
                 if sys.platform == "linux":
                     row["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-                if trace and phase == "drained":
+                if perf and phase == "drained":
                     monitors.close()
                 proc.stdin.write(b"+")
                 proc.stdin.flush()
@@ -250,16 +270,20 @@ def collect(data, probe, mode, backend, count, trace):
             watchdog.cancel()
     validate(data, mode, count)
     stages = data["result"]["cpu_ns"]
-    if trace == "profile":
+    if trace in ("profile", "cpu"):
         expected = {"prepare", "spawn", "markers", "observer", "input", "finish"}
-        expected |= {"submit", "settle", "wait"} if mode == "children" else {"event"}
+        expected |= {"settle", "wait"} if mode == "children" else {"event"}
+        if mode != "floor":
+            expected.add("submit")
         require(stages.keys() == expected and all(type(ns) is int and ns >= 0 for ns in stages.values()),
                 "incomplete CPU profile")
         total = data["launch"]["cpu_ns"] + data["collection"]["cpu_ns"]
         data["trace"]["outside_stages_ns"] = total - sum(stages.values())
+        if trace == "cpu" and mode != "children":
+            command_cpu(data, mode, count)
     else:
         require(not stages, "unexpected CPU profile")
-    if trace:
+    if perf:
         kernel_exits(data)
 
 
@@ -267,14 +291,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
     parser.add_argument("backend", choices=["kqueue", "iocp", "uring", "epoll"])
-    parser.add_argument("mode", choices=["costs", "children", "floor"])
+    parser.add_argument("mode", choices=["costs", "children", "floor", "service"])
     parser.add_argument("count", nargs="?", type=int)
-    parser.add_argument("--trace", choices=["exits", "profile"], help="Linux perf events for this process tree")
+    parser.add_argument("--trace", choices=["exits", "profile", "cpu"], help="Linux perf events or CPU clocks alone")
     args = parser.parse_args()
     if (args.mode == "costs") != (args.count is None) or args.count is not None and not 1 <= args.count <= 1024:
-        parser.error("only children and floor take a count in 1..=1024")
+        parser.error("children, floor and service need a count in 1..=1024. Omit it for costs")
+    if args.mode == "service" and args.trace != "cpu":
+        parser.error("service is a diagnostic. Use --trace cpu")
     if args.trace and (args.mode == "costs" or sys.platform != "linux"):
-        parser.error("tracing requires children or floor on Linux")
+        parser.error("tracing requires children, floor or service on Linux")
     os.environ["LC_ALL"] = "C"
     revision = output("git", "rev-parse", "HEAD")
     require(not output("git", "status", "--porcelain"), "record a clean revision")

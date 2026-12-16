@@ -498,6 +498,7 @@ const _: () = {
 // Linux 6.1 and 7.0, include/uapi/linux/time.h.
 const CLOCK_MONOTONIC: c_int = 1;
 const CLOCK_PROCESS_CPUTIME_ID: c_int = 2;
+const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
 const CLOCK_MONOTONIC_RAW: c_int = 4;
 
 #[expect(unsafe_code, reason = "the C library gives these functions")]
@@ -523,6 +524,11 @@ fn clock_ns(clock: c_int) -> std::io::Result<u64> {
 /// The CPU time of the supervisor, including service threads and excluding its children.
 pub(super) fn process_cpu_ns() -> std::io::Result<u64> {
     clock_ns(CLOCK_PROCESS_CPUTIME_ID)
+}
+
+/// The CPU time of the thread that runs the command.
+pub(super) fn thread_cpu_ns() -> std::io::Result<u64> {
+    clock_ns(CLOCK_THREAD_CPUTIME_ID)
 }
 
 fn nanos(time: ClockTime) -> u64 {

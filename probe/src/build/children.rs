@@ -28,10 +28,11 @@ use super::{Result, builder, nanos, root, yield_once};
 const LIMIT: u32 = 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Only the diagnostic run reads CPU clocks. Each interval includes all supervisor threads.
+/// The diagnostic stages include all supervisor threads. The command clock counts its own thread only.
 #[derive(Default)]
 struct Cpu {
     clock: Option<fn() -> io::Result<u64>>,
+    command_clock: Option<fn() -> io::Result<u64>>,
     last: u64,
     totals: BTreeMap<&'static str, u64>,
 }
@@ -39,8 +40,11 @@ struct Cpu {
 impl Cpu {
     fn begin(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if std::env::var_os("PROBE_BUILD_CPU").is_some() {
+        if let Some(mode) = std::env::var_os("PROBE_BUILD_CPU") {
             self.clock = Some(crate::time::process_cpu_ns);
+            if mode == "cpu" {
+                self.command_clock = Some(crate::time::thread_cpu_ns);
+            }
         }
         if let Some(read) = self.clock {
             self.last = read()?;
@@ -277,11 +281,27 @@ impl Drop for Direct {
     }
 }
 
-fn direct(cpu: &mut Cpu) -> Result<(Direct, u64)> {
+fn direct(cpu: &mut Cpu, service: Option<&blocking::Submitter>) -> Result<(Direct, u64, Option<u64>)> {
     let mut command = command()?;
     cpu.end("prepare")?;
+    let clock = cpu.command_clock;
+    let mut spawn = move || -> io::Result<_> {
+        let Some(read) = clock else {
+            return Ok((Direct(command.spawn()?), None));
+        };
+        let before = read()?;
+        let child = Direct(command.spawn()?);
+        let used = read()?.checked_sub(before).ok_or(io::ErrorKind::InvalidData)?;
+        Ok((child, Some(used)))
+    };
     let started = Instant::now();
-    let mut child = Direct(command.spawn()?);
+    let (mut child, command_cpu) = if let Some(service) = service {
+        let mut reply = service.submit(spawn)?;
+        cpu.end("submit")?;
+        reply.wait_blocking()??
+    } else {
+        spawn()?
+    };
     let elapsed = nanos(started.elapsed());
     cpu.end("spawn")?;
     let mut markers = [0; 2];
@@ -300,7 +320,7 @@ fn direct(cpu: &mut Cpu) -> Result<(Direct, u64)> {
     if markers != *b"oe" {
         return Err("missing direct child pipe markers".into());
     }
-    Ok((child, elapsed))
+    Ok((child, elapsed, command_cpu))
 }
 
 fn finish(mut child: Direct, cpu: &mut Cpu) -> Result<()> {
@@ -328,8 +348,22 @@ fn finish(mut child: Direct, cpu: &mut Cpu) -> Result<()> {
     Ok(())
 }
 
-/// The two primitive costs. The driver wake, wait and harvest form one event cycle.
-pub(super) fn floor(config: Config, count: u32) -> Result<()> {
+/// The service control runs only the command on a blocking worker. The caller still owns every pipe and wait.
+#[cfg(target_os = "linux")]
+pub(super) fn service(config: Config, count: u32) -> Result<()> {
+    let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).ok_or("empty budget")?);
+    let service = blocking::Service::new(&budget, blocking::Config::new().threads(2).started(2))?;
+    let result = reference(config, count, Some(service.submitter()));
+    let report = service.teardown();
+    result?;
+    if report.started() != 2 || report.dropped() != 0 || budget.available() != budget.bound() {
+        return Err("incomplete blocking service drain".into());
+    }
+    Ok(())
+}
+
+/// Only the calling thread gives the spawn floor. Both paths measure one driver event cycle.
+pub(super) fn reference(config: Config, count: u32, service: Option<blocking::Submitter>) -> Result<()> {
     let config = plan(config, count)?;
     root(move || {
         let mut driver = Driver::new(config)?;
@@ -340,11 +374,15 @@ pub(super) fn floor(config: Config, count: u32) -> Result<()> {
         let mut spawn = Vec::with_capacity(count as usize);
         let mut event = Vec::with_capacity(count as usize);
         let mut cpu = Cpu::default();
-        finish(direct(&mut cpu)?.0, &mut cpu)?;
+        let mut command_cpu = Vec::with_capacity(count as usize);
+        finish(direct(&mut cpu, service.as_ref())?.0, &mut cpu)?;
         sample("warm", None, &[])?;
         cpu.begin()?;
         for _ in 0..count {
-            let (child, elapsed) = direct(&mut cpu)?;
+            let (child, elapsed, used) = direct(&mut cpu, service.as_ref())?;
+            if let Some(used) = used {
+                command_cpu.push(used);
+            }
             pids.push(child.0.id());
             children.push(child);
             spawn.push(elapsed);
@@ -365,7 +403,7 @@ pub(super) fn floor(config: Config, count: u32) -> Result<()> {
         sample("drained", None, &[])?;
         writeln!(
             io::stdout(),
-            r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"cpu_ns":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
+            r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"command_cpu_ns":{command_cpu:?},"cpu_ns":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
             cpu.totals,
             report.backend(),
             report.route(Call::WaitChild)

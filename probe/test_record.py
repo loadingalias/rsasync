@@ -52,6 +52,22 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "thread change"):
             build["supervisor_cpu"](data, 2)
 
+    def test_command_cpu_must_fit_the_worker_time_and_the_whole_submission(self):
+        data = dict(result=dict(command_cpu_ns=[30, 50], cpu_ns=dict(submit=12, spawn=75)),
+                    warm=dict(supervisor=dict(tasks={"1": dict(name="probe"), "2": dict(name="rsasync-blockin"),
+                                                     "3": dict(name="rsasync-blockin")})),
+                    launch=dict(thread_cpu_ns={"1": 200, "2": 32, "3": 54}), trace={})
+        build["command_cpu"](data, "service", 2)
+        self.assertEqual(data["trace"]["spawn_outside_command_ns"], 7)
+        data["launch"]["thread_cpu_ns"]["2"] = 25
+        with self.assertRaisesRegex(ValueError, "workers"):
+            build["command_cpu"](data, "service", 2)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            build["command_cpu"](data, "service", 3)
+        data["result"]["cpu_ns"] = dict(spawn=79)
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            build["command_cpu"](data, "floor", 2)
+
     def test_exit_latency_requires_one_kernel_event_for_the_right_child_inside_its_window(self):
         samples = """42/43 1.000000001: raw_syscalls:sys_enter: NR 53 (0, 0)
                      42/43 1.000000002: sched:sched_process_fork: comm=probe pid=43 child_comm=probe child_pid=85
