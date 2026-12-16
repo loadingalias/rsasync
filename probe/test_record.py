@@ -185,6 +185,23 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "thread changed"):
             check(before, after, "overlap")
 
+    def test_worker_counts_alone_cannot_prove_alternation_or_cpu_placement(self):
+        check = build["check_assignment"]
+        result = dict(launch_workers=[0, 1, 1, 0, 1, 0], command_cpus=[[2, 2], [2, 3], [3, 3], [2, 2]])
+        batch = dict(result=result, trace={})
+        check(batch, [2, 3], "reuse", 2, 4)
+        self.assertEqual(batch["trace"], dict(assignment="alternate", cpu_changes=1))
+        result["launch_workers"] = [0, 1, 1, 1, 0, 0]
+        with self.assertRaisesRegex(ValueError, "assignment"):
+            check(batch, [2, 3], "reuse", 2, 4)
+        result["launch_workers"] = [0, 1, 1, 1, 1, 1]
+        check(batch, [2, 3], "alternate", 2, 4)
+        with self.assertRaisesRegex(ValueError, "placement"):
+            check(batch, [2], "alternate", 2, 4)
+        result["command_cpus"].pop()
+        with self.assertRaisesRegex(ValueError, "placement"):
+            check(batch, [2, 3], "alternate", 2, 4)
+
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS resource accounting")
     def test_mac_exit_matches_the_kernel_timestamp_saved_before_reap(self):
         def sample(*pids):

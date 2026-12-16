@@ -268,8 +268,9 @@ def check_transition(before, warm, order):
     require(drained["monotonic_ns"] < warm["monotonic_ns"], "second batch preceded the first drain")
     old = drained["supervisor"]["tasks"]
     new = warm["supervisor"]["tasks"]
-    require(len(old) == 3 and all(tid in new and task["name"] == new[tid]["name"] and
-                                 task["cpu_ns"] <= new[tid]["cpu_ns"] for tid, task in old.items()),
+    threads = 4 if order in ("reuse", "alternate") else 3
+    require(len(old) == threads and all(tid in new and task["name"] == new[tid]["name"] and
+                                       task["cpu_ns"] <= new[tid]["cpu_ns"] for tid, task in old.items()),
             "supervisor thread changed between batches")
     added = new.keys() - old.keys()
     expected = 1 if order == "overlap" else 0
@@ -278,7 +279,22 @@ def check_transition(before, warm, order):
             "unexpected worker start between batches")
 
 
-def collect(data, probe, mode, backend, count, trace, workers, transition=None):
+def check_assignment(batch, cpus, order, index, count):
+    """Each worker starts one batch of each kind. Reverse the order in successive supervisors."""
+    first = index // 2
+    alternate = (order == "alternate") == (index in (0, 3))
+    expected = [(first + i) % 2 for i in range(count)] if alternate else [first] * count
+    require(batch["result"]["launch_workers"][2:] == expected, "unexpected worker assignment")
+    placements = batch["result"]["command_cpus"]
+    require(len(placements) == count and
+            all(isinstance(pair, list) and len(pair) == 2 and
+                all(type(cpu) is int and cpu in cpus for cpu in pair) for pair in placements),
+            "incomplete or invalid command CPU placement")
+    batch["trace"].update(assignment="alternate" if alternate else "reuse",
+                          cpu_changes=sum(a != b for a, b in placements))
+
+
+def collect(data, probe, mode, backend, count, trace, workers, transition=None, assignment=None):
     args = [probe, "build", mode, backend]
     data.update(command=args, backend=backend, reference="174cf0e")
     # Identical hardware descriptions can come from different instances.
@@ -294,7 +310,7 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None):
         return
     args.append(str(count))
     if mode == "service":
-        args.append(transition or str(workers))
+        args.append(assignment or transition or str(workers))
     env = os.environ.copy()
     env.pop("PROBE_BUILD_CPU", None)
     env.pop("PROBE_BUILD_EXITS", None)
@@ -312,7 +328,7 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None):
         watchdog = threading.Timer(150, proc.kill)
         watchdog.start()
 
-        def samples(batch):
+        def samples(batch, previous=None):
             for phase in ("warm", "loaded", "drained"):
                 line = proc.stdout.readline(16384)
                 if not line:
@@ -329,8 +345,8 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None):
                 row.update(snapshot(proc.pid, pids))
                 if sys.platform == "linux":
                     row["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-                    if phase == "warm" and "before" in batch:
-                        check_transition(batch["before"], row, transition)
+                    if phase == "warm" and previous is not None:
+                        check_transition(previous, row, transition or assignment)
                 elif mac_trace:
                     row["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
                 if perf and phase == "drained":
@@ -338,20 +354,35 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None):
                 proc.stdin.write(b"+")
                 proc.stdin.flush()
 
+        def service_batch(batch, expected, previous=None):
+            samples(batch, previous)
+            # One bounded line holds the timing, worker and placement arrays for up to 1,024 children.
+            batch["stdout"] = proc.stdout.readline(256 * 1024).decode()
+            batch["result"] = json.loads(batch["stdout"])
+            validate_batch(batch, mode, count, trace, expected)
+
         try:
-            if transition:
+            if assignment:
+                batches = data["batches"] = []
+                for index in range(4):
+                    batch = dict(trace=dict(mode=trace))
+                    batches.append(batch)
+                    service_batch(batch, 2, batches[index - 1] if index else None)
+                    check_assignment(batch, data["cpus"], assignment, index, count)
+            elif transition:
                 before = data["before"] = dict(trace=dict(mode=trace))
-                samples(before)
-                # One line holds three timing arrays and the worker sequence for up to 1,024 children.
-                before["stdout"] = proc.stdout.readline(256 * 1024).decode()
-                before["result"] = json.loads(before["stdout"])
-                validate_batch(before, mode, count, trace, 1)
+                service_batch(before, 1)
                 workers = 2 if transition == "overlap" else 1
-            samples(data)
+                samples(data, before)
+            else:
+                samples(data)
             out, err = proc.communicate(timeout=10)
             data.update(status=proc.returncode, stderr=err.decode(), stdout=out.decode())
-            data["result"] = json.loads(out)
             require(proc.returncode == 0, data["stderr"] or "supervisor failed")
+            if assignment:
+                require(not out, "unexpected output after the fourth batch")
+                return
+            data["result"] = json.loads(out)
         finally:
             watchdog.cancel()
     validate_batch(data, mode, count, trace, workers)
@@ -394,6 +425,8 @@ if __name__ == "__main__":
     service.add_argument("--workers", type=int, choices=(1, 2), help="warm blocking workers for service (default 2)")
     service.add_argument("--transition", choices=("serial", "overlap"),
                          help="start up to two workers on demand and measure before and after two service jobs")
+    service.add_argument("--assignment", choices=("reuse", "alternate"),
+                         help="choose the first of four balanced batches on two live workers")
     parser.add_argument("--trace", choices=["exits", "profile", "cpu"],
                         help="kernel exits on Linux or macOS, or Linux CPU diagnostics")
     args = parser.parse_args()
@@ -401,8 +434,10 @@ if __name__ == "__main__":
         parser.error("children, floor and service need a count in 1..=1024. Omit it for costs")
     if args.mode == "service" and args.trace != "cpu":
         parser.error("service is a diagnostic. Use --trace cpu")
-    if (args.workers is not None or args.transition) and args.mode != "service":
-        parser.error("--workers and --transition require service")
+    if (args.workers is not None or args.transition or args.assignment) and args.mode != "service":
+        parser.error("--workers, --transition and --assignment require service")
+    if args.assignment and args.count < 2:
+        parser.error("--assignment requires at least two launches per batch")
     mac_exits_only = sys.platform == "darwin" and args.trace == "exits"
     if args.trace and (args.mode == "costs" or sys.platform != "linux" and not mac_exits_only):
         parser.error("use a child trace on Linux or --trace exits on macOS")
@@ -412,4 +447,5 @@ if __name__ == "__main__":
     probe = "target/release/probe" + (".exe" if os.name == "nt" else "")
     with common["record"](args.path, revision, "R812", args.mode) as record:
         record["executable"] = output("git", "hash-object", probe)
-        collect(record, probe, args.mode, args.backend, args.count, args.trace, args.workers or 2, args.transition)
+        collect(record, probe, args.mode, args.backend, args.count, args.trace, args.workers or 2,
+                args.transition, args.assignment)

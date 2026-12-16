@@ -303,6 +303,42 @@ Use the [common method](#common-method) for the 95% interval after all 12 pairs.
 An interval above one shows higher CPU after overlap on this host. Report command, other worker and root CPU separately.
 Report worker changes, collection CPU and elapsed spawn time. Keep this service diagnostic outside the full supervision comparison.
 
+### Does alternating between two live workers cost more than reuse?
+
+Run 12 fresh supervisors on one quiet Linux ARM64 host with epoll and no perf.
+Give each supervisor two identical blocking services with one warm worker and 32 job slots each.
+Keep the same root, driver, workers, queues and budget across four batches. Release and reap all children after each batch.
+The two queues let the probe choose a worker with the public API. Production uses a shared queue.
+
+```bash
+set -eu
+mkdir target/assignment
+for trial in {1..12}; do
+    first=reuse
+    if (( trial % 2 == 0 )); then first=alternate; fi
+    python3 -I probe/build.py "target/assignment/$trial.json" epoll service 64 --trace cpu --assignment "$first"
+done
+```
+
+Run two unmeasured commands before every batch, first on worker 0 and then on worker 1.
+Each cell below gives the first two measured workers. Repeat that pair for all 64 serial launches.
+
+| First assignment | Batch 1 | Batch 2 | Batch 3 | Batch 4 |
+| --- | --- | --- | --- | --- |
+| `reuse` | 0, 0 | 0, 1 | 1, 0 | 1, 1 |
+| `alternate` | 0, 1 | 0, 0 | 1, 1 | 1, 0 |
+
+Check the full sequence and the same four supervisor threads. Each worker runs 64 measured commands under each policy.
+Read `sched_getcpu` immediately before and after the thread CPU clock interval for each command.
+Keep both CPU numbers in `command_cpus`. Include both calls in the launch total. Reject a CPU outside the allowed set.
+Equal readings do not rule out a move away and back. Report boundary changes separately from worker changes.
+
+Use launch CPU per child as the primary measure. Within each supervisor, pool both batches of each policy.
+Divide the alternation mean by the reuse mean. Use all 12 ratios with the [common method](#common-method) for the 95% interval.
+An interval above one indicates higher CPU with alternation in this control. Stop on invalid data. Use no interim result.
+Report CPU inside the command, other worker CPU, root CPU, collection CPU and elapsed spawn time separately.
+Keep all launches, including descriptor growth. This control cannot decide a production change or replace full supervision evidence.
+
 ### Locate the Linux exit event
 
 Use `--trace exits` for fork and exit events alone. The profile includes both events.

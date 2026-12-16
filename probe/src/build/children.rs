@@ -33,6 +33,8 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 struct Cpu {
     clock: Option<fn() -> io::Result<u64>>,
     command_clock: Option<fn() -> io::Result<u64>>,
+    current_cpu: Option<fn() -> io::Result<u32>>,
+    command_cpus: Vec<[u32; 2]>,
     last: u64,
     totals: BTreeMap<&'static str, u64>,
     launches: Vec<std::thread::ThreadId>,
@@ -343,17 +345,20 @@ fn direct(cpu: &mut Cpu, service: Option<&blocking::Submitter>) -> Result<(Direc
     let mut command = command()?;
     cpu.end("prepare")?;
     let clock = cpu.command_clock;
+    let current_cpu = cpu.current_cpu;
     let mut spawn = move || -> io::Result<_> {
         let Some(read) = clock else {
-            return Ok((Direct(command.spawn()?), None));
+            return Ok((Direct(command.spawn()?), None, None));
         };
+        let start_cpu = current_cpu.map(|get| get()).transpose()?;
         let before = read()?;
         let child = Direct(command.spawn()?);
         let used = read()?.checked_sub(before).ok_or(io::ErrorKind::InvalidData)?;
-        Ok((child, Some(used)))
+        let end_cpu = current_cpu.map(|get| get()).transpose()?;
+        Ok((child, Some(used), start_cpu.zip(end_cpu)))
     };
     let started = Instant::now();
-    let (mut child, command_cpu) = if let Some(service) = service {
+    let (mut child, command_cpu, placement) = if let Some(service) = service {
         let mut reply = service.submit(move || (spawn(), std::thread::current().id()))?;
         cpu.end("submit")?;
         let (result, worker) = reply.wait_blocking()?;
@@ -364,6 +369,9 @@ fn direct(cpu: &mut Cpu, service: Option<&blocking::Submitter>) -> Result<(Direc
     };
     let elapsed = nanos(started.elapsed());
     cpu.end("spawn")?;
+    if let Some((first, last)) = placement {
+        cpu.command_cpus.push([first, last]);
+    }
     markers(&mut child)?;
     Ok((child, elapsed, command_cpu))
 }
@@ -454,6 +462,45 @@ fn transition(cpu: &mut Cpu, service: &blocking::Submitter, order: Order) -> Res
     finish(second, cpu)
 }
 
+/// Two identical queues let the root choose the next worker without changing the service.
+#[cfg(target_os = "linux")]
+fn assignment(config: Config, count: u32, order: [[usize; 2]; 4]) -> Result<()> {
+    let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).ok_or("empty budget")?);
+    let settings = blocking::Config::new().threads(1).started(1).jobs(32);
+    let first = blocking::Service::new(&budget, settings)?;
+    let second = match blocking::Service::new(&budget, settings) {
+        Ok(service) => service,
+        Err(error) => {
+            first.teardown();
+            return Err(error.into());
+        }
+    };
+    let workers = [first.submitter(), second.submitter()];
+    let result = root(move || {
+        let mut driver = Driver::new(config)?;
+        for pair in order {
+            let mut cpu = Cpu {
+                launches: Vec::with_capacity(count as usize + 2),
+                command_cpus: Vec::with_capacity(count as usize),
+                current_cpu: Some(crate::time::current_cpu),
+                ..Cpu::default()
+            };
+            // The two warmups give worker numbers the same meaning in every batch.
+            for worker in &workers {
+                finish(direct(&mut cpu, Some(worker))?.0, &mut cpu)?;
+            }
+            batch(&mut driver, count, pair.map(|index| Some(&workers[index])), cpu)?;
+        }
+        Ok(())
+    });
+    let reports = [first.teardown(), second.teardown()];
+    result?;
+    if reports.iter().any(|r| r.started() != 1 || r.dropped() != 0) || budget.available() != budget.bound() {
+        return Err("incomplete assignment service drain".into());
+    }
+    Ok(())
+}
+
 /// The root owns every pipe and wait. A second batch uses the same driver, service and root.
 #[cfg(target_os = "linux")]
 pub(super) fn service(config: Config, count: u32, mode: &str) -> Result<()> {
@@ -463,7 +510,9 @@ pub(super) fn service(config: Config, count: u32, mode: &str) -> Result<()> {
         "2" => (2, None),
         "serial" => (2, Some(Order::Serial)),
         "overlap" => (2, Some(Order::Overlap)),
-        _ => return Err("use 1, 2, serial or overlap for the blocking service".into()),
+        "reuse" => return assignment(config, count, [[0, 0], [0, 1], [1, 0], [1, 1]]),
+        "alternate" => return assignment(config, count, [[0, 1], [0, 0], [1, 1], [1, 0]]),
+        _ => return Err("use 1, 2, serial, overlap, reuse or alternate for the blocking service".into()),
     };
     let started = if order.is_some() { 0 } else { workers };
     let expected = if matches!(order, Some(Order::Serial)) {
@@ -487,11 +536,11 @@ pub(super) fn service(config: Config, count: u32, mode: &str) -> Result<()> {
         for _ in 0..2 {
             finish(direct(&mut cpu, Some(&submitter))?.0, &mut cpu)?;
         }
-        batch(&mut driver, count, Some(&submitter), cpu)?;
+        batch(&mut driver, count, [Some(&submitter); 2], cpu)?;
         if let Some(order) = order {
             let mut cpu = prepare();
             transition(&mut cpu, &submitter, order)?;
-            batch(&mut driver, count, Some(&submitter), cpu)?;
+            batch(&mut driver, count, [Some(&submitter); 2], cpu)?;
         }
         Ok(())
     });
@@ -510,11 +559,11 @@ pub(super) fn reference(config: Config, count: u32) -> Result<()> {
         let mut driver = Driver::new(config)?;
         let mut cpu = Cpu::default();
         finish(direct(&mut cpu, None)?.0, &mut cpu)?;
-        batch(&mut driver, count, None, cpu)
+        batch(&mut driver, count, [None; 2], cpu)
     })
 }
 
-fn batch(driver: &mut Driver, count: u32, service: Option<&blocking::Submitter>, mut cpu: Cpu) -> Result<()> {
+fn batch(driver: &mut Driver, count: u32, services: [Option<&blocking::Submitter>; 2], mut cpu: Cpu) -> Result<()> {
     let report = driver.report();
     let wake = driver.wake_handle();
     let mut children = Vec::with_capacity(count as usize);
@@ -525,8 +574,8 @@ fn batch(driver: &mut Driver, count: u32, service: Option<&blocking::Submitter>,
     let mut reaps = Reaps::new(count);
     sample("warm", None, &[])?;
     cpu.begin()?;
-    for _ in 0..count {
-        let (child, elapsed, used) = direct(&mut cpu, service)?;
+    for index in 0..count {
+        let (child, elapsed, used) = direct(&mut cpu, services[index as usize % 2])?;
         if let Some(used) = used {
             command_cpu.push(used);
         }
@@ -565,7 +614,8 @@ fn batch(driver: &mut Driver, count: u32, service: Option<&blocking::Submitter>,
     }
     writeln!(
         io::stdout(),
-        r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"command_cpu_ns":{command_cpu:?},"launch_workers":{launches:?},"cpu_ns":{:?},"reaps":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
+        r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"command_cpu_ns":{command_cpu:?},"launch_workers":{launches:?},"command_cpus":{:?},"cpu_ns":{:?},"reaps":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
+        cpu.command_cpus,
         cpu.totals,
         reaps.samples,
         report.backend(),

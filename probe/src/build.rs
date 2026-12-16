@@ -44,7 +44,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         #[cfg(target_os = "linux")]
         ("service", [count, plan]) => children::service(config, count.parse()?, plan),
         _ => Err(
-            "use probe build costs BACKEND, children|floor BACKEND COUNT or service BACKEND COUNT [1|2|serial|overlap]"
+            "use probe build costs BACKEND, children|floor BACKEND COUNT or service BACKEND COUNT [1|2|serial|overlap|reuse|alternate]"
                 .into(),
         ),
     }

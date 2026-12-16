@@ -505,6 +505,12 @@ const CLOCK_MONOTONIC_RAW: c_int = 4;
 unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
+    // Zig 0.17.1 headers, glibc bits/sched.h and musl sched.h. No arguments or caller obligations.
+    safe fn sched_getcpu() -> c_int;
+}
+
+pub(super) fn current_cpu() -> std::io::Result<u32> {
+    u32::try_from(sched_getcpu()).map_err(|_| std::io::Error::last_os_error())
 }
 
 #[expect(unsafe_code, reason = "the call writes only the `timespec` that it gets")]
