@@ -1,6 +1,7 @@
 """A missing reply or counter must invalidate the observation."""
 
 import ctypes as c
+from itertools import accumulate
 import os
 from pathlib import Path
 import runpy
@@ -11,9 +12,80 @@ import unittest
 
 recorder = runpy.run_path(str(Path(__file__).with_name("record.py")))
 build = runpy.run_path(str(Path(__file__).with_name("build.py")))
+comparison = runpy.run_path(str(Path(__file__).with_name("compare-build.py")))
+
+
+def build_records():
+    for count in (1, 64, 1024):
+        pids = list(range(10, count + 10))
+        children = [dict(pid=pid, start_ticks=pid, child_elapsed_ticks=0) for pid in pids]
+        exits = [3000 + i * 100 for i in range(count)]
+        totals = list(accumulate(end - pid for end, pid in zip(exits, pids)))
+        for traced in (False, True):
+            for i in range(24):
+                candidate = i % 4 in (0, 3)
+                mode = "children" if candidate else "floor"
+                # Six direct spawns cost half as much and six cost twice as much.
+                spawn = 100 if candidate else (50 if i < 12 else 200)
+                memory = 3800 if i < 12 else 4200
+                result = dict(cpu_ns={}, spawn_ns=[1 if traced else spawn] * count,
+                              reaps=list(zip(pids, totals)) if traced else [])
+                if candidate:
+                    result.update(resume_ns=[t + 50 for t in exits], exit_upper_ns=[80] * count,
+                                  other_polls=[0] * count)
+                else:
+                    result.update(backend="Kqueue", event_ns=[25 if traced else 500] * count)
+                parent = dict(timebase=[1, 1], child_elapsed_ticks=0, threads=6 if count == 1024 else 5)
+                data = dict(plan="R812", reference="174cf0e", status=0, errors=[], workload=mode,
+                            command=["probe", "build", mode, "kqueue", str(count)], backend="kqueue",
+                            revision="test", executable="probe", os="Darwin", kernel="test", arch="arm64",
+                            boot_id="test", cpus=4, features="test", rustc="test", supervisor_pid=2,
+                            started=f"2026-01-01T00:00:{i:02d}.{count:04d}{int(traced)}+00:00", result=result,
+                            warm=dict(supervisor=dict(parent, cpu_ns=1), charged_bytes=1, resident_bytes=1,
+                                      monotonic_ns=1),
+                            loaded=dict(supervisor=dict(parent, cpu_ns=50), charged_bytes=count + 1,
+                                        resident_bytes=1 + count * (memory + 1), monotonic_ns=2000,
+                                        pids=pids, children=children),
+                            drained=dict(supervisor=dict(parent, child_elapsed_ticks=totals[-1],
+                                                         cpu_ns=501 if traced and candidate else 101),
+                                         charged_bytes=1, monotonic_ns=exits[-1] + 200))
+                if traced:
+                    data["trace"] = dict(mode="exits")
+                yield data
 
 
 class Evidence(unittest.TestCase):
+    def test_a_missing_or_reordered_pair_cannot_give_a_comparison(self):
+        rows = [dict(started=i, mode="children" if i % 4 in (0, 3) else "floor") for i in range(24)]
+        with self.assertRaisesRegex(ValueError, "twelve"):
+            comparison["paired"](rows[:-2])
+        rows[2]["started"], rows[3]["started"] = 3, 2
+        with self.assertRaisesRegex(ValueError, "alternating"):
+            comparison["paired"](rows)
+
+    def test_the_event_floor_must_use_the_same_host_and_driver(self):
+        rows = build_records()
+        first, second = next(rows), next(rows)
+        with self.assertRaisesRegex(ValueError, "hosts"):
+            comparison["compare"]([first, dict(second, boot_id="another")])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            comparison["compare"]([first, first])
+        second["result"]["backend"] = "Epoll"
+        with self.assertRaisesRegex(ValueError, "driver"):
+            comparison["compare"]([first, second])
+
+    def test_only_kernel_exits_use_traced_records_and_each_pair_has_one_vote(self):
+        report = comparison["compare"](build_records())
+        self.assertFalse(report["equal_threads"])
+        for cell in report["cells"].values():
+            self.assertEqual(cell["cpu"]["outcome"], "pass")
+            self.assertAlmostEqual(cell["exit_to_resume"]["r"], 0.5)
+            self.assertEqual(cell["exit_to_resume"]["outcome"], "loss")
+            self.assertEqual(cell["spawn"]["outcome"], "inconclusive")
+            self.assertAlmostEqual(cell["spawn"]["r"], 1)
+            self.assertAlmostEqual(cell["spawn"]["high"], 1.5840594373)
+            self.assertFalse(cell["memory_pass"])
+
     def test_an_unavailable_counter_cannot_look_like_zero_work(self):
         with self.assertRaises(ValueError):
             recorder["counters"]("19;msec;task-clock;1000;100.00\n", ("task-clock", "instructions:k"))

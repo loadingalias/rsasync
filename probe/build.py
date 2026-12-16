@@ -256,6 +256,11 @@ def exit_latency(data):
 def collect(data, probe, mode, backend, count, trace):
     args = [probe, "build", mode, backend]
     data.update(command=args, backend=backend, reference="174cf0e")
+    # Identical hardware descriptions can come from different instances.
+    if sys.platform == "linux":
+        data["boot_id"] = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    elif sys.platform == "darwin":
+        data["boot_id"] = output("sysctl", "-n", "kern.bootsessionuuid")
     if mode == "costs":
         run = subprocess.run(args, capture_output=True, text=True, timeout=90, check=False)
         data.update(status=run.returncode, stderr=run.stderr, stdout=run.stdout)

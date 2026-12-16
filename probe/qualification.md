@@ -159,6 +159,29 @@ The floor uses the same command on the calling thread. It times a driver wake, w
 It includes the final write and process teardown. A kernel exit timestamp is still necessary for the exit latency ratio.
 Two children can expose an unrelated poll. This short check gives no interval or verdict for the planned counts.
 
+### Compare a complete set of child records
+
+Keep one directory per host and backend. Use the same release binary and OS boot for every pair.
+The recorder stores the boot ID on Linux and macOS. Windows still needs a kernel exit recorder.
+Keep the five runtime costs and all diagnostics outside the directory.
+
+1. For each of 1, 64 and 1,024 children, collect 12 pairs of `children` and `floor` without tracing.
+2. Collect 12 separate pairs per count with `--trace exits` on both sides.
+3. Alternate the order within each series. Keep all 144 JSON files, including any failure.
+4. Stop collection on invalid data. Keep the cause and give no verdict for an incomplete series.
+5. After collection, run the following command with the record directory as its argument.
+
+```sh
+python3 -I probe/compare-build.py target/child-records
+```
+
+The command reads the records in each series by start time. It starts no processes under test.
+Each process contributes its arithmetic mean per child. The [common method](#common-method) gives the interval on the 12 paired ratios.
+The report gives the mean times on both sides in nanoseconds. Each ratio uses the floor divided by the candidate within each pair.
+Use the untraced pairs for spawn, supervisor CPU, thread counts and the 4 KiB memory check.
+Use the exit pairs for kernel exit to resume against one driver event cycle. Exclude the final write from this interval.
+Check the thread and memory results separately. A passing ratio alone cannot qualify a backend.
+
 ### Locate supervisor CPU on Linux
 
 Use one idle Linux ARM64 host with epoll and the release build above.
