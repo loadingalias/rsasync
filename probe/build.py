@@ -23,18 +23,19 @@ output = common["output"]
 
 def mac(pid, parent):
     lib = c.CDLL(None)
-    # sys/resource.h, rusage_info_v0. The UUID occupies two words before the Mach tick counts.
-    usage = (c.c_uint64 * 12)()
-    require(lib.proc_pid_rusage(pid, 0, usage) == 0, f"cannot read usage for {pid}")
-    sample = dict(footprint_bytes=usage[9])
+    # sys/resource.h, rusage_info_v1. The UUID occupies two words before the Mach tick counts.
+    usage = (c.c_uint64 * 18)()
+    require(lib.proc_pid_rusage(pid, 1, usage) == 0, f"cannot read usage for {pid}")
+    require(usage[10] and not usage[11], f"expected live process {pid}")
+    sample = dict(pid=pid, footprint_bytes=usage[9], start_ticks=usage[10], child_elapsed_ticks=usage[17])
     if parent:
         # sys/proc_info.h, PROC_PIDTASKINFO. Six 64-bit fields precede the twelve integers.
         task = (c.c_uint64 * 12)()
         require(lib.proc_pidinfo(pid, 4, c.c_uint64(0), task, c.sizeof(task)) == c.sizeof(task),
                 "cannot read the thread count")
         scale = (c.c_uint32 * 2)()
-        require(lib.mach_timebase_info(scale) == 0, "no Mach timebase")
-        sample.update(threads=(c.c_int32 * 24).from_buffer(task)[21],
+        require(lib.mach_timebase_info(scale) == 0 and all(scale), "no Mach timebase")
+        sample.update(threads=(c.c_int32 * 24).from_buffer(task)[21], timebase=list(scale),
                       cpu_ns=(usage[2] + usage[3]) * scale[0] // scale[1])
     return sample
 
@@ -208,6 +209,39 @@ def kernel_exits(data):
         trace["by_thread"] = counts
     trace["fork_ns"] = list(forks.values())
     trace["exit_ns"] = list(exits.values())
+    exit_latency(data)
+
+
+def mac_exits(data):
+    """Only one leaf child can exit between consecutive reads of the supervisor's cumulative counter."""
+    warm, loaded, drained = (data[phase] for phase in ("warm", "loaded", "drained"))
+    first, parent, last = (row["supervisor"] for row in (warm, loaded, drained))
+    require(first["timebase"] == parent["timebase"] == last["timebase"], "inconsistent Mach timebase")
+    numer, denom = parent["timebase"]
+    previous = parent["child_elapsed_ticks"]
+    require(previous == first["child_elapsed_ticks"], "unexpected child exit during launch")
+    samples = data["result"]["reaps"]
+    exits = []
+    preceding = loaded["monotonic_ns"]
+    for pid, child, (reaped, total) in zip(loaded["pids"], loaded["children"], samples, strict=True):
+        require(pid == child["pid"] == reaped and not child["child_elapsed_ticks"], "unexpected child identity or work")
+        start = child["start_ticks"]
+        require(warm["monotonic_ns"] <= start * numer // denom <= loaded["monotonic_ns"], "mistimed child start")
+        require(total > previous, "missing child lifetime")
+        # Reconstruct the absolute tick before conversion. Rounding each part can lose a nanosecond.
+        exit_ns = (start + total - previous) * numer // denom
+        require(preceding < exit_ns < drained["monotonic_ns"], "unordered or mistimed child exit")
+        exits.append(exit_ns)
+        preceding = exit_ns
+        previous = total
+    require(previous == last["child_elapsed_ticks"], "unaccounted child lifetime")
+    data["trace"] = dict(mode="exits", clock="CLOCK_UPTIME_RAW", source="ri_proc_exit_abstime", exit_ns=exits)
+    exit_latency(data)
+
+
+def exit_latency(data):
+    trace = data["trace"]
+    loaded, drained = (data[phase]["monotonic_ns"] for phase in ("loaded", "drained"))
     result = data["result"]
     if "resume_ns" in result:
         previous = loaded
@@ -231,7 +265,11 @@ def collect(data, probe, mode, backend, count, trace):
     args.append(str(count))
     env = os.environ.copy()
     env.pop("PROBE_BUILD_CPU", None)
-    perf = trace in ("profile", "exits")
+    env.pop("PROBE_BUILD_EXITS", None)
+    perf = sys.platform == "linux" and trace in ("profile", "exits")
+    mac_trace = sys.platform == "darwin" and trace == "exits"
+    if mac_trace:
+        env["PROBE_BUILD_EXITS"] = "1"
     if trace in ("profile", "cpu"):
         env["PROBE_BUILD_CPU"] = trace
     if trace == "cpu":
@@ -258,6 +296,8 @@ def collect(data, probe, mode, backend, count, trace):
                 row.update(snapshot(proc.pid, pids))
                 if sys.platform == "linux":
                     row["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+                elif mac_trace:
+                    row["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
                 if perf and phase == "drained":
                     monitors.close()
                 proc.stdin.write(b"+")
@@ -283,6 +323,10 @@ def collect(data, probe, mode, backend, count, trace):
             command_cpu(data, mode, count)
     else:
         require(not stages, "unexpected CPU profile")
+    if mac_trace:
+        mac_exits(data)
+    else:
+        require(not data["result"]["reaps"], "unexpected child lifetime samples")
     if perf:
         kernel_exits(data)
 
@@ -293,14 +337,16 @@ if __name__ == "__main__":
     parser.add_argument("backend", choices=["kqueue", "iocp", "uring", "epoll"])
     parser.add_argument("mode", choices=["costs", "children", "floor", "service"])
     parser.add_argument("count", nargs="?", type=int)
-    parser.add_argument("--trace", choices=["exits", "profile", "cpu"], help="Linux perf events or CPU clocks alone")
+    parser.add_argument("--trace", choices=["exits", "profile", "cpu"],
+                        help="kernel exits on Linux or macOS, or Linux CPU diagnostics")
     args = parser.parse_args()
     if (args.mode == "costs") != (args.count is None) or args.count is not None and not 1 <= args.count <= 1024:
         parser.error("children, floor and service need a count in 1..=1024. Omit it for costs")
     if args.mode == "service" and args.trace != "cpu":
         parser.error("service is a diagnostic. Use --trace cpu")
-    if args.trace and (args.mode == "costs" or sys.platform != "linux"):
-        parser.error("tracing requires children, floor or service on Linux")
+    mac_exits_only = sys.platform == "darwin" and args.trace == "exits"
+    if args.trace and (args.mode == "costs" or sys.platform != "linux" and not mac_exits_only):
+        parser.error("use a child trace on Linux or --trace exits on macOS")
     os.environ["LC_ALL"] = "C"
     revision = output("git", "rev-parse", "HEAD")
     require(not output("git", "status", "--porcelain"), "record a clean revision")

@@ -62,6 +62,47 @@ impl Cpu {
     }
 }
 
+/// Only the requested macOS observation reads a counter after each wait and both drains.
+struct Reaps {
+    read: Option<fn() -> io::Result<u64>>,
+    samples: Vec<[u64; 2]>,
+}
+
+impl Reaps {
+    fn new(count: u32) -> Self {
+        #[cfg(target_os = "macos")]
+        let read = std::env::var_os("PROBE_BUILD_EXITS").map(|_| child_elapsed_ticks as fn() -> _);
+        #[cfg(not(target_os = "macos"))]
+        let read = None;
+        Self {
+            read,
+            samples: Vec::with_capacity(if read.is_some() { count as usize } else { 0 }),
+        }
+    }
+
+    fn record(&mut self, pid: u32) -> io::Result<()> {
+        if let Some(read) = self.read {
+            self.samples.push([u64::from(pid), read()?]);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "libproc writes one rusage_info_v1 into the supplied 18 words")]
+fn child_elapsed_ticks() -> io::Result<u64> {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut *mut core::ffi::c_void) -> i32;
+    }
+    let pid = i32::try_from(process::id()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let mut usage = [0_u64; 18];
+    // SAFETY: sys/resource.h gives this size and alignment for RUSAGE_INFO_V1. The last word counts child ticks.
+    if unsafe { proc_pid_rusage(pid, 1, usage.as_mut_ptr().cast()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(usage[17])
+}
+
 fn plan(config: Config, count: u32) -> Result<Config> {
     if !(1..=LIMIT).contains(&count) {
         return Err("the child count must be in 1..=1024".into());
@@ -229,6 +270,7 @@ async fn supervise(count: u32, clock: NativeClock, budget: &Budget) -> Result<()
     let mut resume = Vec::with_capacity(count as usize);
     let mut exit = Vec::with_capacity(count as usize);
     let mut others = Vec::with_capacity(count as usize);
+    let mut reaps = Reaps::new(count);
     // Pay for the lazy driver and a full spawn, wait and drain before the warm sample.
     let warm = Rc::new(Polls::default());
     let mut cpu = Cpu::default();
@@ -251,6 +293,7 @@ async fn supervise(count: u32, clock: NativeClock, budget: &Budget) -> Result<()
     sample("loaded", Some(budget), &pids)?;
     cpu.end("observer")?;
     for child in children {
+        let pid = child.pid;
         let before = polls.unrelated.get();
         let (resumed, upper) = release(child, &polls, clock, &mut cpu).await?;
         resume.push(resumed);
@@ -258,12 +301,14 @@ async fn supervise(count: u32, clock: NativeClock, budget: &Budget) -> Result<()
         yield_once().await;
         others.push(polls.unrelated.get() - before);
         cpu.end("finish")?;
+        reaps.record(pid)?;
     }
     sample("drained", Some(budget), &[])?;
     writeln!(
         io::stdout(),
-        r#"{{"spawn_ns":{spawn:?},"resume_ns":{resume:?},"exit_upper_ns":{exit:?},"other_polls":{others:?},"cpu_ns":{:?}}}"#,
-        cpu.totals
+        r#"{{"spawn_ns":{spawn:?},"resume_ns":{resume:?},"exit_upper_ns":{exit:?},"other_polls":{others:?},"cpu_ns":{:?},"reaps":{:?}}}"#,
+        cpu.totals,
+        reaps.samples
     )?;
     if polls.unrelated.get() != 0 {
         return Err("one exit polled an unrelated child wait".into());
@@ -375,6 +420,7 @@ pub(super) fn reference(config: Config, count: u32, service: Option<blocking::Su
         let mut event = Vec::with_capacity(count as usize);
         let mut cpu = Cpu::default();
         let mut command_cpu = Vec::with_capacity(count as usize);
+        let mut reaps = Reaps::new(count);
         finish(direct(&mut cpu, service.as_ref())?.0, &mut cpu)?;
         sample("warm", None, &[])?;
         cpu.begin()?;
@@ -391,6 +437,8 @@ pub(super) fn reference(config: Config, count: u32, service: Option<blocking::Su
         sample("loaded", None, &pids)?;
         cpu.end("observer")?;
         for child in children {
+            // Child::id can make a system call on Windows. Only the macOS trace needs it again.
+            let pid = reaps.read.map(|_| child.0.id());
             finish(child, &mut cpu)?;
             cpu.end("finish")?;
             let started = Instant::now();
@@ -399,12 +447,16 @@ pub(super) fn reference(config: Config, count: u32, service: Option<blocking::Su
             driver.turn()?;
             event.push(nanos(started.elapsed()));
             cpu.end("event")?;
+            if let Some(pid) = pid {
+                reaps.record(pid)?;
+            }
         }
         sample("drained", None, &[])?;
         writeln!(
             io::stdout(),
-            r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"command_cpu_ns":{command_cpu:?},"cpu_ns":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
+            r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"command_cpu_ns":{command_cpu:?},"cpu_ns":{:?},"reaps":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
             cpu.totals,
+            reaps.samples,
             report.backend(),
             report.route(Call::WaitChild)
         )?;

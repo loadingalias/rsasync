@@ -229,6 +229,24 @@ The kernel emits `sched_process_exit` before it notifies the parent.
 [Linux 7.0](https://github.com/torvalds/linux/blob/v7.0/kernel/exit.c#L894-L933) emits it before `exit_mm`.
 The interval can include kernel cleanup. Keep kernel versions separate. Do not report the event as the first instant a wait can succeed.
 
+### Recover the macOS exit timestamp
+
+Use `--trace exits` with `kqueue children` and `kqueue floor` in separate observations.
+Keep the CPU and memory measurements from the runs without this option.
+The supervisor reads its cumulative child time once after each wait and both drains.
+This read follows the root resume or the direct event cycle. It precedes the release of the next child.
+
+[XNU saves the exit tick](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_exit.c#L1892-L1909) in `ri_proc_exit_abstime` during exit.
+It [adds the child's lifetime and its descendants' lifetimes](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_resource.c#L1773-L1787) to the parent's `ri_child_elapsed_abstime`.
+Each probe child has no descendants. Only one child can exit between samples.
+Add the increase in the counter to that child's start tick. Convert the sum once to nanoseconds with the Mach timebase.
+The probe uses [the same clock](https://github.com/apple-oss-distributions/Libc/blob/main/gen/clock_gettime.c#L98-L126) through `CLOCK_UPTIME_RAW`.
+
+Match each process ID and start time to the loaded sample. Require the final counter to match the drained sample.
+Reject an exit outside the interval from the final child timestamp to root resume.
+Report `exit_to_resume_ns` separately. It includes the kernel work after the exit tick, before status becomes available.
+Run `python3 -I probe/test_record.py` on the target to check the timestamp against an exited child before reap.
+
 ## Recorder check
 
 Use one quiet Linux ARM64 VM with four CPUs, perf, iproute2 and the pinned Rust tools.

@@ -1,9 +1,12 @@
 """A missing reply or counter must invalidate the observation."""
 
+import ctypes as c
+import os
 from pathlib import Path
 import runpy
 import socket
 import sys
+import time
 import unittest
 
 recorder = runpy.run_path(str(Path(__file__).with_name("record.py")))
@@ -67,6 +70,50 @@ class Evidence(unittest.TestCase):
         data["result"]["cpu_ns"] = dict(spawn=79)
         with self.assertRaisesRegex(ValueError, "exceeds"):
             build["command_cpu"](data, "floor", 2)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS resource accounting")
+    def test_mac_exit_matches_the_kernel_timestamp_saved_before_reap(self):
+        def sample(*pids):
+            return dict(build["snapshot"](os.getpid(), pids), pids=pids,
+                        monotonic_ns=time.clock_gettime_ns(time.CLOCK_UPTIME_RAW))
+
+        warm = sample()
+        with recorder["process"]("/bin/cat", stdin=-1) as child:
+            loaded = sample(child.pid)
+            child.stdin.close()
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            # Read the exit tick directly from the child's rusage_info_v0 while its status is available.
+            usage = (c.c_uint64 * 12)()
+            self.assertEqual(c.CDLL(None).proc_pid_rusage(child.pid, 0, usage), 0)
+            self.assertEqual(child.wait(timeout=5), 0)
+        drained = sample()
+        reaped = drained["supervisor"]["child_elapsed_ticks"]
+        data = dict(warm=warm, loaded=loaded, drained=drained, result=dict(reaps=[[child.pid, reaped]]))
+        build["mac_exits"](data)
+        numer, denom = loaded["supervisor"]["timebase"]
+        self.assertEqual(data["trace"]["exit_ns"], [usage[11] * numer // denom])
+
+    def test_mac_exit_uses_only_the_reaped_child_and_converts_the_absolute_tick_once(self):
+        def observation(samples):
+            parent = dict(timebase=[125, 3], child_elapsed_ticks=50)
+            children = [dict(pid=85, start_ticks=26, child_elapsed_ticks=0),
+                        dict(pid=86, start_ticks=29, child_elapsed_ticks=0)]
+            return dict(warm=dict(monotonic_ns=1000, supervisor=parent),
+                        loaded=dict(monotonic_ns=1300, supervisor=parent, children=children, pids=[85, 86]),
+                        drained=dict(monotonic_ns=2400, supervisor=dict(parent, child_elapsed_ticks=85)),
+                        result=dict(reaps=samples, resume_ns=[1700, 2300], exit_upper_ns=[100, 250]))
+
+        # The kernel exit ticks are 39 and 51. The parent already collected 50 ticks before the batch.
+        data = observation([[85, 63], [86, 85]])
+        build["mac_exits"](data)
+        self.assertEqual(data["trace"]["exit_ns"], [1625, 2125])
+        self.assertEqual(data["trace"]["exit_to_resume_ns"], [75, 175])
+        for samples in ([[85, 63]], [[86, 63], [85, 85]], [[85, 50], [86, 85]],
+                        [[85, 63], [86, 87]], [[85, 62], [86, 85]]):
+            data = observation(samples)
+            with self.subTest(samples=samples), self.assertRaises(ValueError):
+                build["mac_exits"](data)
+            self.assertNotIn("exit_to_resume_ns", data.get("trace", {}))
 
     def test_exit_latency_requires_one_kernel_event_for_the_right_child_inside_its_window(self):
         samples = """42/43 1.000000001: raw_syscalls:sys_enter: NR 53 (0, 0)
