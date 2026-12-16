@@ -246,9 +246,9 @@ fn check(arguments: &[String]) -> Result<(), String> {
     let mut elapsed_outcomes = [[0_u64; 4]; 3];
     let start = Instant::now();
     while start.elapsed() < limit {
-        let before = raw();
+        let before = clock_ns(CLOCK_MONOTONIC_RAW).map_err(|error| error.to_string())?;
         let (reading, mark) = clock.read();
-        let after = raw();
+        let after = clock_ns(CLOCK_MONOTONIC_RAW).map_err(|error| error.to_string())?;
         // A read above the limit of the device fails, for example with `EBUSY`: skip that tick.
         let Some(truth) = truth(&device, before, after) else {
             refused += 1;
@@ -483,14 +483,21 @@ struct Extended {
     times: [[ClockTime; 3]; 25],
 }
 
-/// `struct timespec`.
+/// `struct timespec` on 64-bit Linux (glibc 2.39, `bits/types/struct_timespec.h`).
 #[repr(C)]
 struct Timespec {
     sec: c_long,
     nsec: c_long,
 }
 
+const _: () = {
+    assert!(size_of::<Timespec>() == 16);
+    assert!(core::mem::offset_of!(Timespec, nsec) == 8);
+};
+
+// Linux 6.1 and 7.0, include/uapi/linux/time.h.
 const CLOCK_MONOTONIC: c_int = 1;
+const CLOCK_PROCESS_CPUTIME_ID: c_int = 2;
 const CLOCK_MONOTONIC_RAW: c_int = 4;
 
 #[expect(unsafe_code, reason = "the C library gives these functions")]
@@ -499,13 +506,23 @@ unsafe extern "C" {
     fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
 }
 
-/// The raw clock, in nanoseconds.
 #[expect(unsafe_code, reason = "the call writes only the `timespec` that it gets")]
-fn raw() -> u64 {
+fn clock_ns(clock: c_int) -> std::io::Result<u64> {
     let mut time = Timespec { sec: 0, nsec: 0 };
     // SAFETY: `time` is a valid `timespec` for the call to write.
-    unsafe { clock_gettime(CLOCK_MONOTONIC_RAW, &raw mut time) };
-    u64::try_from(time.sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(time.nsec).unwrap_or(0)
+    if unsafe { clock_gettime(clock, &raw mut time) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    u64::try_from(time.sec)
+        .ok()
+        .and_then(|s| s.checked_mul(1_000_000_000))
+        .and_then(|ns| ns.checked_add(u64::try_from(time.nsec).ok()?))
+        .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+}
+
+/// The CPU time of the supervisor, including service threads and excluding its children.
+pub(super) fn process_cpu_ns() -> std::io::Result<u64> {
+    clock_ns(CLOCK_PROCESS_CPUTIME_ID)
 }
 
 fn nanos(time: ClockTime) -> u64 {

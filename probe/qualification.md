@@ -159,6 +159,55 @@ The floor uses the same command on the calling thread. It times a driver wake, w
 It includes the final write and process teardown. A kernel exit timestamp is still necessary for the exit latency ratio.
 Two children can expose an unrelated poll. This short check gives no interval or verdict for the planned counts.
 
+### Locate supervisor CPU on Linux
+
+Use one idle Linux ARM64 host with epoll and the release build above.
+Check that `sudo -n perf` can read the scheduler and system call tracepoints.
+Record each path once without tracing. Reverse the order for the profiles.
+
+```sh
+python3 -I probe/build.py target/children.json epoll children 16
+python3 -I probe/build.py target/floor.json epoll floor 16
+python3 -I probe/build.py target/floor-profile.json epoll floor 16 --trace profile
+python3 -I probe/build.py target/children-profile.json epoll children 16 --trace profile
+```
+
+Use the untraced process CPU totals for the cost of launch and collection.
+Launch ends with all children waiting for input. Collection ends after the last wait and both drains.
+Each interval includes one acknowledgement and the next report from the supervisor.
+The process clock excludes the observer and child processes.
+Keep each thread's change in `schedstat` and the difference from the process total. The reads are separate.
+
+Use the profiles to identify the operations in each interval. Tracing and clock reads add work.
+Do not use these times in the comparison. Each stage includes all supervisor threads that ran during it.
+For example, a blocking worker can start the command during submission. The readers can run during the wait.
+
+| Stage | rsasync | Direct |
+| --- | --- | --- |
+| `prepare` | Prepare the command | Same |
+| `submit`, `spawn` | Submit the job, then await the registered child | Spawn on the root |
+| `markers`, `settle` | Read both markers, start three tasks per child, then yield once per batch | Read both markers |
+| `observer` | Send the loaded report and read the reply | Same |
+| `input` | Close stdin | Same |
+| `wait`, `finish` | Join the wait, then join both readers, verify and yield | Drain both outputs, wait and verify |
+| `event` | — | Wake, wait and turn the driver |
+
+Keep the CPU outside these stages separately. Count supervisor system calls, wakes and switches by thread and interval.
+Keep the raw events to distinguish a wake of a service thread from a wake of a child.
+
+### Locate the Linux exit event
+
+Use `--trace exits` for fork and exit events alone. The profile includes both events.
+The recorder starts [perf](https://man7.org/linux/man-pages/man1/perf-record.1.html) after warmup and waits for its acknowledgement.
+Use `CLOCK_MONOTONIC` for both perf and the probe. Match each fork and exit to one child in release order.
+Reject a missing or duplicate event, a lost record or an exit outside the final write and root resume.
+Report `exit_to_resume_ns` separately from `exit_upper_ns`.
+
+The kernel emits `sched_process_exit` before it notifies the parent.
+[Linux 6.1](https://github.com/torvalds/linux/blob/v6.1/kernel/exit.c#L758-L790) emits it after `exit_mm`.
+[Linux 7.0](https://github.com/torvalds/linux/blob/v7.0/kernel/exit.c#L894-L933) emits it before `exit_mm`.
+The interval can include kernel cleanup. Keep kernel versions separate. Do not report the event as the first instant a wait can succeed.
+
 ## Recorder check
 
 Use one quiet Linux ARM64 VM with four CPUs, perf, iproute2 and the pinned Rust tools.

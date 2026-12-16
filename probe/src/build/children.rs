@@ -7,6 +7,7 @@ use core::num::NonZeroU64;
 use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::process::{self, Command, Stdio};
 use std::rc::Rc;
@@ -26,6 +27,36 @@ use super::{Result, builder, nanos, root, yield_once};
 
 const LIMIT: u32 = 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Only the diagnostic run reads CPU clocks. Each interval includes all supervisor threads.
+#[derive(Default)]
+struct Cpu {
+    clock: Option<fn() -> io::Result<u64>>,
+    last: u64,
+    totals: BTreeMap<&'static str, u64>,
+}
+
+impl Cpu {
+    fn begin(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("PROBE_BUILD_CPU").is_some() {
+            self.clock = Some(crate::time::process_cpu_ns);
+        }
+        if let Some(read) = self.clock {
+            self.last = read()?;
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, stage: &'static str) -> Result<()> {
+        if let Some(read) = self.clock {
+            let now = read()?;
+            *self.totals.entry(stage).or_default() += now.checked_sub(self.last).ok_or("CPU clock went backwards")?;
+            self.last = now;
+        }
+        Ok(())
+    }
+}
 
 fn plan(config: Config, count: u32) -> Result<Config> {
     if !(1..=LIMIT).contains(&count) {
@@ -116,11 +147,15 @@ async fn ready(mut pipe: PipeReader, marker: u8, polls: Rc<Polls>) -> Result<Joi
     })?)
 }
 
-async fn start(polls: &Rc<Polls>) -> Result<(Waiting, u64)> {
+async fn start(polls: &Rc<Polls>, cpu: &mut Cpu) -> Result<(Waiting, u64)> {
     let command = command()?;
+    cpu.end("prepare")?;
     let started = Instant::now();
-    let mut child = Child::spawn(command, ChildOptions::new().end(End::Kill))?.await??;
+    let spawn = Child::spawn(command, ChildOptions::new().end(End::Kill))?;
+    cpu.end("submit")?;
+    let mut child = spawn.await??;
     let elapsed = nanos(started.elapsed());
+    cpu.end("spawn")?;
     let pid = child.id();
     let input = child.stdin.take().ok_or("missing stdin")?;
     let stdout = ready(child.stdout.take().ok_or("missing stdout")?, b'o', polls.clone()).await?;
@@ -163,20 +198,23 @@ async fn joined<T>(handle: JoinHandle<Result<T>>) -> Result<T> {
     }
 }
 
-async fn release(child: Waiting, polls: &Polls, clock: NativeClock) -> Result<u64> {
+async fn release(child: Waiting, polls: &Polls, clock: NativeClock, cpu: &mut Cpu) -> Result<(u64, u64)> {
     polls.releasing.set(Some(child.pid));
     child.input.close()?.await?;
+    cpu.end("input")?;
     joined(child.wait).await?;
     let resumed = clock.now().as_nanos();
+    cpu.end("wait")?;
     let out = joined(child.stdout).await?;
     let err = joined(child.stderr).await?;
     if err.bytes() != b"!" {
         return Err("incorrect child stderr".into());
     }
     let marker = u64::from_le_bytes(out.bytes().try_into()?);
-    resumed
+    let upper = resumed
         .checked_sub(marker)
-        .ok_or_else(|| "the child timestamp follows the root resume".into())
+        .ok_or("the child timestamp follows the root resume")?;
+    Ok((resumed, upper))
 }
 
 async fn supervise(count: u32, clock: NativeClock, budget: &Budget) -> Result<()> {
@@ -184,33 +222,44 @@ async fn supervise(count: u32, clock: NativeClock, budget: &Budget) -> Result<()
     let mut children = Vec::with_capacity(count as usize);
     let mut pids = Vec::with_capacity(count as usize);
     let mut spawn = Vec::with_capacity(count as usize);
+    let mut resume = Vec::with_capacity(count as usize);
     let mut exit = Vec::with_capacity(count as usize);
     let mut others = Vec::with_capacity(count as usize);
     // Pay for the lazy driver and a full spawn, wait and drain before the warm sample.
     let warm = Rc::new(Polls::default());
-    release(start(&warm).await?.0, &warm, clock).await?;
+    let mut cpu = Cpu::default();
+    let (child, _) = start(&warm, &mut cpu).await?;
+    release(child, &warm, clock, &mut cpu).await?;
     sample("warm", Some(budget), &[])?;
+    cpu.begin()?;
     for _ in 0..count {
-        let (child, elapsed) = start(&polls).await?;
+        let (child, elapsed) = start(&polls, &mut cpu).await?;
         pids.push(child.pid);
         children.push(child);
         spawn.push(elapsed);
+        cpu.end("markers")?;
     }
     yield_once().await;
     if polls.armed.get() != 3 * count || polls.unrelated.get() != 0 {
         return Err("the initial wait and pipe polls did not settle".into());
     }
+    cpu.end("settle")?;
     sample("loaded", Some(budget), &pids)?;
+    cpu.end("observer")?;
     for child in children {
         let before = polls.unrelated.get();
-        exit.push(release(child, &polls, clock).await?);
+        let (resumed, upper) = release(child, &polls, clock, &mut cpu).await?;
+        resume.push(resumed);
+        exit.push(upper);
         yield_once().await;
         others.push(polls.unrelated.get() - before);
+        cpu.end("finish")?;
     }
     sample("drained", Some(budget), &[])?;
     writeln!(
         io::stdout(),
-        r#"{{"spawn_ns":{spawn:?},"exit_upper_ns":{exit:?},"other_polls":{others:?}}}"#
+        r#"{{"spawn_ns":{spawn:?},"resume_ns":{resume:?},"exit_upper_ns":{exit:?},"other_polls":{others:?},"cpu_ns":{:?}}}"#,
+        cpu.totals
     )?;
     if polls.unrelated.get() != 0 {
         return Err("one exit polled an unrelated child wait".into());
@@ -228,11 +277,13 @@ impl Drop for Direct {
     }
 }
 
-fn direct() -> Result<(Direct, u64)> {
+fn direct(cpu: &mut Cpu) -> Result<(Direct, u64)> {
     let mut command = command()?;
+    cpu.end("prepare")?;
     let started = Instant::now();
     let mut child = Direct(command.spawn()?);
     let elapsed = nanos(started.elapsed());
+    cpu.end("spawn")?;
     let mut markers = [0; 2];
     child
         .0
@@ -252,8 +303,9 @@ fn direct() -> Result<(Direct, u64)> {
     Ok((child, elapsed))
 }
 
-fn finish(mut child: Direct) -> Result<()> {
+fn finish(mut child: Direct, cpu: &mut Cpu) -> Result<()> {
     drop(child.0.stdin.take().ok_or("missing stdin")?);
+    cpu.end("input")?;
     let mut out = Vec::new();
     let mut err = Vec::new();
     child
@@ -287,27 +339,34 @@ pub(super) fn floor(config: Config, count: u32) -> Result<()> {
         let mut pids = Vec::with_capacity(count as usize);
         let mut spawn = Vec::with_capacity(count as usize);
         let mut event = Vec::with_capacity(count as usize);
-        finish(direct()?.0)?;
+        let mut cpu = Cpu::default();
+        finish(direct(&mut cpu)?.0, &mut cpu)?;
         sample("warm", None, &[])?;
+        cpu.begin()?;
         for _ in 0..count {
-            let (child, elapsed) = direct()?;
+            let (child, elapsed) = direct(&mut cpu)?;
             pids.push(child.0.id());
             children.push(child);
             spawn.push(elapsed);
+            cpu.end("markers")?;
         }
         sample("loaded", None, &pids)?;
+        cpu.end("observer")?;
         for child in children {
-            finish(child)?;
+            finish(child, &mut cpu)?;
+            cpu.end("finish")?;
             let started = Instant::now();
             wake.wake();
             driver.wait()?;
             driver.turn()?;
             event.push(nanos(started.elapsed()));
+            cpu.end("event")?;
         }
         sample("drained", None, &[])?;
         writeln!(
             io::stdout(),
-            r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
+            r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"cpu_ns":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
+            cpu.totals,
             report.backend(),
             report.route(Call::WaitChild)
         )?;
