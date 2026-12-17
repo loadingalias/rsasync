@@ -192,7 +192,7 @@ pub(crate) use plain::{Single, opened_file as plain_opened_file};
 #[cfg(movable_io)]
 pub(crate) use plain::{connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made};
 #[cfg(movable_io)]
-pub(crate) use process::{Exit, MovableChild, Signals, spawned_movable};
+pub(crate) use process::{MovableChild, MovableExit, spawned_movable};
 #[cfg(movable_io)]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
 #[cfg(movable_io)]

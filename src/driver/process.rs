@@ -266,7 +266,6 @@ impl core::error::Error for SignalChildError {
 struct ChildId {
     driver: DriverId,
     index: u32,
-    generation: u32,
 }
 
 /// A child process that a driver owns, from [`Driver::spawn`], [`Driver::adopt_child`], or, on
@@ -346,21 +345,25 @@ pub struct Child {
     exit: Exit,
 }
 
-/// The exit of a child, which its home observes, and its status after the exit operation gave it.
+/// The consumer holds the exit operation until it takes the status. Later waits use that status.
 #[derive(Debug)]
-pub(crate) struct Exit {
-    /// The exit operation of the child. Its drop asks for a cancel with [`End::Kill`], which kills
-    /// the child.
-    operation: Completion,
-    /// What the exit operation gave: the status or the `errno` of its error, or [`Ended`]. The
-    /// operation gives it once, so each later wait takes it from here.
-    status: Option<Result<Result<ExitStatus, i32>, Ended>>,
+enum Exit {
+    Waiting(Completion),
+    Taken(Result<Result<ExitStatus, i32>, Ended>),
 }
 
 impl Exit {
-    /// Gives a future of the exit status, as [`Child::wait`] does.
-    pub(crate) const fn wait(&mut self) -> Wait<'_> {
-        Wait(self)
+    fn signal(&self, unreaped: &Mutex<Unreaped>, signal: c_int, tree: bool) -> Result<(), SignalChildError> {
+        // A pending result still owns its operation slot, even if the home reused the child slot.
+        // Taking the result needs exclusive access to this handle and ends the right to signal.
+        let Self::Waiting(operation) = self else {
+            return Err(SignalChildError::Reaped);
+        };
+        let unreaped = lock(unreaped);
+        if unreaped.exit_index != operation.id().op.index() {
+            return Err(SignalChildError::Reaped);
+        }
+        send(&unreaped, signal, tree)
     }
 }
 
@@ -377,7 +380,7 @@ impl Child {
     /// driver still reaps the child, and the next wait gives the status. A wait after the status
     /// gives it again at once.
     pub const fn wait(&mut self) -> Wait<'_> {
-        self.exit.wait()
+        Wait(&mut self.exit)
     }
 }
 
@@ -392,22 +395,20 @@ impl Future for Wait<'_> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let exit = &mut *self.0;
-        let status = match exit.status {
-            Some(status) => status,
-            None => {
-                let Poll::Ready(taken) =
-                    exit.operation
-                        .poll_with(cx, |result, held, _| match (result, &held.payload) {
-                            (0, Payload::Exit(info)) => Ok(Ok(status(info))),
-                            // Only teardown cancels an exit operation, and the driver then ends first.
-                            (result, _) if result == -ECANCELED => Err(Ended),
-                            (result, _) => Ok(Err(result.min(-1).saturating_neg())),
-                        })
-                else {
+        let status = match exit {
+            Exit::Taken(status) => *status,
+            Exit::Waiting(operation) => {
+                let Poll::Ready(taken) = operation.poll_with(cx, |result, held, _| match (result, &held.payload) {
+                    (0, Payload::Exit(info)) => Ok(Ok(status(info))),
+                    // Only teardown cancels an exit operation, and the driver then ends first.
+                    (result, _) if result == -ECANCELED => Err(Ended),
+                    (result, _) => Ok(Err(result.min(-1).saturating_neg())),
+                }) else {
                     return Poll::Pending;
                 };
                 let status = taken.unwrap_or(Err(Ended));
-                *exit.status.insert(status)
+                *exit = Exit::Taken(status);
+                status
             }
         };
         Poll::Ready(status.map(|status| status.map_err(io::Error::from_raw_os_error)))
@@ -614,8 +615,8 @@ struct Slot {
 /// signal never reaches a reused process ID or group.
 #[derive(Debug, Default)]
 pub(crate) struct Unreaped {
-    /// The generation of the slot. A handle of an earlier child of the slot has another one.
-    generation: u32,
+    /// The exit operation that owns the process in this slot.
+    exit_index: u32,
     /// The handle of the child, from the end of the spawn job to the reap.
     process: Option<Process>,
     pid: c_int,
@@ -630,15 +631,9 @@ fn lock(unreaped: &Mutex<Unreaped>) -> MutexGuard<'_, Unreaped> {
     unreaped.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Sends `signal` to the child of `generation` whose handle `unreaped` holds, or to its process
-/// group when `tree` holds.
-fn send(unreaped: &Mutex<Unreaped>, generation: u32, signal: c_int, tree: bool) -> Result<(), SignalChildError> {
-    let unreaped = lock(unreaped);
-    let process = unreaped
-        .process
-        .as_ref()
-        .filter(|_| unreaped.generation == generation)
-        .ok_or(SignalChildError::Reaped)?;
+/// Sends the signal under the same lock that protects the identity check and the reap.
+fn send(unreaped: &Unreaped, signal: c_int, tree: bool) -> Result<(), SignalChildError> {
+    let process = unreaped.process.as_ref().ok_or(SignalChildError::Reaped)?;
     if tree && !unreaped.tree {
         return Err(SignalChildError::NoTree);
     }
@@ -765,14 +760,6 @@ impl Children {
         self.unreaped.get(index as usize)
     }
 
-    /// Ends the slot `index`: it closes the handle, and the identity is stale from now on.
-    fn release(&mut self, index: u32) {
-        if let Some(unreaped) = self.unreaped(index) {
-            unregister(&mut lock(unreaped));
-        }
-        self.return_slot(index);
-    }
-
     /// Claims the free slot `index` for a child of `owner` with `options`, whose exit operation is
     /// `exit`.
     fn claim(&mut self, index: u32, exit: OpId, options: ChildOptions, owner: Owner) {
@@ -807,13 +794,12 @@ impl Children {
         *self.descriptors.get_or_insert_with(unsafe_call::descriptors)
     }
 
-    /// Sends `signal` to the child of `id`, or to its process group when `tree` holds.
-    fn signal(&self, id: ChildId, signal: c_int, tree: bool) -> Result<(), SignalChildError> {
-        if id.driver != self.driver {
+    fn signal(&self, child: &Child, signal: c_int, tree: bool) -> Result<(), SignalChildError> {
+        if child.id.driver != self.driver {
             return Err(SignalChildError::OtherDriver);
         }
-        let unreaped = self.unreaped(id.index).ok_or(SignalChildError::Reaped)?;
-        send(unreaped, id.generation, signal, tree)
+        let unreaped = self.unreaped(child.id.index).ok_or(SignalChildError::Reaped)?;
+        child.exit.signal(unreaped, signal, tree)
     }
 
     /// Whether the child of the slot `index` has [`End::Kill`].
@@ -827,12 +813,8 @@ impl Children {
         if self.kills(index)
             && let Some(unreaped) = self.unreaped(index)
         {
-            let (generation, tree) = {
-                let unreaped = lock(unreaped);
-                (unreaped.generation, unreaped.tree)
-            };
-            // Only the home changes the generation, so it still names this child.
-            drop(send(unreaped, generation, SIGKILL, tree));
+            let unreaped = lock(unreaped);
+            drop(send(&unreaped, SIGKILL, unreaped.tree));
         }
     }
 
@@ -878,7 +860,7 @@ impl Children {
                 (_, Some(Err(errno))) => Some((-errno, Kept::No)),
             };
             if ended.is_some() {
-                unregister(&mut unreaped);
+                unreaped.process = None;
             }
             ended
         };
@@ -911,13 +893,6 @@ impl Children {
 enum Kept {
     Yes,
     No,
-}
-
-/// Ends the handle of `unreaped`: it closes the handle, and the identity of the child is stale
-/// from now on.
-fn unregister(unreaped: &mut Unreaped) {
-    unreaped.generation = unreaped.generation.wrapping_add(1);
-    unreaped.process = None;
 }
 
 /// The error of a signal that the system refused. A child that ended and that the kernel reaped
@@ -1291,7 +1266,7 @@ impl Streams for (OwnedHandle, Option<OwnedHandle>) {
 
 impl Owner {
     /// The resource slots that `streams` pipe ends of a child of this owner take. The pipe ends of
-    /// a movable child stay with the child, which also signals it from any thread ([`Signals`]).
+    /// a movable child stay with the child, which also signals it from any thread ([`MovableExit`]).
     const fn streams(self, streams: u32) -> u32 {
         match self {
             Self::Driver => streams,
@@ -1327,8 +1302,7 @@ pub(crate) enum Registered {
 #[derive(Debug)]
 pub(crate) struct MovableChild {
     pub(crate) pid: u32,
-    pub(crate) exit: Exit,
-    pub(crate) signals: Signals,
+    pub(crate) exit: MovableExit,
     pub(crate) stdin: Option<PipeEnd>,
     pub(crate) stdout: Option<PipeEnd>,
     pub(crate) stderr: Option<PipeEnd>,
@@ -1338,14 +1312,18 @@ pub(crate) struct MovableChild {
 /// from any thread ([`Unreaped`]).
 #[cfg(movable_io)]
 #[derive(Debug)]
-pub(crate) struct Signals {
+pub(crate) struct MovableExit {
     locks: Locks,
     index: u32,
-    generation: u32,
+    exit: Exit,
 }
 
 #[cfg(movable_io)]
-impl Signals {
+impl MovableExit {
+    pub(crate) const fn wait(&mut self) -> Wait<'_> {
+        Wait(&mut self.exit)
+    }
+
     /// Sends `signal` to the child, or to each process of its tree when `tree` holds, as
     /// [`Driver::signal_child`] and [`Driver::signal_tree`] do.
     #[cfg(unix)]
@@ -1360,7 +1338,7 @@ impl Signals {
 
     fn raw(&self, signal: c_int, tree: bool) -> Result<(), SignalChildError> {
         let unreaped = self.locks.get(self.index as usize).ok_or(SignalChildError::Reaped)?;
-        send(unreaped, self.generation, signal, tree)
+        self.exit.signal(unreaped, signal, tree)
     }
 }
 
@@ -1625,7 +1603,7 @@ impl Driver {
     /// process, and [`SignalChildError::System`] when the system refuses the signal.
     #[cfg(unix)]
     pub fn signal_child(&mut self, child: &Child, signal: Signal) -> Result<(), SignalChildError> {
-        self.children.signal(child.id, signal.as_raw(), false)
+        self.children.signal(child, signal.as_raw(), false)
     }
 
     /// Kills `child`, so that a reused process ID is never the target: with `SIGKILL`, as
@@ -1638,7 +1616,7 @@ impl Driver {
     /// [`SignalChildError::Reaped`] after the reap, and [`SignalChildError::System`] when the
     /// system refuses the kill.
     pub fn kill_child(&mut self, child: &Child) -> Result<(), SignalChildError> {
-        self.children.signal(child.id, SIGKILL, false)
+        self.children.signal(child, SIGKILL, false)
     }
 
     /// Sends `signal` to each process of the tree of `child` ([`Tree`]): its process group. The
@@ -1651,7 +1629,7 @@ impl Driver {
     /// the reap of the child, and [`SignalChildError::System`] when the system refuses the signal.
     #[cfg(unix)]
     pub fn signal_tree(&mut self, child: &Child, signal: Signal) -> Result<(), SignalChildError> {
-        self.children.signal(child.id, signal.as_raw(), true)
+        self.children.signal(child, signal.as_raw(), true)
     }
 
     /// Kills each process of the tree of `child` ([`Tree`]): with `SIGKILL` to its process group,
@@ -1663,7 +1641,7 @@ impl Driver {
     /// [`SignalChildError::NoTree`] for a child with no tree, [`SignalChildError::Reaped`] after
     /// the reap of the child, and [`SignalChildError::System`] when the system refuses the kill.
     pub fn kill_tree(&mut self, child: &Child) -> Result<(), SignalChildError> {
-        self.children.signal(child.id, SIGKILL, true)
+        self.children.signal(child, SIGKILL, true)
     }
 
     /// Closes `child` now by its [`End`], as its drop does at the next turn: with [`End::Kill`],
@@ -1721,7 +1699,7 @@ impl Driver {
             .children
             .slot(index)
             .map_or((End::Keep, Owner::Driver), |slot| (slot.end, slot.owner));
-        let generation = self.children.unreaped(index).map_or(0, |unreaped| {
+        if let Some(unreaped) = self.children.unreaped(index) {
             let mut unreaped = lock(unreaped);
             // The tree of a child on Windows is its Job Object, also one that the caller gave.
             #[cfg(target_os = "windows")]
@@ -1729,8 +1707,8 @@ impl Driver {
                 unreaped.tree = process.job.is_some();
             }
             (unreaped.process, unreaped.pid) = (Some(process), pid.cast_signed());
-            unreaped.generation
-        });
+            unreaped.exit_index = exit.index();
+        }
         let ring = self.report.route(Call::WaitChild) == Route::Ring && owner == Owner::Driver;
         // SAFETY: the entry names the status structure in the payload of `exit`, which stays in
         // its slot until the terminal event, and the descriptor, which the child slot keeps open
@@ -1740,13 +1718,9 @@ impl Driver {
             id: ChildId {
                 driver: self.children.driver,
                 index,
-                generation,
             },
             pid,
-            exit: Exit {
-                operation: self.completion(exit, end == End::Kill),
-                status: None,
-            },
+            exit: Exit::Waiting(self.completion(exit, end == End::Kill)),
             pipes: [stdin, stdout, stderr],
         }
     }
@@ -1805,11 +1779,10 @@ impl Driver {
         };
         MovableChild {
             pid,
-            exit,
-            signals: Signals {
+            exit: MovableExit {
                 locks: alloc::sync::Arc::clone(&self.children.unreaped),
                 index: id.index,
-                generation: id.generation,
+                exit,
             },
             stdin: flagged(stdin),
             stdout: flagged(stdout),
@@ -1841,7 +1814,8 @@ impl Driver {
                     _ => EIO,
                 };
                 let streams = self.children.owner(index).streams(STREAMS);
-                self.children.release(index);
+                // A failed spawn never installed a process in the slot.
+                self.children.return_slot(index);
                 self.end_exit(exit);
                 self.resources.unreserve(streams);
                 self.complete_now(id, -errno);

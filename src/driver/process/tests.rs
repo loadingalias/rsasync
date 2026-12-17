@@ -461,9 +461,31 @@ pub(in crate::driver) fn a_kill_ends_the_child_and_a_signal_after_the_reap_refus
     drive(&mut driver, missing).unwrap().unwrap_err();
     let mut child = spawn(&mut driver, sleeper(), options);
     driver.kill_child(&child).expect("the child runs");
+    // The driver can reuse the child slot before the caller takes the first status.
+    let mut command = sleeper();
+    let clock = crate::clock::NativeClock::new(crate::time::Suspend::Pauses).unwrap();
+    let deadline = crate::time::Deadline::at(clock.now().checked_add(Duration::from_secs(10)).unwrap());
+    let spawn = loop {
+        let more = driver.turn().unwrap().more();
+        match driver.spawn(command, options) {
+            Ok(spawn) => break spawn,
+            Err(refused) => {
+                assert_eq!(refused.reason(), Reason::Children);
+                assert!(
+                    !deadline.is_reached(clock.now()).unwrap(),
+                    "the driver did not return the slot"
+                );
+                command = refused.into_inner();
+                if !more {
+                    driver.wait_until(deadline, clock).unwrap();
+                }
+            }
+        }
+    };
+    let mut replacement = drive(&mut driver, spawn).unwrap().unwrap();
+    assert_matches!(driver.kill_child(&child), Err(SignalChildError::Reaped));
     let status = drive(&mut driver, child.wait()).expect("the driver runs");
     assert_eq!(status.expect("the wait works").signal(), Some(9));
-    let mut replacement = spawn(&mut driver, sleeper(), options);
     let signal = driver.signal_child(&child, Signal::TERMINATE);
     assert_matches!(signal, Err(SignalChildError::Reaped));
     driver.kill_child(&replacement).unwrap();
@@ -473,7 +495,7 @@ pub(in crate::driver) fn a_kill_ends_the_child_and_a_signal_after_the_reap_refus
     );
 }
 
-/// Each driver spawns its first child in slot 0 with generation 0. On the other driver, a kill of
+/// Each driver spawns its first child in slot 0. On the other driver, a kill of
 /// that child gives `OtherDriver`, and a close refuses with `Reason::Resource` and gives the child
 /// back, so its drop does not ask its own driver for the kill of `End::Kill`. No child gets a kill.
 /// Each child runs on until a kill of its own driver ends it.

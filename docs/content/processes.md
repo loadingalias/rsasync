@@ -19,6 +19,9 @@ a child.
 blocks and its cost grows with the memory of the parent. The future gives the `Child`, or the error
 of the spawn, for example `NotFound` for a program that does not exist.
 
+On Linux, Apple silicon and Windows x64, a spawn wakes the last worker to start waiting, if still idle.
+Another free worker can take the job. Do not depend on a specific worker for consecutive commands.
+
 `ChildOptions::new()` has no process tree (`Tree::Alone`) and `End::Keep`. `.tree(Tree::New)` makes
 the child lead a new process tree, `.tree(Tree::Made)` on Linux and macOS takes a tree that your own
 hook made (see [Process tree](#process-tree)), and `.end(End::Kill)` sets the end policy.
@@ -274,6 +277,7 @@ Windows, teardown closes the handle of a kept child, and the system frees the ch
 ## Capacity
 
 - Each child holds a child slot until the driver reaps it (`Config::children`, default 64).
+  A failed spawn returns its slot. A signal for a reaped child cannot reach a later child that uses the same slot.
 - Each child holds an operation slot until its status is taken or the `Child` drops.
 - While its job runs, a spawn also holds an operation slot, a job slot of the blocking service, and
   three resource slots, one for each standard stream. The driver reserves them before the job

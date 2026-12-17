@@ -958,8 +958,7 @@ pub struct Child {
     /// The read end of the standard error, when the command piped it.
     pub stderr: Option<PipeReader>,
     pid: u32,
-    exit: driver::Exit,
-    signals: driver::Signals,
+    exit: driver::MovableExit,
 }
 
 /// The memory of each piped standard stream of a child, in the order input, output, error.
@@ -977,7 +976,6 @@ impl Child {
         let MovableChild {
             pid,
             exit,
-            signals,
             stdin,
             stdout,
             stderr,
@@ -997,7 +995,6 @@ impl Child {
             stderr: pipe(stderr, stderr_room).map(reader),
             pid,
             exit,
-            signals,
         }
     }
 
@@ -1111,7 +1108,7 @@ impl Child {
     /// process, and `SignalChildError::System` when the system refuses the signal.
     #[cfg(unix)]
     pub fn signal(&self, signal: Signal) -> Result<(), SignalChildError> {
-        self.signals.send(signal, false)
+        self.exit.send(signal, false)
     }
 
     /// Kills the child, at once on this worker, as
@@ -1123,7 +1120,7 @@ impl Child {
     /// `SignalChildError::Reaped` after the reap, also after a reap by another waiter of the
     /// process, and `SignalChildError::System` when the system refuses the kill.
     pub fn kill(&self) -> Result<(), SignalChildError> {
-        self.signals.kill(false)
+        self.exit.kill(false)
     }
 
     /// Sends `signal` to each process of the tree of the child, as
@@ -1134,7 +1131,7 @@ impl Child {
     /// As for [`Child::signal`], and `SignalChildError::NoTree` for a child with no tree.
     #[cfg(unix)]
     pub fn signal_tree(&self, signal: Signal) -> Result<(), SignalChildError> {
-        self.signals.send(signal, true)
+        self.exit.send(signal, true)
     }
 
     /// Kills each process of the tree of the child, as
@@ -1145,7 +1142,7 @@ impl Child {
     ///
     /// As for [`Child::kill`], and `SignalChildError::NoTree` for a child with no tree.
     pub fn kill_tree(&self) -> Result<(), SignalChildError> {
-        self.signals.kill(true)
+        self.exit.kill(true)
     }
 
     /// Closes the child by its end policy, at its home, as its drop does. Its pipe ends stay open

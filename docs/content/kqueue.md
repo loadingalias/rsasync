@@ -202,6 +202,10 @@ the driver lives, so a write after the drop of the driver raises no `SIGPIPE`. T
 kqueue: it is readable when an event waits or another thread wakes the driver, so a host reactor
 watches it, for example with `poll`.
 
+`Driver::wait_until` uses a one-shot timer on the clock of the deadline.
+If a wake or an I/O event ends the wait early, the timer stays armed.
+Use the same deadline to wait again. A different deadline or clock replaces the timer.
+
 ## Limits
 
 - A hole inside a file stays a hole after a preallocation, and another process can write a file
