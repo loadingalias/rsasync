@@ -123,19 +123,28 @@ def snapshot(pid, pids):
                 tree_bytes=supervisor[key] + sum(child[key] for child in children))
 
 
+def cpu_counter(data):
+    return "cpu_cycles" if data.get("os") == "Windows" else "cpu_ns"
+
+
 def supervisor_cpu(data, count):
     warm, loaded, drained = (data[phase]["supervisor"] for phase in ("warm", "loaded", "drained"))
+    key = cpu_counter(data)
+    for sample in (warm, loaded, drained):
+        require(type(sample.get(key)) is int and sample[key] >= 0, f"missing or invalid {key}")
     for phase, start, end in (("launch", warm, loaded), ("collection", loaded, drained)):
-        cpu = end["cpu_ns"] - start["cpu_ns"]
-        require(cpu > 0, f"no measurable {phase} CPU time")
-        window = data[phase] = dict(cpu_ns=cpu, cpu_ns_per_child=cpu / count)
+        cpu = end[key] - start[key]
+        require(cpu > 0, f"no measurable {phase} {key}")
+        window = data[phase] = {key: cpu, f"{key}_per_child": cpu / count}
+        if key == "cpu_cycles":
+            require(end["cpu_ns"] >= start["cpu_ns"] >= 0, "Windows CPU time went backwards")
         if "tasks" in start:
             before, after = start["tasks"], end["tasks"]
             require(before.keys() == after.keys(), f"supervisor thread change during {phase}")
             delta = {tid: after[tid]["cpu_ns"] - task["cpu_ns"] for tid, task in before.items()}
             require(all(ns >= 0 for ns in delta.values()), "thread CPU time went backwards")
             window.update(thread_cpu_ns=delta, residual_ns=cpu - sum(delta.values()))
-    data["supervisor_cpu_ns_per_child"] = (drained["cpu_ns"] - warm["cpu_ns"]) / count
+    data[f"supervisor_{key}_per_child"] = (drained[key] - warm[key]) / count
 
 
 def validate(data, mode, count):
@@ -472,7 +481,7 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
             if drains:
                 batches = data["batches"] = []
                 for _ in range(drains):
-                    batch = {}
+                    batch = dict(os=data["os"])
                     batches.append(batch)
                     read_batch(batch, workers)
                     check_drain(batches[0], batch)

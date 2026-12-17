@@ -155,8 +155,9 @@ The observer takes three samples. It records the supervisor CPU time over the fu
 On Windows the recorder reads the [private working set](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2).
 It checks each thread's process ID and records its [description](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreaddescription) by thread ID.
 Count unnamed threads too. Compare the service names with the direct process at the same child count.
-The raw [process cycles](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime) help detect work within one clock tick.
-Keep cycles separate from CPU time. Reject a CPU interval below the clock resolution.
+Use [process cycles](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime) for supervisor CPU on Windows. A short job can finish within one tick of the CPU clock.
+Keep the raw CPU times. Never convert cycles to time. Use CPU time on Linux and macOS.
+Require the selected counter to advance during both launch and collection. Reject a decrease in either counter.
 The floor uses the same command on the calling thread. It times a driver wake, wait and turn for each child.
 `exit_upper_ns` starts just before the last child write and ends when the root resumes from the joined wait.
 It includes the final write and process teardown. A kernel exit timestamp is still necessary for the exit latency ratio.
@@ -198,7 +199,8 @@ python3 -I probe/compare-build.py target/child-records
 
 The command reads the records in each series by start time. It starts no processes under test.
 Each process contributes its arithmetic mean per child. The [common method](#common-method) gives the interval on the 12 paired ratios.
-The report gives the mean times on both sides in nanoseconds. Each ratio uses the floor divided by the candidate within each pair.
+The report gives mean times in nanoseconds. Windows CPU uses `candidate_cycles` and `floor_cycles` per child.
+Divide the floor by the candidate within each pair. The same 0.97 lower bound applies to CPU on every platform.
 Use the untraced pairs for spawn, supervisor CPU, thread counts and the 4 KiB memory check.
 Use the exit pairs for kernel exit to resume against one driver event cycle. Exclude the final write from this interval.
 Check the thread and memory results separately. A passing ratio alone cannot qualify a backend.

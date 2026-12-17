@@ -1,7 +1,7 @@
 """A missing reply or counter must invalidate the observation."""
 
 import ctypes as c
-from itertools import accumulate
+from itertools import accumulate, islice
 import os
 from pathlib import Path
 import runpy
@@ -85,6 +85,30 @@ class Evidence(unittest.TestCase):
             self.assertAlmostEqual(cell["spawn"]["r"], 1)
             self.assertAlmostEqual(cell["spawn"]["high"], 1.5840594373)
             self.assertFalse(cell["memory_pass"])
+
+    def test_windows_cpu_uses_cycles_even_when_the_time_counter_advances(self):
+        rows = []
+        records = list(islice(build_records(), 24))
+        for data in records:
+            data.update(os="Windows", backend="iocp")
+            data["command"][3] = "iocp"
+            direct = data["workload"] == "floor"
+            if direct:
+                data["result"]["backend"] = "Iocp"
+            # The direct command takes half as many cycles. Only its clock advances.
+            for phase, cycles in zip(("warm", "loaded", "drained"), (10, 40, 90), strict=True):
+                data[phase]["supervisor"].update(cpu_cycles=cycles if direct else 2 * cycles,
+                                                cpu_ns=15_625_000 if direct and phase == "drained" else 0)
+            rows.append(comparison["observation"](data, 1))
+        report = comparison["ratio"](comparison["paired"](rows), "cpu_cycles")
+        self.assertAlmostEqual(report["r"], 0.5)
+        self.assertEqual(report["candidate_cycles"], 160)
+        self.assertEqual(report["floor_cycles"], 80)
+        self.assertNotIn("candidate_ns", report)
+        data = records[1]
+        data["drained"]["supervisor"]["cpu_cycles"] = data["loaded"]["supervisor"]["cpu_cycles"]
+        with self.assertRaisesRegex(ValueError, "collection"):
+            comparison["observation"](data, 1)
 
     def test_an_unavailable_counter_cannot_look_like_zero_work(self):
         with self.assertRaises(ValueError):
@@ -354,7 +378,7 @@ def reject_bad_echoes(probe):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 2:
+    if len(sys.argv) == 2 and Path(sys.argv[1]).is_file():
         reject_bad_echoes(sys.argv[1])
     else:
         unittest.main()

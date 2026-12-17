@@ -26,8 +26,11 @@ def ratio(pairs, key):
     center, radius = fmean(logs), margin(logs)
     low, high = math.exp(center - radius), math.exp(center + radius)
     outcome = "pass" if low >= 0.97 else "loss" if high < 0.97 else "inconclusive"
-    return dict(r=math.exp(center), low=low, high=high, outcome=outcome,
-                candidate_ns=fmean(a[key] for a, _ in pairs), floor_ns=fmean(b[key] for _, b in pairs))
+    unit = key.rsplit("_", 1)[1]
+    result = dict(r=math.exp(center), low=low, high=high, outcome=outcome)
+    result[f"candidate_{unit}"] = fmean(a[key] for a, _ in pairs)
+    result[f"floor_{unit}"] = fmean(b[key] for _, b in pairs)
+    return result
 
 
 def paired(rows):
@@ -75,7 +78,9 @@ def observation(data, count):
         row["exit_ns"] = fmean(samples)
     else:
         require(not result["reaps"], "unexpected exit accounting")
-        row.update(spawn_ns=fmean(result["spawn_ns"]), cpu_ns=data["supervisor_cpu_ns_per_child"])
+        row["spawn_ns"] = fmean(result["spawn_ns"])
+        key = build["cpu_counter"](data)
+        row[key] = data[f"supervisor_{key}_per_child"]
         if mode == "children":
             row["uncharged"] = data["uncharged_bytes_per_child"]
     return row
@@ -120,7 +125,7 @@ def compare(records):
         exits = pairs[count, True]
         memory = [candidate["uncharged"] for candidate, _ in plain]
         upper = fmean(memory) + margin(memory)
-        cells[count] = dict(spawn=ratio(plain, "spawn_ns"), cpu=ratio(plain, "cpu_ns"),
+        cells[count] = dict(spawn=ratio(plain, "spawn_ns"), cpu=ratio(plain, build["cpu_counter"](identity)),
                             exit_to_resume=ratio(exits, "exit_ns"), uncharged_upper_bytes_per_child=upper,
                             memory_pass=upper <= 4096,
                             threads=[candidate["threads"] for candidate, _ in plain])
