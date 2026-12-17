@@ -875,7 +875,7 @@ pub enum Reason {
     #[cfg(target_os = "windows")]
     NoJob,
     /// The backend did not take the descriptor: on epoll, `epoll_ctl` failed, for example at the
-    /// limit of `fs.epoll.max_user_watches`. On kqueue, `kevent` refused a registration, for
+    /// limit of `fs.epoll.max_user_watches`. On kqueue, `kevent64` refused a registration, for
     /// example with no kernel memory. On IOCP, the association of the socket with the port failed
     /// (`CreateIoCompletionPort`), or the socket handle has significant bits above the low 32.
     Register,
@@ -1815,7 +1815,7 @@ struct Shared {
     /// completion and for its deferred work (`Driver::use_wake`). So a wake needs no flag and no
     /// order with that first use: it writes the descriptor in each case. On macOS, the write end
     /// of the wake pipe, whose read end the kqueue watches: a pipe, because a signal handler wakes
-    /// the home too, and `write` is async-signal-safe, which `kevent` is not.
+    /// the home too, and `write` is async-signal-safe.
     #[cfg(unix)]
     wake: fs::File,
     /// The read end of the wake pipe, which each turn clears. It lives as long as the write end,

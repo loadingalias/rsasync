@@ -195,15 +195,18 @@ If kqueue refuses an accepted connection, the accept returns `OutOfMemory`. The 
 
 ## Drive it
 
-`turn`, `wait`, and `teardown` work as on io_uring ([driver-only use](driver-only.md)). Each turn
-takes the events of the kqueue with no wait. A wake from another thread, each request of a future
-on another thread, and the handler of a [signal stream](signals.md) write the wake pipe of the
-driver. kqueue watches its read end, level-triggered, so the write ends a wait, and each turn
-takes the bytes. A pipe, because a signal handler can call `write` and not `kevent`. Each driver
-thus holds two more descriptors. Both ends stay open while a `WakeHandle` or a signal stream of
-the driver lives, so a write after the drop of the driver raises no `SIGPIPE`. The wake descriptor (`AsFd` of the driver) is the
-kqueue: it is readable when an event waits or another thread wakes the driver, so a host reactor
-watches it, for example with `poll`.
+`turn`, `wait`, and `teardown` work as in [driver-only use](driver-only.md).
+Each turn calls `kevent64` with `KEVENT_FLAG_IMMEDIATE` to take ready events without a wait.
+A zero timeout can suspend the thread on an empty queue. Each driver reserves 6 KiB for 128 events.
+
+A wake, a request from another thread, or a [signal handler](signals.md) writes to the wake pipe.
+The pipe lets the handler use the async-signal-safe `write` call. It costs two descriptors per driver.
+kqueue watches the read end. A write ends a wait, and a turn drains the pipe.
+Both ends stay open while a `WakeHandle` or a signal stream of the driver lives.
+Thus a write after the driver drops raises no `SIGPIPE`.
+
+Use `poll` or your own reactor to watch the wake descriptor (`driver.as_fd()`) for readability.
+It is the driver's kqueue. Leave its registrations and events to the driver.
 
 `Driver::wait_until` uses a one-shot timer on the clock of the deadline.
 If a wake or an I/O event ends the wait early, the timer stays armed.

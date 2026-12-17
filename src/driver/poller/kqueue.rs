@@ -2,7 +2,7 @@
 //! Each filter uses `EV_CLEAR` for edge-triggered delivery. A descriptor outside the resource
 //! table uses `EV_ONESHOT` for the direction of its operation. The read
 //! end of the wake pipe has a level-triggered registration of `EVFILT_READ`: another thread, or a
-//! signal handler, writes the pipe, and `write` is async-signal-safe, which `kevent` is not.
+//! signal handler, writes the pipe. Only the write must be async-signal-safe.
 //!
 //! A poll of the exit of a process ([`EXITED`]) is a one-shot registration of `EVFILT_PROC` with
 //! `NOTE_EXIT`, whose identifier is the process ID. A process that ended, also one that is a zombie
@@ -16,7 +16,7 @@
 //! `sys/_types/_timespec.h` of the macOS 27.2 SDK (`MacOSX27.2.sdk`) on aarch64.
 
 use alloc::rc::Rc;
-use core::ffi::{c_int, c_long, c_void};
+use core::ffi::{c_int, c_long, c_uint};
 use core::mem::{offset_of, size_of};
 use core::ptr;
 use core::time::Duration;
@@ -109,9 +109,9 @@ impl Selector {
         } else {
             NOTE_USECONDS | NOTE_CRITICAL
         };
-        let timer = Kevent {
+        let timer = Event {
             fflags: flags,
-            data: isize::try_from(micros).unwrap_or(isize::MAX),
+            data: i64::try_from(micros).unwrap_or(i64::MAX),
             ..registration(ident, EVFILT_TIMER, EV_ADD | EV_ONESHOT, data)
         };
         self.apply(&[timer])
@@ -127,8 +127,12 @@ impl Selector {
     ///
     /// # Errors
     ///
-    /// An error of `kevent`, such as `Interrupted`.
+    /// An error of `kevent64`, such as `Interrupted`.
     pub(super) fn wait(&self, events: &mut [Event], timeout: Option<Duration>) -> io::Result<usize> {
+        // A zero timespec can put the thread to sleep when the queue is empty.
+        if timeout == Some(Duration::ZERO) {
+            return self.wait_with(events, &[], KEVENT_FLAG_IMMEDIATE, None);
+        }
         let timeout = timeout.map(|timeout| Timespec {
             // A wait of more than 136 years has no end in practice.
             tv_sec: c_long::try_from(timeout.as_secs())
@@ -136,28 +140,35 @@ impl Selector {
                 .min(c_long::from(u32::MAX)),
             tv_nsec: c_long::from(timeout.subsec_nanos()),
         });
-        self.wait_with(events, &[], timeout.as_ref())
+        self.wait_with(events, &[], 0, timeout.as_ref())
     }
 
-    /// With no space for events, kevent returns the first error directly. It cannot wait
+    /// With no space for events, kevent64 returns the first error directly. It cannot wait
     /// or take a pending event. If the second socket filter fails, add removes the first.
-    fn apply(&self, changes: &[Kevent]) -> io::Result<()> {
-        self.wait_with(&mut [], changes, None).map(drop)
+    fn apply(&self, changes: &[Event]) -> io::Result<()> {
+        self.wait_with(&mut [], changes, 0, None).map(drop)
     }
 
     /// Apply the changes and take at most one array of events.
     #[expect(unsafe_code, reason = "the kernel reads the changes and writes the event array")]
-    fn wait_with(&self, events: &mut [Event], changes: &[Kevent], timeout: Option<&Timespec>) -> io::Result<usize> {
+    fn wait_with(
+        &self,
+        events: &mut [Event],
+        changes: &[Event],
+        flags: c_uint,
+        timeout: Option<&Timespec>,
+    ) -> io::Result<usize> {
         let len = c_int::try_from(changes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
         let capacity = c_int::try_from(events.len()).unwrap_or(c_int::MAX);
         // SAFETY: both slices cover the counts given. The timeout is null or valid for the call.
         let count = unsafe {
-            kevent(
+            kevent64(
                 self.0.as_raw_fd(),
                 changes.as_ptr(),
                 len,
                 events.as_mut_ptr(),
                 capacity,
+                flags,
                 timeout.map_or(ptr::null(), ptr::from_ref),
             )
         };
@@ -193,13 +204,13 @@ impl Timer {
                 Suspend::Advances => NOTE_MACH_CONTINUOUS_TIME,
                 Suspend::Pauses => 0,
             };
-            Kevent {
+            Event {
                 fflags: NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_CRITICAL | continuous,
-                data: isize::try_from(crate::clock::mach_ticks(at)).unwrap_or(isize::MAX),
+                data: i64::try_from(crate::clock::mach_ticks(at)).unwrap_or(i64::MAX),
                 ..registration(DEADLINE_TIMER, EVFILT_TIMER, EV_ADD | EV_ONESHOT, DEADLINE)
             }
         });
-        let count = selector.wait_with(events, change.as_slice(), None)?;
+        let count = selector.wait_with(events, change.as_slice(), 0, None)?;
         self.0 = Some((clock, at));
         Ok(count)
     }
@@ -243,7 +254,7 @@ fn decode(event: Event) -> (u64, u32) {
         EVFILT_TIMER => ELAPSED,
         _ => 0,
     };
-    (event.udata.addr() as u64, events)
+    (event.udata, events)
 }
 
 /// The filter of the `poll` bits `events`.
@@ -261,69 +272,48 @@ const fn filter(events: u32) -> i16 {
 
 /// A change of the registration of `filter` of `fd`, which is a process ID for `EVFILT_PROC` and
 /// the identifier of a timer for `EVFILT_TIMER`.
-fn registration(fd: RawFd, filter: i16, flags: u16, data: u64) -> Kevent {
-    Kevent {
-        ident: usize::try_from(fd).unwrap_or(usize::MAX),
+fn registration(fd: RawFd, filter: i16, flags: u16, data: u64) -> Event {
+    Event {
+        ident: u64::try_from(fd).unwrap_or(u64::MAX),
         filter,
         flags,
         fflags: if filter == EVFILT_PROC { NOTE_EXIT } else { 0 },
-        data: 0,
-        udata: udata(data),
+        udata: data,
+        ..Event::default()
     }
-}
-
-/// The data of a registration as its `udata`, which the kernel gives back and never reads: a
-/// pointer with no provenance. A pointer of aarch64 holds each `u64`.
-fn udata(data: u64) -> *mut c_void {
-    ptr::without_provenance_mut(usize::try_from(data).unwrap_or(usize::MAX))
 }
 
 #[expect(unsafe_code, reason = "libSystem of macOS gives these functions")]
 unsafe extern "C" {
     /// `int kqueue(void)`.
     fn kqueue() -> c_int;
-    /// `int kevent(int kq, const struct kevent *changelist, int nchanges, struct kevent
-    /// *eventlist, int nevents, const struct timespec *timeout)`.
-    fn kevent(
+    /// All calls on this queue use the same 64-bit event format.
+    fn kevent64(
         kq: c_int,
-        changelist: *const Kevent,
+        changelist: *const Event,
         nchanges: c_int,
-        eventlist: *mut Kevent,
+        eventlist: *mut Event,
         nevents: c_int,
+        flags: c_uint,
         timeout: *const Timespec,
     ) -> c_int;
 }
 
-/// `struct kevent`: a change of a registration, or an event of one.
+/// A change or an event in the layout of `struct kevent64_s`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Kevent {
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Event {
     /// The identifier of the event: a descriptor, or the identifier of a user event.
-    ident: usize,
+    ident: u64,
     filter: i16,
     flags: u16,
     fflags: u32,
     /// The data of the filter, or the error of a change in a receipt.
-    data: isize,
+    data: i64,
     /// The data of the registration, which the kernel does not read.
-    udata: *mut c_void,
+    udata: u64,
+    ext: [u64; 2],
 }
-
-impl Default for Kevent {
-    fn default() -> Self {
-        Self {
-            ident: 0,
-            filter: 0,
-            flags: 0,
-            fflags: 0,
-            data: 0,
-            udata: ptr::null_mut(),
-        }
-    }
-}
-
-/// An event of the kqueue.
-pub(super) type Event = Kevent;
 
 /// `struct timespec`, with a `long` for each field on aarch64.
 #[repr(C)]
@@ -333,15 +323,17 @@ struct Timespec {
 }
 
 const _: () = {
-    assert!(size_of::<Kevent>() == 32);
-    assert!(offset_of!(Kevent, filter) == 8);
-    assert!(offset_of!(Kevent, flags) == 10);
-    assert!(offset_of!(Kevent, fflags) == 12);
-    assert!(offset_of!(Kevent, data) == 16);
-    assert!(offset_of!(Kevent, udata) == 24);
+    assert!(size_of::<Event>() == 48);
+    assert!(offset_of!(Event, filter) == 8);
+    assert!(offset_of!(Event, flags) == 10);
+    assert!(offset_of!(Event, fflags) == 12);
+    assert!(offset_of!(Event, data) == 16);
+    assert!(offset_of!(Event, udata) == 24);
+    assert!(offset_of!(Event, ext) == 32);
     assert!(size_of::<Timespec>() == 16);
 };
 
+const KEVENT_FLAG_IMMEDIATE: c_uint = 1;
 const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
 const EVFILT_PROC: i16 = -5;
