@@ -384,6 +384,18 @@ fn a_lease_of_an_owner_allocates_the_size_of_its_owner_layout() {
     assert_eq!(Lease::owner_layout::<Aligned>().align(), 64);
 }
 
+#[test]
+fn a_refused_lease_releases_the_supplied_owner() {
+    let held = HELD.with(Cell::get);
+    let owner = b"data".to_vec();
+    let size = owner.capacity();
+    REFUSE_FROM.with(|from| from.set(ALLOCATIONS.with(Cell::get)));
+    let lease = Lease::from_owner(owner, size);
+    REFUSE_FROM.with(|from| from.set(usize::MAX));
+    assert!(matches!(lease, Err(AllocError)));
+    assert_eq!(HELD.with(Cell::get), held);
+}
+
 /// `Lease::from` and the first `freeze_prefix` of a heap backing allocate the size of its
 /// `lease_layout`. A pool slot and the rest of a split give `None`, and allocate nothing.
 #[test]

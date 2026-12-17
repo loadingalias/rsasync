@@ -213,8 +213,13 @@ assert_eq!(next.as_ptr(), record.as_ptr().wrapping_add(7));
 ## Receive into pool slots
 
 A `Pool` holds slots of one size and alignment, and gives each free slot as a `Backing`. Use it on
-a path that receives often: an acquire allocates nothing, and a slot comes back for the next
-receive.
+a path that receives often. An acquire allocates nothing. A slot comes back for the next receive.
+
+Size the pool for the lifetime of its views. Even a one-byte view keeps the whole pool and its charge
+after you drop the pool. `allocation_size()` gives the rounded size of one slot.
+With 1,024 slots of 64 KiB, one view can keep 64 MiB plus the pool entries and shared state.
+Use a separate, smaller pool for data that can outlive the receiver.
+Each extra pool costs one more shared state and can have idle slots while another pool is full.
 
 - `Pool::new(&budget, slots, layout)` charges each allocation of the pool to the budget before it
   allocates. The slots take the slot count times the rounded slot size, which is the slot size
@@ -243,8 +248,9 @@ receive.
   its bytes are initialized.
 - The slot is exclusive: only its backing writes it. A `Lease` of the backing counts its views in
   the slot, so the lease and its views allocate nothing.
-- The last backing, lease, or view of a slot returns the slot, on any thread, with no allocation
-  and no lock, so the drop never blocks or fails. A slot never waits for an epoch or a reclaimer.
+- The last backing, lease, or view returns the slot on any thread without an allocation or a lock.
+  A slot never waits for an epoch or a reclaimer. The last return can also drop the arena
+  on that thread. Include the cost of a wake and the arena's destructor where they apply.
 - The owner of the pool is the home of its slots: only it acquires, through `&mut Pool`. A slot
   that drops, on any thread, goes onto the return stack of the pool with one compare-exchange. When
   the home has no free slot, an acquire takes the whole stack with one read-modify-write. It gives
@@ -392,12 +398,15 @@ stay in your code: the backing and the lease have no field for them.
 
 ## Lease the bytes of a different owner
 
-`Lease::from_owner(owner, allocation_size)` lends the bytes of a value that owns them, with no copy.
-The owner gives its bytes through `AsRef<[u8]>`, and it is `Send` and `Sync`: for example a
-`String`, an `Arc<[u8]>`, a `bytes::Bytes`, or a type of your library that owns a memory map. The
-last lease or view that drops drops the owner one time, on its thread. Thus the drop of the owner is
-the one release of its bytes. The call makes one allocation, the reference count. When the
-allocator refuses it, the call drops the owner and gives `AllocError`.
+If you already have a lease, use [`Lease::view`](#share-bytes-with-leases-and-views) or clone the lease.
+Neither operation allocates. For a [pool slot](#receive-into-pool-slots), use `Lease::from(backing)` to reuse the slot's reference count.
+
+`Lease::from_owner(owner, allocation_size)` takes a different owner and shares its bytes without a copy.
+The owner must implement `AsRef<[u8]>`, `Send` and `Sync` and have a `'static` lifetime.
+Examples include a `String`, an `Arc<[u8]>`, a `bytes::Bytes` or an owner of a memory map.
+The last lease or view drops the owner once, on its thread.
+If the reference count allocation fails, the call drops the owner immediately and returns `AllocError`.
+Keep a separate reference to shared storage if you need the bytes after a refusal.
 
 This is also the path for memory that your library can only read, for example a read-only memory
 map. A `Backing` needs memory that it can write, so give the type that owns the map instead. Its

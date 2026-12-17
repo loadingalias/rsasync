@@ -7,9 +7,10 @@ its recovery. rsasync is in development, and these errors are not in a published
 
 - Match the type and its variant. The `Display` text and the Rust type path are not stable
   identities, so do not match them.
-- A refusal changes nothing, and it keeps no charge. A refusal of a value gives the value back:
-  `SpawnRefused::into_future`, the `job` field of `blocking::Refused`, `driver::Refused::into_inner`,
-  and the value in `TrySendError` and `SendError`.
+- A refusal keeps no new runtime charge. Check which operation returns its input.
+  Use `SpawnRefused::into_future`, the `job` field of `blocking::Refused`, `driver::Refused::into_inner`,
+  or the value in `TrySendError` and `SendError`.
+  On refusal, `Lease::from_owner` drops the owner and `Pool::with_arena` drops the arena.
 - `Error::source` gives the cause of an error that has one: `capacity::Exhausted` for a budget
   refusal, and the `io::Error` for a failure of the system.
 - No allocation of runtime state aborts the process. Each operation that allocates a table, queue,
@@ -17,12 +18,12 @@ its recovery. rsasync is in development, and these errors are not in a published
   the allocator is one of its refusals: `Allocation`, or `io::ErrorKind::OutOfMemory` for a driver.
   The start of a runtime refuses each of its allocations with `Cause::Allocation`, also those of
   its report. `Runtime::block_on` gives its root back when it refuses before the first poll.
-  Your own values allocate as the standard library does, and abort there as in `std`: `Budget::new`
-  (`Budget::try_new` refuses with `AllocError`), `InjectedClock::new`, `Lease::from`,
-  `Lease::from_owner`, the first split of a heap backing, the batch containers, a path, and a
-  report or list that an operation gives back. The standard library can also abort in its own
-  allocations: when it starts a thread of a runtime or of a blocking service, with the name of
-  the thread, and, on macOS, at the first lock of a `std::sync::Mutex`.
+- Some caller values can abort on allocation failure. These include `Budget::new`, `InjectedClock::new`,
+  `Lease::from` on a heap backing and the first split of a heap backing.
+  Batch containers, paths and returned reports or lists can also abort.
+  Use `Budget::try_new` to receive `AllocError` if the budget allocation fails.
+  The standard library can abort when it starts a runtime or blocking thread.
+  On macOS it can also abort on the first lock of a `std::sync::Mutex`.
 - A refusal of `rsasync::task` and its text need no allocation, so a report completes when the
   allocator refuses each request.
 - The `Debug` form of each error of `rsasync::task`, `rsasync::channel`, and `rsasync::blocking`,
@@ -34,6 +35,7 @@ The errors of `rsasync::buffer` (see [Buffer ownership](buffer-ownership.md)).
 
 | Error | When | Recovery |
 | --- | --- | --- |
+| `AllocError` | [`Lease::from_owner`](buffer-ownership.md#lease-the-bytes-of-a-different-owner) could not allocate the reference count and dropped the owner | Keep an independent owner before the call if you need the bytes after refusal |
 | `PoolRefused::Layout` | The slot size is 0, or the memory of the pool is too large for its allocations | Give a slot size above 0, or fewer slots |
 | `PoolRefused::Budget(Exhausted)` | The budget cannot charge the slots, their entries, and the shared state of the pool | Give a larger budget, or fewer or smaller slots |
 | `PoolRefused::Allocation` | The allocator did not give the memory of the pool | Give fewer or smaller slots, or make the pool when memory is free |
