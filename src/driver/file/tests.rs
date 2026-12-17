@@ -1324,7 +1324,7 @@ fn exfat(_volume: &Volume, backend: Backend) {
 /// have, and its flag `FS_SHUTDOWN_FLAGS_NOLOGFLUSH`: the file system stops at once and writes
 /// nothing more, as at a power loss.
 #[cfg(linux_kernel)]
-const FS_IOC_SHUTDOWN: core::ffi::c_ulong = 0x8004_587D;
+const FS_IOC_SHUTDOWN: crate::ioctl::Request = (1 << 31) | 0x0004_587D;
 #[cfg(linux_kernel)]
 const FS_SHUTDOWN_FLAGS_NOLOGFLUSH: u32 = 2;
 
@@ -1334,13 +1334,10 @@ const FS_SHUTDOWN_FLAGS_NOLOGFLUSH: u32 = 2;
 fn shut_down(volume: &Volume) {
     use std::os::fd::AsRawFd as _;
 
-    unsafe extern "C" {
-        fn ioctl(fd: core::ffi::c_int, request: core::ffi::c_ulong, ...) -> core::ffi::c_int;
-    }
     let root = fs::File::open(volume.path()).unwrap();
     let flags = FS_SHUTDOWN_FLAGS_NOLOGFLUSH;
     // SAFETY: the call reads the flag word, which lives until the call returns.
-    let stopped = unsafe { ioctl(root.as_raw_fd(), FS_IOC_SHUTDOWN, &raw const flags) };
+    let stopped = unsafe { crate::ioctl::ioctl(root.as_raw_fd(), FS_IOC_SHUTDOWN, &raw const flags) };
     assert_eq!(stopped, 0, "{}", io::Error::last_os_error());
 }
 

@@ -94,6 +94,16 @@ pub mod event;
 mod completion;
 // The poll budget of the runtime leaves.
 mod coop;
+#[cfg(any(
+    all(io_driver, unix),
+    all(
+        feature = "std",
+        linux_kernel,
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        not(all(test, loom))
+    )
+))]
+mod ioctl;
 mod memory;
 // The cache hints of the driver and of the scheduler of a local owner.
 #[cfg(any(feature = "local", io_driver))]

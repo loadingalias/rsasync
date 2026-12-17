@@ -92,9 +92,9 @@ pub(in crate::driver) fn a_send_after_the_reader_closed_gives_broken_pipe(backen
 fn queued(fd: &impl std::os::fd::AsRawFd) -> usize {
     /// `FIONREAD` (`include/uapi/asm-generic/ioctls.h` of Linux, and `sys/filio.h` of macOS).
     #[cfg(linux_kernel)]
-    const FIONREAD: core::ffi::c_ulong = 0x541B;
+    const FIONREAD: crate::ioctl::Request = 0x541B;
     #[cfg(target_vendor = "apple")]
-    const FIONREAD: core::ffi::c_ulong = 0x4004_667F;
+    const FIONREAD: crate::ioctl::Request = 0x4004_667F;
     let mut count: core::ffi::c_int = 0;
     // SAFETY: `FIONREAD` writes one `int`, at `count`.
     let result = unsafe { sys::ioctl(fd.as_raw_fd(), FIONREAD, &raw mut count) };

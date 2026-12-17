@@ -8,13 +8,14 @@
 
 #![expect(unsafe_code, reason = "a PTP hardware clock is read only through `ioctl`")]
 
-use core::ffi::{c_int, c_uint, c_ulong};
+use core::ffi::{c_int, c_uint};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use super::model::Sample;
+use crate::ioctl::{Request, ioctl};
 
 /// The most measurements of one call.
 pub(super) const MAX_SAMPLES: usize = 25;
@@ -48,13 +49,8 @@ const _: () = {
 
 /// `_IOWR(PTP_CLK_MAGIC, 9, struct ptp_sys_offset_extended)`: the direction read and write (3) in
 /// bits 30 and 31, the size in bits 16 to 29, `'='` in bits 8 to 15, and the number in bits 0 to 7.
-const PTP_SYS_OFFSET_EXTENDED: c_ulong =
-    (3 << 30) | ((size_of::<SysOffsetExtended>() as c_ulong) << 16) | ((b'=' as c_ulong) << 8) | 9;
-
-unsafe extern "C" {
-    /// `int ioctl(int fd, unsigned long request, ...)`.
-    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
-}
+const PTP_SYS_OFFSET_EXTENDED: Request =
+    (3 << 30) | ((size_of::<SysOffsetExtended>() as Request) << 16) | ((b'=' as Request) << 8) | 9;
 
 /// Why a device gives no sample.
 #[derive(Debug)]
