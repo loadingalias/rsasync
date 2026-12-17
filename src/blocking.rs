@@ -752,10 +752,13 @@ impl Submitter {
         self.submit_with(job, mpmc::WakeOrder::Rotate)
     }
 
-    /// Try the last worker first for a Linux spawn. Never wait for a busy worker.
+    /// Reuse a warm worker for serial spawns. Never wait for a busy worker.
     #[cfg(io_driver)]
     pub(crate) fn submit_spawn<J: Job>(&self, job: J) -> Result<Waiter<J::Output>, Refused<J>> {
-        let order = if cfg!(target_os = "linux") {
+        let order = if cfg!(any(
+            target_os = "linux",
+            all(target_os = "windows", target_arch = "x86_64")
+        )) {
             mpmc::WakeOrder::PreferLast
         } else {
             mpmc::WakeOrder::Rotate
