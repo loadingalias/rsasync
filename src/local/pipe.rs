@@ -13,7 +13,7 @@ use std::os::windows::io::OwnedHandle as End;
 
 use super::{Homed, Operation, rewrap, submit};
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Cleanup, Closed, Driver, Refused, Regions};
+use crate::driver::{self, Cleanup, Closed, Driver, Refused, Regions, Resource};
 
 /// The read end of a pipe, whose home is the driver of the owner of this thread.
 ///
@@ -25,7 +25,8 @@ pub struct PipeReader {
 
 impl PipeReader {
     /// The read end `reader`, whose close `cleanup` records at a drop.
-    pub(super) fn new(reader: driver::PipeReader, cleanup: Cleanup) -> Self {
+    pub(super) fn new(reader: driver::PipeReader, cleanup: impl FnOnce(Resource) -> Cleanup) -> Self {
+        let cleanup = cleanup(reader.resource());
         Self {
             inner: Homed::new(reader, cleanup),
         }
@@ -40,8 +41,7 @@ impl PipeReader {
     pub fn adopt(fd: End) -> Result<Self, Refused<End>> {
         submit(fd, |driver, fd| {
             let reader = driver.adopt_reader(fd)?;
-            let cleanup = driver.cleanup(reader.resource());
-            Ok(Self::new(reader, cleanup))
+            Ok(Self::new(reader, |resource| driver.cleanup(resource)))
         })
     }
 
@@ -81,7 +81,8 @@ pub struct PipeWriter {
 
 impl PipeWriter {
     /// The write end `writer`, whose close `cleanup` records at a drop.
-    pub(super) fn new(writer: driver::PipeWriter, cleanup: Cleanup) -> Self {
+    pub(super) fn new(writer: driver::PipeWriter, cleanup: impl FnOnce(Resource) -> Cleanup) -> Self {
+        let cleanup = cleanup(writer.resource());
         Self {
             inner: Homed::new(writer, cleanup),
         }
@@ -95,8 +96,7 @@ impl PipeWriter {
     pub fn adopt(fd: End) -> Result<Self, Refused<End>> {
         submit(fd, |driver, fd| {
             let writer = driver.adopt_writer(fd)?;
-            let cleanup = driver.cleanup(writer.resource());
-            Ok(Self::new(writer, cleanup))
+            Ok(Self::new(writer, |resource| driver.cleanup(resource)))
         })
     }
 

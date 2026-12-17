@@ -273,7 +273,7 @@ pub(in crate::driver) fn a_child_exit_status_is_reported_once_with_no_sigchld_ha
     assert_eq!(threads(), before, "no thread waits for the child");
     assert!(!sigchld_changed(), "the disposition of SIGCHLD is the default");
 
-    let stdin = child.stdin.take().expect("the command pipes its input");
+    let stdin = child.stdin.take().expect("the command pipes its input").unwrap();
     let close = driver.close_writer(stdin).expect("the test driver has room");
     drive(&mut driver, close).expect("the driver runs");
     let status = drive(&mut driver, child.wait()).expect("the driver runs");
@@ -294,7 +294,7 @@ pub(in crate::driver) fn a_dropped_wait_and_child_leave_no_zombie_after_the_exit
     command.stdin(Stdio::piped());
     let mut child = spawn(&mut driver, command, ChildOptions::new());
     let pid = child.id();
-    let stdin = child.stdin.take().expect("the command pipes its input");
+    let stdin = child.stdin.take().expect("the command pipes its input").unwrap();
     assert!(poll_ready(pin!(child.wait()), &mut Context::from_waker(Waker::noop())).is_none());
     drop(child);
     // The home applies the requests of the drop while the child still runs.
@@ -388,7 +388,7 @@ fn a_failed_pipe_registration_preserves_another_spawns_reservations() {
     let backend = Backend::Epoll;
     #[cfg(target_vendor = "apple")]
     let backend = Backend::Kqueue;
-    let config = Config::new().resources(4).delivery(super::super::Delivery::Controlled);
+    let config = Config::new().resources(5).delivery(super::super::Delivery::Controlled);
     let (mut driver, _service) = with_service(config, 1, backend);
     let mut command = sh("exit 0");
     command
@@ -399,16 +399,29 @@ fn a_failed_pipe_registration_preserves_another_spawns_reservations() {
     let pending = driver.spawn(command, options).unwrap();
 
     // No turn can collect the spawn before the adoption. Closing the refused input releases the child.
-    let child = sh("read line; exit 0").stdin(Stdio::piped()).spawn().unwrap();
+    let child = sh("read line; printf k")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     driver.control().unwrap().fail_next_registration().unwrap();
     let mut adopted = driver.adopt_child(child, options).unwrap();
+    assert_eq!(adopted.stdin.take().unwrap().unwrap_err().reason(), Reason::Register);
+    assert!(adopted.stderr.is_none(), "the child inherited its error stream");
     let (read, write) = std::io::pipe().unwrap();
     let _reader = driver.adopt_reader(read.into()).unwrap();
     let refused = driver.adopt_writer(write.into()).unwrap_err();
     assert_eq!(refused.reason(), Reason::Resources);
 
     let mut spawned = drive(&mut driver, pending).unwrap().unwrap();
-    assert!(spawned.stdin.is_some() && spawned.stdout.is_some() && spawned.stderr.is_some());
+    assert_matches!(
+        (&spawned.stdin, &spawned.stdout, &spawned.stderr),
+        (Some(Ok(_)), Some(Ok(_)), Some(Ok(_)))
+    );
+    let mut output = adopted.stdout.take().unwrap().unwrap();
+    let read = driver.recv(&mut output, Backing::from(Vec::with_capacity(1))).unwrap();
+    let (count, bytes) = drive(&mut driver, read).unwrap();
+    assert_eq!((count.unwrap(), bytes.bytes()), (1, &b"k"[..]));
     for child in [&mut spawned, &mut adopted] {
         assert!(drive(&mut driver, child.wait()).unwrap().unwrap().success());
     }
@@ -532,9 +545,9 @@ pub(in crate::driver) fn a_child_of_another_driver_refuses_and_no_child_gets_the
     let refused = second.close_child(theirs).unwrap_err();
     assert_eq!(refused.reason(), Reason::Resource);
     let mut theirs = refused.into_inner();
-    assert!(
-        theirs.stdin.is_some() && theirs.stdout.is_some() && theirs.stderr.is_some(),
-        "the refusal lost a pipe"
+    assert_matches!(
+        (&theirs.stdin, &theirs.stdout, &theirs.stderr),
+        (Some(Ok(_)), Some(Ok(_)), Some(Ok(_)))
     );
     // A turn of the first driver applies a kill that a drop asked for.
     let _turn = first.turn().expect("a turn works");
@@ -556,7 +569,7 @@ fn with_grandchild() -> Command {
 
 /// The process ID of the grandchild that the shell of [`with_grandchild`] gives on its output.
 fn grandchild(driver: &mut Driver, child: &mut Child) -> u32 {
-    let mut stdout = child.stdout.take().expect("the command pipes its output");
+    let mut stdout = child.stdout.take().expect("the command pipes its output").unwrap();
     let mut line = Vec::new();
     while !line.ends_with(b"\n") {
         let receive = driver
@@ -597,9 +610,9 @@ pub(in crate::driver) fn the_caller_writes_the_input_while_both_outputs_drain(ba
         .stderr(Stdio::piped());
     let mut child = spawn(&mut driver.borrow_mut(), command, ChildOptions::new());
     let input = numbered(0, 1 << 20);
-    let mut stdin = child.stdin.take().expect("the command pipes its input");
-    let mut stdout = child.stdout.take().expect("the command pipes its output");
-    let mut stderr = child.stderr.take().expect("the command pipes its error");
+    let mut stdin = child.stdin.take().expect("the command pipes its input").unwrap();
+    let mut stdout = child.stdout.take().expect("the command pipes its output").unwrap();
+    let mut stderr = child.stderr.take().expect("the command pipes its error").unwrap();
     let write = async {
         let mut sent = 0;
         while sent < input.len() {
@@ -716,7 +729,7 @@ pub(in crate::driver) fn an_ignored_sigchld_ends_the_wait_with_echild(backend: B
     let mut command = sh("read line; exit 3");
     command.stdin(Stdio::piped());
     let mut child = spawn(&mut driver, command, ChildOptions::new());
-    let stdin = child.stdin.take().expect("the command pipes its input");
+    let stdin = child.stdin.take().expect("the command pipes its input").unwrap();
     let close = driver.close_writer(stdin).expect("the test driver has room");
     drive(&mut driver, close).expect("the driver runs");
     let status = drive(&mut driver, child.wait()).expect("the driver runs");
@@ -813,7 +826,7 @@ pub(in crate::driver) fn a_child_whose_status_a_tracer_holds_does_not_make_the_d
     );
 
     // The child ends, and the tracer holds its status.
-    let stdin = child.stdin.take().expect("the command pipes its input");
+    let stdin = child.stdin.take().expect("the command pipes its input").unwrap();
     let close = driver.close_writer(stdin).expect("the test driver has room");
     drive(&mut driver, close).expect("the driver runs");
     let deadline = Instant::now() + Duration::from_millis(WINDOW_MS);
@@ -953,7 +966,7 @@ pub(in crate::driver) fn waiting_receives_of_256_children_hold_no_kernel_worker_
     let mut outputs: Vec<PipeReader> = children
         .iter_mut()
         .flat_map(|child| [child.stdout.take(), child.stderr.take()])
-        .map(|end| end.expect("the command pipes its outputs"))
+        .map(|end| end.expect("the command pipes its outputs").unwrap())
         .collect();
     let mut receives: Vec<Task<'_, Vec<u8>>> = outputs
         .iter_mut()
@@ -1000,8 +1013,8 @@ pub(in crate::driver) fn a_cancel_ends_a_waiting_pipe_receive_at_once_and_the_ne
     let mut command = sh("read line; echo \"$line\"");
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = spawn(&mut driver, command, ChildOptions::new());
-    let mut stdin = child.stdin.take().expect("the command pipes its input");
-    let mut stdout = child.stdout.take().expect("the command pipes its output");
+    let mut stdin = child.stdin.take().expect("the command pipes its input").unwrap();
+    let mut stdout = child.stdout.take().expect("the command pipes its output").unwrap();
     let receive = driver
         .recv(&mut stdout, Backing::from(Vec::with_capacity(64)))
         .expect("the test driver has room");

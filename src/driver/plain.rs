@@ -370,7 +370,7 @@ impl Room {
 
 /// The error of the output of an operation whose movable descriptor got no memory: `NotFound` when
 /// the thread has no owner, and else `OutOfMemory`.
-pub(crate) fn unroomed(reason: Reason) -> io::Error {
+fn unroomed(reason: Reason) -> io::Error {
     match reason {
         Reason::NoDriver => io::ErrorKind::NotFound.into(),
         _ => io::ErrorKind::OutOfMemory.into(),

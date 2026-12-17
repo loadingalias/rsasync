@@ -268,6 +268,11 @@ struct ChildId {
     index: u32,
 }
 
+/// A standard stream of a child. `None` means the command did not pipe this stream or you took it.
+/// A requested stream gives its pipe end or the reason that the driver closed that end.
+/// A failure leaves the child, its exit status and the other streams with you.
+pub type ChildPipe<T> = Option<Result<T, Refused<()>>>;
+
 /// A child process that a driver owns, from [`Driver::spawn`], [`Driver::adopt_child`], or, on
 /// Linux, `Driver::adopt_pidfd`.
 ///
@@ -318,7 +323,7 @@ struct ChildId {
 /// let spawn = driver.spawn(command, ChildOptions::new())?;
 /// let mut child = run(&mut driver, spawn)???;
 ///
-/// let mut stdout = child.stdout.take().unwrap();
+/// let mut stdout = child.stdout.take().expect("the command pipes its output")?;
 /// let receive = driver.recv(&mut stdout, Backing::from(Vec::with_capacity(64)))?;
 /// let (received, buffer) = run(&mut driver, receive)??;
 /// assert_eq!((received?, buffer.bytes()), (6, &b"hello\n"[..]));
@@ -335,11 +340,11 @@ struct ChildId {
 #[derive(Debug)]
 pub struct Child {
     /// The write end of the standard input, when the command piped it.
-    pub stdin: Option<PipeWriter>,
+    pub stdin: ChildPipe<PipeWriter>,
     /// The read end of the standard output, when the command piped it.
-    pub stdout: Option<PipeReader>,
+    pub stdout: ChildPipe<PipeReader>,
     /// The read end of the standard error, when the command piped it.
-    pub stderr: Option<PipeReader>,
+    pub stderr: ChildPipe<PipeReader>,
     pub(crate) state: ChildState,
 }
 
@@ -470,9 +475,7 @@ fn status(info: &SigInfo) -> ExitStatus {
 pub(crate) struct Spawned {
     process: Process,
     pid: u32,
-    stdin: Option<PipeEnd>,
-    stdout: Option<PipeEnd>,
-    stderr: Option<PipeEnd>,
+    pipes: [Option<PipeEnd>; 3],
 }
 
 /// Take an existing pidfd before trying to open another descriptor at the file limit.
@@ -501,9 +504,11 @@ fn spawned(mut child: std::process::Child) -> Result<Spawned, (io::Error, std::p
     Ok(Spawned {
         process,
         pid,
-        stdin: stdin.map(PipeEnd::from),
-        stdout: stdout.map(PipeEnd::from),
-        stderr: stderr.map(PipeEnd::from),
+        pipes: [
+            stdin.map(PipeEnd::from),
+            stdout.map(PipeEnd::from),
+            stderr.map(PipeEnd::from),
+        ],
     })
 }
 
@@ -518,9 +523,11 @@ fn spawned(mut child: std::process::Child, job: Option<OwnedHandle>) -> Spawned 
             job,
         },
         pid,
-        stdin: stdin.map(PipeEnd::from),
-        stdout: stdout.map(PipeEnd::from),
-        stderr: stderr.map(PipeEnd::from),
+        pipes: [
+            stdin.map(PipeEnd::from),
+            stdout.map(PipeEnd::from),
+            stderr.map(PipeEnd::from),
+        ],
     }
 }
 
@@ -1211,14 +1218,7 @@ fn adopted(mut child: std::process::Child, tree: Tree) -> Result<Spawned, (Reaso
         #[cfg(unix)]
         Ok(()) => spawned(child).map_err(|(_, child)| (Reason::Unsupported, child)),
         #[cfg(target_os = "windows")]
-        Ok(()) => {
-            // Only our own commands request asynchronous pipes at creation.
-            let mut child = spawned(child, None);
-            for pipe in [&mut child.stdin, &mut child.stdout, &mut child.stderr] {
-                *pipe = pipe.take().filter(super::pipe::waits);
-            }
-            Ok(child)
-        }
+        Ok(()) => Ok(spawned(child, None)),
         Err(reason) => Err((reason, child)),
     }
 }
@@ -1238,9 +1238,7 @@ fn adopted_pidfd(process: OwnedFd, tree: Tree) -> Result<Spawned, (Reason, Owned
         Ok(pid) => Ok(Spawned {
             process,
             pid,
-            stdin: None,
-            stdout: None,
-            stderr: None,
+            pipes: [const { None }; 3],
         }),
         Err(reason) => Err((reason, process)),
     }
@@ -1257,9 +1255,7 @@ fn adopted_process(
         Ok(pid) => Ok(Spawned {
             process: Process { handle, job },
             pid,
-            stdin: None,
-            stdout: None,
-            stderr: None,
+            pipes: [const { None }; 3],
         }),
         Err(reason) => Err((reason, (handle, job))),
     }
@@ -1314,7 +1310,22 @@ pub(crate) struct Registration {
     id: ChildId,
     pid: u32,
     exit: Exit,
-    pipes: [Option<PipeEnd>; 3],
+    pipes: [ChildPipe<PipeEnd>; 3],
+}
+
+#[cfg(any(movable_io, target_os = "windows"))]
+impl Registration {
+    /// Close only the ends whose mode cannot support the operation.
+    fn check_pipes(mut self, ready: impl Fn(&PipeEnd) -> bool) -> Self {
+        for pipe in &mut self.pipes {
+            if let Some(Ok(end)) = pipe
+                && !ready(end)
+            {
+                *pipe = Some(Err(Refused::new(Reason::Unsupported, ())));
+            }
+        }
+        self
+    }
 }
 
 /// The child that the end of a spawn gives: a child of the driver, or a movable child.
@@ -1334,9 +1345,7 @@ pub(crate) enum Registered {
 pub(crate) struct MovableChild {
     pub(crate) pid: u32,
     pub(crate) exit: MovableExit,
-    pub(crate) stdin: Option<PipeEnd>,
-    pub(crate) stdout: Option<PipeEnd>,
-    pub(crate) stderr: Option<PipeEnd>,
+    pub(crate) pipes: [ChildPipe<PipeEnd>; 3],
 }
 
 /// The lock of the slot of a movable child at its home, through which a signal reaches the child
@@ -1381,10 +1390,10 @@ pub(super) fn abandon(resources: &mut super::Resources, held: Held) {
         ..
     } = held.payload
     {
-        if let Some(input) = child.stdin {
+        if let Some(Ok(input)) = child.stdin {
             drop(resources.release(input.write.resource));
         }
-        for output in [child.stdout, child.stderr].into_iter().flatten() {
+        for output in [child.stdout, child.stderr].into_iter().flatten().flatten() {
             drop(resources.release(output.read.resource));
         }
     }
@@ -1425,9 +1434,10 @@ fn registered(result: i32, held: &mut Held) -> io::Result<Registered> {
 impl Driver {
     /// Spawns `command` as a child of the driver, with `options`. The spawn runs as a job of the
     /// blocking service of [`Driver::use_blocking`], because process creation blocks. The future
-    /// gives the [`Child`], with a pipe end of the driver for each standard stream that the command
-    /// pipes ([`std::process::Stdio::piped`]), or the error of the spawn. If you drop the future,
-    /// the job still runs. The driver closes the unclaimed pipe ends and applies the child's [`End`].
+    /// gives the [`Child`] or a launch error. Each [`ChildPipe`] reports its own registration result.
+    /// A failed pipe closes. You still get the child and all other streams.
+    /// If you drop the future, the job still runs. The driver closes the unclaimed pipe ends
+    /// and applies the child's [`End`].
     ///
     /// While its job runs, a spawn holds an operation slot, a job slot of the service, and three
     /// resource slots for the pipe ends. Each child holds a child slot ([`Config::children`]) until
@@ -1525,8 +1535,8 @@ impl Driver {
 
     /// Takes `child`, which the caller started, for example suspended or with its own launcher,
     /// with `options`. The driver sets the mode of each piped stream as for [`Driver::adopt_reader`]
-    /// and [`Driver::adopt_writer`]. On Windows, a pipe end with no overlapped I/O closes, as
-    /// [`Driver::adopt_reader`] refuses it. Its tree is [`Tree::Alone`], or on Linux and macOS
+    /// and [`Driver::adopt_writer`]. On Windows, a pipe with no overlapped I/O closes. Its
+    /// [`ChildPipe`] reports [`Reason::Unsupported`]. The tree is [`Tree::Alone`], or on Linux and macOS
     /// `Tree::Made` when the hook of the caller made the child lead a group.
     ///
     /// # Errors
@@ -1638,7 +1648,11 @@ impl Driver {
             }
         };
         self.children.claim(index, exit, options, owner);
-        Ok(self.register(index, exit, spawned))
+        let registration = self.register(index, exit, spawned);
+        // Only our own commands request asynchronous pipes at creation.
+        #[cfg(target_os = "windows")]
+        let registration = registration.check_pipes(super::pipe::waits);
+        Ok(registration)
     }
 
     /// Sends `signal` to `child`, so that a reused process ID is never the target: on Linux through
@@ -1701,6 +1715,10 @@ impl Driver {
     ///
     /// A refusal, with `child`, that gives [`Reason::Resource`] when another driver made the child.
     /// That driver applies the end at a close or a drop of the child.
+    #[expect(
+        clippy::result_large_err,
+        reason = "a refused close returns the child with its streams intact"
+    )]
     pub fn close_child(&mut self, child: Child) -> Result<(), Refused<Child>> {
         self.close_child_state(child.state).map_err(|refused| Refused {
             reason: refused.reason,
@@ -1747,13 +1765,7 @@ impl Driver {
     /// room for the entry. Gives the child with the parent ends of its piped standard streams.
     #[expect(unsafe_code, reason = "the entry of the exit operation names its own payload")]
     fn register(&mut self, index: u32, exit: OpId, spawned: Spawned) -> Registration {
-        let Spawned {
-            process,
-            pid,
-            stdin,
-            stdout,
-            stderr,
-        } = spawned;
+        let Spawned { process, pid, pipes } = spawned;
         let child = number(&process);
         let (end, owner) = self
             .children
@@ -1781,7 +1793,7 @@ impl Driver {
             },
             pid,
             exit: Exit::Waiting(self.completion(exit, end == End::Kill)),
-            pipes: [stdin, stdout, stderr],
+            pipes: pipes.map(|end| end.map(Ok)),
         }
     }
 
@@ -1797,15 +1809,22 @@ impl Driver {
         // The home has exclusive access through all three adoptions. Release this reservation once,
         // even if the backend refuses a pipe. Other spawns keep their reservations.
         self.resources.unreserve(reserved);
-        let mut pipe = |end: Option<PipeEnd>, half| self.resources.adopt_pipe(end?, half).ok();
-        let stdin = pipe(stdin, Half::Write).map(|resource| PipeWriter {
-            write: WriteHalf { resource },
+        let mut pipe = |end: Result<PipeEnd, _>, half| {
+            self.resources
+                .adopt_pipe(end?, half)
+                .map_err(|(reason, _)| Refused::new(reason, ()))
+        };
+        let stdin = stdin.map(|end| {
+            pipe(end, Half::Write).map(|resource| PipeWriter {
+                write: WriteHalf { resource },
+            })
         });
-        let stdout = pipe(stdout, Half::Read).map(|resource| PipeReader {
-            read: ReadHalf { resource },
-        });
-        let stderr = pipe(stderr, Half::Read).map(|resource| PipeReader {
-            read: ReadHalf { resource },
+        let [stdout, stderr] = [stdout, stderr].map(|end| {
+            end.map(|end| {
+                pipe(end, Half::Read).map(|resource| PipeReader {
+                    read: ReadHalf { resource },
+                })
+            })
         });
         Child {
             stdin,
@@ -1820,25 +1839,17 @@ impl Driver {
     /// thread. Windows pipe ends already support overlapped I/O.
     #[cfg(movable_io)]
     fn movable_child(&self, registration: Registration) -> MovableChild {
-        let Registration {
-            id,
-            pid,
-            exit,
-            pipes: [stdin, stdout, stderr],
-        } = registration;
         #[cfg(unix)]
-        let [stdin, stdout, stderr] = [stdin, stdout, stderr]
-            .map(|end| end.filter(|fd| super::pipe::set_nonblocking(std::os::fd::AsFd::as_fd(fd), self.polls_pipes())));
+        let registration = registration
+            .check_pipes(|fd| super::pipe::set_nonblocking(std::os::fd::AsFd::as_fd(fd), self.polls_pipes()));
         MovableChild {
-            pid,
+            pid: registration.pid,
             exit: MovableExit {
                 locks: alloc::sync::Arc::clone(&self.children.unreaped),
-                index: id.index,
-                exit,
+                index: registration.id.index,
+                exit: registration.exit,
             },
-            stdin,
-            stdout,
-            stderr,
+            pipes: registration.pipes,
         }
     }
 

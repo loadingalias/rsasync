@@ -1476,7 +1476,7 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
                 .await
                 .unwrap()
                 .unwrap();
-            let mut stdout = child.stdout.take().unwrap();
+            let mut stdout = child.stdout.take().unwrap().unwrap();
             let mut output = Vec::new();
             loop {
                 let (received, bytes) = stdout.recv(buffer()).unwrap().await.unwrap();

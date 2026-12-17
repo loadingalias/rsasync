@@ -16,17 +16,18 @@ use crate::driver::{self, ChildOptions, Cleanup, Driver, Refused, Resource, Sign
 use crate::task::with_driver;
 
 /// A child process whose home is the driver of the owner of this thread.
+/// Each [`driver::ChildPipe`] reports its own result. A pipe failure leaves the child with you.
 ///
 /// Its end policy applies at [`Child::close`], at its drop, and at the end of its home: a child with
 /// `End::Kill` dies, and a child with `End::Keep` runs on, and the driver still reaps it.
 #[derive(Debug)]
 pub struct Child {
     /// The write end of the standard input, when the command piped it.
-    pub stdin: Option<PipeWriter>,
+    pub stdin: driver::ChildPipe<PipeWriter>,
     /// The read end of the standard output, when the command piped it.
-    pub stdout: Option<PipeReader>,
+    pub stdout: driver::ChildPipe<PipeReader>,
     /// The read end of the standard error, when the command piped it.
-    pub stderr: Option<PipeReader>,
+    pub stderr: driver::ChildPipe<PipeReader>,
     inner: driver::ChildState,
     _home: Home,
 }
@@ -34,20 +35,11 @@ pub struct Child {
 impl Child {
     /// The child `child`, whose pipe ends get the home that `cleanup` gives.
     fn new(child: driver::Child, cleanup: impl Fn(Resource) -> Cleanup) -> Self {
-        let stdin = child.stdin.map(|end| {
-            let home = cleanup(end.resource());
-            PipeWriter::new(end, home)
-        });
-        let [stdout, stderr] = [child.stdout, child.stderr].map(|end| {
-            end.map(|end| {
-                let home = cleanup(end.resource());
-                PipeReader::new(end, home)
-            })
-        });
+        let reader = |pipe: driver::ChildPipe<_>| pipe.map(|end| end.map(|end| PipeReader::new(end, &cleanup)));
         Self {
-            stdin,
-            stdout,
-            stderr,
+            stdin: child.stdin.map(|end| end.map(|end| PipeWriter::new(end, &cleanup))),
+            stdout: reader(child.stdout),
+            stderr: reader(child.stderr),
             inner: child.state,
             _home: Home::default(),
         }

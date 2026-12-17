@@ -143,7 +143,7 @@ pub use file::{Alignment, Buffers, Cache, Directory, File, Incomplete, Length, O
 pub use ipc::Sid;
 pub use ipc::{IpcListener, IpcStream, Peer, Stale};
 pub use pipe::{PipeReader, PipeWriter};
-pub use process::{Child, ChildOptions, End, SignalChildError, Tree, Wait};
+pub use process::{Child, ChildOptions, ChildPipe, End, SignalChildError, Tree, Wait};
 pub use signal::{Escalation, Recv, Signal, SignalError, SignalStream};
 pub use tcp::{
     Accepted, Close, Closed, ReadHalf, Regions, SendCount, SendLimits, Socket, TcpListener, TcpOptions, TcpStream,
@@ -177,6 +177,8 @@ pub(crate) use file::{
 pub(crate) use ipc::Listening;
 #[cfg(movable_io)]
 pub(crate) use pipe::End as PipeEnd;
+#[cfg(movable_io)]
+pub(crate) use plain::Room;
 #[cfg(all(movable_io, linux_kernel))]
 pub(crate) use plain::recv_now;
 #[cfg(movable_io)]
@@ -185,8 +187,6 @@ pub(crate) use plain::{
     options as plain_options, peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
     udp_socket as plain_udp_socket,
 };
-#[cfg(movable_io)]
-pub(crate) use plain::{Room, unroomed};
 #[cfg(movable_io)]
 pub(crate) use plain::{Single, opened_file as plain_opened_file};
 #[cfg(movable_io)]
@@ -894,7 +894,6 @@ pub struct Refused<T> {
 
 impl<T> Refused<T> {
     /// A refusal with `reason` that gives `value` back.
-    #[cfg(local_io)]
     pub(crate) const fn new(reason: Reason, value: T) -> Self {
         Self { reason, value }
     }

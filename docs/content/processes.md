@@ -70,7 +70,7 @@ command.arg("hello").stdout(Stdio::piped());
 let spawn = driver.spawn(command, ChildOptions::new())?;
 let mut child = run(&mut driver, spawn)???;
 
-let mut stdout = child.stdout.take().unwrap();
+let mut stdout = child.stdout.take().expect("the command pipes its output")?;
 let receive = driver.recv(&mut stdout, Backing::from(Vec::with_capacity(64)))?;
 let (received, buffer) = run(&mut driver, receive)??;
 assert_eq!((received?, buffer.bytes()), (6, &b"hello\n"[..]));
@@ -93,8 +93,7 @@ On Unix, the [pipe backend](pipes.md#backends) determines the mode of each end.
 The driver sets `O_NONBLOCK` for readiness polling and clears it for direct io_uring reads and writes.
 On Windows, the driver requests overlapped I/O when it starts a command.
 When you give it an existing child, the driver checks each pipe handle.
-It closes an end that cannot use overlapped I/O. The corresponding field of the child is `None`.
-Check each required stream before you use it.
+It closes an end that cannot use overlapped I/O. That [stream](#standard-streams) reports `Reason::Unsupported`.
 Use `Tree::Alone` or, on Linux and macOS, `Tree::Made` if your hook made the child lead a group.
 
 An adoption refuses, gives the `std::process::Child` back, and changes nothing:
@@ -200,11 +199,25 @@ child:
 
 ## Standard streams
 
-A stream that the command pipes (`Stdio::piped()`) is a pipe end of the driver: `child.stdin` is a
-`PipeWriter`, and `child.stdout` and `child.stderr` are `PipeReader`s. Each one is a resource of its
-own, under the rules of [Pipes on the driver](pipes.md). So you write the input while both outputs
-drain, and no full pipe stops the child. Close each pipe end that you take: a dropped pipe end
-keeps its descriptor until teardown.
+Each child has three `driver::ChildPipe<T>` fields. The input holds a `PipeWriter`. Each output holds a `PipeReader`.
+The same rules apply to driver, local and movable children.
+
+| Field value | Meaning |
+| --- | --- |
+| `None` | The command did not pipe this stream, or you already took it |
+| `Some(Ok(pipe))` | You can use the pipe |
+| `Some(Err(failure))` | The runtime closed this end. Call `failure.reason()` for the cause |
+
+A pipe failure can occur after the child starts. Keep the child and handle its other streams.
+Wait for its status or end it according to your policy. A second launch can repeat work.
+
+To migrate from `Option<T>`, use `child.stdout.take().transpose()?` for an optional output.
+For a required output, use `child.stdout.take().ok_or("missing stdout")??`.
+Handle the error before you leave the scope if you need the child's status.
+
+Write the input while you drain both outputs. This prevents a full pipe from stopping the child.
+On the [driver](pipes.md), close each successful end. A dropped driver pipe holds its descriptor until teardown.
+Local and movable ends close on drop.
 
 ## Signals and kill
 
@@ -353,7 +366,7 @@ A movable child waits for its exit with a poll and one nonblocking `waitid` at i
 io_uring with `Route::Ring` for `Call::WaitChild`. `IORING_OP_WAITID` reaps in the kernel, under no
 lock that a signal on another worker can take. The cost is one system call for each exit.
 
-A movable child takes no resource slot of a driver for its pipe ends. The memory of each pipe end
-is charged to the budget of the runtime. A spawn takes it when the spawn ends, and a refusal gives
-`OutOfMemory` from the future and drops the child, so its end policy applies. An adoption takes it
+A movable child uses no driver resource slots for its pipes. The runtime charges each end to its budget.
+After launch, a failed charge reports `Reason::Budget` or `Reason::Allocation` on that stream.
+The spawn still gives you the child and its other streams. An adoption reserves the memory
 first, and a refusal gives the child back with `Reason::Budget` or `Reason::Allocation`.

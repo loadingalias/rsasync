@@ -1953,6 +1953,41 @@ fn killed(status: std::process::ExitStatus) -> bool {
     }
 }
 
+/// A pipe budget refusal after launch must leave the caller its kept child and its exit status.
+fn a_movable_pipe_budget_refusal_preserves_the_running_child(backend: Backend) {
+    #[cfg(target_os = "windows")]
+    crate::driver::tests::run_role();
+    let budget = crate::capacity::Budget::new(core::num::NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .budget(budget.clone())
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            let mut command = child(
+                backend,
+                "a_movable_pipe_budget_refusal_preserves_the_running_child",
+                "exit",
+            );
+            command.stdin(Stdio::piped());
+            let mut spawn = Child::spawn(command, ChildOptions::new()).unwrap();
+            let mut child = poll_fn(|cx| {
+                let _held = budget.reserve(budget.available()).unwrap();
+                Pin::new(&mut spawn).poll(cx)
+            })
+            .await
+            .unwrap()
+            .expect("the child already started");
+            assert_eq!(child.stdin.take().unwrap().unwrap_err().reason(), Reason::Budget);
+            assert!(child.stdout.is_none() && child.stderr.is_none());
+            assert_eq!(child.wait().await.unwrap().unwrap().code(), Some(3));
+        })
+        .unwrap();
+    assert!(!runtime.shutdown().expired());
+    assert_eq!(budget.available(), budget.bound());
+}
+
 /// R412: each call of a movable child runs while its task moves, with the outcome of the local
 /// type. The home of each child is the worker that spawns it. The wait starts there and gives the
 /// status on the other worker, while the pipe ends of the child move with the task. Each kill
@@ -1971,8 +2006,8 @@ fn a_movable_child_runs_each_call_while_its_task_moves(backend: Backend) {
             command.stdin(Stdio::piped()).stderr(Stdio::piped());
             let spawn = Child::spawn(command, ChildOptions::new()).unwrap();
             let mut line = spawn.await.unwrap().unwrap();
-            let mut stdin = line.stdin.take().unwrap();
-            let mut stderr = line.stderr.take().unwrap();
+            let mut stdin = line.stdin.take().unwrap().unwrap();
+            let mut stderr = line.stderr.take().unwrap().unwrap();
             let mut wait = line.wait();
             let blocked = away_from(home).await;
             assert!(poll_once(&mut wait).await.is_pending());
@@ -2033,7 +2068,7 @@ fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Back
             std::os::windows::process::CommandExt::async_pipes(&mut command, true);
             let started = command.spawn().unwrap();
             let mut adopted = Child::adopt(started, ChildOptions::new()).unwrap();
-            let stdin = adopted.stdin.take().unwrap();
+            let stdin = adopted.stdin.take().unwrap().unwrap();
             let blocked = away_from(home).await;
             // The close of the input ends the read of the child.
             stdin.close().unwrap().await.unwrap();
@@ -2448,6 +2483,7 @@ backends! {
     a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker,
     a_movable_signal_stream_reports_on_the_other_worker,
     movable_pipe_ends_run_each_call_while_their_task_moves,
+    a_movable_pipe_budget_refusal_preserves_the_running_child,
     a_movable_child_runs_each_call_while_its_task_moves,
     a_movable_task_adopts_children_and_closes_one_by_its_end_policy,
     a_movable_ipc_stream_runs_each_call_while_its_task_moves,
