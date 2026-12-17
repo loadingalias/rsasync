@@ -224,8 +224,8 @@ pub(super) enum Backend {
     /// service of the case.
     #[cfg(linux_kernel)]
     Epoll,
-    /// The io_uring ring with its file table (`Files::Registered`): each operation of a socket or a
-    /// pipe names its place in the table. A kernel that keeps the file of an emptied place open
+    /// The io_uring ring with its file table (`Files::Registered`). Sockets, pipes and local file
+    /// operations use the table. A kernel that keeps the file of an emptied place open
     /// gives the ring no table, so the cases there check that the setting keeps each contract.
     #[cfg(linux_kernel)]
     Registered,

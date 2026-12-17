@@ -412,6 +412,24 @@ impl Sqe {
         }
     }
 
+    /// Only file operations with `needs_file` in Linux io_uring/opdef.c accept a fixed file.
+    /// In particular, a path operation takes a directory descriptor, even for an empty path.
+    pub(crate) fn file_slot(self, fd: RawFd, place: Option<u32>) -> Self {
+        match (place, self.opcode) {
+            (
+                Some(index),
+                sys::IORING_OP_READ
+                | sys::IORING_OP_WRITE
+                | sys::IORING_OP_READV
+                | sys::IORING_OP_WRITEV
+                | sys::IORING_OP_FSYNC
+                | sys::IORING_OP_FALLOCATE
+                | sys::IORING_OP_FTRUNCATE,
+            ) => self.fixed_file(fd, index),
+            _ => self,
+        }
+    }
+
     /// The entry with the place `place` of the registered file table in place of the descriptor
     /// `fd`, when it names `fd` (`IOSQE_FIXED_FILE`). The kernel then takes no reference of the file
     /// for the operation.

@@ -2048,9 +2048,24 @@ impl Driver {
         entry: impl FnOnce(i32, &mut Held) -> Sqe,
         cancel_on_drop: bool,
     ) -> Result<Completion, Refused<P>> {
+        let mut place = None;
         let fd = match &file {
             Target::Path => Some(CWD),
-            Target::Resource(resource, _) => self.number(*resource, op),
+            Target::Resource(resource, _) => self
+                .resources
+                .get(*resource)
+                .filter(|owned| owned.medium == Medium::File)
+                .and_then(|owned| {
+                    place = owned.place(*resource);
+                    #[cfg(unix)]
+                    {
+                        owned.number()
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        windows::number(handle(owned.file.as_ref()?, op).as_raw_handle())
+                    }
+                }),
             #[cfg(all(movable_io, unix))]
             Target::Plain(fd, _) => Some(fd.as_raw_fd()),
             #[cfg(all(movable_io, target_os = "windows"))]
@@ -2105,30 +2120,9 @@ impl Driver {
         // `open` found room in the queue.
         #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
         unsafe {
-            self.push(id, |held| entry(fd, held));
+            self.push(id, |held| entry(fd, held).file_slot(fd, place));
         }
         Ok(self.completion(id, cancel_on_drop))
-    }
-
-    /// The number of the descriptor of the file `resource` in an entry, while the driver owns it.
-    #[cfg(unix)]
-    fn number(&mut self, resource: Resource, _: Op) -> Option<i32> {
-        let owned = self
-            .resources
-            .get(resource)
-            .filter(|owned| owned.medium == Medium::File)?;
-        owned.fd.as_ref().map(AsRawFd::as_raw_fd)
-    }
-
-    /// The number of the handle of the file `resource` for `op` in an entry, while the driver owns
-    /// it ([`handle`]).
-    #[cfg(target_os = "windows")]
-    fn number(&mut self, resource: Resource, op: Op) -> Option<i32> {
-        let owned = self
-            .resources
-            .get(resource)
-            .filter(|owned| owned.medium == Medium::File)?;
-        windows::number(handle(owned.file.as_ref()?, op).as_raw_handle())
     }
 
     /// A duplicate of the descriptor of the file `resource`, for a job, or `None` when the driver

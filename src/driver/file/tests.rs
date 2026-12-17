@@ -134,6 +134,43 @@ fn allocated(path: &Path) -> u64 {
     u64::try_from(info.allocation).unwrap()
 }
 
+/// Give the table and the ordinary descriptor different files. File data uses the table.
+/// A path operation and an open whose registration failed must use their ordinary descriptors.
+#[cfg(linux_kernel)]
+#[test]
+fn file_data_uses_its_registered_slot_and_a_refused_registration_keeps_the_descriptor() {
+    use std::os::fd::AsRawFd as _;
+
+    use crate::driver::Files;
+
+    let scratch = Scratch::new("registered");
+    let path = scratch.join("plain");
+    let registered = scratch.join("registered");
+    let mut driver = driver(Config::new().files(Files::Registered).delivery(Delivery::Controlled));
+    assert_eq!(driver.report().files(), super::super::tests::registered_files());
+    if driver.report().files() == Files::Registered {
+        let file = open(&mut driver, &path, writable());
+        let ring = driver.queue.ring().unwrap().fd();
+        let other = fs::File::create_new(&registered).unwrap();
+        crate::uring::update_file(ring, file.resource.index, other.as_raw_fd()).unwrap();
+        drop(other);
+        write(&mut driver, &file, b"slot", 0);
+        assert_eq!(fs::read(&registered).unwrap(), b"slot");
+        assert_eq!(file_len(&mut driver, &file), 0);
+        let read = driver.read_at(&file, Backing::from(Vec::with_capacity(4)), 0).unwrap();
+        let (count, buffer) = drive(&mut driver, read).unwrap();
+        assert_eq!(count.unwrap(), 4);
+        assert_eq!(buffer.bytes(), b"slot");
+
+        let close = driver.close_file(file).unwrap();
+        drive(&mut driver, close).unwrap();
+        driver.control().unwrap().fail_next_registration().unwrap();
+    }
+    let file = open(&mut driver, &path, writable());
+    write(&mut driver, &file, b"plain", 0);
+    assert_eq!(fs::read(&path).unwrap(), b"plain");
+}
+
 /// A read gives the exact count of the bytes that it put in, fewer at the end of the file and 0
 /// after it. The exact read of the same range reports that it is incomplete, with that count.
 pub(in crate::driver) fn a_short_read_gives_its_exact_extent_and_the_exact_read_reports_incomplete_progress(

@@ -444,10 +444,14 @@ A limit of 0, other than `children`, gives `Error::Config`, and so does a `resou
 ## Registered files
 
 With `Config::files(Files::Registered)`, an io_uring driver registers a file table at its start,
-with one place for each resource slot. Each socket and pipe that the driver adopts gets the place
-of its slot, and each receive, send, accept, and half-close names that place, so the kernel takes
-no reference of the file for the operation. The close empties the place before it closes the
-descriptor, so the socket closes as with a plain descriptor.
+with one place for each resource slot. A registered operation uses that place instead of acquiring
+a file reference for each call. Close empties the place before it closes the descriptor.
+
+- Sockets and pipes use their places for receive, send, accept and half-close.
+- Local files use their places for reads, writes, vectored I/O, sync, allocation, hole punching and
+  truncation on the ring. Directory sync can also use its place.
+- Path operations keep the ordinary descriptor. This includes `statx` with an empty path, which
+  reads a file's length. Blocking jobs and movable files always use ordinary descriptors.
 
 A close closes its file at once only when the kernel frees the file of an emptied place at once.
 Linux 6.1 frees it up to one second later. A kernel that frees the files of emptied places in
@@ -460,7 +464,6 @@ names the plain descriptors. The probe passed on Linux 7.0 and failed on Linux 6
   the table, and when the probe fails.
 - A resource whose registration fails keeps its plain descriptor, and its operations run on it, with
   no refusal. Under controlled delivery, `Control::fail_next_registration()` makes that failure.
-- The operations of a file, and the operations of a movable resource, name the plain descriptor.
 
 `Files::Plain` is the default, because the measurement on the thread-per-core TCP cell found no
 gain from the table. On two EC2 c8g.4xlarge with Linux 7.0 (2026-11-25), an echo server with four

@@ -265,8 +265,8 @@ pub enum Files {
     /// The ring uses it only where a probe at its start finds that the kernel frees the file of a
     /// place when the place empties, also while other operations of the table run, so that a
     /// close closes its file at once. Linux 6.1 does not, and the driver then names the plain
-    /// descriptors. A resource whose registration fails keeps its plain descriptor, and the
-    /// operations of a file and of a movable resource use the plain descriptor.
+    /// descriptors. File data, sync, space and length changes can use the table. Path operations,
+    /// blocking jobs, movable resources and failed registrations keep their plain descriptors.
     Registered,
 }
 
