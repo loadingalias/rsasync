@@ -74,6 +74,27 @@ def windows_times(kernel, handle):
     return start.value, end.value, (system.value + user.value) * 100
 
 
+def windows_threads(kernel, pid):
+    ids = output("powershell.exe", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).Threads.Id")
+    kernel.OpenThread.restype = kernel.LocalFree.restype = c.c_void_p
+    names = {}
+    for tid in ids.splitlines():
+        # THREAD_QUERY_LIMITED_INFORMATION. A thread can exit after enumeration.
+        thread = c.c_void_p(kernel.OpenThread(0x0800, False, int(tid)))
+        require(thread.value, f"cannot open thread {tid}")
+        try:
+            require(kernel.GetProcessIdOfThread(thread) == pid and tid not in names, f"invalid thread {tid}")
+            name = c.c_wchar_p()
+            require(kernel.GetThreadDescription(thread, c.byref(name)) >= 0, f"cannot read thread name {tid}")
+            try:
+                names[tid] = name.value or ""
+            finally:
+                kernel.LocalFree(name)
+        finally:
+            kernel.CloseHandle(thread)
+    return names
+
+
 def windows(pid, parent):
     with windows_process(pid) as (kernel, handle):
         # PROCESS_MEMORY_COUNTERS_EX2 on 64-bit Windows. Reject an OS that returns only EX.
@@ -84,9 +105,10 @@ def windows(pid, parent):
         start, _, cpu = windows_times(kernel, handle)
         sample = dict(pid=pid, start_ticks=start, private_working_set_bytes=counters[10])
         if parent:
-            ids = output("powershell.exe", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).Threads.Id")
-            threads = [int(value) for value in ids.splitlines()]
-            sample.update(threads=len(threads), thread_ids=threads, cpu_ns=cpu)
+            cycles = c.c_uint64()
+            require(kernel.QueryProcessCycleTime(handle, c.byref(cycles)), "cannot read supervisor cycles")
+            threads = windows_threads(kernel, pid)
+            sample.update(threads=len(threads), thread_names=threads, cpu_ns=cpu, cpu_cycles=cycles.value)
         return sample
 
 
@@ -354,8 +376,8 @@ def check_drain(first, batch):
         require(initial["threads"] == current["threads"], "thread count changed during repeated drains")
         if "tasks" in initial:
             require(initial["tasks"].keys() == current["tasks"].keys(), "supervisor thread replaced between batches")
-        if "thread_ids" in initial:
-            require(set(initial["thread_ids"]) == set(current["thread_ids"]), "supervisor thread replaced between batches")
+        if "thread_names" in initial:
+            require(initial["thread_names"] == current["thread_names"], "supervisor thread replaced between batches")
     batch["idle_delta_bytes"] = batch["drained"]["tree_bytes"] - first["warm"]["tree_bytes"]
 
 

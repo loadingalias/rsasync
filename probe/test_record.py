@@ -130,6 +130,12 @@ class Evidence(unittest.TestCase):
         replaced["warm"]["supervisor"]["tasks"] = {"10": {}, "12": {}}
         with self.assertRaisesRegex(ValueError, "replaced"):
             check(first, replaced)
+        for record, worker in ((first, "11"), (replaced, "12")):
+            supervisor = record["warm"]["supervisor"]
+            del supervisor["tasks"]
+            supervisor["thread_names"] = {"10": "", worker: "rsasync-blocking"}
+        with self.assertRaisesRegex(ValueError, "replaced"):
+            check(first, replaced)
 
     def test_cpu_attribution_keeps_unassigned_time_and_rejects_a_replaced_worker(self):
         def snapshot(cpu, root, worker):

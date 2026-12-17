@@ -153,7 +153,10 @@ An unrelated poll, a missing result or a charge that remains after drain invalid
 
 The observer takes three samples. It records the supervisor CPU time over the full interval and reports the children separately.
 On Windows the recorder reads the [private working set](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2).
-Keep the thread IDs for attribution. Reject a CPU interval below the clock resolution.
+It checks each thread's process ID and records its [description](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreaddescription) by thread ID.
+Count unnamed threads too. Compare the service names with the direct process at the same child count.
+The raw [process cycles](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime) help detect work within one clock tick.
+Keep cycles separate from CPU time. Reject a CPU interval below the clock resolution.
 The floor uses the same command on the calling thread. It times a driver wake, wait and turn for each child.
 `exit_upper_ns` starts just before the last child write and ends when the root resumes from the joined wait.
 It includes the final write and process teardown. A kernel exit timestamp is still necessary for the exit latency ratio.
