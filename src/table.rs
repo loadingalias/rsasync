@@ -180,6 +180,15 @@ pub(crate) enum Cause {
     Close,
 }
 
+impl Cause {
+    const fn bit(self) -> u64 {
+        match self {
+            Self::Consumer => CANCEL,
+            Self::Close => CLOSE,
+        }
+    }
+}
+
 /// A request that another thread posts to the home of an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Request {
@@ -530,31 +539,40 @@ impl Requests {
         self.0.head.load(Ordering::Acquire) == NIL
     }
 
-    /// Records `request` in the entry of the slot of `id`. Requests for one operation combine. A
-    /// request for an older generation than the entry holds is stale, and it changes nothing.
+    /// Publish the final cancellation and the end of interest in one update of the same generation.
+    pub(crate) fn end_interest(&self, id: OpId, cancel: Option<Cause>) {
+        self.post_bits(id, END_INTEREST | cancel.map_or(0, Cause::bit));
+    }
+
     pub(crate) fn post(&self, id: OpId, request: Request) {
+        self.post_bits(
+            id,
+            match request {
+                Request::Cancel(cause) => cause.bit(),
+                Request::EndInterest => END_INTEREST,
+            },
+        );
+    }
+
+    /// Combine requests for the same operation. Ignore a request for an older generation.
+    fn post_bits(&self, id: OpId, bits: u64) {
         let Some(entry) = self.0.entries.get(id.index as usize) else {
             return;
-        };
-        let bit = match request {
-            Request::Cancel(Cause::Consumer) => CANCEL,
-            Request::Cancel(Cause::Close) => CLOSE,
-            Request::EndInterest => END_INTEREST,
         };
         let own = u64::from(id.generation) << 32 | QUEUED;
         let mut word = entry.word.load(Ordering::Relaxed);
         loop {
             let held = (word >> 32) as u32;
             let new = if word == 0 {
-                own | bit
+                own | bits
             } else if held == id.generation {
-                word | bit
+                word | bits
             } else if held.wrapping_sub(id.generation).cast_signed() > 0 {
                 // The entry holds a newer operation of the slot: this request is stale.
                 return;
             } else {
                 // The entry holds a stale request. It is in the list already.
-                own | bit
+                own | bits
             };
             // AcqRel: see `Table::take_requests`.
             match entry

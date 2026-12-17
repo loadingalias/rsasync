@@ -603,13 +603,17 @@ struct Tail {
     kept: bool,
 }
 
-impl Drop for Tail {
-    /// No consumer takes the result any more, because the resource dropped or its close takes each
-    /// operation. The home cancels the operation, a send too, as a close does, unless it
-    /// [`runs_alone`].
-    fn drop(&mut self) {
-        if !runs_alone(self.kind) {
-            self.completion.cancel(Cause::Close);
+impl Tail {
+    /// A final drop ends interest and cancels even a send. A dropped future alone leaves the
+    /// operation in the direction for its next consumer.
+    const fn new(mut completion: Completion, kind: Kind) -> Self {
+        if !runs_alone(kind) {
+            completion.cancel_on_drop = Some(Cause::Close);
+        }
+        Self {
+            completion,
+            kind,
+            kept: false,
         }
     }
 }
@@ -1189,11 +1193,7 @@ impl Direction {
                 ..held(value)
             }
         })?;
-        self.tail = Some(Tail {
-            completion,
-            kind,
-            kept: false,
-        });
+        self.tail = Some(Tail::new(completion, kind));
         Ok(())
     }
 
@@ -1269,11 +1269,7 @@ impl Direction {
     /// The place of the operation of `completion`, which has no resource.
     const fn of(completion: Completion, kind: Kind) -> Self {
         Self {
-            tail: Some(Tail {
-                completion,
-                kind,
-                kept: false,
-            }),
+            tail: Some(Tail::new(completion, kind)),
             chain: None,
         }
     }

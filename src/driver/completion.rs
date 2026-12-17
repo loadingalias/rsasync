@@ -17,8 +17,8 @@ use super::{Held, Shared};
 pub(crate) struct Completion {
     pub(super) shared: Arc<Shared>,
     id: OpId,
-    /// A drop asks the home to cancel the operation: a receive, not a send.
-    cancel_on_drop: bool,
+    /// The cause to send with the end of interest when this consumer drops.
+    pub(super) cancel_on_drop: Option<Cause>,
     /// Where the consumer polls the operation.
     #[cfg(local_io)]
     consumer: Consumer,
@@ -30,7 +30,7 @@ impl Completion {
         Self {
             shared,
             id,
-            cancel_on_drop,
+            cancel_on_drop: cancel_on_drop.then_some(Cause::Consumer),
             #[cfg(local_io)]
             consumer: Consumer::Any,
             done: false,
@@ -172,9 +172,9 @@ impl Drop for Completion {
                 return;
             }
         }
-        self.shared.requests.post(self.id, Request::EndInterest);
-        if self.cancel_on_drop {
-            self.shared.requests.post(self.id, Request::Cancel(Cause::Consumer));
+        // The home can finish cancellation and park as soon as it sees the wake.
+        self.shared.requests.end_interest(self.id, self.cancel_on_drop);
+        if self.cancel_on_drop.is_some() {
             self.shared.wake();
         }
     }

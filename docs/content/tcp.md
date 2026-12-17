@@ -671,11 +671,13 @@ runtime.block_on(async {
 
 The rules of this page apply, with these differences from the local types:
 
-- A dropped `recv_selected` future that called no `cancel()` does not cancel its receive. The
-  receive runs on at its home, and the next `recv_selected` of the stream, on any worker, takes
-  it over with no submission: `Operation::id` gives the identity of that receive. A plain `recv`
-  or the close cancels it. `poll_recv_selected(cx)` uses this rule: the stream keeps its receive
-  between two polls, and a `recv_selected()` takes it over.
+- If you drop a `recv_selected` future without calling `cancel()`, the receive continues at its home.
+  The next `recv_selected` on any worker takes it over without a new submission.
+  `Operation::id` gives the same identity. The stream also keeps the receive between calls to
+  `poll_recv_selected(cx)`. A plain `recv` or a close cancels it.
+- Dropping the stream on another thread wakes the home to cancel a pending receive.
+  With [`Close::Reset`](#a-close-that-resets), the peer gets the reset when the last descriptor closes.
+  You need no further poll or runtime shutdown.
 - Each direction still runs one operation at a time, and a dropped receive leaves its bytes to
   the next receive. The stream keeps a dropped operation, not a driver. An operation that starts
   while a dropped one of its direction still runs gets its slot at once, at the driver of its own

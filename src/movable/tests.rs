@@ -346,6 +346,76 @@ fn the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection(backen
     assert_eq!(next.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 }
 
+/// A completed receive can hold the last socket reference. No other work wakes its home.
+fn a_remote_drop_resets_the_peer_without_another_turn_from_the_caller(backend: Backend) {
+    use core::task::{Context, Waker};
+
+    struct Waiter(mpsc::Sender<()>, Duration);
+
+    impl alloc::task::Wake for Waiter {
+        fn wake(self: Arc<Self>) {
+            self.0.send(()).unwrap();
+        }
+    }
+
+    impl Drop for Waiter {
+        fn drop(&mut self) {
+            // Give a premature close wake time to finish cancellation and park the worker.
+            if !self.1.is_zero() {
+                thread::sleep(self.1);
+            }
+        }
+    }
+
+    let slot = core::alloc::Layout::from_size_align(64, 64).unwrap();
+    let runtime = Runtime::builder()
+        .movable_workers(1)
+        .receive_buffers(Some(crate::runtime::ReceiveBuffers::new(
+            core::num::NonZeroU32::MIN,
+            slot,
+        )))
+        .driver(Config::new().backend(backend).operations(1))
+        .build()
+        .unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    // Reuse the only operation slot and receive buffer after each reset.
+    for (delay, send) in [(80, false), (0, false), (0, true)] {
+        let mut peer = connect(listener.local_addr().unwrap());
+        let socket = OwnedFd::from(listener.accept().unwrap().0);
+        let (ready, received) = mpsc::channel();
+        let task = runtime
+            .handle()
+            .unwrap()
+            .spawn_movable(async move {
+                let mut stream = TcpStream::adopt(socket).unwrap();
+                stream
+                    .set_options(TcpOptions {
+                        close: Some(Close::Reset),
+                        ..TcpOptions::default()
+                    })
+                    .unwrap();
+                let waker = Waker::from(Arc::new(Waiter(ready, Duration::from_millis(delay))));
+                assert!(stream.poll_recv_selected(&mut Context::from_waker(&waker)).is_pending());
+                stream
+            })
+            .unwrap();
+        let Outcome::Completed(stream) = task.join_blocking() else {
+            panic!("the receive did not start");
+        };
+        if send {
+            peer.write_all(b"x").unwrap();
+            received.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        drop(stream);
+        peer.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+        let error = peer.read(&mut [0]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    let report = runtime.shutdown();
+    assert!(!report.expired());
+    assert_eq!(report.workers()[0].debt(), 0);
+}
+
 /// R418 on the movable surface: with one worker of 4 receive buffers, 4 streams hold each buffer,
 /// a fifth stream with data waits with no `ENOBUFS`, and the drop of one held buffer on another
 /// thread gives the fifth receive its data.
@@ -2408,6 +2478,7 @@ backends! {
     a_movable_task_adopts_a_connected_socket_that_the_caller_also_holds,
     a_movable_stream_gives_the_addresses_that_its_peer_sees,
     the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection,
+    a_remote_drop_resets_the_peer_without_another_turn_from_the_caller,
     a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
     a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once,
     a_wake_from_no_worker_goes_to_the_worker_that_waits_and_not_to_one_that_runs_a_local_task,

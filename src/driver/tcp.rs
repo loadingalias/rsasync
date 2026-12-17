@@ -3263,20 +3263,17 @@ impl Driver {
         true
     }
 
-    /// The future of `id`, an operation of this driver when `shared` is its own, dropped on the
-    /// thread of the home: its interest ends now, and a running operation is cancelled when
-    /// `cancel` is true, as the requests of the drop do ([`Request`](crate::table::Request)). Gives
-    /// `false`, and changes nothing, for an operation of another driver.
+    /// End interest and apply the drop's cancellation at the home. Return false for another driver.
     #[cfg(local_io)]
-    pub(super) fn forgo_now(&mut self, shared: &Arc<super::Shared>, id: OpId, cancel: bool) -> bool {
+    pub(super) fn forgo_now(&mut self, shared: &Arc<super::Shared>, id: OpId, cancel: Option<Cause>) -> bool {
         if !Arc::ptr_eq(shared, &self.shared) {
             return false;
         }
         self.consumers.clear(id);
-        match self.table.end_interest(id) {
-            Some(ended) => self.claimed(id, ended),
-            None if cancel => self.cancel(id, Cause::Consumer),
-            None => {}
+        if let Some(ended) = self.table.end_interest(id) {
+            self.claimed(id, ended);
+        } else if let Some(cause) = cancel {
+            self.cancel(id, cause);
         }
         true
     }
