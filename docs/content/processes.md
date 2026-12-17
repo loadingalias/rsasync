@@ -89,7 +89,10 @@ On Linux, it takes the pidfd if the child already has one. Otherwise it opens on
 If that fails, the refusal returns the child with all its pipes.
 On Unix, the [pipe backend](pipes.md#backends) determines the mode of each end.
 The driver sets `O_NONBLOCK` for readiness polling and clears it for direct io_uring reads and writes.
-On Windows, the driver needs pipe handles that support overlapped I/O.
+On Windows, the driver requests overlapped I/O when it starts a command.
+When you give it an existing child, the driver checks each pipe handle.
+It closes an end that cannot use overlapped I/O. The corresponding field of the child is `None`.
+Check each required stream before you use it.
 Use `Tree::Alone` or, on Linux and macOS, `Tree::Made` if your hook made the child lead a group.
 
 An adoption refuses, gives the `std::process::Child` back, and changes nothing:
@@ -171,7 +174,7 @@ child:
 | io_uring on Linux 6.7 and later | `Route::Ring` | `IORING_OP_WAITID` on the process descriptor, which reaps the child and writes the status |
 | io_uring on Linux 6.1 to 6.6 | `Route::Poll` | A poll of the process descriptor on the ring. When the descriptor is readable, the driver reaps the child with one nonblocking `waitid` |
 | [epoll](epoll.md) | `Route::Poll` | epoll waits for the process descriptor to become readable, then the driver reaps the child with one nonblocking `waitid` |
-| [kqueue](kqueue.md), on macOS | `Route::Poll` | kqueue waits for the exit event of the process (`EVFILT_PROC` with `NOTE_EXIT`), then the driver reaps the child with one nonblocking `waitid` of its process ID. A registration that finds no process, because the child ended first, is the exit event |
+| [kqueue](kqueue.md), on macOS | `Route::Poll` | `EVFILT_PROC` with `NOTE_EXIT` tells the driver to check the status with nonblocking `waitid`. If the child already exited, the driver checks immediately. An early event starts the timer below only if the status is unavailable. |
 | [IOCP](iocp.md) and IoRing, on Windows | `Route::Port` | A wait completion packet associates the process handle with the port, and the port takes one packet at the exit. Then the driver takes the exit code (`GetExitCodeProcess`) and closes the handle. A system that refuses the association ends the wait with its error |
 
 - A child that ended before the operation started gives its status at once.

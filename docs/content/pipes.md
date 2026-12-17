@@ -30,7 +30,7 @@ Use [controlled delivery](controlled-delivery.md#control-calls) to check recover
 | --- | --- |
 | `Reason::NotPipe` | The descriptor is not a pipe or a FIFO, for example a socket |
 | `Reason::Direction` | A write end to `adopt_reader`, or a read end to `adopt_writer`. On Windows, a handle with no read access, or no write access |
-| `Reason::Unsupported` | On Windows, a handle with no overlapped I/O, for example an end of `std::io::pipe()` (`CreatePipe`): each read or write of it would stop the thread of the driver. Open the pipe with `FILE_FLAG_OVERLAPPED`, or take the ends of a child of `std::process::Command` |
+| `Reason::Unsupported` | Windows requires overlapped I/O. `std::io::pipe()` uses `CreatePipe`, which gives synchronous handles. Open the pipe with `FILE_FLAG_OVERLAPPED` or use the piped streams of a [child](processes.md#standard-streams). |
 | `Reason::Resources` | Each resource slot of the driver is in use (`Config::resources`) |
 | `Reason::Register` | On epoll, epoll did not take the descriptor, for example at the limit of `fs.epoll.max_user_watches`. On kqueue, kqueue refused the registration, for example with no kernel memory. On Windows, the port did not take the handle. The descriptor has `O_NONBLOCK` then on epoll and kqueue |
 
@@ -150,13 +150,12 @@ calls. The rules of [TCP from a task](tcp.md#use-tcp-from-a-task) apply. The typ
 
 ## Use pipes from a movable task
 
-A movable task uses `rsasync::movable::PipeReader` and `rsasync::movable::PipeWriter`, on Linux,
-macOS, and Windows. On Windows, a pipe end is an `OwnedHandle` that is open for overlapped I/O, as
-for the driver. The types
-are `Send`, so a pipe end moves with its task to each worker that polls it. `PipeReader::adopt(fd)`
-and `PipeWriter::adopt(fd)` take a pipe end with the checks of `Driver::adopt_reader` and
-`Driver::adopt_writer`. The pipe end owns its descriptor and takes no resource slot of a driver.
-Its memory is charged to the budget of the runtime.
+Use `rsasync::movable::PipeReader` and `rsasync::movable::PipeWriter` on Linux, macOS and Windows.
+Both types implement `Send`. Each end owns its descriptor and uses the runtime memory budget without taking a driver resource slot.
+
+`PipeReader::adopt` and `PipeWriter::adopt` apply the [driver checks](#give-a-pipe-end-to-the-driver) before the first operation.
+On Windows, both refuse a synchronous handle with `Reason::Unsupported`.
+Use `Refused::into_inner()` to recover the original handle.
 
 `recv`, `send`, `send_vectored`, and `close` have the meaning and the output of the local calls.
 Each operation runs at the driver of the worker that starts it, which is its home until its end.
