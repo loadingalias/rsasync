@@ -1347,6 +1347,25 @@ fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
     }
 }
 
+/// A synchronous pipe can block a worker. Both refusals return usable handles.
+#[cfg(target_os = "windows")]
+#[test]
+fn movable_pipes_refuse_synchronous_handles_before_the_first_operation() {
+    runtime(Backend::Iocp)
+        .block_on(async {
+            let (read, write) = std::io::pipe().unwrap();
+            let read = PipeReader::adopt(read.into()).unwrap_err();
+            let write = PipeWriter::adopt(write.into()).unwrap_err();
+            assert_eq!(read.reason(), Reason::Unsupported);
+            assert_eq!(write.reason(), Reason::Unsupported);
+            std::fs::File::from(write.into_inner()).write_all(b"x").unwrap();
+            let mut byte = [0];
+            std::fs::File::from(read.into_inner()).read_exact(&mut byte).unwrap();
+            assert_eq!(byte, *b"x");
+        })
+        .unwrap();
+}
+
 /// R412: each call of the movable pipe ends runs while its task moves, with the outcome of the
 /// local types. The receive and the send start at one worker and end on the other one: the test
 /// thread writes the bytes of the receive, and reads the bytes of the send, only after the task

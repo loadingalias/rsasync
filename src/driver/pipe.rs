@@ -222,8 +222,7 @@ pub(super) fn checked(fd: End, read: bool) -> Result<End, (Reason, End)> {
     Ok(fd)
 }
 
-/// Gives `handle` back when it is a pipe that is readable when `read` holds, and writable when it
-/// does not. Else it gives [`Reason::NotPipe`] or [`Reason::Direction`], with `handle`.
+/// Check the type, direction and overlapped mode before either kind of owner takes the handle.
 #[cfg(target_os = "windows")]
 #[expect(unsafe_code, reason = "the call takes an open handle and names no memory")]
 pub(super) fn checked(handle: End, read: bool) -> Result<End, (Reason, End)> {
@@ -239,7 +238,13 @@ pub(super) fn checked(handle: End, read: bool) -> Result<End, (Reason, End)> {
         sys::FILE_WRITE_DATA
     };
     match query(raw, sys::FILE_ACCESS_INFORMATION) {
-        Ok(access) if access & wanted != 0 => Ok(handle),
+        Ok(access) if access & wanted != 0 => {
+            if waits(&handle) {
+                Ok(handle)
+            } else {
+                Err((Reason::Unsupported, handle))
+            }
+        }
         _ => Err((Reason::Direction, handle)),
     }
 }

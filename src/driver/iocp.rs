@@ -352,47 +352,53 @@ pub(crate) fn query(file: sys::Handle, class: u32) -> io::Result<u32> {
     Ok(value)
 }
 
-/// An event that resets itself, and a wait completion packet that watches it: the next signal of the
-/// event queues one packet on a port, with no thread that waits.
+/// A wait completion packet. Processes and timers signal their own handles.
 #[derive(Debug)]
 pub(crate) struct Wait {
-    pub(crate) event: OwnedHandle,
+    event: Option<OwnedHandle>,
     packet: OwnedHandle,
 }
 
 impl Wait {
-    /// A new event and packet.
-    ///
-    /// # Errors
-    ///
-    /// The error of `CreateEventW` or of `NtCreateWaitCompletionPacket`.
-    #[expect(unsafe_code, reason = "the calls give new handles, which nothing else owns")]
-    pub(crate) fn new() -> io::Result<Self> {
-        // SAFETY: the call names no memory, and gives a new handle or null.
-        let event = unsafe { sys::CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) };
-        if event.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the call gave a new handle.
-        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    #[expect(unsafe_code, reason = "the call gives a new packet handle")]
+    fn new() -> io::Result<Self> {
         let mut packet = ptr::null_mut();
         // SAFETY: the call writes one handle.
         nt(unsafe { sys::NtCreateWaitCompletionPacket(&raw mut packet, sys::GENERIC_ALL, ptr::null_mut()) })?;
         Ok(Self {
-            event,
+            event: None,
             // SAFETY: the call gave a new handle.
             packet: unsafe { OwnedHandle::from_raw_handle(packet) },
         })
     }
 
-    /// Queues one packet with `key` and `context`, its `lpOverlapped`, on `port` at the next signal
-    /// of the event, as [`Wait::watch`] does.
-    ///
-    /// # Errors
-    ///
-    /// The error of `NtAssociateWaitCompletionPacket`.
-    pub(crate) fn arm(&self, port: sys::Handle, key: usize, context: *mut Overlapped) -> io::Result<()> {
-        self.watch(self.event.as_raw_handle(), port, key, context)
+    /// Reuse the packet when a slot changes between a process and an I/O operation.
+    fn for_slot(slot: &mut Option<Self>) -> io::Result<&mut Self> {
+        Ok(match slot {
+            Some(wait) => wait,
+            empty => empty.insert(Self::new()?),
+        })
+    }
+
+    /// Only a ring or an operation on a handle of another port needs an auto-reset event.
+    #[expect(unsafe_code, reason = "CreateEventW gives a new handle or null")]
+    fn event(&mut self) -> io::Result<sys::Handle> {
+        if let Some(event) = &self.event {
+            return Ok(event.as_raw_handle());
+        }
+        // SAFETY: the call names no memory.
+        let event = unsafe { sys::CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the call gave a new handle.
+        self.event = Some(unsafe { OwnedHandle::from_raw_handle(event) });
+        Ok(event)
+    }
+
+    fn arm(&mut self, port: sys::Handle, key: usize, context: *mut Overlapped) -> io::Result<()> {
+        let event = self.event()?;
+        self.watch(event, port, key, context)
     }
 
     /// Queues one packet with `key` and `context`, its `lpOverlapped`, on `port` at the next signal
@@ -660,7 +666,7 @@ pub(crate) struct Port {
     /// The `OVERLAPPED` of each slot. The kernel writes it until the packet of its call, so the
     /// array never moves, and it leaks when the port drops before each packet came.
     overlapped: Box<[UnsafeCell<Overlapped>]>,
-    /// The event and the wait of each slot that a call on a socket of another port used.
+    /// The wait packet of each slot and the event if an I/O operation needed one.
     waits: Box<[Option<Wait>]>,
     /// The timers of a timed wait, from the first one: the time that is left, and for a clock of
     /// [`Suspend::Advances`](crate::time::Suspend::Advances) the system time of the deadline.
@@ -1119,10 +1125,7 @@ impl Port {
         // The packet of a wait gives no status, so the `OVERLAPPED` holds the success that
         // `Port::packet` reads. SAFETY: no call of the slot runs.
         unsafe { overlapped.write(Overlapped { internal: 0, ..idle() }) };
-        let wait = match &mut self.waits[index as usize] {
-            Some(wait) => Ok(&*wait),
-            empty => Wait::new().map(|wait| &*empty.insert(wait)),
-        };
+        let wait = Wait::for_slot(&mut self.waits[index as usize]);
         match wait.and_then(|wait| wait.watch(handle(socket(fd)), self.shared.handle(), EVENT, overlapped)) {
             Ok(()) => {
                 if let Some(slot) = self.slots[index as usize].as_mut() {
@@ -1148,11 +1151,8 @@ impl Port {
         reason = "no call of the slot runs, so the kernel does not use its OVERLAPPED"
     )]
     fn event(&mut self, index: u32, overlapped: *mut Overlapped) -> io::Result<()> {
-        let wait = match &mut self.waits[index as usize] {
-            Some(wait) => wait,
-            empty => empty.insert(Wait::new()?),
-        };
-        let event = wait.event.as_raw_handle().map_addr(|address| address | 1);
+        let wait = Wait::for_slot(&mut self.waits[index as usize])?;
+        let event = wait.event()?.map_addr(|address| address | 1);
         // SAFETY: as above.
         unsafe { (&raw mut (*overlapped).event).write(event) };
         Ok(())
@@ -1164,7 +1164,7 @@ impl Port {
     /// port keeps the call in `unarmed`, and a look ends it at the signal of its event. A cancel
     /// of the call would abort the connection of a send that runs, so no failure cancels it.
     fn arm(&mut self, index: u32, overlapped: *mut Overlapped) {
-        let Some(wait) = &self.waits[index as usize] else {
+        let Some(wait) = &mut self.waits[index as usize] else {
             return;
         };
         #[cfg(feature = "movable")]
@@ -1186,9 +1186,10 @@ impl Port {
     fn look(&mut self) {
         let mut at = 0;
         while let Some(&index) = self.unarmed.get(at) {
-            let signaled = self.waits[index as usize].as_ref().is_some_and(|wait| {
+            let event = self.waits[index as usize].as_ref().and_then(|wait| wait.event.as_ref());
+            let signaled = event.is_some_and(|event| {
                 // SAFETY: the event of the slot is open, and a wait of no time names no memory.
-                let waited = unsafe { sys::WaitForSingleObject(wait.event.as_raw_handle(), 0) };
+                let waited = unsafe { sys::WaitForSingleObject(event.as_raw_handle(), 0) };
                 waited == sys::WAIT_OBJECT_0
             });
             if signaled {
@@ -1675,7 +1676,7 @@ impl Port {
             self.ring_ended(index, result);
         }
         self.draining = false;
-        if let Some(ring) = self.ring.as_ref() {
+        if let Some(ring) = self.ring.as_mut() {
             ring.arm(self.shared.handle()).map_err(io::Error::from_raw_os_error)?;
         }
         // The list keeps its capacity for the next drain.

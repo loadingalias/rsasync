@@ -1337,15 +1337,11 @@ impl Resources {
         Ok(resource)
     }
 
-    /// Takes the pipe end `end`, as [`Resources::adopt`] takes a descriptor: on Windows, a handle
-    /// that the port holds.
+    /// Takes a pipe end. On Windows, creation or adoption already ensured overlapped I/O.
     fn adopt_pipe(&mut self, end: pipe::End) -> Result<Resource, (Reason, pipe::End)> {
         cfg_select! {
             unix => self.adopt(end, Medium::Pipe),
             _ => {
-                if !pipe::waits(&end) {
-                    return Err((Reason::Unsupported, end));
-                }
                 let handles = file::Handles {
                     file: end,
                     through: None,

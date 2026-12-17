@@ -1181,7 +1181,14 @@ fn adopted(mut child: std::process::Child, tree: Tree) -> Result<Spawned, (Reaso
         #[cfg(unix)]
         Ok(()) => spawned(child).map_err(|(_, child)| (Reason::Unsupported, child)),
         #[cfg(target_os = "windows")]
-        Ok(()) => Ok(spawned(child, None)),
+        Ok(()) => {
+            // Only our own commands request asynchronous pipes at creation.
+            let mut child = spawned(child, None);
+            for pipe in [&mut child.stdin, &mut child.stdout, &mut child.stderr] {
+                *pipe = pipe.take().filter(super::pipe::waits);
+            }
+            Ok(child)
+        }
         Err(reason) => Err((reason, child)),
     }
 }
@@ -1754,7 +1761,7 @@ impl Driver {
 
     /// The parts of the movable child of `registration`: each pipe end gets `O_NONBLOCK` as each
     /// worker of the backend needs it, and the lock of its slot lets a signal reach it from any
-    /// thread. On Windows, a pipe end with no overlapped I/O closes.
+    /// thread. Windows pipe ends already support overlapped I/O.
     #[cfg(movable_io)]
     fn movable_child(&self, registration: Registration) -> MovableChild {
         let Registration {
@@ -1764,14 +1771,8 @@ impl Driver {
             pipes: [stdin, stdout, stderr],
         } = registration;
         #[cfg(unix)]
-        let nonblocking = self.polls_pipes();
-        // A pipe end whose flag does not change closes: no worker can wait on it.
-        let flagged = |fd: Option<PipeEnd>| {
-            cfg_select! {
-                unix => fd.filter(|fd| super::pipe::set_nonblocking(std::os::fd::AsFd::as_fd(fd), nonblocking)),
-                _ => fd.filter(super::pipe::waits),
-            }
-        };
+        let [stdin, stdout, stderr] = [stdin, stdout, stderr]
+            .map(|end| end.filter(|fd| super::pipe::set_nonblocking(std::os::fd::AsFd::as_fd(fd), self.polls_pipes())));
         MovableChild {
             pid,
             exit: MovableExit {
@@ -1779,9 +1780,9 @@ impl Driver {
                 index: id.index,
                 exit,
             },
-            stdin: flagged(stdin),
-            stdout: flagged(stdout),
-            stderr: flagged(stderr),
+            stdin,
+            stdout,
+            stderr,
         }
     }
 
