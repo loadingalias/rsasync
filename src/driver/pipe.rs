@@ -256,18 +256,11 @@ pub(super) fn waits(handle: &End) -> bool {
 /// Sets `O_NONBLOCK` of the open file description of `fd` when `nonblocking` holds, and clears it
 /// when it does not. Gives whether the flag has that value now.
 #[cfg(unix)]
-#[expect(unsafe_code, reason = "fcntl names no memory with these commands")]
+#[expect(unsafe_code, reason = "FIONBIO reads one int from the caller")]
 pub(super) fn set_nonblocking(fd: BorrowedFd<'_>, nonblocking: bool) -> bool {
-    let raw = fd.as_raw_fd();
-    // SAFETY: the command names no memory.
-    let flags = unsafe { sys::fcntl(raw, sys::F_GETFL) };
-    let wanted = if nonblocking {
-        flags | sys::O_NONBLOCK
-    } else {
-        flags & !sys::O_NONBLOCK
-    };
-    // SAFETY: the command names no memory, and its argument is an `int`.
-    flags >= 0 && (flags == wanted || unsafe { sys::fcntl(raw, sys::F_SETFL, wanted) } >= 0)
+    let mode = core::ffi::c_int::from(nonblocking);
+    // SAFETY: the descriptor stays open and `mode` lives through the call.
+    unsafe { sys::ioctl(fd.as_raw_fd(), sys::FIONBIO, &raw const mode) == 0 }
 }
 
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).

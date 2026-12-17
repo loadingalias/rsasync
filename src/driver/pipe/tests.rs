@@ -95,13 +95,9 @@ fn queued(fd: &impl std::os::fd::AsRawFd) -> usize {
     const FIONREAD: core::ffi::c_ulong = 0x541B;
     #[cfg(target_vendor = "apple")]
     const FIONREAD: core::ffi::c_ulong = 0x4004_667F;
-    #[expect(unsafe_code, reason = "the C library of each target gives this function")]
-    unsafe extern "C" {
-        fn ioctl(fd: core::ffi::c_int, request: core::ffi::c_ulong, ...) -> core::ffi::c_int;
-    }
     let mut count: core::ffi::c_int = 0;
     // SAFETY: `FIONREAD` writes one `int`, at `count`.
-    let result = unsafe { ioctl(fd.as_raw_fd(), FIONREAD, &raw mut count) };
+    let result = unsafe { sys::ioctl(fd.as_raw_fd(), FIONREAD, &raw mut count) };
     assert_eq!(result, 0, "FIONREAD");
     usize::try_from(count).expect("a count is not negative")
 }
@@ -245,10 +241,17 @@ pub(in crate::driver) fn an_adopted_nonblocking_read_end_waits_for_data(backend:
     let mut driver = suite::driver(Config::new(), backend);
     let (read, mut write) = io::pipe().unwrap();
     let read = OwnedFd::from(read);
+    // Use fcntl to supply the initial mode independently of the driver.
+    #[cfg(target_vendor = "apple")]
+    use crate::driver::poller::sys::{F_SETFL, O_NONBLOCK};
+    #[cfg(linux_kernel)]
+    const F_SETFL: core::ffi::c_int = 4;
+    #[cfg(linux_kernel)]
+    const O_NONBLOCK: core::ffi::c_int = 0o4_000;
     // SAFETY: the commands name no memory, and the argument is an `int`.
     let set = unsafe {
         let flags = sys::fcntl(read.as_raw_fd(), sys::F_GETFL);
-        sys::fcntl(read.as_raw_fd(), sys::F_SETFL, flags | sys::O_NONBLOCK)
+        sys::fcntl(read.as_raw_fd(), F_SETFL, flags | O_NONBLOCK)
     };
     assert_eq!(set, 0);
     let mut reader = driver.adopt_reader(read).unwrap();

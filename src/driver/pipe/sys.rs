@@ -1,17 +1,25 @@
 //! The declarations of pipe ends, from the C library: glibc or musl on Linux, and libSystem on
 //! macOS.
 //!
-//! On Linux, the items are those of the driver (`driver/sys.rs`). On macOS, each item agrees with
-//! `sys/fcntl.h` and `sys/stat.h` of the macOS 27.2 SDK (`MacOSX27.2.sdk`) on aarch64.
+//! The pipe commands use `asm-generic/ioctls.h` of Linux and `sys/filio.h` of macOS.
+//! The other macOS items use `sys/fcntl.h` and `sys/stat.h` of the macOS 27.2 SDK on aarch64.
 
-use core::ffi::c_int;
+use core::ffi::{c_int, c_ulong};
 
 #[cfg(target_vendor = "apple")]
-pub(super) use super::super::poller::sys::{F_SETFL, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, fcntl};
+pub(super) use super::super::poller::sys::{O_RDONLY, O_RDWR, O_WRONLY, fcntl};
 #[cfg(linux_kernel)]
-pub(super) use super::super::sys::{
-    F_GETFL, F_GETPIPE_SZ, F_SETFL, O_ACCMODE, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, fcntl,
-};
+pub(super) use super::super::sys::{F_GETFL, F_GETPIPE_SZ, O_ACCMODE, O_RDONLY, O_RDWR, O_WRONLY, fcntl};
+
+#[cfg(linux_kernel)]
+pub(super) const FIONBIO: c_ulong = 0x5421;
+#[cfg(target_vendor = "apple")]
+pub(super) const FIONBIO: c_ulong = 0x8004_667E;
+
+#[expect(unsafe_code, reason = "the C library of each target gives this function")]
+unsafe extern "C" {
+    pub(super) fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+}
 
 /// The command of `fcntl` that reads the file status flags, and their access mode.
 #[cfg(target_vendor = "apple")]

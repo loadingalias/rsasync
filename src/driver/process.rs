@@ -582,12 +582,18 @@ fn pid_of(process: &OwnedFd) -> Result<u32, Reason> {
         .ok_or(Reason::NotChild)
 }
 
-/// One child slot: a child from its spawn or adoption to its reap. Its [`Unreaped`] is apart, under
-/// a lock that a movable child shares.
-#[derive(Debug, Default)]
+/// A free entry links to the next free index. The length of the table ends the list.
+#[derive(Debug)]
+enum Entry {
+    Free(u32),
+    Live(Slot),
+}
+
+/// A child holds its slot from spawn or adoption through reap.
+/// A separate lock protects [`Unreaped`] for signals from other threads.
+#[derive(Debug)]
 struct Slot {
-    /// The exit operation. A slot with none is free.
-    exit: Option<OpId>,
+    exit: OpId,
     end: End,
     /// A movable child signals its child from any thread under the lock of its [`Unreaped`]. So
     /// its exit waits with a poll, and the home reaps it under that lock, never in the ring
@@ -664,7 +670,8 @@ fn send(unreaped: &Mutex<Unreaped>, generation: u32, signal: c_int, tree: bool) 
 pub(super) struct Children {
     /// The driver of the children.
     driver: DriverId,
-    slots: Box<[Slot]>,
+    slots: Box<[Entry]>,
+    first_free: u32,
     /// The [`Unreaped`] of each slot, with the index of the slot.
     unreaped: Locks,
     /// The kernel gives process descriptors, or the system needs none. The first spawn or adoption
@@ -702,7 +709,8 @@ impl Children {
     pub(super) fn new(children: u32, driver: DriverId) -> io::Result<Self> {
         Ok(Self {
             driver,
-            slots: items(children, |_| Slot::default()).map_err(out_of_memory)?,
+            slots: items(children, |index| Entry::Free(index + 1)).map_err(out_of_memory)?,
+            first_free: 0,
             unreaped: alloc::sync::Arc::try_new(
                 items(children, |_| Mutex::new(Unreaped::default())).map_err(out_of_memory)?,
             )
@@ -734,13 +742,22 @@ impl Children {
 
     /// The index of a free slot.
     fn free(&self) -> Option<u32> {
-        (0..)
-            .zip(self.slots.iter())
-            .find_map(|(index, slot)| slot.exit.is_none().then_some(index))
+        ((self.first_free as usize) < self.slots.len()).then_some(self.first_free)
     }
 
-    fn slot(&mut self, index: u32) -> Option<&mut Slot> {
-        self.slots.get_mut(index as usize)
+    fn slot(&self, index: u32) -> Option<&Slot> {
+        match self.slots.get(index as usize)? {
+            Entry::Live(slot) => Some(slot),
+            Entry::Free(_) => None,
+        }
+    }
+
+    /// Only the home returns a slot, after it invalidates the old identity under the lock.
+    fn return_slot(&mut self, index: u32) {
+        let entry = &mut self.slots[index as usize];
+        assert!(matches!(entry, Entry::Live(_)));
+        *entry = Entry::Free(self.first_free);
+        self.first_free = index;
     }
 
     /// The lock of the [`Unreaped`] of the slot `index`.
@@ -753,16 +770,26 @@ impl Children {
         if let Some(unreaped) = self.unreaped(index) {
             unregister(&mut lock(unreaped));
         }
-        if let Some(slot) = self.slot(index) {
-            *slot = Slot::default();
-        }
+        self.return_slot(index);
     }
 
     /// Claims the free slot `index` for a child of `owner` with `options`, whose exit operation is
     /// `exit`.
     fn claim(&mut self, index: u32, exit: OpId, options: ChildOptions, owner: Owner) {
-        if let Some(slot) = self.slot(index) {
-            (slot.exit, slot.end, slot.owner) = (Some(exit), options.end, owner);
+        // No other admission or reap can run between free and claim on the home.
+        assert_eq!(index, self.first_free);
+        let entry = &mut self.slots[index as usize];
+        assert!(matches!(entry, Entry::Free(_)));
+        if let Entry::Free(next) = entry {
+            self.first_free = *next;
+            *entry = Entry::Live(Slot {
+                exit,
+                end: options.end,
+                owner,
+                misses: 0,
+                #[cfg(linux_kernel)]
+                due: None,
+            });
         }
         if let Some(unreaped) = self.unreaped(index) {
             lock(unreaped).tree = options.tree != Tree::Alone;
@@ -771,7 +798,7 @@ impl Children {
 
     /// The owner of the child of the slot `index`.
     fn owner(&self, index: u32) -> Owner {
-        self.slots.get(index as usize).map_or(Owner::Driver, |slot| slot.owner)
+        self.slot(index).map_or(Owner::Driver, |slot| slot.owner)
     }
 
     /// Whether the kernel gives process descriptors, or the system needs none. It opens one for
@@ -791,7 +818,7 @@ impl Children {
 
     /// Whether the child of the slot `index` has [`End::Kill`].
     pub(super) fn kills(&self, index: u32) -> bool {
-        self.slots.get(index as usize).is_some_and(|slot| slot.end == End::Kill)
+        self.slot(index).is_some_and(|slot| slot.end == End::Kill)
     }
 
     /// Applies [`End::Kill`] to the child of the slot `index`: a kill of the child, or of each
@@ -860,7 +887,7 @@ impl Children {
             self.again.push(id);
             #[cfg(linux_kernel)]
             let now = self.clock.now();
-            if let Some(slot) = self.slot(index) {
+            if let Some(Entry::Live(slot)) = self.slots.get_mut(index as usize) {
                 slot.misses = slot.misses.saturating_add(1);
                 #[cfg(linux_kernel)]
                 {
@@ -874,9 +901,7 @@ impl Children {
         if kept == Kept::Yes {
             self.kept = self.kept.saturating_add(1);
         }
-        if let Some(slot) = self.slot(index) {
-            *slot = Slot::default();
-        }
+        self.return_slot(index);
         Some(result)
     }
 }
@@ -1694,8 +1719,7 @@ impl Driver {
         let child = number(&process);
         let (end, owner) = self
             .children
-            .slots
-            .get(index as usize)
+            .slot(index)
             .map_or((End::Keep, Owner::Driver), |slot| (slot.end, slot.owner));
         let generation = self.children.unreaped(index).map_or(0, |unreaped| {
             let mut unreaped = lock(unreaped);
@@ -1806,7 +1830,7 @@ impl Driver {
 
     /// Applies the end of the job of the spawn `id` for the child slot `index`.
     pub(super) fn spawn_ended(&mut self, id: OpId, index: u32, ended: Result<io::Result<Spawned>, Failed>) {
-        let Some(exit) = self.children.slot(index).and_then(|slot| slot.exit) else {
+        let Some(exit) = self.children.slot(index).map(|slot| slot.exit) else {
             return;
         };
         let spawned = match ended {
@@ -1887,7 +1911,7 @@ impl Driver {
                 Some(&Tag {
                     kind: Kind::Exit(child),
                     ..
-                }) => (self.children.slots.get(child as usize), self.children.unreaped(child)),
+                }) => (self.children.slot(child), self.children.unreaped(child)),
                 _ => (None, None),
             };
             // One clock gives each instant of the children, so their nanoseconds compare.

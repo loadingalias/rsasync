@@ -453,16 +453,24 @@ pub(in crate::driver) fn a_full_child_table_and_a_full_blocking_service_give_the
     job.wait_blocking().expect("the job returns");
 }
 
-/// A kill ends the child, and a signal after the reap refuses: no process has the identity for
-/// the driver now.
+/// A failed spawn returns the only slot. A signal to a reaped child cannot reach its replacement.
 pub(in crate::driver) fn a_kill_ends_the_child_and_a_signal_after_the_reap_refuses(backend: Backend) {
-    let (mut driver, _service) = with_service(Config::new(), 4, backend);
-    let mut child = spawn(&mut driver, sleeper(), ChildOptions::new());
+    let (mut driver, _service) = with_service(Config::new().children(1), 4, backend);
+    let options = ChildOptions::new().end(End::Kill);
+    let missing = driver.spawn(Command::new("/dev/null/missing"), options).unwrap();
+    drive(&mut driver, missing).unwrap().unwrap_err();
+    let mut child = spawn(&mut driver, sleeper(), options);
     driver.kill_child(&child).expect("the child runs");
     let status = drive(&mut driver, child.wait()).expect("the driver runs");
     assert_eq!(status.expect("the wait works").signal(), Some(9));
+    let mut replacement = spawn(&mut driver, sleeper(), options);
     let signal = driver.signal_child(&child, Signal::TERMINATE);
     assert_matches!(signal, Err(SignalChildError::Reaped));
+    driver.kill_child(&replacement).unwrap();
+    assert_eq!(
+        drive(&mut driver, replacement.wait()).unwrap().unwrap().signal(),
+        Some(9)
+    );
 }
 
 /// Each driver spawns its first child in slot 0 with generation 0. On the other driver, a kill of

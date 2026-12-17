@@ -757,6 +757,7 @@ impl Submitter {
     pub(crate) fn submit_spawn<J: Job>(&self, job: J) -> Result<Waiter<J::Output>, Refused<J>> {
         let order = if cfg!(any(
             target_os = "linux",
+            all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "windows", target_arch = "x86_64")
         )) {
             mpmc::WakeOrder::PreferLast

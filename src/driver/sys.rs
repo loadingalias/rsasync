@@ -51,14 +51,12 @@ unsafe extern "C" {
 /// The commands of `fcntl` (`include/uapi/asm-generic/fcntl.h` and `include/uapi/linux/fcntl.h`):
 /// the file status flags, and the capacity of a pipe, which only a pipe or a FIFO has.
 pub(super) const F_GETFL: c_int = 3;
-pub(super) const F_SETFL: c_int = 4;
 pub(super) const F_GETPIPE_SZ: c_int = 1032;
 /// The access mode of the file status flags, and its values.
 pub(super) const O_ACCMODE: c_int = 0o3;
 pub(super) const O_RDONLY: c_int = 0o0;
 pub(super) const O_WRONLY: c_int = 0o1;
 pub(super) const O_RDWR: c_int = 0o2;
-pub(super) const O_NONBLOCK: c_int = 0o4_000;
 
 /// The open flags of a file (`include/uapi/asm-generic/fcntl.h`).
 pub(super) const O_CREAT: c_int = 0o100;
