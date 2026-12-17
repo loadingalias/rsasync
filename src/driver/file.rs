@@ -372,7 +372,7 @@ impl Target {
         match (self, other) {
             (Self::Resource(one, _), Self::Resource(two, _)) => one == two,
             #[cfg(movable_io)]
-            (Self::Plain(one, _), Self::Plain(two, _)) => Arc::ptr_eq(one, two),
+            (Self::Plain(one, _), Self::Plain(two, _)) => super::PlainFd::ptr_eq(one, two),
             _ => false,
         }
     }
