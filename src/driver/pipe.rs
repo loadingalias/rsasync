@@ -16,7 +16,7 @@ use std::os::windows::io::AsRawHandle as _;
 pub(crate) use std::os::windows::io::OwnedHandle as End;
 
 use super::tcp::{Closed, ReadHalf, WriteHalf};
-use super::{Driver, Operation, Reason, Refused, Resource};
+use super::{Driver, Half, Operation, Reason, Refused, Resource};
 
 /// The read end of a pipe, which the driver owns. [`Driver::recv`] and [`Driver::recv_selected`]
 /// borrow it, as they borrow a [`TcpStream`](super::TcpStream), under the same rules: one
@@ -139,7 +139,7 @@ impl Driver {
     /// no overlapped I/O from [`std::io::pipe`] on Windows, [`Reason::Resources`], or
     /// [`Reason::Register`] on epoll, kqueue, and the port.
     pub fn adopt_reader(&mut self, end: End) -> Result<PipeReader, Refused<End>> {
-        let resource = self.adopt_pipe(end, true)?;
+        let resource = self.adopt_pipe(end, Half::Read)?;
         Ok(PipeReader {
             read: ReadHalf { resource },
         })
@@ -158,7 +158,7 @@ impl Driver {
     ///
     /// As for [`Driver::adopt_reader`], with [`Reason::Direction`] for a read end.
     pub fn adopt_writer(&mut self, end: End) -> Result<PipeWriter, Refused<End>> {
-        let resource = self.adopt_pipe(end, false)?;
+        let resource = self.adopt_pipe(end, Half::Write)?;
         Ok(PipeWriter {
             write: WriteHalf { resource },
         })
@@ -189,16 +189,15 @@ impl Driver {
         Ok(Operation::new(completion, |_, held| held.closed))
     }
 
-    /// Takes the pipe end `end`, which must be readable when `read` holds, and writable when it
-    /// does not.
-    fn adopt_pipe(&mut self, end: End, read: bool) -> Result<Resource, Refused<End>> {
+    /// Check and register the direction that the caller requests.
+    fn adopt_pipe(&mut self, end: End, half: Half) -> Result<Resource, Refused<End>> {
         let refuse = |reason, value| Err(Refused { reason, value });
-        let end = match checked(end, read) {
+        let end = match checked(end, half == Half::Read) {
             Ok(end) => end,
             Err((reason, end)) => return refuse(reason, end),
         };
         self.resources
-            .adopt_pipe(end)
+            .adopt_pipe(end, half)
             .or_else(|(reason, end)| refuse(reason, end))
     }
 }

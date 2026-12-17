@@ -1316,10 +1316,7 @@ impl Resources {
     /// slot that no spawn keeps is in use, or with [`Reason::Register`] when the poller does not
     /// take it.
     fn adopt(&mut self, fd: Handle, medium: Medium) -> Result<Resource, (Reason, Handle)> {
-        if self.reserved > 0 && self.free() <= self.reserved {
-            return Err((Reason::Resources, fd));
-        }
-        self.take(fd, medium)
+        self.take(fd, medium, None)
     }
 
     /// Takes `socket`, which the caller gives, as [`Resources::adopt`] does. The socket can skip its
@@ -1338,9 +1335,9 @@ impl Resources {
     }
 
     /// Takes a pipe end. On Windows, creation or adoption already ensured overlapped I/O.
-    fn adopt_pipe(&mut self, end: pipe::End) -> Result<Resource, (Reason, pipe::End)> {
+    fn adopt_pipe(&mut self, end: pipe::End, _half: Half) -> Result<Resource, (Reason, pipe::End)> {
         cfg_select! {
-            unix => self.adopt(end, Medium::Pipe),
+            unix => self.take(end, Medium::Pipe, Some(_half)),
             _ => {
                 let handles = file::Handles {
                     file: end,
@@ -1376,7 +1373,10 @@ impl Resources {
     /// Takes `fd` into the first free slot, and registers it in the poller on the epoll and kqueue
     /// backends, or associates it with the port on IOCP. A file has no readiness, so it has no
     /// registration.
-    fn take(&mut self, fd: Handle, medium: Medium) -> Result<Resource, (Reason, Handle)> {
+    fn take(&mut self, fd: Handle, medium: Medium, _pipe: Option<Half>) -> Result<Resource, (Reason, Handle)> {
+        if self.reserved > 0 && self.free() <= self.reserved {
+            return Err((Reason::Resources, fd));
+        }
         let index = self.first_free;
         let Some(slot) = self.slots.get_mut(index as usize) else {
             return Err((Reason::Resources, fd));
@@ -1396,7 +1396,7 @@ impl Resources {
             if medium == Medium::Pipe && !pipe::set_nonblocking(fd.as_fd(), true) {
                 return Err((Reason::Register, fd));
             }
-            if mem::take(&mut self.fail_registration) || registrar.add(fd.as_fd(), token).is_err() {
+            if mem::take(&mut self.fail_registration) || registrar.add(fd.as_fd(), token, _pipe).is_err() {
                 return Err((Reason::Register, fd));
             }
         }
@@ -1580,6 +1580,12 @@ impl Resources {
             drop(crate::uring::update_file(ring, resource.index, -1));
         }
         let fd = slot.fd.take()?;
+        // A pipe never leaves the driver open. On Darwin close removes the filter for this
+        // descriptor, even when another descriptor refers to the same pipe.
+        #[cfg(target_vendor = "apple")]
+        if slot.medium == Medium::Pipe {
+            return None;
+        }
         // A socket stays associated with its port until its close, and no system call ends the
         // association.
         #[cfg(unix)]
@@ -1627,12 +1633,10 @@ const RECORD_CANCEL: u64 = CONTROL | 2;
 /// record.
 const MAX_RESOURCES: u32 = 1 << 28;
 
-/// A half of a stream, whose record has a completion of its own.
+/// One direction of a stream or a pipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Half {
-    /// The multishot receive.
     Read,
-    /// The send of a local stream.
     Write,
 }
 

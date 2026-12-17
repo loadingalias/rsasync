@@ -60,7 +60,7 @@ use super::Signal;
 use super::pipe::End as PipeEnd;
 use super::tcp::{ReadHalf, WriteHalf};
 use super::{
-    Call, Completion, Driver, DriverId, ECANCELED, Ended, Held, Kind, Operation, Owner, Payload, PipeReader,
+    Call, Completion, Driver, DriverId, ECANCELED, Ended, Half, Held, Kind, Operation, Owner, Payload, PipeReader,
     PipeWriter, Reason, Refused, Route, Tag,
 };
 use crate::blocking::{Failed, Job};
@@ -1739,14 +1739,14 @@ impl Driver {
         // The home has exclusive access through all three adoptions. Release this reservation once,
         // even if the backend refuses a pipe. Other spawns keep their reservations.
         self.resources.unreserve(reserved);
-        let mut pipe = |end: Option<PipeEnd>| self.resources.adopt_pipe(end?).ok();
-        let stdin = pipe(stdin).map(|resource| PipeWriter {
+        let mut pipe = |end: Option<PipeEnd>, half| self.resources.adopt_pipe(end?, half).ok();
+        let stdin = pipe(stdin, Half::Write).map(|resource| PipeWriter {
             write: WriteHalf { resource },
         });
-        let stdout = pipe(stdout).map(|resource| PipeReader {
+        let stdout = pipe(stdout, Half::Read).map(|resource| PipeReader {
             read: ReadHalf { resource },
         });
-        let stderr = pipe(stderr).map(|resource| PipeReader {
+        let stderr = pipe(stderr, Half::Read).map(|resource| PipeReader {
             read: ReadHalf { resource },
         });
         Child {

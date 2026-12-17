@@ -1,6 +1,6 @@
-//! The selector of the poller on macOS: one kqueue. Each resource has two edge-triggered
-//! registrations (`EV_CLEAR`), one of `EVFILT_READ` and one of `EVFILT_WRITE`. A descriptor that is
-//! no resource has a one-shot registration (`EV_ONESHOT`) of the filter of its direction. The read
+//! On macOS, kqueue watches both directions of a socket and the open direction of a pipe.
+//! Each filter uses `EV_CLEAR` for edge-triggered delivery. A descriptor outside the resource
+//! table uses `EV_ONESHOT` for the direction of its operation. The read
 //! end of the wake pipe has a level-triggered registration of `EVFILT_READ`: another thread, or a
 //! signal handler, writes the pipe, and `write` is async-signal-safe, which `kevent` is not.
 //!
@@ -25,7 +25,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, 
 
 use super::sys::{F_SETFD, FD_CLOEXEC, fcntl};
 use super::{DEADLINE, ELAPSED, EXITED, POLLIN, POLLOUT, WAKE};
-use crate::driver::out_of_memory;
+use crate::driver::{Half, out_of_memory};
 use crate::time::Suspend;
 
 /// The kqueue of a poller. A clone refers to the same kqueue.
@@ -53,7 +53,7 @@ impl Selector {
             return Err(io::Error::last_os_error());
         }
         let selector = Self(Rc::try_new(fd).map_err(out_of_memory)?);
-        change(&selector.0, registration(wake.as_raw_fd(), EVFILT_READ, EV_ADD, WAKE))?;
+        selector.apply(&[registration(wake.as_raw_fd(), EVFILT_READ, EV_ADD, WAKE)])?;
         Ok(selector)
     }
 
@@ -62,15 +62,22 @@ impl Selector {
         self.0.as_fd()
     }
 
-    /// Registers the resource `fd` with `data`, edge-triggered for reads and writes.
+    /// A pipe end can use only one filter. A socket needs both.
     ///
     /// # Errors
     ///
     /// The error of a registration. Nothing changed then.
-    pub(super) fn add(&self, fd: RawFd, data: u64) -> io::Result<()> {
+    pub(super) fn add(&self, fd: RawFd, data: u64, pipe: Option<Half>) -> io::Result<()> {
         let flags = EV_ADD | EV_CLEAR;
+        if let Some(half) = pipe {
+            let filter = match half {
+                Half::Read => EVFILT_READ,
+                Half::Write => EVFILT_WRITE,
+            };
+            return self.apply(&[registration(fd, filter, flags, data)]);
+        }
         let changes = [EVFILT_READ, EVFILT_WRITE].map(|filter| registration(fd, filter, flags, data));
-        let added = changes_all(&self.0, &changes);
+        let added = self.apply(&changes);
         if added.is_err() {
             self.delete(fd);
         }
@@ -82,29 +89,37 @@ impl Selector {
     /// with no registration, such as a file, gives `ENOENT`, and nothing changes.
     pub(super) fn delete(&self, fd: RawFd) {
         let changes = [EVFILT_READ, EVFILT_WRITE].map(|filter| registration(fd, filter, EV_DELETE, 0));
-        drop(changes_all(&self.0, &changes));
+        drop(self.apply(&changes));
     }
 
     /// Waits one time for the `poll` bits `events` of `fd`, with `data`: for the exit of the
     /// process `fd` with [`EXITED`], else for `POLLIN` when it has it, else for `POLLOUT`. A
     /// one-shot registration ends at its event.
     pub(super) fn arm(&self, fd: RawFd, events: u32, data: u64) -> io::Result<()> {
-        change(&self.0, registration(fd, filter(events), EV_ADD | EV_ONESHOT, data))
+        self.apply(&[registration(fd, filter(events), EV_ADD | EV_ONESHOT, data)])
     }
 
     /// Waits one time for `micros` microseconds, in a timer whose identifier is `ident`, with
     /// `data`.
     pub(super) fn delay(&self, ident: RawFd, micros: u64, data: u64) -> io::Result<()> {
+        // A child can signal before its status is ready. Keep its next check on time.
+        // A stream retry can still share its wake with other timers.
+        let flags = if ident == super::RETRY_TIMER {
+            NOTE_USECONDS
+        } else {
+            NOTE_USECONDS | NOTE_CRITICAL
+        };
         let timer = Kevent {
+            fflags: flags,
             data: isize::try_from(micros).unwrap_or(isize::MAX),
             ..registration(ident, EVFILT_TIMER, EV_ADD | EV_ONESHOT, data)
         };
-        change(&self.0, timer)
+        self.apply(&[timer])
     }
 
     /// Ends the one-shot registration of `fd` for `events`.
     pub(super) fn disarm(&self, fd: RawFd, events: u32) {
-        drop(change(&self.0, registration(fd, filter(events), EV_DELETE, 0)));
+        drop(self.apply(&[registration(fd, filter(events), EV_DELETE, 0)]));
     }
 
     /// Waits at most for `timeout`, or with no limit, for events, and writes them into `events`.
@@ -121,26 +136,26 @@ impl Selector {
                 .min(c_long::from(u32::MAX)),
             tv_nsec: c_long::from(timeout.subsec_nanos()),
         });
-        self.wait_with(events, None, timeout.as_ref())
+        self.wait_with(events, &[], timeout.as_ref())
     }
 
-    /// One `kevent` with at most one `change`, which waits for events at most for `timeout`, or
-    /// with no limit.
-    #[expect(unsafe_code, reason = "the kernel reads the change and writes the event array")]
-    fn wait_with(
-        &self,
-        events: &mut [Event],
-        change: Option<&Kevent>,
-        timeout: Option<&Timespec>,
-    ) -> io::Result<usize> {
+    /// With no space for events, kevent returns the first error directly. It cannot wait
+    /// or take a pending event. If the second socket filter fails, add removes the first.
+    fn apply(&self, changes: &[Kevent]) -> io::Result<()> {
+        self.wait_with(&mut [], changes, None).map(drop)
+    }
+
+    /// Apply the changes and take at most one array of events.
+    #[expect(unsafe_code, reason = "the kernel reads the changes and writes the event array")]
+    fn wait_with(&self, events: &mut [Event], changes: &[Kevent], timeout: Option<&Timespec>) -> io::Result<usize> {
+        let len = c_int::try_from(changes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
         let capacity = c_int::try_from(events.len()).unwrap_or(c_int::MAX);
-        // SAFETY: the array has `capacity` events, and the kernel writes at most that many. The
-        // change and `timeout` are null or valid during the call.
+        // SAFETY: both slices cover the counts given. The timeout is null or valid for the call.
         let count = unsafe {
             kevent(
                 self.0.as_raw_fd(),
-                change.map_or(ptr::null(), ptr::from_ref),
-                c_int::from(change.is_some()),
+                changes.as_ptr(),
+                len,
                 events.as_mut_ptr(),
                 capacity,
                 timeout.map_or(ptr::null(), ptr::from_ref),
@@ -184,7 +199,7 @@ impl Timer {
                 ..registration(DEADLINE_TIMER, EVFILT_TIMER, EV_ADD | EV_ONESHOT, DEADLINE)
             }
         });
-        let count = selector.wait_with(events, change.as_ref(), None)?;
+        let count = selector.wait_with(events, change.as_slice(), None)?;
         self.0 = Some((clock, at));
         Ok(count)
     }
@@ -251,11 +266,7 @@ fn registration(fd: RawFd, filter: i16, flags: u16, data: u64) -> Kevent {
         ident: usize::try_from(fd).unwrap_or(usize::MAX),
         filter,
         flags,
-        fflags: match filter {
-            EVFILT_PROC => NOTE_EXIT,
-            EVFILT_TIMER => NOTE_USECONDS,
-            _ => 0,
-        },
+        fflags: if filter == EVFILT_PROC { NOTE_EXIT } else { 0 },
         data: 0,
         udata: udata(data),
     }
@@ -265,57 +276,6 @@ fn registration(fd: RawFd, filter: i16, flags: u16, data: u64) -> Kevent {
 /// pointer with no provenance. A pointer of aarch64 holds each `u64`.
 fn udata(data: u64) -> *mut c_void {
     ptr::without_provenance_mut(usize::try_from(data).unwrap_or(usize::MAX))
-}
-
-/// Applies the one change `change` of `kqueue`.
-fn change(kqueue: &OwnedFd, change: Kevent) -> io::Result<()> {
-    changes_all(kqueue, &[change])
-}
-
-/// Applies each change of `changes`, at most two, to `kqueue`. Each change gets `EV_RECEIPT`: the
-/// kernel applies each one and writes its result as a receipt in place of an event. So the call
-/// takes no event, which is for the wait of the poller, and it does not wait.
-///
-/// # Errors
-///
-/// The error of the call, or of the first change that failed.
-#[expect(unsafe_code, reason = "the kernel reads the changes and writes their receipts")]
-fn changes_all(kqueue: &OwnedFd, given: &[Kevent]) -> io::Result<()> {
-    let (mut changes, mut receipts) = ([Kevent::default(); 2], [Kevent::default(); 2]);
-    let count = given.len().min(changes.len());
-    for (change, given) in changes.iter_mut().zip(given) {
-        *change = Kevent {
-            flags: given.flags | EV_RECEIPT,
-            ..*given
-        };
-    }
-    let len = c_int::try_from(count).unwrap_or(0);
-    let now = Timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: `changes` has `len` changes, and `receipts` has room for `len` receipts, which the
-    // kernel writes. `now` is valid during the call, and the call does not wait.
-    let result = unsafe {
-        kevent(
-            kqueue.as_raw_fd(),
-            changes.as_ptr(),
-            len,
-            receipts.as_mut_ptr(),
-            len,
-            &raw const now,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let reported = usize::try_from(result).unwrap_or(0).min(count);
-    match receipts[..reported]
-        .iter()
-        .find(|receipt| receipt.flags & EV_ERROR != 0 && receipt.data != 0)
-    {
-        Some(receipt) => Err(io::Error::from_raw_os_error(
-            c_int::try_from(receipt.data).unwrap_or(c_int::MAX),
-        )),
-        None => Ok(()),
-    }
 }
 
 #[expect(unsafe_code, reason = "libSystem of macOS gives these functions")]
@@ -390,8 +350,6 @@ const EV_ADD: u16 = 0x0001;
 const EV_DELETE: u16 = 0x0002;
 const EV_ONESHOT: u16 = 0x0010;
 const EV_CLEAR: u16 = 0x0020;
-const EV_RECEIPT: u16 = 0x0040;
-const EV_ERROR: u16 = 0x4000;
 /// The `fflags` of `EVFILT_PROC` for the exit of the process, and of `EVFILT_TIMER` for a time in
 /// microseconds.
 const NOTE_EXIT: u32 = 0x8000_0000;
