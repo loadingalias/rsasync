@@ -2405,6 +2405,7 @@ impl Driver {
         let state = self.control.as_mut()?;
         Some(Control {
             state,
+            table: &self.table,
             resources: &mut self.resources,
             #[cfg(all(movable_io, target_os = "windows"))]
             queue: &mut self.queue,
@@ -3475,7 +3476,7 @@ impl Driver {
         #[cfg(linux_kernel)]
         let native_steps = matches!(source, Source::Native(_)) && resources.pipes_poll;
         while completed < limit
-            && let Some(cqe) = source.next()
+            && let Some((cqe, hidden)) = source.next()
         {
             completed += 1;
             let mut event = cqe.event();
@@ -3697,7 +3698,18 @@ impl Driver {
             };
             slot.update(id, |held| {
                 if let Some(held) = held {
-                    finish(held, tag, &cqe, abandoned, resources, selected.as_mut());
+                    // A failed open or accept still owns the descriptor of a hidden success.
+                    // Only the terminal transition can take it. A repeated completion cannot.
+                    if let Some(res) = hidden
+                        && matches!(tag.kind, Kind::Accept | Kind::File(file::Op::Open { .. }))
+                    {
+                        finish(held, tag, &Cqe { res, ..cqe }, true, resources, None);
+                        if let Payload::Socket { connection, .. } = &mut held.payload {
+                            *connection = None;
+                        }
+                    } else {
+                        finish(held, tag, &cqe, abandoned, resources, selected.as_mut());
+                    }
                 }
             });
             file::ended(resources, pending, tag);
@@ -3747,9 +3759,9 @@ enum Source<'a> {
 
 impl Source<'_> {
     /// The next completion, with no bound: the harvest counts its limit.
-    fn next(&mut self) -> Option<Cqe> {
+    fn next(&mut self) -> Option<(Cqe, Option<i32>)> {
         match self {
-            Self::Native(completions) => completions.next(),
+            Self::Native(completions) => completions.next().map(|cqe| (cqe, None)),
             Self::Kept(control) => control.give(),
         }
     }

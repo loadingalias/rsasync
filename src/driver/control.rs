@@ -48,8 +48,16 @@ pub struct OperationId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ControlError {
+    /// This thread has no available driver, or a nested call already borrowed it.
+    #[cfg(local_io)]
+    NoDriver,
+    /// The driver uses native delivery.
+    #[cfg(local_io)]
+    Native,
     /// The operation is of another driver.
     OtherDriver,
+    /// The operation ended. Its slot can already belong to another operation.
+    Ended,
     /// The control has no completion of the operation to give again: no completion of the
     /// operation reached its future yet, or a later operation of its slot got a completion since.
     NoCompletion,
@@ -64,7 +72,12 @@ pub enum ControlError {
 impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            #[cfg(local_io)]
+            Self::NoDriver => "this thread has no available driver",
+            #[cfg(local_io)]
+            Self::Native => "the driver uses native delivery",
             Self::OtherDriver => "the operation is of another driver",
+            Self::Ended => "the operation ended",
             Self::NoCompletion => "the control has no completion of the operation to give again",
             Self::Full => "the control keeps its most completions",
             Self::NoCode => "the error has no code of the system",
@@ -151,7 +164,9 @@ impl Controlled {
 
     /// Gives the first kept completion that no hold keeps, with its failure or its cancel result,
     /// and records it as the last completion of its slot.
-    pub(super) fn give(&mut self) -> Option<Cqe> {
+    /// A hidden success can own a descriptor. The driver must still take it at terminal delivery.
+    pub(super) fn give(&mut self) -> Option<(Cqe, Option<i32>)> {
+        let mut hidden = None;
         let index = self.taken.iter().position(|cqe| !self.held(cqe))?;
         let mut cqe = self.taken.remove(index)?;
         // A stale completion leaves the controls of the operation that now holds its slot.
@@ -161,6 +176,7 @@ impl Controlled {
             if slot.generation == op.generation()
                 && let Some(code) = slot.fail.take()
             {
+                hidden = (cqe.res >= 0).then_some(cqe.res);
                 cqe.res = code.saturating_neg();
             }
             slot.last = Some(cqe);
@@ -171,7 +187,7 @@ impl Controlled {
         {
             cqe.res = -EALREADY;
         }
-        Some(cqe)
+        Some((cqe, hidden))
     }
 
     /// Ends each hold, so a teardown gets each terminal event.
@@ -244,6 +260,7 @@ impl Controlled {
 /// ```
 pub struct Control<'a> {
     pub(super) state: &'a mut Controlled,
+    pub(super) table: &'a crate::table::Table<super::Tag>,
     pub(super) resources: &'a mut Resources,
     #[cfg(all(movable_io, target_os = "windows"))]
     pub(super) queue: &'a mut super::queue::Queue,
@@ -255,6 +272,9 @@ impl Control<'_> {
         if id.driver != self.resources.driver {
             return Err(ControlError::OtherDriver);
         }
+        if !self.table.runs(id.op) {
+            return Err(ControlError::Ended);
+        }
         self.state.slot(id.op).ok_or(ControlError::OtherDriver)
     }
 
@@ -264,7 +284,7 @@ impl Control<'_> {
     ///
     /// # Errors
     ///
-    /// [`ControlError::OtherDriver`].
+    /// [`ControlError::OtherDriver`] or [`ControlError::Ended`].
     pub fn hold(&mut self, id: OperationId) -> Result<(), ControlError> {
         self.slot(id)?.hold = true;
         Ok(())
@@ -275,7 +295,7 @@ impl Control<'_> {
     ///
     /// # Errors
     ///
-    /// [`ControlError::OtherDriver`].
+    /// [`ControlError::OtherDriver`] or [`ControlError::Ended`].
     pub fn deliver(&mut self, id: OperationId) -> Result<(), ControlError> {
         self.slot(id)?.hold = false;
         Ok(())
@@ -286,7 +306,7 @@ impl Control<'_> {
     ///
     /// # Errors
     ///
-    /// [`ControlError::OtherDriver`], or [`ControlError::NoCode`] for an error with no
+    /// [`ControlError::OtherDriver`], [`ControlError::Ended`], or [`ControlError::NoCode`] for an error with no
     /// [`io::Error::raw_os_error`].
     pub fn fail(&mut self, id: OperationId, error: &io::Error) -> Result<(), ControlError> {
         let code = error
@@ -302,7 +322,7 @@ impl Control<'_> {
     ///
     /// # Errors
     ///
-    /// [`ControlError::OtherDriver`].
+    /// [`ControlError::OtherDriver`] or [`ControlError::Ended`].
     pub fn cancel_finds_running(&mut self, id: OperationId) -> Result<(), ControlError> {
         self.slot(id)?.running = true;
         Ok(())

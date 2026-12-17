@@ -132,6 +132,8 @@ use alloc::rc::Rc;
 use crate::capacity::{Budget, Exhausted};
 use crate::channel::{Closed, oneshot};
 use crate::clock::NativeClock;
+#[cfg(local_io)]
+use crate::driver::{Control, ControlError};
 use crate::sync::thread_local;
 use crate::time::{Deadline, TimeError};
 use crate::timer::{self, Timer, Timers};
@@ -517,6 +519,49 @@ impl core::error::Error for TimerRefused {
             Self::NoOwner | Self::NoTimers => None,
         }
     }
+}
+
+/// Borrows the completion control of this worker or `Runtime::block_on` during `f`.
+/// Select [`Delivery::Controlled`](crate::driver::Delivery::Controlled) in the driver configuration.
+/// A movable task must control an operation at its home, before it can move to another worker.
+///
+/// # Errors
+///
+/// [`ControlError::Native`] for native delivery, [`ControlError::NoDriver`] when no driver is
+/// available or the driver is already borrowed, or the error of `f`.
+///
+/// # Example
+///
+/// Hold the accept until the client has connected.
+///
+/// ```
+/// use rsasync::driver::{Config, Delivery, TcpOptions};
+/// use rsasync::local::{TcpListener, TcpStream};
+/// use rsasync::runtime::Runtime;
+/// use rsasync::task::control;
+///
+/// let config = Config::new().delivery(Delivery::Controlled);
+/// let runtime = Runtime::builder().driver(config).build()?;
+/// runtime.block_on(async {
+///     let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+///     let address = listener.local_addr();
+///     let accept = listener.accept()?;
+///     let id = accept.id();
+///     control(|c| c.hold(id))?;
+///     let client = TcpStream::connect(address, TcpOptions::default())?.await??;
+///     control(|c| c.deliver(id))?;
+///     let (server, _) = accept.await??;
+///     server.close()?.await?;
+///     client.close()?.await?;
+///     listener.close()?.await?;
+///     Ok::<(), Box<dyn std::error::Error>>(())
+/// })??;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[cfg(local_io)]
+pub fn control<T>(f: impl FnOnce(&mut Control<'_>) -> Result<T, ControlError>) -> Result<T, ControlError> {
+    with_driver((), |driver, ()| f(&mut driver.control().ok_or(ControlError::Native)?))
+        .unwrap_or(Err(ControlError::NoDriver))
 }
 
 /// Calls `f` with the driver of the owner of this thread and `value`. The driver is the home of each

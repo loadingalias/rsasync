@@ -34,8 +34,8 @@ use crate::driver::{Backend, Config, Delivery, OperationId, TcpOptions};
 use crate::runtime::Runtime;
 #[cfg(unix)]
 use crate::runtime::Shutdown;
+use crate::task::control;
 use crate::task::tests::wake_after;
-use crate::task::with_driver;
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
@@ -51,12 +51,6 @@ fn buffer(capacity: usize) -> Backing {
 #[cfg(unix)]
 const FILLS: usize = 16;
 
-/// Runs `change` on the control of the driver of this thread, under `Delivery::Controlled`, for the
-/// operation `id`: on the movable surface, the worker that is its home.
-fn control(id: OperationId, change: fn(&mut crate::driver::Control<'_>, OperationId)) {
-    with_driver(id, |driver, id| change(&mut driver.control().unwrap(), id)).unwrap();
-}
-
 /// Waits while the worker turns until the control holds the completion of `id`, and gives its
 /// result. Each wait is a timer of the owner of this thread: it fires at a turn of this worker, so
 /// a movable task stays at the home of `id`. A wake from another thread lets the other worker
@@ -69,7 +63,7 @@ async fn held(id: OperationId) -> i64 {
             .unwrap()
             .await
             .unwrap();
-        let result = with_driver(id, |driver, id| driver.control().unwrap().posted(id).unwrap().next()).unwrap();
+        let result = control(|c| Ok(c.posted(id)?.next())).unwrap();
         if let Some(result) = result {
             return i64::from(result.unwrap());
         }
@@ -191,6 +185,7 @@ macro_rules! surfaces {
 surfaces! {
     [
         a_close_releases_the_bytes_and_the_connection_that_no_operation_took,
+        an_injected_accept_error_closes_the_connection_that_the_kernel_accepted,
     ]
     unix: [
         a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send,
@@ -250,6 +245,29 @@ surfaces! {
         assert_eq!(sent, SendCount::Sent(0));
     }
 
+    /// The kernel accepted the client before the injected failure. The client sees the close
+    /// while the listener and the driver still run.
+    fn an_injected_accept_error_closes_the_connection_that_the_kernel_accepted(backend: Backend) {
+        let config = Config::new().backend(backend).delivery(Delivery::Controlled);
+        run(config, || async {
+            let (mut listener, _stream, _peer) = connected().await;
+            let address = listener.local_addr();
+            let accept = listener.accept().unwrap();
+            let id = operation_id(&accept);
+            control(|c| c.hold(id)).unwrap();
+            let mut client = net::TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            held(id).await;
+            control(|c| {
+                c.fail(id, &std::io::Error::from_raw_os_error(5))?;
+                c.deliver(id)
+            }).unwrap();
+            let error = accept.await.unwrap().unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(5));
+            assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        });
+    }
+
     /// A close releases the bytes that a dropped receive took, through the release hook of their
     /// buffer, one time, and a close of a listener closes the connection that a dropped accept
     /// took: its client reads the end of the stream (`driver::suite`:
@@ -263,9 +281,9 @@ surfaces! {
             peer.write_all(b"unread").unwrap();
             let receive = stream.recv(recorded(&log, 64)).unwrap();
             let id = operation_id(&receive);
-            control(id, |control, id| control.hold(id).unwrap());
+            control(|c| c.hold(id)).unwrap();
             let received = held(id).await;
-            control(id, |control, id| control.deliver(id).unwrap());
+            control(|c| c.deliver(id)).unwrap();
             drop(receive);
             wake_after(Duration::from_millis(1)).await;
             let kept = taken(&log).is_empty();
@@ -273,11 +291,11 @@ surfaces! {
             let address = listener.local_addr();
             let accept = listener.accept().unwrap();
             let id = operation_id(&accept);
-            control(id, |control, id| control.hold(id).unwrap());
+            control(|c| c.hold(id)).unwrap();
             let client = net::TcpStream::connect(address).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             held(id).await;
-            control(id, |control, id| control.deliver(id).unwrap());
+            control(|c| c.deliver(id)).unwrap();
             drop(accept);
             wake_after(Duration::from_millis(1)).await;
 

@@ -499,6 +499,9 @@ mod law {
             let new = second.id();
             assert_eq!(new.op.index(), old.op.index());
             assert_ne!(new.op.generation(), old.op.generation());
+            let mut control = driver.control().unwrap();
+            control.hold(new).unwrap();
+            assert_eq!(control.deliver(old), Err(crate::driver::ControlError::Ended));
             driver
                 .control()
                 .expect("the driver is controlled")
@@ -508,6 +511,10 @@ mod law {
             assert!(pending(&mut second), "the stale completion ended the receive");
 
             write.write_all(b"b").expect("the pipe has room");
+            assert_eq!(held(&mut driver, new).unwrap(), 1);
+            driver.turn().unwrap();
+            assert!(pending(&mut second), "the old identity cleared the new hold");
+            driver.control().unwrap().deliver(new).unwrap();
             assert_eq!(drive(&mut driver, second).expect("the driver runs").1.bytes(), b"b");
         }
 
