@@ -2,6 +2,7 @@
 
 import ctypes as c
 from itertools import accumulate, islice
+import json
 import os
 from pathlib import Path
 import runpy
@@ -18,7 +19,7 @@ comparison = runpy.run_path(str(Path(__file__).with_name("compare-build.py")))
 def build_records():
     for count in (1, 64, 1024):
         pids = list(range(10, count + 10))
-        children = [dict(pid=pid, start_ticks=pid, child_elapsed_ticks=0) for pid in pids]
+        children = [dict(pid=pid, start_ticks=pid, child_elapsed_ticks=0, footprint_bytes=2) for pid in pids]
         exits = [3000 + i * 100 for i in range(count)]
         totals = list(accumulate(end - pid for end, pid in zip(exits, pids)))
         for traced in (False, True):
@@ -29,24 +30,30 @@ def build_records():
                 spawn = 100 if candidate else (50 if i < 12 else 200)
                 memory = 3800 if i < 12 else 4200
                 result = dict(cpu_ns={}, spawn_ns=[1 if traced else spawn] * count,
-                              reaps=list(zip(pids, totals)) if traced else [])
+                              reaps=[[pid, end] for pid, end in zip(pids, totals)] if traced else [])
                 if candidate:
                     result.update(resume_ns=[t + 50 for t in exits], exit_upper_ns=[80] * count,
                                   other_polls=[0] * count)
                 else:
                     result.update(backend="Kqueue", event_ns=[25 if traced else 500] * count)
-                parent = dict(timebase=[1, 1], child_elapsed_ticks=0, threads=6 if count == 1024 else 5)
+                parent = dict(pid=2, timebase=[1, 1], child_elapsed_ticks=0, threads=6 if count == 1024 else 5,
+                              footprint_bytes=1)
+                loaded = 1 + count * (memory + 1)
                 data = dict(plan="R812", reference="174cf0e", status=0, errors=[], workload=mode,
                             command=["probe", "build", mode, "kqueue", str(count)], backend="kqueue",
                             revision="test", executable="probe", os="Darwin", kernel="test", arch="arm64",
                             boot_id="test", cpus=4, features="test", rustc="test", supervisor_pid=2,
                             started=f"2026-01-01T00:00:{i:02d}.{count:04d}{int(traced)}+00:00", result=result,
-                            warm=dict(supervisor=dict(parent, cpu_ns=1), charged_bytes=1, resident_bytes=1,
+                            stdout=json.dumps(result),
+                            warm=dict(phase="warm", children=[], pids=[], tree_bytes=1,
+                                      supervisor=dict(parent, cpu_ns=1), charged_bytes=1, resident_bytes=1,
                                       monotonic_ns=1),
-                            loaded=dict(supervisor=dict(parent, cpu_ns=50), charged_bytes=count + 1,
-                                        resident_bytes=1 + count * (memory + 1), monotonic_ns=2000,
+                            loaded=dict(phase="loaded", supervisor=dict(parent, cpu_ns=50, footprint_bytes=loaded),
+                                        charged_bytes=count + 1, tree_bytes=loaded + 2 * count,
+                                        resident_bytes=loaded, monotonic_ns=2000,
                                         pids=pids, children=children),
-                            drained=dict(supervisor=dict(parent, child_elapsed_ticks=totals[-1],
+                            drained=dict(phase="drained", children=[], pids=[], resident_bytes=1, tree_bytes=1,
+                                         supervisor=dict(parent, child_elapsed_ticks=totals[-1],
                                                          cpu_ns=501 if traced and candidate else 101),
                                          charged_bytes=1, monotonic_ns=exits[-1] + 200))
                 if traced:
@@ -74,6 +81,15 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "driver"):
             comparison["compare"]([first, second])
 
+    def test_a_cached_total_cannot_hide_growth_or_a_missing_child(self):
+        data = next(build_records())
+        loaded = data["loaded"]
+        for change in (dict(resident_bytes=1), dict(tree_bytes=1), dict(children=[])):
+            with self.assertRaisesRegex(ValueError, "loaded"):
+                comparison["observation"](dict(data, loaded=dict(loaded, **change)), 1)
+        with self.assertRaisesRegex(ValueError, "output"):
+            comparison["observation"](dict(data, stdout="{}"), 1)
+
     def test_only_kernel_exits_use_traced_records_and_each_pair_has_one_vote(self):
         report = comparison["compare"](build_records())
         self.assertFalse(report["equal_threads"])
@@ -95,8 +111,11 @@ class Evidence(unittest.TestCase):
             direct = data["workload"] == "floor"
             if direct:
                 data["result"]["backend"] = "Iocp"
+                data["stdout"] = json.dumps(data["result"])
             # The direct command takes half as many cycles. Only its clock advances.
             for phase, cycles in zip(("warm", "loaded", "drained"), (10, 40, 90), strict=True):
+                for sample in [data[phase]["supervisor"], *data[phase]["children"]]:
+                    sample["private_working_set_bytes"] = sample["footprint_bytes"]
                 data[phase]["supervisor"].update(cpu_cycles=cycles if direct else 2 * cycles,
                                                 cpu_ns=15_625_000 if direct and phase == "drained" else 0)
             rows.append(comparison["observation"](data, 1))

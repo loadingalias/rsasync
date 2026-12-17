@@ -47,6 +47,23 @@ def paired(rows):
     return pairs
 
 
+def check_samples(data, count):
+    key = {"Darwin": "footprint_bytes", "Linux": "pss_bytes", "Windows": "private_working_set_bytes"}[data["os"]]
+    for phase, expected in (("warm", 0), ("loaded", count), ("drained", 0)):
+        sample = data[phase]
+        parent, children, pids = sample["supervisor"], sample["children"], sample["pids"]
+        require(sample["phase"] == phase and len(set(pids)) == len(pids) == len(children) == expected
+                and data["supervisor_pid"] not in pids, f"invalid {phase} process list")
+        if data["os"] != "Linux":
+            require(parent["pid"] == data["supervisor_pid"] and [child["pid"] for child in children] == pids,
+                    f"wrong {phase} process identities")
+        require(type(parent["threads"]) is int and parent["threads"] > 0, f"missing {phase} thread count")
+        require(all(type(row[key]) is int and row[key] > 0 for row in [parent, *children])
+                and sample["resident_bytes"] == parent[key]
+                and sample["tree_bytes"] == parent[key] + sum(child[key] for child in children),
+                f"inconsistent {phase} memory readings")
+
+
 def observation(data, count):
     mode = data["workload"]
     require(data["command"][1:] == ["build", mode, data["backend"], str(count)], "wrong build command")
@@ -55,10 +72,9 @@ def observation(data, count):
     require(backend, "no kernel exit recorder for this platform and backend")
     if mode == "floor":
         require(data["result"]["backend"] == backend, "wrong driver for the event floor")
+    require(json.loads(data["stdout"]) == data["result"], "result differs from probe output")
+    check_samples(data, count)
     loaded = data["loaded"]
-    require(loaded["supervisor"]["threads"] > 0, "missing thread count")
-    require(len(set(loaded["pids"])) == len(loaded["pids"]) == count and
-            data["supervisor_pid"] not in loaded["pids"], "invalid child identities")
     build["validate"](data, mode, count)
     row = dict(started=datetime.fromisoformat(data["started"]), mode=mode, threads=loaded["supervisor"]["threads"])
     result = data["result"]
