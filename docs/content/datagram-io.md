@@ -9,6 +9,7 @@ place of quinn-udp. With its `driver` feature, which is on by default, rsasync g
 the same datagrams, metadata, and control messages as operations: see [UDP on the driver](udp.md).
 The `ktls` module of `rssocket` moves the record layer of a TLS connection into the kernel: see
 [Kernel TLS on any socket](kernel-tls.md).
+For a reuse-port group or XDP, see [Route packets on Linux](packet-steering.md).
 
 The calls need the `std` feature, which is on by default.
 The tests ran on Linux and Windows on x86_64 and aarch64, and on macOS on aarch64.

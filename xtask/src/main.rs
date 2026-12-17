@@ -259,7 +259,7 @@ impl Repo {
 
     /// Lint each feature with its tests in isolation. Cargo combines the features of a workspace
     /// build, which can hide a dependency on the driver, the scheduler, or the movable pool. The
-    /// kernel TLS of `rssocket` is off by default, so only its own step lints it, on a Linux
+    /// BPF and kernel TLS features of `rssocket` are off by default. Lint each one on a Linux
     /// target. Only the target of the caller applies here. Windows has no NTP publisher.
     fn clippy_alone(&self, scope: &[&str]) -> Result<(), Failure> {
         let windows = target(scope).iter().any(|arg| arg.contains("windows"));
@@ -271,6 +271,7 @@ impl Repo {
             ("clippy local tests", &tests("local")),
             ("clippy driver only", &["--package", "driver_only"]),
             ("clippy local only", &["--package", "local_only"]),
+            ("clippy bpf", &["--package", "rssocket", "--features", "bpf"]),
             ("clippy ktls", &["--package", "rssocket", "--features", "ktls"]),
         ] {
             if !scope.contains(&"--workspace") {

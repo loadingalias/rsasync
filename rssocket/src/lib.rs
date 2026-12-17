@@ -4,6 +4,7 @@
 //!
 //! - `udp` sends and receives datagrams with no wait, with segmentation offload, ECN, packet
 //!   information, and truncation.
+//! - `bpf`, with the `bpf` feature on Linux, attaches a packet program to a socket group or an interface.
 //! - `ktls`, with the `ktls` feature on Linux, installs the TLS 1.3 record layer of a TCP socket in
 //!   the kernel, and sends and receives records of a content type.
 //! - `SockAddrStorage`, `SockAddrInet`, `SockAddrIn`, and `SockAddrIn6` are the socket addresses
@@ -36,6 +37,12 @@ extern crate std;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod addr;
+#[cfg(all(
+    feature = "bpf",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod bpf;
 #[cfg(all(feature = "ktls", linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod ktls;
 #[cfg(all(

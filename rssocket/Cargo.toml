@@ -12,6 +12,8 @@ default = ["std"]
 # The datagram calls on a socket. Without `std`, the crate has only its
 # declarations and its control-message encoding, which need only `core`.
 std = []
+# Linux packet steering on sockets and interfaces that the caller owns.
+bpf = ["std"]
 # On macOS, `udp::send_batch` and `udp::recv_batch` use one system call for the batch: the private calls
 # `sendmsg_x` and `recvmsg_x`. It has no effect on another target, so iOS never builds them.
 macos-private-batch = ["std"]
