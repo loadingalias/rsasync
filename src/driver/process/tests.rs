@@ -11,7 +11,6 @@ use core::future::Future;
 use core::mem::DropGuard;
 use core::num::NonZeroU64;
 use core::pin::{Pin, pin};
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::io::{BufRead as _, BufReader};
@@ -34,7 +33,6 @@ use super::{Child, ChildOptions, End, SignalChildError, Tree, sys};
 use crate::blocking::{self, Service};
 use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::capacity::Budget;
-use crate::sync::Arc;
 
 /// `P_ALL` and `P_PID` (`include/uapi/linux/wait.h`, and `sys/wait.h` of macOS): a `waitid` of
 /// each child, and of one process ID.
@@ -228,35 +226,27 @@ fn ends(pid: u32) -> bool {
     wait_until(|| unsafe { sys::kill(pid, 0) } != 0)
 }
 
-/// Turns the driver until `done` holds, at most 10 s. A thread wakes the driver each 10 ms, so a
-/// wait never blocks for longer when no event comes. Gives whether `done` held.
-fn drive_until(driver: &mut Driver, mut done: impl FnMut() -> bool) -> bool {
-    let (wake, stop) = (driver.wake_handle(), Arc::new(AtomicBool::new(false)));
-    let ticker = {
-        let stop = Arc::clone(&stop);
-        thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(10));
-                wake.wake();
-            }
-        })
-    };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let held = loop {
-        let more = driver.turn().expect("a turn of the test driver works").more();
-        if done() {
-            break true;
+/// Drive the child until the caller observes the result or the deadline expires.
+fn drive_until<T>(driver: &mut Driver, mut observe: impl FnMut(&mut Driver) -> Option<T>) -> Option<T> {
+    let clock = crate::clock::NativeClock::new(crate::time::Suspend::Pauses).unwrap();
+    let deadline = crate::time::Deadline::at(clock.now().checked_add(Duration::from_secs(10)).unwrap());
+    loop {
+        let more = driver.turn().unwrap().more();
+        if let Some(result) = observe(driver) {
+            return Some(result);
         }
-        if Instant::now() > deadline {
-            break false;
+        if deadline.is_reached(clock.now()).unwrap() {
+            return None;
         }
         if !more {
-            driver.wait().expect("the wait of the test driver works");
+            driver.wait_until(deadline, clock).unwrap();
         }
-    };
-    stop.store(true, Ordering::Relaxed);
-    ticker.join().expect("the ticker ends");
-    held
+    }
+}
+
+fn drive_to_reap(driver: &mut Driver, pid: u32) {
+    drive_until(driver, |_| (state(pid) == State::Reaped).then_some(()))
+        .unwrap_or_else(|| panic!("the child stays {:?}", state(pid)));
 }
 
 /// Receives on `reader` until the end of the stream.
@@ -327,8 +317,7 @@ pub(in crate::driver) fn a_dropped_wait_and_child_leave_no_zombie_after_the_exit
 
     let close = driver.close_writer(stdin).expect("the test driver has room");
     drive(&mut driver, close).expect("the driver runs");
-    let reaped = drive_until(&mut driver, || state(pid) == State::Reaped);
-    assert!(reaped, "the child stays a {:?}", state(pid));
+    drive_to_reap(&mut driver, pid);
 }
 
 /// A drop of a spawn ends the interest only: the job of the blocking service still starts the
@@ -354,8 +343,7 @@ pub(in crate::driver) fn a_dropped_spawn_ends_at_the_return_of_its_job_and_its_c
         .read_line(&mut line)
         .expect("the child writes its process ID");
     let pid = line.trim().parse::<u32>().expect("the child gives a process ID");
-    let reaped = drive_until(&mut driver, || state(pid) == State::Reaped);
-    assert!(reaped, "the child stays {:?}", state(pid));
+    drive_to_reap(&mut driver, pid);
     assert_eq!(driver.teardown().expect("the teardown works").kept(), 0);
 }
 
@@ -462,26 +450,14 @@ pub(in crate::driver) fn a_kill_ends_the_child_and_a_signal_after_the_reap_refus
     let mut child = spawn(&mut driver, sleeper(), options);
     driver.kill_child(&child).expect("the child runs");
     // The driver can reuse the child slot before the caller takes the first status.
-    let mut command = sleeper();
-    let clock = crate::clock::NativeClock::new(crate::time::Suspend::Pauses).unwrap();
-    let deadline = crate::time::Deadline::at(clock.now().checked_add(Duration::from_secs(10)).unwrap());
-    let spawn = loop {
-        let more = driver.turn().unwrap().more();
-        match driver.spawn(command, options) {
-            Ok(spawn) => break spawn,
-            Err(refused) => {
-                assert_eq!(refused.reason(), Reason::Children);
-                assert!(
-                    !deadline.is_reached(clock.now()).unwrap(),
-                    "the driver did not return the slot"
-                );
-                command = refused.into_inner();
-                if !more {
-                    driver.wait_until(deadline, clock).unwrap();
-                }
-            }
+    let spawn = drive_until(&mut driver, |driver| match driver.spawn(sleeper(), options) {
+        Ok(spawn) => Some(spawn),
+        Err(refused) => {
+            assert_eq!(refused.reason(), Reason::Children);
+            None
         }
-    };
+    })
+    .expect("the driver returns the slot before the wait");
     let mut replacement = drive(&mut driver, spawn).unwrap().unwrap();
     assert_matches!(driver.kill_child(&child), Err(SignalChildError::Reaped));
     let status = drive(&mut driver, child.wait()).expect("the driver runs");
@@ -664,8 +640,7 @@ pub(in crate::driver) fn the_kill_policy_close_kills_and_reaps_the_child(backend
     let child = spawn(&mut driver, sleeper(), options);
     let pid = child.id();
     driver.close_child(child).expect("the driver made the child");
-    let reaped = drive_until(&mut driver, || state(pid) == State::Reaped);
-    assert!(reaped, "the child stays {:?}", state(pid));
+    drive_to_reap(&mut driver, pid);
     assert_eq!(driver.teardown().expect("the teardown works").kept(), 0);
 }
 
