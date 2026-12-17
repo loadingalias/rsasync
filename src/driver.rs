@@ -4138,6 +4138,30 @@ fn retryable(error: &io::Error) -> bool {
     )
 }
 
+/// Grows the Linux file descriptor table of this process to at least `slots` entries.
+///
+/// Call once before starting threads if many files, sockets or child pipes will open at once.
+/// Linux can delay growth when threads share the table. It can round the size up and keep the
+/// memory after runtime shutdown. This call reserves no descriptor and leaves the file limit unchanged.
+///
+/// # Errors
+///
+/// Returns an error if the size is too large or Linux cannot open two temporary descriptors.
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "F_DUPFD_CLOEXEC returns a new descriptor or an error")]
+pub fn prepare_descriptors(slots: core::num::NonZeroU32) -> io::Result<()> {
+    let first = i32::try_from(slots.get() - 1).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let source = eventfd()?;
+    // SAFETY: the source stays open. This command takes an int and never replaces a live descriptor.
+    let fd = unsafe { sys::fcntl(source.as_raw_fd(), sys::F_DUPFD_CLOEXEC, first) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: only this call owns the new descriptor.
+    drop(unsafe { OwnedFd::from_raw_fd(fd) });
+    Ok(())
+}
+
 /// A new nonblocking `eventfd`.
 #[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the C library returns a new descriptor")]

@@ -1932,6 +1932,24 @@ fn descriptors() -> usize {
         .count()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptor_preparation_grows_the_table_and_preserves_open_files() {
+    let file = File::open("/proc/self/status").unwrap();
+    let before = descriptors();
+    let occupied = u32::try_from(file.as_raw_fd()).unwrap();
+    super::prepare_descriptors(NonZeroU32::new(occupied + 1).unwrap()).unwrap();
+    super::prepare_descriptors(NonZeroU32::new(256).unwrap()).unwrap();
+    let status = io::read_to_string(&file).unwrap();
+    let slots = status.lines().find_map(|line| line.strip_prefix("FDSize:")).unwrap();
+    assert!(slots.trim().parse::<u32>().unwrap() >= 256);
+    assert_eq!(descriptors(), before);
+
+    // The minimum fits in an int but exceeds the kernel limit. The source must close on error.
+    assert!(super::prepare_descriptors(NonZeroU32::new(1 << 31).unwrap()).is_err());
+    assert_eq!(descriptors(), before);
+}
+
 /// A connect to a port with no listener gives the typed refusal of the system, on IPv4 and IPv6.
 pub(in crate::driver) fn a_connect_to_a_port_with_no_listener_is_refused(backend: Backend) {
     let mut driver = suite::driver(Config::new(), backend);

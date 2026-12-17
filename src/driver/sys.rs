@@ -49,8 +49,10 @@ unsafe extern "C" {
 }
 
 /// The commands of `fcntl` (`include/uapi/asm-generic/fcntl.h` and `include/uapi/linux/fcntl.h`):
-/// the file status flags, and the capacity of a pipe, which only a pipe or a FIFO has.
+/// read the file status flags, duplicate with close on exec, or read the capacity of a pipe.
 pub(super) const F_GETFL: c_int = 3;
+#[cfg(target_os = "linux")]
+pub(super) const F_DUPFD_CLOEXEC: c_int = 1030;
 pub(super) const F_GETPIPE_SZ: c_int = 1032;
 /// The access mode of the file status flags, and its values.
 pub(super) const O_ACCMODE: c_int = 0o3;

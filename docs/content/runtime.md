@@ -62,6 +62,22 @@ Each setting has a default:
 | `oversubscription(choice)` | `Oversubscription::Refuse` | Whether the workers and the compute threads together can outnumber the CPUs of the process. See [Share CPUs](#share-cpus) |
 | `receive_buffers(buffers)` | `Some(DEFAULT_RECEIVE_BUFFERS)`: 128 slots of 4096 bytes, 512 KiB | The provided buffers of the driver of each worker and each `block_on`, which `recv_selected` takes when its bytes come. The budget charges them. `None` gives no buffers, and `recv_selected` then refuses with `Reason::Buffers`. A pool that the budget refuses fails the start with `WorkerError::Buffers` |
 
+### Prepare for many open files on Linux
+
+Linux can pause a thread that opens a file while the kernel grows a shared descriptor table.
+If you expect many simultaneous opens, call `prepare_descriptors` before you start any threads.
+Count files, sockets, pipes and process descriptors across the whole process. Include both ends of a connection if you own both.
+
+```rust
+#[cfg(target_os = "linux")]
+rsasync::driver::prepare_descriptors(core::num::NonZeroU32::new(2048).unwrap())?;
+# Ok::<(), std::io::Error>(())
+```
+
+The call closes both temporary descriptors. It reserves no file and leaves the file limit unchanged.
+Linux can round the table up and keep its memory after shutdown. Use the default growth on demand for small loads.
+If the call fails, check the open file limit or continue with growth on demand.
+
 ## How a start works
 
 `build()` does these steps, in this order:
