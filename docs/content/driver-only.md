@@ -130,7 +130,10 @@ child gives `SignalChildError::OtherDriver`.
 
 ## Drive it from your own loop
 
-Turn while work remains, and wait when no work remains:
+Call `turn()` after you submit work and before you wait.
+For example, the first turn after a spawn registers the driver for the reply from the blocking service.
+One wake can cover several replies. Check all your pending results after the turn.
+If `more()` returns `true`, turn again before you wait.
 
 <!-- The same text as the doctest of `rsasync::driver`. Edit both. -->
 ```rust

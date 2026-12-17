@@ -441,6 +441,34 @@ pub(in crate::driver) fn a_full_child_table_and_a_full_blocking_service_give_the
     job.wait_blocking().expect("the job returns");
 }
 
+/// Two spawns finish before the next turn. Each caller must get its own child after the driver clears the wake.
+pub(in crate::driver) fn one_turn_collects_both_spawn_replies_after_the_worker_wakes_it(backend: Backend) {
+    let (mut driver, service) = with_service(Config::new(), 4, backend);
+    let worker = service.submitter();
+    let (release, held) = mpsc::channel::<()>();
+    let mut blocker = worker
+        .submit(move || held.recv_timeout(Duration::from_secs(10)))
+        .unwrap();
+    let options = ChildOptions::new().end(End::Kill);
+    let first = driver.spawn(sh("exit 17"), options).unwrap();
+    driver.turn().unwrap();
+    let second = driver.spawn(sh("exit 23"), options).unwrap();
+    driver.turn().unwrap();
+
+    // The only worker runs this job after it sends both replies.
+    let mut last = worker.submit(|| ()).unwrap();
+    release.send(()).unwrap();
+    blocker.wait_blocking().unwrap().unwrap();
+    last.wait_blocking().unwrap();
+    driver.turn().unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut children =
+        [first, second].map(|mut spawn| poll_ready(Pin::new(&mut spawn), &mut cx).unwrap().unwrap().unwrap());
+    for (child, code) in children.iter_mut().zip([17, 23]) {
+        assert_eq!(drive(&mut driver, child.wait()).unwrap().unwrap().code(), Some(code));
+    }
+}
+
 /// A failed spawn returns the only slot. A signal to a reaped child cannot reach its replacement.
 pub(in crate::driver) fn a_kill_ends_the_child_and_a_signal_after_the_reap_refuses(backend: Backend) {
     let (mut driver, _service) = with_service(Config::new().children(1), 4, backend);

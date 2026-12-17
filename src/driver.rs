@@ -123,7 +123,7 @@ use rssocket::SockAddrStorage;
 
 use crate::buffer::{Arm, Backing, BufferMut as _, Lease, LocalPool, WriteLoan};
 use crate::memory::{items, room};
-use crate::sync::{Arc, try_arc};
+use crate::sync::{Arc, atomic::AtomicBool, try_arc};
 use crate::table::{
     CONTROL, Cause, Ended as Done, Event, MAX_SLOTS, OpId, Outcome, Request, Requests, Shape, Table, Taken,
 };
@@ -1800,6 +1800,8 @@ struct Shared {
     driver: DriverId,
     entries: Box<[Entry<Held>]>,
     requests: Requests,
+    /// The waker of a job ran since the last check. Other users of that waker can also set it.
+    jobs_woken: AtomicBool,
     /// The removals of the readiness registrations of movable streams that other threads ask for
     /// ([`plain::Watched`], R429).
     #[cfg(all(movable_io, linux_kernel))]
@@ -1974,8 +1976,10 @@ pub struct Driver {
     /// The waker that wakes this driver, also in a wait: of the jobs of [`Driver::use_blocking`],
     /// and of the wait for a returned slot of the provided pool.
     waker: core::task::Waker,
-    /// The operations that run on the blocking service, which each turn polls.
+    /// The operations that run on the blocking service. New operations go at the end.
     jobs: Vec<OpId>,
+    /// The prefix that registered the waker and needs no poll until it wakes.
+    armed_jobs: usize,
     /// The flushes of the files that run, and the syncs that wait for the next one.
     group: file::Group,
     /// The file operations that wait for an operation that runs alone on their file, or that such
@@ -2100,6 +2104,7 @@ impl Driver {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
             requests: table.requests(),
+            jobs_woken: AtomicBool::new(false),
             #[cfg(local_io)]
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
@@ -2127,6 +2132,7 @@ impl Driver {
             blocking: None,
             waker,
             jobs: room(config.operations as usize).map_err(refused)?,
+            armed_jobs: 0,
             group: file::Group::new(config.operations).map_err(refused)?,
             waiting: room(config.operations as usize).map_err(refused)?,
             #[cfg(local_io)]
@@ -2175,6 +2181,7 @@ impl Driver {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
             requests: table.requests(),
+            jobs_woken: AtomicBool::new(false),
             #[cfg(local_io)]
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
@@ -2204,6 +2211,7 @@ impl Driver {
             blocking: None,
             waker,
             jobs: room(config.operations as usize).map_err(refused)?,
+            armed_jobs: 0,
             group: file::Group::new(config.operations).map_err(refused)?,
             waiting: room(config.operations as usize).map_err(refused)?,
             #[cfg(local_io)]
@@ -2314,6 +2322,7 @@ impl Driver {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
             requests: table.requests(),
+            jobs_woken: AtomicBool::new(false),
             #[cfg(movable_io)]
             watches: Requests::new(config.resources).map_err(refused)?,
             #[cfg(local_io)]
@@ -2349,6 +2358,7 @@ impl Driver {
             blocking: None,
             waker,
             jobs: room(config.operations as usize).map_err(refused)?,
+            armed_jobs: 0,
             group: file::Group::new(config.operations).map_err(refused)?,
             #[cfg(local_io)]
             wakes,
@@ -2616,6 +2626,9 @@ impl Driver {
     /// Blocks in the kernel until a completion is ready, or a request or wake from another thread
     /// came. The kernel runs its deferred work during the wait, so the wait does not depend on a
     /// signal of the wake descriptor for that work. A handled signal also ends the wait.
+    ///
+    /// Call [`turn`](Self::turn) after submission and before waiting. A turn registers the
+    /// waker for a pending spawn. One wake can cover several replies.
     ///
     /// # Errors
     ///

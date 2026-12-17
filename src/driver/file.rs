@@ -20,6 +20,7 @@ use core::alloc::AllocError;
 #[cfg(unix)]
 use core::ffi::{c_int, c_void};
 use core::fmt;
+use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
 #[cfg(unix)]
 use std::ffi::CString;
@@ -1238,21 +1239,24 @@ fn handle(handles: &Handles, op: Op) -> &OwnedHandle {
 
 /// The waker of the driver: it wakes the driver, also in a wait, at the end of a job of the
 /// blocking service and at the return of a slot of the provided pool.
-struct DriverWaker(super::WakeHandle);
+struct DriverWaker(Arc<super::Shared>);
 
 /// The waker of the driver whose shared state is `shared`. The driver makes it with its other
 /// state, so [`Driver::use_blocking`] and a wait for a slot of its pool allocate nothing.
 pub(super) fn driver_waker(shared: &Arc<super::Shared>) -> Result<core::task::Waker, AllocError> {
-    let waker = alloc::sync::Arc::try_new(DriverWaker(super::WakeHandle(Arc::clone(shared))))?;
+    let waker = alloc::sync::Arc::try_new(DriverWaker(Arc::clone(shared)))?;
     Ok(core::task::Waker::from(waker))
 }
 
 impl alloc::task::Wake for DriverWaker {
     fn wake(self: alloc::sync::Arc<Self>) {
-        self.0.wake();
+        self.wake_by_ref();
     }
 
     fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
+        // Release each reply before the wake. The read-modify-write keeps the release
+        // sequence of other jobs that finished before the same check.
+        self.0.jobs_woken.fetch_or(true, Ordering::Release);
         self.0.wake();
     }
 }
@@ -1890,22 +1894,27 @@ impl Driver {
         }))
     }
 
-    /// Polls the job of each operation that runs on the blocking service, and gives the result
-    /// of each job that ended to its operation as its terminal event. Each turn calls it, so the
-    /// look at the list is inline.
+    /// Poll new jobs on their first turn. After a wake, check all pending replies.
     #[inline(always)]
     pub(super) fn poll_jobs(&mut self) {
-        if !self.jobs.is_empty() {
-            self.poll_each_job();
+        if self.jobs.is_empty() {
+            return;
+        }
+        // Acquire the replies before looking. A later wake sets the flag again.
+        if self.shared.jobs_woken.swap(false, Ordering::Acquire) {
+            self.armed_jobs = 0;
+        }
+        if self.armed_jobs < self.jobs.len() {
+            self.poll_each_job(self.armed_jobs);
         }
     }
 
-    /// The work of [`poll_jobs`](Self::poll_jobs) for a list with a job.
+    /// A removal moves the last job into the current position. Check it before advancing.
     #[inline(never)]
-    fn poll_each_job(&mut self) {
+    fn poll_each_job(&mut self, mut index: usize) {
         let waker = self.waker.clone();
         let cx = Context::from_waker(&waker);
-        let mut index = 0;
+        let mut first_unarmed = usize::MAX;
         while let Some(&id) = self.jobs.get(index) {
             if let Some(&Tag {
                 kind: Kind::Spawn(child),
@@ -1914,7 +1923,12 @@ impl Driver {
             {
                 // The end of a spawn pushes the entry of the exit operation of its child, so its
                 // result waits for room in the queue.
-                match self.room(1).then(|| self.poll_spawn(id, &cx)).flatten() {
+                if !self.room(1) {
+                    first_unarmed = first_unarmed.min(index);
+                    index += 1;
+                    continue;
+                }
+                match self.poll_spawn(id, &cx) {
                     Some(spawned) => {
                         self.jobs.swap_remove(index);
                         self.spawn_ended(id, child, spawned);
@@ -1935,6 +1949,7 @@ impl Driver {
                 None => index += 1,
             }
         }
+        self.armed_jobs = first_unarmed.min(self.jobs.len());
     }
 
     /// Starts the open `opening` relative to `base`, or an operation that fails at once with
