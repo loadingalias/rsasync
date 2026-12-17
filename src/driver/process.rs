@@ -340,8 +340,14 @@ pub struct Child {
     pub stdout: Option<PipeReader>,
     /// The read end of the standard error, when the command piped it.
     pub stderr: Option<PipeReader>,
+    pub(crate) state: ChildState,
+}
+
+/// The identity and wait move together when the local owner takes the streams.
+#[derive(Debug)]
+pub(crate) struct ChildState {
     id: ChildId,
-    pid: u32,
+    pub(crate) pid: u32,
     exit: Exit,
 }
 
@@ -373,14 +379,38 @@ impl Child {
     /// Linux, and on macOS signals it only while it holds the child unreaped.
     #[must_use]
     pub const fn id(&self) -> u32 {
-        self.pid
+        self.state.pid
     }
 
     /// Gives a future of the exit status of the child. A drop of the future ends nothing: the
     /// driver still reaps the child, and the next wait gives the status. A wait after the status
     /// gives it again at once.
     pub const fn wait(&mut self) -> Wait<'_> {
+        self.state.wait()
+    }
+}
+
+impl ChildState {
+    pub(crate) const fn wait(&mut self) -> Wait<'_> {
         Wait(&mut self.exit)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn signal(&self, home: &Driver, signal: Signal) -> Result<(), SignalChildError> {
+        home.children.signal(self, signal.as_raw(), false)
+    }
+
+    pub(crate) fn kill(&self, home: &Driver) -> Result<(), SignalChildError> {
+        home.children.signal(self, SIGKILL, false)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn signal_tree(&self, home: &Driver, signal: Signal) -> Result<(), SignalChildError> {
+        home.children.signal(self, signal.as_raw(), true)
+    }
+
+    pub(crate) fn kill_tree(&self, home: &Driver) -> Result<(), SignalChildError> {
+        home.children.signal(self, SIGKILL, true)
     }
 }
 
@@ -803,7 +833,7 @@ impl Children {
         self.slot(index).map_or(Owner::Driver, |slot| slot.owner)
     }
 
-    fn signal(&self, child: &Child, signal: c_int, tree: bool) -> Result<(), SignalChildError> {
+    fn signal(&self, child: &ChildState, signal: c_int, tree: bool) -> Result<(), SignalChildError> {
         if child.id.driver != self.driver {
             return Err(SignalChildError::OtherDriver);
         }
@@ -1605,7 +1635,7 @@ impl Driver {
     /// process, and [`SignalChildError::System`] when the system refuses the signal.
     #[cfg(unix)]
     pub fn signal_child(&mut self, child: &Child, signal: Signal) -> Result<(), SignalChildError> {
-        self.children.signal(child, signal.as_raw(), false)
+        child.state.signal(self, signal)
     }
 
     /// Kills `child`, so that a reused process ID is never the target: with `SIGKILL`, as
@@ -1618,7 +1648,7 @@ impl Driver {
     /// [`SignalChildError::Reaped`] after the reap, and [`SignalChildError::System`] when the
     /// system refuses the kill.
     pub fn kill_child(&mut self, child: &Child) -> Result<(), SignalChildError> {
-        self.children.signal(child, SIGKILL, false)
+        child.state.kill(self)
     }
 
     /// Sends `signal` to each process of the tree of `child` ([`Tree`]): its process group. The
@@ -1631,7 +1661,7 @@ impl Driver {
     /// the reap of the child, and [`SignalChildError::System`] when the system refuses the signal.
     #[cfg(unix)]
     pub fn signal_tree(&mut self, child: &Child, signal: Signal) -> Result<(), SignalChildError> {
-        self.children.signal(child, signal.as_raw(), true)
+        child.state.signal_tree(self, signal)
     }
 
     /// Kills each process of the tree of `child` ([`Tree`]): with `SIGKILL` to its process group,
@@ -1643,7 +1673,7 @@ impl Driver {
     /// [`SignalChildError::NoTree`] for a child with no tree, [`SignalChildError::Reaped`] after
     /// the reap of the child, and [`SignalChildError::System`] when the system refuses the kill.
     pub fn kill_tree(&mut self, child: &Child) -> Result<(), SignalChildError> {
-        self.children.signal(child, SIGKILL, true)
+        child.state.kill_tree(self)
     }
 
     /// Closes `child` now by its [`End`], as its drop does at the next turn: with [`End::Kill`],
@@ -1655,6 +1685,17 @@ impl Driver {
     /// A refusal, with `child`, that gives [`Reason::Resource`] when another driver made the child.
     /// That driver applies the end at a close or a drop of the child.
     pub fn close_child(&mut self, child: Child) -> Result<(), Refused<Child>> {
+        self.close_child_state(child.state).map_err(|refused| Refused {
+            reason: refused.reason,
+            value: Child {
+                state: refused.value,
+                ..child
+            },
+        })
+    }
+
+    /// A local caller keeps its pipe ends until the home applies the end policy.
+    pub(crate) fn close_child_state(&mut self, child: ChildState) -> Result<(), Refused<ChildState>> {
         if child.id.driver != self.resources.driver {
             return Err(Refused {
                 reason: Reason::Resource,
@@ -1753,9 +1794,7 @@ impl Driver {
             stdin,
             stdout,
             stderr,
-            id,
-            pid,
-            exit,
+            state: ChildState { id, pid, exit },
         }
     }
 

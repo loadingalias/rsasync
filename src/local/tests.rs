@@ -1450,10 +1450,12 @@ fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader(backend: Bac
 }
 
 /// On a worker, a child spawns on the blocking service of the runtime with no driver argument, its
-/// piped output arrives, and its status comes. A child with the kill policy dies at its close, and
-/// the driver reaps it, so its process entry goes.
+/// piped output arrives, and its status survives a second wait. A close with the kill policy
+/// must kill the running child and leave no zombie.
 #[cfg(unix)]
 fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at_its_close(backend: Backend) {
+    use crate::driver::tests::{ChildState, child_state};
+
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
         .local_workers(1)
@@ -1463,7 +1465,7 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
     let task = handle
         .spawn_on(WorkerId::new(0), || async {
             let mut command = Command::new("sh");
-            command.args(["-c", "printf out"]).stdout(Stdio::piped());
+            command.args(["-c", "printf out; exit 17"]).stdout(Stdio::piped());
             let mut child = Child::spawn(command, ChildOptions::new())
                 .unwrap()
                 .await
@@ -1479,7 +1481,10 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
                 output.extend_from_slice(bytes.bytes());
             }
             assert_eq!(output, b"out");
-            assert!(child.wait().await.unwrap().unwrap().success());
+            for _ in 0..2 {
+                assert_eq!(child.wait().await.unwrap().unwrap().code(), Some(17));
+            }
+            assert_matches!(child.kill(), Err(crate::driver::SignalChildError::Reaped));
 
             let mut command = Command::new("sleep");
             command.arg("600");
@@ -1488,13 +1493,14 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
                 .await
                 .unwrap()
                 .unwrap();
-            let entry = PathBuf::from(alloc::format!("/proc/{}", child.id()));
+            let pid = child.id();
+            assert_eq!(child_state(pid), ChildState::Running);
             child.close().unwrap();
             let start = Instant::now();
-            while entry.exists() {
+            while child_state(pid) != ChildState::Reaped {
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
-                    "the child of the kill policy runs on"
+                    "the driver did not kill and reap the child"
                 );
                 yield_once().await;
             }

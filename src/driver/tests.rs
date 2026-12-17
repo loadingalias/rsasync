@@ -35,6 +35,8 @@ use core::net::IpAddr;
 
 use rssocket::udp::{Ecn, Received};
 
+#[cfg(all(unix, local_io))]
+pub(crate) use super::process::tests::{State as ChildState, state as child_state};
 // The console and the pipes of the movable tests, and the children of both worker types.
 #[cfg(all(movable_io, target_os = "windows"))]
 pub(crate) use super::process::windows_tests::{CREATE_NEW_PROCESS_GROUP, ROLE, console, overlapped_pipe, send_break};

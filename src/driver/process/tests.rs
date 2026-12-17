@@ -38,6 +38,7 @@ use crate::capacity::Budget;
 /// each child, and of one process ID.
 const P_ALL: c_int = 0;
 const P_PID: c_int = 1;
+const ECHILD: i32 = 10;
 
 /// `ESRCH` (`include/uapi/asm-generic/errno-base.h`).
 #[cfg(linux_kernel)]
@@ -85,7 +86,7 @@ fn spawn(driver: &mut Driver, command: Command, options: ChildOptions) -> Child 
 
 /// The state of the process `pid` for this process, as `waitid` shows it with no reap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub(crate) enum State {
     Running,
     Zombie,
     /// No child of this process has the process ID: something reaped it.
@@ -93,14 +94,17 @@ enum State {
 }
 
 #[expect(unsafe_code, reason = "the call writes only the structure that it gets")]
-fn state(pid: u32) -> State {
+pub(crate) fn state(pid: u32) -> State {
     let mut info = sys::SigInfo::default();
     let options = sys::WEXITED | sys::WNOHANG | sys::WNOWAIT;
     // SAFETY: the call writes only `info`.
     match unsafe { sys::waitid(P_PID, pid, &raw mut info, options) } {
         0 if info.pid == 0 => State::Running,
         0 => State::Zombie,
-        _ => State::Reaped,
+        _ => {
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(ECHILD));
+            State::Reaped
+        }
     }
 }
 
@@ -517,13 +521,22 @@ pub(in crate::driver) fn a_child_of_another_driver_refuses_and_no_child_gets_the
         }
     });
     let [first, second] = &mut *drivers;
-    let theirs = spawn(first, sleeper(), ChildOptions::new().end(End::Kill));
+    let mut command = sleeper();
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let theirs = spawn(first, command, ChildOptions::new().end(End::Kill));
     let mut ours = spawn(second, sleeper(), ChildOptions::new().end(End::Kill));
 
     assert_matches!(second.kill_child(&theirs), Err(SignalChildError::OtherDriver));
     let refused = second.close_child(theirs).unwrap_err();
     assert_eq!(refused.reason(), Reason::Resource);
     let mut theirs = refused.into_inner();
+    assert!(
+        theirs.stdin.is_some() && theirs.stdout.is_some() && theirs.stderr.is_some(),
+        "the refusal lost a pipe"
+    );
     // A turn of the first driver applies a kill that a drop asked for.
     let _turn = first.turn().expect("a turn works");
     assert_eq!([theirs.id(), ours.id()].map(state), [State::Running; 2]);
@@ -694,12 +707,11 @@ pub(in crate::driver) fn a_child_that_ends_before_its_registration_has_its_exit_
 /// macOS, the exit event can come before the kernel reaps the child, so the driver waits again
 /// with its bound.
 pub(in crate::driver) fn an_ignored_sigchld_ends_the_wait_with_echild(backend: Backend) {
-    /// `SIGCHLD` and `ECHILD`.
+    /// `SIGCHLD`.
     #[cfg(linux_kernel)]
     const SIGCHLD: c_int = 17;
     #[cfg(target_vendor = "apple")]
     const SIGCHLD: c_int = 20;
-    const ECHILD: i32 = 10;
     crate::driver::signal::tests::ignore(SIGCHLD);
     let (mut driver, _service) = with_service(Config::new(), 4, backend);
     let mut command = sh("read line; exit 3");

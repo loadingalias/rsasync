@@ -27,18 +27,18 @@ pub struct Child {
     pub stdout: Option<PipeReader>,
     /// The read end of the standard error, when the command piped it.
     pub stderr: Option<PipeReader>,
-    inner: driver::Child,
+    inner: driver::ChildState,
     _home: Home,
 }
 
 impl Child {
     /// The child `child`, whose pipe ends get the home that `cleanup` gives.
-    fn new(mut child: driver::Child, cleanup: impl Fn(Resource) -> Cleanup) -> Self {
-        let stdin = child.stdin.take().map(|end| {
+    fn new(child: driver::Child, cleanup: impl Fn(Resource) -> Cleanup) -> Self {
+        let stdin = child.stdin.map(|end| {
             let home = cleanup(end.resource());
             PipeWriter::new(end, home)
         });
-        let [stdout, stderr] = [child.stdout.take(), child.stderr.take()].map(|end| {
+        let [stdout, stderr] = [child.stdout, child.stderr].map(|end| {
             end.map(|end| {
                 let home = cleanup(end.resource());
                 PipeReader::new(end, home)
@@ -48,7 +48,7 @@ impl Child {
             stdin,
             stdout,
             stderr,
-            inner: child,
+            inner: child.state,
             _home: Home::default(),
         }
     }
@@ -126,7 +126,7 @@ impl Child {
     /// The process ID of the child.
     #[must_use]
     pub const fn id(&self) -> u32 {
-        self.inner.id()
+        self.inner.pid
     }
 
     /// Gives a future of the exit status of the child, as [`driver::Child::wait`] does.
@@ -141,7 +141,7 @@ impl Child {
     /// As for [`Child::kill`].
     #[cfg(unix)]
     pub fn signal(&self, signal: Signal) -> Result<(), SignalChildError> {
-        to_home(|driver| driver.signal_child(&self.inner, signal))
+        to_home(|driver| self.inner.signal(driver, signal))
     }
 
     /// Kills the child, as [`Driver::kill_child`] does.
@@ -151,7 +151,7 @@ impl Child {
     /// The [`SignalChildError`] of the driver, and `OtherDriver` when no driver of this thread owns
     /// the child.
     pub fn kill(&self) -> Result<(), SignalChildError> {
-        to_home(|driver| driver.kill_child(&self.inner))
+        to_home(|driver| self.inner.kill(driver))
     }
 
     /// Sends `signal` to the process tree of the child, as [`Driver::signal_tree`] does.
@@ -161,7 +161,7 @@ impl Child {
     /// As for [`Child::kill`].
     #[cfg(unix)]
     pub fn signal_tree(&self, signal: Signal) -> Result<(), SignalChildError> {
-        to_home(|driver| driver.signal_tree(&self.inner, signal))
+        to_home(|driver| self.inner.signal_tree(driver, signal))
     }
 
     /// Kills the process tree of the child, as [`Driver::kill_tree`] does.
@@ -170,7 +170,7 @@ impl Child {
     ///
     /// As for [`Child::kill`].
     pub fn kill_tree(&self) -> Result<(), SignalChildError> {
-        to_home(|driver| driver.kill_tree(&self.inner))
+        to_home(|driver| self.inner.kill_tree(driver))
     }
 
     /// Closes the child by its end policy, as [`Driver::close_child`] does. Its pipe ends stay
@@ -185,22 +185,7 @@ impl Child {
         reason = "a refusal gives the caller its child back, so its end policy still applies at its drop"
     )]
     pub fn close(self) -> Result<(), Refused<Self>> {
-        let Self {
-            stdin,
-            stdout,
-            stderr,
-            inner,
-            _home,
-        } = self;
-        submit(inner, Driver::close_child).map_err(|refused| {
-            rewrap(refused, |inner| Self {
-                stdin,
-                stdout,
-                stderr,
-                inner,
-                _home,
-            })
-        })
+        submit(self.inner, Driver::close_child_state).map_err(|refused| rewrap(refused, |inner| Self { inner, ..self }))
     }
 }
 

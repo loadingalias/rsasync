@@ -152,7 +152,7 @@ pub use tcp::{
 pub use udp::{Arrivals, Datagram, Datagrams, UdpOptions, UdpSocket};
 // The outputs of the operations that make a resource, which the local I/O types wrap.
 #[cfg(local_io)]
-pub(crate) use process::spawned_child;
+pub(crate) use process::{ChildState, spawned_child};
 #[cfg(local_io)]
 pub(crate) use tcp::{accepted, bound as tcp_bound, connected};
 #[cfg(local_io)]

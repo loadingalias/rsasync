@@ -276,11 +276,13 @@ The end policy is stated at the spawn or the adoption:
 | `End::Keep` (the default) | The child runs on, and the driver reaps it when it ends | The child runs on. `Teardown::kept()` counts it |
 | `End::Kill` | The driver kills the child, or each process of its tree, and then reaps it | The same, and teardown waits for the reap |
 
-`Driver::close_child` applies the policy at once. A drop applies it at the next turn. A close on
-a driver that did not make the child refuses with `Reason::Resource` and gives the `Child` back:
-close or drop it on its own driver. After
-teardown, nothing reaps a kept child: it stays a zombie after its end until this process ends. On
-Windows, teardown closes the handle of a kept child, and the system frees the child at its end.
+`Driver::close_child` applies the policy at once. A drop applies it at the next turn.
+A different driver refuses the close with `Reason::Resource`. It returns the `Child` with each
+pipe end that the child still holds. Close or drop the child on its own driver.
+
+After teardown on Unix, nothing reaps a kept child. When the child exits, it stays a zombie until
+this process ends. On Windows, teardown closes the handle of a kept child, and the system frees
+the child at its end.
 
 ## Capacity
 
