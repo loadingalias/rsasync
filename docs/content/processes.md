@@ -36,6 +36,9 @@ A spawn refuses, gives the command back in its `Refused`, and changes nothing:
 | `Reason::Unsupported` | On Linux, the kernel gives no process descriptor, for example under a seccomp filter |
 | `Reason::Operations`, `Reason::Queue` | The driver has no room for the operations |
 
+On Linux, the first spawn checks that the kernel can open a pidfd. A full descriptor table can also cause `Reason::Unsupported`.
+Free a descriptor before you submit the returned command again. The driver remembers only a successful check.
+
 With `Tree::Made`, the driver checks that the child leads its process group after the exec. If it
 does not, the driver kills and reaps the child, and the future gives `EINVAL` (`InvalidInput`).
 
@@ -82,6 +85,8 @@ service.teardown();
 
 If you start the child yourself, give the `std::process::Child` to `Driver::adopt_child(child, options)`.
 The driver takes the piped standard streams as pipe ends.
+On Linux, it takes the pidfd if the child already has one. Otherwise it opens one.
+If that fails, the refusal returns the child with all its pipes.
 On Unix, the [pipe backend](pipes.md#backends) determines the mode of each end.
 The driver sets `O_NONBLOCK` for readiness polling and clears it for direct io_uring reads and writes.
 On Windows, the driver needs pipe handles that support overlapped I/O.

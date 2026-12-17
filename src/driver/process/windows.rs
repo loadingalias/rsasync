@@ -87,11 +87,6 @@ fn error() -> i32 {
         .unwrap_or(ERROR_INVALID_HANDLE)
 }
 
-/// Each Windows gives the process handle of a child, so no probe runs.
-pub(super) const fn descriptors() -> bool {
-    true
-}
-
 /// A new Job Object with no limit and no name: the tree of a child.
 #[expect(unsafe_code, reason = "the call names no memory, and gives a new handle or null")]
 pub(super) fn job() -> io::Result<OwnedHandle> {

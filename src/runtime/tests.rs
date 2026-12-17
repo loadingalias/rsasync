@@ -222,6 +222,52 @@ fn limit_for(open: &[u32], free: usize) -> u64 {
         .unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_first_spawn_at_the_file_limit_does_not_disable_later_spawns() {
+    use crate::driver::ChildOptions;
+    use crate::local::Child;
+
+    let runtime = Runtime::builder().build().unwrap();
+    runtime
+        .block_on(async {
+            with_driver((), |_, ()| ()).unwrap();
+            let options = ChildOptions::new();
+            let command = std::process::Command::new("true");
+            let refused = with_descriptor_limit(0, || Child::spawn(command, options).err()).unwrap();
+            assert_eq!(refused.reason(), driver::Reason::Unsupported);
+            let spawn = Child::spawn(refused.into_inner(), options).unwrap();
+            let mut child = spawn.await.unwrap().unwrap();
+            assert!(child.wait().await.unwrap().unwrap().success());
+        })
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn adoption_at_the_file_limit_takes_the_existing_pidfd_and_pipe() {
+    use std::os::linux::process::{ChildExt as _, CommandExt as _};
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "read line; exit 7"])
+        .stdin(Stdio::piped())
+        .create_pidfd(true);
+    let child = command.spawn().unwrap();
+    child.pidfd().unwrap();
+    let runtime = Runtime::builder().build().unwrap();
+    runtime
+        .block_on(async {
+            with_driver((), |_, ()| ()).unwrap();
+            let mut child =
+                with_descriptor_limit(0, || crate::local::Child::adopt(child, driver::ChildOptions::new())).unwrap();
+            drop(child.stdin.take().unwrap());
+            assert_eq!(child.wait().await.unwrap().unwrap().code(), Some(7));
+        })
+        .unwrap();
+}
+
 /// A lazy driver of `block_on` that the descriptor limit does not let start fails the owner: the
 /// local call refuses with `Reason::NoDriver`, and `block_on` gives the error of the start, also
 /// after its root ended. A task that is live then ends with `OwnerFailed`, not with the

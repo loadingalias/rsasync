@@ -445,17 +445,36 @@ pub(crate) struct Spawned {
     stderr: Option<PipeEnd>,
 }
 
-/// What the driver takes of `child`, which runs unreaped: the handle `process`, and the parent ends
-/// of its piped standard streams.
+/// Take an existing pidfd before trying to open another descriptor at the file limit.
 #[cfg(unix)]
-fn spawned(mut child: std::process::Child, process: Process) -> Spawned {
-    Spawned {
+fn take_process(child: std::process::Child) -> Result<Process, (io::Error, std::process::Child)> {
+    #[cfg(target_os = "linux")]
+    let child = match std::os::linux::process::ChildExt::into_pidfd(child) {
+        Ok(fd) => return Ok(fd.into()),
+        Err(child) => child,
+    };
+    unsafe_call::open(child.id()).map_err(|error| (error, child))
+}
+
+/// Taking a pidfd consumes the child. Keep its pipes and restore them on refusal.
+#[cfg(unix)]
+fn spawned(mut child: std::process::Child) -> Result<Spawned, (io::Error, std::process::Child)> {
+    let pid = child.id();
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let process = match take_process(child) {
+        Ok(process) => process,
+        Err((error, mut child)) => {
+            (child.stdin, child.stdout, child.stderr) = (stdin, stdout, stderr);
+            return Err((error, child));
+        }
+    };
+    Ok(Spawned {
         process,
-        pid: child.id(),
-        stdin: child.stdin.take().map(PipeEnd::from),
-        stdout: child.stdout.take().map(PipeEnd::from),
-        stderr: child.stderr.take().map(PipeEnd::from),
-    }
+        pid,
+        stdin: stdin.map(PipeEnd::from),
+        stdout: stdout.map(PipeEnd::from),
+        stderr: stderr.map(PipeEnd::from),
+    })
 }
 
 /// What the driver takes of `child`, which runs unreaped: its process handle, with `job`, the Job
@@ -489,24 +508,19 @@ impl Job for SpawnJob {
         if self.tree == Tree::New {
             self.command.process_group(0);
         }
-        let mut child = self.command.spawn()?;
+        let child = self.command.spawn()?;
         // The spawn returns after the exec of the child, so its hook ran.
         let opened = if self.tree == Tree::Made && unsafe_call::leads_group(child.id()).is_none() {
-            Err(io::Error::from_raw_os_error(EINVAL))
+            Err((io::Error::from_raw_os_error(EINVAL), child))
         } else {
-            unsafe_call::open(child.id())
+            spawned(child)
         };
-        match opened {
-            Ok(process) => Ok(spawned(child, process)),
-            // No child runs without a descriptor or outside the tree that the caller asked for:
-            // this thread kills it and reaps it. The process ID still names the child, because
-            // nothing has reaped it.
-            Err(error) => {
-                drop(child.kill());
-                drop(child.wait());
-                Err(error)
-            }
-        }
+        opened.map_err(|(error, mut child)| {
+            // Nothing has reaped this child. Its ID still names it.
+            drop(child.kill());
+            drop(child.wait());
+            error
+        })
     }
 
     #[cfg(target_os = "windows")]
@@ -669,9 +683,9 @@ pub(super) struct Children {
     first_free: u32,
     /// The [`Unreaped`] of each slot, with the index of the slot.
     unreaped: Locks,
-    /// The kernel gives process descriptors, or the system needs none. The first spawn or adoption
-    /// finds it.
-    descriptors: Option<bool>,
+    /// Only a successful probe proves that the kernel can open a process descriptor.
+    #[cfg(linux_kernel)]
+    can_open_pidfd: bool,
     /// The exit operations whose poll ended before the status of their child was ready, which the
     /// home polls again: on macOS at once, with a timer entry, and on Linux at the due time of the
     /// child.
@@ -710,7 +724,8 @@ impl Children {
                 items(children, |_| Mutex::new(Unreaped::default())).map_err(out_of_memory)?,
             )
             .map_err(out_of_memory)?,
-            descriptors: None,
+            #[cfg(linux_kernel)]
+            can_open_pidfd: false,
             again: room(children as usize).map_err(out_of_memory)?,
             kept: 0,
             ending: false,
@@ -786,12 +801,6 @@ impl Children {
     /// The owner of the child of the slot `index`.
     fn owner(&self, index: u32) -> Owner {
         self.slot(index).map_or(Owner::Driver, |slot| slot.owner)
-    }
-
-    /// Whether the kernel gives process descriptors, or the system needs none. It opens one for
-    /// this process the first time.
-    fn descriptors(&mut self) -> bool {
-        *self.descriptors.get_or_insert_with(unsafe_call::descriptors)
     }
 
     fn signal(&self, child: &Child, signal: c_int, tree: bool) -> Result<(), SignalChildError> {
@@ -918,19 +927,6 @@ mod unsafe_call {
     /// The `errno` of the last failed call.
     fn errno() -> i32 {
         io::Error::last_os_error().raw_os_error().unwrap_or(super::EIO)
-    }
-
-    /// Whether the kernel gives process descriptors: it opens one for this process.
-    #[cfg(linux_kernel)]
-    pub(super) fn descriptors() -> bool {
-        // SAFETY: `getpid` names no memory.
-        open(unsafe { sys::getpid() }.cast_unsigned()).is_ok()
-    }
-
-    /// macOS needs no process descriptor.
-    #[cfg(target_vendor = "apple")]
-    pub(super) const fn descriptors() -> bool {
-        true
     }
 
     /// The handle of the child `pid`, which the caller holds unreaped: its process descriptor,
@@ -1181,11 +1177,9 @@ fn adopted(mut child: std::process::Child, tree: Tree) -> Result<Spawned, (Reaso
         Ok(None) => grouped(tree, child.id()),
         Ok(Some(_)) | Err(_) => Err(Reason::Exited),
     };
-    #[cfg(unix)]
-    let checked = checked.and_then(|()| unsafe_call::open(child.id()).map_err(|_| Reason::Unsupported));
     match checked {
         #[cfg(unix)]
-        Ok(process) => Ok(spawned(child, process)),
+        Ok(()) => spawned(child).map_err(|(_, child)| (Reason::Unsupported, child)),
         #[cfg(target_os = "windows")]
         Ok(()) => Ok(spawned(child, None)),
         Err(reason) => Err((reason, child)),
@@ -1425,8 +1419,12 @@ impl Driver {
         let Some(index) = self.children.free() else {
             return refuse(Reason::Children, command);
         };
-        if !self.children.descriptors() {
-            return refuse(Reason::Unsupported, command);
+        #[cfg(linux_kernel)]
+        if !self.children.can_open_pidfd {
+            if unsafe_call::open(std::process::id()).is_err() {
+                return refuse(Reason::Unsupported, command);
+            }
+            self.children.can_open_pidfd = true;
         }
         let Some(submitter) = self.blocking.clone() else {
             return refuse(Reason::Blocking, command);
@@ -1566,9 +1564,6 @@ impl Driver {
         let Some(index) = self.children.free() else {
             return refuse(Reason::Children, value);
         };
-        if !self.children.descriptors() {
-            return refuse(Reason::Unsupported, value);
-        }
         let streams = owner.streams(value.streams());
         if !self.resources.reserve(streams) {
             return refuse(Reason::Resources, value);

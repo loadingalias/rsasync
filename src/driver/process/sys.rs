@@ -105,8 +105,6 @@ unsafe extern "C" {
 #[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
-    /// `pid_t getpid(void)`.
-    pub(super) fn getpid() -> c_int;
     /// `int timerfd_create(int clockid, int flags)`.
     pub(super) fn timerfd_create(clockid: c_int, flags: c_int) -> c_int;
     /// `int timerfd_settime(int fd, int flags, const struct itimerspec *new_value, struct
