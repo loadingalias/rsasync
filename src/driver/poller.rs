@@ -720,6 +720,10 @@ impl Poller {
             return true;
         }
         if data == DEADLINE {
+            #[cfg(target_vendor = "apple")]
+            {
+                self.timer = Timer::new();
+            }
             return false;
         }
         if data & ONE_SHOT != 0 {

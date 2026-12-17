@@ -150,37 +150,43 @@ impl Selector {
     }
 }
 
-/// The timer of a timed wait: an absolute `EVFILT_TIMER` on the Mach clock of the deadline, which
-/// the call of the wait adds. It needs no state.
+/// The clock and absolute deadline of the one-shot timer in the kqueue.
 #[derive(Debug)]
-pub(super) struct Timer;
+pub(super) struct Timer(Option<(Suspend, u64)>);
 
 impl Timer {
     /// The timer of a poller.
     pub(super) const fn new() -> Self {
-        Self
+        Self(None)
     }
 
     /// Waits for events as [`Selector::wait`] does, until `until`. The kernel counts the time on
     /// the clock of the deadline: `mach_continuous_time` for [`Suspend::Advances`], which also
-    /// counts a sleep, and `mach_absolute_time` for [`Suspend::Pauses`]. The timer is one-shot and
-    /// ends at the deadline or later, and each wait adds it again.
+    /// counts a sleep, and `mach_absolute_time` for [`Suspend::Pauses`]. A wake or an I/O event
+    /// leaves the timer armed. The poller forgets the timer when it receives its event.
     pub(super) fn wait(
         &mut self,
         selector: &Selector,
         events: &mut [Event],
         until: crate::clock::Until,
     ) -> io::Result<usize> {
-        let continuous = match until.instant.domain().suspend() {
-            Suspend::Advances => NOTE_MACH_CONTINUOUS_TIME,
-            Suspend::Pauses => 0,
-        };
-        let timer = Kevent {
-            fflags: NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_CRITICAL | continuous,
-            data: isize::try_from(crate::clock::mach_ticks(until.instant.as_nanos())).unwrap_or(isize::MAX),
-            ..registration(DEADLINE_TIMER, EVFILT_TIMER, EV_ADD | EV_ONESHOT, DEADLINE)
-        };
-        selector.wait_with(events, Some(&timer), None)
+        let clock = until.instant.domain().suspend();
+        let at = until.instant.as_nanos();
+        // On error the kernel might have consumed the change. Arm it again on the next wait.
+        let change = (self.0.take() != Some((clock, at))).then(|| {
+            let continuous = match clock {
+                Suspend::Advances => NOTE_MACH_CONTINUOUS_TIME,
+                Suspend::Pauses => 0,
+            };
+            Kevent {
+                fflags: NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_CRITICAL | continuous,
+                data: isize::try_from(crate::clock::mach_ticks(at)).unwrap_or(isize::MAX),
+                ..registration(DEADLINE_TIMER, EVFILT_TIMER, EV_ADD | EV_ONESHOT, DEADLINE)
+            }
+        });
+        let count = selector.wait_with(events, change.as_ref(), None)?;
+        self.0 = Some((clock, at));
+        Ok(count)
     }
 }
 
