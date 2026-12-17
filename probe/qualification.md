@@ -117,7 +117,9 @@ Measure drain and teardown separately. Allow 256 KiB per added worker and 256 by
 ## R812 — Build commands
 
 Use a single root, two blocking threads and one compute thread. Compare Tokio with the same admission limits.
-Use Linux 6.1 and 7.0 with io_uring and epoll, macOS ARM64 with kqueue and both Windows architectures with IOCP.
+Measure Linux 6.1 and 7.0 on x64 and ARM64 with io_uring and epoll.
+Measure macOS ARM64 with kqueue and Windows x64 with IOCP.
+Keep the earlier Windows ARM64 measurements separate. Use only the standard GitHub CI runner for native Windows ARM64 tests.
 No matching public record exists. Measure the same command on the calling thread and one backend event cycle as floors.
 Hold capacity constant for 1, 64 and 1,024 children. Drain both pipes. Retain each buffer until terminal completion.
 Measure spawn, exit to resume, CPU per child, threads, other child polls and memory after drain.

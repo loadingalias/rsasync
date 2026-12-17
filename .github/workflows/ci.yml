@@ -1,5 +1,5 @@
-# CI checks the workspace on Linux and for Intel macOS, iOS, and x86_64 Windows. It runs the tests on
-# glibc and x86_64 musl, and the tests of the portable subset on wasm32-wasip1 in Wasmtime.
+# CI tests x86_64 Linux with glibc and musl, Windows ARM64 and the portable subset in Wasmtime.
+# It also checks the builds for Intel macOS, iOS, Android and x86_64 Windows.
 #
 # Each version comes from a file that `machine update all` writes:
 # rust-toolchain.toml, .config/nextest.toml, and Cargo.lock. A pin change
@@ -182,3 +182,59 @@ jobs:
       - name: cargo xtask test on wasm32-wasip1
         shell: bash
         run: cargo xtask test -p rstypes -p rsasync --target wasm32-wasip1 --no-default-features
+
+  windows-arm64:
+    name: Windows ARM64
+    # Skip this job if the repository loses free public runner time.
+    if: github.event.repository.visibility == 'public'
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore cargo-nextest
+        id: nextest
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-nextest.exe
+          key: nextest-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.config/nextest.toml') }}
+
+      - name: Run the tests and doctests on native ARM64
+        shell: powershell
+        env:
+          NEXTEST_CACHED: ${{ steps.nextest.outputs.cache-hit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ARCH -ne 'ARM64') { throw 'Expected native Windows ARM64.' }
+
+          # Select the ARM64 linker and SDK libraries on the Visual Studio image.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $vs) { throw 'The image has no Visual Studio ARM64 toolset.' }
+          $vc = (Get-Content (Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt') -Raw).Trim()
+          $tools = Join-Path $vs "VC\Tools\MSVC\$vc"
+          $kits = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -Name KitsRoot10
+          $sdk = Get-ChildItem (Join-Path $kits 'Lib') -Directory |
+            Where-Object { Test-Path (Join-Path $_.FullName 'um\arm64\kernel32.lib') } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $sdk) { throw 'The image has no ARM64 libraries of the Windows SDK.' }
+          $env:LIB = (Join-Path $tools 'lib\arm64'), (Join-Path $sdk.FullName 'um\arm64'), (Join-Path $sdk.FullName 'ucrt\arm64') -join ';'
+          $env:CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER = Join-Path $tools 'bin\Hostarm64\arm64\link.exe'
+
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "([^"]+)"').Matches[0].Groups[1].Value
+          $env:RUSTUP_TOOLCHAIN = "${channel}-aarch64-pc-windows-msvc"
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:NEXTEST_CACHED -ne 'true') {
+            $version = (Select-String -Path .config/nextest.toml -Pattern '^nextest-version = \{ required = "([^"]+)"').Matches[0].Groups[1].Value
+            cargo install --locked "cargo-nextest@$version"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          cmd /c ver
+          rustc -vV
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo xtask test
+          exit $LASTEXITCODE
