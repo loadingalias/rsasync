@@ -606,23 +606,11 @@ struct Tail {
 impl Drop for Tail {
     /// No consumer takes the result any more, because the resource dropped or its close takes each
     /// operation. The home cancels the operation, a send too, as a close does, unless it
-    /// [`runs_alone`].
+    /// [`Kind::runs_alone`].
     fn drop(&mut self) {
-        if !runs_alone(self.kind) {
+        if !self.kind.runs_alone() {
             self.completion.cancel(Cause::Close);
         }
-    }
-}
-
-/// Whether an operation of `kind` runs on with no consumer, and gets no cancel: a close ends by
-/// itself, and a spawn runs on, as at the drop of the future of a local spawn. The end policy of
-/// its child applies when the child drops at its home.
-const fn runs_alone(kind: Kind) -> bool {
-    match kind {
-        Kind::Close => true,
-        #[cfg(unix)]
-        Kind::Spawn(_) => true,
-        _ => false,
     }
 }
 
@@ -1331,7 +1319,7 @@ impl Direction {
     pub(crate) fn forgo(&mut self, cancelled: bool) {
         if let Some(tail) = &mut self.tail
             && !tail.kind.writes()
-            && !runs_alone(tail.kind)
+            && !tail.kind.runs_alone()
         {
             if tail.kind == Kind::Selected && !cancelled {
                 tail.kept = true;

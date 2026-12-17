@@ -729,6 +729,11 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// A close or spawn runs to completion even if the caller cancels or drops its future.
+    const fn runs_alone(self) -> bool {
+        matches!(self, Self::Close | Self::Spawn(_))
+    }
+
     /// Whether the operation uses the write direction of a stream. A drop of its future does not
     /// cancel it.
     pub(crate) const fn writes(self) -> bool {
@@ -3343,7 +3348,7 @@ impl Driver {
         let Some(&tag) = self.table.resources(id) else {
             return;
         };
-        if tag.kind == Kind::Close {
+        if tag.kind.runs_alone() {
             return;
         }
         // The cancel of the exit of a child is a kill by its end policy, and no cancel of the

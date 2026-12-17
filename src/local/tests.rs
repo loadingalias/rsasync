@@ -879,7 +879,7 @@ fn a_dropped_partial_local_send_fails_the_write_direction_with_its_count(backend
 /// A stream that leaves its `block_on` refuses each call and gives the buffer back: with no owner
 /// on the thread with `Reason::NoDriver`, and in the next `block_on`, whose driver has its own
 /// stream in the same slot, with `Reason::Resource`. An option read with no owner gives an error
-/// of the kind `NotFound`, which allocates nothing.
+/// of the kind `NotFound`, which allocates nothing. Dropping the old stream must leave the new one open.
 fn a_stream_after_its_block_on_refuses_and_gives_its_buffer_back(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -896,12 +896,17 @@ fn a_stream_after_its_block_on_refuses_and_gives_its_buffer_back(backend: Backen
 
     runtime
         .block_on(async {
-            let (_listener, _server, _client) = pair().await;
+            let (_listener, mut server, mut client) = pair().await;
             let given = buffer();
             let address = given.as_ptr();
             let refused = stream.recv(given).unwrap_err();
             assert_eq!(refused.reason(), Reason::Resource);
             assert_eq!(refused.into_inner().as_ptr(), address);
+            drop(stream);
+            let (sent, _lease) = client.send_all(Lease::from(b"x".to_vec())).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap(), 1);
+            let (count, bytes) = server.recv(buffer()).unwrap().await.unwrap();
+            assert_eq!((count.unwrap(), bytes.bytes()), (1, &b"x"[..]));
         })
         .unwrap();
 }

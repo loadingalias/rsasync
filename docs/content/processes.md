@@ -42,8 +42,10 @@ Free a descriptor before you submit the returned command again. The driver remem
 With `Tree::Made`, the driver checks that the child leads its process group after the exec. If it
 does not, the driver kills and reaps the child, and the future gives `EINVAL` (`InvalidInput`).
 
-A drop of the future of a spawn ends only the interest: the child starts, and its end policy
-applies as at a drop of the `Child`.
+Dropping the spawn future leaves the job running. A drop on another thread wakes the driver.
+When the driver discards the result, it closes the unclaimed pipe ends and applies the end policy.
+A kept child can then read the end of its input.
+If you take the `Child`, [close its pipe ends](#standard-streams) yourself.
 
 This example runs `echo`, receives its output, and waits for its exit, with `run` as in
 `Operation`. It runs on Linux and macOS: on Windows, `echo` is a command of `cmd.exe`, not a

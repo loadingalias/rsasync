@@ -25,7 +25,7 @@ use std::time::Instant;
 use super::super::suite::{self, Backend};
 #[cfg(linux_kernel)]
 use super::super::tests::driver;
-use super::super::tests::{Bound, drive, numbered};
+use super::super::tests::{Bound, drive, drive_until, drop_ready_spawn, numbered};
 #[cfg(linux_kernel)]
 use super::super::{Call, Route};
 use super::super::{Config, Driver, ECANCELED, PipeReader, Reason, Signal};
@@ -230,24 +230,6 @@ fn ends(pid: u32) -> bool {
     wait_until(|| unsafe { sys::kill(pid, 0) } != 0)
 }
 
-/// Drive the child until the caller observes the result or the deadline expires.
-fn drive_until<T>(driver: &mut Driver, mut observe: impl FnMut(&mut Driver) -> Option<T>) -> Option<T> {
-    let clock = crate::clock::NativeClock::new(crate::time::Suspend::Pauses).unwrap();
-    let deadline = crate::time::Deadline::at(clock.now().checked_add(Duration::from_secs(10)).unwrap());
-    loop {
-        let more = driver.turn().unwrap().more();
-        if let Some(result) = observe(driver) {
-            return Some(result);
-        }
-        if deadline.is_reached(clock.now()).unwrap() {
-            return None;
-        }
-        if !more {
-            driver.wait_until(deadline, clock).unwrap();
-        }
-    }
-}
-
 fn drive_to_reap(driver: &mut Driver, pid: u32) {
     drive_until(driver, |_| (state(pid) == State::Reaped).then_some(()))
         .unwrap_or_else(|| panic!("the child stays {:?}", state(pid)));
@@ -327,15 +309,15 @@ pub(in crate::driver) fn a_dropped_wait_and_child_leave_no_zombie_after_the_exit
 /// A drop of a spawn ends the interest only: the job of the blocking service still starts the
 /// child, and the return of the job is the terminal event of the spawn. The driver then applies the
 /// end policy of the child, as at a drop of the child: with [`End::Kill`], it kills the child and
-/// reaps it.
+/// reaps it. With either policy the driver must release the pipes that no caller received.
 pub(in crate::driver) fn a_dropped_spawn_ends_at_the_return_of_its_job_and_its_child_ends_by_its_policy(
     backend: Backend,
 ) {
-    let (mut driver, _service) = with_service(Config::new(), 4, backend);
+    let (mut driver, _service) = with_service(Config::new().resources(3), 4, backend);
     // The child writes its process ID into a pipe of the test, not into a pipe end of the driver.
     let (reader, writer) = std::io::pipe().expect("the test host makes a pipe");
     let mut command = sh("echo $$; exec sleep 600");
-    command.stdout(writer);
+    command.stdin(Stdio::piped()).stdout(writer).stderr(Stdio::piped());
     let options = ChildOptions::new().end(End::Kill);
     drop(
         driver
@@ -348,6 +330,23 @@ pub(in crate::driver) fn a_dropped_spawn_ends_at_the_return_of_its_job_and_its_c
         .expect("the child writes its process ID");
     let pid = line.trim().parse::<u32>().expect("the child gives a process ID");
     drive_to_reap(&mut driver, pid);
+
+    // This time the result is ready before the drop. Closing the input must let the kept child finish.
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut command = sh("echo $$ >&2; read line || echo eof >&2");
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(writer);
+    drop_ready_spawn(&mut driver, command);
+    let mut reader = BufReader::new(reader);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let pid = line.trim().parse().unwrap();
+    assert_eq!(state(pid), State::Reaped);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "eof\n");
+
+    let mut next = spawn(&mut driver, sh("exit 19"), ChildOptions::new());
+    assert_eq!(drive(&mut driver, next.wait()).unwrap().unwrap().code(), Some(19));
     assert_eq!(driver.teardown().expect("the teardown works").kept(), 0);
 }
 

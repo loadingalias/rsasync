@@ -157,35 +157,49 @@ impl Consumers {
 #[derive(Debug)]
 pub(crate) struct Cleanup {
     shared: Arc<Shared>,
-    resource: Resource,
+    index: u32,
+    generation: u32,
 }
 
 impl Cleanup {
+    fn new(shared: &Arc<Shared>, resource: Resource) -> Self {
+        assert_eq!(shared.driver, resource.driver);
+        Self {
+            shared: Arc::clone(shared),
+            index: resource.index,
+            generation: resource.generation,
+        }
+    }
+
     /// Records the close at the home. The drop runs on the thread of the home, whose owner turns
     /// its driver before it waits, and that turn starts the close. A home that ended closed the
     /// resource at its teardown, and nothing reads the record.
     pub(crate) fn post(self) {
         let closes = &self.shared.closes;
-        if let Some(word) = closes.words.get(self.resource.index as usize) {
-            word.store(POSTED | u64::from(self.resource.generation), Ordering::Relaxed);
+        if let Some(word) = closes.words.get(self.index as usize) {
+            word.store(POSTED | u64::from(self.generation), Ordering::Relaxed);
             closes.posted.store(true, Ordering::Release);
         }
     }
 
     /// The resource of the home.
-    pub(crate) const fn resource(&self) -> Resource {
-        self.resource
+    pub(crate) fn resource(&self) -> Resource {
+        Resource {
+            driver: self.shared.driver,
+            index: self.index,
+            generation: self.generation,
+        }
     }
 
     /// Records `mark` at the home, when a future of the record of the stream cannot reach the
     /// driver, in a turn of the driver: the next turn applies it ([`Driver::take_closes`]).
     pub(crate) fn post_mark(&self, mark: Mark) {
         let closes = &self.shared.closes;
-        if let Some(word) = closes.words.get(self.resource.index as usize) {
+        if let Some(word) = closes.words.get(self.index as usize) {
             // A close of the resource that waits in the word keeps its mark. The next turn takes
             // each word before a new resource can take the slot, so the word holds no other
             // generation.
-            word.fetch_or(mark as u64 | u64::from(self.resource.generation), Ordering::Relaxed);
+            word.fetch_or(mark as u64 | u64::from(self.generation), Ordering::Relaxed);
             closes.posted.store(true, Ordering::Release);
         }
     }
@@ -194,20 +208,14 @@ impl Cleanup {
 impl Driver {
     /// The home of `resource`, which this driver adopted, for the local type that owns it.
     pub(crate) fn cleanup(&self, resource: Resource) -> Cleanup {
-        Cleanup {
-            shared: Arc::clone(&self.shared),
-            resource,
-        }
+        Cleanup::new(&self.shared, resource)
     }
 }
 
 impl Completion {
     /// The home of `resource`, which this operation made, for the local type that owns it.
     pub(crate) fn cleanup(&self, resource: Resource) -> Cleanup {
-        Cleanup {
-            shared: Arc::clone(&self.shared),
-            resource,
-        }
+        Cleanup::new(&self.shared, resource)
     }
 }
 
@@ -307,7 +315,7 @@ impl Driver {
         if !Arc::ptr_eq(&cleanup.shared, &self.shared) {
             return Err(cleanup);
         }
-        self.close_dropped_resource(cleanup.resource);
+        self.close_dropped_resource(cleanup.resource());
         Ok(())
     }
 

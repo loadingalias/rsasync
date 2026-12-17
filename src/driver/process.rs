@@ -1373,6 +1373,23 @@ impl MovableExit {
     }
 }
 
+/// No caller took the child, so no operation can use its pipes. A movable child owns its ends
+/// directly. The drop of either child applies its end policy.
+pub(super) fn abandon(resources: &mut super::Resources, held: Held) {
+    if let Payload::Spawn {
+        child: Some(Registered::Driver(child)),
+        ..
+    } = held.payload
+    {
+        if let Some(input) = child.stdin {
+            drop(resources.release(input.write.resource));
+        }
+        for output in [child.stdout, child.stderr].into_iter().flatten() {
+            drop(resources.release(output.read.resource));
+        }
+    }
+}
+
 /// The output of a spawn: the child, or the error of the spawn.
 pub(crate) fn spawned_child(result: i32, held: &mut Held) -> Option<io::Result<Child>> {
     Some(match registered(result, held) {
@@ -1409,8 +1426,8 @@ impl Driver {
     /// Spawns `command` as a child of the driver, with `options`. The spawn runs as a job of the
     /// blocking service of [`Driver::use_blocking`], because process creation blocks. The future
     /// gives the [`Child`], with a pipe end of the driver for each standard stream that the command
-    /// pipes ([`std::process::Stdio::piped`]), or the error of the spawn. A drop of the future ends
-    /// only the interest: the child starts, and its [`End`] applies as at a drop of the child.
+    /// pipes ([`std::process::Stdio::piped`]), or the error of the spawn. If you drop the future,
+    /// the job still runs. The driver closes the unclaimed pipe ends and applies the child's [`End`].
     ///
     /// While its job runs, a spawn holds an operation slot, a job slot of the service, and three
     /// resource slots for the pipe ends. Each child holds a child slot ([`Config::children`]) until
@@ -1496,7 +1513,7 @@ impl Driver {
                 self.children.claim(index, exit, options, owner);
                 // At most one entry for each operation, so the capacity of the list holds it.
                 self.jobs.push(id);
-                Ok(self.completion(id, false))
+                Ok(self.completion(id, false).wake_on_drop())
             }
             Err((reason, job)) => {
                 self.end_exit(exit);

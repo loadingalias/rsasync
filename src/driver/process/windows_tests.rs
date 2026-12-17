@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use super::super::iocp::sys::{Handle, WaitForSingleObject};
-use super::super::tests::{Bound, drive, numbered};
+use super::super::tests::{Bound, drive, drop_ready_spawn, numbered};
 use super::super::{Call, Config, Driver, Escalation, PipeReader, Reason, Route, Signal};
 use super::{Child, ChildOptions, End, Tree};
 use crate::blocking::{self, Service};
@@ -617,6 +617,19 @@ fn the_caller_writes_the_input_while_both_outputs_drain() {
     assert!(error.as_ref() == Some(&input), "the error stream is the input");
     let status = drive(&mut driver.borrow_mut(), child.wait()).expect("the driver runs");
     assert!(status.expect("the wait works").success());
+}
+
+/// Dropping the result must wake the port, close the input and free both the child and pipe slots.
+#[test]
+fn a_dropped_spawn_wakes_the_port_and_returns_the_pipes() {
+    run_role();
+    let (mut driver, _service) = with_service(Config::new().children(1).resources(3));
+    let case = name("a_dropped_spawn_wakes_the_port_and_returns_the_pipes");
+    let mut command = role(&case, "exit");
+    command.stdin(Stdio::piped()).stderr(Stdio::piped());
+    drop_ready_spawn(&mut driver, command);
+    let mut next = spawn(&mut driver, role(&case, "exit"), ChildOptions::new());
+    assert_eq!(drive(&mut driver, next.wait()).unwrap().unwrap().code(), Some(3));
 }
 
 /// A spawn that finds each child slot in use refuses and gives the command back.

@@ -288,6 +288,39 @@ impl Bound {
     }
 }
 
+/// Drive the child until the caller observes the result or the deadline expires.
+pub(super) fn drive_until<T>(driver: &mut Driver, mut observe: impl FnMut(&mut Driver) -> Option<T>) -> Option<T> {
+    let bound = Bound::new();
+    loop {
+        let more = driver.turn().unwrap().more();
+        if let Some(result) = observe(driver) {
+            return Some(result);
+        }
+        if bound.deadline.is_reached(bound.clock.now()).unwrap() {
+            return None;
+        }
+        if !more {
+            driver.wait_until(bound.deadline, bound.clock).unwrap();
+        }
+    }
+}
+
+/// Drop a ready spawn on another thread. The child waits for the end of its input.
+pub(super) fn drop_ready_spawn(driver: &mut Driver, command: std::process::Command) {
+    let ready = driver
+        .spawn(command, super::ChildOptions::new())
+        .expect("room for the pipes");
+    drive_until(driver, |driver| (!driver.spawns()).then_some(())).expect("the spawn finished");
+    // Consume the worker wake. Only the other thread knows that the result can go.
+    let _turn = driver.turn().unwrap();
+    assert!(driver.busy(), "the driver must still wait for the child");
+    thread::spawn(move || drop(ready)).join().unwrap();
+    Bound::new().wait(driver, || {
+        String::from("the wait after the other thread dropped the spawn")
+    });
+    drive_until(driver, |driver| (!driver.busy()).then_some(())).expect("the kept child could not finish");
+}
+
 /// Turns `driver` until its control keeps a completion of `id`, and gives the result of the first
 /// one. The hold stays.
 pub(super) fn held(driver: &mut Driver, id: OperationId) -> io::Result<u32> {

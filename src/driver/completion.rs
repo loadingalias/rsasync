@@ -10,6 +10,14 @@ use crate::table::{Cause, OpId, Request};
 use super::Consumer;
 use super::{Held, Shared};
 
+/// A spawn must wake its home to close unclaimed pipes, even though its job runs to completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnDrop {
+    Finish,
+    Wake,
+    Cancel,
+}
+
 /// The future of one operation: it gives the result and the resources after the terminal event.
 /// It can move to another thread while the home stays driven, and it wakes the waker of its latest
 /// poll.
@@ -17,8 +25,7 @@ use super::{Held, Shared};
 pub(crate) struct Completion {
     pub(super) shared: Arc<Shared>,
     id: OpId,
-    /// A drop asks the home to cancel the operation: a receive, not a send.
-    cancel_on_drop: bool,
+    on_drop: OnDrop,
     /// Where the consumer polls the operation.
     #[cfg(local_io)]
     consumer: Consumer,
@@ -30,11 +37,16 @@ impl Completion {
         Self {
             shared,
             id,
-            cancel_on_drop,
+            on_drop: if cancel_on_drop { OnDrop::Cancel } else { OnDrop::Finish },
             #[cfg(local_io)]
             consumer: Consumer::Any,
             done: false,
         }
+    }
+
+    pub(super) const fn wake_on_drop(mut self) -> Self {
+        self.on_drop = OnDrop::Wake;
+        self
     }
 
     /// The same future, with `consumer` as its consumer, which the tag of its operation names.
@@ -167,14 +179,16 @@ impl Drop for Completion {
         // cancel needs no wake.
         #[cfg(local_io)]
         {
-            let cancel = self.cancel_on_drop;
+            let cancel = self.on_drop == OnDrop::Cancel;
             if crate::task::with_driver(self.id, |driver, id| driver.forgo_now(&self.shared, id, cancel)) == Ok(true) {
                 return;
             }
         }
         self.shared.requests.post(self.id, Request::EndInterest);
-        if self.cancel_on_drop {
+        if self.on_drop == OnDrop::Cancel {
             self.shared.requests.post(self.id, Request::Cancel(Cause::Consumer));
+        }
+        if self.on_drop != OnDrop::Finish {
             self.shared.wake();
         }
     }
