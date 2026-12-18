@@ -471,6 +471,45 @@ python3 -u -I probe/udp.py "$revision" benchmark_results/udp-latency.json --trac
    `after_send` measures the remaining time to verification. It includes any queue, worker and verification time after return.
    The sender and receiver can run at the same time. These intervals cannot identify which thread caused an overlap.
 
+### Match UDP verification gaps to the receiver
+
+Use the [fixed offer](#diagnose-udp-latency-at-a-fixed-offer) with one local worker and at least three physical cores.
+Linux must allow `sudo -n perf` and the scheduler and io_uring tracepoints.
+Keep all 14 observations outside [qualification](#common-method).
+
+```sh
+mkdir -p benchmark_results
+python3 -u -I probe/udp.py "$revision" benchmark_results/udp-receiver.json --trace-rate 24079 --trace-receiver
+```
+
+1. Check both modes at 125% of the offer for each recorder setup.
+   The worker and sender keep the same physical cores throughout the run.
+2. Compare four controls without kernel tracing at the fixed offer.
+   Multishot shares the sender core with the recorder first. Linked batches use the separate recorder core first.
+   Compare `latency.peak_send` with the memory sample interval from `sample_start_ns` through `sample_end_ns`.
+3. Keep the recorder on the separate core for four kernel traces. Reverse the order of the two modes once.
+   Save the numbered `.events` files with the sender and receiver timestamps.
+   Each line gives the current thread ID, monotonic time in seconds with nine decimal places and event name.
+4. Count one [completion](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/io_uring.h) per verified burst, including warmup.
+   Filter by worker and result size. Multishot includes the 192 reserved bytes.
+   Match measured completions in order between send entry and verification. Stop on missing, extra, lost or mistimed events.
+5. Read `latency.gaps` for intervals longer than 500 µs between successive verifications.
+   Split each interval at the next burst's completion. A completion before the interval leaves zero time before completion.
+   Separate gaps where the send returned by the next scheduled offer.
+6. Read `latency.tail_after_send_ns` for total time after send return in the slowest bursts.
+   Each burst counts its own wait. Several bursts can wait through the same gap.
+
+The [scheduler events](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/sched.h) divide each interval before and after completion.
+The recorder clips each part to the interval.
+
+| Field | Worker state |
+| --- | --- |
+| `scheduled` | The guest scheduler has the worker on CPU. Interrupts and host pauses can take time here. |
+| `before_waking` | The worker left the CPU and the wake request has yet to start. |
+| `waking` | The worker is off CPU between `sched_waking` and `sched_wakeup`. |
+| `runnable` | The worker can run and waits for the switch back to it. |
+| `off_without_wake` | The worker left the CPU and returned without a wake event. |
+
 ## R627 — Stream buffer calibration
 
 Use one quiet four-CPU Linux ARM64 host with native io_uring and incremental buffer rings.

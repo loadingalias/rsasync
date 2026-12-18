@@ -80,6 +80,50 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot qualify"):
             udp["metrics"](row)
 
+    def test_udp_gaps_count_only_the_worker_time_on_each_side_of_the_matching_completion(self):
+        parts = runpy.run_path(str(Path(__file__).with_name("udp.py")))["latency_parts"]
+        row = dict(rate=2, warmup=1, window=1, worker_tid=17, bound=dict(start_ns=1_000_000_000),
+                   senders=[dict(lag_max_ns=50)], result=dict(p999=160))
+        sends = struct.pack("<4Q", 2_000_000_010, 2_000_000_050, 2_500_000_010, 2_500_000_040)
+        receives = struct.pack("<2Q", 2_000_000_060, 2_500_000_160)
+        # Two warmup bursts. The first measured completion precedes send return.
+        samples = """ 0 0.900000000: sched:sched_switch:
+                    17 1.100000000: io_uring:io_uring_complete:
+                    17 1.600000000: io_uring:io_uring_complete:
+                    17 2.000000030: io_uring:io_uring_complete:
+                    17 2.000000070: sched:sched_switch:
+                    28 2.500000020: sched:sched_waking:
+                     0 2.500000050: sched:sched_wakeup:
+                     0 2.500000080: sched:sched_switch:
+                    17 2.500000100: io_uring:io_uring_complete:
+                    17 2.500000110: sched:sched_switch:
+                    41 2.500000140: sched:sched_switch:""".splitlines()
+        result = parts(row, sends, receives, samples)
+        gap, = result["gaps"]
+        self.assertEqual(gap["before_ns"], dict(scheduled=30, before_waking=499_999_950, waking=30,
+                                                 runnable=30, off_without_wake=0))
+        self.assertEqual(gap["after_ns"], dict(scheduled=30, before_waking=0, waking=0,
+                                                runnable=0, off_without_wake=30))
+        # Send returns while the wake is in progress. Only its last 10 ns count in the tail.
+        self.assertEqual(result["tail_after_send_ns"]["before_completion"],
+                         dict(scheduled=20, before_waking=0, waking=10, runnable=30, off_without_wake=0))
+        self.assertEqual(result["tail_after_send_ns"]["after_completion"], gap["after_ns"])
+        # The request can start before the worker leaves the CPU.
+        race = samples[:4] + ["28 2.000000065: sched:sched_waking:", samples[4]] + samples[6:]
+        before = parts(row, sends, receives, race)["gaps"][0]["before_ns"]
+        self.assertEqual(before, dict(scheduled=30, before_waking=0, waking=499_999_980,
+                                      runnable=30, off_without_wake=0))
+        for index, replacement, reason in [(1, [], "completion count"), (4, [], "worker switch"),
+                                           (5, ["PERF_RECORD_LOST 1"], "lost"),
+                                           (8, ["17 2.500000170: io_uring:io_uring_complete:"], "timestamp"),
+                                           (8, ["41 2.500000100: io_uring:io_uring_complete:"], "outside UDP worker")]:
+            with self.assertRaisesRegex(ValueError, reason):
+                parts(row, sends, receives, samples[:index] + replacement + samples[index + 1:])
+        with self.assertRaisesRegex(ValueError, "outside send and verification"):
+            parts(row, sends, struct.pack("<2Q", 2_000_000_060, 2_500_000_090), samples)
+        with self.assertRaisesRegex(ValueError, "off CPU"):
+            parts(row, sends, struct.pack("<2Q", 2_000_000_060, 2_500_000_130), samples)
+
     def test_udp_verdict_needs_coalesced_delivery_and_every_verified_segment(self):
         check = runpy.run_path(str(Path(__file__).with_name("udp.py")))["check"]
         row = dict(burst="gro", rate=10, window=30, warmup=5, mode="multi", active=dict(drops=0),

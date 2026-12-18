@@ -1,6 +1,9 @@
 """Run one UDP comparison on loopback. Keep diagnostics separate from timing trials."""
 
 import argparse
+from array import array
+from bisect import bisect_right
+from collections import Counter
 from contextlib import ExitStack
 from heapq import nlargest
 import json
@@ -11,6 +14,7 @@ from statistics import fmean
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 rec = runpy.run_path(str(Path(__file__).with_name("record.py")))
@@ -18,6 +22,11 @@ require, line, process = (rec[name] for name in ("require", "line", "process"))
 PROBE = "target/release/probe"
 SUBMIT = "io_uring:io_uring_submit_req"
 HARDWARE = ("instructions:u", "instructions:k")
+COMPLETE = "io_uring:io_uring_complete"
+SWITCH = "sched:sched_switch"
+WAKING = "sched:sched_waking"
+WAKEUP = "sched:sched_wakeup"
+GAP_NS = 500_000
 
 
 def snapshot(server, ports, charged):
@@ -60,38 +69,154 @@ def check(row, workers, measured):
                                    lag_p99_ns_by_half=sender["lag_p99_ns_by_half"]), per_second)
 
 
-def latency_parts(row, sends, receives):
+def receiver_command(row, server, cpu, path):
+    """The local worker owns one socket and posts its own deferred completions."""
+    tasks = Path(f"/proc/{server.pid}/task")
+    workers = [int(p.name) for p in tasks.iterdir() if (p / "comm").read_text().strip() == "rsasync-local-0"]
+    require(len(workers) == 1 and os.sched_getaffinity(workers[0]) == {cpu}, "expected one pinned UDP worker")
+    row["worker_tid"] = tid = workers[0]
+    size = 1200 * (32 if row["burst"] == "gro" else 1) + (192 if row["mode"] == "multi" else 0)
+    # The waker can run on any CPU. Exclude failed links, cancellation and control entries.
+    return ["sudo", "-n", "taskset", "-c", str(row["recorder_cpu"]), "perf", "record",
+            "--clockid", "mono", "-a", "--no-buildid", "-m", "1024", "-o", str(path),
+            "-e", SWITCH, "--filter", f"prev_pid == {tid} || next_pid == {tid}",
+            "-e", WAKING, "--filter", f"pid == {tid}", "-e", WAKEUP, "--filter", f"pid == {tid}",
+            "-e", COMPLETE, "--filter", f"common_pid == {tid} && res == {size}"]
+
+
+def receiver_events(samples, tid):
+    """Read filtered perf samples in monotonic order. A wake can race a switch out."""
+    completions = array("Q")
+    off = []
+    last = waking = ready = out = 0
+    running = None
+    for sample in samples:
+        fields = sample.split()
+        if len(fields) != 3:
+            raise ValueError(f"lost or malformed perf sample: {sample!r}")
+        actor, stamp, name = fields
+        seconds, nanos = stamp.removesuffix(":").split(".")
+        ns = int(seconds) * 1_000_000_000 + int(nanos)
+        require(len(nanos) == 9 and ns >= last, "invalid perf timestamp")
+        last = ns
+        event = name.removesuffix(":")
+        if event == SWITCH:
+            # sched_switch runs in the outgoing task. The filter selects either side.
+            incoming = int(actor) != tid
+            require(incoming != running, "missing UDP worker switch")
+            running = incoming
+            if not incoming:
+                out = ns
+            elif out:
+                require(not waking or ready, "missing UDP wakeup")
+                off.append((ns, out, max(out, waking), ready))
+                out = waking = ready = 0
+        elif event == WAKING:
+            require(not waking, "duplicate UDP wake request")
+            waking = ns
+        elif event == WAKEUP:
+            require(waking and not ready, "unmatched UDP wakeup")
+            if out:
+                ready = ns
+            else:
+                waking = 0
+        elif event == COMPLETE:
+            require(int(actor) == tid and running, "completion outside UDP worker")
+            completions.append(ns)
+        else:
+            raise ValueError(f"unexpected perf event {name}")
+    require(any(period[3] for period in off), "no UDP wakeup intervals")
+    return completions, off, out
+
+
+def worker_time(off, start, end):
+    """Intersect disjoint switch intervals with one part of a burst or verification gap."""
+    total = Counter(scheduled=end - start, before_waking=0, waking=0, runnable=0, off_without_wake=0)
+    index = bisect_right(off, start, key=lambda period: period[0])
+    while index < len(off):
+        resume, out, request, ready = off[index]
+        if out >= end:
+            break
+        left, right = max(start, out), min(end, resume)
+        total["scheduled"] -= right - left
+        if ready:
+            total["before_waking"] += max(0, min(right, request) - left)
+            total["waking"] += max(0, min(right, ready) - max(left, request))
+            total["runnable"] += max(0, right - max(left, ready))
+        else:
+            total["off_without_wake"] += right - left
+        index += 1
+    return total
+
+
+def latency_parts(row, sends, receives, samples=None):
     """Match each send to its verified burst. Verification can finish before the send returns."""
     rate = row["rate"]
     count = rate * row["window"]
     require(len(sends) == 16 * count and len(receives) == 8 * count, "incomplete UDP trace")
     start = row["bound"]["start_ns"] + row["warmup"] * 1_000_000_000
     totals = [0, 0, 0]
+    gaps = []
+    peak = {}
+    warm = rate * row["warmup"]
+    if samples is not None:
+        completed, off, last_out = receiver_events(samples, row["worker_tid"])
+        require(len(completed) == warm + count, "wrong UDP completion count")
+        require(completed[0] >= row["bound"]["start_ns"], "completion before UDP start")
+        require(not last_out or last_out >= struct.unpack_from("<Q", receives, -8)[0],
+                "missing final UDP worker switch")
+
     def bursts():
-        previous_return = previous_end = worst_lag = 0
+        previous_return = previous_end = period = 0
         times = zip(struct.iter_unpack("<QQ", sends), struct.iter_unpack("<Q", receives), strict=True)
         for index, ((begin, returned), (end,)) in enumerate(times):
             due = start + index * 1_000_000_000 // rate
             require(max(previous_return, due) <= begin <= returned and max(previous_end, begin) <= end,
                     "inconsistent UDP timestamps")
+            if samples is not None:
+                completion = completed[warm + index]
+                require(begin <= completion <= end, "UDP completion outside send and verification")
+                while period < len(off) and off[period][0] <= end:
+                    period += 1
+                require(period == len(off) or end <= off[period][1], "verification while UDP worker was off CPU")
+            if index and end - previous_end > GAP_NS:
+                gap = dict(index=index, previous_ns=previous_end, returned_ns=returned, verified_ns=end,
+                           sent_by_next_offer=returned <= start + (index + 1) * 1_000_000_000 // rate)
+                if samples is not None:
+                    cut = max(previous_end, completion)
+                    gap.update(completion_ns=completion, before_ns=worker_time(off, previous_end, cut),
+                               after_ns=worker_time(off, cut, end))
+                gaps.append(gap)
             previous_return, previous_end = returned, end
-            worst_lag = max(worst_lag, returned - due)
+            if not peak or returned - due > peak["lag_ns"]:
+                peak.update(due_ns=due, begin_ns=begin, returned_ns=returned, lag_ns=returned - due)
             split = min(returned, end)
             parts = begin - due, split - begin, end - split
             for i, ns in enumerate(parts):
                 totals[i] += ns
             yield end - due, index, parts, end < returned
-        require(worst_lag == row["senders"][0]["lag_max_ns"], "UDP trace disagrees with send lag")
+        require(peak["lag_ns"] == row["senders"][0]["lag_max_ns"], "UDP trace disagrees with send lag")
 
     # Include the nearest-rank p99.9 burst and all higher ranks.
     tail = nlargest(1 + count // 1000, bursts())
     exact = tail[-1][0]
     require(exact <= row["result"]["p999"] <= exact + exact // 128, "UDP trace disagrees with p99.9")
     names = ("before_send", "inside_send", "after_send")
-    return dict(bursts=count, p999_ns=exact, tail_bursts=len(tail),
-                mean_ns={name: total / count for name, total in zip(names, totals, strict=True)},
-                tail_mean_ns={name: fmean(t[2][i] for t in tail) for i, name in enumerate(names)},
-                tail_verified_before_return=sum(t[3] for t in tail))
+    result = dict(bursts=count, p999_ns=exact, tail_bursts=len(tail), gaps=gaps, peak_send=peak,
+                  mean_ns={name: total / count for name, total in zip(names, totals, strict=True)},
+                  tail_mean_ns={name: fmean(t[2][i] for t in tail) for i, name in enumerate(names)},
+                  tail_verified_before_return=sum(t[3] for t in tail))
+    if samples is not None:
+        before, after = Counter(), Counter()
+        for _, index, parts, _ in tail:
+            end, = struct.unpack_from("<Q", receives, 8 * index)
+            left = end - parts[2]
+            cut = max(left, completed[warm + index])
+            before.update(worker_time(off, left, cut))
+            after.update(worker_time(off, cut, end))
+        result.update(completions=len(completed), switches_off=len(off),
+                      tail_after_send_ns=dict(before_completion=before, after_completion=after))
+    return result
 
 
 def observe(row, probe=PROBE, cpus=None):
@@ -139,7 +264,12 @@ def observe(row, probe=PROBE, cpus=None):
             if SUBMIT in events:
                 row["task"] += ["-e", SUBMIT, "--filter", "opcode == 10"]
             row["cpu"] = perf + ["-C", ",".join(map(str, cpus[0])), "-e", ",".join(HARDWARE)]
-            for key in ("task", "cpu"):
+            keys = ["task", "cpu"]
+            if row.get("recorder") == "receiver":
+                path = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "perf.data"
+                row["kernel"] = receiver_command(row, server, cpus[0][0], path)
+                keys.append("kernel")
+            for key in keys:
                 monitors[key] = stack.enter_context(process(*row[key], "--", "sleep", str(duration + 4),
                                                             stderr=subprocess.PIPE, text=True))
             time.sleep(0.5)
@@ -150,10 +280,14 @@ def observe(row, probe=PROBE, cpus=None):
             sender.stdin.write(struct.pack("<HQ", port, bound["start_ns"]))
         if cpus:
             time.sleep(1 + row["warmup"] + row["window"] / 2)
+            if "trace" in row:
+                row["sample_start_ns"] = time.monotonic_ns()
         server.stdin.write(b"?")
         active = int(line(server))
         if cpus:
             row["active"] = snapshot(server, bound["ports"], active)
+            if "trace" in row:
+                row["sample_end_ns"] = time.monotonic_ns()
         row["senders"] = []
         for child in senders:
             require(child.wait(timeout=duration + 4) == 0, "UDP generator failed")
@@ -163,18 +297,28 @@ def observe(row, probe=PROBE, cpus=None):
             row["drained"] = snapshot(server, [], row["result"]["charged_bytes"])
             require(all(m.poll() is None for m in monitors.values()), "perf stopped before drain")
             row["counts"] = {}
-            for name, names in (("task", events), ("cpu", HARDWARE)):
-                m = monitors[name]
-                row[name + "_log"] = raw = m.communicate(timeout=6)[1]
+            for name, m in monitors.items():
+                row[name + "_log"] = raw = m.communicate(timeout=10)[1]
                 require(m.returncode == 0, raw)
-                row["counts"].update(rec["counters"](raw, names))
+                if name != "kernel":
+                    row["counts"].update(rec["counters"](raw, events if name == "task" else HARDWARE))
         server.stdin.write(b".")
         row["exit"] = server.wait(timeout=5)
         require(row["exit"] == 0, "UDP shutdown failed")
         check(row, workers, cpus is not None)
-    if "trace" in row:
-        row["latency"] = latency_parts(row, Path(row["trace"] + ".send").read_bytes(),
-                                      Path(row["trace"] + ".receive").read_bytes())
+        samples = None
+        if "kernel" in monitors:
+            row["decode"] = ["sudo", "-n", "perf", "script", "--ns", "--show-lost-events",
+                             "-F", "tid,time,event", "-i", str(path)]
+            samples = stack.enter_context(open(row["trace"] + ".events", "x+", encoding="ascii"))
+            parsed = subprocess.run(row["decode"], stdout=samples, stderr=subprocess.PIPE, text=True, timeout=90)
+            row["decode_log"] = parsed.stderr
+            require(parsed.returncode == 0, parsed.stderr)
+            require("lost" not in (row["kernel_log"] + parsed.stderr).lower(), "lost UDP perf events")
+            samples.seek(0)
+        if "trace" in row:
+            row["latency"] = latency_parts(row, Path(row["trace"] + ".send").read_bytes(),
+                                          Path(row["trace"] + ".receive").read_bytes(), samples)
 
 
 def verify(probe):
@@ -238,6 +382,9 @@ def series(data, args):
     available = list(cores.values())
     server, generator = available[-n:], available[-2*n:-n]
     control = available[0]
+    if args.trace_receiver:
+        require(control not in generator, "receiver tracing needs three physical cores")
+        data["thread_siblings"] = cores
     os.sched_setaffinity(0, {control})
     data.update(server_cpus=server, generator_cpus=generator, control_cpu=control, polling_cores=0,
                 boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
@@ -257,22 +404,32 @@ def series(data, args):
     data["plans"] = plans
     rec["quiet"](data)
 
-    def run(stage, side, rate, pair=None):
+    def run(stage, side, rate, pair=None, recorder=None):
         row = dict(plans[side], stage=stage, side=side, rate=rate, pair=pair,
                    warmup=5, window=30, seed=615 if pair is None else 616 + pair)
         if args.trace_rate is not None:
             row["trace"] = f"{args.output}.{len(data['runs'])}"
+        if recorder:
+            cpu = generator[0] if recorder == "shared" else control
+            os.sched_setaffinity(0, {cpu})
+            row.update(recorder=recorder, recorder_cpu=cpu)
         data["runs"].append(row)
         observe(row, cpus=(server, generator))
         return row
 
     if args.trace_rate is not None:
         data["trace_rate"] = args.trace_rate
-        for side in range(2):
-            run("headroom", side, (5 * args.trace_rate + 3) // 4)
-            print("checked headroom", plans[side]["mode"], flush=True)
+        variants = ("shared", "separate", "receiver") if args.trace_receiver else (None,)
+        for recorder in variants:
+            for side in range(2):
+                run("headroom", side, (5 * args.trace_rate + 3) // 4, recorder=recorder)
+                print("checked headroom", plans[side]["mode"], recorder or "trace", flush=True)
+        if args.trace_receiver:
+            for side, recorder in ((0, "shared"), (0, "separate"), (1, "separate"), (1, "shared")):
+                run("control", side, args.trace_rate, 0, recorder)
+                print("checked recorder", plans[side]["mode"], recorder, flush=True)
         for index, side in enumerate((0, 1, 1, 0)):
-            run("trace", side, args.trace_rate, index // 2)
+            run("trace", side, args.trace_rate, index // 2, variants[-1])
             print("traced", plans[side]["mode"], flush=True)
         return
 
@@ -315,8 +472,13 @@ def main():
     load.add_argument("--load", type=int, choices=(50, 90))
     load.add_argument("--trace-rate", type=int, metavar="BURSTS_PER_SECOND",
                       help="diagnose one fixed offer with matched sender and receiver timestamps")
+    parser.add_argument("--trace-receiver", action="store_true",
+                        help="compare recorder placement and trace local worker scheduling and completions")
     parser.add_argument("--stall", help="movable hold in microseconds and segment interval, MICROS:EVERY")
     args = parser.parse_args()
+    if args.trace_receiver:
+        require(args.trace_rate is not None and not any(m.startswith("movable") for m in args.modes),
+                "use --trace-receiver with --trace-rate and local sockets")
     if args.trace_rate is None:
         args.load = args.load or 90
     else:
