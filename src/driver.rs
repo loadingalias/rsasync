@@ -1733,6 +1733,8 @@ const CHILD_TIMER: u64 = CONTROL | 1;
 struct StreamRegions {
     buffers: Selected,
     shelf: tcp::Shelf,
+    /// The rings with waiters after a scan. A new wait or a cancellation invalidates the scan.
+    waiting: Option<[bool; 2]>,
 }
 
 /// A pool and the buffer ring that selects its slots. The shelf owns each kernel-writable suffix.
@@ -1767,10 +1769,16 @@ enum Starved {
     Multishot(Resource),
 }
 
-/// One wait per running operation or resource record. Cancellation removes its wait.
-fn starve(list: &mut VecDeque<Starved>, wait: Starved) {
-    assert!(list.len() < list.capacity());
-    list.push_back(wait);
+impl Resources {
+    /// One wait per running operation or resource record. Cancellation removes its wait.
+    fn starve(&mut self, list: &mut VecDeque<Starved>, wait: Starved) {
+        assert!(list.len() < list.capacity());
+        list.push_back(wait);
+        #[cfg(linux_kernel)]
+        if let Some(regions) = &mut self.regions {
+            regions.waiting = None;
+        }
+    }
 }
 
 /// The turns of completions of free buffers that the kernel ring of a driver starts with.
@@ -2640,7 +2648,14 @@ impl Driver {
                 drop(self.queue.release(buffers.ring));
                 return Err(error);
             }
-            self.resources.regions = Some(Box::write(regions, StreamRegions { buffers, shelf }));
+            self.resources.regions = Some(Box::write(
+                regions,
+                StreamRegions {
+                    buffers,
+                    shelf,
+                    waiting: None,
+                },
+            ));
             self.report = self.report.with_stream_regions();
             return Ok(());
         }
@@ -3415,6 +3430,12 @@ impl Driver {
         if let Some(regions) = &mut self.resources.regions {
             regions.buffers.refill(&mut regions.shelf);
             room[1] = regions.buffers.provided;
+            // Another socket can keep the worker busy while every waiter still lacks a slot.
+            if let Some(waiting) = regions.waiting
+                && !(waiting[0] && room[0] > 0 || waiting[1] && room[1] > 0)
+            {
+                return selected.wait(waiting, &self.waker) | regions.buffers.wait(waiting, &self.waker);
+            }
         }
         let mut waiting = [false; 2];
         let mut full = false;
@@ -3462,6 +3483,7 @@ impl Driver {
         }
         #[cfg(linux_kernel)]
         if let Some(regions) = &mut self.resources.regions {
+            regions.waiting = Some(waiting);
             full |= regions.buffers.wait(waiting, &self.waker);
         }
         full
@@ -3488,6 +3510,10 @@ impl Driver {
             return false;
         };
         self.starved.remove(place);
+        #[cfg(linux_kernel)]
+        if let Some(regions) = &mut self.resources.regions {
+            regions.waiting = None;
+        }
         if self.starved.is_empty()
             && let Some(selected) = self.selected.as_mut()
         {
@@ -3722,7 +3748,7 @@ impl Driver {
                 } else if owned.directions.starves(cqe.res, event.more) {
                     // The receive that waits waits on for a returned slot, and the home arms the
                     // multishot receive again then.
-                    starve(&mut self.starved, Starved::Multishot(resource));
+                    resources.starve(&mut self.starved, Starved::Multishot(resource));
                     resources.in_flight -= 1;
                     // A local reader must wake on a returned slot. Waking now would rearm an empty ring.
                     continue;
@@ -3829,7 +3855,7 @@ impl Driver {
                         let mut cancelled = false;
                         slot.update(id, |held| cancelled = held.as_ref().is_some_and(|held| held.cancelled));
                         if !cancelled {
-                            starve(&mut self.starved, Starved::Receive(id));
+                            resources.starve(&mut self.starved, Starved::Receive(id));
                             continue;
                         }
                         event.result = -ECANCELED;

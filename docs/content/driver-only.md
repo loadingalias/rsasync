@@ -440,6 +440,9 @@ Linux can fill the rest of the same slot from another stream. A receive can be s
 Read the initialized length. Keep reading until the application record is complete or the stream ends.
 The driver returns the slot only after Linux releases it and the last backing, lease or view drops.
 A 16-byte view can keep a 64 KiB slot in use. Release retained views before waiting on an exhausted pool.
+For example, a parser that keeps the last view until the next read can prevent that read from starting.
+If a view must outlive the read, reserve enough slots for the retained data and the next receive.
+An empty stream pool still lets datagrams and pipes use the whole slots.
 
 For a runtime, pass `ReceiveBuffers::new(slots, slot).with_stream_regions(stream_slots, stream_slot)` to
 `Builder::receive_buffers` inside `Some`. Each eligible local worker and the driver of `block_on` charge both pools.
