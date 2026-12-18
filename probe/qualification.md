@@ -411,6 +411,43 @@ The child and root use [precise UTC](https://learn.microsoft.com/en-us/windows/w
 Reject an exit outside its release window or out of order. A clock adjustment can invalidate a run.
 Only the exit comparison uses these records. Keep the normal spawn, CPU and memory observations free of observer handles at release.
 
+## R615 — UDP receive modes
+
+Use a quiet Linux host with io_uring, perf and a separate physical core for each generator and worker.
+Set the host receive buffer limit to at least 4 MiB on the ephemeral host. Each socket requests 4 MiB.
+The following commands run the first setting on x64. Use a new output path for each setting.
+
+```sh
+cargo build --locked --release -p probe
+python3 -I probe/udp.py verify target/release/probe
+python3 -u -I probe/udp.py "$revision" target/udp.json
+```
+
+1. Verify the five single and batch paths on macOS or Linux. Linux also checks multishot and coalesced receives.
+   For the Mac check, build with the same command and run only the verify command.
+2. Use one local worker and 128 slots. Compare multishot with linked batches of 16.
+   Each slot holds 65,536 payload bytes. Multishot needs another 192 bytes.
+   Send bursts of 32 segments of 1,200 bytes with segmentation and receive offload on loopback.
+3. Run a separate pilot on each path at 8,192 bursts per second per worker.
+   Use one pilot p99 interval per burst to estimate the sustainable rate. Round down to whole bursts per second.
+   Verify that rate for a full window on each path. This calibration gives no saturation claim.
+4. Schedule 90% of the lower verified rate. Check both paths at 125% of that offer, rounded up.
+   Count RECVMSG submissions at the scheduled offer in separate runs. Keep tracing off for the 12 timing pairs.
+5. Use five seconds of warmup and 30 seconds of scheduled work for each process.
+   Use seed 615 before the pairs. Use seeds 616 through 627 for the pairs. Reverse the order each time.
+   Count latency from the scheduled burst to verification of the received payload and metadata.
+   Count each segment once. A missing segment, a late generator or a different backend invalidates the run.
+6. Count task time and instructions through socket close, including warmup. Divide by all verified segments.
+   Record proportional set size and budget charges before bind, at mid-window and after close.
+   Record kernel queue bytes separately. Keep signed memory changes when a ratio has no logarithm.
+   Apply the [common method](#common-method). One setting cannot qualify a new default.
+
+Use `--modes multi single`, `--modes single caller` or `--modes movable-selected movable-caller` for the other pairs.
+Use `--stall MICROS:EVERY` for movable worker stalls, with the interval in segments.
+Use `--burst 1` or `--burst 32` for separate datagrams. Set both payload sizes with `--payload` in bytes.
+Use `--slots` for both slot counts and `--equal-memory` to match total slot bytes across paths.
+Keep each setting, worker count, load and architecture separate.
+
 ## R627 — Stream buffer calibration
 
 Use one quiet four-CPU Linux ARM64 host with native io_uring and incremental buffer rings.

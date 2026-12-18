@@ -154,22 +154,6 @@ def observe(row, mode, size, cpus, retain, rate, *, audit=False):
             print("diagnostic", mode, size, row["counts"], end, flush=True)
 
 
-def quiet(data):
-    """Wait at most 90 seconds for less than 1% of one CPU busy over five seconds."""
-    def work():
-        fields = [int(v) for v in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
-        return sum(fields[:3] + fields[5:])
-    data["idle_busy_seconds"] = []
-    for _ in range(18):
-        before = work()
-        time.sleep(5)
-        busy = (work() - before) / os.sysconf("SC_CLK_TCK")
-        data["idle_busy_seconds"].append(busy)
-        if busy < 0.05:
-            return
-    raise ValueError("host did not become quiet")
-
-
 def setup(data):
     # Do not put a client on the server's other hardware thread.
     cores = {}
@@ -212,7 +196,7 @@ def series(data, size, retain, fixed=None):
     modes = MODES if fixed is None else ("regions",)
     for mode in modes:
         verify(row("ownership"), mode, size, cpus[0])
-    quiet(data)
+    rec["quiet"](data)
     if fixed is None:
         capacity = {}
         for mode in modes:
@@ -257,7 +241,7 @@ def calibrate(data):
     for size in (64, 4096):
         for mode in MODES:
             verify(row("ownership"), mode, size, cpus[0])
-    quiet(data)
+    rec["quiet"](data)
     for size in (64, 4096):
         for mode in MODES:
             observe(row("diagnostics"), mode, size, cpus, True, 20000, audit=True)

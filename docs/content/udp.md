@@ -135,15 +135,24 @@ Check `truncated` before parsing. Release the buffer and its views when you fini
 With no pool, the call returns `Reason::Buffers`. With an exhausted pool, a single selected receive waits for a slot.
 A batch can end early. Use only the datagrams in its report.
 
-The [runtime](runtime.md) provides 128 slots of 4,096 bytes per worker by default.
-Use `Builder::receive_buffers` to change the pool. Allow 65,536 payload bytes per slot for a full GRO receive.
-The pool serves all selected reads on that worker. With 128 slots, 4 KiB per slot reserves 512 KiB per worker.
-At 64 KiB per slot, the same count reserves 8 MiB per worker. These figures exclude pool bookkeeping.
+The [runtime](runtime.md) defaults to single UDP receives and 128 slots of 4,096 bytes per worker.
+Use `Builder::receive_buffers` to size the pool for the largest receive.
+With generic receive offload (GRO), one receive can contain many datagrams.
+For example, 32 datagrams of 1,200 bytes need 38,400 payload bytes when they arrive together.
 
 On Linux io_uring, `Config::datagram_receives(Shot::Multi)` enables multishot receives for driver and local sockets.
-Read `Report::datagram_receives()` to check the mode. Single receives remain the default.
+Check the [active mode](capability-report.md) with `Report::datagram_receives()`.
 Multishot uses 192 bytes of each slot for the header, peer address and metadata.
-Use at least 65,728 bytes per slot for 65,536 payload bytes. A slot of 192 bytes or less fails pool setup.
+A slot of 192 bytes or less fails multishot pool setup.
+
+| Payload per receive | Single slot | Multishot slot |
+| --- | ---: | ---: |
+| 4 KiB | 4,096 bytes | 4,288 bytes |
+| 64 KiB | 65,536 bytes | 65,728 bytes |
+
+At 128 slots per worker, single receives reserve 512 KiB or 8 MiB for these payloads.
+Multishot adds 24 KiB per worker for the same payload space. These figures exclude pool bookkeeping.
+
 The driver serves completed datagrams in order. An empty datagram has length zero and can end the kernel submission.
 The socket remains open. Keep polling for the next datagram.
 A batch takes queued datagrams first. A new batch submission still uses linked receives.

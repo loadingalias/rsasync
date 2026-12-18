@@ -1,0 +1,276 @@
+"""Run one UDP comparison on loopback. Keep diagnostics separate from timing trials."""
+
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import runpy
+from statistics import fmean
+import struct
+import subprocess
+import sys
+import time
+
+rec = runpy.run_path(str(Path(__file__).with_name("record.py")))
+require, line, process = (rec[name] for name in ("require", "line", "process"))
+PROBE = "target/release/probe"
+SUBMIT = "io_uring:io_uring_submit_req"
+HARDWARE = ("instructions:u", "instructions:k")
+
+
+def snapshot(server, ports, charged):
+    root = Path("/proc") / str(server.pid)
+    lines = (root / "net/udp").read_text().splitlines()[1:]
+    sockets = [s.split() for s in lines if int(s.split()[1].split(":")[1], 16) in ports]
+    require(len(sockets) == len(ports), "missing or shared UDP port")
+    return dict(pss_bytes=rec["linux_pss"](root), charged_bytes=charged,
+                threads=len(list((root / "task").iterdir())),
+                socket_bytes=sum(int(n, 16) for s in sockets for n in s[4].split(":")),
+                drops=sum(int(s[-1]) for s in sockets))
+
+
+def check(row, workers, measured):
+    """Reject lost work, split metadata, accidental fallback and a late generator."""
+    result = row["result"]
+    counts = result["completions"]
+    size = 1 if row["burst"] == "1" else 32
+    per_second = row["rate"] * size
+    scheduled = per_second * (row["window"] + row["warmup"])
+    require(len(row["senders"]) == workers and all(s["sent"] == scheduled for s in row["senders"]),
+            "incomplete offer")
+    require(len(counts) == 32 and all(n >= 0 for n in counts)
+            and sum(i * n for i, n in enumerate(counts, 1)) == result["verified"] == scheduled * workers,
+            "missing or extra segments")
+    require(result["measured"] == per_second * row["window"] * workers, "wrong measured count")
+    require((sum(counts[1:]) > 0) == (row["burst"] == "gro"), "wrong GRO delivery")
+    require(row["ready"]["shot"] == ("Multi" if row["mode"] == "multi" else "Single"), "wrong receive mode")
+    require(result["p999"] >= result["p99"] > 0, "missing receive latency")
+    require(result["charged_bytes"] == row["ready"]["charged_bytes"], "UDP charge remained after close")
+    if row.get("stall"):
+        interval = int(row["stall"].split(":")[1])
+        require(result["stalls"] == workers * (scheduled // interval) > 0, "wrong stall count")
+    if measured:
+        require(row["ready"]["backend"] == "IoUring", "expected io_uring")
+        require(not row["active"]["drops"], "kernel dropped a packet")
+        for sender in row["senders"]:
+            rec["check_load"](dict(requests=sender["sent"], scheduled=scheduled, offered=per_second,
+                                   achieved=per_second / (1 + result["drain_ns"] / (row["window"] * 1e9)),
+                                   lag_p99_ns_by_half=sender["lag_p99_ns_by_half"]), per_second)
+
+
+def observe(row, probe=PROBE, cpus=None):
+    """Start the counters before the first receive. Stop the workers after the drain sample."""
+    args = [item for k in ("burst", "warmup", "window", "seed", "rate") for item in ("--" + k, str(row[k]))]
+    workers = len(cpus[0]) if cpus else 1
+    def start(command, mask):
+        if mask:
+            command = ["taskset", "-c", ",".join(map(str, mask)), *command]
+        row.setdefault("commands", []).append(command)
+        proc = stack.enter_context(process(*command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, bufsize=0))
+        children.append(proc)
+        return proc
+
+    children = []
+    monitors = {}
+    duration = row["warmup"] + row["window"]
+    with ExitStack() as stack:
+        def errors():
+            row["errors"] = [child.stderr.read().decode() for child in children]
+            for name, monitor in monitors.items():
+                if name + "_log" not in row:
+                    row[name + "_log"] = monitor.stderr.read()
+                    monitor.stderr.close()
+            for child in children:
+                child.stdin.close()
+                child.stdout.close()
+                child.stderr.close()
+        stack.callback(errors)
+        senders = [start([probe, "udp", "send", *args], [cpus[1][i]] if cpus else None) for i in range(workers)]
+        peers = ",".join(line(child) for child in senders)
+        extra = ["--stall", row["stall"]] if row.get("stall") else []
+        server = start([probe, "udp", "receive", *args, "--peers", peers, "--mode", row["mode"],
+                        "--slots", str(row["slots"]), "--slot-bytes", str(row["slot_bytes"]), *extra],
+                       cpus[0] if cpus else None)
+        row["ready"] = json.loads(line(server))
+        if cpus:
+            row["warm"] = snapshot(server, [], row["ready"]["charged_bytes"])
+            events = ("task-clock", SUBMIT) if row["stage"] == "diagnostic" else ("task-clock",)
+            perf = ["sudo", "-n", "perf", "stat", "-x", ";"]
+            row["task"] = perf + ["-p", str(server.pid), "-e", "task-clock"]
+            if SUBMIT in events:
+                row["task"] += ["-e", SUBMIT, "--filter", "opcode == 10"]
+            row["cpu"] = perf + ["-C", ",".join(map(str, cpus[0])), "-e", ",".join(HARDWARE)]
+            for key in ("task", "cpu"):
+                monitors[key] = stack.enter_context(process(*row[key], "--", "sleep", str(duration + 4),
+                                                            stderr=subprocess.PIPE, text=True))
+            time.sleep(0.5)
+            require(all(m.poll() is None for m in monitors.values()), "perf exited before UDP startup")
+        server.stdin.write(b"!")
+        row["bound"] = bound = json.loads(line(server))
+        for sender, port in zip(senders, bound["ports"], strict=True):
+            sender.stdin.write(struct.pack("<HQ", port, bound["start_ns"]))
+        if cpus:
+            time.sleep(1 + row["warmup"] + row["window"] / 2)
+        server.stdin.write(b"?")
+        active = int(line(server))
+        if cpus:
+            row["active"] = snapshot(server, bound["ports"], active)
+        row["senders"] = []
+        for child in senders:
+            require(child.wait(timeout=duration + 4) == 0, "UDP generator failed")
+            row["senders"].append(json.loads(line(child)))
+        row["result"] = json.loads(line(server))
+        if cpus:
+            row["drained"] = snapshot(server, [], row["result"]["charged_bytes"])
+            require(all(m.poll() is None for m in monitors.values()), "perf stopped before drain")
+            row["counts"] = {}
+            for name, names in (("task", events), ("cpu", HARDWARE)):
+                m = monitors[name]
+                row[name + "_log"] = raw = m.communicate(timeout=6)[1]
+                require(m.returncode == 0, raw)
+                row["counts"].update(rec["counters"](raw, names))
+        server.stdin.write(b".")
+        row["exit"] = server.wait(timeout=5)
+        require(row["exit"] == 0, "UDP shutdown failed")
+        check(row, workers, cpus is not None)
+
+
+def verify(probe):
+    """Exercise the real receive paths without collecting performance evidence."""
+    modes = ["batch", "single", "caller", "movable-selected", "movable-caller"]
+    if sys.platform == "linux":
+        modes.append("multi")
+    for mode in modes:
+        burst = "gro" if sys.platform == "linux" else "32"
+        row = dict(mode=mode, burst=burst, slots=128, slot_bytes=65728, warmup=0, window=1, seed=615, rate=16)
+        if mode.startswith("movable"):
+            row["stall"] = "50:128"
+        try:
+            observe(row, probe)
+        except Exception:
+            print(row, file=sys.stderr)
+            raise
+        print(mode, row["ready"]["backend"], row["result"]["verified"], "segments verified", flush=True)
+
+
+def metrics(row):
+    sample, counters = row["result"], row["counts"]
+    total = sample["verified"]
+    # Both perf counters cover the warmup, all measured packets and socket close.
+    cpu_ms = counters["task-clock"]
+    active, warm, drained = (row[key] for key in ("active", "warm", "drained"))
+    return dict(bytes_per_core_s=1200 * total * 1000 / cpu_ms, cpu_ns=cpu_ms * 1e6 / total,
+                instructions=sum(counters[k] for k in HARDWARE) / total,
+                p99=sample["p99"], p999=sample["p999"], charged=active["charged_bytes"],
+                pss=active["pss_bytes"] - warm["pss_bytes"], socket=active["socket_bytes"],
+                drained=drained["pss_bytes"] - warm["pss_bytes"])
+
+
+def compare(pairs):
+    """Each pair contains candidate then reference, regardless of launch order."""
+    require(len(pairs) == 12, "expected all twelve UDP pairs")
+    cells = {}
+    for key in pairs[0][0]:
+        a, b = zip(*[(candidate[key], reference[key]) for candidate, reference in pairs])
+        cell = cells[key] = dict(candidate=fmean(a), reference=fmean(b))
+        if min(a + b) <= 0:
+            require(key in ("pss", "drained", "socket"), f"nonpositive {key}")
+            # Preserve signed changes. An empty queue on both sides has no additional cost.
+            cell.update(outcome="pass" if key == "socket" and not any(a + b) else "inconclusive")
+            continue
+        ratios = [x / y if key == "bytes_per_core_s" else y / x for x, y in zip(a, b)]
+        cell.update(rec["interval"](ratios, 0.95 if key in ("p99", "p999") else 0.97))
+    win = any(cells[k]["low"] >= 1.10 for k in ("bytes_per_core_s", "cpu_ns"))
+    return dict(metrics=cells, qualifies=win and all(v["outcome"] == "pass" for v in cells.values()))
+
+
+def series(data, args):
+    """Run one load, burst, worker count and pair of pool plans on a single boot."""
+    cores = {}
+    for cpu in data["cpus"]:
+        siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text().strip()
+        cores.setdefault(siblings, cpu)
+    n = args.workers
+    require(len(cores) >= 2 * n, "each UDP worker and generator needs a separate core")
+    available = list(cores.values())
+    server, generator = available[-n:], available[-2*n:-n]
+    control = available[0]
+    os.sched_setaffinity(0, {control})
+    data.update(server_cpus=server, generator_cpus=generator, control_cpu=control, polling_cores=0,
+                boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                rmem_max=Path("/proc/sys/net/core/rmem_max").read_text().strip(),
+                load=args.load, runs=[])
+    plans = []
+    for mode, size, slots in zip(args.modes, args.payload, args.slots, strict=True):
+        stride = size + (192 if mode == "multi" else 0)
+        plans.append(dict(mode=mode, slot_bytes=stride, slots=slots, stall=args.stall, burst=args.burst))
+    require(plans[0] != plans[1], "identical UDP paths")
+    if args.equal_memory:
+        budget = max(p["slot_bytes"] * p["slots"] for p in plans)
+        for p in plans:
+            require(budget % (64 * p["slots"]) == 0, "no equal aligned slot size")
+            p["slot_bytes"] = budget // p["slots"]
+        require(plans[0] != plans[1], "equal memory erased the comparison")
+    data["plans"] = plans
+    rec["quiet"](data)
+
+    def run(stage, side, rate, pair=None):
+        row = dict(plans[side], stage=stage, side=side, rate=rate, pair=pair,
+                   warmup=5, window=30, seed=615 if pair is None else 616 + pair)
+        data["runs"].append(row)
+        observe(row, cpus=(server, generator))
+        return row
+
+    # Allow one pilot p99 per burst. Confirm that rate independently on each path.
+    rates = []
+    for side in range(2):
+        pilot = run("pilot", side, 8192)
+        rate = 1_000_000_000 // pilot["result"]["p99"]
+        require(2 <= rate <= 2_000_000, "pilot rate out of range")
+        rates.append(run("calibration", side, rate)["rate"])
+        print("calibrated", plans[side]["mode"], rate, "bursts/s per worker", flush=True)
+    offer = min(rates) * args.load // 100
+    for side in range(2):
+        run("headroom", side, (5 * offer + 3) // 4)
+        diag = run("diagnostic", side, offer)
+        diag["submissions_per_segment"] = diag["counts"][SUBMIT] / diag["result"]["verified"]
+    print("checked headroom and counters at", offer, "bursts/s per worker", flush=True)
+    pairs = []
+    for pair in range(12):
+        order = (0, 1) if pair % 2 == 0 else (1, 0)
+        rows = {side: run("trial", side, offer, pair) for side in order}
+        pairs.append((metrics(rows[0]), metrics(rows[1])))
+        print("completed pair", pair + 1, flush=True)
+    data["comparison"] = compare(pairs)
+    print(json.dumps(data["comparison"]), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("revision")
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--modes", nargs=2, default=("multi", "batch"),
+                        choices=("multi", "batch", "single", "caller", "movable-selected", "movable-caller"))
+    parser.add_argument("--payload", type=int, nargs=2, choices=(4096, 65536), default=(65536, 65536))
+    parser.add_argument("--slots", type=int, nargs=2, default=(128, 128))
+    parser.add_argument("--equal-memory", action="store_true")
+    parser.add_argument("--workers", type=int, choices=(1, 8), default=1)
+    parser.add_argument("--burst", choices=("1", "32", "gro"), default="gro")
+    parser.add_argument("--load", type=int, choices=(50, 90), default=90)
+    parser.add_argument("--stall", help="movable hold in microseconds and segment interval, MICROS:EVERY")
+    args = parser.parse_args()
+    require(sys.platform == "linux", "UDP comparisons need Linux io_uring")
+    require(args.burst != "gro" or min(args.payload) == 65536, "GRO needs 64 KiB payload slots")
+    require(args.slots[0] == args.slots[1] or args.equal_memory, "match slot counts or pool bytes")
+    os.environ["LC_ALL"] = "C"
+    with rec["record"](args.output, args.revision, "R615", "UDP receive") as data:
+        series(data, args)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "verify":
+        verify(sys.argv[2])
+    else:
+        main()

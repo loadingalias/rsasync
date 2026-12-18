@@ -55,6 +55,31 @@ def build_records():
 
 
 class Evidence(unittest.TestCase):
+    def test_udp_verdict_needs_coalesced_delivery_and_every_verified_segment(self):
+        check = runpy.run_path(str(Path(__file__).with_name("udp.py")))["check"]
+        row = dict(burst="gro", rate=10, window=30, warmup=5, mode="multi", active=dict(drops=0),
+                   ready=dict(backend="IoUring", shot="Multi", charged_bytes=40),
+                   senders=[dict(sent=11200, lag_p99_ns_by_half=[5000, 7000])],
+                   result=dict(verified=11200, measured=9600, charged_bytes=40, drain_ns=0,
+                               completions=[0] * 31 + [350], p99=100, p999=120))
+        check(row, 1, True)
+        for bad, reason in [(dict(completions=[11200] + [0] * 31), "GRO"),
+                            (dict(completions=[0] * 31 + [349]), "segments"),
+                            (dict(measured=11200), "measured count")]:
+            with self.assertRaisesRegex(ValueError, reason):
+                check(dict(row, result=dict(row["result"], **bad)), 1, True)
+
+    def test_udp_cpu_savings_cannot_override_a_tail_loss_or_an_incomplete_series(self):
+        compare = runpy.run_path(str(Path(__file__).with_name("udp.py")))["compare"]
+        base = dict(cpu_ns=10, bytes_per_core_s=120000000000, p999=100, socket=0)
+        faster = dict(base, cpu_ns=8, bytes_per_core_s=150000000000)
+        self.assertTrue(compare([(faster, base)] * 12)["qualifies"])
+        loss = compare([(dict(faster, p999=120), base)] * 12)
+        self.assertFalse(loss["qualifies"])
+        self.assertEqual(loss["metrics"]["p999"]["outcome"], "loss")
+        with self.assertRaisesRegex(ValueError, "twelve"):
+            compare([(faster, base)] * 11)
+
     def test_pool_comparison_requires_the_measured_ring_and_matched_trials(self):
         report = runpy.run_path(str(Path(__file__).with_name("compare-streams.py")))["report"]
         runs = []
