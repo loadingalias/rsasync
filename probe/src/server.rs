@@ -13,6 +13,10 @@
 //! one multishot receive for each stream. The default, `--receives pool`, is the receive into a
 //! buffer of the task.
 //!
+//! `--record --stream-slots N` compares single, multi and regions with N slots of 64 KiB.
+//! Each task finishes the echo before its next receive. `--retain 64|4096` holds the last 16
+//! bytes of every 32nd reply per stream. `--audit` counts slot use outside timing runs.
+//!
 //! With `--movable N`, the runtime also has N movable workers, and `--bursts` gives them work in
 //! bursts of 100 ms, with 100 ms between two bursts: tasks that use the CPU, tasks that send
 //! 128 KiB blocks over loopback TCP to other movable tasks, or both. The echo path stays on the
@@ -49,6 +53,9 @@ use rsasync::task::{self, Outcome};
 use crate::client::send_all;
 use crate::value;
 
+#[cfg(unix)]
+mod streams;
+
 /// The bytes of each receive buffer.
 const BUFFER: usize = 16 << 10;
 /// The connections of each worker: 10,000 connections on 4 workers, with room.
@@ -70,6 +77,7 @@ enum Receive {
     Pool,
     /// `recv_selected` into a provided buffer, with the form of the submissions.
     Selected(Shot),
+    Regions,
 }
 
 /// The work that the movable workers get in bursts.
@@ -116,8 +124,10 @@ pub(crate) struct Plan {
     /// The backend of each driver, or the default of the host.
     backend: Option<Backend>,
     /// The recorder reads the shared charge of the runtime and its buffer pool.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     meter: Option<Budget>,
+    #[cfg(unix)]
+    streams: Option<streams::Plan>,
 }
 
 impl Plan {
@@ -142,7 +152,8 @@ impl Plan {
                 "pool" => Receive::Pool,
                 "single" => Receive::Selected(Shot::Single),
                 "multi" => Receive::Selected(Shot::Multi),
-                other => return Err(format!("--receives: {other:?} is not pool, single, or multi")),
+                "regions" => Receive::Regions,
+                other => return Err(format!("--receives: {other:?} is not pool, single, multi or regions")),
             }
         } else {
             Receive::Pool
@@ -213,7 +224,13 @@ impl Plan {
             None
         };
         let workers = value(arguments, "workers")?;
-        #[cfg(target_os = "linux")]
+        if given("--stream-slots") && (!cfg!(unix) || !given("--record") || receive == Receive::Pool) {
+            return Err("--stream-slots needs --record and selected receives on Unix".into());
+        }
+        if !given("--stream-slots") && (given("--retain") || given("--audit") || receive == Receive::Regions) {
+            return Err("use --stream-slots for --retain, --audit or --receives regions".into());
+        }
+        #[cfg(unix)]
         let meter = if given("--record") {
             if workers != 1 || movable != 0 || echo != Echo::Local || bursts != Bursts::None {
                 return Err("--record needs one local echo worker and no movable work".into());
@@ -236,8 +253,12 @@ impl Plan {
             echo,
             stall,
             backend,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             meter,
+            #[cfg(unix)]
+            streams: given("--stream-slots")
+                .then(|| streams::Plan::parse(arguments, receive))
+                .transpose()?,
         })
     }
 }
@@ -246,7 +267,7 @@ impl Plan {
 pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     let slots = CONNECTIONS + 16;
     let shot = match plan.receive {
-        Receive::Pool => Shot::Single,
+        Receive::Pool | Receive::Regions => Shot::Single,
         Receive::Selected(shot) => shot,
     };
     let provided = core::alloc::Layout::from_size_align(PROVIDED_BYTES, 64).map_err(|error| error.to_string())?;
@@ -267,13 +288,16 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         .placement(Placement::Dedicated, Selection::Permissive)
         .task_slots(slots)
         .driver(driver);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Some(budget) = &plan.meter {
         builder = builder.budget(budget.clone());
     }
     if plan.receive != Receive::Pool {
         let slots = NonZeroU32::new(PROVIDED).ok_or("slots")?;
-        builder = builder.receive_buffers(Some(ReceiveBuffers::new(slots, provided)));
+        let pools = ReceiveBuffers::new(slots, provided);
+        #[cfg(unix)]
+        let pools = plan.streams.as_ref().map_or(pools, |streams| streams.pools);
+        builder = builder.receive_buffers(Some(pools));
     }
     #[cfg(feature = "waits")]
     crate::waits::start()?;
@@ -284,15 +308,23 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     for (index, worker) in runtime.report().workers().iter().enumerate() {
         writeln!(
             output,
-            "worker {index}: {:?}, {:?} on {:?}, files {:?}, receives {:?}, accepts {:?}",
+            "worker {index}: {:?}, {:?} on {:?}, files {:?}, receives {:?}, accepts {:?}, regions {}",
             worker.mode(),
             worker.placement().applied(),
             worker.driver().backend(),
             worker.driver().files(),
             worker.driver().receives(),
-            worker.driver().accepts()
+            worker.driver().accepts(),
+            worker.driver().incremental_streams()
         )
         .map_err(|error| format!("output: {error}"))?;
+        #[cfg(unix)]
+        if plan.streams.is_some()
+            && (worker.driver().incremental_streams() != (plan.receive == Receive::Regions)
+                || worker.driver().receives() != shot)
+        {
+            return Err(format!("worker {index} cannot run the requested stream mode"));
+        }
         if worker.driver().accepts() != plan.accepts {
             return Err(format!("worker {index} cannot run the requested accept mode"));
         }
@@ -321,7 +353,7 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
 
 /// Serves the echo from the local workers until the process ends, with one reuse-port listener on
 /// each worker.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn serve_local(
     runtime: &Runtime,
     mut handle: Handle,
@@ -331,6 +363,7 @@ fn serve_local(
 ) -> Result<(), String> {
     let kind = Serve::of(plan);
     let budget = plan.meter.clone();
+    let streams = plan.streams.clone();
     let address = if budget.is_some() {
         SocketAddr::from((Ipv4Addr::LOCALHOST, plan.port))
     } else {
@@ -340,7 +373,7 @@ fn serve_local(
         .block_on(async move {
             handle
                 .tcp_group(address, options, move |_, listener| {
-                    serve(listener, kind, budget.clone())
+                    serve(listener, kind, budget.clone(), streams.clone())
                 })
                 .await
         })
@@ -351,8 +384,14 @@ fn serve_local(
         // One byte requests one sample. EOF ends the server after the last measurement.
         use std::io::Read as _;
         let mut input = std::io::stdin().lock();
-        while input.read(&mut [0]).map_err(|error| error.to_string())? != 0 {
-            writeln!(output, "{}", budget.bound() - budget.available()).map_err(|error| error.to_string())?;
+        let mut command = [0];
+        while input.read(&mut command).map_err(|error| error.to_string())? != 0 {
+            if command[0] == b'!' {
+                let streams = plan.streams.as_ref().ok_or("no stream recorder")?;
+                writeln!(output, "{}", streams.report()?).map_err(|error| error.to_string())?;
+            } else {
+                writeln!(output, "{}", budget.bound() - budget.available()).map_err(|error| error.to_string())?;
+            }
         }
         return Ok(());
     }
@@ -472,17 +511,23 @@ async fn adopted(fd: std::os::windows::io::OwnedSocket, budget: Budget, kind: Se
 
 /// Accepts each connection of `listener`, and spawns its echo task on this worker, served as `kind`
 /// gives. A plain echo task takes the connection as a movable stream with a pool of one buffer.
-#[cfg(target_os = "linux")]
-async fn serve(mut listener: TcpListener, kind: Serve, budget: Option<Budget>) -> Result<(), String> {
+#[cfg(unix)]
+async fn serve(
+    mut listener: TcpListener,
+    kind: Serve,
+    budget: Option<Budget>,
+    streams: Option<streams::Plan>,
+) -> Result<(), String> {
     let budget = match budget {
         Some(shared) => shared,
         None => Budget::new(NonZeroU64::new(256 << 20).ok_or("budget")?),
     };
     let layout = core::alloc::Layout::from_size_align(BUFFER, 64).map_err(|error| error.to_string())?;
     let slots = NonZeroU32::new(CONNECTIONS).ok_or("slots")?;
-    let pool = Rc::new(RefCell::new(
-        LocalPool::new(&budget, slots, layout).map_err(|error| format!("pool: {error:?}"))?,
-    ));
+    let pool = (kind == Serve::Pool)
+        .then(|| LocalPool::new(&budget, slots, layout).map(|pool| Rc::new(RefCell::new(pool))))
+        .transpose()
+        .map_err(|error| format!("pool: {error:?}"))?;
     loop {
         let accept = listener.accept().map_err(|error| format!("accept: {error:?}"))?;
         let (stream, _peer) = accept
@@ -491,8 +536,18 @@ async fn serve(mut listener: TcpListener, kind: Serve, budget: Option<Budget>) -
             .map_err(|error| format!("accept: {error}"))?;
         // A refused spawn gives the future back, and its drop closes the stream.
         match kind {
-            Serve::Selected => drop(task::spawn_local(echo_selected(stream))),
-            Serve::Pool => drop(task::spawn_local(echo(stream, Rc::clone(&pool)))),
+            Serve::Selected => {
+                if let Some(streams) = &streams {
+                    task::spawn_local(streams.clone().echo(stream))
+                        .map_err(|error| format!("spawn: {:?}", error.reason()))?;
+                } else {
+                    drop(task::spawn_local(echo_selected(stream)));
+                }
+            }
+            Serve::Pool => drop(task::spawn_local(echo(
+                stream,
+                pool.clone().ok_or("missing echo pool")?,
+            ))),
             Serve::Plain => {
                 let (Ok(fd), Ok(single)) = (stream.into_fd(), Pool::new(&budget, NonZeroU32::MIN, layout)) else {
                     continue;
@@ -521,7 +576,7 @@ impl Serve {
         match (plan.echo, plan.receive) {
             (Echo::Plain, _) => Self::Plain,
             (_, Receive::Pool) => Self::Pool,
-            (_, Receive::Selected(_)) => Self::Selected,
+            (_, Receive::Selected(_) | Receive::Regions) => Self::Selected,
         }
     }
 }
@@ -568,21 +623,9 @@ async fn admit(write: &mut WriteHalf<'_>, mut lease: Lease) -> Result<(), ()> {
 /// The next request of `read`, in a provided buffer, or `None` at the end of the stream or at an
 /// error.
 async fn receive_selected(read: &mut ReadHalf<'_>) -> Option<Backing> {
-    loop {
-        let receive = read.recv_selected().ok()?;
-        match receive.await {
-            Ok(Ok(buffer)) if buffer.bytes().is_empty() => return None,
-            Ok(Ok(buffer)) => return Some(buffer),
-            // No provided buffer is free: the bytes stay in the socket, and a buffer comes back
-            // after a send of another task.
-            Ok(Err(error)) if error.raw_os_error() == Some(ENOBUFS) => yield_once().await,
-            _ => return None,
-        }
-    }
+    let buffer = read.recv_selected().ok()?.await.ok()?.ok()?;
+    (!buffer.bytes().is_empty()).then_some(buffer)
 }
-
-/// The error number of a receive with no free provided buffer, on Linux.
-const ENOBUFS: i32 = 105;
 
 /// Sends back each byte that `stream` receives, until the end of its stream.
 async fn echo(mut stream: TcpStream, pool: Rc<RefCell<LocalPool>>) {

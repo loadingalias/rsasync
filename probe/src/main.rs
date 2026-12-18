@@ -47,7 +47,7 @@ mod file;
 ))]
 mod histogram;
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod server;
@@ -60,13 +60,6 @@ mod time;
 ))]
 mod waits;
 
-/// The bytes of each request, and of its response.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-const SIZE: usize = 1024;
-
 /// Runs one probe on a supported target.
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
@@ -76,7 +69,6 @@ fn main() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.split_first() {
         Some((command, rest)) if command == "build" => build::run(rest).map_err(|error| error.to_string()),
-        #[cfg(not(target_os = "macos"))]
         Some((command, rest)) if command == "server" => server::run(&server::Plan::parse(rest)?),
         Some((command, rest)) if command == "client" => client::run(client::Plan::parse(rest)?),
         #[cfg(target_os = "linux")]
@@ -84,9 +76,10 @@ fn main() -> Result<(), String> {
         #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "time" => time::run(rest),
         _ => Err(
-            "usage: probe build | probe server --workers N --port P --completions N [--accepts single|multi] [--movable N --bursts \
+            "usage: probe build | probe server --workers N --port P --completions N [--accepts single|multi] \
+                  [--receives pool|single|multi|regions] [--record --stream-slots N [--retain 64|4096] [--audit]] [--movable N --bursts \
                   none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND \
-                  --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] [--per-stream N|--connect-burst N] | \
+                  --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] [--bytes 64|4096] [--per-stream N|--connect-burst N] | \
                   probe file --path FILE --op read|write --block BYTES --size BYTES \
                   --count N --seed N --drive turn|spin [--depth N] | probe time publish|read|check"
                 .to_owned(),

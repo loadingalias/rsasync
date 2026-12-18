@@ -92,7 +92,7 @@ def snapshot(server, port):
                 socket_queue_bytes=queued)
 
 
-def counters(raw, events):
+def counters(raw, events, *, allow_zero=()):
     """Refuse an unavailable, duplicated or multiplexed counter."""
     counts = {}
     for line in raw.splitlines():
@@ -101,7 +101,8 @@ def counters(raw, events):
             continue
         name = fields[2]
         value = float(fields[0])
-        require(name not in counts and math.isfinite(value) and value > 0, f"bad counter {name}")
+        require(name not in counts and math.isfinite(value) and (value > 0 or value == 0 and name in allow_zero),
+                f"bad counter {name}")
         require(len(fields) >= 5 and float(fields[4]) >= 99, f"short counter time for {name}")
         counts[name] = value
     require(counts.keys() == set(events), f"missing counters {set(events) - counts.keys()}")

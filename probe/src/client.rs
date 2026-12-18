@@ -1,9 +1,12 @@
-//! The open-loop client. Each connection sends a request of [`SIZE`] bytes at each instant of its
+//! The open-loop client. Each connection sends a request of 1024 bytes at each instant of its
 //! own seeded Poisson schedule, also while its earlier responses are late. Each latency counts from
 //! the scheduled instant, so a stall of the server cannot hide behind a late send. The send lag,
 //! from the scheduled instant to the start of the send, tells whether the client kept its schedule.
 //! With `--slice MILLISECONDS`, the client also gives the 99.9th percentile of each slice of the
 //! window, by the scheduled instant of each request, so a short stall of the server shows.
+//!
+//! With `--bytes 64|4096`, each request repeats its worker, stream and scheduled instant.
+//! Verification uses the exact bytes sent, even across split or combined replies.
 //!
 //! With `--connect-burst N`, groups of N slots start TCP connections at each scheduled instant.
 //! Each connection exchanges one unique 16-byte request. Latency includes the handshake and close.
@@ -30,12 +33,14 @@ use rsasync::runtime::{ChaCha20Rng, Placement, Runtime, Selection, WorkerId};
 use rsasync::task::{self, Outcome};
 
 use crate::histogram::Histogram;
-use crate::{SIZE, value};
+use crate::value;
 
 /// The time from the start of the process to the start of the schedules, for the connects.
 const CONNECT_TIME: Duration = Duration::from_secs(3);
 /// Each byte of a request and its reply.
 const PAYLOAD: u8 = 0x5a;
+/// Stop an invalid offer before a slow peer can fill client memory with unanswered requests.
+const PENDING_BYTES: usize = 256 << 10;
 
 /// The settings of a run.
 #[derive(Clone, Copy)]
@@ -54,6 +59,7 @@ pub(crate) struct Plan {
     /// one stream for the whole schedule (`--per-stream`).
     per_stream: u64,
     connect_burst: Option<core::num::NonZeroU32>,
+    bytes: Option<usize>,
 }
 
 impl Plan {
@@ -61,6 +67,11 @@ impl Plan {
     pub(crate) fn parse(arguments: &[String]) -> Result<Self, String> {
         let plan = Self {
             target: value(arguments, "target")?,
+            bytes: arguments
+                .iter()
+                .any(|a| a == "--bytes")
+                .then(|| value(arguments, "bytes"))
+                .transpose()?,
             connections: value(arguments, "connections")?,
             rate: value(arguments, "rate")?,
             workers: value(arguments, "workers")?,
@@ -83,8 +94,19 @@ impl Plan {
                 0
             },
         };
-        if plan.workers == 0 || plan.connections < plan.workers || !plan.rate.is_finite() || plan.rate <= 0.0 {
-            return Err("give at least one worker, a connection for each worker, and a rate".to_owned());
+        if plan.workers == 0
+            || plan.connections < plan.workers
+            || !plan.rate.is_finite()
+            || plan.rate <= 0.0
+            || plan.window.is_zero()
+            || plan.window.checked_add(plan.warmup).is_none()
+        {
+            return Err("give at least one worker, a connection for each worker, a rate and a valid window".to_owned());
+        }
+        if let Some(bytes) = plan.bytes
+            && (!matches!(bytes, 64 | 4096) || plan.connect_burst.is_some())
+        {
+            return Err("use --bytes 64 or 4096 without --connect-burst".into());
         }
         if let Some(burst) = plan.connect_burst
             && (plan.per_stream != 0
@@ -106,6 +128,8 @@ struct Stats {
     lag: Histogram,
     /// With slices, compare the beginning and end of the window for a growing backlog.
     lag_halves: [Histogram; 2],
+    /// Each verified response, including warmup and drain.
+    verified: u64,
     /// The responses that came during the window.
     completed: u64,
     /// The slice and the latency of each request that the window scheduled, with slices: the
@@ -120,6 +144,7 @@ impl Stats {
         for (half, more) in self.lag_halves.iter_mut().zip(&other.lag_halves) {
             half.merge(more);
         }
+        self.verified = self.verified.saturating_add(other.verified);
         self.completed = self.completed.saturating_add(other.completed);
         self.samples.extend_from_slice(&other.samples);
     }
@@ -194,14 +219,18 @@ pub(crate) fn run(plan: Plan) -> Result<(), String> {
     let seconds = plan.window.as_secs_f64();
     #[expect(clippy::cast_precision_loss, reason = "a count of responses is far below 2^52")]
     let achieved = total.completed as f64 / seconds;
-    let sliced = if plan.slice.is_zero() {
+    let sliced = if plan.slice.is_zero() && plan.bytes.is_none() {
         String::new()
     } else {
         let halves = total.lag_halves.each_ref().map(|lag| lag.percentile(99, 100));
-        format!(
-            ",\"lag_p99_ns_by_half\":{halves:?},\"slices\":{}",
-            slices(&mut total.samples, plan.slice)
-        )
+        let mut extra = format!(",\"lag_p99_ns_by_half\":{halves:?}");
+        if let Some(bytes) = plan.bytes {
+            extra.push_str(&format!(",\"bytes\":{bytes},\"verified\":{}", total.verified));
+        }
+        if !plan.slice.is_zero() {
+            extra.push_str(&format!(",\"slices\":{}", slices(&mut total.samples, plan.slice)));
+        }
+        extra
     };
     writeln!(
         std::io::stdout().lock(),
@@ -263,6 +292,8 @@ async fn worker(plan: Plan, index: u32, start: Instant) -> Result<Stats, String>
             target: plan.target,
             options,
             per_stream: plan.per_stream,
+            bytes: plan.bytes,
+            worker: index,
         };
         let task = if let Some(burst) = plan.connect_burst {
             task::spawn_local(connection.churn(plan.seed, index, burst.get()))
@@ -322,6 +353,8 @@ impl Schedule {
 /// One connection of a worker: its slot in the pacer, and the measurements that it adds to.
 struct Connection {
     slot: usize,
+    worker: u32,
+    bytes: Option<usize>,
     schedule: Schedule,
     pacer: Rc<Pacer>,
     stats: Rc<RefCell<Stats>>,
@@ -349,7 +382,7 @@ impl Connection {
             let lag = elapsed(schedule.start).saturating_sub(at);
             let mut stats = self.stats.borrow_mut();
             stats.lag.record(lag);
-            if schedule.slice != 0 {
+            if schedule.slice != 0 || self.bytes.is_some() {
                 let late = at >= schedule.warm.midpoint(schedule.end);
                 stats.lag_halves[usize::from(late)].record(lag);
             }
@@ -359,6 +392,7 @@ impl Connection {
     fn reply(&self, at: u64, now: u64) {
         let schedule = &self.schedule;
         let mut stats = self.stats.borrow_mut();
+        stats.verified += 1;
         if (schedule.warm..schedule.end).contains(&at) {
             let latency = now.saturating_sub(at);
             stats.latency.record(latency);
@@ -467,26 +501,42 @@ impl Connection {
         &self,
         mut write: WriteHalf<'_>,
         generator: &mut ChaCha20Rng,
-        waiting: &RefCell<VecDeque<u64>>,
+        waiting: &RefCell<VecDeque<(u64, Lease)>>,
         next: &mut u64,
     ) -> Result<(), String> {
         let schedule = &self.schedule;
-        let mut lease = Lease::from(vec![PAYLOAD; SIZE]);
+        let size = self.bytes.unwrap_or(1024);
+        let fixed = self.bytes.is_none().then(|| Lease::from(vec![PAYLOAD; size]));
+        let mut header = [0; 16];
+        header[..4].copy_from_slice(&self.worker.to_le_bytes());
+        header[4..8].copy_from_slice(
+            &u32::try_from(self.slot)
+                .map_err(|error| error.to_string())?
+                .to_le_bytes(),
+        );
         let mut at = *next;
         let mut sent = 0_u64;
         let mut result = Ok(());
         while at < schedule.end && (self.per_stream == 0 || sent < self.per_stream) {
             self.offer(at).await;
-            waiting.borrow_mut().push_back(at);
-            match send_all(&mut write, lease).await {
-                Ok(back) => lease = back,
-                Err(error) => {
-                    result = Err(error);
-                    break;
+            if waiting.borrow().len() >= PENDING_BYTES / size {
+                result = Err("too many unanswered requests on one stream".into());
+                break;
+            }
+            let lease = match &fixed {
+                Some(lease) => lease.clone(),
+                None => {
+                    header[8..].copy_from_slice(&at.to_le_bytes());
+                    Lease::from(header.repeat(size / header.len()))
                 }
+            };
+            waiting.borrow_mut().push_back((at, lease.clone()));
+            if let Err(error) = send_all(&mut write, lease).await {
+                result = Err(error);
+                break;
             }
             sent += 1;
-            at = at.saturating_add(schedule.gap(generator));
+            at = at.saturating_add(schedule.gap(generator).max(1));
         }
         *next = at;
         // The connection sends no more at the end of its schedule, or after a failure.
@@ -503,7 +553,7 @@ impl Connection {
     }
 
     /// Receives each response until the end of the stream, and records its latency.
-    async fn receive(&self, mut read: ReadHalf<'_>, waiting: &RefCell<VecDeque<u64>>) -> Result<(), String> {
+    async fn receive(&self, mut read: ReadHalf<'_>, waiting: &RefCell<VecDeque<(u64, Lease)>>) -> Result<(), String> {
         let mut buffer = Backing::from(Vec::with_capacity(64 << 10));
         let mut partial = 0_usize;
         loop {
@@ -516,17 +566,23 @@ impl Connection {
                 return (partial == 0).ok_or_else(|| "the stream closed in a reply".into());
             }
             let now = elapsed(self.schedule.start);
-            if buffer.bytes().iter().any(|&byte| byte != PAYLOAD) {
-                return Err("the reply differs from the request".into());
-            }
-            partial = partial.saturating_add(count);
-            while let Some(rest) = partial.checked_sub(SIZE) {
-                partial = rest;
-                let at = waiting
-                    .borrow_mut()
-                    .pop_front()
-                    .ok_or("a response came with no request")?;
-                self.reply(at, now);
+            let mut replies = buffer.bytes();
+            let mut waiting = waiting.borrow_mut();
+            while !replies.is_empty() {
+                let &(at, ref expected) = waiting.front().ok_or("a response came with no request")?;
+                let rest = &expected.bytes()[partial..];
+                let take = rest.len().min(replies.len());
+                if replies[..take] != rest[..take] {
+                    return Err("the reply differs from the request".into());
+                }
+                replies = &replies[take..];
+                if take == rest.len() {
+                    waiting.pop_front();
+                    self.reply(at, now);
+                    partial = 0;
+                } else {
+                    partial += take;
+                }
             }
         }
     }

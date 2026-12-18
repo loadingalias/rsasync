@@ -55,6 +55,16 @@ def build_records():
 
 
 class Evidence(unittest.TestCase):
+    def test_no_pool_waits_requires_a_running_counter(self):
+        count = recorder["counters"]
+        event = "io_uring:io_uring_complete"
+        for raw in ("", f"0;;{event};200;0", f"<not supported>;;{event};200;100"):
+            with self.assertRaises(ValueError):
+                count(raw, [event], allow_zero=[event])
+        self.assertEqual(count(f"0;;{event};200;100", [event], allow_zero=[event]), {event: 0})
+        with self.assertRaises(ValueError):
+            count("0;;instructions:u;200;100", ["instructions:u"])
+
     def test_a_missing_or_reordered_pair_cannot_give_a_comparison(self):
         rows = [dict(started=i, mode="children" if i % 4 in (0, 3) else "floor") for i in range(24)]
         with self.assertRaisesRegex(ValueError, "twelve"):
@@ -355,22 +365,25 @@ class Evidence(unittest.TestCase):
 
 def reject_bad_echoes(probe):
     """Drive the real client against a peer that reads every request but loses the final reply."""
-    for end, cause in [(b"", "replies outstanding"), (b"Z", "in a reply"), (bytes(1024), "differs")]:
+    for size, end, cause in [(1024, b"", "replies outstanding"), (1024, b"Z", "in a reply"),
+                             (1024, bytes(1024), "differs"), (64, None, "differs")]:
         with socket.create_server(("127.0.0.1", 0)) as listener:
             listener.settimeout(8)
             port = listener.getsockname()[1]
             with recorder["process"](probe, "client", "--target", f"127.0.0.1:{port}",
                                      "--workers", "1", "--connections", "1", "--rate", "30",
                                      "--warmup", "0", "--window", "1", "--seed", "1",
+                                     *([] if size == 1024 else ["--bytes", str(size)]),
                                      stdout=-1, stderr=-1) as client:
                 peer, _ = listener.accept()
                 with peer:
                     peer.settimeout(8)
                     with peer.makefile("rb") as stream:
-                        requests = stream.read(1024 * 128)
-                    if len(requests) < 2048 or len(requests) % 1024:
+                        requests = stream.read(size * 128)
+                    if len(requests) < 2 * size or len(requests) % size:
                         raise ValueError("the client did not send complete requests")
-                    peer.sendall(requests[:-1024] + end)
+                    # Replay the previous complete frame. A fixed payload would hide this defect.
+                    peer.sendall(requests[:-size] + (requests[-2 * size:-size] if end is None else end))
                 stdout, stderr = client.communicate(timeout=5)
                 if not client.returncode or stdout or cause not in stderr.decode():
                     raise ValueError(f"invalid echo verdict {stdout!r} {stderr!r}")

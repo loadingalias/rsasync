@@ -411,6 +411,38 @@ The child and root use [precise UTC](https://learn.microsoft.com/en-us/windows/w
 Reject an exit outside its release window or out of order. A clock adjustment can invalidate a run.
 Only the exit comparison uses these records. Keep the normal spawn, CPU and memory observations free of observer handles at release.
 
+## R627 — Stream buffer calibration
+
+Use one quiet four-CPU Linux ARM64 host with native io_uring and incremental buffer rings.
+Build the exact revision. Keep the output path unique.
+
+```sh
+cargo build --locked --release -p probe
+python3 -I probe/streams.py "$revision" target/streams.json
+```
+
+Reserve CPU 0 for control, CPU 1 for the local server and CPUs 2 and 3 for the generator.
+Use 1,024 TCP connections and 1,536 slots of 64 KiB including one whole slot in incremental mode.
+Verify each 64-byte and 4 KiB reply by worker, connection, scheduled instant and contents.
+Each echo sends the selected lease through completion. The next receive starts after the send.
+The server makes no application payload copy. The kernel can still copy bytes.
+
+1. Test whole single, incremental single and whole multishot receives. Require the active mode.
+   Split the last 16 bytes of reply 32 across receives. Hold those bytes until reply 64.
+   Repeat on each stream every 32 replies. Check that close releases the views.
+2. Count ownership separately with `--audit`. Track each aligned slot through its last application reference.
+   Count a return when all regions have reached the caller and all those references end.
+   This counts slots eligible for reuse. It excludes empty receives and the time to refill the kernel ring.
+   Record the remaining suffix separately. Count receive submissions and completions with `ENOBUFS` on server threads.
+   Count instructions on the server CPU. Include connect, 4 seconds at 20,000 requests per second, one loaded sample and drain.
+3. Disable the audit and counters. Release each reply immediately. Use fresh processes and seed 627.
+   Offer 56,000 requests per second and check 125% headroom at 70,000. Check 80,000 separately.
+   Use 5 seconds of warmup and 30 seconds of traffic. Apply the [recorder checks](#recorder-check) to every offer.
+   Stop at the first invalid observation. Preserve it. These offers cannot establish saturation or choose a default.
+
+Use `python3 -I probe/streams.py target/debug/probe` for the whole-slot ownership check on macOS or Linux.
+Use `python3 -I probe/test_record.py target/debug/probe` to check the client against missing, partial, corrupt and replayed replies.
+
 ## Recorder check
 
 Use one quiet Linux ARM64 VM with four CPUs, perf, iproute2 and the pinned Rust tools.
