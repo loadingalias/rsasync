@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+from heapq import nlargest
 import json
 import os
 from pathlib import Path
@@ -59,11 +60,47 @@ def check(row, workers, measured):
                                    lag_p99_ns_by_half=sender["lag_p99_ns_by_half"]), per_second)
 
 
+def latency_parts(row, sends, receives):
+    """Match each send to its verified burst. Verification can finish before the send returns."""
+    rate = row["rate"]
+    count = rate * row["window"]
+    require(len(sends) == 16 * count and len(receives) == 8 * count, "incomplete UDP trace")
+    start = row["bound"]["start_ns"] + row["warmup"] * 1_000_000_000
+    totals = [0, 0, 0]
+    def bursts():
+        previous_return = previous_end = worst_lag = 0
+        times = zip(struct.iter_unpack("<QQ", sends), struct.iter_unpack("<Q", receives), strict=True)
+        for index, ((begin, returned), (end,)) in enumerate(times):
+            due = start + index * 1_000_000_000 // rate
+            require(max(previous_return, due) <= begin <= returned and max(previous_end, begin) <= end,
+                    "inconsistent UDP timestamps")
+            previous_return, previous_end = returned, end
+            worst_lag = max(worst_lag, returned - due)
+            split = min(returned, end)
+            parts = begin - due, split - begin, end - split
+            for i, ns in enumerate(parts):
+                totals[i] += ns
+            yield end - due, index, parts, end < returned
+        require(worst_lag == row["senders"][0]["lag_max_ns"], "UDP trace disagrees with send lag")
+
+    # Include the nearest-rank p99.9 burst and all higher ranks.
+    tail = nlargest(1 + count // 1000, bursts())
+    exact = tail[-1][0]
+    require(exact <= row["result"]["p999"] <= exact + exact // 128, "UDP trace disagrees with p99.9")
+    names = ("before_send", "inside_send", "after_send")
+    return dict(bursts=count, p999_ns=exact, tail_bursts=len(tail),
+                mean_ns={name: total / count for name, total in zip(names, totals, strict=True)},
+                tail_mean_ns={name: fmean(t[2][i] for t in tail) for i, name in enumerate(names)},
+                tail_verified_before_return=sum(t[3] for t in tail))
+
+
 def observe(row, probe=PROBE, cpus=None):
     """Start the counters before the first receive. Stop the workers after the drain sample."""
     args = [item for k in ("burst", "warmup", "window", "seed", "rate") for item in ("--" + k, str(row[k]))]
     workers = len(cpus[0]) if cpus else 1
     def start(command, mask):
+        if "trace" in row:
+            command += ["--trace", row["trace"] + "." + command[2]]
         if mask:
             command = ["taskset", "-c", ",".join(map(str, mask)), *command]
         row.setdefault("commands", []).append(command)
@@ -135,6 +172,9 @@ def observe(row, probe=PROBE, cpus=None):
         row["exit"] = server.wait(timeout=5)
         require(row["exit"] == 0, "UDP shutdown failed")
         check(row, workers, cpus is not None)
+    if "trace" in row:
+        row["latency"] = latency_parts(row, Path(row["trace"] + ".send").read_bytes(),
+                                      Path(row["trace"] + ".receive").read_bytes())
 
 
 def verify(probe):
@@ -156,6 +196,7 @@ def verify(probe):
 
 
 def metrics(row):
+    require("trace" not in row, "a UDP latency trace cannot qualify a receive mode")
     sample, counters = row["result"], row["counts"]
     total = sample["verified"]
     # Both perf counters cover the warmup, all measured packets and socket close.
@@ -219,9 +260,21 @@ def series(data, args):
     def run(stage, side, rate, pair=None):
         row = dict(plans[side], stage=stage, side=side, rate=rate, pair=pair,
                    warmup=5, window=30, seed=615 if pair is None else 616 + pair)
+        if args.trace_rate is not None:
+            row["trace"] = f"{args.output}.{len(data['runs'])}"
         data["runs"].append(row)
         observe(row, cpus=(server, generator))
         return row
+
+    if args.trace_rate is not None:
+        data["trace_rate"] = args.trace_rate
+        for side in range(2):
+            run("headroom", side, (5 * args.trace_rate + 3) // 4)
+            print("checked headroom", plans[side]["mode"], flush=True)
+        for index, side in enumerate((0, 1, 1, 0)):
+            run("trace", side, args.trace_rate, index // 2)
+            print("traced", plans[side]["mode"], flush=True)
+        return
 
     # Allow one pilot p99 per burst. Confirm that rate independently on each path.
     rates = []
@@ -258,9 +311,18 @@ def main():
     parser.add_argument("--equal-memory", action="store_true")
     parser.add_argument("--workers", type=int, choices=(1, 8), default=1)
     parser.add_argument("--burst", choices=("1", "32", "gro"), default="gro")
-    parser.add_argument("--load", type=int, choices=(50, 90), default=90)
+    load = parser.add_mutually_exclusive_group()
+    load.add_argument("--load", type=int, choices=(50, 90))
+    load.add_argument("--trace-rate", type=int, metavar="BURSTS_PER_SECOND",
+                      help="diagnose one fixed offer with matched sender and receiver timestamps")
     parser.add_argument("--stall", help="movable hold in microseconds and segment interval, MICROS:EVERY")
     args = parser.parse_args()
+    if args.trace_rate is None:
+        args.load = args.load or 90
+    else:
+        require(args.workers == 1 and args.burst != "32", "trace one worker with --burst 1 or gro")
+        require(1 <= args.trace_rate and (5 * args.trace_rate + 3) // 4 * 30 <= 2_000_000,
+                "trace at most 2000000 measured bursts including the headroom check")
     require(sys.platform == "linux", "UDP comparisons need Linux io_uring")
     require(args.burst != "gro" or min(args.payload) == 65536, "GRO needs 64 KiB payload slots")
     require(args.slots[0] == args.slots[1] or args.equal_memory, "match slot counts or pool bytes")

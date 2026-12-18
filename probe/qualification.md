@@ -448,6 +448,29 @@ Use `--burst 1` or `--burst 32` for separate datagrams. Set both payload sizes w
 Use `--slots` for both slot counts and `--equal-memory` to match total slot bytes across paths.
 Keep each setting, worker count, load and architecture separate.
 
+### Diagnose UDP latency at a fixed offer
+
+Use the same Linux setup and release build. Use a verified offer from a completed comparison.
+For example, the first x64 comparison used 24,079 bursts per second.
+
+```sh
+mkdir -p benchmark_results
+python3 -u -I probe/udp.py "$revision" benchmark_results/udp-latency.json --trace-rate 24079
+```
+
+1. Use one worker and one complete burst per receive. Choose `--burst gro` (default) or `--burst 1`.
+   Each observation can trace up to two million measured bursts, including the 125% headroom check.
+2. Check headroom on each path. Run multishot, linked batches, linked batches and multishot at the fixed rate.
+   Keep all six observations separate from [qualification](#common-method). A trace changes the work and memory cost.
+3. Keep the JSON and each numbered pair of `.send` and `.receive` files together.
+   Each file stores little-endian 64-bit monotonic timestamps in nanoseconds, in verified burst order after warmup.
+   Each burst has two send timestamps and one verification timestamp. A split burst or a missing timestamp invalidates the trace.
+4. Read `latency.mean_ns` for the full window and `latency.tail_mean_ns` for the bursts at the p99.9 rank and above.
+   `before_send` measures the delay from the scheduled time to the send call.
+   `inside_send` ends when the call returns or verification finishes, whichever comes first.
+   `after_send` measures the remaining time to verification. It includes any queue, worker and verification time after return.
+   The sender and receiver can run at the same time. These intervals cannot identify which thread caused an overlap.
+
 ## R627 — Stream buffer calibration
 
 Use one quiet four-CPU Linux ARM64 host with native io_uring and incremental buffer rings.

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import runpy
 import socket
+import struct
 import sys
 import time
 import unittest
@@ -55,6 +56,30 @@ def build_records():
 
 
 class Evidence(unittest.TestCase):
+    def test_udp_tail_uses_the_same_bursts_and_stops_at_verification_even_during_send(self):
+        udp = runpy.run_path(str(Path(__file__).with_name("udp.py")))
+        row = dict(rate=1000, warmup=1, window=1, bound=dict(start_ns=7),
+                   senders=[dict(lag_max_ns=150)], result=dict(p999=90), trace="timestamps")
+        sends, receives = bytearray(), bytearray()
+        # The slowest send returns after verification of a fast burst.
+        offsets = {42: (80, 90, 100), 500: (25, 125, 90), 900: (1, 150, 5)}
+        for index in range(1000):
+            due = 1_000_000_007 + index * 1_000_000
+            begin, returned, verified = offsets.get(index, (1, 3, 5))
+            sends.extend(struct.pack("<QQ", due + begin, due + returned))
+            receives.extend(struct.pack("<Q", due + verified))
+        parts = udp["latency_parts"](row, sends, receives)
+        self.assertEqual(parts["tail_mean_ns"], dict(before_send=52.5, inside_send=37.5, after_send=5))
+        self.assertEqual(parts["tail_verified_before_return"], 1)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            udp["latency_parts"](row, sends, receives[8:])
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            udp["latency_parts"](row, sends, bytes(8) + receives[8:])
+        with self.assertRaisesRegex(ValueError, "p99.9"):
+            udp["latency_parts"](dict(row, result=dict(p999=100)), sends, receives)
+        with self.assertRaisesRegex(ValueError, "cannot qualify"):
+            udp["metrics"](row)
+
     def test_udp_verdict_needs_coalesced_delivery_and_every_verified_segment(self):
         check = runpy.run_path(str(Path(__file__).with_name("udp.py")))["check"]
         row = dict(burst="gro", rate=10, window=30, warmup=5, mode="multi", active=dict(drops=0),
