@@ -110,6 +110,7 @@ pub(crate) struct Plan {
     bursts: Bursts,
     files: Files,
     receive: Receive,
+    accepts: Shot,
     echo: Echo,
     stall: Option<Stall>,
     /// The backend of each driver, or the default of the host.
@@ -178,6 +179,15 @@ impl Plan {
         if echo == Echo::Movable && (movable == 0 || bursts != Bursts::None) {
             return Err("--echo movable: it needs --movable with at least one worker, and no --bursts".to_owned());
         }
+        let accepts = if given("--accepts") {
+            match value::<String>(arguments, "accepts")?.as_str() {
+                "single" => Shot::Single,
+                "multi" if echo == Echo::Local && movable == 0 => Shot::Multi,
+                _ => return Err("use --accepts single or --accepts multi on a local server".into()),
+            }
+        } else {
+            Shot::Single
+        };
         let stall = if given("--stall") {
             let stall = value::<String>(arguments, "stall")?;
             let (micros, every) = stall.split_once(':').ok_or("--stall: the form is MICROS:EVERY")?;
@@ -222,6 +232,7 @@ impl Plan {
             bursts,
             files,
             receive,
+            accepts,
             echo,
             stall,
             backend,
@@ -245,6 +256,7 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         .submissions(1024)
         .completions_per_turn(plan.completions)
         .files(plan.files)
+        .accepts(plan.accepts)
         .receives(shot);
     if let Some(backend) = plan.backend {
         driver = driver.backend(backend);
@@ -272,14 +284,18 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     for (index, worker) in runtime.report().workers().iter().enumerate() {
         writeln!(
             output,
-            "worker {index}: {:?}, {:?} on {:?}, files {:?}, receives {:?}",
+            "worker {index}: {:?}, {:?} on {:?}, files {:?}, receives {:?}, accepts {:?}",
             worker.mode(),
             worker.placement().applied(),
             worker.driver().backend(),
             worker.driver().files(),
-            worker.driver().receives()
+            worker.driver().receives(),
+            worker.driver().accepts()
         )
         .map_err(|error| format!("output: {error}"))?;
+        if worker.driver().accepts() != plan.accepts {
+            return Err(format!("worker {index} cannot run the requested accept mode"));
+        }
     }
     let handle = runtime.handle().map_err(|error| format!("handle: {error:?}"))?;
     let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, plan.port));

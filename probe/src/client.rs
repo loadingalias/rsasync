@@ -5,9 +5,11 @@
 //! With `--slice MILLISECONDS`, the client also gives the 99.9th percentile of each slice of the
 //! window, by the scheduled instant of each request, so a short stall of the server shows.
 //!
-//! The client runs on local workers with epoll, not on the io_uring path of the server, and with
-//! IOCP on Windows. On each
-//! worker, one pacer task polls in a loop and wakes each connection at its next instant.
+//! With `--connect-burst N`, groups of N slots start TCP connections at each scheduled instant.
+//! Each connection exchanges one unique 16-byte request. Latency includes the handshake and close.
+//!
+//! The client uses epoll on Linux, kqueue on macOS and IOCP on Windows.
+//! One pacer per worker wakes each connection at its next instant.
 
 use core::cell::{Cell, RefCell};
 use core::cmp::Reverse;
@@ -51,6 +53,7 @@ pub(crate) struct Plan {
     /// The requests of each stream before it closes and its connection connects again, or 0 for
     /// one stream for the whole schedule (`--per-stream`).
     per_stream: u64,
+    connect_burst: Option<core::num::NonZeroU32>,
 }
 
 impl Plan {
@@ -69,6 +72,11 @@ impl Plan {
             } else {
                 Duration::ZERO
             },
+            connect_burst: if arguments.iter().any(|argument| argument == "--connect-burst") {
+                Some(value(arguments, "connect-burst")?)
+            } else {
+                None
+            },
             per_stream: if arguments.iter().any(|argument| argument == "--per-stream") {
                 value(arguments, "per-stream")?
             } else {
@@ -77,6 +85,13 @@ impl Plan {
         };
         if plan.workers == 0 || plan.connections < plan.workers || !plan.rate.is_finite() || plan.rate <= 0.0 {
             return Err("give at least one worker, a connection for each worker, and a rate".to_owned());
+        }
+        if let Some(burst) = plan.connect_burst
+            && (plan.per_stream != 0
+                || !plan.connections.is_multiple_of(plan.workers)
+                || !(plan.connections / plan.workers).is_multiple_of(burst.get()))
+        {
+            return Err("use whole connect bursts per worker and omit --per-stream".into());
         }
         Ok(plan)
     }
@@ -149,6 +164,7 @@ pub(crate) fn run(plan: Plan) -> Result<(), String> {
             Config::new()
                 .backend(cfg_select! {
                     target_os = "linux" => Backend::Epoll,
+                    target_os = "macos" => Backend::Kqueue,
                     _ => Backend::Iocp,
                 })
                 .resources(slots)
@@ -239,8 +255,6 @@ async fn worker(plan: Plan, index: u32, start: Instant) -> Result<Stats, String>
     };
     let mut connections = Vec::with_capacity(count);
     for slot in 0..count {
-        let stream = connect(plan.target, options).await?;
-        let generator = task::generator(b"probe\0\0\0").map_err(|error| format!("generator: {error:?}"))?;
         let connection = Connection {
             slot,
             schedule,
@@ -250,16 +264,26 @@ async fn worker(plan: Plan, index: u32, start: Instant) -> Result<Stats, String>
             options,
             per_stream: plan.per_stream,
         };
-        let task = task::spawn_local(connection.run(stream, generator))
-            .map_err(|refused| format!("spawn: {:?}", refused.reason()))?;
+        let task = if let Some(burst) = plan.connect_burst {
+            task::spawn_local(connection.churn(plan.seed, index, burst.get()))
+                .map_err(|refused| format!("spawn: {:?}", refused.reason()))?
+        } else {
+            let stream = connect(plan.target, options).await?;
+            let generator = task::generator(b"probe\0\0\0").map_err(|error| format!("generator: {error:?}"))?;
+            task::spawn_local(connection.run(stream, generator))
+                .map_err(|refused| format!("spawn: {:?}", refused.reason()))?
+        };
         connections.push(task);
     }
     for connection in connections {
-        if let Outcome::Completed(Err(error)) = connection.join().await {
-            return Err(error);
+        match connection.join().await {
+            Outcome::Completed(result) => result?,
+            _ => return Err("a client task did not complete".into()),
         }
     }
-    drop(pace.join().await);
+    if !matches!(pace.join().await, Outcome::Completed(())) {
+        return Err("the pacer did not complete".into());
+    }
     Rc::try_unwrap(stats)
         .map(RefCell::into_inner)
         .map_err(|_| "a task still holds the measurements".to_owned())
@@ -317,9 +341,98 @@ async fn connect(target: SocketAddr, options: TcpOptions) -> Result<TcpStream, S
 }
 
 impl Connection {
+    /// The offer starts a connect in churn mode and a send on a persistent stream.
+    async fn offer(&self, at: u64) {
+        let schedule = &self.schedule;
+        self.pacer.until(self.slot, at, schedule.start).await;
+        if at >= schedule.warm {
+            let lag = elapsed(schedule.start).saturating_sub(at);
+            let mut stats = self.stats.borrow_mut();
+            stats.lag.record(lag);
+            if schedule.slice != 0 {
+                let late = at >= schedule.warm.midpoint(schedule.end);
+                stats.lag_halves[usize::from(late)].record(lag);
+            }
+        }
+    }
+
+    fn reply(&self, at: u64, now: u64) {
+        let schedule = &self.schedule;
+        let mut stats = self.stats.borrow_mut();
+        if (schedule.warm..schedule.end).contains(&at) {
+            let latency = now.saturating_sub(at);
+            stats.latency.record(latency);
+            if let Some(slice) = (at - schedule.warm).checked_div(schedule.slice) {
+                stats.samples.push((
+                    u32::try_from(slice).unwrap_or(u32::MAX),
+                    u32::try_from(latency).unwrap_or(u32::MAX),
+                ));
+            }
+        }
+        if (schedule.warm..schedule.end).contains(&now) {
+            stats.completed = stats.completed.saturating_add(1);
+        }
+    }
+
+    /// Peers in one burst use the same schedule and distinct 16-byte requests.
+    /// Measure from the scheduled connect through the exact echo, EOF and close.
+    async fn churn(self, seed: u64, worker: u32, burst: u32) -> Result<(), String> {
+        let slot = u32::try_from(self.slot).map_err(|error| error.to_string())?;
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&seed.to_le_bytes());
+        key[8..12].copy_from_slice(&worker.to_le_bytes());
+        key[12..16].copy_from_slice(&(slot / burst).to_le_bytes());
+        let mut rng = ChaCha20Rng::from_seed(key);
+        let mut at = self.schedule.gap(&mut rng);
+        let mut request = [0; 16];
+        request[..4].copy_from_slice(&worker.to_le_bytes());
+        request[4..8].copy_from_slice(&slot.to_le_bytes());
+        let mut reply = Backing::from(Vec::with_capacity(request.len() + 1));
+        while at < self.schedule.end {
+            request[8..].copy_from_slice(&at.to_le_bytes());
+            self.offer(at).await;
+            let mut stream = connect(self.target, self.options).await?;
+            let (_, mut write) = stream.split();
+            send_all(&mut write, Lease::from(request.to_vec())).await?;
+            stream
+                .shutdown_write()
+                .map_err(|error| format!("shutdown: {error:?}"))?
+                .await
+                .map_err(|error| format!("shutdown: {error:?}"))?
+                .map_err(|error| format!("shutdown: {error}"))?;
+            reply.truncate(0);
+            loop {
+                let (count, back) = stream
+                    .recv(reply)
+                    .map_err(|error| format!("recv: {error:?}"))?
+                    .await
+                    .map_err(|error| format!("recv: {error:?}"))?;
+                reply = back;
+                if reply.initialized() > request.len() {
+                    return Err("extra bytes after the echo".into());
+                }
+                if count.map_err(|error| format!("recv: {error}"))? == 0 {
+                    break;
+                }
+            }
+            if reply.bytes() != request {
+                return Err("wrong echo on a new connection".into());
+            }
+            stream
+                .close()
+                .map_err(|error| format!("close: {error:?}"))?
+                .await
+                .map_err(|error| format!("close: {error:?}"))?;
+            self.reply(at, elapsed(self.schedule.start));
+            at = at.saturating_add(self.schedule.gap(&mut rng).max(1));
+        }
+        self.pacer.finish();
+        Ok(())
+    }
+
     /// Sends and receives at one time until the end of the schedule, and closes the stream. With
     /// [`Connection::per_stream`], each stream closes after that many requests, and the connection
-    /// connects again: the latency of the next request then counts the connect.
+    /// reconnects before the next scheduled send. Use `--connect-burst` to time the handshake.
     async fn run(self, mut stream: TcpStream, mut generator: ChaCha20Rng) -> Result<(), String> {
         let mut at = self.schedule.gap(&mut generator);
         loop {
@@ -363,16 +476,7 @@ impl Connection {
         let mut sent = 0_u64;
         let mut result = Ok(());
         while at < schedule.end && (self.per_stream == 0 || sent < self.per_stream) {
-            self.pacer.until(self.slot, at, schedule.start).await;
-            if at >= schedule.warm {
-                let lag = elapsed(schedule.start).saturating_sub(at);
-                let mut stats = self.stats.borrow_mut();
-                stats.lag.record(lag);
-                if schedule.slice != 0 {
-                    let late = at >= schedule.warm.midpoint(schedule.end);
-                    stats.lag_halves[usize::from(late)].record(lag);
-                }
-            }
+            self.offer(at).await;
             waiting.borrow_mut().push_back(at);
             match send_all(&mut write, lease).await {
                 Ok(back) => lease = back,
@@ -400,7 +504,6 @@ impl Connection {
 
     /// Receives each response until the end of the stream, and records its latency.
     async fn receive(&self, mut read: ReadHalf<'_>, waiting: &RefCell<VecDeque<u64>>) -> Result<(), String> {
-        let schedule = &self.schedule;
         let mut buffer = Backing::from(Vec::with_capacity(64 << 10));
         let mut partial = 0_usize;
         loop {
@@ -412,7 +515,7 @@ impl Connection {
             if count == 0 {
                 return (partial == 0).ok_or_else(|| "the stream closed in a reply".into());
             }
-            let now = elapsed(schedule.start);
+            let now = elapsed(self.schedule.start);
             if buffer.bytes().iter().any(|&byte| byte != PAYLOAD) {
                 return Err("the reply differs from the request".into());
             }
@@ -423,20 +526,7 @@ impl Connection {
                     .borrow_mut()
                     .pop_front()
                     .ok_or("a response came with no request")?;
-                let mut stats = self.stats.borrow_mut();
-                if (schedule.warm..schedule.end).contains(&at) {
-                    let latency = now.saturating_sub(at);
-                    stats.latency.record(latency);
-                    if let Some(slice) = (at - schedule.warm).checked_div(schedule.slice) {
-                        stats.samples.push((
-                            u32::try_from(slice).unwrap_or(u32::MAX),
-                            u32::try_from(latency).unwrap_or(u32::MAX),
-                        ));
-                    }
-                }
-                if (schedule.warm..schedule.end).contains(&now) {
-                    stats.completed = stats.completed.saturating_add(1);
-                }
+                self.reply(at, now);
             }
         }
     }

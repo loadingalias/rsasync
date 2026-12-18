@@ -10,7 +10,9 @@
 //! The same client measures each server, so a ratio of two servers comes from one method.
 //!
 //! ```sh
-//! probe server --workers 4 --port 7000 --completions 64
+//! probe server --workers 4 --port 7000 --completions 64 --accepts multi
+//! probe client --target 10.0.0.2:7000 --connections 1024 --rate 1000 --workers 8 \
+//!     --warmup 5 --window 30 --seed 1 --connect-burst 32
 //! probe server --workers 1 --port 7000 --completions 64 --movable 8 --bursts both
 //! probe client --target 10.0.0.2:7000 --connections 1000 --rate 200000 --workers 15 \
 //!     --warmup 10 --window 60 --seed 1 --slice 20
@@ -33,14 +35,14 @@
 mod build;
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod client;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod file;
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod histogram;
@@ -60,7 +62,7 @@ mod waits;
 
 /// The bytes of each request, and of its response.
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 const SIZE: usize = 1024;
@@ -76,16 +78,15 @@ fn main() -> Result<(), String> {
         Some((command, rest)) if command == "build" => build::run(rest).map_err(|error| error.to_string()),
         #[cfg(not(target_os = "macos"))]
         Some((command, rest)) if command == "server" => server::run(&server::Plan::parse(rest)?),
-        #[cfg(not(target_os = "macos"))]
         Some((command, rest)) if command == "client" => client::run(client::Plan::parse(rest)?),
         #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "file" => file::run(&file::Plan::parse(rest)?),
         #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "time" => time::run(rest),
         _ => Err(
-            "usage: probe build | probe server --workers N --port P --completions N [--movable N --bursts \
+            "usage: probe build | probe server --workers N --port P --completions N [--accepts single|multi] [--movable N --bursts \
                   none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND \
-                  --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] | \
+                  --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] [--per-stream N|--connect-burst N] | \
                   probe file --path FILE --op read|write --block BYTES --size BYTES \
                   --count N --seed N --drive turn|spin [--depth N] | probe time publish|read|check"
                 .to_owned(),
@@ -104,7 +105,7 @@ fn main() -> Result<(), String> {
 
 /// The value after `--name` in `arguments`, parsed.
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn value<T: core::str::FromStr>(arguments: &[String], name: &str) -> Result<T, String> {
