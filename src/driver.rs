@@ -156,7 +156,7 @@ pub(crate) use process::spawned_child;
 #[cfg(local_io)]
 pub(crate) use tcp::{accepted, bound as tcp_bound, connected};
 #[cfg(local_io)]
-pub(crate) use udp::{ReceivedFrom, bound as udp_bound};
+pub(crate) use udp::{ReceivedFrom, SelectedFrom, bound as udp_bound};
 #[cfg(local_io)]
 pub(crate) use {
     file::{directory_opened, file_opened},
@@ -196,7 +196,7 @@ pub(crate) use process::{MovableChild, MovableExit, spawned_movable};
 #[cfg(movable_io)]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
 #[cfg(movable_io)]
-pub(crate) use udp::{received_datagram, sent_batch, sent_datagram};
+pub(crate) use udp::{received_datagram, selected_datagram, sent_batch, sent_datagram};
 
 /// The owner of what an operation makes: the caller of the driver or a local type, whose resources
 /// the driver owns, or a movable type, which owns its descriptor, such as a file or a child.
@@ -222,6 +222,7 @@ pub struct Config {
     delivery: Delivery,
     files: Files,
     receives: Shot,
+    datagram_receives: Shot,
     /// The threads that can turn a ring of the driver.
     #[cfg(linux_kernel)]
     issuers: Issuers,
@@ -243,7 +244,7 @@ pub(crate) enum Issuers {
 impl Config {
     /// 64 submission entries, 256 operations, 256 resources, 64 children, 64 completions per turn,
     /// no required feature, the permissive selection of the backend, native delivery, plain
-    /// descriptors, and one submission for each receive.
+    /// descriptors, multishot stream receives on io_uring, and single UDP receives.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -257,6 +258,7 @@ impl Config {
             delivery: Delivery::Native,
             files: Files::Plain,
             receives: Shot::Multi,
+            datagram_receives: Shot::Single,
             #[cfg(linux_kernel)]
             issuers: Issuers::Owner,
         }
@@ -344,6 +346,19 @@ impl Config {
     #[must_use]
     pub const fn receives(self, receives: Shot) -> Self {
         Self { receives, ..self }
+    }
+
+    /// Selects how [`Driver::recv_selected_from`] receives UDP datagrams on io_uring.
+    /// [`Shot::Single`] is the default. [`Shot::Multi`] reserves 192 bytes of each slot
+    /// for the message header, address and metadata. Add these bytes to the largest payload.
+    /// Batches keep their linked submissions. Movable sockets use single receives.
+    /// [`Report::datagram_receives`] gives the mode in use.
+    #[must_use]
+    pub const fn datagram_receives(self, datagram_receives: Shot) -> Self {
+        Self {
+            datagram_receives,
+            ..self
+        }
     }
 
     /// The resources, such as descriptors, that the driver can own at one time: at most 2^28. On
@@ -744,6 +759,16 @@ impl Kind {
         )
     }
 
+    /// A datagram receive returns the source and control messages as well as the payload.
+    const fn reads_datagram(self) -> bool {
+        matches!(self, Self::RecvFrom | Self::RecvSelectedFrom | Self::RecvBatch)
+    }
+
+    /// A stream or datagram receive can take buffers from an armed receive.
+    const fn reads_socket(self) -> bool {
+        matches!(self, Self::Recv | Self::Selected) || self.reads_datagram()
+    }
+
     /// Whether the operation is a batch of linked entries, one completion for each, in order.
     pub(crate) const fn batch(self) -> bool {
         matches!(self, Self::SendBatch | Self::RecvBatch)
@@ -755,7 +780,13 @@ impl Kind {
     const fn before_table(self) -> bool {
         matches!(
             self,
-            Self::RecvBatch | Self::SendBatch | Self::Queued | Self::Selected | Self::SendAll | Self::Exit(_)
+            Self::RecvBatch
+                | Self::SendBatch
+                | Self::Queued
+                | Self::Selected
+                | Self::RecvSelectedFrom
+                | Self::SendAll
+                | Self::Exit(_)
         )
     }
 }
@@ -1674,6 +1705,9 @@ struct Selected {
     identifiers: u32,
     /// The capacity of each slot.
     len: u32,
+    /// A multishot UDP header can contain padding that the kernel leaves untouched.
+    #[cfg(linux_kernel)]
+    datagrams: Shot,
     /// The buffers that the kernel ring holds.
     provided: u32,
     /// The most buffers that the kernel ring holds: `RING_TURNS` turns of completions, and at
@@ -1693,15 +1727,10 @@ enum Starved {
     Multishot(Resource),
 }
 
-/// The selected receive `starved` found no free buffer: it waits in `list` for a returned slot. A
-/// full list first drops each entry that `live` finds ended, so it keeps a place for each stream.
-fn starve(list: &mut VecDeque<Starved>, starved: Starved, live: impl FnMut(&Starved) -> bool) {
-    if list.len() == list.capacity() {
-        list.retain(live);
-    }
-    if list.len() < list.capacity() {
-        list.push_back(starved);
-    }
+/// One wait per running operation or resource record. Cancellation removes its wait.
+fn starve(list: &mut VecDeque<Starved>, wait: Starved) {
+    assert!(list.len() < list.capacity());
+    list.push_back(wait);
 }
 
 /// The turns of completions of free buffers that the kernel ring of a driver starts with.
@@ -1714,7 +1743,7 @@ impl Selected {
     /// Takes each slot of `pool`, up to 32768, and gives each to a new provided ring of `ring`. The
     /// shelf holds the buffer of each identifier, and the other slots stay in the pool, for the
     /// refills.
-    fn new(queue: &mut Queue, mut pool: LocalPool, per_turn: u32) -> io::Result<(Self, tcp::Shelf)> {
+    fn new(queue: &mut Queue, mut pool: LocalPool, per_turn: u32, datagrams: Shot) -> io::Result<(Self, tcp::Shelf)> {
         let mut buffers = Vec::new();
         while buffers.len() < 1 << 15 {
             let Ok(backing) = pool.acquire() else { break };
@@ -1728,6 +1757,12 @@ impl Selected {
             .and_then(|buffer| u32::try_from(buffer.capacity()).ok())
             .ok_or(io::ErrorKind::InvalidInput)?;
         // The memory comes before the buffer ring, so a refusal of the allocator provides nothing.
+        #[cfg(linux_kernel)]
+        if datagrams == Shot::Multi && len as usize <= udp::multishot::PREFIX {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(not(linux_kernel))]
+        let _unused = datagrams;
         let mut shelf = tcp::Shelf::new(buffers).map_err(out_of_memory)?;
         let depth = per_turn.saturating_mul(RING_TURNS).max(RING_MIN).min(u32::from(count));
         let mut selected = Self {
@@ -1735,6 +1770,8 @@ impl Selected {
             pool,
             identifiers: u32::from(count),
             len,
+            #[cfg(linux_kernel)]
+            datagrams,
             provided: depth,
             depth,
         };
@@ -1742,6 +1779,10 @@ impl Selected {
             if u32::from(bid) < depth
                 && let Some(buffer) = shelf.buffer(bid)
             {
+                #[cfg(linux_kernel)]
+                if datagrams == Shot::Multi {
+                    udp::multishot::prepare(buffer);
+                }
                 selected.ring.add(bid, buffer.as_mut_ptr(), len);
             }
         }
@@ -1774,6 +1815,10 @@ impl Selected {
             let Ok(mut buffer) = self.pool.acquire() else {
                 break;
             };
+            #[cfg(linux_kernel)]
+            if self.datagrams == Shot::Multi {
+                udp::multishot::prepare(&mut buffer);
+            }
             let address = buffer.as_mut_ptr();
             let Some(bid) = shelf.provide(buffer) else {
                 break;
@@ -2306,9 +2351,9 @@ impl Driver {
         }
         resources.pipes_poll = matches!(queue, Queue::Ring(_)) && !probed.contains(Feature::PipeNowait);
         // Only a ring has a multishot receive.
-        let receives = match &queue {
-            Queue::Ring(_) => config.receives,
-            Queue::Poller(_) => Shot::Single,
+        let (receives, datagram_receives) = match &queue {
+            Queue::Ring(_) => (config.receives, config.datagram_receives),
+            Queue::Poller(_) => (Shot::Single, Shot::Single),
         };
         let shared = try_arc(Shared {
             driver,
@@ -2339,7 +2384,7 @@ impl Driver {
             starved: VecDeque::new(),
             report: Report::new(selection, config.required, probed, false)
                 .with_files(files)
-                .with_receives(receives),
+                .with_receives(receives, datagram_receives),
             completions_per_turn: config.completions_per_turn,
             waking: false,
             watched,
@@ -2477,7 +2522,7 @@ impl Driver {
     /// # Errors
     ///
     /// `AlreadyExists` when the driver has its buffers, `InvalidInput` for a pool with no free slot
-    /// or a slot above `u32::MAX` bytes, `OutOfMemory` when the allocator refuses, and an error of
+    /// or a slot above `u32::MAX` bytes or too small for multishot UDP, `OutOfMemory` when the allocator refuses, and an error of
     /// the registration.
     pub fn provide(&mut self, pool: LocalPool) -> io::Result<()> {
         if self.selected.is_some() {
@@ -2486,9 +2531,15 @@ impl Driver {
         // The memory comes before the buffer ring, so a refusal of the allocator provides nothing.
         let mut starved = VecDeque::new();
         starved
-            .try_reserve_exact(self.resources.slots.len())
+            // Movable operations have no resource slot. A local record can wait without an operation.
+            .try_reserve_exact(self.resources.slots.len().saturating_add(self.shared.entries.len()))
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        let (selected, shelf) = Selected::new(&mut self.queue, pool, self.completions_per_turn)?;
+        let (selected, shelf) = Selected::new(
+            &mut self.queue,
+            pool,
+            self.completions_per_turn,
+            self.report.datagram_receives(),
+        )?;
         self.resources.shelf = shelf;
         self.selected = Some(selected);
         self.starved = starved;
@@ -3275,12 +3326,12 @@ impl Driver {
                 Starved::Multishot(resource) => {
                     room -= 1;
                     // The home arms the multishot receive again for the receive that waits.
-                    if self
-                        .resources
-                        .get(resource)
-                        .is_some_and(|owned| owned.directions.needs_attend())
-                    {
-                        self.pending.push(resource);
+                    if let Some(owned) = self.resources.get(resource) {
+                        if owned.directions.needs_attend() {
+                            self.pending.push(resource);
+                        }
+                        #[cfg(local_io)]
+                        owned.directions.take_reader().wake();
                     }
                 }
             }
@@ -3310,10 +3361,9 @@ impl Driver {
         }
     }
 
-    /// Takes `id` out of the selected receives that wait for a free buffer, if it waits there: it
-    /// has no entry in the kernel, so a cancel ends it at once. Gives whether it waited.
-    fn unstarve(&mut self, id: OpId) -> bool {
-        let Some(place) = self.starved.iter().position(|&starved| starved == Starved::Receive(id)) else {
+    /// Removes a wait for a free buffer. A cancel can then end it without a kernel event.
+    fn unstarve(&mut self, wait: Starved) -> bool {
+        let Some(place) = self.starved.iter().position(|&starved| starved == wait) else {
             return false;
         };
         self.starved.remove(place);
@@ -3340,7 +3390,7 @@ impl Driver {
             self.children.kill(child);
             return;
         }
-        if self.unqueue(tag, id) || self.unstarve(id) {
+        if self.unqueue(tag, id) || self.unstarve(Starved::Receive(id)) {
             self.complete_now(id, -ECANCELED);
             return;
         }
@@ -3516,7 +3566,10 @@ impl Driver {
                 } else if owned.directions.starves(cqe.res, event.more) {
                     // The receive that waits waits on for a returned slot, and the home arms the
                     // multishot receive again then.
-                    starve(&mut self.starved, Starved::Multishot(resource), |_| true);
+                    starve(&mut self.starved, Starved::Multishot(resource));
+                    resources.in_flight -= 1;
+                    // A local reader must wake on a returned slot. Waking now would rearm an empty ring.
+                    continue;
                 }
                 #[cfg(local_io)]
                 owned.directions.take_reader().wake();
@@ -3616,14 +3669,11 @@ impl Driver {
                     // A selected receive that found no free buffer waits until a slot of the pool
                     // returns, with no result: the table does not see this completion. A cancel
                     // ends it, and a receive whose cancel came first ends with the cancel.
-                    Kind::Selected if cqe.res == -tcp::ENOBUFS && selected.is_some() => {
+                    Kind::Selected | Kind::RecvSelectedFrom if cqe.res == -tcp::ENOBUFS && selected.is_some() => {
                         let mut cancelled = false;
                         slot.update(id, |held| cancelled = held.as_ref().is_some_and(|held| held.cancelled));
                         if !cancelled {
-                            starve(&mut self.starved, Starved::Receive(id), |starved| match *starved {
-                                Starved::Receive(id) => table.runs(id),
-                                Starved::Multishot(_) => true,
-                            });
+                            starve(&mut self.starved, Starved::Receive(id));
                             continue;
                         }
                         event.result = -ECANCELED;

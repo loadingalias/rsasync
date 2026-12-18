@@ -7,6 +7,9 @@
 //! stream ([`ReadHalf`] and [`WriteHalf`]) and the rules for a dropped or forgotten receive, in their
 //! datagram form.
 
+#[cfg(linux_kernel)]
+pub(super) mod multishot;
+
 use alloc::vec::Vec;
 #[cfg(target_os = "windows")]
 use core::ffi::c_int;
@@ -584,6 +587,14 @@ impl Arrivals {
         (!self.datagrams.is_empty()).then(|| self.datagrams.remove(0))
     }
 
+    /// A later receive took this prefix and then dropped. The original batch still has its space.
+    pub(super) fn restore(&mut self, prefix: impl ExactSizeIterator<Item = (Backing, Received)>) {
+        let count = prefix.len();
+        assert!(count <= self.capacity() - self.len());
+        self.datagrams.extend(prefix);
+        self.datagrams.rotate_right(count);
+    }
+
     /// Adds a datagram, at most up to the capacity. Gives it back when there is no room.
     pub(super) fn add(&mut self, buffer: Backing, received: Received) -> Option<(Backing, Received)> {
         if self.datagrams.len() < self.capacity() {
@@ -785,24 +796,8 @@ impl Driver {
                 value: (),
             });
         }
-        let held = |()| Held {
-            payload: Payload::Receive {
-                message: Message::default(),
-                received: None,
-            },
-            ..Held::default()
-        };
-        let completion = self.begin(resource, Kind::RecvSelectedFrom, (), held)?;
-        Ok(Operation::new(completion, |result, held| {
-            let Payload::Receive { received: facts, .. } = held.payload else {
-                return None;
-            };
-            let buffer = held
-                .loan
-                .take()
-                .map_or_else(|| Backing::from(Vec::new()), WriteLoan::into_inner);
-            Some(received(result, facts).map(|received| (received, buffer)))
-        }))
+        let completion = self.begin(resource, Kind::RecvSelectedFrom, (), selected_held)?;
+        Ok(Operation::new(completion, selected_datagram))
     }
 
     /// Receives up to `arrivals.capacity()` datagrams in one kernel entry, each into a buffer that
@@ -902,11 +897,18 @@ pub(super) fn batch_held(datagrams: Datagrams, entries: u32) -> Held {
 /// The resources of a receive of one datagram into `buffer`.
 pub(super) fn receive_held(buffer: Backing) -> Held {
     Held {
+        loan: Some(WriteLoan::new(buffer)),
+        ..selected_held(())
+    }
+}
+
+/// The kernel selects a buffer when the datagram arrives.
+pub(super) fn selected_held((): ()) -> Held {
+    Held {
         payload: Payload::Receive {
             message: Message::default(),
             received: None,
         },
-        loan: Some(WriteLoan::new(buffer)),
         ..Held::default()
     }
 }
@@ -946,12 +948,26 @@ pub(crate) fn sent_batch(result: i32, held: &mut Held) -> Option<(io::Result<usi
 #[cfg(local_io)]
 pub(crate) type ReceivedFrom = (io::Result<Received>, Backing);
 
+/// The output of a selected receive. Only a successful receive gives the caller a buffer.
+pub(crate) type SelectedFrom = io::Result<(Received, Backing)>;
+
 /// The output of a receive of one datagram: its facts, and the buffer with its bytes.
 pub(crate) fn received_datagram(result: i32, held: &mut Held) -> Option<(io::Result<Received>, Backing)> {
     let Payload::Receive { received: facts, .. } = held.payload else {
         return None;
     };
     Some((received(result, facts), held.loan.take()?.into_inner()))
+}
+
+/// A failed selected receive can have no buffer. A successful one must have both facts and bytes.
+pub(crate) fn selected_datagram(result: i32, held: &mut Held) -> Option<SelectedFrom> {
+    let Payload::Receive { received: facts, .. } = held.payload else {
+        return None;
+    };
+    Some(received(result, facts).and_then(|facts| {
+        let buffer = held.loan.take().ok_or(io::ErrorKind::InvalidData)?.into_inner();
+        Ok((facts, buffer))
+    }))
 }
 
 /// Makes a UDP socket with `options`, and binds it to the address of `storage` at once. Gives the
@@ -977,10 +993,12 @@ fn received(result: i32, received: Option<Received>) -> io::Result<Received> {
 /// `truncated` when it did not fit, as the kernel does. Gives the facts of the copy and the bytes
 /// that it copied.
 pub(super) fn copy_kept(buffer: &Backing, received: Received, loan: &mut WriteLoan<Backing>) -> (Received, usize) {
-    let copied = loan.fill_from(buffer.bytes());
+    // A caller can give a buffer with an initialized prefix. Only the new bytes belong to the datagram.
+    let bytes = buffer.bytes().split_at(buffer.initialized() - received.len).1;
+    let copied = loan.fill_from(bytes);
     let facts = Received {
         len: copied,
-        truncated: received.truncated || copied < buffer.initialized(),
+        truncated: received.truncated || copied < received.len,
         ..received
     };
     (facts, copied)

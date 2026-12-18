@@ -283,7 +283,7 @@ pub enum Shot {
     /// a dropped receive loses no byte. A direction that keeps [`KEPT_BUFFERS`](super::KEPT_BUFFERS)
     /// buffers ends its multishot receive, and the next receive that finds none arms it again. A
     /// pipe, a receive into the caller's buffer that finds no armed receive, and each other backend
-    /// use one submission for each receive. It is the default: on the thread-per-core TCP cell it
+    /// use one submission for each receive. This is the stream default. On the thread-per-core TCP cell it
     /// uses less CPU for each request than [`Shot::Single`].
     #[default]
     Multi,
@@ -302,6 +302,7 @@ pub struct Report {
     rearms_wake: bool,
     files: Files,
     receives: Shot,
+    datagram_receives: Shot,
 }
 
 impl Report {
@@ -315,6 +316,7 @@ impl Report {
             rearms_wake,
             files: Files::Plain,
             receives: Shot::Single,
+            datagram_receives: Shot::Single,
         }
     }
 
@@ -326,8 +328,18 @@ impl Report {
 
     /// The same report, with the receives `receives` in use.
     #[cfg(linux_kernel)]
-    pub(super) const fn with_receives(self, receives: Shot) -> Self {
-        Self { receives, ..self }
+    pub(super) const fn with_receives(self, receives: Shot, datagram_receives: Shot) -> Self {
+        Self {
+            receives,
+            datagram_receives,
+            ..self
+        }
+    }
+
+    /// The selected UDP receive mode for driver and local sockets. Movable sockets use single receives.
+    #[must_use]
+    pub const fn datagram_receives(&self) -> Shot {
+        self.datagram_receives
     }
 
     /// How the receives of a stream into kernel-selected buffers run: [`Shot::Multi`] when the
@@ -475,6 +487,7 @@ impl fmt::Debug for Report {
             .field("rearms_wake", &self.rearms_wake)
             .field("files", &self.files)
             .field("receives", &self.receives)
+            .field("datagram_receives", &self.datagram_receives)
             .finish()
     }
 }

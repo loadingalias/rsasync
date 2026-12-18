@@ -955,8 +955,8 @@ impl Shelf {
             return false;
         };
         // SAFETY: a buffer of the pool has no initialized bytes when the ring gets it, and the
-        // kernel wrote the `count` bytes that its result counts at its start, at most the slot
-        // capacity that the ring names. The kernel does not write it again: the identifier is not
+        // kernel filled the reported extent within the slot. For UDP, multishot::prepare
+        // initialized the gaps in the header. The kernel cannot write again while the identifier is not
         // in the ring until a take frees it.
         unsafe { buffer.set_initialized(count) };
         if list.first == NO_PLACE {
@@ -1739,10 +1739,12 @@ impl Directions {
                         ..
                     },
                 ) if result >= 0 => {
-                    self.kept = Some(Kept::Datagram {
-                        buffer: loan.into_inner(),
-                        received,
-                    });
+                    let buffer = loan.into_inner();
+                    if let Some(Kept::Arrivals(later)) = &mut self.kept {
+                        later.restore(core::iter::once((buffer, received)));
+                    } else {
+                        self.kept = Some(Kept::Datagram { buffer, received });
+                    }
                 }
                 _ if result < 0 && result != -ECANCELED && result != -ENOBUFS => {
                     self.kept = Some(Kept::Error(result));
@@ -1754,7 +1756,12 @@ impl Directions {
                     batch: Batch::Receive(arrivals),
                     ..
                 } if !arrivals.is_empty() => {
-                    self.kept = Some(Kept::Arrivals(arrivals));
+                    let mut arrivals = arrivals;
+                    if let Some(Kept::Arrivals(later)) = &mut self.kept {
+                        later.restore(arrivals.drain());
+                    } else {
+                        self.kept = Some(Kept::Arrivals(arrivals));
+                    }
                 }
                 _ if result < 0 && result != -ECANCELED && result != -ENOBUFS && result != -EAGAIN => {
                     self.kept = Some(Kept::Error(result));
@@ -1792,6 +1799,9 @@ impl Directions {
         copied: &mut u64,
         shelf: &mut Shelf,
     ) -> Option<i32> {
+        if kind.reads_datagram() {
+            return self.resume_datagrams(held, kind, copied, shelf);
+        }
         match (kind, self.kept.take()) {
             // The kept result of an abandoned receive comes first, then the shelved buffers of the
             // multishot receive, in order, then its end.
@@ -1829,54 +1839,6 @@ impl Directions {
             }
             (Kind::Selected, Some(Kept::Bytes { buffer, start })) => Some(select(held, buffer, start, copied)),
             (Kind::Recv | Kind::Selected, Some(Kept::Error(error))) => Some(error),
-            (Kind::RecvFrom, Some(Kept::Datagram { buffer, received })) => {
-                let (result, count) = deliver_copy(held, &buffer, received);
-                *copied = copied.saturating_add(count as u64);
-                Some(result)
-            }
-            (Kind::RecvFrom, Some(Kept::Arrivals(mut arrivals))) => {
-                let first = arrivals.take_first();
-                self.kept = udp::keep_arrivals(arrivals).map(Kept::Arrivals);
-                first.map(|(buffer, received)| {
-                    let (result, count) = deliver_copy(held, &buffer, received);
-                    *copied = copied.saturating_add(count as u64);
-                    result
-                })
-            }
-            (Kind::RecvSelectedFrom, Some(Kept::Datagram { buffer, received })) => {
-                Some(deliver(held, buffer, received))
-            }
-            (Kind::RecvSelectedFrom, Some(Kept::Arrivals(mut arrivals))) => {
-                let first = arrivals.take_first();
-                self.kept = udp::keep_arrivals(arrivals).map(Kept::Arrivals);
-                first.map(|(buffer, received)| deliver(held, buffer, received))
-            }
-            (Kind::RecvBatch, Some(Kept::Datagram { buffer, received })) => {
-                let mut taken = Some((buffer, received));
-                if let Some(Batch::Receive(arrivals)) = held.payload.batch()
-                    && let Some((buffer, received)) = taken.take()
-                {
-                    taken = arrivals.add(buffer, received);
-                }
-                self.kept = taken.map(|(buffer, received)| Kept::Datagram { buffer, received });
-                Some(1)
-            }
-            (Kind::RecvBatch, Some(Kept::Arrivals(mut kept))) => {
-                let mut count = 0;
-                if let Some(Batch::Receive(arrivals)) = held.payload.batch() {
-                    while arrivals.len() < arrivals.capacity() {
-                        let Some((buffer, received)) = kept.take_first() else {
-                            break;
-                        };
-                        if arrivals.add(buffer, received).is_none() {
-                            count += 1;
-                        }
-                    }
-                }
-                self.kept = udp::keep_arrivals(kept).map(Kept::Arrivals);
-                Some(count)
-            }
-            (Kind::RecvFrom | Kind::RecvSelectedFrom | Kind::RecvBatch, Some(Kept::Error(error))) => Some(error),
             (Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Shutdown, kept) => {
                 self.kept = kept;
                 match self.sent {
@@ -1900,21 +1862,77 @@ impl Directions {
         }
     }
 
+    /// Take abandoned datagrams before later completions. Keep the terminal error behind both.
+    fn resume_datagrams(&mut self, held: &mut Held, kind: Kind, copied: &mut u64, shelf: &mut Shelf) -> Option<i32> {
+        #[cfg(not(linux_kernel))]
+        let _unused = shelf;
+        let limit = match held.payload.batch() {
+            Some(Batch::Receive(batch)) => batch.capacity(),
+            _ => 1,
+        };
+        if limit == 0 {
+            return Some(0);
+        }
+        let mut count = 0;
+        for _ in 0..limit {
+            let (buffer, received) = match self.kept.take() {
+                Some(Kept::Datagram { buffer, received }) => (buffer, received),
+                Some(Kept::Arrivals(mut arrivals)) => {
+                    let first = arrivals.take_first()?;
+                    self.kept = udp::keep_arrivals(arrivals).map(Kept::Arrivals);
+                    first
+                }
+                Some(Kept::Error(error)) => return Some(error),
+                #[cfg(linux_kernel)]
+                None if !self.shelved.is_empty() => {
+                    let (buffer, _) = shelf.take(&mut self.shelved)?;
+                    let Some(datagram) = udp::multishot::take(buffer) else {
+                        if count == 0 {
+                            return Some(-EINVAL);
+                        }
+                        self.kept = Some(Kept::Error(-EINVAL));
+                        return Some(count);
+                    };
+                    datagram
+                }
+                other => {
+                    self.kept = other;
+                    return if count == 0 { self.ended.take() } else { Some(count) };
+                }
+            };
+            if kind == Kind::RecvFrom {
+                let (result, len) = deliver_copy(held, &buffer, received);
+                *copied = copied.saturating_add(len as u64);
+                return Some(result);
+            }
+            // Only a dropped caller receive can have an initialized prefix before the payload.
+            let prefix = buffer.initialized() - received.len;
+            let (buffer, moved) = from_start(buffer, prefix);
+            *copied = copied.saturating_add(moved as u64);
+            let Some(Batch::Receive(batch)) = held.payload.batch() else {
+                return Some(deliver(held, buffer, received));
+            };
+            assert!(batch.add(buffer, received).is_none());
+            count += 1;
+        }
+        Some(count)
+    }
+
     /// Whether an operation of `kind` has its result here, with no submission.
     fn has_result(&self, kind: Kind) -> bool {
         match kind {
             Kind::Recv | Kind::Selected => {
-                matches!(self.kept, Some(Kept::Bytes { .. } | Kept::Error(_)))
-                    || !self.shelved.is_empty()
-                    || self.ended.is_some()
-                    || self.armed != Armed::No
+                self.receives_here() || matches!(self.kept, Some(Kept::Bytes { .. } | Kept::Error(_)))
             }
             Kind::Accept => matches!(self.kept, Some(Kept::Connection { .. })),
             Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Shutdown => self.sent != Sent::Ok,
-            Kind::RecvFrom | Kind::RecvSelectedFrom | Kind::RecvBatch => matches!(
-                self.kept,
-                Some(Kept::Datagram { .. } | Kept::Arrivals(_) | Kept::Error(_))
-            ),
+            Kind::RecvFrom | Kind::RecvSelectedFrom | Kind::RecvBatch => {
+                self.receives_here()
+                    || matches!(
+                        self.kept,
+                        Some(Kept::Datagram { .. } | Kept::Arrivals(_) | Kept::Error(_))
+                    )
+            }
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind | Kind::SendTo | Kind::SendBatch | Kind::Queued => {
                 false
             }
@@ -2975,6 +2993,18 @@ impl Driver {
                 value,
             });
         }
+        // Both socket types implement AsMut<ReadHalf>. Never interpret a stream buffer as a UDP header.
+        if kind.reads_socket()
+            && self
+                .resources
+                .get(resource)
+                .is_some_and(|owned| kind.reads_datagram() != (owned.medium == Medium::Udp))
+        {
+            return Err(Refused {
+                reason: Reason::Unsupported,
+                value,
+            });
+        }
         // macOS has no segmentation offload, so a send with a segment size ends at its start.
         let (value, held) = if entries == 1 && !kind.batch() && !(cfg!(target_vendor = "apple") && kind == Kind::SendTo)
         {
@@ -3074,7 +3104,7 @@ impl Driver {
     ) -> Result<Completion, (P, H)> {
         #[cfg(local_io)]
         let consumer = self.consumer();
-        let multi = self.report.receives() == Shot::Multi;
+        let multi = self.multishot(kind);
         let Self {
             resources,
             table,
@@ -3109,8 +3139,7 @@ impl Driver {
         let clear = directions.kept.is_none()
             && directions.sent == Sent::Ok
             && !(kind.writes() && directions.record_holds())
-            && !(matches!(kind, Kind::Recv | Kind::Selected)
-                && (directions.receives_here() || multi && kind == Kind::Selected));
+            && !(kind.reads_socket() && (directions.receives_here() || multi));
         // The state of the operations of the resource can hold this one from now on.
         directions.operated = true;
         let Some(direction) = directions
@@ -3391,7 +3420,7 @@ impl Driver {
         if directions.armed == Armed::No {
             let (fd, place) = (owned.number(), owned.place(resource));
             // With a full queue, the next poll arms it, after the turn submits.
-            if !fd.is_some_and(|fd| self.arm(resource, fd, place)) {
+            if !fd.is_some_and(|fd| self.arm(resource, fd, place, Kind::Selected)) {
                 waker.wake_by_ref();
             }
         }
@@ -3416,6 +3445,7 @@ impl Driver {
         if full {
             drop(self.cancel_armed(resource));
         }
+        self.unstarve(super::Starved::Multishot(resource));
         waiter
     }
 
@@ -3528,7 +3558,7 @@ impl Driver {
             return true;
         };
         let directions = &mut owned.directions;
-        let receive = matches!(kind, Kind::Recv | Kind::Selected);
+        let receive = kind.reads_socket();
         let here = receive && (!directions.shelved.is_empty() || directions.ended.is_some());
         // The kept state is last in the directions and is large, so the start reads only its
         // discriminant, and takes it only for an accept that gets its connection.
@@ -3583,12 +3613,12 @@ impl Driver {
         {
             owned.directions.awaiting = true;
             // After a failed cancel, the receive copies the next buffer.
-            if kind == Kind::Recv {
+            if !matches!(kind, Kind::Selected | Kind::RecvSelectedFrom) {
                 drop(self.cancel_armed(resource));
             }
             return true;
         }
-        if kind == Kind::Selected && !pipe && self.report.receives() == Shot::Multi && self.arm(resource, fd, place) {
+        if !pipe && self.multishot(kind) && self.arm(resource, fd, place, kind) {
             if let Some(owned) = self.resources.get(resource) {
                 owned.directions.awaiting = true;
             }
@@ -3639,21 +3669,39 @@ impl Driver {
         true
     }
 
+    /// Only a selected receive can arm a multishot operation.
+    fn multishot(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Selected => self.report.receives() == Shot::Multi,
+            Kind::RecvSelectedFrom => self.report.datagram_receives() == Shot::Multi,
+            _ => false,
+        }
+    }
+
     /// Arms the multishot receive of the read direction of the stream `resource`. No operation
     /// holds it: each completion names the resource slot, and the direction keeps each buffer,
     /// until the terminal completion. Gives `false`, and changes nothing, when the driver has no
     /// provided buffers or the queue has no room.
-    fn arm(&mut self, resource: Resource, fd: i32, place: Option<u32>) -> bool {
+    fn arm(&mut self, resource: Resource, fd: i32, place: Option<u32>, kind: Kind) -> bool {
+        // An unrelated wake can poll the same receive before a slot returns.
+        if self.starved.contains(&super::Starved::Multishot(resource)) {
+            return true;
+        }
         let Some(group) = self.selected.as_ref().map(|selected| selected.ring.group()) else {
             return false;
         };
         if !self.room(1) {
             return false;
         }
-        let sqe = Sqe::recv_multishot(fd, group).with_user_data(resource.record(super::Half::Read));
+        let sqe = match kind {
+            #[cfg(linux_kernel)]
+            Kind::RecvSelectedFrom => udp::multishot::submission(fd, group),
+            _ => Sqe::recv_multishot(fd, group),
+        }
+        .with_user_data(resource.record(super::Half::Read));
         let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));
-        // SAFETY: the entry names no memory, and the descriptor of `resource`, which stays open
-        // until its close, after the terminal completion of the receive. The queue has room.
+        // SAFETY: only UDP names memory, a static input header. The descriptor stays open
+        // until the terminal completion of the receive. The queue has room.
         #[expect(unsafe_code, reason = "the kernel uses the descriptor of the resource")]
         let pushed = unsafe { self.queue.push(&sqe, None) }.is_ok();
         assert!(pushed, "the queue has room for the entry");
@@ -3729,13 +3777,15 @@ impl Driver {
     /// Ends `id` when it is the receive that waits for the multishot receive of its direction,
     /// with no submission: gives whether it waited.
     pub(super) fn unawait(&mut self, tag: Tag, id: OpId) -> bool {
-        let Some(owned) = tag.resource.and_then(|resource| self.resources.get(resource)) else {
+        let Some(resource) = tag.resource else { return false };
+        let Some(owned) = self.resources.get(resource) else {
             return false;
         };
         let directions = &mut owned.directions;
         let waits = directions.awaiting && directions.read.current == Some(id);
         if waits {
             directions.awaiting = false;
+            self.unstarve(super::Starved::Multishot(resource));
         }
         waits
     }
@@ -4036,6 +4086,7 @@ impl Driver {
 
     /// Marks `resource` closing, cancels each of its operations, and closes it after each one ends.
     fn start_close(&mut self, resource: Resource, closing: Closing) {
+        self.unstarve(super::Starved::Multishot(resource));
         if let Some(owned) = self.resources.get(resource) {
             owned.directions.closing = Some(closing);
             owned.directions.operated = true;

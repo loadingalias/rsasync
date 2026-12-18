@@ -2913,6 +2913,10 @@ pub(in crate::driver) fn a_half_close_of_a_udp_socket_refuses_and_changes_nothin
     let mut driver = suite::driver(Config::new(), backend);
     let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let mut receiver = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let wrong = driver
+        .recv(&mut receiver, Backing::from(Vec::with_capacity(32)))
+        .unwrap_err();
+    assert_eq!(wrong.reason(), Reason::Unsupported);
     let refused = driver.shutdown_write(&mut sender).unwrap_err();
     assert_eq!(refused.reason(), Reason::Unsupported);
     let send = driver
@@ -2966,9 +2970,9 @@ pub(in crate::driver) fn a_dropped_receive_leaves_its_datagram_metadata_and_trun
     };
     let send = driver.send_to(&mut sender, datagram).unwrap();
     drive(&mut driver, send).unwrap().0.unwrap();
-    let receive = driver
-        .recv_from(&mut receiver, Backing::from(Vec::with_capacity(100)))
-        .unwrap();
+    let mut buffer = Vec::with_capacity(103);
+    buffer.extend_from_slice(b"old");
+    let receive = driver.recv_from(&mut receiver, Backing::from(buffer)).unwrap();
     let id = hold(&mut driver, &receive);
     assert_eq!(posted(&mut driver, id).unwrap(), 100);
     drop(receive);
@@ -3226,6 +3230,179 @@ fn wait_datagrams(driver: &mut Driver, socket: &mut UdpSocket, count: core::ffi:
     }
 }
 
+/// A second drop must not replace the rest of an abandoned batch with its first datagram.
+#[test]
+fn dropped_udp_receives_restore_the_batch_prefix_in_order() {
+    let mut driver = driver(Config::new());
+    let pool = LocalPool::new(
+        &pool_budget(),
+        NonZeroU32::new(3).unwrap(),
+        Layout::from_size_align(64, 64).unwrap(),
+    )
+    .unwrap();
+    driver.provide(pool).unwrap();
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    for byte in 1..=3 {
+        peer.send_to(&[byte], socket.local_addr()).unwrap();
+    }
+    #[cfg(target_vendor = "apple")]
+    wait_datagrams(&mut driver, &mut socket, 3);
+    let first = driver.recv_batch(&mut socket, Arrivals::with_capacity(3)).unwrap();
+    turn_until(&mut driver, "the first batch", |driver| {
+        !driver.table.runs(first.id().op)
+    });
+    drop(first);
+    driver.turn().unwrap();
+    drop(driver.recv_selected_from(&mut socket).unwrap());
+    driver.turn().unwrap();
+    drop(driver.recv_batch(&mut socket, Arrivals::with_capacity(2)).unwrap());
+    driver.turn().unwrap();
+    let next = driver.recv_batch(&mut socket, Arrivals::with_capacity(3)).unwrap();
+    let (count, arrivals) = drive(&mut driver, next).unwrap();
+    assert_eq!(count.unwrap(), 3);
+    for (byte, (buffer, facts)) in (1..=3).zip(arrivals.datagrams()) {
+        assert_eq!(
+            (buffer.bytes(), facts.source),
+            (&[byte][..], peer.local_addr().unwrap())
+        );
+    }
+}
+
+/// A QUIC task keeps a receive pending while it sends. The only slot must reach the
+/// application at its original address, even after exhaustion and a return on another thread.
+#[cfg(movable_io)]
+#[test]
+fn selected_udp_polls_return_the_worker_slot_and_the_datagram_facts() {
+    use core::future::poll_fn;
+
+    use crate::runtime::{ReceiveBuffers, Runtime};
+    use crate::task::{Outcome, with_driver};
+
+    let slot = Layout::from_size_align(65536 + 192, 64).unwrap();
+    let runtime = Runtime::builder()
+        .movable_workers(1)
+        .receive_buffers(Some(ReceiveBuffers::new(NonZeroU32::MIN, slot)))
+        .driver(Config::new().datagram_receives(super::Shot::Multi))
+        .build()
+        .unwrap();
+    let options = UdpOptions {
+        metadata: true,
+        gro: cfg!(linux_kernel),
+        ..UdpOptions::default()
+    };
+    let address = "127.0.0.1:0".parse().unwrap();
+    // Both task types run the same exchange. Only the local multishot form has an in-slot header.
+    macro_rules! exchange {
+        ($mode:ident, $prefix:expr) => {{
+            let mut socket = crate::$mode::UdpSocket::bind(address, options).unwrap().await.unwrap().unwrap();
+            let own = socket.local_addr();
+            let slot = with_driver((), |driver, ()| {
+                driver.resources.shelf.buffer(0).unwrap().as_ptr().addr()
+            }).unwrap();
+            let first = poll_fn(|cx| Poll::Ready(socket.poll_recv_selected_from(cx))).await;
+            assert!(first.is_pending());
+            let mut held = None;
+            for tag in [7, 9] {
+                let bytes = alloc::vec![tag; if cfg!(linux_kernel) { 48_000 } else { 1200 }];
+                let datagram = Datagram {
+                    segment_size: cfg!(linux_kernel).then_some(1200),
+                    ecn: Some(Ecn::Ect0),
+                    ..Datagram::new(Lease::from(bytes.clone()), own)
+                };
+                socket.send_to(datagram).unwrap().await.unwrap().0.unwrap();
+                if let Some(last) = held.take() {
+                    let pending = poll_fn(|cx| Poll::Ready(socket.poll_recv_selected_from(cx))).await;
+                    assert!(pending.is_pending(), "the only slot still has an owner");
+                    thread::spawn(move || drop(last)).join().unwrap();
+                }
+                let (facts, buffer) = poll_fn(|cx| socket.poll_recv_selected_from(cx)).await.unwrap().unwrap();
+                assert_eq!(buffer.as_ptr().addr(), slot + $prefix, "the worker slot must reach the caller");
+                assert_eq!(facts.source, own);
+                assert_eq!(facts.metadata.destination, Some(own.into()));
+                assert_eq!(facts.metadata.ecn, Some(Ecn::Ect0));
+                assert_eq!(facts.metadata.segment_size, cfg!(linux_kernel).then_some(1200));
+                assert_eq!((facts.len, facts.truncated), (bytes.len(), false));
+                assert_eq!(buffer.bytes(), bytes);
+                held = Some(buffer);
+            }
+            drop(held);
+            let pending = poll_fn(|cx| Poll::Ready(socket.poll_recv_selected_from(cx))).await;
+            assert!(pending.is_pending());
+            let mut spare = Some(Backing::from(Vec::with_capacity(16)));
+            let pending = poll_fn(|cx| Poll::Ready(socket.poll_recv_from(cx, &mut spare))).await;
+            assert!(pending.is_pending() && spare.is_none(), "a different receive must take the caller's buffer");
+            socket.close().unwrap().await.unwrap();
+        }};
+    }
+    runtime
+        .block_on(async { exchange!(local, if cfg!(linux_kernel) { 192 } else { 0 }) })
+        .unwrap();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move { exchange!(movable, 0) })
+        .unwrap();
+    assert!(matches!(task.join_blocking(), Outcome::Completed(())));
+}
+
+/// The first receive drops after completion. Later receives must drain the same multishot
+/// submission in order, including a zero-length datagram and a truncated datagram.
+#[cfg(linux_kernel)]
+#[test]
+fn multishot_udp_preserves_each_source_and_extent_after_drop() {
+    let mut driver = driver(
+        Config::new()
+            .backend(super::Backend::IoUring)
+            .datagram_receives(Shot::Multi),
+    );
+    assert_eq!(driver.report().datagram_receives(), Shot::Multi);
+    let slot = Layout::from_size_align(192 + 64, 64).unwrap();
+    driver
+        .provide(LocalPool::new(&pool_budget(), NonZeroU32::new(4).unwrap(), slot).unwrap())
+        .unwrap();
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        let mut socket = udp(&mut driver, address, UdpOptions::default());
+        let peer = std::net::UdpSocket::bind(address).unwrap();
+        let other = std::net::UdpSocket::bind(address).unwrap();
+        let local = socket.local_addr();
+        let pending = driver.recv_selected_from(&mut socket).unwrap();
+        driver.turn().unwrap();
+        peer.send_to(b"first", local).unwrap();
+        other.send_to(b"", local).unwrap();
+        peer.send_to(&[9; 65], local).unwrap();
+        drive_until_completed(&mut driver);
+        drop(pending);
+        driver.turn().unwrap();
+        let selected = driver.recv_selected_from(&mut socket).unwrap();
+        let (facts, buffer) = drive(&mut driver, selected)
+            .unwrap()
+            .expect("read the source from the name length");
+        assert_eq!(
+            (facts.source, buffer.bytes()),
+            (peer.local_addr().unwrap(), &b"first"[..])
+        );
+        drop(buffer);
+        let batch = driver.recv_batch(&mut socket, Arrivals::with_capacity(1)).unwrap();
+        let (count, arrivals) = drive(&mut driver, batch).unwrap();
+        assert_eq!(count.unwrap(), 1);
+        let (empty, facts) = &arrivals.datagrams()[0];
+        assert_eq!(
+            (facts.source, facts.len, facts.truncated),
+            (other.local_addr().unwrap(), 0, false)
+        );
+        assert!(empty.bytes().is_empty());
+        let (facts, bytes) = receive(&mut driver, &mut socket, 128);
+        assert_eq!(
+            (facts.source, facts.len, facts.truncated),
+            (peer.local_addr().unwrap(), 64, true)
+        );
+        assert_eq!(bytes, [9; 64]);
+        let close = driver.close_udp(socket).unwrap();
+        drive(&mut driver, close).unwrap();
+    }
+}
+
 /// A truncated datagram fills the only slot. After drop, the next datagram uses the same slot
 /// and has its own length and truncation flag.
 pub(in crate::driver) fn a_selected_datagram_arrives_in_the_slot_of_the_pool_which_returns_at_its_drop(
@@ -3239,20 +3416,26 @@ pub(in crate::driver) fn a_selected_datagram_arrives_in_the_slot_of_the_pool_whi
     let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let mut receiver = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let to = receiver.local_addr();
+    let mut held = None;
     for (bytes, len, truncated) in [(&[7; 65][..], 64, true), (b"second", 6, false)] {
-        let receive = driver.recv_selected_from(&mut receiver).unwrap();
+        let mut receive = driver.recv_selected_from(&mut receiver).unwrap();
         // The turn submits the receive, which finds no datagram and waits for it.
         driver.turn().unwrap();
         let send = driver
             .send_to(&mut sender, Datagram::new(Lease::from(bytes.to_vec()), to))
             .unwrap();
         drive(&mut driver, send).unwrap().0.unwrap();
+        if let Some(previous) = held.take() {
+            waits_for_a_buffer(&mut driver, &mut receive);
+            drop(previous);
+        }
         let (received, buffer) = drive(&mut driver, receive).unwrap().unwrap();
         assert_eq!(
             (received.len, received.truncated, received.source),
             (len, truncated, sender.local_addr())
         );
         assert_eq!((buffer.bytes(), buffer.as_ptr()), (&bytes[..len], slot));
+        held = Some(buffer);
     }
 }
 

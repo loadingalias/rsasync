@@ -1309,7 +1309,7 @@ fn recv_selected<'a>(
     read: &'a mut Direction,
 ) -> Result<Operation<'a, io::Result<Backing>>, Refused<()>> {
     // A receive that the direction kept needs no driver.
-    if !read.resume_kept() {
+    if !read.resume_kept(driver::Kind::Selected) {
         submit_any((), |driver, ()| read.recv_selected(driver, socket))?;
     }
     Ok(Operation::borrowed(read, driver::received_selected))

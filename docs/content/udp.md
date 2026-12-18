@@ -126,12 +126,35 @@ On Windows Server 2025 x64 and Windows 11 ARM64, a queued oversized datagram gav
 
 Neither system produced an immediate warning on the overlapped receive. That path has no native qualification.
 
+### Select a buffer on arrival
+
+Use `recv_selected_from` when the application can process bytes in the worker pool.
+The result gives `(Received, Backing)`. Read or change the payload in place.
+Check `truncated` before parsing. Release the buffer and its views when you finish.
+With no pool, the call returns `Reason::Buffers`. With an exhausted pool, a single selected receive waits for a slot.
+A batch can end early. Use only the datagrams in its report.
+
+The [runtime](runtime.md) provides 128 slots of 4,096 bytes per worker by default.
+Use `Builder::receive_buffers` to change the pool. Allow 65,536 payload bytes per slot for a full GRO receive.
+The pool serves all selected reads on that worker. Include every worker in your memory budget.
+
+On Linux io_uring, `Config::datagram_receives(Shot::Multi)` enables multishot receives for driver and local sockets.
+Read `Report::datagram_receives()` to check the mode. Single receives remain the default.
+Multishot uses 192 bytes of each slot for the header, peer address and metadata.
+Use at least 65,728 bytes per slot for 65,536 payload bytes. A slot of 192 bytes or less fails pool setup.
+The driver keeps one receive armed and serves completed datagrams in order.
+A batch takes queued datagrams first. A new batch submission still uses linked receives.
+
 ## Dropped, forgotten, and cancelled operations
 
 | Operation | Its future drops or is forgotten |
 | --- | --- |
-| Receive | The driver asks the kernel to cancel. A datagram that the receive took before the cancel took effect stays with the socket, with its facts: the peer, the metadata, and its truncation result. The next receive gives it before it submits. `recv_from` copies it into its buffer, and if it does not fit, the rest drops and `truncated` is `true`; `Driver::copied` counts the copy. `recv_selected_from` and `recv_batch` give its buffer, with no copy. The datagrams of a dropped batch stay in order. An error of the receive also stays, and the next receive gives it. Close releases a datagram that no receive took |
+| Receive | The socket keeps every datagram that arrived before cancellation, in order, with the source, metadata and truncation result. A multishot receive can remain armed. Close releases any remaining datagrams. |
 | Send | The send is not cancelled. Its result is lost, as a datagram can be lost, and it fails no direction, because datagram boundaries are not at risk |
+
+A later `recv_from` copies a retained payload into the caller's buffer. It sets `truncated` if more bytes were available.
+A selected receive or batch takes the retained buffer. If an earlier caller supplied a prefix, the driver moves the payload to the start.
+`Driver::copied` counts these bytes. A receive error also stays for the next receive.
 
 `Operation::cancel` keeps the interest: a receive gives the original buffer with the datagram that
 came before the cancel took effect, with no copy, or `ECANCELED`.
@@ -152,8 +175,10 @@ options)`, `send_to`, `send_batch`, `recv_from`, and `close` are the driver call
 `socket.split()` gives a `rsasync::local::udp::ReadHalf` and a `WriteHalf`, so a receive and a send
 run at one time. The socket and the future of its bind are not `Send`, and its refusals give back
 what you gave. A drop closes it with no free operation slot, as the [drop of a TCP
-stream](tcp.md#use-tcp-from-a-task) does. A batch receive and a receive into a buffer that the
-kernel selects are not local calls yet: they need a pool on each worker.
+stream](tcp.md#use-tcp-from-a-task) does.
+
+The local socket and its read half also provide `recv_selected_from()` and `recv_batch(arrivals)`.
+Both use the [worker pool](#select-a-buffer-on-arrival). A refused batch returns the original `Arrivals` unchanged.
 
 ### Keep a receive and a send in flight with no future
 
@@ -164,12 +189,14 @@ polls:
 - `socket.poll_recv_from(cx, &mut spare)` starts a receive with the buffer of `spare:
   Option<Backing>`, and takes it. `Ready` gives `(io::Result<Received>, Backing)`, and the next
   poll starts a new receive. An empty `spare` at the start refuses with `Reason::Buffers`.
+- `socket.poll_recv_selected_from(cx)` needs no spare buffer. Use
+  `let (facts, buffer) = poll_fn(|cx| socket.poll_recv_selected_from(cx)).await??;` to wait for the next datagram.
 - `socket.poll_send_batch(cx, &mut batch)` starts a send of `batch: Datagrams`. `Ready` gives the
   number of datagrams that went, and puts the batch back in `batch`, so the next batch allocates
   nothing.
 
-A refusal leaves the buffer or the batch where it was. `recv_from` and `split` end a receive
-that waits, and its datagram goes to the next receive. `send_to`, `send_batch`, and `split` end a
+A refusal leaves the supplied buffer or batch with the caller. A different receive form or a local split ends a pending receive.
+The next receive takes any retained datagram first. `send_to`, `send_batch`, and `split` end a
 send that waits, which runs on.
 
 <!-- The same text as the doctest of `rsasync::local::UdpSocket::poll_recv_from`. Edit both. -->
@@ -206,7 +233,7 @@ A movable task uses `rsasync::movable::UdpSocket`. The type is `Send`, so a sock
 task to each worker that polls it. `UdpSocket::bind(address, options)`, `local_addr()`,
 `send_to`, `send_batch`, `recv_from`, and `close` have the meaning and the output of the local
 calls. `socket.split()` gives a `rsasync::movable::udp::ReadHalf` and a `WriteHalf`, so a receive
-and a send run at one time. `poll_recv_from` and `poll_send_batch` are the [poll forms of the local
+and a send run at one time. `poll_recv_from`, `poll_recv_selected_from` and `poll_send_batch` are the [poll forms of the local
 socket](#keep-a-receive-and-a-send-in-flight-with-no-future). A poll on any worker takes the
 result of the operation that a poll on another worker started.
 
@@ -223,5 +250,6 @@ runs at the driver of the worker that starts it, which is its home until its end
 - A dropped send runs on, and its result is lost. It fails no direction.
 - A batch is one operation at its home, with one linked entry for each datagram on io_uring.
 
-A batch receive and a receive into a buffer that the kernel selects are not movable calls, as
-they are not local calls.
+For a selected receive, use `poll_recv_selected_from` on the movable socket.
+Its single receive uses the pool of the worker that started it. The result can move to another worker.
+Use a local socket or the driver for `recv_batch`.

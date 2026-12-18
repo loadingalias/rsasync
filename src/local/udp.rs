@@ -14,7 +14,7 @@ use std::io;
 
 use super::{Home, Homed, Operation, rewrap, submit};
 use crate::buffer::Backing;
-use crate::driver::{self, Closed, Completion, Datagram, Datagrams, Driver, Reason, Refused, UdpOptions};
+use crate::driver::{self, Arrivals, Closed, Completion, Datagram, Datagrams, Driver, Reason, Refused, UdpOptions};
 use crate::udp::Received;
 
 /// A UDP socket whose home is the driver of the owner of this thread.
@@ -22,11 +22,18 @@ use crate::udp::Received;
 /// A drop of the socket closes it, as [`UdpSocket::close`] does, with no future.
 #[derive(Debug)]
 pub struct UdpSocket {
-    /// The receive of [`UdpSocket::poll_recv_from`] that waits. It ends before the socket closes.
-    receive: Option<driver::Operation<'static, driver::ReceivedFrom>>,
+    /// A poll borrows the socket only for the call. Its operation ends before the socket closes.
+    receive: Option<Receive>,
     /// The send of [`UdpSocket::poll_send_batch`] that waits. It ends before the socket closes.
     send: Option<driver::Operation<'static, (io::Result<usize>, Datagrams)>>,
     inner: Homed<driver::UdpSocket>,
+}
+
+/// Only another poll of the same form can take over the operation.
+#[derive(Debug)]
+enum Receive {
+    Caller(driver::Operation<'static, driver::ReceivedFrom>),
+    Selected(driver::Operation<'static, driver::SelectedFrom>),
 }
 
 impl UdpSocket {
@@ -121,6 +128,29 @@ impl UdpSocket {
         submit(buffer, |driver, buffer| driver.recv_from(socket, buffer)).map(Operation::home)
     }
 
+    /// Receives a datagram in a buffer from this worker's pool, as [`Driver::recv_selected_from`] does.
+    ///
+    /// # Errors
+    ///
+    /// A refusal when the worker has no receive buffers or no room for the operation.
+    pub fn recv_selected_from(&mut self) -> Result<Operation<'_, driver::SelectedFrom>, Refused<()>> {
+        self.receive = None;
+        selected(&mut self.inner.resource)
+    }
+
+    /// Receives up to the capacity of `arrivals` in selected buffers, as [`Driver::recv_batch`] does.
+    ///
+    /// # Errors
+    ///
+    /// A refusal returns `arrivals` unchanged. See [`Driver::recv_batch`].
+    pub fn recv_batch(
+        &mut self,
+        arrivals: Arrivals,
+    ) -> Result<Operation<'_, (io::Result<usize>, Arrivals)>, Refused<Arrivals>> {
+        self.receive = None;
+        batch(&mut self.inner.resource, arrivals)
+    }
+
     /// Polls a receive of one datagram, as [`UdpSocket::recv_from`] does, with no future: the
     /// socket keeps the receive and its waiter between two polls. So a task that owns the socket
     /// across its polls, such as a QUIC driver, keeps a receive and a send in flight at one time.
@@ -167,12 +197,35 @@ impl UdpSocket {
         cx: &mut Context<'_>,
         buffer: &mut Option<Backing>,
     ) -> Poll<Result<driver::ReceivedFrom, Refused<()>>> {
-        let Self { receive, inner, .. } = self;
-        poll_kept(receive, cx, || {
+        let mut kept = match self.receive.take() {
+            Some(Receive::Caller(operation)) => Some(operation),
+            _ => None,
+        };
+        let result = poll_kept(&mut kept, cx, || {
             let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
-            submit(taken, |driver, taken| driver.recv_from(&mut inner.resource, taken))
+            submit(taken, |driver, taken| driver.recv_from(&mut self.inner.resource, taken))
                 .map_err(|refused| rewrap(refused, |taken| *buffer = Some(taken)))
-        })
+        });
+        self.receive = kept.map(Receive::Caller);
+        result
+    }
+
+    /// Polls [`Self::recv_selected_from`] without borrowing the socket between polls.
+    /// Keep polling until ready. A different receive form takes any datagram that arrived first.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::recv_selected_from`]. A stopped driver gives [`Reason::Resource`].
+    pub fn poll_recv_selected_from(&mut self, cx: &mut Context<'_>) -> Poll<Result<driver::SelectedFrom, Refused<()>>> {
+        let mut kept = match self.receive.take() {
+            Some(Receive::Selected(operation)) => Some(operation),
+            _ => None,
+        };
+        let result = poll_kept(&mut kept, cx, || {
+            submit((), |driver, ()| driver.recv_selected_from(&mut self.inner.resource))
+        });
+        self.receive = kept.map(Receive::Selected);
+        result
     }
 
     /// Polls a send of the datagrams of `datagrams` in one operation, as
@@ -264,6 +317,38 @@ impl ReadHalf<'_> {
         let read = &mut *self.read;
         submit(buffer, |driver, buffer| driver.recv_from(read, buffer)).map(Operation::home)
     }
+
+    /// Receives a datagram as [`UdpSocket::recv_selected_from`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`UdpSocket::recv_selected_from`].
+    pub fn recv_selected_from(&mut self) -> Result<Operation<'_, driver::SelectedFrom>, Refused<()>> {
+        selected(self.read)
+    }
+
+    /// Receives a batch as [`UdpSocket::recv_batch`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`UdpSocket::recv_batch`].
+    pub fn recv_batch(
+        &mut self,
+        arrivals: Arrivals,
+    ) -> Result<Operation<'_, (io::Result<usize>, Arrivals)>, Refused<Arrivals>> {
+        batch(self.read, arrivals)
+    }
+}
+
+fn selected(reader: &mut impl AsMut<driver::ReadHalf>) -> Result<Operation<'_, driver::SelectedFrom>, Refused<()>> {
+    submit((), |driver, ()| driver.recv_selected_from(reader)).map(Operation::home)
+}
+
+fn batch(
+    reader: &mut impl AsMut<driver::ReadHalf>,
+    arrivals: Arrivals,
+) -> Result<Operation<'_, (io::Result<usize>, Arrivals)>, Refused<Arrivals>> {
+    submit(arrivals, |driver, arrivals| driver.recv_batch(reader, arrivals)).map(Operation::home)
 }
 
 /// The write half of a [`UdpSocket`]: its sends borrow it.

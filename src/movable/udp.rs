@@ -17,7 +17,7 @@ use std::io;
 use super::{Operation, rewrap, submit_any};
 use crate::buffer::Backing;
 use crate::driver::{
-    self, Closed, Datagram, Datagrams, Direction, Ended, Held, PlainFd, Reason, Refused, UdpOptions, Watched,
+    self, Closed, Datagram, Datagrams, Direction, Ended, Held, Kind, PlainFd, Reason, Refused, UdpOptions, Watched,
 };
 use crate::udp::Received;
 
@@ -129,11 +129,29 @@ impl UdpSocket {
         buffer: &mut Option<Backing>,
     ) -> Poll<Result<driver::ReceivedFrom, Refused<()>>> {
         let socket = &self.socket;
-        poll_kept(&mut self.read, cx, driver::received_datagram, |read| {
+        poll_kept(&mut self.read, Kind::RecvFrom, cx, driver::received_datagram, |read| {
             let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
             submit_any(taken, |driver, taken| read.recv_from(driver, socket, taken))
                 .map_err(|refused| rewrap(refused, |taken| *buffer = Some(taken)))
         })
+    }
+
+    /// Polls a receive into a buffer of the starting worker, as
+    /// [`local::UdpSocket::poll_recv_selected_from`](crate::local::UdpSocket::poll_recv_selected_from) does.
+    /// The task can move between polls. The operation and its buffer stay at their home.
+    ///
+    /// # Errors
+    ///
+    /// A refusal when the worker has no receive buffers or no room for the operation.
+    pub fn poll_recv_selected_from(&mut self, cx: &mut Context<'_>) -> Poll<Result<driver::SelectedFrom, Refused<()>>> {
+        let socket = &self.socket;
+        poll_kept(
+            &mut self.read,
+            Kind::RecvSelectedFrom,
+            cx,
+            driver::selected_datagram,
+            |read| submit_any((), |driver, ()| read.recv_selected_from(driver, socket)),
+        )
     }
 
     /// Polls a send of the datagrams of `datagrams` in one operation, as
@@ -150,7 +168,7 @@ impl UdpSocket {
         datagrams: &mut Datagrams,
     ) -> Poll<Result<io::Result<usize>, Refused<()>>> {
         let socket = &self.socket;
-        let polled = poll_kept(&mut self.write, cx, driver::sent_batch, |write| {
+        let polled = poll_kept(&mut self.write, Kind::SendBatch, cx, driver::sent_batch, |write| {
             submit_any(mem::take(datagrams), |driver, batch| {
                 write.send_batch(driver, socket, batch)
             })
@@ -248,11 +266,12 @@ impl WriteHalf<'_> {
 /// with the direction, with no cancel.
 fn poll_kept<T>(
     direction: &mut Direction,
+    kind: Kind,
     cx: &mut Context<'_>,
     output: fn(i32, &mut Held) -> Option<T>,
     start: impl FnOnce(&mut Direction) -> Result<(), Refused<()>>,
 ) -> Poll<Result<T, Refused<()>>> {
-    if !direction.resume_kept() {
+    if !direction.resume_kept(kind) {
         start(direction)?;
     }
     let mut operation = Operation::borrowed(direction, output);

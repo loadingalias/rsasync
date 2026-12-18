@@ -685,8 +685,15 @@ fn datagrams_cross_local_udp_sockets_and_their_halves(backend: Backend) {
             assert_eq!(first.send_to(three).unwrap().await.unwrap().0.unwrap(), 1);
             let (received, bytes) = receive.await.unwrap();
             assert_eq!((received.unwrap().len, bytes.bytes()), (5, &b"three"[..]));
-            let (received, bytes) = first.recv_from(buffer()).unwrap().await.unwrap();
-            assert_eq!((received.unwrap().len, bytes.bytes()), (3, &b"two"[..]));
+            let (received, bytes) = first.recv_selected_from().unwrap().await.unwrap().unwrap();
+            assert_eq!((received.source, bytes.bytes()), (second_address, &b"two"[..]));
+            let batch = read.recv_batch(crate::driver::Arrivals::with_capacity(1)).unwrap();
+            let last = Datagram::new(Lease::from(b"last".to_vec()), second_address);
+            first.send_to(last).unwrap().await.unwrap().0.unwrap();
+            let (count, arrivals) = batch.await.unwrap();
+            assert_eq!(count.unwrap(), 1);
+            let (payload, facts) = &arrivals.datagrams()[0];
+            assert_eq!((payload.bytes(), facts.source), (&b"last"[..], first.local_addr()));
 
             first.close().unwrap().await.unwrap();
             second.close().unwrap().await.unwrap();

@@ -1096,10 +1096,10 @@ impl Direction {
     /// with no cancel, or the operation of a poll form ([`Direction::keep`]), at its own home, with
     /// no submission and no driver. The caller is its consumer. Gives `false` when the direction
     /// keeps no such operation.
-    pub(crate) fn resume_kept(&mut self) -> bool {
+    pub(crate) fn resume_kept(&mut self, kind: Kind) -> bool {
         self.tail
             .as_mut()
-            .is_some_and(|tail| mem::replace(&mut tail.kept, false))
+            .is_some_and(|tail| tail.kind == kind && mem::take(&mut tail.kept))
     }
 
     /// Starts a receive on `socket` into a buffer that the kernel selects from the provided
@@ -1131,6 +1131,14 @@ impl Direction {
         buffer: Backing,
     ) -> Result<(), Refused<Backing>> {
         self.begin(driver, fd, (Kind::RecvFrom, 1), buffer, super::udp::receive_held)
+    }
+
+    /// Starts a selected UDP receive on this worker. Its buffer returns to this worker's pool.
+    pub(crate) fn recv_selected_from(&mut self, driver: &mut Driver, fd: &PlainFd) -> Result<(), Refused<()>> {
+        if driver.selected.is_none() {
+            return Err(Refused::new(Reason::Buffers, ()));
+        }
+        self.begin(driver, fd, (Kind::RecvSelectedFrom, 1), (), super::udp::selected_held)
     }
 
     /// Starts a send of `datagram` on the UDP socket `fd`, with `driver` as its home.
