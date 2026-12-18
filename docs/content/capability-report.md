@@ -1,11 +1,7 @@
 # Capability report
 
-`Driver::report()` states what a driver found and applied when it started: the backend that you
-required and the backend that runs, the features that you required, the features that the probes of
-the kernel found, the route of each call that depends on them, and the threads that the driver
-starts. The driver builds the report one time, in
-`Driver::new`, and the report does not change. rsasync is in development, and the report is not in
-a published release yet.
+`Driver::report()` gives a snapshot of the selected backend, kernel features, operation routes and worker settings.
+Read the report again after you register incremental buffers or first use the wake descriptor.
 
 ## Read the report
 
@@ -32,6 +28,7 @@ println!("{report:#?}");
 | Resolved | `durability()` | The calls that make writes durable: `Durability::Fsync` on io_uring and epoll (`fdatasync`, `fsync`, and `RWF_DSYNC`), `Durability::FullFsync` on kqueue (`F_FULLFSYNC`, and `F_BARRIERFSYNC` for the ordered level, never a plain `fsync`), and `Durability::FlushFileBuffers` on IOCP and IoRing. See [Durability](files.md#durability) and [File systems](files.md#file-systems) |
 | Resolved | `receives()` | [Selected stream receives](driver-only.md#one-multishot-receive-for-each-stream). The io_uring default is `Shot::Multi`. Other backends use `Shot::Single`. |
 | Resolved | `accepts()` | [Local TCP accepts](tcp.md#accept-a-burst-of-connections) use `Shot::Single` by default. With `Shot::Multi`, a backlog can trigger a nonwaiting burst on io_uring. |
+| Resolved | `incremental_streams()` | Whether the driver registered a separate [incremental stream pool](driver-only.md#use-incremental-stream-buffers). These receives use `Shot::Single`. |
 | Resolved | `datagram_receives()` | [Selected UDP receives](udp.md#select-a-buffer-on-arrival) on driver and local sockets. The default is `Shot::Single`. Only io_uring supports `Shot::Multi`. Movable sockets always use single receives. |
 | Applied | `files()` | `Files::Registered` if the driver registered its [file table](driver-only.md#registered-files). Otherwise, `Files::Plain`. |
 | Applied | `helper_threads()` | The threads that the driver starts: 0. A call on `Route::BlockingService` runs on a thread of your service |
@@ -102,8 +99,8 @@ The default io_uring driver uses plain descriptors and starts no submission poll
 Request a file table with `Config::files(Files::Registered)`. Check `report.files()` after startup.
 A refused registration leaves the driver on plain descriptors.
 
-Use `Driver::provide` to supply a buffer pool for selected receives.
-The receive modes describe how the driver uses that pool. They do not show whether you supplied one.
+Use `Driver::provide` for whole slots. The submission modes alone do not show whether a pool exists.
+Use `Driver::provide_with_regions` to supply both pools. The probe shows kernel support. `incremental_streams()` confirms registration.
 
 ## Reports on three systems
 

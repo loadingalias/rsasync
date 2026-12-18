@@ -271,6 +271,10 @@ it waits behind it, and the sends run in the order that you started them. Each w
 holds its own operation slot, so the operation table (`Config::operations`) bounds the waiting
 operations. A full table gives `Reason::Operations`, and no other refusal comes from this rule.
 
+Local stream sockets can share a pool slot across several receives with
+[incremental stream buffers](driver-only.md#use-incremental-stream-buffers).
+Each receive gives an exclusive region. A view of that region keeps the whole slot alive.
+
 The poll form of a selected receive, `poll_recv_selected` of a local or a movable stream, has no
 future. The stream holds that receive, and each other receive of the stream ends it first. See
 [Share one stream among tasks](#share-one-stream-among-tasks).

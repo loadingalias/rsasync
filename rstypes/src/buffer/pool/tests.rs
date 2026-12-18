@@ -255,11 +255,15 @@ fn a_split_slot_allocates_nothing_and_returns_after_its_last_part() {
     let mut loan = WriteLoan::new(pool.acquire().unwrap());
     loan.fill_from(b"HEADBODY");
     let backing = loan.into_inner();
-    let ((head, rest), split) = allocations(|| backing.freeze_prefix(4).unwrap());
+    let ((mut head, mut rest), split) = allocations(|| backing.split_prefix(4).unwrap());
+    assert_eq!(head.capacity(), 4);
+    assert_eq!(rest.as_ptr(), head.as_ptr().wrapping_add(4));
+    head.bytes_mut().make_ascii_lowercase();
+    rest.bytes_mut().reverse();
     let (body, frozen) = allocations(|| Lease::from(rest));
     assert_eq!((split, frozen), (0, 0));
     // The lease of the rest gives the bytes of the rest, at their place in the slot.
-    assert_eq!((head.bytes(), body.bytes()), (&b"HEAD"[..], &b"BODY"[..]));
+    assert_eq!((head.bytes(), body.bytes()), (&b"head"[..], &b"YDOB"[..]));
     assert_eq!(body.as_ptr(), head.as_ptr().wrapping_add(4));
 
     drop(head);

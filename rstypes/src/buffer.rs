@@ -14,7 +14,7 @@
 //! - A [`Lease`] freezes the initialized bytes of a buffer, or lends the bytes of a different
 //!   owner, for example a `bytes::Bytes`. Its views share the backing with no copy, and the last
 //!   lease or view that drops releases the backing. [`Backing::freeze_prefix`] freezes only the
-//!   first bytes of a backing, and the rest of its region stays writable for the next receive.
+//!   first bytes of a backing. [`Backing::split_prefix`] keeps both regions writable.
 //! - A [`Pool`] gives slots of one size as backings, with no allocation, and charges all of them
 //!   to a budget. The last backing, lease, or view of a slot returns it to the pool, on any thread.
 //!
@@ -249,7 +249,7 @@ enum Hook {
         release: unsafe fn(*const (), NonNull<u8>, usize),
     },
     /// Gives back one count of the owner that the parts of the region share: a pool slot, from
-    /// [`Pool::acquire`], or the `Arc` of the lease of a split, from [`Backing::freeze_prefix`].
+    /// [`Pool::acquire`], or the `Arc` of a split from [`Backing::split_prefix`].
     /// The count names its owner, not the address of the region, so an empty tail at the end of a
     /// slot keeps that slot. A later lease or split of the backing moves or copies the count, with
     /// no allocation.
@@ -400,26 +400,41 @@ impl Backing {
     /// assert_eq!(next.bytes(), b"NEXT");
     /// assert_eq!(next.as_ptr(), record.as_ptr().wrapping_add(7));
     /// ```
-    #[expect(
-        unsafe_code,
-        reason = "the rest of the region starts after the frozen prefix, and only the new backing uses it"
-    )]
-    pub fn freeze_prefix(mut self, len: usize) -> Result<(Lease, Self), Self> {
+    pub fn freeze_prefix(self, len: usize) -> Result<(Lease, Self), Self> {
+        self.split_prefix(len).map(|(head, tail)| (Lease::from(head), tail))
+    }
+
+    /// Splits off exactly `len` initialized bytes. Each part owns only its own writable region.
+    /// The second part keeps the remaining initialized bytes and spare capacity.
+    /// The parts share the allocation and its release hook as in [`Self::freeze_prefix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the original backing if `len` exceeds its initialized length.
+    #[expect(unsafe_code, reason = "the split stays inside the backing or at its end")]
+    pub fn split_prefix(self, len: usize) -> Result<(Self, Self), Self> {
         let Some(rest) = self.initialized.checked_sub(len) else {
             return Err(self);
         };
-        let (ptr, capacity) = (self.ptr, self.capacity);
-        // The lease covers exactly the prefix, so no shared reference covers the rest.
-        self.initialized = len;
-        let shared = Shared::from(self);
-        // SAFETY: `len` is at most the initialized bytes, which are at most the capacity, so the rest
-        // starts in the region or at its end.
+        let (ptr, capacity, allocation_size) = (self.ptr, self.capacity, self.allocation_size);
+        let owner = Shared::from(self);
+        // SAFETY: len <= initialized <= capacity. The two new owners can write disjoint bytes.
         let start = unsafe { ptr.add(len) };
-        // SAFETY: the rest is in the allocation of `shared`, after the prefix that the lease covers.
-        // The backing that owned it is now `shared`, which writes nothing, so only the new backing
-        // uses the rest.
-        let tail = unsafe { shared.tail(start, capacity - len, rest) };
-        Ok((Lease::of(shared, ptr, len), tail))
+        let head = Self {
+            ptr,
+            capacity: len,
+            initialized: len,
+            allocation_size,
+            release: Release(Hook::Shared(owner.clone())),
+        };
+        let tail = Self {
+            ptr: start,
+            capacity: capacity - len,
+            initialized: rest,
+            allocation_size,
+            release: Release(Hook::Shared(owner)),
+        };
+        Ok((head, tail))
     }
 }
 
@@ -464,24 +479,6 @@ impl Shared {
             Self::Slot(slot) => slot.allocation_size(),
             Self::Heap(backing) => backing.allocation_size(),
         }
-    }
-
-    /// A backing of the `capacity` bytes at `ptr`, with the first `initialized` of them
-    /// initialized, which holds one more count of this owner. Its drop gives the count back.
-    ///
-    /// # Safety
-    ///
-    /// The region is in the allocation of the owner, after each byte that a lease of the owner
-    /// covers, and only the new backing uses it.
-    #[expect(
-        unsafe_code,
-        reason = "the new backing holds one more count of the owner of its region"
-    )]
-    unsafe fn tail(&self, ptr: NonNull<u8>, capacity: usize, initialized: usize) -> Backing {
-        let release = Release(Hook::Shared(self.clone()));
-        // SAFETY: the count keeps the allocation alive, and the caller gives a region of it that
-        // only the new backing uses. The count drops on any thread.
-        unsafe { Backing::from_raw_parts(ptr, capacity, initialized, self.allocation_size(), release) }
     }
 }
 

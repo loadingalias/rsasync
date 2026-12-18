@@ -1,11 +1,10 @@
 //! A provided buffer ring (`IORING_REGISTER_PBUF_RING`, Linux 5.19): the buffers that the kernel
 //! selects for a receive when its data comes.
 //!
-//! The ring is memory that the driver writes and the kernel reads: an array of entries, each the
-//! address, the length, and the identifier of one buffer, and a tail. The driver writes an entry
-//! and then publishes it with a release store of the tail. The kernel keeps its own head, and a
-//! completion names the buffer that it took. Linux 6.1 needs the ring in memory of the caller, at a
-//! page boundary, so the ring is an anonymous mapping.
+//! The driver publishes the address, length and identifier of each entry with a release store
+//! to the tail. Linux owns the entry until the last completion for that buffer. On an incremental
+//! ring it updates the address and length after each partial receive. Linux 6.1 needs page-aligned
+//! memory from the caller, so the ring uses an anonymous mapping.
 
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU16, Ordering};
@@ -14,6 +13,9 @@ use std::io;
 use super::{Mapping, sys};
 #[cfg(linux_kernel)]
 use super::{Ring, register};
+
+/// The driver reserves group zero for whole slots.
+pub(crate) const REGIONS: u16 = 1;
 
 /// A provided buffer ring that is registered with one ring.
 #[derive(Debug)]
@@ -38,6 +40,7 @@ impl BufferRing {
             ring_addr: memory.base.as_ptr().addr() as u64,
             ring_entries: u32::from(entries),
             bgid: group,
+            flags: if group == REGIONS { sys::IOU_PBUF_RING_INC } else { 0 },
             ..sys::BufReg::default()
         };
         // SAFETY: `registration` is a valid `io_uring_buf_reg` during the call. The ring memory

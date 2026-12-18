@@ -465,10 +465,10 @@ impl Local {
         let started = Driver::new(config).and_then(|mut driver| {
             // The budget charges the pool, and a refusal fails the owner as its driver would.
             if let Some((buffers, budget)) = buffers {
-                let pool = buffers
-                    .pool(&budget)
-                    .map_err(|refused| driver::Error::System(io::Error::other(refused)))?;
-                driver.provide(pool).map_err(driver::Error::System)?;
+                buffers.provide(&mut driver, &budget).map_err(|error| match error {
+                    crate::runtime::WorkerError::Driver(error) => error,
+                    other => driver::Error::System(io::Error::other(other)),
+                })?;
             }
             Ok(driver)
         });

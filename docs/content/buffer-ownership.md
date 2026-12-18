@@ -182,7 +182,11 @@ drop(head);
 with the start of a region, but the next receive continues in the same region. For example, a
 stream gives one complete record to its parser while the rest of the next record arrives.
 
-- The lease and its views own the prefix. The rest owns the bytes after it: its initialized bytes
+Use `Backing::split_prefix(len)` if you must still write the prefix, for example to decrypt it.
+It gives two independent writable regions. The first has exactly `len` bytes of capacity.
+[Incremental stream receives](driver-only.md#use-incremental-stream-buffers) use this split to keep the kernel's remaining bytes private.
+
+- The lease and its views own the prefix after you freeze it. The rest owns the bytes after it: its initialized bytes
   first, and then the capacity after them.
 - A receive fills the rest. A later `freeze_prefix` or `Lease::from` freezes the next part. Each
   part keeps its address in the one allocation.
@@ -190,8 +194,7 @@ stream gives one complete record to its parser while the rest of the next record
   Each part reports the allocation size of the whole.
 - A pool slot splits with no allocation. Another backing allocates one reference count at its
   first split, and each later split of its rest shares it.
-- When `len` is more than the initialized bytes, `freeze_prefix` gives the backing back with no
-  change.
+- Both calls return the original backing if `len` exceeds the initialized length.
 
 ```rust
 use rsasync::buffer::{Backing, Buffer, Lease, WriteLoan};

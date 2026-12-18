@@ -341,9 +341,9 @@ impl Config {
         Self { files, ..self }
     }
 
-    /// How the receives of a stream into kernel-selected buffers run: [`Shot::Multi`], the
-    /// default, one multishot receive for each stream on io_uring, or [`Shot::Single`], one
-    /// submission for each receive.
+    /// Selects how the driver receives into whole stream buffers. On io_uring, [`Shot::Multi`]
+    /// is the default. [`Shot::Single`] submits once per receive. [`Driver::provide_with_regions`]
+    /// always uses [`Shot::Single`] for stream sockets.
     /// [`Report::receives`] gives the form in use.
     #[must_use]
     pub const fn receives(self, receives: Shot) -> Self {
@@ -804,12 +804,13 @@ impl Kind {
 }
 
 /// The facts of an operation that the operation table keeps for the home: its resource, its
-/// kind, and who consumes it.
+/// kind, buffer group and consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Tag {
     pub(crate) resource: Option<Resource>,
     pub(crate) kind: Kind,
     pub(crate) consumer: Consumer,
+    group: u16,
 }
 
 impl Tag {
@@ -819,7 +820,17 @@ impl Tag {
             resource,
             kind,
             consumer: Consumer::Any,
+            group: GROUP,
         }
+    }
+
+    /// Remember the group through resubmission and completion, even after cancellation.
+    fn socket(resource: Resource, kind: Kind, medium: Medium, report: &Report) -> Self {
+        let mut tag = Self::new(Some(resource), kind);
+        if kind == Kind::Selected && medium == Medium::Stream && report.incremental_streams() {
+            tag.group = crate::uring::REGIONS;
+        }
+        tag
     }
 }
 
@@ -1287,6 +1298,8 @@ struct Resources {
     /// here.
     shelf: tcp::Shelf,
     #[cfg(linux_kernel)]
+    regions: Option<Box<StreamRegions>>,
+    #[cfg(linux_kernel)]
     accepts: tcp::Accepts,
     /// The multishot receives and the sends of the records of the streams that run: a completion
     /// of each one can still come.
@@ -1326,6 +1339,8 @@ impl Resources {
             registrar,
             fail_registration: false,
             shelf: tcp::Shelf::default(),
+            #[cfg(linux_kernel)]
+            regions: None,
             #[cfg(linux_kernel)]
             accepts: tcp::Accepts::default(),
             in_flight: 0,
@@ -1712,8 +1727,15 @@ enum Step {
 #[cfg(linux_kernel)]
 const CHILD_TIMER: u64 = CONTROL | 1;
 
-/// The provided buffers: the slots of a pool, which the kernel selects for a receive. Each one is
-/// in the kernel ring, or in a lease of a consumer, or back in the pool.
+/// A separate pool lets datagrams and pipes use whole slots even when a stream leaves one byte.
+#[cfg(linux_kernel)]
+#[derive(Debug)]
+struct StreamRegions {
+    buffers: Selected,
+    shelf: tcp::Shelf,
+}
+
+/// A pool and the buffer ring that selects its slots. The shelf owns each kernel-writable suffix.
 #[derive(Debug)]
 struct Selected {
     pool: LocalPool,
@@ -1761,7 +1783,13 @@ impl Selected {
     /// Takes each slot of `pool`, up to 32768, and gives each to a new provided ring of `ring`. The
     /// shelf holds the buffer of each identifier, and the other slots stay in the pool, for the
     /// refills.
-    fn new(queue: &mut Queue, mut pool: LocalPool, per_turn: u32, datagrams: Shot) -> io::Result<(Self, tcp::Shelf)> {
+    fn new(
+        queue: &mut Queue,
+        mut pool: LocalPool,
+        per_turn: u32,
+        datagrams: Shot,
+        group: u16,
+    ) -> io::Result<(Self, tcp::Shelf)> {
         let mut buffers = Vec::new();
         while buffers.len() < 1 << 15 {
             let Ok(backing) = pool.acquire() else { break };
@@ -1784,7 +1812,7 @@ impl Selected {
         let mut shelf = tcp::Shelf::new(buffers).map_err(out_of_memory)?;
         let depth = per_turn.saturating_mul(RING_TURNS).max(RING_MIN).min(u32::from(count));
         let mut selected = Self {
-            ring: queue.provide(count.next_power_of_two(), GROUP)?,
+            ring: queue.provide(count.next_power_of_two(), group)?,
             pool,
             identifiers: u32::from(count),
             len,
@@ -1848,6 +1876,15 @@ impl Selected {
         if added {
             self.ring.publish();
         }
+    }
+
+    /// Pay for a wake only when this pool has a waiter. A racing return needs another turn.
+    fn wait(&mut self, waiting: [bool; 2], waker: &core::task::Waker) -> bool {
+        if waiting[usize::from(self.ring.group())] {
+            return self.pool.arm(waker) == Arm::Returned;
+        }
+        self.pool.disarm();
+        false
     }
 
     /// A receive found the kernel ring empty: the ring holds two times more buffers from now on,
@@ -2438,7 +2475,7 @@ impl Driver {
         })
     }
 
-    /// What the driver found and applied when it started. [`Report::rearms_wake`] gives what the
+    /// What the driver found and applied. [`Report::rearms_wake`] gives what the
     /// first use of the wake descriptor found, and `false` before it.
     #[must_use]
     pub fn report(&self) -> Report {
@@ -2569,11 +2606,46 @@ impl Driver {
             pool,
             self.completions_per_turn,
             self.report.datagram_receives(),
+            GROUP,
         )?;
         self.resources.shelf = shelf;
         self.selected = Some(selected);
         self.starved = starved;
         Ok(())
+    }
+
+    /// Provides whole slots for datagrams and pipes and a separate incremental pool for streams.
+    /// Use this instead of [`Self::provide`]. Each selected stream receive submits once and returns
+    /// only its writable bytes. Linux can fill the remaining space while the caller holds a view.
+    /// [`Report::incremental_streams`] reports successful registration.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::provide`]. Returns `Unsupported` without native incremental buffer rings.
+    pub fn provide_with_regions(&mut self, whole: LocalPool, streams: LocalPool) -> io::Result<()> {
+        if self.selected.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        #[cfg(linux_kernel)]
+        if self.control.is_none() && self.report.probed().contains(Feature::IncrementalBufferRings) {
+            let regions = Box::<StreamRegions>::try_new_uninit().map_err(out_of_memory)?;
+            let (buffers, shelf) = Selected::new(
+                &mut self.queue,
+                streams,
+                self.completions_per_turn,
+                Shot::Single,
+                crate::uring::REGIONS,
+            )?;
+            if let Err(error) = self.provide(whole) {
+                drop(self.queue.release(buffers.ring));
+                return Err(error);
+            }
+            self.resources.regions = Some(Box::write(regions, StreamRegions { buffers, shelf }));
+            self.report = self.report.with_stream_regions();
+            return Ok(());
+        }
+        drop((whole, streams));
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// One bounded turn. It never blocks.
@@ -2608,6 +2680,10 @@ impl Driver {
         self.take_requests();
         if let Some(selected) = &mut self.selected {
             selected.refill(&mut self.resources.shelf);
+            #[cfg(linux_kernel)]
+            if let Some(regions) = &mut self.resources.regions {
+                regions.buffers.refill(&mut regions.shelf);
+            }
         }
         let mut more = false;
         let now = enter == Enter::Now;
@@ -3326,10 +3402,7 @@ impl Driver {
         tcp::after(&mut self.resources, &mut self.pending, tag);
     }
 
-    /// Starts the selected receives that wait for a free buffer again, first in first, one for
-    /// each buffer that the ring holds after a refill. While receives still wait, the pool wakes
-    /// this driver when a slot returns, on any thread. Gives whether a slot is free, so the turn
-    /// reports more work and the owner turns again before it waits.
+    /// Restart waits in order within each ring. A full stream pool must not block a UDP reader.
     #[cold]
     #[inline(never)]
     fn restart_starved(&mut self) -> bool {
@@ -3337,43 +3410,61 @@ impl Driver {
             return false;
         };
         selected.refill(&mut self.resources.shelf);
-        let mut room = selected.provided;
-        while room > 0
-            && let Some(starved) = self.starved.pop_front()
-        {
-            match starved {
-                Starved::Receive(id) => {
-                    if !self.table.runs(id) {
-                        continue;
-                    }
-                    room -= 1;
-                    if !self.resubmit(id) {
-                        // No room in the queue: the receive waits first again, for the next turn.
-                        self.starved.push_front(starved);
-                        return true;
+        let mut room = [selected.provided, 0];
+        #[cfg(linux_kernel)]
+        if let Some(regions) = &mut self.resources.regions {
+            regions.buffers.refill(&mut regions.shelf);
+            room[1] = regions.buffers.provided;
+        }
+        let mut waiting = [false; 2];
+        let mut full = false;
+        // Visit each waiter once. Move blocked entries to the back in their original order.
+        for _ in 0..self.starved.len() {
+            // The default has one FIFO. Stop as soon as it runs out of buffers.
+            if !self.report.incremental_streams() && room[0] == 0 {
+                waiting[0] = true;
+                break;
+            }
+            let Some(starved) = self.starved.pop_front() else { break };
+            let group = match starved {
+                Starved::Receive(id) if !self.table.runs(id) => continue,
+                Starved::Receive(id) => self.table.resources(id).map_or(0, |tag| usize::from(tag.group)),
+                Starved::Multishot(_) => 0,
+            };
+            if room[group] > 0 && !full {
+                room[group] -= 1;
+                match starved {
+                    Starved::Receive(id) => full = !self.resubmit(id),
+                    Starved::Multishot(resource) => {
+                        // The home arms the multishot receive again for its waiter.
+                        if let Some(owned) = self.resources.get(resource) {
+                            if owned.directions.needs_attend() {
+                                self.pending.push(resource);
+                            }
+                            #[cfg(local_io)]
+                            owned.directions.take_reader().wake();
+                        }
                     }
                 }
-                Starved::Multishot(resource) => {
-                    room -= 1;
-                    // The home arms the multishot receive again for the receive that waits.
-                    if let Some(owned) = self.resources.get(resource) {
-                        if owned.directions.needs_attend() {
-                            self.pending.push(resource);
-                        }
-                        #[cfg(local_io)]
-                        owned.directions.take_reader().wake();
-                    }
+                if !full {
+                    continue;
+                }
+                if !self.report.incremental_streams() {
+                    self.starved.push_front(starved);
+                    return true;
                 }
             }
+            waiting[group] = true;
+            self.starved.push_back(starved);
         }
-        let Some(selected) = self.selected.as_mut() else {
-            return false;
-        };
-        if self.starved.is_empty() {
-            selected.pool.disarm();
-            return false;
+        if let Some(selected) = self.selected.as_mut() {
+            full |= selected.wait(waiting, &self.waker);
         }
-        selected.pool.arm(&self.waker) == Arm::Returned
+        #[cfg(linux_kernel)]
+        if let Some(regions) = &mut self.resources.regions {
+            full |= regions.buffers.wait(waiting, &self.waker);
+        }
+        full
     }
 
     /// Submits the running receive `id` again, after a wait for a free buffer. Gives `false`, and
@@ -3401,6 +3492,10 @@ impl Driver {
             && let Some(selected) = self.selected.as_mut()
         {
             selected.pool.disarm();
+            #[cfg(linux_kernel)]
+            if let Some(regions) = &mut self.resources.regions {
+                regions.buffers.pool.disarm();
+            }
         }
         true
     }
@@ -3563,6 +3658,16 @@ impl Driver {
             if cqe.res == -tcp::ENOBUFS
                 && let Some(selected) = selected.as_mut()
             {
+                #[cfg(linux_kernel)]
+                let selected = if OpId::from_user_data(cqe.user_data)
+                    .and_then(|id| table.resources(id))
+                    .is_some_and(|tag| tag.group == crate::uring::REGIONS)
+                    && let Some(regions) = &mut resources.regions
+                {
+                    &mut regions.buffers
+                } else {
+                    selected
+                };
                 selected.grow();
             }
             // A completion of the multishot receive of a stream goes to the record of the stream,
@@ -4032,15 +4137,25 @@ fn finish(
             }
         }
         Kind::Selected => {
-            if let Some(buffer) = cqe
-                .buffer()
-                .zip(selected)
-                .and_then(|(bid, selected)| selected.take(&mut resources.shelf, bid))
-            {
+            let (Some(bid), Some(selected)) = (cqe.buffer(), selected) else {
+                return;
+            };
+            let (buffers, shelf) = (selected, &mut resources.shelf);
+            #[cfg(linux_kernel)]
+            let (buffers, shelf) = if tag.group == crate::uring::REGIONS {
+                let regions = resources.regions.as_mut().expect("the pool owns the submitted group");
+                if cqe.flags & crate::uring::sys::IORING_CQE_F_BUF_MORE != 0 {
+                    held.loan = regions.shelf.region(bid, count.unwrap_or(0)).map(WriteLoan::new);
+                    return;
+                }
+                (&mut regions.buffers, &mut regions.shelf)
+            } else {
+                (buffers, shelf)
+            };
+            if let Some(buffer) = buffers.take(shelf, bid) {
                 let mut loan = WriteLoan::new(buffer);
-                // SAFETY: a slot of the pool has no initialized bytes, so the loan starts at the
-                // start of the buffer. The kernel wrote the bytes that the result counts there, at
-                // most the slot capacity that the ring names.
+                // SAFETY: Linux released the entire remaining region. Every backend starts
+                // at the first uninitialized byte and reports the number of bytes it wrote.
                 unsafe { loan.set_filled(count.unwrap_or(0)) };
                 held.loan = Some(loan);
             }
@@ -4188,6 +4303,15 @@ impl Drop for Driver {
             }
         }
         signal::end(&self.signals);
+        #[cfg(linux_kernel)]
+        if let Some(regions) = self.resources.regions.take() {
+            if busy {
+                // The kernel may still write the suffix of a slot with live views.
+                let _leaked = ManuallyDrop::new(regions);
+            } else {
+                drop(self.queue.release(regions.buffers.ring));
+            }
+        }
         if let Some(selected) = self.selected.take() {
             if busy {
                 // The kernel can still write the buffers of the ring, so they leak. The buffers that

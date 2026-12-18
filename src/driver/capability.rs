@@ -1,7 +1,7 @@
 //! The capability report of a driver: the backend that its caller required and the backend that
 //! runs, the features that its caller required, the features that the probes of its kernel found,
 //! the route of each call that depends on them, and what the driver applied.
-//! [`Driver::new`](super::Driver::new) builds it one time.
+//! [`Driver::report`](super::Driver::report) gives the current settings.
 
 use core::fmt;
 
@@ -290,9 +290,8 @@ pub enum Shot {
     Multi,
 }
 
-/// What a driver found and applied when it started. The report does not change after
-/// [`Driver::new`](super::Driver::new). Its `Debug` form also gives the route of each call, the
-/// durability calls, and the helper threads.
+/// A snapshot of the driver. Its `Debug` form also gives the route of each call, the durability
+/// calls, and the helper threads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Report {
     requested: Option<Backend>,
@@ -305,6 +304,7 @@ pub struct Report {
     receives: Shot,
     datagram_receives: Shot,
     accepts: Shot,
+    incremental_streams: bool,
 }
 
 impl Report {
@@ -320,6 +320,7 @@ impl Report {
             receives: Shot::Single,
             datagram_receives: Shot::Single,
             accepts: Shot::Single,
+            incremental_streams: false,
         }
     }
 
@@ -340,6 +341,22 @@ impl Report {
         }
     }
 
+    /// Only a requested receive can take a stream region. This bounds the number of pending results.
+    #[cfg(linux_kernel)]
+    pub(super) const fn with_stream_regions(self) -> Self {
+        Self {
+            receives: Shot::Single,
+            incremental_streams: true,
+            ..self
+        }
+    }
+
+    /// Whether local stream receives use a separate incremental buffer ring.
+    #[must_use]
+    pub const fn incremental_streams(&self) -> bool {
+        self.incremental_streams
+    }
+
     /// The TCP accept mode. [`Shot::Multi`] drains a burst only when the kernel signals a backlog.
     #[must_use]
     pub const fn accepts(&self) -> Shot {
@@ -352,8 +369,7 @@ impl Report {
         self.datagram_receives
     }
 
-    /// How the receives of a stream into kernel-selected buffers run: [`Shot::Multi`] when the
-    /// caller asked for it on io_uring, and else [`Shot::Single`].
+    /// How the driver submits selected stream receives. Incremental buffers use [`Shot::Single`].
     #[must_use]
     pub const fn receives(&self) -> Shot {
         self.receives
@@ -497,6 +513,7 @@ impl fmt::Debug for Report {
             .field("rearms_wake", &self.rearms_wake)
             .field("files", &self.files)
             .field("receives", &self.receives)
+            .field("incremental_streams", &self.incremental_streams)
             .field("datagram_receives", &self.datagram_receives)
             .field("accepts", &self.accepts)
             .finish()

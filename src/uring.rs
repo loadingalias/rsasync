@@ -50,7 +50,7 @@ use rssocket::sys::{IoVec as Region, MsgHdr as Message};
 #[cfg(target_os = "windows")]
 use rssocket::sys::{WsaBuf as Region, WsaMsg as Message};
 
-pub(crate) use buffers::{BufferRing, Group};
+pub(crate) use buffers::{BufferRing, Group, REGIONS};
 pub(crate) use sys::{Cqe, Sqe};
 
 #[cfg(linux_kernel)]

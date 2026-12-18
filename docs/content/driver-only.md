@@ -410,7 +410,7 @@ io_uring with `Config::receives(Shot::Single)`.
   The next `recv_selected` arms the multishot receive again.
 - A close and a teardown cancel the multishot receive, and they end after its last completion.
   The slots that the stream keeps go back to the pool at the close.
-- A pipe and a datagram socket use one submission for each receive.
+- A pipe uses one submission per read. [UDP](udp.md#select-a-buffer-on-arrival) has a separate receive mode.
 
 `Shot::Multi` is the default, because the measurement on the thread-per-core TCP cell selected
 it. On two EC2 c8g.4xlarge with Linux 7.0 (2026-11-25), an echo server with four workers served
@@ -422,6 +422,29 @@ of two. The p99 was 275 µs against 14 ms, because no worker was at its CPU limi
 receive can stay active after you take the last buffer. The stream close cancels that receive.
 Drive the close to completion before joining a peer that waits for the end of the stream.
 See [Close](tcp.md#close).
+
+### Use incremental stream buffers
+
+Whole slots remain the default. On Linux with native io_uring delivery and `Feature::IncrementalBufferRings`,
+you can give stream sockets a separate pool. Each selected receive submits once (`Shot::Single`).
+Use this option for short arrivals into large slots when you can release views promptly.
+
+1. Prepare two [local pools](buffer-ownership.md). Charge both to your budget.
+2. Call `driver.provide_with_regions(whole, streams)` before the first selected receive. This replaces `driver.provide(whole)`.
+   The first pool supplies whole slots for datagrams and pipes. The second supplies stream regions.
+3. Check `driver.report().incremental_streams()`. On an unsupported driver the call returns `Unsupported` and drops both pools.
+   To keep the default there, check the probe and delivery mode before allocating the second pool.
+4. Call `recv_selected` as usual. You can modify each returned region in place and then call `Lease::from` to share it.
+
+Linux can fill the rest of the same slot from another stream. A receive can be shorter than the configured slot.
+Read the initialized length. Keep reading until the application record is complete or the stream ends.
+The driver returns the slot only after Linux releases it and the last backing, lease or view drops.
+A 16-byte view can keep a 64 KiB slot in use. Release retained views before waiting on an exhausted pool.
+
+For a runtime, pass `ReceiveBuffers::new(slots, slot).with_stream_regions(stream_slots, stream_slot)` to
+`Builder::receive_buffers` inside `Some`. Each eligible local worker and the driver of `block_on` charge both pools.
+Movable workers, controlled delivery and backends without the feature use only the original pool.
+Check each worker's [report](capability-report.md). The performance comparison is open.
 
 ## Limits that you set
 

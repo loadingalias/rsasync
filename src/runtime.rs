@@ -123,6 +123,7 @@ pub const DEFAULT_GRACE: Duration = Duration::from_secs(5);
 /// of 4096 bytes, 512 KiB, which the budget charges.
 pub const DEFAULT_RECEIVE_BUFFERS: ReceiveBuffers = ReceiveBuffers {
     slots: NonZeroU32::new(128).expect("the default is not zero"),
+    streams: None,
     slot: match Layout::from_size_align(4096, 64) {
         Ok(slot) => slot,
         Err(_) => panic!("the default slot has a layout"),
@@ -158,18 +159,48 @@ pub struct Builder {
 pub struct ReceiveBuffers {
     slots: NonZeroU32,
     slot: Layout,
+    streams: Option<(NonZeroU32, Layout)>,
 }
 
 impl ReceiveBuffers {
     /// `slots` buffers of the size and the alignment of `slot`.
     #[must_use]
     pub const fn new(slots: NonZeroU32, slot: Layout) -> Self {
-        Self { slots, slot }
+        Self {
+            slots,
+            slot,
+            streams: None,
+        }
     }
 
-    /// The pool of these buffers, charged to `budget`.
-    pub(crate) fn pool(self, budget: &Budget) -> Result<crate::buffer::LocalPool, PoolRefused> {
-        crate::buffer::LocalPool::new(budget, self.slots, self.slot)
+    /// Adds a charged pool for incremental receives on local io_uring stream sockets.
+    /// The original pool still supplies whole slots for datagrams and pipes. Each stream receive
+    /// uses one submission. Other backends and movable workers keep only the original pool.
+    /// Check [`driver::Report::incremental_streams`] on each worker.
+    #[must_use]
+    pub const fn with_stream_regions(self, slots: NonZeroU32, slot: Layout) -> Self {
+        Self {
+            streams: Some((slots, slot)),
+            ..self
+        }
+    }
+
+    /// Charge both pools before registering either one.
+    pub(crate) fn provide(self, driver: &mut driver::Driver, budget: &Budget) -> Result<(), WorkerError> {
+        let pool = |slots, slot| crate::buffer::LocalPool::new(budget, slots, slot).map_err(WorkerError::Buffers);
+        let whole = pool(self.slots, self.slot)?;
+        let result = if let Some((slots, slot)) = self.streams
+            && driver
+                .report()
+                .probed()
+                .contains(driver::Feature::IncrementalBufferRings)
+            && driver.control().is_none()
+        {
+            driver.provide_with_regions(whole, pool(slots, slot)?)
+        } else {
+            driver.provide(whole)
+        };
+        result.map_err(|error| WorkerError::Driver(driver::Error::System(error)))
     }
 }
 

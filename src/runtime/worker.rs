@@ -13,7 +13,7 @@ use crate::blocking::Submitter;
 use crate::capacity::Budget;
 use crate::channel::{mpsc, oneshot};
 use crate::clock::NativeClock;
-use crate::driver::{self, Config, Driver, DroppedSent};
+use crate::driver::{Config, Driver, DroppedSent};
 #[cfg(feature = "movable")]
 use crate::sync::Arc;
 #[cfg(feature = "movable")]
@@ -182,10 +182,15 @@ fn prepare(start: Start) -> Result<(RingOwner, WorkerReport, ChaCha20Rng, Droppe
         driver.use_blocking(submitter);
     }
     if let Some(buffers) = receive_buffers {
-        let pool = buffers.pool(&budget).map_err(WorkerError::Buffers)?;
-        driver
-            .provide(pool)
-            .map_err(|error| WorkerError::Driver(driver::Error::System(error)))?;
+        let buffers = match role {
+            Role::Local => buffers,
+            #[cfg(feature = "movable")]
+            Role::Movable(_) => ReceiveBuffers {
+                streams: None,
+                ..buffers
+            },
+        };
+        buffers.provide(&mut driver, &budget)?;
     }
     let report = driver.report();
     let sent = driver.dropped_sent();

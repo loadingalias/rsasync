@@ -938,12 +938,9 @@ struct Direction {
 /// No identifier: the end of a list of the [`Shelf`].
 const NO_PLACE: u32 = u32::MAX;
 
-/// The buffers of the provided ring of a driver ([`Driver::provide`]), by their identifiers. The
-/// buffer of an identifier is in the kernel ring, or it is a filled buffer that the multishot
-/// receive of a stream keeps for its next receive ([`Shot::Multi`](super::Shot::Multi)), or the
-/// identifier is free. The kept buffers of the read direction of each stream are a list, oldest
-/// first. A buffer stays in the place of its identifier until a receive takes it, so a list moves
-/// no buffer, and a push allocates nothing.
+/// An identifier holds a whole slot, its remaining writable suffix, or a completed multishot
+/// buffer. Multishot buffers form a list per reader, oldest first. Adding a buffer moves no
+/// data and allocates nothing.
 #[derive(Debug, Default)]
 pub(super) struct Shelf {
     places: Box<[Place]>,
@@ -1003,6 +1000,24 @@ impl Shelf {
             place.buffer = Some(buffer);
         }
         Some(bid)
+    }
+
+    /// Linux released only this prefix. The same identifier still owns the writable suffix.
+    #[cfg(linux_kernel)]
+    #[expect(
+        unsafe_code,
+        reason = "the selected stream completion initialized exactly the prefix"
+    )]
+    pub(super) fn region(&mut self, bid: u16, len: usize) -> Option<Backing> {
+        let place = self.places.get_mut(usize::from(bid))?;
+        let mut buffer = place.buffer.take()?;
+        assert!(len < buffer.capacity());
+        // SAFETY: the receive filled len bytes starting at the previous end. No reference to
+        // the suffix escapes, even if the kernel has already started the next receive.
+        unsafe { buffer.set_initialized(len) };
+        let (head, tail) = buffer.split_prefix(len).expect("the receive initialized the prefix");
+        place.buffer = Some(tail);
+        Some(head)
     }
 
     /// Takes the buffer of `bid`, which the kernel filled for an operation, and frees the
@@ -2888,9 +2903,10 @@ impl Driver {
     /// Receives into a buffer that the kernel selects from the buffers of [`Driver::provide`] when
     /// the data comes, so the wait holds no buffer. The future gives that buffer as an exclusive
     /// backing with the received bytes initialized, so the caller can change them in place, for
-    /// example to decrypt them, and then freeze them with `Lease::from`, with no allocation. When
-    /// the backing, or its last lease or view, drops, on any thread, the buffer goes back to the
-    /// kernel. A drop of the future asks for a cancel.
+    /// example to decrypt them, and then freeze them with `Lease::from`, with no allocation.
+    /// With [`Driver::provide_with_regions`], a stream can receive part of a slot. The rest
+    /// stays in the ring. The slot returns after the kernel releases it and the last backing,
+    /// lease or view drops on any thread. A drop of the future asks for a cancel.
     ///
     /// When no buffer is free, the receive waits until one returns, also from another thread, and
     /// then receives: its data stays in the socket until then. A cancel and a close end the wait
@@ -3151,7 +3167,7 @@ impl Driver {
         };
         direction.current = direction.current.filter(|&id| table.runs(id));
         let now = direction.current.is_none() && direction.first.is_none() && !record;
-        let tag = Tag::new(Some(resource), kind);
+        let tag = Tag::socket(resource, kind, owned.medium, &self.report);
         #[cfg(linux_kernel)]
         let has_result = has_result || kind == Kind::Accept && resources.accepts.owns(resource);
         // An operation that waits, or that has its result here, pushes no entry now.
@@ -3235,13 +3251,9 @@ impl Driver {
         else {
             return Err((value, held));
         };
+        let tag = Tag::socket(resource, kind, owned.medium, &self.report);
         #[cfg(local_io)]
-        let tag = Tag {
-            consumer,
-            ..Tag::new(Some(resource), kind)
-        };
-        #[cfg(not(local_io))]
-        let tag = Tag::new(Some(resource), kind);
+        let tag = Tag { consumer, ..tag };
         let Ok(id) = table.begin(tag, Shape::Single) else {
             return Err((value, held));
         };
@@ -3250,7 +3262,7 @@ impl Driver {
             return Err((value, held));
         };
         direction.current = Some(id);
-        let group = selected.as_ref().map_or(0, |selected| selected.ring.group());
+        let group = tag.group;
         let slot_len = selected.as_ref().map_or(0, |selected| selected.len as usize);
         hook!(emit(crate::hook::Event::Submit {
             operation: super::OperationId {
@@ -3746,7 +3758,7 @@ impl Driver {
         if !self.room(1) {
             return false;
         }
-        let group = self.selected.as_ref().map_or(0, |selected| selected.ring.group());
+        let group = self.table.resources(id).map_or(super::GROUP, |tag| tag.group);
         let slot_len = self.selected.as_ref().map_or(0, |selected| selected.len as usize);
         // SAFETY: the entry names the loan, the lease, the regions, the message, or the peer
         // address in the resources of `id`, which the home keeps until its terminal event, and the

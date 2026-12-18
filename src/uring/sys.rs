@@ -152,6 +152,9 @@ pub(super) const IORING_ACCEPT_MULTISHOT: u16 = 1;
 pub(super) const IORING_ACCEPT_DONTWAIT: u16 = 1 << 1;
 #[cfg(linux_kernel)]
 pub(crate) const IORING_CQE_F_SOCK_NONEMPTY: u32 = 1 << 2;
+/// The kernel keeps the rest of this buffer, independently of `IORING_CQE_F_MORE`.
+#[cfg(linux_kernel)]
+pub(crate) const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
 pub(crate) const IORING_CQE_F_BUFFER: u32 = 1 << 0;
 pub(crate) const IORING_CQE_BUFFER_SHIFT: u32 = 16;
 pub(super) const IORING_CQE_F_MORE: u32 = 1 << 1;

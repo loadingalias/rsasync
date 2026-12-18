@@ -981,6 +981,172 @@ fn listen(driver: &mut Driver, address: &str) -> TcpListener {
         .expect("the test host binds loopback")
 }
 
+/// A local worker and the lazy driver of block_on must agree about the pool. A host without
+/// incremental rings must still give the caller whole, independent buffers.
+#[cfg(local_io)]
+#[test]
+fn incremental_streams_on_a_local_runtime_keep_whole_slots_on_other_backends() {
+    use crate::local;
+    use crate::runtime::{ReceiveBuffers, Runtime};
+
+    let whole = ReceiveBuffers::new(NonZeroU32::new(2).unwrap(), Layout::new::<[u8; 64]>());
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .receive_buffers(Some(
+            whole.with_stream_regions(NonZeroU32::MIN, Layout::new::<[u8; 4096]>()),
+        ))
+        .build()
+        .unwrap();
+    let worker = runtime.report().workers()[0].driver();
+    let enabled = worker.probed().contains(super::Feature::IncrementalBufferRings);
+    assert_eq!(worker.incremental_streams(), enabled);
+    runtime
+        .block_on(async {
+            let mut listener = local::TcpListener::bind("127.0.0.1:0".parse().unwrap(), TcpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let mut peer = std::net::TcpStream::connect(listener.local_addr()).unwrap();
+            let (mut stream, _) = listener.accept().unwrap().await.unwrap().unwrap();
+            peer.write_all(b"abc").unwrap();
+            let first = stream.recv_selected().unwrap().await.unwrap().unwrap();
+            peer.write_all(b"defg").unwrap();
+            let second = core::future::poll_fn(|cx| stream.poll_recv_selected(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((first.bytes(), second.bytes()), (&b"abc"[..], &b"defg"[..]));
+            if enabled {
+                assert_eq!(second.as_ptr(), first.as_ptr().wrapping_add(3));
+                assert_eq!((first.capacity(), second.capacity()), (3, 4));
+            } else {
+                assert_eq!((first.capacity(), second.capacity()), (64, 64));
+            }
+        })
+        .unwrap();
+}
+
+/// Two streams share one slot. A later write must wait for the last view, even if the first
+/// region has returned. The datagram ring makes progress independently.
+#[cfg(linux_kernel)]
+#[test]
+fn incremental_streams_never_overwrite_a_live_view_and_wake_at_its_last_drop() {
+    let mut driver = driver(Config::new().backend(super::Backend::IoUring));
+    let budget = pool_budget();
+    let pool = || LocalPool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 64]>()).unwrap();
+    let registered = driver.provide_with_regions(pool(), pool());
+    if linux_release() < (6, 12) {
+        assert_eq!(registered.unwrap_err().kind(), ErrorKind::Unsupported);
+        driver.provide(pool()).unwrap();
+        return;
+    }
+    registered.unwrap();
+    assert!(driver.report().incremental_streams());
+    assert_eq!(driver.report().receives(), Shot::Single);
+    let (mut one, mut first) = connected(&mut driver, "127.0.0.1:0");
+    let (mut two, mut second) = connected(&mut driver, "127.0.0.1:0");
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    first.write_all(b"head").unwrap();
+    let receive = driver.recv_selected(&mut one).unwrap();
+    let mut head = drive(&mut driver, receive).unwrap().unwrap();
+    let start = head.as_ptr();
+    assert_eq!((head.bytes(), head.capacity()), (&b"head"[..], 4));
+    head.bytes_mut().make_ascii_uppercase();
+    second.write_all(&[7; 60]).unwrap();
+    let receive = driver.recv_selected(&mut two).unwrap();
+    let last = Lease::from(drive(&mut driver, receive).unwrap().unwrap());
+    assert_eq!(last.as_ptr(), start.wrapping_add(4));
+    assert_eq!(last.bytes(), &[7; 60]);
+    assert_eq!(head.bytes(), b"HEAD");
+    let view = last.view(..4).unwrap();
+    drop(last);
+    drop(head);
+
+    first.write_all(&[9; 64]).unwrap();
+    let mut waiting = driver.recv_selected(&mut one).unwrap();
+    drive_until_completed(&mut driver);
+    assert_eq!(view.bytes(), &[7; 4], "a live stream view must retain the slot");
+    assert!(
+        Pin::new(&mut waiting)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+
+    sender.send_to(&[3; 64], socket.local_addr()).unwrap();
+    let datagram = driver.recv_selected_from(&mut socket).unwrap();
+    let (facts, whole) = drive(&mut driver, datagram).unwrap().unwrap();
+    assert!(!facts.truncated);
+    assert_eq!(whole.bytes(), &[3; 64]);
+    sender.send_to(b"next", socket.local_addr()).unwrap();
+    let datagram = driver.recv_selected_from(&mut socket).unwrap();
+    drive_until_completed(&mut driver);
+    drop(whole);
+    let (_, whole) = drive(&mut driver, datagram).unwrap().unwrap();
+    assert_eq!(whole.bytes(), b"next");
+
+    waiting.cancel();
+    let error = drive(&mut driver, waiting).unwrap().unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ECANCELED));
+    let mut waiting = driver.recv_selected(&mut one).unwrap();
+    waits_for_a_buffer(&mut driver, &mut waiting);
+    let release = thread::spawn(move || drop(view));
+    let next = drive(&mut driver, waiting).unwrap().unwrap();
+    release.join().unwrap();
+    assert_eq!((next.as_ptr(), next.bytes()), (start, &[9; 64][..]));
+}
+
+/// An abandoned region comes before later bytes. EOF and teardown leave the retained prefix
+/// and its charge with the caller, even with a large unused suffix in the ring.
+#[cfg(linux_kernel)]
+#[test]
+fn incremental_streams_preserve_a_dropped_receive_through_eof_and_teardown() {
+    let budget = Budget::new(NonZeroU64::new(128 << 10).unwrap());
+    let whole = LocalPool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 64]>()).unwrap();
+    let streams = LocalPool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 65536]>()).unwrap();
+    let mut driver = driver(Config::new().backend(super::Backend::IoUring));
+    if linux_release() < (6, 12) {
+        driver.provide(whole).unwrap();
+        drop(streams);
+    } else {
+        driver.provide_with_regions(whole, streams).unwrap();
+    }
+    let incremental = driver.report().incremental_streams();
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    peer.write_all(b"prefix").unwrap();
+    let receive = driver.recv_selected(&mut stream).unwrap();
+    drive_until_completed(&mut driver);
+    drop(receive);
+    let receive = driver.recv_selected(&mut stream).unwrap();
+    let prefix = drive(&mut driver, receive).unwrap().unwrap();
+    assert_eq!(prefix.bytes(), b"prefix");
+    let address = prefix.as_ptr();
+    let view = incremental.then(|| Lease::from(prefix));
+    peer.write_all(b"body").unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    let receive = driver.recv_selected(&mut stream).unwrap();
+    let body = drive(&mut driver, receive).unwrap().unwrap();
+    assert_eq!(body.bytes(), b"body");
+    if incremental {
+        assert_eq!(body.as_ptr(), address.wrapping_add(6));
+        assert_eq!(body.capacity(), 4);
+    }
+    drop(body);
+    let receive = driver.recv_selected(&mut stream).unwrap();
+    let eof = drive(&mut driver, receive).unwrap().unwrap();
+    assert!(eof.bytes().is_empty());
+    drop(eof);
+    driver.teardown().unwrap();
+    if let Some(view) = view {
+        assert_eq!(view.bytes(), b"prefix");
+        assert!(budget.bound() - budget.available() >= 65536);
+        drop(view);
+    }
+    assert_eq!(budget.available(), budget.bound());
+}
+
 /// A stream of the driver that a listener at `address` accepted, and its peer. The listener is
 /// closed.
 fn connected(driver: &mut Driver, address: &str) -> (TcpStream, std::net::TcpStream) {
