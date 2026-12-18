@@ -95,6 +95,17 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "twelve"):
             compare(pairs[:-1], 100)
 
+    def test_a_fall_in_resident_bytes_neither_wins_nor_erases_a_cpu_loss(self):
+        compare = runpy.run_path(str(Path(__file__).with_name("compare-streams.py")))["compare"]
+        ref = dict(pss=2048, cpu_us=5, uncharged=0)
+        slow = dict(ref, pss=1024, cpu_us=10)
+        pairs = [(slow, ref)] * 11 + [(dict(slow, pss=-1024), ref)]
+        cells = compare(pairs, 100)
+        self.assertEqual(cells["pss"]["outcome"], "inconclusive")
+        self.assertIsNone(cells["pss"]["r"])
+        self.assertAlmostEqual(cells["pss"]["candidate"], 10240 / 12)
+        self.assertEqual(cells["cpu_us"]["outcome"], "loss")
+
     def test_each_stream_reference_uses_its_own_lower_capacity(self):
         groups = runpy.run_path(str(Path(__file__).with_name("streams.py")))["groups"]
         capacity = dict(single=90000, regions=100000, multi=120000)

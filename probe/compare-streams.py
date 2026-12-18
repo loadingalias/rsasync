@@ -29,6 +29,11 @@ def compare(pairs, rate):
     cells = {}
     for key in sorted(pairs[0][0].keys() - {"uncharged"}):
         candidate, reference = zip(*[(a[key], b[key]) for a, b in pairs])
+        if key in ("pss", "drained") and min(candidate + reference) <= 0:
+            # A process can shed pages under load. Preserve every signed change without taking its log.
+            cells[key] = dict(candidate=fmean(candidate), reference=fmean(reference), outcome="inconclusive",
+                              reason="nonpositive PSS change", win=False, r=None, low=None, high=None)
+            continue
         require(min(candidate + reference) > 0, f"nonpositive {key}")
         ratios = [a / b if key == "throughput" else b / a for a, b in zip(candidate, reference)]
         tail = key in ("p99", "p999")

@@ -476,7 +476,9 @@ The peak describes this trace. Retaining a view for longer can exhaust the small
 
 Read a complete file with `python3 -I probe/compare-streams.py < target/retained-64.json`.
 The candidate uses incremental slots or, for pool sizing, the smaller incremental pool.
-The memory ratios use changes in PSS from the warm sample. The upper endpoints give uncharged bytes per connection.
+The PSS ratios use changes from the warm sample. The upper endpoints give uncharged bytes per connection.
+If any PSS change is zero or negative, keep the signed changes. The log ratio is undefined.
+Mark that metric inconclusive. It cannot pass the no-loss check. Keep every pair for the other metrics.
 Keep the output with its input. A metric win alone cannot qualify a default change.
 
 ## Recorder check
