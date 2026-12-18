@@ -8,6 +8,9 @@
 //! With `--bytes 64|4096`, each request repeats its worker, stream and scheduled instant.
 //! Verification uses the exact bytes sent, even across split or combined replies.
 //!
+//! With `--rate saturate` and `--bytes`, keep one request per stream outstanding.
+//! Use this closed loop for capacity and a numeric rate for latency.
+//!
 //! With `--connect-burst N`, groups of N slots start TCP connections at each scheduled instant.
 //! Each connection exchanges one unique 16-byte request. Latency includes the handshake and close.
 //!
@@ -47,8 +50,8 @@ const PENDING_BYTES: usize = 256 << 10;
 pub(crate) struct Plan {
     target: SocketAddr,
     connections: u32,
-    /// The offered requests each second, over all connections.
-    rate: f64,
+    /// Total requests per second, or one outstanding request per stream for capacity.
+    rate: Option<f64>,
     workers: u32,
     warmup: Duration,
     window: Duration,
@@ -73,7 +76,10 @@ impl Plan {
                 .then(|| value(arguments, "bytes"))
                 .transpose()?,
             connections: value(arguments, "connections")?,
-            rate: value(arguments, "rate")?,
+            rate: match value::<String>(arguments, "rate")?.as_str() {
+                "saturate" => None,
+                text => Some(text.parse().map_err(|_| "invalid rate")?),
+            },
             workers: value(arguments, "workers")?,
             warmup: Duration::from_secs(value(arguments, "warmup")?),
             window: Duration::from_secs(value(arguments, "window")?),
@@ -96,12 +102,14 @@ impl Plan {
         };
         if plan.workers == 0
             || plan.connections < plan.workers
-            || !plan.rate.is_finite()
-            || plan.rate <= 0.0
+            || plan.rate.is_some_and(|rate| !rate.is_finite() || rate <= 0.0)
             || plan.window.is_zero()
             || plan.window.checked_add(plan.warmup).is_none()
         {
             return Err("give at least one worker, a connection for each worker, a rate and a valid window".to_owned());
+        }
+        if plan.rate.is_none() && (plan.bytes.is_none() || plan.per_stream != 0 || !plan.slice.is_zero()) {
+            return Err("use --rate saturate with --bytes and persistent streams without slices".into());
         }
         if let Some(bytes) = plan.bytes
             && (!matches!(bytes, 64 | 4096) || plan.connect_burst.is_some())
@@ -234,11 +242,11 @@ pub(crate) fn run(plan: Plan) -> Result<(), String> {
     };
     writeln!(
         std::io::stdout().lock(),
-        "{{\"connections\":{},\"workers\":{},\"offered\":{:.0},\"achieved\":{achieved:.0},\
+        "{{\"connections\":{},\"workers\":{},\"offered\":{},\"achieved\":{achieved:.0},\
          \"scheduled\":{},\"requests\":{},\"latency_ns\":{},\"lag_ns\":{}{sliced}}}",
         plan.connections,
         plan.workers,
-        plan.rate,
+        plan.rate.map_or_else(|| "null".into(), |rate| format!("{rate:.0}")),
         total.lag.total(),
         total.latency.total(),
         percentiles(&total.latency),
@@ -272,7 +280,7 @@ async fn worker(plan: Plan, index: u32, start: Instant) -> Result<Stats, String>
         start,
         warm: nanos(plan.warmup),
         end: nanos(plan.warmup + plan.window),
-        mean: 1e9 * f64::from(plan.connections) / plan.rate,
+        mean: plan.rate.map_or(0.0, |rate| 1e9 * f64::from(plan.connections) / rate),
         slice: nanos(plan.slice),
     };
     let pacer = Rc::new(Pacer::new(count));
@@ -297,6 +305,10 @@ async fn worker(plan: Plan, index: u32, start: Instant) -> Result<Stats, String>
         };
         let task = if let Some(burst) = plan.connect_burst {
             task::spawn_local(connection.churn(plan.seed, index, burst.get()))
+                .map_err(|refused| format!("spawn: {:?}", refused.reason()))?
+        } else if let (None, Some(size)) = (plan.rate, plan.bytes) {
+            let stream = connect(plan.target, options).await?;
+            task::spawn_local(connection.saturate(stream, size))
                 .map_err(|refused| format!("spawn: {:?}", refused.reason()))?
         } else {
             let stream = connect(plan.target, options).await?;
@@ -464,6 +476,46 @@ impl Connection {
         Ok(())
     }
 
+    fn header(&self) -> Result<[u8; 16], String> {
+        let mut header = [0; 16];
+        header[..4].copy_from_slice(&self.worker.to_le_bytes());
+        let slot = u32::try_from(self.slot).map_err(|error| error.to_string())?;
+        header[4..8].copy_from_slice(&slot.to_le_bytes());
+        Ok(header)
+    }
+
+    /// Refill one place only after the exact reply arrives. Check for extra bytes through EOF.
+    async fn saturate(self, mut stream: TcpStream, size: usize) -> Result<(), String> {
+        let (mut read, mut write) = stream.split();
+        let mut header = self.header()?;
+        let mut buffer = Backing::from(Vec::with_capacity(size + 1));
+        let mut at = 1;
+        while at < self.schedule.end {
+            self.offer(at).await;
+            header[8..].copy_from_slice(&at.to_le_bytes());
+            let request = send_all(&mut write, Lease::from(header.repeat(size / header.len()))).await?;
+            buffer.truncate(0);
+            while buffer.initialized() < size {
+                buffer = receive_chunk(&mut read, buffer)
+                    .await?
+                    .ok_or("the stream closed in a reply")?;
+            }
+            if buffer.bytes() != request.bytes() {
+                return Err("the reply differs from the request".into());
+            }
+            let now = elapsed(self.schedule.start);
+            self.reply(at, now);
+            at = now.max(at.saturating_add(1));
+        }
+        self.pacer.finish();
+        shutdown(write).await?;
+        buffer.truncate(0);
+        if receive_chunk(&mut read, buffer).await?.is_some() {
+            return Err("a response came with no request".into());
+        }
+        Ok(())
+    }
+
     /// Sends and receives at one time until the end of the schedule, and closes the stream. With
     /// [`Connection::per_stream`], each stream closes after that many requests, and the connection
     /// reconnects before the next scheduled send. Use `--connect-burst` to time the handshake.
@@ -507,13 +559,7 @@ impl Connection {
         let schedule = &self.schedule;
         let size = self.bytes.unwrap_or(1024);
         let fixed = self.bytes.is_none().then(|| Lease::from(vec![PAYLOAD; size]));
-        let mut header = [0; 16];
-        header[..4].copy_from_slice(&self.worker.to_le_bytes());
-        header[4..8].copy_from_slice(
-            &u32::try_from(self.slot)
-                .map_err(|error| error.to_string())?
-                .to_le_bytes(),
-        );
+        let mut header = self.header()?;
         let mut at = *next;
         let mut sent = 0_u64;
         let mut result = Ok(());
@@ -544,11 +590,7 @@ impl Connection {
             self.pacer.finish();
         }
         // The server closes its stream after the end of this one, which ends the receive.
-        let shutdown = write.shutdown_write().map_err(|error| format!("shutdown: {error:?}"))?;
-        shutdown
-            .await
-            .map_err(|error| format!("shutdown: {error:?}"))?
-            .map_err(|error| format!("shutdown: {error}"))?;
+        shutdown(write).await?;
         result
     }
 
@@ -558,13 +600,10 @@ impl Connection {
         let mut partial = 0_usize;
         loop {
             buffer.truncate(0);
-            let receive = read.recv(buffer).map_err(|error| format!("recv: {error:?}"))?;
-            let (count, back) = receive.await.map_err(|error| format!("recv: {error:?}"))?;
-            buffer = back;
-            let count = count.map_err(|error| format!("recv: {error}"))?;
-            if count == 0 {
+            let Some(back) = receive_chunk(&mut read, buffer).await? else {
                 return (partial == 0).ok_or_else(|| "the stream closed in a reply".into());
-            }
+            };
+            buffer = back;
             let now = elapsed(self.schedule.start);
             let mut replies = buffer.bytes();
             let mut waiting = waiting.borrow_mut();
@@ -586,6 +625,22 @@ impl Connection {
             }
         }
     }
+}
+
+async fn receive_chunk(read: &mut ReadHalf<'_>, buffer: Backing) -> Result<Option<Backing>, String> {
+    let receive = read.recv(buffer).map_err(|error| format!("recv: {error:?}"))?;
+    let (count, back) = receive.await.map_err(|error| format!("recv: {error:?}"))?;
+    let count = count.map_err(|error| format!("recv: {error}"))?;
+    Ok((count != 0).then_some(back))
+}
+
+async fn shutdown(mut write: WriteHalf<'_>) -> Result<(), String> {
+    write
+        .shutdown_write()
+        .map_err(|error| format!("shutdown: {error:?}"))?
+        .await
+        .map_err(|error| format!("shutdown: {error:?}"))?
+        .map_err(|error| format!("shutdown: {error}"))
 }
 
 /// Sends each byte of `lease` on `write`, and gives the lease back.

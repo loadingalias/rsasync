@@ -1,4 +1,4 @@
-"""Verify selected stream buffers and calibrate offers. No paired verdict comes from this file."""
+"""Verify selected stream buffers, calibrate offers and record fresh paired processes."""
 
 from contextlib import contextmanager
 import json
@@ -22,7 +22,7 @@ PROBE = "target/release/probe"
 def serve(row, mode, size, retain, audit, cpu=None):
     args = [] if cpu is None else ["taskset", "-c", str(cpu)]
     args += [PROBE, "server", "--workers", "1", "--port", "0", "--completions", "64",
-             "--receives", mode, "--stream-slots", str(SLOTS), "--record"]
+             "--receives", mode, "--stream-slots", str(row.get("slots", SLOTS)), "--record"]
     if cpu is not None:
         args += ["--backend", "io_uring"]
     if retain:
@@ -85,7 +85,7 @@ def check_slots(end, mode):
 def client(row, port, rate, cpus, warmup, window):
     args = ["taskset", "-c", ",".join(map(str, cpus)), PROBE, "client", "--target", f"127.0.0.1:{port}",
             "--workers", str(len(cpus)), "--connections", str(CONNECTIONS), "--rate", str(rate),
-            "--warmup", str(warmup), "--window", str(window), "--seed", "627", "--bytes", str(row["size"])]
+            "--warmup", str(warmup), "--window", str(window), "--seed", str(row.get("seed", 627)), "--bytes", str(row["size"])]
     row.update(client=args, rate=rate)
     return process(*args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -96,44 +96,56 @@ def finish(row, generator, timeout):
     require(generator.returncode == 0, f"client failed: {stderr}")
     row["result"] = result = json.loads(stdout)
     require(result["bytes"] == row["size"] and result["connections"] == CONNECTIONS, "wrong workload")
-    rec["check_load"](result, row["rate"])
+    if row["rate"] == "saturate":
+        require(result["offered"] is None and result["achieved"] > 0, "expected a capacity run")
+        require(result["verified"] >= result["requests"] == result["scheduled"] > 0, "missing reply at capacity")
+    else:
+        rec["check_load"](result, row["rate"])
 
 
-def diagnostics(row, mode, size, cpus):
-    """Count actual kernel receives and waits. Include connect, one memory sample and drain."""
+def observe(row, mode, size, cpus, retain, rate, *, audit=False):
+    """Measure the whole process through drain. Only diagnostics trace ownership and kernel calls."""
     submit, wait = "io_uring:io_uring_submit_req", "io_uring:io_uring_complete"
     hardware = ("instructions:u", "instructions:k")
-    with serve(row, mode, size, True, True, cpus[0]) as (server, port):
+    warmup, window = (0, 4) if audit else (5, 30)
+    with serve(row, mode, size, retain, audit, cpus[0]) as (server, port):
         snapshot = rec["snapshot"]
         row["warm"] = snapshot(server, port)
         perf = ["sudo", "-n", "perf", "stat", "-x", ";"]
-        row["task"] = perf + ["-p", str(server.pid), "-e", "task-clock",
-                              "-e", submit, "--filter", "opcode == 27", "-e", wait, "--filter", "res == -105"]
+        row["task"] = perf + ["-p", str(server.pid), "-e", "task-clock"]
+        if audit:
+            row["task"] += ["-e", submit, "--filter", "opcode == 27", "-e", wait, "--filter", "res == -105"]
         row["cpu"] = perf + ["-C", str(cpus[0]), "-e", ",".join(hardware)]
         def stat(command):
-            return process(*command, "--", "sleep", "10", stderr=subprocess.PIPE, text=True)
+            return process(*command, "--", "sleep", str(warmup + window + 6), stderr=subprocess.PIPE, text=True)
         with stat(row["task"]) as task, stat(row["cpu"]) as cpu:
             time.sleep(0.5)
-            with client(row, port, 20000, cpus[1:], 0, 4) as generator:
-                time.sleep(5)
+            with client(row, port, rate, cpus[1:], warmup, window) as generator:
+                time.sleep(3 + warmup + window // 2)
                 row["active"] = snapshot(server, port)
-                row["active_slots"] = slots(server)
-                finish(row, generator, 6)
+                if audit:
+                    row["active_slots"] = slots(server)
+                finish(row, generator, window // 2 + 5)
             row["drained"] = snapshot(server, port)
-            row["end_slots"] = end = slots(server)
+            if audit:
+                row["end_slots"] = end = slots(server)
             covered = task.poll() is None and cpu.poll() is None
             for name, monitor in [("task_log", task), ("cpu_log", cpu)]:
                 row[name] = monitor.communicate(timeout=6)[1]
             require(task.returncode == cpu.returncode == 0, row["task_log"] + row["cpu_log"])
             require(covered, "perf stopped before drain")
-        row["counts"] = rec["counters"](row["task_log"], ("task-clock", submit, wait), allow_zero=[wait])
+        events = ("task-clock", submit, wait) if audit else ("task-clock",)
+        row["counts"] = rec["counters"](row["task_log"], events, allow_zero=[wait])
         row["counts"].update(rec["counters"](row["cpu_log"], hardware))
         require(row["warm"]["connected"] == row["drained"]["connected"] == 0, "sockets did not drain")
         require(row["active"]["connected"] == CONNECTIONS, "missing active sockets")
-        require(end["bytes"] == row["result"]["verified"] * size, "server and client byte counts differ")
-        require(end["views"] > 0 and end["retained"] == 0, "missing or retained views at drain")
-        check_slots(end, mode)
-        print("diagnostic", mode, size, row["counts"], end, flush=True)
+        if rate == "saturate":
+            require(row["counts"]["task-clock"] >= (warmup + window) * 950, "server CPU below 95% at capacity")
+        if audit:
+            require(end["bytes"] == row["result"]["verified"] * size, "server and client byte counts differ")
+            require(bool(end["views"]) == retain and end["retained"] == 0, "wrong view count at drain")
+            check_slots(end, mode)
+            print("diagnostic", mode, size, row["counts"], end, flush=True)
 
 
 def quiet(data):
@@ -152,26 +164,71 @@ def quiet(data):
     raise ValueError("host did not become quiet")
 
 
-def calibrate(data):
-    cpus = data["cpus"]
-    require(len(cpus) == 4, "expected one control, one server and two generator CPUs")
-    os.sched_setaffinity(0, {cpus[0]})
-    cpus = cpus[1:]
-    data.update(server_cpu=cpus[0], generator_cpus=cpus[1:], slots=SLOTS, slot_bytes=SLOT,
+def setup(data):
+    # Do not put a client on the server's other hardware thread.
+    cores = {}
+    for cpu in data["cpus"]:
+        siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text().strip()
+        cores.setdefault(siblings, cpu)
+    require(len(cores) >= 4, "need four separate cores")
+    control, *cpus = list(cores.values())[:4]
+    os.sched_setaffinity(0, {control})
+    data.update(control_cpu=control, server_cpu=cpus[0], generator_cpus=cpus[1:], slots=SLOTS, slot_bytes=SLOT,
                 polling_cores=0, application_payload_copies=0, headroom_offer=1.25,
                 copy_evidence="send_all takes the lease from recv_selected. The kernel still copies the bytes.")
-    modes = ("single", "regions", "multi")
-    def row(stage):
-        item = dict(stage=stage)
+    def row(stage, **fields):
+        item = dict(stage=stage, **fields)
         data.setdefault("runs", []).append(item)
         return item
-    for size in (64, 4096):
+    return cpus, row
+
+
+MODES = ("single", "regions", "multi")
+
+
+def groups(capacity):
+    """Share one observation only when both references need the same offer."""
+    rates = {}
+    for mode in ("single", "multi"):
+        rate = min(capacity[mode], capacity["regions"]) * 7 // 10
+        rates.setdefault(rate, ["regions"]).append(mode)
+    return rates
+
+
+def series(data, size, retain):
+    cpus, row = setup(data)
+    for mode in MODES:
+        verify(row("ownership"), mode, size, cpus[0])
+    quiet(data)
+    capacity = {}
+    for mode in MODES:
+        observe(row("diagnostics"), mode, size, cpus, retain, 20000, audit=True)
+        sample = row("capacity")
+        observe(sample, mode, size, cpus, retain, "saturate")
+        capacity[mode] = sample["result"]["achieved"]
+        print("capacity", mode, capacity[mode], flush=True)
+    offers = groups(capacity)
+    for rate, modes in offers.items():
+        headroom = (rate * 5 + 3) // 4
         for mode in modes:
+            observe(row("headroom"), mode, size, cpus, retain, headroom)
+            print("headroom", mode, headroom, flush=True)
+    for rate, modes in [("saturate", list(MODES)), *offers.items()]:
+        for i in range(12):
+            for mode in modes if i % 2 == 0 else reversed(modes):
+                observe(row("trial", pair=i, seed=628 + i), mode, size, cpus, retain, rate)
+            print("pair", rate, i + 1, "complete", flush=True)
+
+
+def calibrate(data):
+    cpus, row = setup(data)
+    for size in (64, 4096):
+        for mode in MODES:
             verify(row("ownership"), mode, size, cpus[0])
     quiet(data)
     for size in (64, 4096):
-        for mode in modes:
-            diagnostics(row("diagnostics"), mode, size, cpus)
+        for mode in MODES:
+            observe(row("diagnostics"), mode, size, cpus, True, 20000, audit=True)
     # These bounded offers check the generator. They never establish saturation or a winner.
     for size in (64, 4096):
         for rate in (56000, 70000, 80000):
@@ -189,6 +246,11 @@ if __name__ == "__main__":
         PROBE = sys.argv[1]
         for request in (64, 4096):
             verify({}, "single", request)
-    else:
+    elif len(sys.argv) == 3:
         with rec["record"](Path(sys.argv[2]), sys.argv[1], "R627 calibration", "TCP stream slots") as samples:
             calibrate(samples)
+    elif len(sys.argv) == 5 and sys.argv[3] in ("64", "4096") and sys.argv[4] in ("immediate", "retain"):
+        with rec["record"](Path(sys.argv[2]), sys.argv[1], "R627", "TCP stream slots") as samples:
+            series(samples, int(sys.argv[3]), sys.argv[4] == "retain")
+    else:
+        sys.exit("streams.py REVISION FILE [64|4096 immediate|retain]")

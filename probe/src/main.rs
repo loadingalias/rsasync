@@ -78,7 +78,7 @@ fn main() -> Result<(), String> {
         _ => Err(
             "usage: probe build | probe server --workers N --port P --completions N [--accepts single|multi] \
                   [--receives pool|single|multi|regions] [--record --stream-slots N [--retain 64|4096] [--audit]] [--movable N --bursts \
-                  none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND \
+                  none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND|saturate \
                   --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] [--bytes 64|4096] [--per-stream N|--connect-burst N] | \
                   probe file --path FILE --op read|write --block BYTES --size BYTES \
                   --count N --seed N --drive turn|spin [--depth N] | probe time publish|read|check"

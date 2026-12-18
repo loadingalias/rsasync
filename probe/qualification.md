@@ -443,6 +443,30 @@ The server makes no application payload copy. The kernel can still copy bytes.
 Use `python3 -I probe/streams.py target/debug/probe` for the whole-slot ownership check on macOS or Linux.
 Use `python3 -I probe/test_record.py target/debug/probe` to check the client against missing, partial, corrupt and replayed replies.
 
+### Capacity and paired trials
+
+Use a quiet Linux host with four separate cores. Use a unique file for each size and retention policy.
+The recorder chooses the first hardware thread of each core for control, the server and two client workers.
+Keep the other hardware threads idle. Use the calibration build command above.
+
+```sh
+python3 -u -I probe/streams.py "$revision" target/retained-64.json 64 retain
+```
+
+1. Select `64` or `4096` and `immediate` or `retain`. Keep the same slot count, ownership checks and separate diagnostics.
+2. Measure capacity with `--rate saturate`. Keep one request outstanding per stream. Send the next request after the full verified reply.
+   Require all replies through EOF and at least 95% of one server CPU over the traffic duration.
+   Record a null offer. Use only the independent numeric schedule for latency.
+3. For each whole-slot mode, take 70% of the lower capacity in requests per second. Round down to an integer.
+   Check the generator at 125% of that offer, rounded up, on each affected mode. Stop on an invalid observation.
+4. Follow the [common method](#common-method) at saturation and at each numeric offer.
+   Use fresh processes, five seconds of warmup and a 30-second window.
+   Use seed 627 for calibration and 628 through 639 for trials. Reverse the mode order each round.
+   Share an incremental observation across references only at the same setting and offer.
+5. Count server task time and instructions on its CPU over connect, traffic, one loaded sample and drain.
+   Divide by all verified replies in that interval. Use window completions for throughput.
+   Take the loaded memory sample halfway through the window. Keep each raw counter and the socket queues.
+
 ## Recorder check
 
 Use one quiet Linux ARM64 VM with four CPUs, perf, iproute2 and the pinned Rust tools.
