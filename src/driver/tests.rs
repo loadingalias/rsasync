@@ -3346,8 +3346,8 @@ fn selected_udp_polls_return_the_worker_slot_and_the_datagram_facts() {
     assert!(matches!(task.join_blocking(), Outcome::Completed(())));
 }
 
-/// The first receive drops after completion. Later receives must drain the same multishot
-/// submission in order, including a zero-length datagram and a truncated datagram.
+/// A dropped receive leaves each datagram in order. An empty datagram can end the kernel
+/// submission. The next selected receive must still get a new datagram.
 #[cfg(linux_kernel)]
 #[test]
 fn multishot_udp_preserves_each_source_and_extent_after_drop() {
@@ -3369,9 +3369,18 @@ fn multishot_udp_preserves_each_source_and_extent_after_drop() {
         let pending = driver.recv_selected_from(&mut socket).unwrap();
         driver.turn().unwrap();
         peer.send_to(b"first", local).unwrap();
-        other.send_to(b"", local).unwrap();
-        peer.send_to(&[9; 65], local).unwrap();
-        drive_until_completed(&mut driver);
+        other.send_to(&[9; 65], local).unwrap();
+        peer.send_to(b"", local).unwrap();
+        // All three must reach selected slots before the caller can switch to a larger buffer.
+        let bound = Bound::new();
+        let mut completed = 0;
+        while completed < 3 {
+            let turn = driver.turn().unwrap();
+            completed += turn.completed();
+            if completed < 3 && !turn.more() {
+                bound.wait(&mut driver, || "three multishot datagrams".to_owned());
+            }
+        }
         drop(pending);
         driver.turn().unwrap();
         let selected = driver.recv_selected_from(&mut socket).unwrap();
@@ -3383,21 +3392,28 @@ fn multishot_udp_preserves_each_source_and_extent_after_drop() {
             (peer.local_addr().unwrap(), &b"first"[..])
         );
         drop(buffer);
+        let (facts, bytes) = receive(&mut driver, &mut socket, 128);
+        assert_eq!(
+            (facts.source, facts.len, facts.truncated),
+            (other.local_addr().unwrap(), 64, true)
+        );
+        assert_eq!(bytes, [9; 64]);
         let batch = driver.recv_batch(&mut socket, Arrivals::with_capacity(1)).unwrap();
         let (count, arrivals) = drive(&mut driver, batch).unwrap();
         assert_eq!(count.unwrap(), 1);
         let (empty, facts) = &arrivals.datagrams()[0];
         assert_eq!(
             (facts.source, facts.len, facts.truncated),
-            (other.local_addr().unwrap(), 0, false)
+            (peer.local_addr().unwrap(), 0, false)
         );
         assert!(empty.bytes().is_empty());
-        let (facts, bytes) = receive(&mut driver, &mut socket, 128);
+        let next = driver.recv_selected_from(&mut socket).unwrap();
+        other.send_to(b"next", local).unwrap();
+        let (facts, buffer) = drive(&mut driver, next).unwrap().unwrap();
         assert_eq!(
-            (facts.source, facts.len, facts.truncated),
-            (peer.local_addr().unwrap(), 64, true)
+            (facts.source, buffer.bytes()),
+            (other.local_addr().unwrap(), &b"next"[..])
         );
-        assert_eq!(bytes, [9; 64]);
         let close = driver.close_udp(socket).unwrap();
         drive(&mut driver, close).unwrap();
     }
