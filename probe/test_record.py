@@ -55,12 +55,13 @@ def build_records():
 
 
 class Evidence(unittest.TestCase):
-    def test_pool_comparison_refuses_a_repeated_full_pool_or_a_missing_trial(self):
+    def test_pool_comparison_requires_the_measured_ring_and_matched_trials(self):
         report = runpy.run_path(str(Path(__file__).with_name("compare-streams.py")))["report"]
         runs = []
         def add(stage, slots, rate, pair=0):
             reply = dict(offered=rate, achieved=rate, verified=rate, scheduled=rate, requests=rate,
-                         latency_ns=dict(p99=10, p999=20), lag_p99_ns_by_half=[10, 10])
+                         bytes=64, connections=1024, workers=2, latency_ns=dict(p99=10, p999=20),
+                         lag_p99_ns_by_half=[10, 10])
             runs.append(dict(stage=stage, mode="regions", size=64, retain=True, audit=stage == "diagnostics",
                              pair=pair, seed=628 + pair, rate=rate, exit=0, result=reply, end_slots=dict(peak=49),
                              server=["--stream-slots", str(slots)], warm=dict(pss_bytes=1, charged_bytes=1),
@@ -77,6 +78,11 @@ class Evidence(unittest.TestCase):
         self.assertAlmostEqual(report(data)[100]["regions"]["charged"]["r"], 1536 / 65)
         with self.assertRaisesRegex(ValueError, "expected trial"):
             report(dict(data, runs=runs[:-1]))
+        with self.assertRaisesRegex(ValueError, "invalid ring"):
+            report(dict(data, runs=[runs[0], dict(runs[1], end_slots=dict(peak=2)), *runs[2:]]))
+        with self.assertRaisesRegex(ValueError, "wrong workload"):
+            wrong = dict(runs[-1]["result"], connections=1)
+            report(dict(data, runs=[*runs[:-1], dict(runs[-1], result=wrong)]))
         runs[-1]["server"][-1] = "1536"
         with self.assertRaisesRegex(ValueError, "pool size"):
             report(data)

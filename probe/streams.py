@@ -94,11 +94,17 @@ def finish(row, generator, timeout):
     stdout, stderr = generator.communicate(timeout=timeout)
     row.update(exit=generator.returncode, stdout=stdout, stderr=stderr)
     require(generator.returncode == 0, f"client failed: {stderr}")
-    row["result"] = result = json.loads(stdout)
-    require(result["bytes"] == row["size"] and result["connections"] == CONNECTIONS, "wrong workload")
+    row["result"] = json.loads(stdout)
+    check_reply(row)
+
+
+def check_reply(row):
+    result = row["result"]
+    require(result["bytes"] == row["size"] in (64, 4096) and result["connections"] == CONNECTIONS
+            and result["workers"] == 2, "wrong workload")
+    require(result["verified"] >= result["requests"] == result["scheduled"] > 0, "missing replies")
     if row["rate"] == "saturate":
         require(result["offered"] is None and result["achieved"] > 0, "expected a capacity run")
-        require(result["verified"] >= result["requests"] == result["scheduled"] > 0, "missing reply at capacity")
     else:
         rec["check_load"](result, row["rate"])
 
@@ -195,6 +201,12 @@ def groups(capacity):
     return rates
 
 
+def pool_slots(peak):
+    """Round up to a power of two and reserve one whole slot."""
+    require(0 < peak < SLOTS, "invalid slot peak")
+    return 1 + (1 << (peak - 1).bit_length())
+
+
 def series(data, size, retain, fixed=None):
     cpus, row = setup(data)
     modes = MODES if fixed is None else ("regions",)
@@ -215,8 +227,7 @@ def series(data, size, retain, fixed=None):
         require(fixed > 0, "expected a calibrated offer")
         sample = row("diagnostics")
         observe(sample, "regions", size, cpus, retain, fixed, audit=True)
-        # The kernel ring has a power of two entries. Reserve the separate whole slot too.
-        small = 1 + (1 << (sample["end_slots"]["peak"] - 1).bit_length())
+        small = pool_slots(sample["end_slots"]["peak"])
         require(small < SLOTS, "no smaller ring covers the observed peak")
         data.update(small=small, fixed=fixed)
         observe(row("diagnostics", slots=small), "regions", size, cpus, retain, fixed, audit=True)

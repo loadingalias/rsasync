@@ -65,12 +65,9 @@ def report(data):
         if rate is not None:
             require(row["rate"] == rate and row["exit"] == 0, "wrong offer or failed client")
             require(row["audit"] == (stage == "diagnostics"), "wrong instrumentation")
-            reply = row["result"]
-            require(reply["verified"] >= reply["scheduled"] == reply["requests"] > 0, "missing replies")
+            probe["check_reply"](row)
             if rate == "saturate":
-                require(reply["offered"] is None and row["counts"]["task-clock"] >= 33250, "invalid capacity")
-            else:
-                rec["check_load"](reply, rate)
+                require(row["counts"]["task-clock"] >= 33250, "invalid capacity")
         return row
 
     for mode in modes:
@@ -78,7 +75,7 @@ def report(data):
     if sizing:
         rate = data["fixed"]
         full = take("diagnostics", "regions", rate)
-        require(data["small"] < data["slots"] and data["small"] - 1 >= full["end_slots"]["peak"], "invalid ring")
+        require(data["small"] == probe["pool_slots"](full["end_slots"]["peak"]) < data["slots"], "invalid ring")
         take("diagnostics", "small", rate)
         candidate = "small"
         offers = {rate: ("small", "regions")}

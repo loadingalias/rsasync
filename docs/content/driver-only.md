@@ -427,13 +427,28 @@ See [Close](tcp.md#close).
 
 Whole slots remain the default. On Linux with native io_uring delivery and `Feature::IncrementalBufferRings`,
 you can give stream sockets a separate pool. Each selected receive submits once (`Shot::Single`).
-Use this option for short arrivals into large slots when you can release views promptly.
+Try this option when short arrivals keep too many large slots in use.
+At the same request rate, compare CPU per reply, both pool charges, resident memory and tail latency.
+A packed slot can touch more memory pages than a slot that receives only one short message.
+
+In a Linux 7.0 loopback test, 1,024 streams used 64 KiB slots.
+Each stream kept 16 bytes of every 32nd 64-byte reply until 32 more replies arrived.
+The table compares whole-slot multishot receives with incremental receives at the same pool budget.
+Memory is the mean loaded proportional set size of the server. Latency runs from the scheduled send through the full reply.
+
+| Host | Requests/s | Memory in MiB (whole → incremental) | p99 in µs (whole → incremental) |
+| --- | ---: | ---: | ---: |
+| ARM64 c8g.xlarge | 158,301 | 96.77 → 33.01 | 67.5 → 120.7 |
+| x64 c8i.4xlarge | 184,403 | 16.53 → 30.49 | 78.9 → 116.3 |
+
+Incremental receives used more CPU per reply on both hosts. Keep whole slots if the extra work exceeds your limits.
 
 1. Prepare two [local pools](buffer-ownership.md). Charge both to your budget.
 2. Call `driver.provide_with_regions(whole, streams)` before the first selected receive. This replaces `driver.provide(whole)`.
    The first pool supplies whole slots for datagrams and pipes. The second supplies stream regions.
-3. Check `driver.report().incremental_streams()`. On an unsupported driver the call returns `Unsupported` and drops both pools.
+   On an unsupported driver, `provide_with_regions` returns `Unsupported` and drops both pools.
    To keep the default there, check the probe and delivery mode before allocating the second pool.
+3. Check that `driver.report().incremental_streams()` returns `true`.
 4. Call `recv_selected` as usual. You can modify each returned region in place and then call `Lease::from` to share it.
 
 Linux can fill the rest of the same slot from another stream. A receive can be shorter than the configured slot.
@@ -447,7 +462,7 @@ An empty stream pool still lets datagrams and pipes use the whole slots.
 For a runtime, pass `ReceiveBuffers::new(slots, slot).with_stream_regions(stream_slots, stream_slot)` to
 `Builder::receive_buffers` inside `Some`. Each eligible local worker and the driver of `block_on` charge both pools.
 Movable workers, controlled delivery and backends without the feature use only the original pool.
-Check each worker's [report](capability-report.md). The performance comparison is open.
+Check each worker's [report](capability-report.md).
 
 ## Limits that you set
 
