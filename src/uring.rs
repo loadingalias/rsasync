@@ -328,6 +328,15 @@ impl Sqe {
         }
     }
 
+    /// Drain pending connections without waiting. A shared address would race the next accept.
+    #[cfg(linux_kernel)]
+    pub(crate) fn accept_pending(fd: RawFd) -> Self {
+        Self {
+            ioprio: sys::IORING_ACCEPT_MULTISHOT | sys::IORING_ACCEPT_DONTWAIT,
+            ..Self::accept(fd, core::ptr::null_mut(), core::ptr::null_mut())
+        }
+    }
+
     /// A receive of up to `len` bytes from the socket `fd` into `buffer` (`IORING_OP_RECV`).
     pub(crate) fn recv(fd: RawFd, buffer: *mut u8, len: u32) -> Self {
         Self {
@@ -1033,6 +1042,20 @@ impl Ring {
             pipe_nowait: probe_pipe_nowait(),
             absolute_timer: self.register_clock(crate::time::Suspend::Pauses),
         })
+    }
+
+    /// A non-socket reaches ENOTSOCK only after the kernel accepts both flags.
+    /// On a single issuer, the completion head cannot move during this nonwaiting call.
+    /// Each extra result needs a free slot. The terminal result can carry one more descriptor.
+    #[expect(unsafe_code, reason = "the wake descriptor stays open during the probe")]
+    pub(crate) fn accept_limit(&mut self, wake: &std::fs::File) -> io::Result<usize> {
+        const ENOTSOCK: i32 = 88;
+        let entry = Sqe::accept_pending(wake.as_raw_fd());
+        // SAFETY: the new ring is empty. The entry names no memory and the eventfd cannot accept.
+        unsafe { self.push(&entry) }.map_err(|_| io::ErrorKind::WouldBlock)?;
+        self.submit_all(1)?;
+        let supported = self.completions().next().is_some_and(|cqe| cqe.res == -ENOTSOCK);
+        Ok(if supported { self.cq_mask as usize + 2 } else { 0 })
     }
 
     /// The opcode table of the kernel (`IORING_REGISTER_PROBE`).

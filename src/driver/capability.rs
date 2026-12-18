@@ -270,13 +270,14 @@ pub enum Files {
     Registered,
 }
 
-/// How the receives of a stream into kernel-selected buffers run
-/// ([`Config::receives`](super::Config::receives)).
+/// How the driver submits selected receives and TCP accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Shot {
-    /// One submission for each receive.
+    /// One submission per operation. This is the default for UDP and TCP accepts.
     Single,
-    /// One multishot receive for each stream, on io_uring: the first receive arms it, and it stays
+    /// A single submission can produce several results. See [`Config::accepts`](super::Config::accepts)
+    /// and [`Config::datagram_receives`](super::Config::datagram_receives) for TCP accepts and UDP.
+    /// On io_uring, the first selected receive on a stream arms it, and it stays
     /// armed in the read direction of the stream. The kernel takes a provided buffer for each
     /// arrival of bytes, and each filled buffer goes to the receive that waits, or stays in the
     /// direction for the next receive, in order. So a receive in steady state submits nothing, and
@@ -303,6 +304,7 @@ pub struct Report {
     files: Files,
     receives: Shot,
     datagram_receives: Shot,
+    accepts: Shot,
 }
 
 impl Report {
@@ -317,6 +319,7 @@ impl Report {
             files: Files::Plain,
             receives: Shot::Single,
             datagram_receives: Shot::Single,
+            accepts: Shot::Single,
         }
     }
 
@@ -326,14 +329,21 @@ impl Report {
         Self { files, ..self }
     }
 
-    /// The same report, with the receives `receives` in use.
+    /// The socket modes that the backend can use.
     #[cfg(linux_kernel)]
-    pub(super) const fn with_receives(self, receives: Shot, datagram_receives: Shot) -> Self {
+    pub(super) const fn with_sockets(self, receives: Shot, datagram_receives: Shot, accepts: Shot) -> Self {
         Self {
             receives,
             datagram_receives,
+            accepts,
             ..self
         }
+    }
+
+    /// The TCP accept mode. [`Shot::Multi`] drains a burst only when the kernel signals a backlog.
+    #[must_use]
+    pub const fn accepts(&self) -> Shot {
+        self.accepts
     }
 
     /// The selected UDP receive mode for driver and local sockets. Movable sockets use single receives.
@@ -488,6 +498,7 @@ impl fmt::Debug for Report {
             .field("files", &self.files)
             .field("receives", &self.receives)
             .field("datagram_receives", &self.datagram_receives)
+            .field("accepts", &self.accepts)
             .finish()
     }
 }

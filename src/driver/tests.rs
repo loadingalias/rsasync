@@ -1127,25 +1127,23 @@ fn the_multishot_receive_never_writes_a_buffer_that_a_caller_holds() {
     assert_eq!(held.bytes(), [0xa5; 64]);
 }
 
-/// Whether the kernel of the host frees the file of an emptied place of a file table at once, also
-/// while other operations of the table run: Linux 6.13 and later, where each file of the table has
-/// its own count of references. The version is the expectation of the probe of the ring, which
-/// tests the release itself.
+/// The expected capabilities of the test host. The driver probes the operations themselves.
 #[cfg(linux_kernel)]
-pub(in crate::driver) fn kernel_frees_a_removed_file_at_once() -> bool {
+fn linux_release() -> (u32, u32) {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("Linux gives its release");
     let mut numbers = release.split(['.', '-']).map(|number| number.trim().parse::<u32>());
     let version = (numbers.next(), numbers.next());
     let (Some(Ok(major)), Some(Ok(minor))) = version else {
         panic!("the release {release:?} starts with its version")
     };
-    (major, minor) >= (6, 13)
+    (major, minor)
 }
 
 /// The files that a ring with `Files::Registered` names on the kernel of the host.
 #[cfg(linux_kernel)]
 pub(in crate::driver) fn registered_files() -> Files {
-    if kernel_frees_a_removed_file_at_once() {
+    // Linux 6.13 gives each file its own reference count. Removal releases its descriptor at once.
+    if linux_release() >= (6, 13) {
         Files::Registered
     } else {
         Files::Plain
@@ -1707,6 +1705,83 @@ pub(in crate::driver) fn an_explicit_cancel_of_a_send_gives_its_progress_and_kee
         reader.join().unwrap() == numbered(0, filled + 4096),
         "the peer read other bytes"
     );
+}
+
+/// Eight completion slots can hold eight MORE results. The ninth descriptor arrives with the
+/// terminal result. A full resource table and an abandoned accept must preserve all nine.
+#[cfg(linux_kernel)]
+#[test]
+fn multishot_accept_preserves_every_peer_at_the_bound_and_closes_unclaimed_connections() {
+    const BURST: usize = 9;
+    let mut driver = driver(
+        Config::new()
+            .backend(super::Backend::IoUring)
+            .accepts(Shot::Multi)
+            .submissions(4)
+            .operations(4)
+            .resources(2)
+            .completions_per_turn(1),
+    );
+    let multi = linux_release() >= (6, 10);
+    assert_eq!(
+        driver.report().accepts(),
+        if multi { Shot::Multi } else { Shot::Single }
+    );
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        let mut listener = listen(&mut driver, address);
+        let local = listener.local_addr();
+        let connect = || std::net::TcpStream::connect(local).unwrap();
+        let clients: Vec<_> = (0..BURST + 4).map(|_| connect()).collect();
+        let first = driver.accept(&mut listener).unwrap();
+        let (held, peer) = drive(&mut driver, first).unwrap().unwrap();
+        assert_eq!(peer, clients[0].local_addr().unwrap());
+
+        let pending = driver.accept(&mut listener).unwrap();
+        driver.turn().unwrap();
+        drop(pending);
+        let full = driver.accept(&mut listener).unwrap();
+        assert_eq!(
+            drive(&mut driver, full).unwrap().unwrap_err().kind(),
+            ErrorKind::OutOfMemory
+        );
+        let close = driver.close(held).unwrap();
+        drive(&mut driver, close).unwrap();
+        for (index, client) in clients.iter().enumerate().skip(1) {
+            let next = driver.accept(&mut listener).unwrap();
+            if multi && index <= BURST + 1 {
+                assert_eq!(
+                    driver.queue.unsubmitted(),
+                    u32::from(index > BURST),
+                    "every accepted connection must remain at the bound"
+                );
+            }
+            let (stream, peer) = drive(&mut driver, next).unwrap().unwrap();
+            assert_eq!(
+                peer,
+                client.local_addr().unwrap(),
+                "every accepted connection must remain at the bound"
+            );
+            let close = driver.close(stream).unwrap();
+            drive(&mut driver, close).unwrap();
+        }
+
+        // Leave both the abandoned result and the rest of a shorter burst to listener close.
+        let mut peers = [connect(), connect(), connect(), connect()];
+        let first = driver.accept(&mut listener).unwrap();
+        let (stream, _) = drive(&mut driver, first).unwrap().unwrap();
+        let close = driver.close(stream).unwrap();
+        drive(&mut driver, close).unwrap();
+        let next = driver.accept(&mut listener).unwrap();
+        drive_until_completed(&mut driver);
+        drop(next);
+        let close = driver.close_listener(listener).unwrap();
+        drive(&mut driver, close).unwrap();
+        let end = if multi { peers.len() } else { 2 };
+        for peer in &mut peers[1..end] {
+            peer.set_read_timeout(Some(WAIT_MAX)).unwrap();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
+    }
 }
 
 /// An accept whose future drops after the kernel accepted a connection leaves it with the

@@ -223,6 +223,7 @@ pub struct Config {
     files: Files,
     receives: Shot,
     datagram_receives: Shot,
+    accepts: Shot,
     /// The threads that can turn a ring of the driver.
     #[cfg(linux_kernel)]
     issuers: Issuers,
@@ -259,6 +260,7 @@ impl Config {
             files: Files::Plain,
             receives: Shot::Multi,
             datagram_receives: Shot::Single,
+            accepts: Shot::Single,
             #[cfg(linux_kernel)]
             issuers: Issuers::Owner,
         }
@@ -359,6 +361,16 @@ impl Config {
             datagram_receives,
             ..self
         }
+    }
+
+    /// Selects how a local TCP listener accepts connections. The default is [`Shot::Single`].
+    /// On an owner io_uring driver, [`Shot::Multi`] can drain the backlog after a single accept.
+    /// One listener at a time uses the driver's queue of one descriptor per completion slot
+    /// plus one for the final result. Other listeners keep using single accepts.
+    /// Check [`Report::accepts`] for the mode in use.
+    #[must_use]
+    pub const fn accepts(self, accepts: Shot) -> Self {
+        Self { accepts, ..self }
     }
 
     /// The resources, such as descriptors, that the driver can own at one time: at most 2^28. On
@@ -1274,6 +1286,8 @@ struct Resources {
     /// of the streams keep for their next receives. A release of a stream gives its buffers back
     /// here.
     shelf: tcp::Shelf,
+    #[cfg(linux_kernel)]
+    accepts: tcp::Accepts,
     /// The multishot receives and the sends of the records of the streams that run: a completion
     /// of each one can still come.
     in_flight: u32,
@@ -1312,6 +1326,8 @@ impl Resources {
             registrar,
             fail_registration: false,
             shelf: tcp::Shelf::default(),
+            #[cfg(linux_kernel)]
+            accepts: tcp::Accepts::default(),
             in_flight: 0,
             recancel: false,
         })
@@ -1582,6 +1598,8 @@ impl Resources {
             .slots
             .get_mut(resource.index as usize)
             .filter(|slot| resource.driver == self.driver && slot.generation == resource.generation && slot.used())?;
+        #[cfg(linux_kernel)]
+        self.accepts.release(resource);
         slot.generation = slot.generation.wrapping_add(1);
         // The buffers that the stream keeps go back to their pool.
         slot.directions.unshelve(&mut self.shelf);
@@ -2350,6 +2368,18 @@ impl Driver {
             files = Files::Registered;
         }
         resources.pipes_poll = matches!(queue, Queue::Ring(_)) && !probed.contains(Feature::PipeNowait);
+        let mut accepts = Shot::Single;
+        if config.accepts == Shot::Multi
+            && config.issuers == Issuers::Owner
+            && config.delivery == Delivery::Native
+            && let Queue::Ring(ring) = &mut queue
+        {
+            let limit = ring.accept_limit(&wake).map_err(Error::System)?;
+            if limit > 0 {
+                resources.accepts.reserve(limit).map_err(refused)?;
+                accepts = Shot::Multi;
+            }
+        }
         // Only a ring has a multishot receive.
         let (receives, datagram_receives) = match &queue {
             Queue::Ring(_) => (config.receives, config.datagram_receives),
@@ -2384,7 +2414,7 @@ impl Driver {
             starved: VecDeque::new(),
             report: Report::new(selection, config.required, probed, false)
                 .with_files(files)
-                .with_receives(receives, datagram_receives),
+                .with_sockets(receives, datagram_receives, accepts),
             completions_per_turn: config.completions_per_turn,
             waking: false,
             watched,
@@ -3546,6 +3576,27 @@ impl Driver {
                 resources.prefetch(resource);
             }
             if let Some((resource, Half::Read)) = record {
+                #[cfg(linux_kernel)]
+                if resources.accepts.owns(resource) {
+                    let accepted = if cqe.res >= 0 {
+                        // SAFETY: each successful accept on this native listener transfers one new descriptor.
+                        #[expect(unsafe_code, reason = "the listener takes ownership of the accepted descriptor")]
+                        let fd = unsafe { owned(cqe.res) };
+                        Ok(fd)
+                    } else {
+                        Err(cqe.res)
+                    };
+                    resources.accepts.complete(accepted);
+                    if !event.more {
+                        resources.in_flight -= 1;
+                        if let Some(listener) = resources.get(resource)
+                            && listener.directions.accepted_burst()
+                        {
+                            pending.push(resource);
+                        }
+                    }
+                    continue;
+                }
                 let bid = match (cqe.buffer(), selected.as_mut()) {
                     (Some(bid), Some(selected)) => {
                         // The kernel took the buffer of `bid` from the ring.
@@ -4021,6 +4072,12 @@ fn finish(
                     // An accept always has its address, and the drop closes the descriptor.
                     return;
                 };
+                #[cfg(linux_kernel)]
+                if cqe.flags & crate::uring::sys::IORING_CQE_F_SOCK_NONEMPTY != 0
+                    && let Some(listener) = tag.resource
+                {
+                    resources.accepts.hint(listener, peer, *peer_len);
+                }
                 // The connection of a listener that no driver owns stays a plain descriptor.
                 if abandoned || tag.resource.is_none() {
                     *connection = Some(fd);

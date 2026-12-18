@@ -59,6 +59,29 @@ runs them, and the future is ready after the next turn. On an earlier kernel, th
 the system calls, and the future is ready at once. The driver finds the operations with a probe
 of the ring when it starts, not from the kernel version.
 
+### Accept a burst of connections
+
+Single accept is the default. To request multishot, use
+`Config::new().accepts(Shot::Multi)` from `rsasync::driver`.
+Pass the configuration to `Driver::new` or `Runtime::builder().driver(...)`.
+Read [`Report::accepts()`](capability-report.md) to check the mode.
+
+A local io_uring driver first accepts one connection. If Linux reports more waiting connections,
+the next accept can drain a burst without waiting for a new arrival.
+The driver reads the peer address of each connection with `getpeername` at delivery.
+If that lookup fails, the accept returns the OS error.
+Movable sockets, controlled delivery and drivers without the required kernel flags use single accepts.
+
+The driver allocates one queue for all its TCP listeners when it enables multishot.
+It reserves one descriptor per completion slot and one for the final result.
+With the default ring, allow 513 extra open descriptors and 2,052 bytes for their numbers.
+While one listener uses the queue, the other listeners use single accepts.
+
+A full queue leaves later arrivals in the kernel backlog.
+If the driver has no stream slot, accept returns `OutOfMemory` and keeps the connection.
+Release a stream before accepting again. A dropped accept leaves the connections in order.
+Closing the listener closes each connection that no caller took.
+
 ## The addresses of a stream
 
 `Driver::peer_addr` and `Driver::local_addr` give the addresses of a stream with the values of the
@@ -260,7 +283,7 @@ No byte and no connection is lost. These rules apply:
 | --- | --- | --- |
 | Receive | The driver asks the kernel to cancel. The bytes that the receive got before the cancel took effect stay with the stream, in the receive's own buffer. The next receive gives them before it submits: `recv` copies as many as fit its buffer, and the stream keeps the rest; `recv_selected` gives that buffer. An error of the receive also stays, and the next receive gives it. Close releases the bytes that no receive took. A dropped `recv_selected` asks for no cancel when the stream has a [multishot receive](driver-only.md#one-multishot-receive-for-each-stream) (`Shot::Multi`, the default on io_uring) or is a [movable stream](#use-tcp-from-a-movable-task): the next `recv_selected` takes its bytes with no submission. So a protocol can drop a selected receive at the end of each call and lose nothing. With `Shot::Single`, the drop asks for a cancel, and the next receive submits again | The future gives the original buffer with the bytes that came before the cancel took effect, with no copy, or `ECANCELED` |
 | Send, send of each byte, vectored send, and half-close | The operation is not cancelled, and a send of each byte sends each byte. If a send sends all its bytes, it reports nothing. If it fails, sends only part of its bytes, or was cancelled, the write direction fails: see below | The future gives the lease or the regions with the exact count, or `ECANCELED`. The direction stays usable. On Windows, the kernel ends a send that runs: the cancel waits for that end, also while the peer does not read. To stop such a send at once, close the stream: see [IOCP backend](iocp.md#differences-from-linux) |
-| Accept | The driver asks the kernel to cancel. A connection that the accept took before the cancel took effect stays with the listener, and the next accept gives it, with its peer address, before it submits. Close of the listener closes it | The future gives the connection that the accept took before the cancel took effect, or `ECANCELED` |
+| Accept | The listener keeps each [accepted connection](#accept-a-burst-of-connections) in order, with its peer address. The next accept takes the first one. Listener close releases the rest. | The future gives the connection if delivery won the race, or `ECANCELED`. The listener keeps any remaining connections. |
 | Connect | The driver asks the kernel to cancel. A connection that completes after the drop is closed at its end, so no descriptor stays open, and the peer reads the end of the stream | The future gives the stream that the connect made before the cancel took effect, or `ECANCELED` |
 | Bind | The driver asks the kernel to cancel, and it closes the listener that the bind made | The future gives the listener that the bind made before the cancel took effect, or `ECANCELED` |
 

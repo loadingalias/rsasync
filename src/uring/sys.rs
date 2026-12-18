@@ -145,6 +145,13 @@ pub(crate) const IORING_RECVSEND_POLL_FIRST: u16 = 1 << 0;
 /// `IORING_RECV_MULTISHOT` (Linux 6.0), in the `ioprio` of a receive: the receive stays armed and
 /// posts one completion with `IORING_CQE_F_MORE` for each buffer that it fills.
 pub(crate) const IORING_RECV_MULTISHOT: u16 = 1 << 1;
+/// The kernel accepts only the connections already waiting on this submission.
+#[cfg(linux_kernel)]
+pub(super) const IORING_ACCEPT_MULTISHOT: u16 = 1;
+#[cfg(linux_kernel)]
+pub(super) const IORING_ACCEPT_DONTWAIT: u16 = 1 << 1;
+#[cfg(linux_kernel)]
+pub(crate) const IORING_CQE_F_SOCK_NONEMPTY: u32 = 1 << 2;
 pub(crate) const IORING_CQE_F_BUFFER: u32 = 1 << 0;
 pub(crate) const IORING_CQE_BUFFER_SHIFT: u32 = 16;
 pub(super) const IORING_CQE_F_MORE: u32 = 1 << 1;

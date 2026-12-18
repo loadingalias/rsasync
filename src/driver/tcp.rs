@@ -94,6 +94,81 @@ impl TcpListener {
     }
 }
 
+/// Only one listener can drain the backlog at a time. The queue stays with the driver and
+/// holds only descriptors. Read each peer address when its connection goes to an accept.
+#[cfg(linux_kernel)]
+#[derive(Debug, Default)]
+pub(super) struct Accepts {
+    hint: Option<Resource>,
+    listener: Option<Resource>,
+    connections: alloc::collections::VecDeque<Handle>,
+    error: Option<i32>,
+}
+
+#[cfg(linux_kernel)]
+impl Accepts {
+    pub(super) fn reserve(&mut self, limit: usize) -> Result<(), core::alloc::AllocError> {
+        self.connections
+            .try_reserve_exact(limit)
+            .map_err(|_| core::alloc::AllocError)
+    }
+
+    /// A hint reserves no space. A different listener can use the queue before the next accept.
+    pub(super) fn hint(&mut self, listener: Resource, peer: &SockAddrStorage, len: u32) {
+        if self.connections.capacity() > 0 && peer.to_socket_addr(len).is_some() {
+            self.hint = Some(listener);
+        }
+    }
+
+    fn pending(&self, listener: Resource) -> bool {
+        self.listener.or(self.hint) == Some(listener)
+    }
+
+    pub(super) fn owns(&self, listener: Resource) -> bool {
+        self.listener == Some(listener)
+    }
+
+    pub(super) fn release(&mut self, listener: Resource) {
+        if self.hint == Some(listener) {
+            self.hint = None;
+        }
+        if self.owns(listener) {
+            self.connections.clear();
+            self.error = None;
+            self.listener = None;
+        }
+    }
+
+    pub(super) fn complete(&mut self, result: Result<Handle, i32>) {
+        match result {
+            Ok(fd) => {
+                // The single issuer cannot advance the completion head inside this nonwaiting
+                // submission. The queue includes the final descriptor after the last MORE.
+                assert!(self.connections.len() < self.connections.capacity());
+                self.connections.push_back(fd);
+            }
+            Err(error) if error == -EAGAIN || error == -ECANCELED => {
+                if self.connections.is_empty() {
+                    self.listener = None;
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn take(&mut self) -> Option<Result<Handle, i32>> {
+        let result = self
+            .connections
+            .pop_front()
+            .map(Ok)
+            .or_else(|| self.error.take().map(Err))?;
+        if self.connections.is_empty() && self.error.is_none() {
+            self.listener = None;
+        }
+        Some(result)
+    }
+}
+
 /// A connected TCP socket that a driver owns: its read half and its write half.
 ///
 /// A receive borrows the read half exclusively, and a send borrows the write half exclusively,
@@ -1283,6 +1358,12 @@ impl Directions {
             && !self.starves(result, more);
         self.pending |= needs;
         needs
+    }
+
+    #[cfg(linux_kernel)]
+    pub(super) fn accepted_burst(&mut self) -> bool {
+        self.armed = Armed::No;
+        self.needs_home()
     }
 
     /// Puts the resource in the pending list of the driver, so the next attend looks at it: for
@@ -3071,6 +3152,8 @@ impl Driver {
         direction.current = direction.current.filter(|&id| table.runs(id));
         let now = direction.current.is_none() && direction.first.is_none() && !record;
         let tag = Tag::new(Some(resource), kind);
+        #[cfg(linux_kernel)]
+        let has_result = has_result || kind == Kind::Accept && resources.accepts.owns(resource);
         // An operation that waits, or that has its result here, pushes no entry now.
         let pushed = if now && !has_result { entries } else { 0 };
         let id = self
@@ -3105,6 +3188,10 @@ impl Driver {
         #[cfg(local_io)]
         let consumer = self.consumer();
         let multi = self.multishot(kind);
+        #[cfg(linux_kernel)]
+        if kind == Kind::Accept && self.resources.accepts.pending(resource) {
+            return Err((value, held));
+        }
         let Self {
             resources,
             table,
@@ -3545,6 +3632,12 @@ impl Driver {
     /// submits it. Gives `false`, and changes nothing, when it needs a submission and the queue has
     /// no room.
     pub(super) fn start(&mut self, id: OpId, resource: Resource, kind: Kind) -> bool {
+        #[cfg(linux_kernel)]
+        if kind == Kind::Accept
+            && let Some(started) = self.accept_pending(id, resource)
+        {
+            return started;
+        }
         let polls = self.resources.waits_for_pipes();
         let Some((owned, shelf)) = self.resources.with_shelf(resource) else {
             return true;
@@ -3669,7 +3762,45 @@ impl Driver {
         true
     }
 
-    /// Only a selected receive can arm a multishot operation.
+    /// A connection from an earlier dropped accept comes before the rest of its burst.
+    /// Return None for the usual delivery of a kept connection or a single accept.
+    #[cfg(linux_kernel)]
+    fn accept_pending(&mut self, id: OpId, resource: Resource) -> Option<bool> {
+        let pending = self.resources.accepts.pending(resource);
+        let listener = self.resources.get(resource)?;
+        listener.directions.awaiting = false;
+        if !pending || listener.directions.kept.is_some() {
+            return None;
+        }
+        if listener.directions.armed != Armed::No {
+            listener.directions.awaiting = true;
+            return Some(true);
+        }
+        let (fd, place) = (listener.number()?, listener.place(resource));
+        if let Some(result) = self.resources.accepts.take() {
+            let result = result.and_then(|fd| {
+                let (peer, len) = peer_address(&fd).ok_or_else(|| errno(&io::Error::last_os_error()))?;
+                Ok((fd, peer, len))
+            });
+            match result {
+                Ok((fd, peer, len)) => {
+                    self.resources.get(resource)?.directions.keep_connection(fd, peer, len);
+                    return None;
+                }
+                Err(error) => self.complete_now(id, error),
+            }
+        } else {
+            if !self.arm_entry(resource, fd, place, Sqe::accept_pending(fd)) {
+                return Some(false);
+            }
+            self.resources.accepts.listener = Some(resource);
+            self.resources.accepts.hint = None;
+            self.resources.get(resource)?.directions.awaiting = true;
+        }
+        Some(true)
+    }
+
+    /// Only a selected receive can arm a multishot receive.
     fn multishot(&self, kind: Kind) -> bool {
         match kind {
             Kind::Selected => self.report.receives() == Shot::Multi,
@@ -3678,7 +3809,7 @@ impl Driver {
         }
     }
 
-    /// Arms the multishot receive of the read direction of the stream `resource`. No operation
+    /// Arms the multishot receive of `resource`. No operation
     /// holds it: each completion names the resource slot, and the direction keeps each buffer,
     /// until the terminal completion. Gives `false`, and changes nothing, when the driver has no
     /// provided buffers or the queue has no room.
@@ -3690,15 +3821,19 @@ impl Driver {
         let Some(group) = self.selected.as_ref().map(|selected| selected.ring.group()) else {
             return false;
         };
-        if !self.room(1) {
-            return false;
-        }
         let sqe = match kind {
             #[cfg(linux_kernel)]
             Kind::RecvSelectedFrom => udp::multishot::submission(fd, group),
             _ => Sqe::recv_multishot(fd, group),
+        };
+        self.arm_entry(resource, fd, place, sqe)
+    }
+
+    fn arm_entry(&mut self, resource: Resource, fd: i32, place: Option<u32>, sqe: Sqe) -> bool {
+        if !self.room(1) {
+            return false;
         }
-        .with_user_data(resource.record(super::Half::Read));
+        let sqe = sqe.with_user_data(resource.record(super::Half::Read));
         let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));
         // SAFETY: only UDP names memory, a static input header. The descriptor stays open
         // until the terminal completion of the receive. The queue has room.
