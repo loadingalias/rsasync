@@ -467,6 +467,18 @@ python3 -u -I probe/streams.py "$revision" target/retained-64.json 64 retain
    Divide by all verified replies in that interval. Use window completions for throughput.
    Take the loaded memory sample halfway through the window. Keep each raw counter and the socket queues.
 
+To compare pool sizes, append the numeric offer of the matching single-receive comparison.
+Keep the request size, retention policy and architecture. Use a new output file.
+Measure the peak number of live slots in a separate four-second audit with the full pool.
+Use the smallest power-of-two ring that covers this peak. Add one whole slot to this count.
+Compare this pool with the full incremental pool. Check headroom again on the same host before the 12 pairs.
+The peak describes this trace. Retaining a view for longer can exhaust the smaller pool.
+
+Read a complete file with `python3 -I probe/compare-streams.py < target/retained-64.json`.
+The candidate uses incremental slots or, for pool sizing, the smaller incremental pool.
+The memory ratios use changes in PSS from the warm sample. The upper endpoints give uncharged bytes per connection.
+Keep the output with its input. A metric win alone cannot qualify a default change.
+
 ## Recorder check
 
 Use one quiet Linux ARM64 VM with four CPUs, perf, iproute2 and the pinned Rust tools.

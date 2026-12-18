@@ -195,28 +195,49 @@ def groups(capacity):
     return rates
 
 
-def series(data, size, retain):
+def series(data, size, retain, fixed=None):
     cpus, row = setup(data)
-    for mode in MODES:
+    modes = MODES if fixed is None else ("regions",)
+    for mode in modes:
         verify(row("ownership"), mode, size, cpus[0])
     quiet(data)
-    capacity = {}
-    for mode in MODES:
-        observe(row("diagnostics"), mode, size, cpus, retain, 20000, audit=True)
-        sample = row("capacity")
-        observe(sample, mode, size, cpus, retain, "saturate")
-        capacity[mode] = sample["result"]["achieved"]
-        print("capacity", mode, capacity[mode], flush=True)
-    offers = groups(capacity)
-    for rate, modes in offers.items():
-        headroom = (rate * 5 + 3) // 4
+    if fixed is None:
+        capacity = {}
         for mode in modes:
-            observe(row("headroom"), mode, size, cpus, retain, headroom)
+            observe(row("diagnostics"), mode, size, cpus, retain, 20000, audit=True)
+            sample = row("capacity")
+            observe(sample, mode, size, cpus, retain, "saturate")
+            capacity[mode] = sample["result"]["achieved"]
+            print("capacity", mode, capacity[mode], flush=True)
+        offers = groups(capacity)
+        trials = [("saturate", modes), *offers.items()]
+    else:
+        require(fixed > 0, "expected a calibrated offer")
+        sample = row("diagnostics")
+        observe(sample, "regions", size, cpus, retain, fixed, audit=True)
+        # The kernel ring has a power of two entries. Reserve the separate whole slot too.
+        small = 1 + (1 << (sample["end_slots"]["peak"] - 1).bit_length())
+        require(small < SLOTS, "no smaller ring covers the observed peak")
+        data.update(small=small, fixed=fixed)
+        observe(row("diagnostics", slots=small), "regions", size, cpus, retain, fixed, audit=True)
+        offers = {fixed: ("small", "regions")}
+        trials = offers.items()
+
+    def run(sample, mode, rate):
+        if mode == "small":
+            sample["slots"] = data["small"]
+            mode = "regions"
+        observe(sample, mode, size, cpus, retain, rate)
+
+    for rate, order in offers.items():
+        headroom = (rate * 5 + 3) // 4
+        for mode in order:
+            run(row("headroom"), mode, headroom)
             print("headroom", mode, headroom, flush=True)
-    for rate, modes in [("saturate", list(MODES)), *offers.items()]:
+    for rate, order in trials:
         for i in range(12):
-            for mode in modes if i % 2 == 0 else reversed(modes):
-                observe(row("trial", pair=i, seed=628 + i), mode, size, cpus, retain, rate)
+            for mode in order if i % 2 == 0 else reversed(order):
+                run(row("trial", pair=i, seed=628 + i), mode, rate)
             print("pair", rate, i + 1, "complete", flush=True)
 
 
@@ -249,8 +270,8 @@ if __name__ == "__main__":
     elif len(sys.argv) == 3:
         with rec["record"](Path(sys.argv[2]), sys.argv[1], "R627 calibration", "TCP stream slots") as samples:
             calibrate(samples)
-    elif len(sys.argv) == 5 and sys.argv[3] in ("64", "4096") and sys.argv[4] in ("immediate", "retain"):
+    elif len(sys.argv) in (5, 6) and sys.argv[3] in ("64", "4096") and sys.argv[4] in ("immediate", "retain"):
         with rec["record"](Path(sys.argv[2]), sys.argv[1], "R627", "TCP stream slots") as samples:
-            series(samples, int(sys.argv[3]), sys.argv[4] == "retain")
+            series(samples, int(sys.argv[3]), sys.argv[4] == "retain", int(sys.argv[5]) if len(sys.argv) == 6 else None)
     else:
-        sys.exit("streams.py REVISION FILE [64|4096 immediate|retain]")
+        sys.exit("streams.py REVISION FILE [64|4096 immediate|retain [SIZING_RATE]]")

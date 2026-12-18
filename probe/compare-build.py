@@ -3,10 +3,9 @@
 import argparse
 from datetime import datetime
 import json
-import math
 from pathlib import Path
 import runpy
-from statistics import fmean, stdev
+from statistics import fmean
 
 build = runpy.run_path(str(Path(__file__).with_name("build.py")))
 require = build["require"]
@@ -16,18 +15,10 @@ BACKENDS = {("Linux", "epoll"): "Epoll", ("Linux", "uring"): "IoUring",
             ("Darwin", "kqueue"): "Kqueue", ("Windows", "iocp"): "Iocp"}
 
 
-def margin(values):
-    return 2.201 * stdev(values) / math.sqrt(PAIRS)
-
-
 def ratio(pairs, key):
     # Each fresh process contributes one mean. Children in that process share the same supervisor.
-    logs = [math.log(floor[key] / candidate[key]) for candidate, floor in pairs]
-    center, radius = fmean(logs), margin(logs)
-    low, high = math.exp(center - radius), math.exp(center + radius)
-    outcome = "pass" if low >= 0.97 else "loss" if high < 0.97 else "inconclusive"
+    result = build["common"]["interval"]([floor[key] / candidate[key] for candidate, floor in pairs], 0.97)
     unit = key.rsplit("_", 1)[1]
-    result = dict(r=math.exp(center), low=low, high=high, outcome=outcome)
     result[f"candidate_{unit}"] = fmean(a[key] for a, _ in pairs)
     result[f"floor_{unit}"] = fmean(b[key] for _, b in pairs)
     return result
@@ -124,7 +115,7 @@ def compare(records):
         plain = pairs[count, False]
         exits = pairs[count, True]
         memory = [candidate["uncharged"] for candidate, _ in plain]
-        upper = fmean(memory) + margin(memory)
+        upper = fmean(memory) + build["common"]["margin"](memory)
         cells[count] = dict(spawn=ratio(plain, "spawn_ns"), cpu=ratio(plain, build["cpu_counter"](identity)),
                             exit_to_resume=ratio(exits, "exit_ns"), uncharged_upper_bytes_per_child=upper,
                             memory_pass=upper <= 4096,

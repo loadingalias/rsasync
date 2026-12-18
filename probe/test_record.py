@@ -55,6 +55,46 @@ def build_records():
 
 
 class Evidence(unittest.TestCase):
+    def test_pool_comparison_refuses_a_repeated_full_pool_or_a_missing_trial(self):
+        report = runpy.run_path(str(Path(__file__).with_name("compare-streams.py")))["report"]
+        runs = []
+        def add(stage, slots, rate, pair=0):
+            reply = dict(offered=rate, achieved=rate, verified=rate, scheduled=rate, requests=rate,
+                         latency_ns=dict(p99=10, p999=20), lag_p99_ns_by_half=[10, 10])
+            runs.append(dict(stage=stage, mode="regions", size=64, retain=True, audit=stage == "diagnostics",
+                             pair=pair, seed=628 + pair, rate=rate, exit=0, result=reply, end_slots=dict(peak=49),
+                             server=["--stream-slots", str(slots)], warm=dict(pss_bytes=1, charged_bytes=1),
+                             counts={"task-clock": 35000, "instructions:u": 70, "instructions:k": 30},
+                             active=dict(pss_bytes=100, charged_bytes=slots * 65536), drained=dict(pss_bytes=50)))
+        add("ownership", 1536, None)
+        for slots in (1536, 65):
+            add("diagnostics", slots, 100)
+        for slots in (65, 1536):
+            add("headroom", slots, 125)
+        for i in range(24):
+            add("trial", (65, 1536, 1536, 65)[i % 4], 100, i // 2)
+        data = dict(plan="R627", errors=[], slots=1536, slot_bytes=65536, small=65, fixed=100, runs=runs)
+        self.assertAlmostEqual(report(data)[100]["regions"]["charged"]["r"], 1536 / 65)
+        with self.assertRaisesRegex(ValueError, "expected trial"):
+            report(dict(data, runs=runs[:-1]))
+        runs[-1]["server"][-1] = "1536"
+        with self.assertRaisesRegex(ValueError, "pool size"):
+            report(data)
+
+    def test_stream_throughput_and_tail_ratios_run_in_opposite_directions(self):
+        compare = runpy.run_path(str(Path(__file__).with_name("compare-streams.py")))["compare"]
+        sample = dict(throughput=100, cpu_us=5, instructions=100, pss=64, uncharged=10, p99=100)
+        faster = dict(sample, throughput=120, cpu_us=4, instructions=99, pss=32, p99=110)
+        pairs = [(faster, sample)] * 12
+        cells = compare(pairs, "saturate")
+        self.assertTrue(cells["throughput"]["win"])
+        self.assertTrue(cells["cpu_us"]["win"])
+        self.assertEqual(cells["pss"]["r"], 2)
+        self.assertEqual(cells["p99"]["outcome"], "loss")
+        self.assertNotIn("win", compare(pairs, 100)["throughput"])
+        with self.assertRaisesRegex(ValueError, "twelve"):
+            compare(pairs[:-1], 100)
+
     def test_each_stream_reference_uses_its_own_lower_capacity(self):
         groups = runpy.run_path(str(Path(__file__).with_name("streams.py")))["groups"]
         capacity = dict(single=90000, regions=100000, multi=120000)

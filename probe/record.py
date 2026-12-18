@@ -10,6 +10,7 @@ import platform
 import re
 import select
 import socket
+from statistics import fmean, stdev
 import subprocess
 import sys
 import time
@@ -22,6 +23,22 @@ def output(*args):
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
+
+
+def margin(values):
+    require(len(values) == 12, "expected twelve observations")
+    return 2.201 * stdev(values) / math.sqrt(12)
+
+
+def interval(ratios, threshold):
+    """Give each pair one vote. Larger ratios favor the candidate."""
+    require(all(math.isfinite(r) and r > 0 for r in ratios), "expected positive finite ratios")
+    logs = [math.log(r) for r in ratios]
+    radius = margin(logs)
+    center = fmean(logs)
+    low, high = math.exp(center - radius), math.exp(center + radius)
+    outcome = "pass" if low >= threshold else "loss" if high < threshold else "inconclusive"
+    return dict(r=math.exp(center), low=low, high=high, outcome=outcome)
 
 
 @contextmanager
