@@ -24,6 +24,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 
 `UdpSocket::split` gives the read half and the write half, so that a receive and a send can run at
 one time. Each direction runs one operation at a time, as on a TCP stream.
+Use a UDP receive for a UDP read half. A stream receive on a UDP socket or a UDP receive on a stream returns `Reason::Unsupported`.
 
 `rsasync::udp` is the `udp` module of `rssocket`, whose types the UDP operations use: `Ecn`,
 `Received`, `Metadata`, `ScopedIp`, and `Refused`. `Received` gives `len`, the peer address
@@ -136,13 +137,15 @@ A batch can end early. Use only the datagrams in its report.
 
 The [runtime](runtime.md) provides 128 slots of 4,096 bytes per worker by default.
 Use `Builder::receive_buffers` to change the pool. Allow 65,536 payload bytes per slot for a full GRO receive.
-The pool serves all selected reads on that worker. Include every worker in your memory budget.
+The pool serves all selected reads on that worker. With 128 slots, 4 KiB per slot reserves 512 KiB per worker.
+At 64 KiB per slot, the same count reserves 8 MiB per worker. These figures exclude pool bookkeeping.
 
 On Linux io_uring, `Config::datagram_receives(Shot::Multi)` enables multishot receives for driver and local sockets.
 Read `Report::datagram_receives()` to check the mode. Single receives remain the default.
 Multishot uses 192 bytes of each slot for the header, peer address and metadata.
 Use at least 65,728 bytes per slot for 65,536 payload bytes. A slot of 192 bytes or less fails pool setup.
-The driver keeps one receive armed and serves completed datagrams in order.
+The driver serves completed datagrams in order. An empty datagram has length zero and can end the kernel submission.
+The socket remains open. Keep polling for the next datagram.
 A batch takes queued datagrams first. A new batch submission still uses linked receives.
 
 ## Dropped, forgotten, and cancelled operations

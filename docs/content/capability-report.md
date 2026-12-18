@@ -30,6 +30,9 @@ println!("{report:#?}");
 | Resolved | `probed()` | The features that the probes found on the ring of the driver. A probe runs the feature or reads it from the kernel. The version of the kernel proves nothing. On epoll, kqueue, IOCP, and IoRing, no feature probe runs, and the set is empty |
 | Resolved | `route(call)` | How `call` runs on this kernel: `Route::Ring` (an entry of io_uring, or of the I/O ring on `Backend::IoRing`), `Route::SystemCall`, `Route::BlockingService`, `Route::Poll`, or on Windows `Route::Port` |
 | Resolved | `durability()` | The calls that make writes durable: `Durability::Fsync` on io_uring and epoll (`fdatasync`, `fsync`, and `RWF_DSYNC`), `Durability::FullFsync` on kqueue (`F_FULLFSYNC`, and `F_BARRIERFSYNC` for the ordered level, never a plain `fsync`), and `Durability::FlushFileBuffers` on IOCP and IoRing. See [Durability](files.md#durability) and [File systems](files.md#file-systems) |
+| Resolved | `receives()` | [Selected stream receives](driver-only.md#one-multishot-receive-for-each-stream). The io_uring default is `Shot::Multi`. Other backends use `Shot::Single`. |
+| Resolved | `datagram_receives()` | [Selected UDP receives](udp.md#select-a-buffer-on-arrival) on driver and local sockets. The default is `Shot::Single`. Only io_uring supports `Shot::Multi`. Movable sockets always use single receives. |
+| Applied | `files()` | `Files::Registered` if the driver registered its [file table](driver-only.md#registered-files). Otherwise, `Files::Plain`. |
 | Applied | `helper_threads()` | The threads that the driver starts: 0. A call on `Route::BlockingService` runs on a thread of your service |
 | Applied | `rearms_wake()` | Whether the driver registers its wake descriptor again in each turn that takes a wake. It does so on a kernel whose registered event descriptor signals deferred work one time, such as Ubuntu 26.04 `7.0.0-1016-aws`. It also does so when a deferred signal came late during the probe of the kernel. A driver registers its wake descriptor only at its first use (`AsFd`), so this gives `false` before that use. It always gives `false` for a driver whose caller waits only in `Driver::wait` or `Driver::wait_until`, such as the driver of a runtime worker |
 
@@ -94,17 +97,17 @@ match Driver::new(Config::new().require(Feature::Truncate)) {
 
 ## Accelerations
 
-The driver registers no file table and no fixed buffers, and it starts no submission poller
-(`SQPOLL`). The view of the kernel of a new ring (`/proc/self/fdinfo/<descriptor>`) shows
-`UserFiles: 0`, `UserBufs: 0`, and `SqThread: -1`. The one acceleration today is the provided buffer
-ring, which only `Driver::provide` registers.
+The default io_uring driver uses plain descriptors and starts no submission poller.
+Request a file table with `Config::files(Files::Registered)`. Check `report.files()` after startup.
+A refused registration leaves the driver on plain descriptors.
 
-A check that an applied fact agrees with its probe comes with the first registered acceleration.
+Use `Driver::provide` to supply a buffer pool for selected receives.
+The receive modes describe how the driver uses that pool. They do not show whether you supplied one.
 
 ## Reports on three systems
 
-On Debian 12, `6.1.0-54-cloud-arm64`, `println!("{report:#?}")` prints this report. No probe finds
-its feature, so each call takes its fallback route:
+An earlier run on Debian 12, `6.1.0-54-cloud-arm64`, recorded this report before the file and receive modes appeared.
+Each optional feature took its fallback route.
 
 ```text
 Report {
