@@ -4,7 +4,7 @@ use core::cell::RefCell;
 use core::error::Error;
 use core::net::SocketAddr;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -20,17 +20,22 @@ type Notes = Rc<RefCell<Vec<String>>>;
 
 /// Runs the task on worker 0, prints its notes, and stops the runtime with a report.
 pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let directory = std::env::temp_dir().join(format!("rsasync-local-only-{}", std::process::id()));
-    std::fs::create_dir_all(&directory)?;
     let runtime = Runtime::builder().local_workers(1).build()?;
     let mut handle = runtime.handle()?;
-    let task = handle
-        .spawn_on(WorkerId::new(0), move || task(directory))
-        .map_err(|refused| format!("the spawn refused: {:?}", refused.reason()))?;
-    let notes = match task.join_blocking() {
+    let directory = std::env::temp_dir().join(format!("rsasync-local-only-{}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+    let path = directory.clone();
+    let result = handle
+        .spawn_on(WorkerId::new(0), move || task(path))
+        .map(|task| task.join_blocking())
+        .map_err(|refused| format!("the spawn refused: {:?}", refused.reason()));
+    // No other listener uses this private directory. Remove the socket and its lock together.
+    let cleanup = std::fs::remove_dir_all(directory);
+    let notes = match result? {
         Outcome::Completed(notes) => notes?,
         other => return Err(format!("the task ended with {other:?}").into()),
     };
+    cleanup?;
     for note in notes {
         writeln!(out, "{note}")?;
     }
@@ -59,7 +64,6 @@ async fn task(directory: PathBuf) -> Result<Vec<String>, String> {
         Ok::<(), Box<dyn Error>>(())
     };
     steps.await.map_err(|error| error.to_string())?;
-    drop(std::fs::remove_dir(&directory));
     let count = notes.borrow().len();
     note(
         &notes,
@@ -226,7 +230,6 @@ async fn ipc(directory: &Path, notes: &Notes) -> Result<(), Box<dyn Error>> {
     server.close()?.await?;
     client.close()?.await?;
     listener.close()?.await?;
-    std::fs::remove_file(&path)?;
     note(notes, String::from("ipc: closed both streams and the listener"));
     Ok(())
 }

@@ -523,16 +523,13 @@ CPU work that cannot yield goes to the [compute service](blocking-service.md#the
 
 ## Run the examples
 
-These examples use the runtime on Linux and macOS, with the same output on both.
-`standard_futures`, `movable_only`, and `mixed_mode` also run on Windows, with the same output.
-The others need pipes, children, or the user ID of an IPC peer, which Windows does not have in this
-form. Each
-one prints one line for each outcome, and it ends with a shutdown that has no live debt. The three
-examples of `rsasync::local` each run one task on worker 0.
+The examples print the same results on Linux and macOS.
+`standard_futures`, `movable_only`, and `mixed_mode` also run on Windows.
+Each example reports its shutdown with no live debt. The three local examples run one task on worker 0.
 
-- `cargo run -p local_only` keeps the state of its task in an `Rc` across each wait, and it does
-  file, TCP, UDP, and IPC stream I/O. It shows partial progress, the reuse of a buffer after a
-  success and after a failure, a dropped receive, and the close of each resource.
+- `cargo run --locked -p local_only` keeps task state in an `Rc` across file, TCP, UDP and IPC waits.
+  It shows partial progress, buffer reuse after success and failure, a dropped receive and resource cleanup.
+  After the task ends, the example removes its private directory, including the [IPC lock file](ipc-streams.md#the-lock-of-the-path).
 - `cargo run -p standard_futures` combines its I/O with the standard library only:
   `core::future::join!`, `poll_fn`, and a small select. Its join borrows data on the stack of the
   task, and its select abandons a receive. It shows partial progress, and the reuse of a lease
