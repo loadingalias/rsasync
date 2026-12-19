@@ -9,7 +9,7 @@
 //! buffer, as a movable echo task has.
 //!
 //! `--files registered` uses the file table of the ring. `--receives single|multi` receives into the
-//! provided buffers of the worker (`recv_selected`), with one submission for each receive or with
+//! provided buffers of the worker (`poll_recv_selected`), with one submission for each receive or with
 //! one multishot receive for each stream. The default, `--receives pool`, is the receive into a
 //! buffer of the task.
 //!
@@ -43,7 +43,7 @@ use std::time::Instant;
 use rsasync::buffer::{Backing, Buffer as _, Lease, LocalPool, Pool};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Backend, Config, Files, Reason, SendLimits, Shot, TcpOptions};
-use rsasync::local::{ReadHalf, TcpListener, TcpStream, WriteHalf};
+use rsasync::local::{TcpListener, TcpStream};
 use rsasync::movable;
 #[cfg(target_os = "windows")]
 use rsasync::runtime::WorkerId;
@@ -593,38 +593,25 @@ const SEND_LIMITS: SendLimits = SendLimits {
 /// the next request. The task waits for the queue only when it has no room.
 async fn echo_selected(mut stream: TcpStream) {
     if stream.set_send_limits(SEND_LIMITS).is_ok() {
-        let (mut read, mut write) = stream.split();
-        while let Some(buffer) = receive_selected(&mut read).await {
-            if admit(&mut write, Lease::from(buffer)).await.is_err() {
+        'echo: while let Ok(Ok(buffer)) = poll_fn(|cx| stream.poll_recv_selected(cx)).await {
+            if buffer.bytes().is_empty() {
                 break;
+            }
+            let mut lease = Lease::from(buffer);
+            while let Err(refused) = stream.admit(lease) {
+                if refused.reason() != Reason::Full {
+                    break 'echo;
+                }
+                lease = refused.into_inner();
+                if stream.room(lease.initialized()).await.is_err() {
+                    break 'echo;
+                }
             }
         }
     }
     if let Ok(close) = stream.close() {
         let _closed = close.await;
     }
-}
-
-/// Admits `lease` to the send queue of `write`, after room for it when the queue is full. Gives
-/// `Err` when the write direction failed.
-async fn admit(write: &mut WriteHalf<'_>, mut lease: Lease) -> Result<(), ()> {
-    loop {
-        match write.admit(lease) {
-            Ok(_) => return Ok(()),
-            Err(refused) if refused.reason() == Reason::Full => {
-                lease = refused.into_inner();
-                write.room(lease.initialized()).await.map_err(drop)?;
-            }
-            Err(_) => return Err(()),
-        }
-    }
-}
-
-/// The next request of `read`, in a provided buffer, or `None` at the end of the stream or at an
-/// error.
-async fn receive_selected(read: &mut ReadHalf<'_>) -> Option<Backing> {
-    let buffer = read.recv_selected().ok()?.await.ok()?.ok()?;
-    (!buffer.bytes().is_empty()).then_some(buffer)
 }
 
 /// Sends back each byte that `stream` receives, until the end of its stream.

@@ -65,8 +65,14 @@ evidence="${GUARD_EVIDENCE:?the evidence directory}"
 trees="${GUARD_TREES:?the trees, as name:commit}"
 repo="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 perf="${GUARD_PERF:-stat}"
-# A profile takes the first 8 s of each window, and the counters the next 8 s.
+# Start one second inside the client window. Allow eight seconds for each counter run.
+# CONNECT_TIME in probe/src/client.rs reserves three seconds before warmup.
+warmup=4
+sample_start=$((3 + warmup + 1))
 seconds="${GUARD_WINDOW:-$([ "$perf" = stat ] && echo 10 || echo 20)}"
+minimum=10
+[ "$perf" = stat ] || minimum=20
+[ "$seconds" -ge "$minimum" ] || { echo "GUARD_WINDOW needs at least $minimum seconds" >&2; exit 1; }
 cells="${GUARD_CELLS:-10000:100000:4 1000:100000:1}"
 order="${GUARD_ORDER:?the order of the trees in each cell}"
 # `GUARD_FEATURES=waits` builds each tree with the ready waits of `probe/src/waits.rs`, which the
@@ -84,12 +90,15 @@ on() {
 }
 
 mkdir -p "$evidence"
+if [ -e "$evidence/plan.txt" ]; then echo "use a new evidence directory" >&2; exit 1; fi
+printf '%s\n' "$cells" "$order" "$perf" "$seconds" > "$evidence/plan.txt"
 echo "== host"
 on 'uname -rv; nproc; lscpu | grep -m1 "Model name"' | tee "$evidence/host.txt"
 on 'cloud-init status --wait > /dev/null 2>&1 || true; sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades > /dev/null 2>&1 || true'
 on 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y linux-tools-aws > /dev/null 2>&1; sudo perf stat -e instructions:u -- true 2>&1 | grep -E "instructions|supported"' \
     | tee "$evidence/perf-check.txt"
-on 'sudo sysctl -q -w net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="1024 65535"'
+# Allow the whole connection burst before warmup. Both listeners use the kernel limit.
+on 'sudo sysctl -q -w net.core.somaxconn=65535 net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="1024 65535"'
 extra="$(on "sudo perf list 2>/dev/null | grep -owE 'l1i_cache_refill|l1d_cache_refill|l2d_cache_refill|br_mis_pred_retired' | sort -u" | sed 's/$/:u/' | paste -sd, -)"
 events="${GUARD_EVENTS:-cycles:u,instructions:u,cycles:k,instructions:k${extra:+,$extra}}"
 software=task-clock,context-switches,raw_syscalls:sys_enter
@@ -134,7 +143,10 @@ fn main() {
         .build()
         .unwrap();
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(("0.0.0.0", port as u16)).await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind(([0, 0, 0, 0], port as u16).into()).unwrap();
+        let listener = socket.listen(i32::MAX as u32).unwrap();
         println!("listening on 0.0.0.0:{port}");
         let mut accepted = 0_u64;
         loop {
@@ -165,7 +177,7 @@ fn main() {
     });
 }
 EOF
-    on "cd ~/tokio-echo && cargo build --quiet --release"
+    on "cd ~/tokio-echo && cargo generate-lockfile --quiet && cargo build --quiet --release --locked"
 }
 
 echo "== builds"
@@ -222,8 +234,8 @@ serve() { # binary, workers, stall
         for i in \$(seq 1 100); do grep -q listening /tmp/server.log && break; sleep 0.1; done
         grep -q listening /tmp/server.log"
 }
-drive() { # connections, rate, requests of each stream
-    on "ulimit -n 65536; taskset -c 4-11 ~/bin/$first client --target 127.0.0.1:7000 --connections $1 --rate $2 --workers 8 --warmup 4 --window $seconds --seed 1${3:+ --per-stream $3}"
+client_command() { # connections, rate, requests of each stream
+    echo "exec taskset -c 4-11 ~/bin/$first client --target 127.0.0.1:7000 --connections $1 --rate $2 --workers 8 --warmup $warmup --window $seconds --seed 1${3:+ --per-stream $3}"
 }
 # `GUARD_BUSY=1` runs a spin of the idle class on each CPU of the server in each window, so no CPU of
 # the server halts. On a VM, the change of the task clock against a session without it is the cost
@@ -248,7 +260,7 @@ for tree in $trees; do
     IFS=: read -r name commit layout <<<"$tree"
     [ -z "$layout" ] && [ "$name" != tokio ] || continue
     serve "$name" 1
-    drive 1000 100000 > /dev/null &
+    on "ulimit -n 65536; $(client_command 1000 100000)" > /dev/null &
     client=$!
     sleep 5
     on "sudo perf record -q -e instructions:u -F 4999 -o /tmp/order.data -p \$(cat /tmp/server.pid) -- sleep 6 > /dev/null 2>&1
@@ -278,9 +290,7 @@ for cell in $cells; do
         echo "== $name"
         busy start
         serve "$tree" "$workers" "$stall"
-        drive "$connections" "$rate" "$per" > "$evidence/$name.client.json" &
-        client=$!
-        sleep 5
+        profile=""
         if [ "$perf" != stat ]; then
             # The user cycles of each symbol, or of each line, of the server, for the attribution
             # of a difference.
@@ -289,19 +299,40 @@ for cell in $cells; do
             record="" report="--no-children --percent-limit 0.2"
             [ "$perf" = calls ] && record="-g" report="--children -g none --percent-limit 0.1"
             report="${GUARD_REPORT:-$report}"
-            on "sudo taskset -c 14-15 perf record -q $record -e ${GUARD_SAMPLE:-cycles:u} -F 4999 -o /tmp/$name.data -p \$(cat /tmp/server.pid) -- sleep 8 > /dev/null 2>&1; sudo perf report -q -i /tmp/$name.data --stdio $report --sort $sort 2>/dev/null" > "$evidence/$name.symbols.txt"
+            profile="sudo taskset -c 14-15 perf record -q $record -e ${GUARD_SAMPLE:-cycles:u} -F 4999 -o /tmp/$name.data -p \$(cat /tmp/server.pid) -- sleep 8"
+        fi
+        # Start both processes on the host. SSH and the profile report can take longer
+        # than the margin between the last sample and the end of the window.
+        on "set -e
+            ulimit -n 65536
+            start=\$(date +%s%N)
+            ($(client_command "$connections" "$rate" "$per")) > /tmp/client.json &
+            client=\$!
+            sleep $sample_start
+            $profile
+            [ \$((\$(date +%s%N) - start)) -ge $(((3 + warmup) * 1000000000)) ] || { echo 'counters before warmup ended' >&2; exit 1; }
+            sudo taskset -c 14-15 perf stat -x, -e $software -p \$(cat /tmp/server.pid) -- sleep 8 2>&1 &
+            software_pid=\$!
+            sudo taskset -c 14-15 perf stat -x, -e $events $scope -- sleep 8 2>&1
+            wait \$software_pid
+            [ \$((\$(date +%s%N) - start)) -le $(((3 + warmup + seconds) * 1000000000)) ] || { echo 'counters after window ended' >&2; exit 1; }
+            if ! wait \$client; then
+                tail -20 /tmp/server.log >&2
+                exit 1
+            fi
+            kill -TERM \$(cat /tmp/server.pid)" > "$evidence/$name.perf.csv"
+        on 'cat /tmp/client.json' > "$evidence/$name.client.json"
+        on 'sleep 2; tail -3 /tmp/server.log' > "$evidence/$name.server.log"
+        busy stop
+        if [ "$perf" != stat ]; then
+            on "sudo perf report -q -i /tmp/$name.data --stdio $report --sort $sort" > "$evidence/$name.symbols.txt"
             # The instructions of each symbol of `GUARD_ANNOTATE` (separated by `;`), with their share.
             IFS=';' read -ra annotated <<<"${GUARD_ANNOTATE:-}"
             for symbol in "${annotated[@]}"; do
                 on "sudo perf annotate -q -i /tmp/$name.data --stdio --symbol='$symbol' 2>/dev/null | grep -v '^\s*0.00 *:' | head -120" >> "$evidence/$name.annotate.txt"
             done
         fi
-        on "sudo taskset -c 14-15 perf stat -x, -e $software -p \$(cat /tmp/server.pid) -- sleep 8 2>&1 &
-            sudo taskset -c 14-15 perf stat -x, -e $events $scope -- sleep 8 2>&1; wait" > "$evidence/$name.perf.csv"
-        wait "$client" || echo "the client of $name failed" | tee -a "$evidence/skipped.txt"
-        on 'kill -TERM $(cat /tmp/server.pid); sleep 2; tail -3 /tmp/server.log' > "$evidence/$name.server.log" || true
-        busy stop
         tail -c 300 "$evidence/$name.client.json"; echo
     done
 done
-echo "windows ended after $(( $(date +%s) - started )) s"
+echo "windows ended after $(( $(date +%s) - started )) s" | tee "$evidence/complete.txt"

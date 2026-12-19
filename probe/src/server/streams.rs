@@ -9,7 +9,7 @@ use rsasync::buffer::{Buffer as _, Lease};
 use rsasync::local::TcpStream;
 use rsasync::runtime::ReceiveBuffers;
 
-use super::{Receive, receive_selected, send_all, value};
+use super::{Receive, send_all, value};
 
 const SLOT: usize = 64 << 10;
 const VIEW: usize = 16;
@@ -73,7 +73,11 @@ impl Plan {
     pub(super) async fn echo(self, mut stream: TcpStream) {
         let (mut read, mut write) = stream.split();
         let mut held = Retained::default();
-        while let Some(buffer) = receive_selected(&mut read).await {
+        while let Ok(receive) = read.recv_selected() {
+            let Ok(Ok(buffer)) = receive.await else { break };
+            if buffer.bytes().is_empty() {
+                break;
+            }
             let lease = Lease::from(buffer);
             if let Some(audit) = &self.audit {
                 audit.lock().expect("audit").received(&lease);

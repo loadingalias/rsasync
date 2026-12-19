@@ -54,6 +54,26 @@ each case, p99 and p999 were not higher. A worker that parks at the same time ca
 park writes only the park word of its worker, and it looks at no other worker. The worker of the
 turn then runs the tasks, or the monitor moves them within its bound.
 
+## CPU time of a movable request
+
+The movable echo used less server CPU time per request than Tokio 1.54.1 on both Linux hosts.
+Each server used four workers for 100,000 loopback TCP requests per second.
+Each connection had one task. Tokio used one multithreaded runtime.
+
+The table gives the mean of four windows per server. Each pair shows rsasync first and Tokio second.
+CPU time includes the kernel. The client measured the 99th percentile (p99) of response time.
+
+| Host | Connections | CPU per request (µs) | p99 (µs) |
+| --- | ---: | ---: | ---: |
+| Graviton4 VM (c8g.4xlarge) | 1,000 | 7.21 / 9.05 | 32.38 / 32.90 |
+| Graviton4 VM (c8g.4xlarge) | 10,000 | 9.37 / 11.22 | 56.90 / 61.76 |
+| Xeon bare metal (c7i.metal-48xl) | 1,000 | 8.19 / 9.02 | 28.22 / 33.79 |
+| Xeon bare metal (c7i.metal-48xl) | 10,000 | 10.06 / 10.93 | 46.02 / 47.04 |
+
+Both hosts ran Linux 7.0.0-1021-aws. The client completed every scheduled request.
+Each ten-second window excluded connection setup and warmup. Server counters covered the middle eight seconds.
+These measurements apply to the io_uring echo without worker stalls.
+
 ## Where a spawned task starts
 
 Each operation of a movable task runs at the driver of the worker that starts it, until the

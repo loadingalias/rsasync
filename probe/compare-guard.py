@@ -24,6 +24,9 @@ clock, of its user part, of the cycles of the server process (user and kernel), 
 with no verdict.
 
 Usage: python3 -I probe/compare-guard.py <evidence directory>...
+
+For R428 run python3 -I probe/compare-guard.py --r428 <one host directory>.
+Use the trees movable and tokio. Compare task time and p99 independently on each host.
 """
 import json
 import pathlib
@@ -31,22 +34,62 @@ import random
 import statistics
 import sys
 
+directories = sys.argv[1:]
+movable = directories[:1] == ['--r428']
+if movable:
+    directories = directories[1:]
+if not directories or movable and len(directories) != 1:
+    sys.exit(__doc__)
+
 cells = {}
-for session, directory in enumerate(sys.argv[1:]):
+for session, directory in enumerate(directories):
     evidence = pathlib.Path(directory)
-    for perf in sorted(evidence.glob('c*-w*-*.perf.csv'), key=lambda p: (p.name.split('-w')[0], int(p.name.split('-w')[1].split('-')[0]))):
+    files = list(evidence.glob('c*-w*-*.perf.csv'))
+    if not files or (evidence / 'skipped.txt').exists():
+        sys.exit(f'{directory} has missing windows')
+    if movable or (evidence / 'plan.txt').is_file():
+        plan = (evidence / 'plan.txt').read_text().splitlines()
+        if (not (evidence / 'complete.txt').is_file() or len(plan) != 4
+                or len(files) != len(plan[0].split()) * len(plan[1].split())):
+            sys.exit(f'{directory} is incomplete')
+    if movable:
+        order = 'movable tokio tokio movable movable tokio tokio movable'
+        if plan != ['1000:100000:4 10000:100000:4', order, 'stat', '10']:
+            sys.exit('R428 requires both loads, four workers and eight ordered windows per load')
+        expected = {f'c{n}-r100000-w{i}-{tree}.perf.csv' for n in (1000, 10000)
+                    for i, tree in enumerate(order.split(), 1)}
+        if {p.name for p in files} != expected:
+            sys.exit('missing or unexpected counter window')
+    for perf in sorted(files, key=lambda p: (p.name.split('-w')[0], int(p.name.split('-w')[1].split('-')[0]))):
         name = perf.name.removesuffix('.perf.csv')
         cell, window, tree = name.rsplit('-', 2)
         client = (evidence / f'{name}.client.json').read_text().strip().splitlines()
-        achieved = json.loads(client[-1])['achieved']
+        reply = json.loads(client[-1])
+        achieved = reply['achieved']
+        if movable:
+            if (reply['connections'] != int(cell[1:].split('-')[0]) or reply['offered'] != 100000
+                    or reply['scheduled'] != reply['requests'] or reply['requests'] <= 0):
+                sys.exit(f'{name} has a different load or missing replies')
+            # The Poisson schedule varies. Compare replies inside the window with its actual
+            # schedule. Allow one millisecond at the boundary and rounding to whole requests/s.
+            seconds = int(plan[3])
+            if (abs(achieved - reply['offered']) > reply['offered'] * 0.05
+                    or abs(achieved * seconds - reply['scheduled']) > reply['offered'] / 1000 + seconds / 2
+                    or reply['lag_ns']['p99'] > 1_000_000):
+                sys.exit(f'{name} cannot establish steady load, achieved {achieved}, lag {reply["lag_ns"]}')
         values = {}
         for line in perf.read_text().splitlines():
             parts = line.split(',')
             if len(parts) > 2 and parts[0].replace('.', '', 1).isdigit():
+                if movable and parts[2] == 'task-clock' and (
+                        parts[2] in values or parts[1] != 'msec' or len(parts) < 5 or float(parts[4]) < 99):
+                    sys.exit(f'{name} has invalid task time')
                 values[parts[2]] = float(parts[0])
         requests = achieved * 8
         per = {name: value / requests for name, value in values.items()}
-        per['p99'] = json.loads(client[-1])['latency_ns']['p99']
+        per['p99'] = reply['latency_ns']['p99']
+        if movable and (per.get('task-clock', 0) <= 0 or per['p99'] <= 0):
+            sys.exit(f'{name} lacks task time or p99')
         cells.setdefault(cell, []).append((session, window, tree, per))
 
 
@@ -75,6 +118,14 @@ for cell, windows in cells.items():
     trees = {}
     for session, _, tree, per in windows:
         trees.setdefault(tree, {}).setdefault(session, []).append(per)
+    if movable:
+        for metric, floor in (('task-clock', 0.97), ('p99', 0.95)):
+            pairs = [tuple([p[metric] for p in trees[tree][0]] for tree in ('movable', 'tokio'))]
+            low, high = interval(pairs)
+            result = 'pass' if low >= floor else 'loss' if high < floor else 'inconclusive'
+            print(f'Tokio / movable {metric} {ratio(pairs):.4f}, 95% interval {low:.4f} to {high:.4f}, {result}')
+            verdict &= low >= floor
+        continue
     references = {name: trees.pop(name) for name in ('base', 'baseA') if name in trees}
     for name, cand in trees.items():
         # A tree of the aligned layout (`...A`) has the aligned tree before as its reference.
@@ -106,5 +157,8 @@ for cell, windows in cells.items():
             pairs = [([p[metric] for p in base[s]], [p[metric] for p in cand[s]]) for s in sessions]
             low, high = interval(pairs)
             print(f'{name}: {metric} {ratio(pairs):.4f} of base, 95% interval {low:.4f} to {high:.4f}')
+if movable:
+    sys.exit(0 if verdict else 1)
 if judged:
     print('verdict:', 'pass' if verdict else 'fail')
+    sys.exit(0 if verdict else 1)
