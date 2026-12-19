@@ -115,7 +115,8 @@ def receiver_events(samples, tid, cpu):
             # At thread exit perf can report -1 in the header. The switch still names both threads.
             require(switch and actor in ("-1", switch[2]), "invalid UDP switch record")
             previous, incoming = int(switch[2]), int(switch[4])
-            require(previous != incoming and (running is None or previous == running), "missing UDP CPU switch")
+            if previous == incoming or (running is not None and previous != running):
+                raise ValueError(f"broken UDP CPU switch at {ns} ns, running {running}, saw {previous} to {incoming}")
             running = incoming
             if previous == tid:
                 out = ns
@@ -359,6 +360,8 @@ def observe(row, probe=PROBE, cpus=None):
             row["decode_log"] = parsed.stderr
             require(parsed.returncode == 0, parsed.stderr)
             require("lost" not in (row["kernel_log"] + parsed.stderr).lower(), "lost UDP perf events")
+            # Count the binary records before checking the time-ordered text.
+            row["perf_stats"] = rec["output"]("sudo", "-n", "perf", "report", "--stdio", "--stats", "-i", str(path))
             samples.seek(0)
         if "trace" in row:
             row["latency"] = latency_parts(row, Path(row["trace"] + ".send").read_bytes(),

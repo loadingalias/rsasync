@@ -145,6 +145,7 @@ class Evidence(unittest.TestCase):
         for index, replacement, reason in [(1, [], "completion count"), (4, [], "CPU switch"),
                                            (5, ["PERF_RECORD_LOST 1"], "lost"),
                                            (8, [], "CPU switch"),
+                                           (8, [samples[8]] * 2, "CPU switch at 2500000070 ns, running 49, saw 41 to 49"),
                                            (8, [samples[8].replace("[003]", "[002]")], "outside UDP worker CPU"),
                                            (8, [samples[8].replace("prev_pid=41", "prev_pid=0")], "invalid UDP switch"),
                                            (10, ["17 [003] 2.500000170: io_uring:io_uring_complete:"], "timestamp"),

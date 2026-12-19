@@ -16,13 +16,14 @@ if [[ ${1:-} == guest ]]; then
     python3 -I probe/test_record.py -k test_udp
     cargo build --locked --release -p probe
     python3 -I probe/udp.py verify target/release/probe
+    result=0
     python3 -u -I probe/udp.py "$DM_SOURCE_REVISION" benchmark_results/udp.json \
-        --trace-rate 24079 --trace-receiver keepalive
+        --trace-rate 24079 --trace-receiver keepalive || result=$?
     # Keep only monotonic times and process IDs from the SSH service.
     sudo -n journalctl -b -u ssh.service --no-pager -o short-monotonic |
         sed -nE 's/^\[ *([0-9.]+)\] .*sshd[^[]*\[([0-9]+)\]: .*session opened for user .*/\1 \2/p' \
         >benchmark_results/logins
-    exit
+    exit "$result"
 fi
 
 [[ $# == 0 || ( $# == 1 && $1 == --execute ) ]]

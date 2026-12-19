@@ -491,6 +491,8 @@ python3 -u -I probe/udp.py "$revision" benchmark_results/udp-switches.json --tra
 2. Record every [switch](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/sched.h) on the worker CPU. Keep wake events from all CPUs.
    Use the names and IDs in the switch record. The event header can give `-1` at thread exit.
    The next switch must start with that incoming thread ID. Stop on a broken sequence or a different switch CPU.
+   Compare each event count in `.events` with `perf_stats` from [the binary recording](https://man7.org/linux/man-pages/man1/perf-report.1.html).
+   Keep repeated lines. A count difference invalidates the trace.
 3. Count one [completion](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/io_uring.h) per verified burst, including warmup.
    Filter by worker and result size. Multishot includes the 192 reserved bytes.
    Match measured completions in order between send entry and verification. Stop on missing, extra, lost or mistimed events.
