@@ -223,12 +223,25 @@ pub struct Config {
     backend: Option<Backend>,
     delivery: Delivery,
     files: Files,
+    #[cfg(linux_kernel)]
+    file_wait: FileWait,
     receives: Shot,
     datagram_receives: Shot,
     accepts: Shot,
     /// The threads that can turn a ring of the driver.
     #[cfg(linux_kernel)]
     issuers: Issuers,
+}
+
+/// The wake latency policy while a file operation runs on io_uring.
+#[cfg(linux_kernel)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileWait {
+    /// Limit each kernel wait to 250 µs. A longer operation enters the kernel again.
+    Bounded,
+    /// Let the host control wake latency. The driver sets no timer for a file operation.
+    /// Use this on CPUs with a host latency limit or no deep idle states.
+    Host,
 }
 
 /// The threads that can turn a ring of a driver.
@@ -260,6 +273,8 @@ impl Config {
             backend: None,
             delivery: Delivery::Native,
             files: Files::Plain,
+            #[cfg(linux_kernel)]
+            file_wait: FileWait::Bounded,
             receives: Shot::Multi,
             datagram_receives: Shot::Single,
             accepts: Shot::Single,
@@ -341,6 +356,14 @@ impl Config {
     #[must_use]
     pub const fn files(self, files: Files) -> Self {
         Self { files, ..self }
+    }
+
+    /// Selects the wake latency policy for file operations on io_uring.
+    /// The default is [`FileWait::Bounded`]. Neither mode changes host settings or caller deadlines.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn file_wait(self, file_wait: FileWait) -> Self {
+        Self { file_wait, ..self }
     }
 
     /// Selects how the driver receives into whole stream buffers. On io_uring, [`Shot::Multi`]
@@ -450,7 +473,6 @@ enum Enter {
     /// In the turn: [`Driver::turn`].
     Now,
     /// In the wait that follows a turn with no work, which submits and waits in one entry.
-    #[cfg(local_io)]
     AtWait,
 }
 
@@ -2059,6 +2081,8 @@ pub struct Driver {
     /// wait.
     #[cfg(linux_kernel)]
     waking: bool,
+    #[cfg(linux_kernel)]
+    file_wait: FileWait,
     /// Something reads the wake descriptor outside a wait: the poller, from the start, or the
     /// reactor of a host, from the first `AsFd` of a ring. Each turn then clears the descriptor.
     /// A ring that only its caller waits in never sets it: the kernel then signals no descriptor
@@ -2464,6 +2488,7 @@ impl Driver {
                 .with_sockets(receives, datagram_receives, accepts),
             completions_per_turn: config.completions_per_turn,
             waking: false,
+            file_wait: config.file_wait,
             watched,
             rearm_wake: Cell::new(false),
             wake_failed: Cell::new(None),
@@ -2675,15 +2700,14 @@ impl Driver {
         self.turn_with(Enter::Now)
     }
 
-    /// One turn of the owner of a runtime that waits next when this turn has no work
-    /// ([`Enter::AtWait`]): the turn enters no kernel, and the wait submits the pushed entries
-    /// and takes the deferred work of the kernel in its one entry.
+    /// Takes ready completions and defers submission to [`wait`](Self::wait) or [`wait_until`](Self::wait_until).
+    /// Use this only when the loop will wait next if it finds no work. If work remains,
+    /// call [`turn`](Self::turn) to submit before running it.
     ///
     /// # Errors
     ///
     /// As for [`turn`](Self::turn).
-    #[cfg(local_io)]
-    pub(crate) fn turn_before_wait(&mut self) -> io::Result<Turn> {
+    pub fn turn_before_wait(&mut self) -> io::Result<Turn> {
         self.turn_with(Enter::AtWait)
     }
 
@@ -2902,11 +2926,11 @@ impl Driver {
     }
 
     /// Enters the kernel for a wait until a completion is ready, or until `until`. While a file
-    /// operation runs on the ring, each entry ends after `FILE_WAIT` at most, and the wait enters
-    /// again: so the CPU sleeps in no idle state that wakes later than the device ends.
+    /// operation runs on a bounded ring, the wait enters again after each `FILE_WAIT`.
     fn enter_wait(&mut self, until: Option<crate::clock::Until>) -> io::Result<u32> {
         #[cfg(linux_kernel)]
         if self.resources.file_operations > 0
+            && self.file_wait == FileWait::Bounded
             && let Some(ring) = self.queue.ring()
         {
             loop {

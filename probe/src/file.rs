@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::task::Wake;
 use std::time::Instant;
 
-use rsasync::buffer::{Buffer as _, Lease, Pool, WriteLoan};
+use rsasync::buffer::{Buffer as _, BufferMut as _, Lease, Pool, WriteLoan};
 use rsasync::capacity::Budget;
-use rsasync::driver::{Backend, Cache, Config, Driver, File, FilePool, Files, OpenOptions, WriteMode};
+use rsasync::driver::{Backend, Cache, Config, Driver, File, FilePool, FileWait, Files, OpenOptions, WriteMode};
 
 use crate::histogram::Histogram;
 use crate::value;
@@ -33,8 +33,7 @@ enum Kind {
 /// How the loop drives the driver until an operation ends.
 #[derive(Clone, Copy)]
 enum Drive {
-    /// Poll, turn, poll again, and wait when the turn has no more work: the loop of
-    /// `driver-only.md`.
+    /// Submit pending work in the wait and take completions in the next turn.
     Turn,
     /// Poll and turn, and never wait.
     Spin,
@@ -54,8 +53,10 @@ pub(crate) struct Plan {
     /// The operations in flight at one time. Writes run at depth 1.
     depth: NonZeroU32,
     files: Files,
+    file_wait: FileWait,
     /// Compare two identical mappings. With no selection, keep the original heap pool.
     pool: Option<Files>,
+    check_offsets: bool,
     budget: NonZeroU64,
 }
 
@@ -102,6 +103,11 @@ impl Plan {
             .and_then(NonZeroU64::new)
             .ok_or("the pool budget exceeds u64")?;
         let pool = registration(arguments, "pool")?;
+        let files = registration(arguments, "files")?;
+        let fixed = arguments.iter().any(|arg| arg == "--fixed");
+        if fixed && (pool.is_some() || files.is_some()) {
+            return Err("--fixed already registers the buffer and file".to_owned());
+        }
         if pool.is_some() && (kind != Kind::Read || block != 4096) {
             return Err("--pool needs 4096-byte reads of the offset fixture".to_owned());
         }
@@ -110,8 +116,18 @@ impl Plan {
             kind,
             block,
             budget,
-            files: registration(arguments, "files")?.unwrap_or_default(),
-            pool,
+            files: if fixed {
+                Files::Registered
+            } else {
+                files.unwrap_or_default()
+            },
+            pool: if fixed { Some(Files::Registered) } else { pool },
+            file_wait: if arguments.iter().any(|arg| arg == "--host-idle") {
+                FileWait::Host
+            } else {
+                FileWait::Bounded
+            },
+            check_offsets: pool.is_some(),
             size: value(arguments, "size")?,
             count: value::<NonZeroU64>(arguments, "count")?.get(),
             seed: value(arguments, "seed")?,
@@ -128,6 +144,17 @@ struct Counts {
     waits: u64,
 }
 
+impl Drive {
+    fn turn(self, driver: &mut Driver) -> Result<bool, String> {
+        match self {
+            Self::Turn => driver.turn_before_wait(),
+            Self::Spin => driver.turn(),
+        }
+        .map(|turn| turn.more())
+        .map_err(|error| format!("turn: {error}"))
+    }
+}
+
 /// Polls `future` and drives `driver` in the form of `drive`, until the future gives its output.
 fn run_to_end<F: Future>(
     driver: &mut Driver,
@@ -137,12 +164,9 @@ fn run_to_end<F: Future>(
 ) -> Result<F::Output, String> {
     let mut future = pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
+    // With only one operation, a pending file call on this ring has already queued its entry.
+    let mut more = false;
     loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return Ok(output);
-        }
-        counts.turns += 1;
-        let more = driver.turn().map_err(|error| format!("turn: {error}"))?.more();
         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
             return Ok(output);
         }
@@ -150,17 +174,61 @@ fn run_to_end<F: Future>(
             counts.waits += 1;
             driver.wait().map_err(|error| format!("wait: {error}"))?;
         }
+        counts.turns += 1;
+        more = driver.turn().map_err(|error| format!("turn: {error}"))?.more();
     }
 }
 
-/// One Linux counter. The caller supplies the field with its trailing colon.
-fn counter(path: &str, field: &str) -> Result<u64, String> {
-    std::fs::read_to_string(path)
-        .map_err(|error| format!("{path}: {error}"))?
+/// The CPU time in nanoseconds and voluntary context switches of this process.
+#[expect(unsafe_code, reason = "getrusage writes only the supplied Linux rusage")]
+fn usage() -> Result<(u64, u64), String> {
+    // Linux 6.1 include/uapi/linux/resource.h, x86_64 and arm64. Each timeval has seconds
+    // and microseconds. musl 1.2 sys/resource.h reserves 16 more words after ru_nivcsw.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Usage {
+        user: [i64; 2],
+        system: [i64; 2],
+        counters: [i64; 12],
+        voluntary: u64,
+        involuntary: u64,
+        #[cfg(any(target_env = "musl", target_env = "ohos"))]
+        reserved: [i64; 16],
+    }
+    const _: () = {
+        assert!(core::mem::offset_of!(Usage, user) == 0);
+        assert!(core::mem::offset_of!(Usage, system) == 16);
+        assert!(core::mem::offset_of!(Usage, voluntary) == 128);
+        assert!(
+            size_of::<Usage>()
+                == if cfg!(any(target_env = "musl", target_env = "ohos")) {
+                    272
+                } else {
+                    144
+                }
+        );
+    };
+    unsafe extern "C" {
+        fn getrusage(who: core::ffi::c_int, usage: *mut Usage) -> core::ffi::c_int;
+    }
+    let mut usage = Usage::default();
+    // SAFETY: RUSAGE_SELF writes one rusage into the live, exclusive buffer.
+    if unsafe { getrusage(0, &raw mut usage) } != 0 {
+        return Err(format!("getrusage: {}", io::Error::last_os_error()));
+    }
+    let micros = |[s, us]: [i64; 2]| i128::from(s) * 1_000_000 + i128::from(us);
+    let cpu = (micros(usage.user) + micros(usage.system)) * 1000;
+    Ok((u64::try_from(cpu).map_err(|_| "invalid CPU time")?, usage.voluntary))
+}
+
+/// The proportional set size of this process in KiB.
+fn pss() -> Result<u64, String> {
+    std::fs::read_to_string("/proc/self/smaps_rollup")
+        .map_err(|error| format!("smaps_rollup: {error}"))?
         .lines()
-        .find_map(|line| line.strip_prefix(field))
+        .find_map(|line| line.strip_prefix("Pss:"))
         .and_then(|text| text.split_ascii_whitespace().next()?.parse().ok())
-        .ok_or_else(|| format!("missing {field} in {path}"))
+        .ok_or_else(|| "missing Pss in smaps_rollup".to_owned())
 }
 
 /// The probe opens one file. A table can exist even if its only update failed.
@@ -206,7 +274,10 @@ fn whole(count: io::Result<usize>, offset: u64, plan: &Plan) -> Result<(), Strin
 
 /// Runs `plan`, and prints its JSON line.
 pub(crate) fn run(plan: &Plan) -> Result<(), String> {
-    let config = Config::new().backend(Backend::IoUring).files(plan.files);
+    let config = Config::new()
+        .backend(Backend::IoUring)
+        .files(plan.files)
+        .file_wait(plan.file_wait);
     let mut driver = Driver::new(config).map_err(|error| format!("driver: {error}"))?;
     if driver.report().files() != plan.files {
         return Err("the ring refused the file table".to_owned());
@@ -261,9 +332,6 @@ fn sample(
             plan.block
         ));
     }
-    let switches = || counter("/proc/thread-self/status", "voluntary_ctxt_switches:");
-    let cpu_ns = || crate::time::process_cpu_ns().map_err(|error| format!("CPU clock: {error}"));
-    let pss = || counter("/proc/self/smaps_rollup", "Pss:");
     let warm = plan.pool.map(|_| pss()).transpose()?;
     let budget = Budget::new(plan.budget);
     let setup = Instant::now();
@@ -295,15 +363,17 @@ fn sample(
     };
 
     let mut counts = Counts::default();
-    let switches_before = switches()?;
     let work = match plan.kind {
         Kind::Read => read,
         Kind::Write => write,
     };
-    let (cpu_before, started) = (cpu_ns()?, Instant::now());
+    let (cpu_before, switches_before) = usage()?;
+    let started = Instant::now();
     work(driver, file, &mut pool, plan, &mut offsets, latency, &mut counts)?;
-    let (elapsed, cpu) = (nanos(started), cpu_ns()? - cpu_before);
-    let switches = switches()? - switches_before;
+    let elapsed = nanos(started);
+    let (cpu, switches) = usage()?;
+    let cpu = cpu.checked_sub(cpu_before).ok_or("CPU time went back")?;
+    let switches = switches.checked_sub(switches_before).ok_or("switch count went back")?;
     let loaded = plan.pool.map(|_| pss()).transpose()?;
     let drain = Instant::now();
     let pinned = if plan.pool == Some(Files::Registered) {
@@ -391,6 +461,23 @@ fn read(
     counts: &mut Counts,
 ) -> Result<(), String> {
     let depth = plan.depth.get() as usize;
+    if depth == 1 && !plan.check_offsets {
+        let mut buffer = pool.acquire().map_err(|error| format!("acquire: {error}"))?;
+        for _ in 0..plan.count {
+            let offset = offsets.next();
+            let start = Instant::now();
+            let read = driver
+                .read_at(file, buffer, offset)
+                .map_err(|refused| format!("read: {refused}"))?;
+            let (count, returned) =
+                run_to_end(driver, read, plan.drive, counts)?.map_err(|ended| format!("read: {ended}"))?;
+            whole(count, offset, plan)?;
+            latency.record(nanos(start));
+            buffer = returned;
+            buffer.truncate(0);
+        }
+        return Ok(());
+    }
     let woken = Arc::new(Woken((0..depth.div_ceil(64)).map(|_| AtomicU64::new(0)).collect()));
     let wakers: Vec<Waker> = (0..depth)
         .map(|index| {
@@ -435,7 +522,7 @@ fn read(
                 };
                 let (count, buffer) = output.map_err(|ended| format!("read: {ended}"))?;
                 whole(count, *offset, plan)?;
-                if plan.pool.is_some()
+                if plan.check_offsets
                     && buffer
                         .bytes()
                         .as_chunks::<8>()
@@ -461,7 +548,7 @@ fn read(
             driver.wait().map_err(|error| format!("wait: {error}"))?;
         }
         counts.turns += 1;
-        idle = !driver.turn().map_err(|error| format!("turn: {error}"))?.more();
+        idle = !plan.drive.turn(driver)?;
     }
     Ok(())
 }
@@ -476,18 +563,18 @@ fn write(
     latency: &mut Histogram,
     counts: &mut Counts,
 ) -> Result<(), String> {
-    let pattern = vec![0x5a; plan.block];
+    let mut loan = WriteLoan::new(pool.acquire().map_err(|error| format!("acquire: {error}"))?);
+    loan.fill_from(&vec![0x5a; plan.block]);
+    let mut lease = Lease::from(loan.into_inner());
     for _ in 0..plan.count {
         let offset = offsets.next();
-        let mut loan = WriteLoan::new(pool.acquire().map_err(|error| format!("acquire: {error}"))?);
-        loan.fill_from(&pattern);
-        let lease = Lease::from(loan.into_inner());
         let start = Instant::now();
         let write = driver
             .write_at(file, lease, offset, WriteMode::DataSync)
             .map_err(|refused| format!("write: {refused}"))?;
-        let (count, _lease) =
+        let (count, returned) =
             run_to_end(driver, write, plan.drive, counts)?.map_err(|ended| format!("write: {ended}"))?;
+        lease = returned;
         latency.record(nanos(start));
         whole(count, offset, plan)?;
     }

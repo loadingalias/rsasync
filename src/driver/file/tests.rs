@@ -1246,35 +1246,49 @@ fn an_nvme_report_that_the_allocator_refuses_keeps_no_memory() {
     );
 }
 
-/// While a file operation runs on the ring, a wait enters the kernel with a short timeout, so the
-/// CPU takes no idle state that wakes later than the device ends. The wait enters again after
-/// each timeout, so it still ends only at a completion or a wake. After the last file operation
-/// ends, a wait sleeps until its wake, so an idle driver does not wake the CPU. The control holds
-/// the completion of the read, so the driver counts the read as running, and only the wake ends
-/// the wait.
 #[cfg(linux_kernel)]
 #[test]
-fn a_wait_enters_the_kernel_again_after_a_short_timeout_only_while_a_file_operation_runs() {
-    let scratch = Scratch::new("bounded-wait");
-    let path = scratch.join("data");
-    fs::write(&path, b"data").expect("the test writes its file");
-    let mut driver = driver(Config::new().delivery(Delivery::Controlled));
-    let file = open(&mut driver, &path, OpenOptions::new());
-    let read = driver
-        .read_at(&file, Backing::from(Vec::with_capacity(4)), 0)
-        .expect("the test driver has room");
-    let id = hold(&mut driver, &read);
-    assert_eq!(held(&mut driver, id).expect("the read works"), 4);
-    // A wait with no bound sleeps one time, until the wake after 5 s.
-    let slept = sleeps_of_a_wait(&mut driver, 4, Duration::from_secs(5));
-    assert!(slept >= 4, "the wait slept {slept} times while a read ran");
+fn only_the_default_file_wait_wakes_periodically_during_a_read() {
+    use crate::driver::FileWait;
 
-    assert_eq!(posted(&mut driver, id).expect("the read works"), 4);
-    let (read, _) = drive(&mut driver, read).expect("the driver runs");
-    assert_eq!(read.expect("the read works"), 4);
-    // 50 ms is 200 entries of 250 µs.
-    let slept = sleeps_of_a_wait(&mut driver, u64::MAX, Duration::from_millis(50));
-    assert!(slept <= 3, "the wait slept {slept} times with no file operation");
+    for mode in [FileWait::Bounded, FileWait::Host] {
+        let scratch = Scratch::new("bounded-wait");
+        let path = scratch.join("data");
+        fs::write(&path, b"data").expect("the test writes its file");
+        let config = Config::new().delivery(Delivery::Controlled);
+        let mut driver = driver(match mode {
+            FileWait::Bounded => config,
+            FileWait::Host => config.file_wait(mode),
+        });
+        let file = open(&mut driver, &path, OpenOptions::new());
+        let read = driver
+            .read_at(&file, Backing::from(Vec::with_capacity(4)), 0)
+            .expect("the test driver has room");
+        let id = hold(&mut driver, &read);
+        assert_eq!(held(&mut driver, id).expect("the read works"), 4);
+        // Hold the read through a caller deadline and then through an external wake.
+        let clock = crate::clock::NativeClock::new(crate::time::Suspend::Pauses).unwrap();
+        let end = clock.now().checked_add(Duration::from_millis(2)).unwrap();
+        driver.wait_until(crate::time::Deadline::at(end), clock).unwrap();
+        assert!(clock.now().as_nanos() >= end.as_nanos());
+        match mode {
+            FileWait::Bounded => {
+                let slept = sleeps_of_a_wait(&mut driver, 4, Duration::from_secs(5));
+                assert!(slept >= 4, "the wait slept {slept} times while a read ran");
+            }
+            FileWait::Host => {
+                let slept = sleeps_of_a_wait(&mut driver, u64::MAX, Duration::from_millis(50));
+                assert!(slept <= 3, "the host wait slept {slept} times while a read ran");
+            }
+        }
+
+        assert_eq!(posted(&mut driver, id).expect("the read works"), 4);
+        let (read, _) = drive(&mut driver, read).expect("the driver runs");
+        assert_eq!(read.expect("the read works"), 4);
+        // 50 ms is 200 entries of 250 µs.
+        let slept = sleeps_of_a_wait(&mut driver, u64::MAX, Duration::from_millis(50));
+        assert!(slept <= 3, "the wait slept {slept} times with no file operation");
+    }
 }
 
 /// The backends of this system that run the cases of the file-system table on each volume.

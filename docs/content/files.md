@@ -111,9 +111,8 @@ of the file. `Buffers` holds the buffers of a vectored read: the read fills each
 capacity before the next one, and `Buffers::into_buffers` gives them back in order. `Regions`, the
 type of a vectored send, holds the leases of a vectored write.
 
-On io_uring, a wait of the driver while a file operation runs keeps the CPU out of the deep idle
-states, so the completion of the device ends the wait at once. See
-[Wake latency of a wait](driver-only.md#wake-latency-of-a-wait).
+On io_uring, the default file wait limits the idle states that the kernel can select.
+With a host wake latency limit, use [`FileWait::Host`](driver-only.md#wake-latency-of-a-wait) to omit the driver timer.
 
 ## Exact read
 

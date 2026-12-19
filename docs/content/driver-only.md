@@ -121,8 +121,9 @@ child gives `SignalChildError::OtherDriver`.
 | `Driver::new(Config)` | Starts the driver and allocates its bounded memory one time. When the allocator refuses, it gives `Error::System` of the kind `OutOfMemory`. If the kernel or its policy refuses io_uring, for example in a container with the default seccomp profile, it runs [epoll](epoll.md), or it gives `Error::Refused` when `Config::backend` requires io_uring |
 | `Driver::report()` | What the driver found and applied when it started: the [capability report](capability-report.md) |
 | `Driver::turn()` | One bounded turn that never blocks. It takes the requests of other threads, submits, enters the kernel only when there is work for it, and takes up to `Config::completions_per_turn` completions from the ring. It gives the completion of each operation to its future. The bound and `Turn::completed()` also count the completions of the driver itself, such as cancel results |
+| `Driver::turn_before_wait()` | Takes ready completions and leaves submissions for the next wait. If work remains, call `turn()` to submit before you run it |
 | `Turn::more()` | Work remains. Turn again before you wait |
-| `Driver::wait()` | Blocks in the kernel until a completion is ready, or a request or a wake from another thread comes. A handled signal also ends the wait, with no completion. The kernel runs its deferred work during the wait. On io_uring, while a file operation runs, the wait enters the kernel again after each 250 µs, but it still returns only for these reasons. See [Wake latency of a wait](#wake-latency-of-a-wait) |
+| `Driver::wait()` | Blocks in the kernel until a completion is ready, or a request or a wake from another thread comes. A handled signal also ends the wait, with no completion. The kernel runs its deferred work during the wait. By default, a pending file operation on io_uring limits each kernel entry to 250 µs. See [Wake latency of a wait](#wake-latency-of-a-wait) |
 | `Driver::wait_until(deadline, clock)` | Blocks as `wait()` does, but at most until `deadline`, an instant of the `NativeClock` `clock`. See [Wait until a deadline](#wait-until-a-deadline) |
 | The wake descriptor (`AsFd` of the driver) | Becomes readable when work comes: a completion, deferred work of the kernel, or a request or a wake from another thread. On io_uring, the first `as_fd()` registers it. Some kernels signal deferred work only one time; see [Drive it from another reactor](#drive-it-from-another-reactor) |
 | `Driver::wake_handle()` | A `WakeHandle` that any thread can use to make the wake descriptor readable and to end a wait. A turn takes a wake that came before it |
@@ -222,23 +223,34 @@ to wake: C6 of an Intel Xeon server takes 190 µs. The kernel selects the state 
 of the sleep, and the next timer of the CPU limits that estimate. So a wait that ends at a device
 completion can end later than the device.
 
-On io_uring, the driver prevents this while a file operation runs. Each entry of the kernel in
-`wait()` or `wait_until()` ends after 250 µs at most, and the wait enters again. With this timer,
-the kernel selects no idle state that needs a longer sleep. Most file operations end before the
-timer, so they cost no other wakeup. A longer operation costs one more entry for each 250 µs. A
-wait while no file operation runs, for example while only TCP receives wait, sleeps until its
-wake, so an idle driver does not wake its CPU.
+On io_uring, `FileWait::Bounded` is the default. While a file operation runs, the driver sets a
+250 µs limit on each kernel wait. The timer limits the idle states that the kernel selects.
+If the timer expires first, the driver waits again. It keeps the original deadline.
+An idle driver or a driver with only socket operations sets no file timer.
 
-A receive on a socket can come after any time, so the driver does not limit that wait. On a host
-that needs a low latency for network requests, limit the wake latency of the CPUs of your loops.
-This command keeps CPU 1 out of each idle state that takes more than 20 µs to wake:
+On Linux, use `Config::new().file_wait(FileWait::Host)` if the host limits wake latency on every
+CPU that runs the driver. This also works on CPUs without deep idle states.
+The driver omits the file timer and keeps the caller's deadline.
+It never changes the power settings. Without a host limit, a deep idle state can delay a completion.
+
+A host administrator can limit wake latency for both file and network operations.
+Record the current limit before you change it. These commands exclude idle states with a wake latency above 1 µs on CPU 1.
 
 ```sh
-echo 20 | sudo tee /sys/devices/system/cpu/cpu1/power/pm_qos_resume_latency_us
+limit=/sys/devices/system/cpu/cpu1/power/pm_qos_resume_latency_us
+previous=$(cat "$limit")
+echo 1 | sudo tee "$limit"
 ```
 
-The CPU then uses more power while it is idle. `0` removes the limit. To see the idle states of a
-CPU and their wake latencies in microseconds:
+The CPU can then use more power while idle. Restore the limit with `echo "$previous" | sudo tee "$limit"` when the application stops.
+
+On an i7ie.2xlarge VM, a loop pinned to CPU 1 used 3.72 µs of CPU per read with `FileWait::Host`.
+The previous loop with the 250 µs timer used 6.93 µs. fio 3.43 with a registered file and buffers used 3.42 µs.
+The 99.9th percentile fell from 96.60 to 95.06 µs. All three runs used the same 1 µs host limit.
+The loop submitted each read in the wait and reused its buffer after completion.
+These figures apply to random 4 KiB direct reads at depth one on local NVMe, XFS and Linux 7.0.0-1021-aws.
+
+To inspect the idle states and their wake latencies in microseconds, run this command.
 
 ```sh
 cd /sys/devices/system/cpu/cpu1/cpuidle && grep . state*/name state*/latency
