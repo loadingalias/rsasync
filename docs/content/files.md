@@ -172,6 +172,36 @@ assert_eq!(read?, slot.size());
 assert!(buffer.bytes().iter().all(|&byte| byte == 7));
 ```
 
+## Registered file buffers
+
+On Linux, an io_uring driver can pin one pool. Pinning keeps the pages in memory between operations.
+Use it only when repeated reads or writes justify the locked memory. Ordinary buffers remain the default.
+You can use either setting of the [file table](driver-only.md#registered-files).
+
+1. Make a `driver::FilePool` with `FilePool::new(&budget, slots, slot)`. Use the [file alignment](#direct-io).
+   The alignment cannot exceed the page size. The budget pays for whole pages and pool metadata.
+   `mapped_bytes()` gives the number of bytes that registration will pin.
+2. Pass the pool to `driver.register_file_pool(pool)`, or to `local::file::register_pool(pool)` on a local worker.
+   Success gives a [`Pool`](buffer-ownership.md#receive-into-pool-slots). Acquire its slots as usual.
+3. On refusal, inspect `error.reason()`. Use `error.into_inner().into_plain()` to keep the same memory for ordinary I/O.
+4. To release the pin early, finish the operations and call `driver.unregister_file_pool()` or `local::file::unregister_pool()`.
+   A busy driver returns `ResourceBusy` and keeps the registration. Teardown also ends the registration.
+
+| Refusal | Meaning |
+| --- | --- |
+| `Full` | This ring already has a registered pool. |
+| `Register` | Linux refused the pin. Check the locked memory limit. |
+| `Unsupported` | The driver uses epoll. |
+| `NoDriver` | The local call has no driver on this thread. |
+
+Only single-buffer file reads and writes on the home ring use the registration.
+This includes a read after an initialized prefix and a write from a lease view.
+Other rings, movable files and vectored operations use ordinary I/O.
+A dropped future keeps its slot until the [terminal event](#dropped-forgotten-and-cancelled-operations).
+The registration, the pool and each live slot keep the pages charged. Dropping the pool alone leaves the pin in place.
+Call [`Driver::teardown`](driver-only.md#end-the-driver) before dropping a busy driver.
+Otherwise, a local waker can keep the ring open and the pages charged after the driver drops.
+
 ## Length and space
 
 `Driver::file_len` gives the length of the file (`statx`). `Driver::set_file_len` sets it: a

@@ -25,6 +25,11 @@
 //! process. `probe/run-file.sh` compares it with fio at queue depth 1 on one host, and
 //! `probe/run-roofline.sh` compares its reads with fio and `t/io_uring` at each queue depth.
 //!
+//! With `--pool plain|registered`, supply a file of 4096-byte blocks. Each block repeats its
+//! starting byte offset as a little-endian u64. The probe checks every word, including 512
+//! warmup reads on a separate pool. `--files` selects the descriptor table independently.
+//! A refused registration fails the run. `probe/file.py` runs both settings at each depth.
+//!
 //! `probe time` checks measured physical time against a PTP hardware clock (`probe/run-time.sh`).
 //! `probe build` measures one build root and the children that it supervises.
 //! `probe udp` sends scheduled loopback bursts or verifies each received segment (`probe/udp.py`).
@@ -89,7 +94,8 @@ fn main() -> Result<(), String> {
                   none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND|saturate \
                   --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] [--bytes 64|4096] [--per-stream N|--connect-burst N] | \
                   probe file --path FILE --op read|write --block BYTES --size BYTES \
-                  --count N --seed N --drive turn|spin [--depth N] | probe time publish|read|check | probe udp send|receive"
+                  --count N --seed N --drive turn|spin [--depth N] [--pool plain|registered] \
+                  [--files plain|registered] | probe time publish|read|check | probe udp send|receive"
                 .to_owned(),
         ),
     }

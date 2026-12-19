@@ -510,7 +510,10 @@ names the plain descriptors. The probe passed on Linux 7.0 and failed on Linux 6
 gain from the table. On two EC2 c8g.4xlarge with Linux 7.0 (2026-11-25), an echo server with four
 workers served 450,000 requests of 1 KiB each second on 10,000 connections. With the table, the
 CPU of a request was 0.7% lower with one form of the receive and 0.7% higher with the other. Two
-runs of one server differ by up to 0.9%. No file workload measured the table.
+runs of one server differ by up to 0.9%.
+
+Use [registered file buffers](files.md#registered-file-buffers) independently of the file table.
+Each io_uring driver can pin one pool for reads and writes. Ordinary buffers remain the default.
 
 ## End the driver
 

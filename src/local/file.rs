@@ -13,6 +13,26 @@ use crate::driver::{
     self, Alignment, Buffers, Completion, Driver, Length, OpenOptions, Refused, Regions, SyncMode, WriteMode,
 };
 
+/// Registers the pool on this thread as [`Driver::register_file_pool`] does.
+///
+/// # Errors
+///
+/// As for the driver, plus [`driver::Reason::NoDriver`] when this thread has no driver.
+#[cfg(linux_kernel)]
+pub fn register_pool(pool: driver::FilePool) -> Result<crate::buffer::Pool, Refused<driver::FilePool>> {
+    super::submit_any(pool, Driver::register_file_pool)
+}
+
+/// Unpins the file pool of this thread. Each live slot stays usable.
+///
+/// # Errors
+///
+/// As for [`Driver::unregister_file_pool`], plus `NotFound` when this thread has no driver.
+#[cfg(linux_kernel)]
+pub fn unregister_pool() -> io::Result<()> {
+    super::call(Driver::unregister_file_pool)
+}
+
 /// A file whose home is the driver of the owner of this thread.
 #[derive(Debug)]
 pub struct File {

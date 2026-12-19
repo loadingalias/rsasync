@@ -14,7 +14,14 @@
 //! These words are hardware atomics in every build, because the other party is the kernel.
 
 mod buffers;
+#[cfg(linux_kernel)]
+mod fixed;
 pub(crate) mod sys;
+
+#[cfg(linux_kernel)]
+pub use fixed::FilePool;
+#[cfg(linux_kernel)]
+pub(crate) use fixed::Pages as FilePages;
 // Two attributes each, so that Clippy sees the test modules (`allow-unwrap-in-tests`).
 #[cfg(all(test, not(loom)))]
 #[cfg(linux_kernel)]
@@ -703,6 +710,8 @@ pub(crate) struct Ring {
     /// The submission entries.
     sqes: Mapping,
     fd: OwnedFd,
+    /// The file pool of this ring. Drop its share after the descriptor.
+    pub(crate) fixed: Option<crate::sync::Arc<FilePages>>,
     /// `IORING_FEAT_*` of the kernel.
     features: u32,
     sq_mask: u32,
@@ -768,6 +777,7 @@ impl Ring {
             rings,
             sqes,
             fd,
+            fixed: None,
             features: params.features,
             sq_mask: params.sq_entries.wrapping_sub(1),
             sq_entries: params.sq_entries,

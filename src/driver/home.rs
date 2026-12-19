@@ -232,6 +232,9 @@ pub(crate) struct Home {
     /// message never names a closed descriptor, whose number another file could take.
     #[cfg(unix)]
     ring: OwnedFd,
+    /// Drop the charge after the duplicate descriptor if the driver could not unpin its pool.
+    #[cfg(linux_kernel)]
+    pub(super) fixed: crate::sync::Mutex<Option<Arc<crate::uring::FilePages>>>,
     shared: Arc<Shared>,
 }
 
@@ -258,6 +261,8 @@ impl Wakes {
     pub(super) fn new(queue: &Queue, shared: &Arc<Shared>) -> io::Result<Self> {
         let home = try_arc(Home {
             ring: queue.duplicate()?,
+            #[cfg(linux_kernel)]
+            fixed: crate::sync::Mutex::new(None),
             shared: Arc::clone(shared),
         })
         .map_err(out_of_memory)?;

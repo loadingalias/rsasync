@@ -26,6 +26,8 @@ unsafe extern "C" {
         fd: c_int,
         offset: i64,
     ) -> *mut c_void;
+    /// `int getpagesize(void)` from the Linux C library (`unistd.h`).
+    pub(super) fn getpagesize() -> c_int;
     /// `int munmap(void *addr, size_t length)`.
     pub(super) fn munmap(addr: *mut c_void, length: usize) -> c_int;
 }
@@ -69,6 +71,8 @@ pub(super) const IORING_ENTER_ABS_TIMER: u32 = 1 << 5;
 pub(super) const IORING_OFF_SQ_RING: i64 = 0;
 pub(super) const IORING_OFF_SQES: i64 = 0x1000_0000;
 
+pub(super) const IORING_REGISTER_BUFFERS: u32 = 0;
+pub(super) const IORING_UNREGISTER_BUFFERS: u32 = 1;
 /// `IORING_UNREGISTER_FILES`: the end of the file table, which drops its references of the files.
 pub(super) const IORING_UNREGISTER_FILES: u32 = 3;
 /// `IORING_REGISTER_FILES_UPDATE` (Linux 5.5): new descriptors for places of the file table.
@@ -105,6 +109,10 @@ pub(crate) const IORING_OP_ASYNC_CANCEL: u8 = 14;
 pub(crate) const IORING_OP_READV: u8 = 1;
 pub(crate) const IORING_OP_WRITEV: u8 = 2;
 pub(crate) const IORING_OP_FSYNC: u8 = 3;
+#[cfg(linux_kernel)]
+pub(super) const IORING_OP_READ_FIXED: u8 = 4;
+#[cfg(linux_kernel)]
+pub(super) const IORING_OP_WRITE_FIXED: u8 = 5;
 pub(crate) const IORING_OP_FALLOCATE: u8 = 17;
 pub(crate) const IORING_OP_OPENAT: u8 = 18;
 pub(crate) const IORING_OP_STATX: u8 = 21;

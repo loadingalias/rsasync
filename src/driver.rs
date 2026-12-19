@@ -132,6 +132,8 @@ use crate::uring::{BufferRing, Cqe, Sqe};
 use crate::uring::{Ring, SetupError};
 use queue::Queue;
 
+#[cfg(linux_kernel)]
+pub use crate::uring::FilePool;
 pub use capability::{Backend, Call, Durability, Feature, Features, Files, Report, Route, Shot};
 pub use control::{Control, ControlError, Delivery, OperationId};
 #[cfg(unix)]
@@ -878,8 +880,8 @@ pub enum Reason {
     /// receive. A send also gives it while the send queue of the stream holds bytes
     /// ([`Driver::admit`]), and an admission while another send runs or waits.
     Busy,
-    /// The send queue of the stream has no room for the region: its limit of regions or of bytes
-    /// ([`SendLimits`]). Wait with [`Driver::poll_room`], then admit the region again.
+    /// The send queue has no room for the region ([`SendLimits`]). Wait with [`Driver::poll_room`].
+    /// For file buffers, the ring already has a registered pool.
     Full,
     /// The write direction of the stream failed, so it takes no region: [`Driver::accepted`]
     /// gives the error and the bytes that went.
@@ -928,7 +930,7 @@ pub enum Reason {
     /// ([`Driver::adopt_process`]).
     #[cfg(target_os = "windows")]
     NoJob,
-    /// The backend did not take the descriptor: on epoll, `epoll_ctl` failed, for example at the
+    /// The kernel refused to register the file pool or descriptor. On epoll, `epoll_ctl` failed, for example at the
     /// limit of `fs.epoll.max_user_watches`. On kqueue, `kevent` refused a registration, for
     /// example with no kernel memory. On IOCP, the association of the socket with the port failed
     /// (`CreateIoCompletionPort`), or the socket handle has significant bits above the low 32.
@@ -2933,7 +2935,7 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// A failure of the kernel entry other than an interrupt.
+    /// A failure of the kernel entry other than an interrupt, or a failure to unpin the file pool.
     pub fn teardown(mut self) -> io::Result<Teardown> {
         // A hold would keep a terminal event that the teardown waits for.
         if let Some(control) = &mut self.control {
@@ -3033,6 +3035,10 @@ impl Driver {
             self.attend();
         }
         self.take_requests();
+        #[cfg(linux_kernel)]
+        if let Some(ring) = self.queue.ring() {
+            ring.unregister_pool()?;
+        }
         Ok(Teardown {
             cancelled,
             kept: self.children.kept,
@@ -4313,6 +4319,17 @@ impl Drop for Driver {
         #[cfg(movable_io)]
         self.end_following();
         let busy = self.busy();
+        #[cfg(linux_kernel)]
+        if let Some(ring) = self.queue.ring() {
+            // Linux 6.1 can wait for a fixed read or write during removal.
+            if self.resources.file_operations == 0 {
+                drop(ring.unregister_pool());
+            }
+            #[cfg(local_io)]
+            if let Some(pages) = ring.fixed.take() {
+                *self.home().fixed.lock() = Some(pages);
+            }
+        }
         for entry in &self.shared.entries {
             entry.close();
         }

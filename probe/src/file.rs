@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::task::Wake;
 use std::time::Instant;
 
-use rsasync::buffer::{Lease, Pool, WriteLoan};
+use rsasync::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use rsasync::capacity::Budget;
-use rsasync::driver::{Backend, Cache, Config, Driver, File, OpenOptions, WriteMode};
+use rsasync::driver::{Backend, Cache, Config, Driver, File, FilePool, Files, OpenOptions, WriteMode};
 
 use crate::histogram::Histogram;
 use crate::value;
@@ -41,6 +41,7 @@ enum Drive {
 }
 
 /// The arguments of one run.
+#[derive(Clone)]
 pub(crate) struct Plan {
     path: PathBuf,
     kind: Kind,
@@ -52,6 +53,24 @@ pub(crate) struct Plan {
     drive: Drive,
     /// The operations in flight at one time. Writes run at depth 1.
     depth: NonZeroU32,
+    files: Files,
+    /// Compare two identical mappings. With no selection, keep the original heap pool.
+    pool: Option<Files>,
+    budget: NonZeroU64,
+}
+
+fn registration(arguments: &[String], name: &str) -> Result<Option<Files>, String> {
+    if !arguments
+        .iter()
+        .any(|argument| argument.strip_prefix("--") == Some(name))
+    {
+        return Ok(None);
+    }
+    match value::<String>(arguments, name)?.as_str() {
+        "plain" => Ok(Some(Files::Plain)),
+        "registered" => Ok(Some(Files::Registered)),
+        other => Err(format!("--{name}: {other:?} is not plain or registered")),
+    }
 }
 
 impl Plan {
@@ -76,12 +95,25 @@ impl Plan {
         if kind == Kind::Write && depth != NonZeroU32::MIN {
             return Err("--depth: a write runs at depth 1".to_owned());
         }
+        let block = value::<core::num::NonZeroUsize>(arguments, "block")?.get();
+        let budget = (u64::from(depth.get()) + 4)
+            .checked_mul(block as u64)
+            .and_then(|amount| amount.checked_add(1 << 20))
+            .and_then(NonZeroU64::new)
+            .ok_or("the pool budget exceeds u64")?;
+        let pool = registration(arguments, "pool")?;
+        if pool.is_some() && (kind != Kind::Read || block != 4096) {
+            return Err("--pool needs 4096-byte reads of the offset fixture".to_owned());
+        }
         Ok(Self {
             path: value(arguments, "path")?,
             kind,
-            block: value(arguments, "block")?,
+            block,
+            budget,
+            files: registration(arguments, "files")?.unwrap_or_default(),
+            pool,
             size: value(arguments, "size")?,
-            count: value(arguments, "count")?,
+            count: value::<NonZeroU64>(arguments, "count")?.get(),
             seed: value(arguments, "seed")?,
             drive,
             depth,
@@ -121,30 +153,29 @@ fn run_to_end<F: Future>(
     }
 }
 
-/// The voluntary context switches of this thread.
-fn switches() -> Result<u64, String> {
-    let status = std::fs::read_to_string("/proc/thread-self/status").map_err(|error| format!("status: {error}"))?;
-    status
+/// One Linux counter. The caller supplies the field with its trailing colon.
+fn counter(path: &str, field: &str) -> Result<u64, String> {
+    std::fs::read_to_string(path)
+        .map_err(|error| format!("{path}: {error}"))?
         .lines()
-        .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
-        .and_then(|count| count.trim().parse().ok())
-        .ok_or_else(|| "status: no voluntary_ctxt_switches".to_owned())
+        .find_map(|line| line.strip_prefix(field))
+        .and_then(|text| text.split_ascii_whitespace().next()?.parse().ok())
+        .ok_or_else(|| format!("missing {field} in {path}"))
 }
 
-/// The CPU time of each thread of this process, user and system, in nanoseconds
-/// (`/proc/self/stat`, in clock ticks of 10 ms on Linux).
-fn cpu_ns() -> Result<u64, String> {
-    let stat = std::fs::read_to_string("/proc/self/stat").map_err(|error| format!("stat: {error}"))?;
-    // The fields after the name, which ends at the last `)`: utime and stime are 14 and 15.
-    let fields: Vec<&str> = stat
-        .rsplit_once(')')
-        .map(|(_, rest)| rest.split_whitespace().collect())
-        .unwrap_or_default();
-    let ticks = |index: usize| fields.get(index).and_then(|field| field.parse::<u64>().ok());
-    let (Some(user), Some(system)) = (ticks(11), ticks(12)) else {
-        return Err("stat: no utime and stime".to_owned());
-    };
-    Ok((user + system) * 10_000_000)
+/// The probe opens one file. A table can exist even if its only update failed.
+fn registered_file() -> io::Result<bool> {
+    for fd in std::fs::read_dir("/proc/self/fdinfo")? {
+        let info = std::fs::read_to_string(fd?.path())?;
+        if let Some((_, files)) = info.split_once("UserFiles:") {
+            return Ok(files
+                .lines()
+                .skip(1)
+                .take_while(|line| !line.starts_with("UserBufs:"))
+                .any(|line| !line.ends_with("<none>")));
+        }
+    }
+    Ok(false)
 }
 
 /// The offsets of a run: a xorshift64 generator, at a block of the file.
@@ -175,8 +206,11 @@ fn whole(count: io::Result<usize>, offset: u64, plan: &Plan) -> Result<(), Strin
 
 /// Runs `plan`, and prints its JSON line.
 pub(crate) fn run(plan: &Plan) -> Result<(), String> {
-    let mut driver =
-        Driver::new(Config::new().backend(Backend::IoUring)).map_err(|error| format!("driver: {error}"))?;
+    let config = Config::new().backend(Backend::IoUring).files(plan.files);
+    let mut driver = Driver::new(config).map_err(|error| format!("driver: {error}"))?;
+    if driver.report().files() != plan.files {
+        return Err("the ring refused the file table".to_owned());
+    }
     let options = OpenOptions::new().write(plan.kind == Kind::Write).cache(Cache::Direct);
     let open = driver
         .open_file(&plan.path, options)
@@ -184,6 +218,30 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     let file = run_to_end(&mut driver, open, Drive::Turn, &mut Counts::default())?
         .map_err(|ended| format!("open: {ended}"))?
         .map_err(|error| format!("open: {error}"))?;
+    if plan.files == Files::Registered && !registered_file().map_err(|error| format!("fdinfo: {error}"))? {
+        return Err("the ring refused the file descriptor".to_owned());
+    }
+    let mut output = Vec::new();
+    if plan.pool.is_some() {
+        // Warm the driver and release the first mapping before the baseline sample.
+        let warm = Plan {
+            count: 512,
+            seed: u64::MAX,
+            ..plan.clone()
+        };
+        sample(&mut driver, &file, &warm, &mut output)?;
+        output.clear();
+    }
+    sample(&mut driver, &file, plan, &mut output)?;
+    let close = driver.close_file(file).map_err(|refused| format!("close: {refused}"))?;
+    run_to_end(&mut driver, close, Drive::Turn, &mut Counts::default())?.map_err(|ended| format!("close: {ended}"))?;
+    io::stdout()
+        .lock()
+        .write_all(&output)
+        .map_err(|error| format!("output: {error}"))
+}
+
+fn sample(driver: &mut Driver, file: &File, plan: &Plan, output: &mut Vec<u8>) -> Result<(), String> {
     let alignment = file.alignment().ok_or("the file has no direct-I/O alignment")?;
     let align = (alignment.memory().max(alignment.offset()) as usize).max(4096);
     let slot = Layout::from_size_align(plan.block, align).map_err(|error| format!("slot: {error}"))?;
@@ -194,10 +252,32 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
             plan.block
         ));
     }
-    let budget = Budget::new(
-        NonZeroU64::new((u64::from(plan.depth.get()) + 4) * plan.block as u64 + (1 << 20)).ok_or("budget")?,
-    );
-    let mut pool = Pool::new(&budget, plan.depth, slot).map_err(|error| format!("pool: {error}"))?;
+    let switches = || counter("/proc/thread-self/status", "voluntary_ctxt_switches:");
+    let cpu_ns = || crate::time::process_cpu_ns().map_err(|error| format!("CPU clock: {error}"));
+    let pss = || counter("/proc/self/smaps_rollup", "Pss:");
+    let warm = plan.pool.map(|_| pss()).transpose()?;
+    let budget = Budget::new(plan.budget);
+    let setup = Instant::now();
+    let (mut mapped, mut registration) = (0, 0);
+    let mut pool = if let Some(mode) = plan.pool {
+        let pool = FilePool::new(&budget, plan.depth, slot).map_err(|error| format!("pool: {error}"))?;
+        mapped = pool.mapped_bytes();
+        match mode {
+            Files::Plain => pool.into_plain(),
+            Files::Registered => {
+                let start = Instant::now();
+                let pool = driver
+                    .register_file_pool(pool)
+                    .map_err(|error| format!("pin: {error}"))?;
+                registration = nanos(start);
+                pool
+            }
+        }
+    } else {
+        Pool::new(&budget, plan.depth, slot).map_err(|error| format!("pool: {error}"))?
+    };
+    let setup = nanos(setup);
+    let charged = budget.bound() - budget.available();
     // xorshift64: a seed of 0 would stay 0.
     let mut offsets = Offsets {
         state: plan.seed.max(1),
@@ -208,34 +288,40 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     let mut latency = Histogram::default();
     let mut counts = Counts::default();
     let switches_before = switches()?;
+    let work = match plan.kind {
+        Kind::Read => read,
+        Kind::Write => write,
+    };
     let (cpu_before, started) = (cpu_ns()?, Instant::now());
-    match plan.kind {
-        Kind::Read => read(
-            &mut driver,
-            &file,
-            &mut pool,
-            plan,
-            &mut offsets,
-            &mut latency,
-            &mut counts,
-        )?,
-        Kind::Write => write(
-            &mut driver,
-            &file,
-            &mut pool,
-            plan,
-            &mut offsets,
-            &mut latency,
-            &mut counts,
-        )?,
-    }
+    work(driver, file, &mut pool, plan, &mut offsets, &mut latency, &mut counts)?;
+    let (elapsed, cpu) = (nanos(started), cpu_ns()? - cpu_before);
     let switches = switches()? - switches_before;
-    let (cpu, elapsed) = (cpu_ns()? - cpu_before, nanos(started));
+    let loaded = plan.pool.map(|_| pss()).transpose()?;
+    let drain = Instant::now();
+    let pinned = if plan.pool == Some(Files::Registered) {
+        driver
+            .unregister_file_pool()
+            .map_err(|error| format!("unpin: {error}"))?;
+        mapped
+    } else {
+        0
+    };
+    drop(pool);
+    let teardown = nanos(drain);
+    if budget.available() != budget.bound() {
+        return Err("the file pool kept a charge after drain".to_owned());
+    }
+    let memory = match (warm, loaded) {
+        (Some(before), Some(peak)) => format!(r#","pss_kib":[{before},{peak},{}]"#, pss()?),
+        _ => String::new(),
+    };
+    let files = plan.files;
     writeln!(
-        std::io::stdout().lock(),
+        output,
         "{{\"op\":\"{}\",\"block\":{},\"drive\":\"{}\",\"depth\":{},\"count\":{},\"latency_ns\":{{\"p50\":{},\
          \"p99\":{},\"p999\":{},\"max\":{}}},\"turns\":{},\"waits\":{},\"switches\":{switches},\"cpu_ns\":{cpu},\
-         \"elapsed_ns\":{elapsed}}}",
+         \"elapsed_ns\":{elapsed},\"files\":\"{files:?}\",\"mapped_bytes\":{mapped},\"pinned_bytes\":{pinned},\
+         \"charged_bytes\":{charged},\"setup_ns\":{setup},\"registration_ns\":{registration},\"teardown_ns\":{teardown}{memory}}}",
         match plan.kind {
             Kind::Read => "read",
             Kind::Write => "write",
@@ -254,9 +340,7 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         counts.turns,
         counts.waits,
     )
-    .map_err(|error| format!("output: {error}"))?;
-    let close = driver.close_file(file).map_err(|refused| format!("close: {refused}"))?;
-    run_to_end(&mut driver, close, Drive::Turn, &mut Counts::default())?.map_err(|ended| format!("close: {ended}"))
+    .map_err(|error| format!("output: {error}"))
 }
 
 /// The places whose read the driver woke: one bit for each place.
@@ -341,9 +425,19 @@ fn read(
                 let Poll::Ready(output) = Pin::new(read).poll(&mut Context::from_waker(&wakers[place])) else {
                     continue;
                 };
-                latency.record(nanos(*start));
-                let (count, _buffer) = output.map_err(|ended| format!("read: {ended}"))?;
+                let (count, buffer) = output.map_err(|ended| format!("read: {ended}"))?;
                 whole(count, *offset, plan)?;
+                if plan.pool.is_some()
+                    && buffer
+                        .bytes()
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .any(|word| *word != offset.to_le_bytes())
+                {
+                    return Err(format!("unexpected file contents at {offset}"));
+                }
+                latency.record(nanos(*start));
                 reads[place] = None;
                 free.push(place);
                 ended += 1;

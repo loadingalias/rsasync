@@ -171,6 +171,159 @@ fn file_data_uses_its_registered_slot_and_a_refused_registration_keeps_the_descr
     assert_eq!(fs::read(&path).unwrap(), b"plain");
 }
 
+#[cfg(linux_kernel)]
+fn file_pool(budget: &Budget, slots: u32) -> crate::driver::FilePool {
+    crate::driver::FilePool::new(
+        budget,
+        NonZeroU32::new(slots).unwrap(),
+        Layout::from_size_align(4096, 4096).unwrap(),
+    )
+    .unwrap()
+}
+
+/// A local waker can outlive the driver. Its duplicate must not keep the file pages pinned.
+#[cfg(all(linux_kernel, local_io))]
+#[test]
+fn a_wake_descriptor_does_not_keep_a_registered_file_pool_after_teardown() {
+    use std::os::fd::AsRawFd as _;
+
+    let mut driver = driver(Config::new());
+    let fd = driver.queue.duplicate().unwrap();
+    let info = alloc::format!("/proc/self/fdinfo/{}", fd.as_raw_fd());
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    drop(driver.register_file_pool(file_pool(&budget, 2)).unwrap());
+    assert!(
+        fs::read_to_string(&info)
+            .unwrap()
+            .lines()
+            .any(|line| line == "UserBufs:\t1")
+    );
+    assert!(budget.bound() - budget.available() >= 8192);
+    driver.teardown().unwrap();
+    assert!(
+        fs::read_to_string(info)
+            .unwrap()
+            .lines()
+            .any(|line| line == "UserBufs:\t0")
+    );
+    assert_eq!(budget.available(), budget.bound());
+}
+
+/// A wake can keep the ring open after a busy drop. An ordinary read owns no pool slot.
+#[cfg(all(linux_kernel, local_io))]
+#[test]
+fn a_busy_drop_keeps_the_registered_file_charge_until_the_last_wake_closes() {
+    let scratch = Scratch::new("file-pool-drop");
+    let mut driver = driver(Config::new());
+    let file = open(&mut driver, &scratch.join("data"), writable());
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    drop(driver.register_file_pool(file_pool(&budget, 2)).unwrap());
+    let home = driver.home();
+    let _read = driver.read_at(&file, Backing::from(Vec::with_capacity(1)), 0).unwrap();
+    drop(driver);
+    assert!(budget.bound() - budget.available() >= 8192);
+    drop(home);
+    assert_eq!(budget.available(), budget.bound());
+}
+
+/// A view can start partway into a slot. A dropped write keeps the only slot until delivery.
+#[cfg(linux_kernel)]
+#[test]
+fn a_registered_file_slot_returns_only_after_its_dropped_write_completes() {
+    use crate::driver::Files;
+
+    struct Recorded {
+        bytes: Lease,
+        _release: Backing,
+    }
+    impl AsRef<[u8]> for Recorded {
+        fn as_ref(&self) -> &[u8] {
+            self.bytes.bytes()
+        }
+    }
+
+    let scratch = Scratch::new("file-pool");
+    for files in [Files::Plain, Files::Registered] {
+        let mut driver = driver(Config::new().files(files).delivery(Delivery::Controlled));
+        let file = open(&mut driver, &scratch.join("data"), writable().truncate(true));
+        let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+        let mut pool = driver.register_file_pool(file_pool(&budget, 1)).unwrap();
+        let log = Log::default();
+        let mut loan = WriteLoan::new(pool.acquire().unwrap());
+        loan.fill_from(b"-data");
+        let owner = Recorded {
+            bytes: Lease::from(loan.into_inner()).view(1..).unwrap(),
+            _release: recorded(&log, 1),
+        };
+        let write = driver
+            .write_at(&file, Lease::from_owner(owner, 4096).unwrap(), 0, WriteMode::DataSync)
+            .unwrap();
+        let id = hold(&mut driver, &write);
+        drop(write);
+        assert_eq!(
+            driver.unregister_file_pool().unwrap_err().kind(),
+            io::ErrorKind::ResourceBusy
+        );
+        assert_eq!(posted(&mut driver, id).unwrap(), 4);
+        let before_delivery = pool.acquire();
+        note(&log, "completed");
+        while driver.turn().unwrap().more() {}
+        assert_eq!(taken(&log), ["completed", "released"]);
+        assert_eq!(before_delivery.unwrap_err(), crate::buffer::PoolEmpty);
+
+        let mut loan = WriteLoan::new(pool.acquire().unwrap());
+        loan.fill_from(b"+");
+        let read = driver.read_at(&file, loan.into_inner(), 0).unwrap();
+        let (count, slot) = drive(&mut driver, read).unwrap();
+        assert_eq!(count.unwrap(), 4);
+        assert_eq!(slot.bytes(), b"+data");
+        drop(pool);
+        driver.unregister_file_pool().unwrap();
+        assert!(budget.bound() - budget.available() >= 4096);
+        assert_eq!(slot.bytes(), b"+data");
+        drop(slot);
+        assert_eq!(budget.available(), budget.bound());
+    }
+}
+
+/// Take away the kernel registration after submission preparation. Only the two entries that
+/// use its index must fail. A slot of the refused pool still works on this ring.
+#[cfg(linux_kernel)]
+#[test]
+fn only_the_home_pool_needs_the_kernel_registration_for_file_reads_and_writes() {
+    // Linux io_uring reports EFAULT for an index with no registered buffer.
+    const EFAULT: i32 = 14;
+    let scratch = Scratch::new("file-pool-refusal");
+    let mut driver = driver(Config::new());
+    let file = open(&mut driver, &scratch.join("data"), writable());
+    write(&mut driver, &file, b"plain", 0);
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let mut pool = driver.register_file_pool(file_pool(&budget, 2)).unwrap();
+    let refused = driver.register_file_pool(file_pool(&budget, 1)).unwrap_err();
+    assert_eq!(refused.reason(), Reason::Full);
+    let mut plain = refused.into_inner().into_plain();
+
+    let mut loan = WriteLoan::new(pool.acquire().unwrap());
+    loan.fill_from(b"wrong");
+    let write = driver
+        .write_at(&file, Lease::from(loan.into_inner()), 0, WriteMode::Plain)
+        .unwrap();
+    let read = driver.read_at(&file, pool.acquire().unwrap(), 0).unwrap();
+    let other = driver.read_at(&file, plain.acquire().unwrap(), 0).unwrap();
+    driver.queue.ring().unwrap().unregister_pool().unwrap();
+    assert_eq!(
+        drive(&mut driver, write).unwrap().0.unwrap_err().raw_os_error(),
+        Some(EFAULT)
+    );
+    assert_eq!(
+        drive(&mut driver, read).unwrap().0.unwrap_err().raw_os_error(),
+        Some(EFAULT)
+    );
+    let (count, slot) = drive(&mut driver, other).unwrap();
+    assert_eq!(count.unwrap(), 5);
+    assert_eq!(slot.bytes(), b"plain");
+}
+
 /// A read gives the exact count of the bytes that it put in, fewer at the end of the file and 0
 /// after it. The exact read of the same range reports that it is incomplete, with that count.
 pub(in crate::driver) fn a_short_read_gives_its_exact_extent_and_the_exact_read_reports_incomplete_progress(

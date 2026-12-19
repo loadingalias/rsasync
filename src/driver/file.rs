@@ -1258,6 +1258,50 @@ impl alloc::task::Wake for DriverWaker {
 }
 
 impl Driver {
+    /// Pins one pool on this ring. Local reads and writes can use any part of a slot.
+    /// Movable files, vectored I/O and other rings still use ordinary buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the pool with [`Reason::Full`] if a pool already occupies the ring,
+    /// [`Reason::Unsupported`] on epoll, or [`Reason::Register`] if Linux refuses the pin.
+    #[cfg(linux_kernel)]
+    pub fn register_file_pool(
+        &mut self,
+        pool: super::FilePool,
+    ) -> Result<crate::buffer::Pool, Refused<super::FilePool>> {
+        let Some(ring) = self.queue.ring() else {
+            return Err(Refused {
+                reason: Reason::Unsupported,
+                value: pool,
+            });
+        };
+        if ring.fixed.is_some() {
+            return Err(Refused {
+                reason: Reason::Full,
+                value: pool,
+            });
+        }
+        ring.register_pool(pool).map_err(|value| Refused {
+            reason: Reason::Register,
+            value,
+        })
+    }
+
+    /// Unpins the pool before teardown. Each live slot stays usable for ordinary I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ResourceBusy` while operations run, `Unsupported` on epoll or the kernel error.
+    /// A refusal keeps the registration.
+    #[cfg(linux_kernel)]
+    pub fn unregister_file_pool(&mut self) -> io::Result<()> {
+        if self.busy() {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        self.queue.ring().ok_or(io::ErrorKind::Unsupported)?.unregister_pool()
+    }
+
     /// Gives the driver the blocking service of `submitter`, for the operations that the kernel
     /// has no ring operation for ([`Route::BlockingService`]). The driver keeps the submitter, and
     /// each such operation is one job of the service.
@@ -2113,6 +2157,8 @@ impl Driver {
             }
             return Ok(self.completion(id, cancel_on_drop));
         }
+        #[cfg(linux_kernel)]
+        let region = resource.and_then(|_| self.queue.as_ring()?.file_region());
         // SAFETY: the entry names only the loan, the lease, the regions, the buffers, the paths,
         // or the structure in the resources of `id`, which the home keeps until its terminal
         // event, and the descriptor of `resource`, which stays open until its close, after each
@@ -2120,7 +2166,12 @@ impl Driver {
         // `open` found room in the queue.
         #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
         unsafe {
-            self.push(id, |held| entry(fd, held).file_slot(fd, place));
+            self.push(id, |held| {
+                let sqe = entry(fd, held).file_slot(fd, place);
+                #[cfg(linux_kernel)]
+                let sqe = sqe.file_buffer(region);
+                sqe
+            });
         }
         Ok(self.completion(id, cancel_on_drop))
     }

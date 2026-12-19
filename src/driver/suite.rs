@@ -47,7 +47,7 @@
 //!
 //! The body of a case stays beside the code of its surface, and this index gives each body its
 //! tests: `<suite>::kernel::<case>`, `<suite>::controlled::<case>`, `<suite>::epoll::<case>`, and
-//! `<suite>::registered::<case>`, io_uring with its file table, and `<suite>::single::<case>`,
+//! `<suite>::registered::<case>`, io_uring with its file table and buffer pool, and `<suite>::single::<case>`,
 //! io_uring with one submission for each receive of a stream, on Linux, `<suite>::kqueue::<case>` and `<suite>::controlled::<case>` on macOS, and
 //! `<suite>::iocp::<case>`, `<suite>::controlled::<case>`, and, for a file case,
 //! `<suite>::io_ring::<case>` on Windows. A case runs once, as `<suite>::once::<case>`, when the
@@ -286,6 +286,14 @@ pub(super) fn driver(config: Config, backend: Backend) -> Driver {
     let mut driver = super::tests::driver(config.backend(selected));
     if backend == Backend::Registered {
         assert_eq!(driver.report().files(), super::tests::registered_files());
+        let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+        let pool = super::FilePool::new(
+            &budget,
+            core::num::NonZeroU32::MIN,
+            core::alloc::Layout::new::<[u8; 4096]>(),
+        )
+        .unwrap();
+        drop(driver.register_file_pool(pool).unwrap());
     }
     if backend == Backend::Single {
         assert_eq!(driver.report().receives(), super::Shot::Single);
