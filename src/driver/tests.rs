@@ -2527,7 +2527,6 @@ fn bind_and_listen_run_on_the_ring_exactly_where_the_report_gives_the_ring() {
     let ring = driver.report().route(Call::Bind) == Route::Ring;
     for address in ["127.0.0.1:0", "[::1]:0"] {
         let mut bind = driver.bind(address.parse().unwrap(), TcpOptions::default()).unwrap();
-        let id = hold(&mut driver, &bind);
         let unsubmitted = driver.queue.unsubmitted();
         let mut listener = match Pin::new(&mut bind).poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(listener) => {
@@ -2536,6 +2535,7 @@ fn bind_and_listen_run_on_the_ring_exactly_where_the_report_gives_the_ring() {
             }
             Poll::Pending => {
                 assert!(ring && unsubmitted == 2, "the bind used the ring that lacks it");
+                let id = hold(&mut driver, &bind);
                 // The bind posts no completion when it succeeds, and the listen posts 0.
                 assert_eq!(posted(&mut driver, id).unwrap(), 0, "the ring did not bind and listen");
                 drive(&mut driver, bind).unwrap().unwrap()
