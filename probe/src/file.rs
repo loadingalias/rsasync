@@ -222,6 +222,7 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         return Err("the ring refused the file descriptor".to_owned());
     }
     let mut output = Vec::new();
+    let mut latency = Histogram::default();
     if plan.pool.is_some() {
         // Warm the driver and release the first mapping before the baseline sample.
         let warm = Plan {
@@ -229,10 +230,12 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
             seed: u64::MAX,
             ..plan.clone()
         };
-        sample(&mut driver, &file, &warm, &mut output)?;
+        sample(&mut driver, &file, &warm, &mut latency, &mut output)?;
+        // Keep the recorder resident across the baseline, loaded and drained samples.
+        latency.clear();
         output.clear();
     }
-    sample(&mut driver, &file, plan, &mut output)?;
+    sample(&mut driver, &file, plan, &mut latency, &mut output)?;
     let close = driver.close_file(file).map_err(|refused| format!("close: {refused}"))?;
     run_to_end(&mut driver, close, Drive::Turn, &mut Counts::default())?.map_err(|ended| format!("close: {ended}"))?;
     io::stdout()
@@ -241,7 +244,13 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         .map_err(|error| format!("output: {error}"))
 }
 
-fn sample(driver: &mut Driver, file: &File, plan: &Plan, output: &mut Vec<u8>) -> Result<(), String> {
+fn sample(
+    driver: &mut Driver,
+    file: &File,
+    plan: &Plan,
+    latency: &mut Histogram,
+    output: &mut Vec<u8>,
+) -> Result<(), String> {
     let alignment = file.alignment().ok_or("the file has no direct-I/O alignment")?;
     let align = (alignment.memory().max(alignment.offset()) as usize).max(4096);
     let slot = Layout::from_size_align(plan.block, align).map_err(|error| format!("slot: {error}"))?;
@@ -285,7 +294,6 @@ fn sample(driver: &mut Driver, file: &File, plan: &Plan, output: &mut Vec<u8>) -
         block: plan.block as u64,
     };
 
-    let mut latency = Histogram::default();
     let mut counts = Counts::default();
     let switches_before = switches()?;
     let work = match plan.kind {
@@ -293,7 +301,7 @@ fn sample(driver: &mut Driver, file: &File, plan: &Plan, output: &mut Vec<u8>) -
         Kind::Write => write,
     };
     let (cpu_before, started) = (cpu_ns()?, Instant::now());
-    work(driver, file, &mut pool, plan, &mut offsets, &mut latency, &mut counts)?;
+    work(driver, file, &mut pool, plan, &mut offsets, latency, &mut counts)?;
     let (elapsed, cpu) = (nanos(started), cpu_ns()? - cpu_before);
     let switches = switches()? - switches_before;
     let loaded = plan.pool.map(|_| pss()).transpose()?;
