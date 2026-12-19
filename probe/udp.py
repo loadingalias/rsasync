@@ -532,30 +532,32 @@ def idle_updates(text, offset):
     return updates
 
 
+def read_updates(data, log):
+    before = time.monotonic_ns()
+    offset = time.time_ns() - before
+    require(time.monotonic_ns() - before < 1_000_000, "slow clock sample")
+    base = data.setdefault("realtime_offset_ns", offset)
+    require(abs(offset - base) < 1_000_000, "guest clock changed")
+    return idle_updates(log.read_text(), base) if log.exists() else []
+
+
+def timers(data):
+    for name in ("idle-shutdown.timer", "max-lease-shutdown.timer"):
+        require(rec["output"]("systemctl", "is-active", name) == "active", f"inactive {name}")
+    data.setdefault("active_timers_ns", []).append(time.monotonic_ns())
+
+
 def keepalive_series(data, run, directory):
     """Bracket one persistent session with fresh logins in opposite receive orders."""
     log = directory / "updates"
     marker = directory / "persistent"
     rate = data["trace_rate"]
 
-    def read_updates():
-        before = time.monotonic_ns()
-        offset = time.time_ns() - before
-        require(time.monotonic_ns() - before < 1_000_000, "slow clock sample")
-        base = data.setdefault("realtime_offset_ns", offset)
-        require(abs(offset - base) < 1_000_000, "guest clock changed")
-        return idle_updates(log.read_text(), base) if log.exists() else []
-
-    def timers():
-        for name in ("idle-shutdown.timer", "max-lease-shutdown.timer"):
-            require(rec["output"]("systemctl", "is-active", name) == "active", f"inactive {name}")
-        data.setdefault("active_timers_ns", []).append(time.monotonic_ns())
-
     def trace(mode, side, pair=None):
         # Prepare the probe between updates. Leave room on both sides of the next write.
         deadline = time.monotonic() + 75
         while time.monotonic() < deadline:
-            updates = read_updates()
+            updates = read_updates(data, log)
             if updates and updates[-1]["mode"] == mode:
                 age = (time.monotonic_ns() - updates[-1]["end_ns"]) / 1e9
                 if 0 <= age <= 17:
@@ -567,7 +569,7 @@ def keepalive_series(data, run, directory):
         stage = "headroom" if pair is None else "trace"
         row = run(stage, side, (5 * rate + 3) // 4 if pair is None else rate, pair, "receiver")
         row["keepalive"] = mode
-        data["updates"] = read_updates()
+        data["updates"] = read_updates(data, log)
         start = row["bound"]["start_ns"] + row["warmup"] * 10**9
         end = start + row["window"] * 10**9
         hits = [u for u in data["updates"] if start <= u["start_ns"] < end]
@@ -577,7 +579,7 @@ def keepalive_series(data, run, directory):
         print(mode, stage, row["mode"], hits[0], flush=True)
 
     for mode in ("fresh", "persistent"):
-        timers()
+        timers(data)
         if mode == "persistent":
             marker.touch(exist_ok=False)
         for side in (0, 1):
@@ -589,7 +591,7 @@ def keepalive_series(data, run, directory):
             marker.unlink()
         for side in (1, 0):
             trace(mode, side, 1)
-        timers()
+        timers(data)
 
 
 def physical_cores(cpus):
@@ -608,9 +610,9 @@ def series(data, args):
     available = list(cores.values())
     server, generator = available[-n:], available[-2*n:-n]
     control = available[0]
-    if args.trace_receiver:
-        require(control not in generator, "receiver tracing needs three physical cores")
-        data["thread_siblings"] = cores
+    if args.trace_receiver or args.trace_rate is None:
+        require(control not in generator, "reserve a separate physical core for the recorder")
+    data["thread_siblings"] = cores
     os.sched_setaffinity(0, {control})
     data.update(server_cpus=server, generator_cpus=generator, control_cpu=control, polling_cores=0,
                 boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
@@ -628,6 +630,11 @@ def series(data, args):
             p["slot_bytes"] = budget // p["slots"]
         require(plans[0] != plans[1], "equal memory erased the comparison")
     data["plans"] = plans
+    if args.persistent:
+        timers(data)
+        log = args.output.parent / "updates"
+        first = read_updates(data, log)
+        require(first and first[-1]["mode"] == "persistent", "no persistent SSH session")
     rec["quiet"](data)
 
     def run(stage, side, rate, pair=None, recorder=None):
@@ -643,6 +650,10 @@ def series(data, args):
                 row["perf_record"] = args.perf_record
         data["runs"].append(row)
         observe(row, cpus=(server, generator))
+        if args.persistent:
+            data["updates"] = updates = read_updates(data, log)
+            require(updates and updates[-1]["pid"] == first[-1]["pid"] and updates[-1]["mode"] == "persistent"
+                    and 0 <= time.monotonic_ns() - updates[-1]["end_ns"] < 40_000_000_000, "stale SSH session")
         return row
 
     if args.trace_rate is not None:
@@ -684,6 +695,8 @@ def series(data, args):
         rows = {side: run("trial", side, offer, pair) for side in order}
         pairs.append((metrics(rows[0]), metrics(rows[1])))
         print("completed pair", pair + 1, flush=True)
+    if args.persistent:
+        timers(data)
     data["comparison"] = compare(pairs)
     print(json.dumps(data["comparison"]), flush=True)
 
@@ -705,9 +718,11 @@ def main():
                       help="diagnose one fixed offer with matched sender and receiver timestamps")
     parser.add_argument("--trace-receiver", nargs="?", choices=("controls", "separate", "keepalive"), const="controls",
                         help="trace receiver switches and completions. The keepalive run needs run-udp-keepalive.sh")
+    parser.add_argument("--persistent", action="store_true", help="check the host manager session during qualification")
     parser.add_argument("--perf-record", default="perf", help="path to perf with the ring cursor fix for recording")
     parser.add_argument("--stall", help="movable hold in microseconds and segment interval, MICROS:EVERY")
     args = parser.parse_args()
+    require(not args.persistent or args.trace_rate is None, "keep qualification separate from traces")
     if args.trace_receiver:
         require(args.trace_rate is not None and not any(m.startswith("movable") for m in args.modes),
                 "use --trace-receiver with --trace-rate and local sockets")
