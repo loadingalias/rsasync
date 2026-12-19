@@ -56,6 +56,22 @@ def build_records():
 
 
 class Evidence(unittest.TestCase):
+    def test_udp_keepalive_comparison_rejects_reconnects_and_missing_updates(self):
+        read = runpy.run_path(str(Path(__file__).with_name("udp.py")))["idle_updates"]
+        log = ("fresh 17 0 101.200000 101.210000\n"
+               "persistent 19 0 131.640000 131.650000\n"
+               "persistent 19 1 161.724301 161.734301\n"
+               "close 19 2 191.800000 191.810000\n"
+               "fresh 23 0 222.200000 222.210000\n")
+        offset = 100_000_000_035
+        self.assertEqual(read(log, offset)[2]["start_ns"], 61_724_300_965)
+        with self.assertRaisesRegex(ValueError, "session changed"):
+            read(log.replace("19 1 ", "21 0 "), offset)
+        with self.assertRaisesRegex(ValueError, "missed idle update"):
+            read(log.replace("persistent 19 1 161.724301 161.734301\n", ""), offset)
+        with self.assertRaisesRegex(ValueError, "new SSH session"):
+            read(log.replace("fresh 23", "fresh 19"), offset)
+
     def test_udp_tail_uses_the_same_bursts_and_stops_at_verification_even_during_send(self):
         udp = runpy.run_path(str(Path(__file__).with_name("udp.py")))
         row = dict(rate=1000, warmup=1, window=1, bound=dict(start_ns=7),

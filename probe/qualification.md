@@ -519,6 +519,26 @@ This adds two headroom checks per mode and four controls without kernel tracing,
 The worker and sender keep their cores. Multishot shares the sender core with the recorder first. Linked batches use the separate core first.
 Compare `latency.peak_send` with the memory sample interval from `sample_start_ns` through `sample_end_ns`.
 
+### Compare SSH keepalives during UDP receives
+
+Use one approved ephemeral `aws-linux-x64` host and the [receiver procedure](#match-udp-verification-gaps-to-the-receiver).
+Keep all 12 observations outside qualification. The launcher needs Bash 5 and the local host manager.
+
+1. Start in a clean detached worktree. Run `bash probe/run-udp-keepalive.sh` to inspect the host plan.
+2. Get approval for the host, its standard setup and Ubuntu's `linux-tools-aws` if perf is missing.
+   Run `bash probe/run-udp-keepalive.sh --execute`. The manager retains its idle timer, lease and teardown.
+   Each local update request permits one guest write. The guest exits on closed input or after 45 seconds without a request.
+3. Check both receive modes at 30,099 bursts/s with each method. Read the fixed-rate traces at 24,079 bursts/s separately.
+   Fresh sessions bracket the persistent session. Each method runs multishot then linked batches, then the reverse order.
+   The worker, sender and recorder keep separate cores.
+4. Check `benchmark_results/updates` against `udp.json`. Each line gives the method, shell PID, request index and wall times before and after the command.
+   Subtract `realtime_offset_ns` after conversion to nanoseconds. The recorder rejects clock offset changes of 1 ms or more.
+   Require one complete update per window. A persistent session must start before measurement and keep the same PID.
+   Check `logins` for SSH session times and process IDs on the guest monotonic clock.
+5. Count bursts due from 500 ms before each update start until 500 ms after it.
+   Report exposure, bursts at or above 84.480 µs, latency percentiles and runnable waits by thread. Retain all bursts.
+6. Check the collection and teardown results. Confirm removal with `~/dev-machines/dev-machine status auto aws-linux-x64`.
+
 ## R627 — Stream buffer calibration
 
 Use one quiet four-CPU Linux ARM64 host with native io_uring and incremental buffer rings.

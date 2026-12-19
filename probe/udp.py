@@ -415,6 +415,87 @@ def compare(pairs):
     return dict(metrics=cells, qualifies=win and all(v["outcome"] == "pass" for v in cells.values()))
 
 
+def idle_updates(text, offset):
+    """Map the guest shell's microsecond timestamps to the schedule clock."""
+    updates = []
+    sessions = set()
+    for line in text.splitlines():
+        mode, pid, index, begin, end = line.split()
+        start, stop = (int(t.replace(".", "")) * 1000 - offset for t in (begin, end))
+        require(0 < start <= stop and mode in ("fresh", "persistent", "close"), "invalid idle update")
+        previous = updates[-1] if updates else None
+        if previous:
+            require(29_000_000_000 <= start - previous["end_ns"] <= 40_000_000_000, "missed idle update")
+        if previous and previous["mode"] == "persistent":
+            require(mode != "fresh" and pid == previous["pid"] and int(index) == previous["index"] + 1,
+                    "persistent SSH session changed")
+        else:
+            require(mode != "close" and pid not in sessions and index == "0", "expected a new SSH session")
+            sessions.add(pid)
+        updates.append(dict(mode=mode, pid=pid, index=int(index), start_ns=start, end_ns=stop))
+    return updates
+
+
+def keepalive_series(data, run, directory):
+    """Bracket one persistent session with fresh logins in opposite receive orders."""
+    log = directory / "updates"
+    marker = directory / "persistent"
+    rate = data["trace_rate"]
+
+    def read_updates():
+        before = time.monotonic_ns()
+        offset = time.time_ns() - before
+        require(time.monotonic_ns() - before < 1_000_000, "slow clock sample")
+        base = data.setdefault("realtime_offset_ns", offset)
+        require(abs(offset - base) < 1_000_000, "guest clock changed")
+        return idle_updates(log.read_text(), base) if log.exists() else []
+
+    def timers():
+        for name in ("idle-shutdown.timer", "max-lease-shutdown.timer"):
+            require(rec["output"]("systemctl", "is-active", name) == "active", f"inactive {name}")
+        data.setdefault("active_timers_ns", []).append(time.monotonic_ns())
+
+    def trace(mode, side, pair=None):
+        # Prepare the probe between updates. Leave room on both sides of the next write.
+        deadline = time.monotonic() + 75
+        while time.monotonic() < deadline:
+            updates = read_updates()
+            if updates and updates[-1]["mode"] == mode:
+                age = (time.monotonic_ns() - updates[-1]["end_ns"]) / 1e9
+                if 0 <= age <= 17:
+                    time.sleep(max(0, 8 - age))
+                    break
+            time.sleep(0.5)
+        else:
+            raise ValueError(f"no timely {mode} update")
+        stage = "headroom" if pair is None else "trace"
+        row = run(stage, side, (5 * rate + 3) // 4 if pair is None else rate, pair, "receiver")
+        row["keepalive"] = mode
+        data["updates"] = read_updates()
+        start = row["bound"]["start_ns"] + row["warmup"] * 10**9
+        end = start + row["window"] * 10**9
+        hits = [u for u in data["updates"] if start <= u["start_ns"] < end]
+        require(len(hits) == 1 and hits[0]["mode"] == mode and hits[0]["end_ns"] <= end
+                and (mode == "fresh" or hits[0]["index"] > 0), "wrong SSH update in measurement window")
+        row["update"] = hits[0]
+        print(mode, stage, row["mode"], hits[0], flush=True)
+
+    for mode in ("fresh", "persistent"):
+        timers()
+        if mode == "persistent":
+            marker.touch(exist_ok=False)
+        for side in (0, 1):
+            trace(mode, side)
+        for side in (0, 1):
+            trace(mode, side, 0)
+    for mode in ("persistent", "fresh"):
+        if mode == "fresh":
+            marker.unlink()
+        for side in (1, 0):
+            trace(mode, side, 1)
+        timers()
+
+
 def series(data, args):
     """Run one load, burst, worker count and pair of pool plans on a single boot."""
     cores = {}
@@ -463,6 +544,8 @@ def series(data, args):
 
     if args.trace_rate is not None:
         data["trace_rate"] = args.trace_rate
+        if args.trace_receiver == "keepalive":
+            return keepalive_series(data, run, args.output.parent)
         variants = {None: (None,), "separate": ("receiver",),
                     "controls": ("shared", "separate", "receiver")}[args.trace_receiver]
         for recorder in variants:
@@ -517,8 +600,8 @@ def main():
     load.add_argument("--load", type=int, choices=(50, 90))
     load.add_argument("--trace-rate", type=int, metavar="BURSTS_PER_SECOND",
                       help="diagnose one fixed offer with matched sender and receiver timestamps")
-    parser.add_argument("--trace-receiver", nargs="?", choices=("controls", "separate"), const="controls",
-                        help="trace receiver CPU switches and completions. Use separate to omit placement controls")
+    parser.add_argument("--trace-receiver", nargs="?", choices=("controls", "separate", "keepalive"), const="controls",
+                        help="trace receiver switches and completions. The keepalive run needs run-udp-keepalive.sh")
     parser.add_argument("--stall", help="movable hold in microseconds and segment interval, MICROS:EVERY")
     args = parser.parse_args()
     if args.trace_receiver:
