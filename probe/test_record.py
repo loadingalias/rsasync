@@ -86,6 +86,7 @@ class Evidence(unittest.TestCase):
                    senders=[dict(lag_max_ns=50)], result=dict(p999=160))
         sends = struct.pack("<4Q", 2_000_000_010, 2_000_000_050, 2_500_000_010, 2_500_000_040)
         receives = struct.pack("<2Q", 2_000_000_060, 2_500_000_160)
+
         def switch(time, prev, next_tid):
             names = {0: "swapper/3", 17: "rsasync-local-0", 41: "other task", 49: "kworker/3:1"}
             return (f"{prev} [003] {time}: sched:sched_switch: prev_comm={names[prev]} prev_pid={prev} "
@@ -101,7 +102,7 @@ class Evidence(unittest.TestCase):
                    "0 [003] 2.500000050: sched:sched_wakeup:",
                    switch("2.500000055", 0, 41),
                    switch("2.500000070", 41, 49),
-                   switch("2.500000080", 49, 17),
+                   "-1 [003] 2.500000080: sched:sched_switch: kworker/3:1:49 [120] X ==> rsasync-local-0:17 [120]",
                    "17 [003] 2.500000100: io_uring:io_uring_complete:",
                    switch("2.500000110", 17, 41),
                    switch("2.500000140", 41, 17)]

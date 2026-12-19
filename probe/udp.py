@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import select
 from statistics import fmean
 import struct
 import subprocess
@@ -25,8 +26,9 @@ SUBMIT = "io_uring:io_uring_submit_req"
 HARDWARE = ("instructions:u", "instructions:k")
 COMPLETE = "io_uring:io_uring_complete"
 SWITCH = "sched:sched_switch"
-SWITCH_FIELDS = re.compile(r"prev_comm=(.+?) prev_pid=(\d+) prev_prio=\d+ prev_state=\S+"
-                           r" ==> next_comm=(.+?) next_pid=(\d+) next_prio=\d+")
+SWITCH_COMPACT = re.compile(r"(.+):(\d+) \[-?\d+\] \S+ ==> (.+):(\d+) \[-?\d+\]")
+SWITCH_FIELDS = re.compile(r"prev_comm=(.+?) prev_pid=(\d+) prev_prio=-?\d+ prev_state=\S+"
+                           r" ==> next_comm=(.+?) next_pid=(\d+) next_prio=-?\d+")
 WAKING = "sched:sched_waking"
 WAKEUP = "sched:sched_wakeup"
 GAP_NS = 500_000
@@ -108,16 +110,18 @@ def receiver_events(samples, tid, cpu):
         event = name.removesuffix(":")
         if event == SWITCH:
             require(source == location, "switch outside UDP worker CPU")
-            switch = SWITCH_FIELDS.fullmatch(fields[4].rstrip()) if len(fields) == 5 else None
-            require(switch and switch[2] == actor, "invalid UDP switch record")
-            previous, incoming = int(actor), int(switch[4])
+            details = fields[4].rstrip() if len(fields) == 5 else ""
+            switch = SWITCH_COMPACT.fullmatch(details) or SWITCH_FIELDS.fullmatch(details)
+            # At thread exit perf can report -1 in the header. The switch still names both threads.
+            require(switch and actor in ("-1", switch[2]), "invalid UDP switch record")
+            previous, incoming = int(switch[2]), int(switch[4])
             require(previous != incoming and (running is None or previous == running), "missing UDP CPU switch")
             running = incoming
             if previous == tid:
                 out = ns
             elif ready:
                 # The outgoing thread held the CPU from the preceding switch through this one.
-                occupants.append((ns, f"{actor}:{switch[1]}"))
+                occupants.append((ns, f"{previous}:{switch[1]}"))
             if running == tid and out:
                 require(not waking or ready, "missing UDP wakeup")
                 off.append((ns, out, max(out, waking), ready, occupants))
@@ -285,12 +289,21 @@ def observe(row, probe=PROBE, cpus=None):
             if SUBMIT in events:
                 row["task"] += ["-e", SUBMIT, "--filter", "opcode == 10"]
             row["cpu"] = perf + ["-C", ",".join(map(str, cpus[0])), "-e", ",".join(HARDWARE)]
-            keys = ["task", "cpu"]
             if row.get("recorder") == "receiver":
-                path = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "perf.data"
-                row["kernel"] = receiver_command(row, server, cpus[0][0], path)
-                keys.append("kernel")
-            for key in keys:
+                directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                path, control, ack = (directory / name for name in ("perf.data", "control", "ack"))
+                os.mkfifo(control)
+                os.mkfifo(ack)
+                send = stack.enter_context(control.open("r+b", buffering=0))
+                reply = stack.enter_context(ack.open("r+b", buffering=0))
+                row["kernel"] = receiver_command(row, server, cpus[0][0], path) + [
+                    "--delay=-1", f"--control=fifo:{control},{ack}"]
+                monitors["kernel"] = stack.enter_context(process(*row["kernel"], stderr=subprocess.PIPE, text=True))
+                send.write(b"enable\n")
+                require(select.select([reply], [], [], 10)[0] and reply.readline(16) == b"ack\n",
+                        "perf did not enable the UDP trace")
+                row["kernel_enabled_ns"] = time.monotonic_ns()
+            for key in ("task", "cpu"):
                 monitors[key] = stack.enter_context(process(*row[key], "--", "sleep", str(duration + 4),
                                                             stderr=subprocess.PIPE, text=True))
             time.sleep(0.5)
@@ -317,6 +330,8 @@ def observe(row, probe=PROBE, cpus=None):
         if cpus:
             row["drained"] = snapshot(server, [], row["result"]["charged_bytes"])
             require(all(m.poll() is None for m in monitors.values()), "perf stopped before drain")
+            if "kernel" in monitors:
+                send.write(b"stop\n")
             row["counts"] = {}
             for name, m in monitors.items():
                 row[name + "_log"] = raw = m.communicate(timeout=10)[1]
@@ -330,7 +345,7 @@ def observe(row, probe=PROBE, cpus=None):
         samples = None
         if "kernel" in monitors:
             row["decode"] = ["sudo", "-n", "perf", "script", "--ns", "--show-lost-events",
-                             "-F", "tid,cpu,time,event,trace", "-i", str(path)]
+                             "-F", "trace:tid,cpu,time,event,trace", "-i", str(path)]
             samples = stack.enter_context(open(row["trace"] + ".events", "x+", encoding="utf-8"))
             with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as raw:
                 parsed = subprocess.run(row["decode"], stdout=raw, stderr=subprocess.PIPE, text=True, timeout=90)

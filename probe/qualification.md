@@ -484,10 +484,12 @@ python3 -u -I probe/udp.py "$revision" benchmark_results/udp-switches.json --tra
 ```
 
 1. Check both modes at 125% of the offer. Trace both modes at the fixed offer in both orders.
+   The recorder waits up to ten seconds for [perf to enable events](https://man7.org/linux/man-pages/man1/perf-record.1.html).
+   Check that `kernel_enabled_ns` precedes `bound.start_ns` in every trace.
    Save the numbered `.events` files with the sender and receiver timestamps.
    Each line gives the thread ID, CPU, monotonic time in seconds with nine decimal places and event name.
 2. Record every [switch](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/sched.h) on the worker CPU. Keep wake events from all CPUs.
-   A switch gives the names and IDs of the outgoing and incoming threads.
+   Use the names and IDs in the switch record. The event header can give `-1` at thread exit.
    The next switch must start with that incoming thread ID. Stop on a broken sequence or a different switch CPU.
 3. Count one [completion](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/io_uring.h) per verified burst, including warmup.
    Filter by worker and result size. Multishot includes the 192 reserved bytes.
