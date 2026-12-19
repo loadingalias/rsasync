@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import ExitStack
 from heapq import nlargest
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -31,6 +32,8 @@ SWITCH_FIELDS = re.compile(r"prev_comm=(.+?) prev_pid=(\d+) prev_prio=-?\d+ prev
                            r" ==> next_comm=(.+?) next_pid=(\d+) next_prio=-?\d+")
 WAKING = "sched:sched_waking"
 WAKEUP = "sched:sched_wakeup"
+RECEIVER_EVENTS = (SWITCH, WAKING, WAKEUP, COMPLETE)
+CQE = struct.Struct("<QQiI")
 GAP_NS = 500_000
 
 
@@ -74,7 +77,7 @@ def check(row, workers, measured):
                                    lag_p99_ns_by_half=sender["lag_p99_ns_by_half"]), per_second)
 
 
-def receiver_command(row, server, cpu, path):
+def receiver_filters(row, server, cpu):
     """The local worker owns one socket and posts its own deferred completions."""
     tasks = Path(f"/proc/{server.pid}/task")
     workers = [int(p.name) for p in tasks.iterdir() if (p / "comm").read_text().strip() == "rsasync-local-0"]
@@ -83,11 +86,100 @@ def receiver_command(row, server, cpu, path):
     row["worker_cpu"] = cpu
     size = 1200 * (32 if row["burst"] == "gro" else 1) + (192 if row["mode"] == "multi" else 0)
     # The waker can run on any CPU. Exclude failed links, cancellation and control entries.
-    return ["sudo", "-n", "taskset", "-c", str(row["recorder_cpu"]), "perf", "record",
-            "--clockid", "mono", "-a", "--no-buildid", "-m", "1024", "-o", str(path),
-            "-e", SWITCH, "--filter", f"CPU == {cpu}",
+    completion = ["-e", COMPLETE, "--filter", f"common_pid == {tid} && res == {size}"]
+    # Count the same tracepoint in the kernel without reading the recording ring.
+    row["task"] += completion
+    return ["-e", SWITCH, "--filter", f"CPU == {cpu}",
             "-e", WAKING, "--filter", f"pid == {tid}", "-e", WAKEUP, "--filter", f"pid == {tid}",
-            "-e", COMPLETE, "--filter", f"common_pid == {tid} && res == {size}"]
+            *completion]
+
+
+def start_recording(stack, row, filters, pages):
+    directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    path, control, ack = (directory / name for name in ("perf.data", "control", "ack"))
+    # Create the empty file as the reader. Only recording needs elevated privileges.
+    path.touch(mode=0o600, exist_ok=False)
+    os.mkfifo(control)
+    os.mkfifo(ack)
+    send = stack.enter_context(control.open("r+b", buffering=0))
+    reply = stack.enter_context(ack.open("r+b", buffering=0))
+    row["kernel"] = ["sudo", "-n", "taskset", "-c", str(row["recorder_cpu"]), row["perf_record"], "record",
+                     "--clockid", "mono", "-a", "--no-buildid", "-m", str(pages), "-o", str(path),
+                     *filters, "--delay=-1", f"--control=fifo:{control},{ack}"]
+    monitor = stack.enter_context(process(*row["kernel"], stderr=subprocess.PIPE, text=True))
+    send.write(b"enable\n")
+    if not select.select([reply], [], [], 10)[0] or reply.readline(16) != b"ack\n":
+        if monitor.poll() is not None:
+            row["kernel_log"] = monitor.communicate(timeout=10)[1]
+        raise ValueError("perf did not enable the trace")
+    row["kernel_enabled_ns"] = time.monotonic_ns()
+    return monitor, send, path
+
+
+def perf_samples(data):
+    """Walk uncompressed little-endian perf records in file order, independently of perf script."""
+    require(len(data) >= 56 and data[:8] == b"PERFILE2", "invalid perf file")
+    stride, attrs, length, pos, size = struct.unpack_from("<5Q", data, 16)
+    end = pos + size
+    require(32 <= stride <= length and not length % stride and attrs + length <= len(data)
+            and 56 <= pos < end <= len(data), "invalid perf sections")
+    # Only tracepoint attributes matter. Each selected field before RAW occupies eight bytes.
+    layouts = {struct.unpack_from("<Q", data, at + 24)[0] for at in range(attrs, attrs + length, stride)
+               if struct.unpack_from("<I", data, at)[0] == 2}
+    require(len(layouts) == 1, "expected one tracepoint layout")
+    layout, = layouts
+    identifier, ip, tid, timestamp, raw = 1 << 16, 1, 2, 4, 1 << 10
+    fixed = identifier | ip | tid | timestamp | 8 | 64 | 128 | 256 | 512  # addr, ID, CPU, period, stream ID
+    require(layout & timestamp and layout & raw and not layout & ~(fixed | raw), "unsupported perf samples")
+    clock = 8 + 8 * (layout & (identifier | ip | tid)).bit_count()
+    payload = 8 + 8 * (layout & fixed).bit_count()
+    while pos < end:
+        require(pos + 8 <= end, "short perf header")
+        kind, length = struct.unpack_from("<I2xH", data, pos)
+        require(8 <= length <= end - pos, "invalid perf record size")
+        require(kind not in (2, 13), "lost perf records")
+        if kind == 9:  # PERF_RECORD_SAMPLE
+            require(length >= payload + 6, "short perf sample")
+            count, event = struct.unpack_from("<IH", data, pos + payload)
+            require(2 <= count <= length - payload - 4, "invalid perf payload")
+            ns, = struct.unpack_from("<Q", data, pos + clock)
+            yield event, ns, pos + payload + 4, count
+        pos += length
+
+
+def tracepoints():
+    """Check the guest layout before extracting the three public completion fields."""
+    root = Path("/sys/kernel/tracing/events")
+    files = [root / event.replace(":", "/") / "id" for event in RECEIVER_EVENTS]
+    ids = rec["output"]("sudo", "-n", "cat", *files).split()
+    names = dict(zip(map(int, ids), RECEIVER_EVENTS, strict=True))
+    layout = rec["output"]("sudo", "-n", "cat", files[-1].with_name("format"))
+    for field, offset, width in (("user_data", 24, 8), ("res", 32, 4), ("cflags", 36, 4)):
+        require(re.search(rf" {field};\s*offset:{offset};\s*size:{width};", layout), "unknown completion layout")
+    return names
+
+
+def binary_events(data, names, out):
+    """Keep completions in ring order. Never export a ring or request address."""
+    counts = Counter()
+    for event, ns, start, length in perf_samples(data):
+        name = names[event]
+        counts[name] += 1
+        if name == COMPLETE:
+            require(length >= 40, "short completion record")
+            out.write(struct.pack("<Q", ns) + data[start + 24:start + 40])
+    return counts
+
+
+def check_events(row):
+    """A shared perf reader can agree with itself even when the file or the capture is wrong."""
+    reported = re.findall(r"^(\S+:\S+) stats:\s+SAMPLE events:\s+(\d+)", row["perf_stats"], re.M)
+    counts = row["binary_counts"]
+    require(len(reported) == len(RECEIVER_EVENTS) and set(counts) == set(RECEIVER_EVENTS)
+            and counts == {event: int(n) for event, n in reported} == row["decoded_counts"],
+            "UDP binary, perf report and decoded counts differ")
+    require(row["counts"][COMPLETE] == counts[COMPLETE], "UDP tracepoint and recorded completion counts differ")
+    require(counts[COMPLETE] == sum(row["result"]["completions"]), "wrong UDP completion count")
 
 
 def receiver_events(samples, tid, cpu):
@@ -187,6 +279,10 @@ def latency_parts(row, sends, receives, samples=None):
     if samples is not None:
         completed, off, last_out = receiver_events(samples, row["worker_tid"], row["worker_cpu"])
         require(len(completed) == warm + count, "wrong UDP completion count")
+        if "binary_counts" in row:
+            records = CQE.iter_unpack(Path(row["trace"] + ".cqe").read_bytes())
+            require(all(ns == cqe[0] for ns, cqe in zip(completed, records, strict=True)),
+                    "UDP completion order differs from the recording")
         require(completed[0] >= row["bound"]["start_ns"], "completion before UDP start")
         require(not last_out or last_out >= struct.unpack_from("<Q", receives, -8)[0],
                 "missing final UDP worker switch")
@@ -291,19 +387,9 @@ def observe(row, probe=PROBE, cpus=None):
                 row["task"] += ["-e", SUBMIT, "--filter", "opcode == 10"]
             row["cpu"] = perf + ["-C", ",".join(map(str, cpus[0])), "-e", ",".join(HARDWARE)]
             if row.get("recorder") == "receiver":
-                directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-                path, control, ack = (directory / name for name in ("perf.data", "control", "ack"))
-                os.mkfifo(control)
-                os.mkfifo(ack)
-                send = stack.enter_context(control.open("r+b", buffering=0))
-                reply = stack.enter_context(ack.open("r+b", buffering=0))
-                row["kernel"] = receiver_command(row, server, cpus[0][0], path) + [
-                    "--delay=-1", f"--control=fifo:{control},{ack}"]
-                monitors["kernel"] = stack.enter_context(process(*row["kernel"], stderr=subprocess.PIPE, text=True))
-                send.write(b"enable\n")
-                require(select.select([reply], [], [], 10)[0] and reply.readline(16) == b"ack\n",
-                        "perf did not enable the UDP trace")
-                row["kernel_enabled_ns"] = time.monotonic_ns()
+                events += (COMPLETE,)
+                filters = receiver_filters(row, server, cpus[0][0])
+                monitors["kernel"], send, path = start_recording(stack, row, filters, 1024)
             for key in ("task", "cpu"):
                 monitors[key] = stack.enter_context(process(*row[key], "--", "sleep", str(duration + 4),
                                                             stderr=subprocess.PIPE, text=True))
@@ -345,8 +431,14 @@ def observe(row, probe=PROBE, cpus=None):
         check(row, workers, cpus is not None)
         samples = None
         if "kernel" in monitors:
-            row["decode"] = ["sudo", "-n", "perf", "script", "--ns", "--show-lost-events",
+            names = tracepoints()
+            with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data, \
+                    open(row["trace"] + ".cqe", "xb") as out:
+                row["binary_counts"] = binary_events(data, names, out)
+            row["perf_stats"] = rec["output"]("perf", "report", "--stdio", "--stats", "-i", str(path))
+            row["decode"] = ["perf", "script", "--ns", "--show-lost-events",
                              "-F", "trace:tid,cpu,time,event,trace", "-i", str(path)]
+            counts = row["decoded_counts"] = Counter()
             samples = stack.enter_context(open(row["trace"] + ".events", "x+", encoding="utf-8"))
             with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as raw:
                 parsed = subprocess.run(row["decode"], stdout=raw, stderr=subprocess.PIPE, text=True, timeout=90)
@@ -354,14 +446,15 @@ def observe(row, probe=PROBE, cpus=None):
                 # Keep switch names and IDs. Omit the kernel addresses in completion payloads.
                 for sample in raw:
                     fields = sample.split(maxsplit=4)
+                    if len(fields) >= 4:
+                        counts[fields[3].removesuffix(":")] += 1
                     if len(fields) == 5 and fields[3] != SWITCH + ":":
                         sample = " ".join(fields[:4]) + "\n"
                     samples.write(sample)
             row["decode_log"] = parsed.stderr
             require(parsed.returncode == 0, parsed.stderr)
             require("lost" not in (row["kernel_log"] + parsed.stderr).lower(), "lost UDP perf events")
-            # Count the binary records before checking the time-ordered text.
-            row["perf_stats"] = rec["output"]("sudo", "-n", "perf", "report", "--stdio", "--stats", "-i", str(path))
+            check_events(row)
             samples.seek(0)
         if "trace" in row:
             row["latency"] = latency_parts(row, Path(row["trace"] + ".send").read_bytes(),
@@ -499,12 +592,17 @@ def keepalive_series(data, run, directory):
         timers()
 
 
-def series(data, args):
-    """Run one load, burst, worker count and pair of pool plans on a single boot."""
+def physical_cores(cpus):
     cores = {}
-    for cpu in data["cpus"]:
+    for cpu in cpus:
         siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text().strip()
         cores.setdefault(siblings, cpu)
+    return cores
+
+
+def series(data, args):
+    """Run one load, burst, worker count and pair of pool plans on a single boot."""
+    cores = physical_cores(data["cpus"])
     n = args.workers
     require(len(cores) >= 2 * n, "each UDP worker and generator needs a separate core")
     available = list(cores.values())
@@ -541,6 +639,8 @@ def series(data, args):
             cpu = generator[0] if recorder == "shared" else control
             os.sched_setaffinity(0, {cpu})
             row.update(recorder=recorder, recorder_cpu=cpu)
+            if recorder == "receiver":
+                row["perf_record"] = args.perf_record
         data["runs"].append(row)
         observe(row, cpus=(server, generator))
         return row
@@ -605,6 +705,7 @@ def main():
                       help="diagnose one fixed offer with matched sender and receiver timestamps")
     parser.add_argument("--trace-receiver", nargs="?", choices=("controls", "separate", "keepalive"), const="controls",
                         help="trace receiver switches and completions. The keepalive run needs run-udp-keepalive.sh")
+    parser.add_argument("--perf-record", default="perf", help="path to perf with the ring cursor fix for recording")
     parser.add_argument("--stall", help="movable hold in microseconds and segment interval, MICROS:EVERY")
     args = parser.parse_args()
     if args.trace_receiver:

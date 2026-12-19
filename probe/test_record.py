@@ -1,6 +1,8 @@
 """A missing reply or counter must invalidate the observation."""
 
 import ctypes as c
+from array import array
+from io import BytesIO
 from itertools import accumulate, islice
 import os
 from pathlib import Path
@@ -56,6 +58,59 @@ def build_records():
 
 
 class Evidence(unittest.TestCase):
+    def test_udp_recorder_distinguishes_a_replayed_block_from_a_missing_or_reordered_seek(self):
+        check = runpy.run_path(str(Path(__file__).with_name("udp-recorder.py")))["check_seeks"]
+        row = dict(source=3, perf_stats="SAMPLE events: 5")
+        records = struct.pack("<10Q", 10, 1, 20, 2, 10, 1, 20, 2, 30, 3)
+        decoded = array("Q", [10, 10, 20, 20, 30])
+        check(row, records, decoded)
+        self.assertEqual(row["first_replay"], dict(offset=1, ns=10))
+        self.assertEqual(row["replayed"], 2)
+        for bad in (records[:-16], records[16:], records[:32] + struct.pack("<Q", 15) + records[40:]):
+            with self.assertRaisesRegex(ValueError, "seek"):
+                check(row.copy(), bad, decoded)
+        with self.assertRaisesRegex(ValueError, "decoding"):
+            check(row, records, decoded[1:])
+
+    def test_udp_recording_keeps_replays_in_file_order_without_kernel_addresses(self):
+        udp = runpy.run_path(str(Path(__file__).with_name("udp.py")))
+        # PERF_SAMPLE_IDENTIFIER, IP, TID, TIME, CPU and RAW. The two headers contain no samples.
+        header = bytearray(184)
+        struct.pack_into("<8s5Q", header, 0, b"PERFILE2", 104, 80, 104, 80, 184)
+        struct.pack_into("<II16xQ", header, 104, 2, 64, 0x10487)
+        def completion(ns, token):
+            return struct.pack("<IHH5QIH6xQQQiI4x", 9, 0, 96, 11, 22, 33, ns, 3, 44, 71,
+                               0xffff0011, 0xffff0022, token, 38400, 0x10001)
+        first = completion(310, 29)
+        second = completion(320, 41)
+        records = first + second + struct.pack("<IHH", 68, 0, 8) + first + second
+        struct.pack_into("<Q", header, 48, len(records))
+        out = BytesIO()
+        counts = udp["binary_events"](header + records, {71: udp["COMPLETE"]}, out)
+        self.assertEqual(counts, {"io_uring:io_uring_complete": 4})
+        self.assertEqual(list(struct.iter_unpack("<QQiI", out.getvalue())),
+                         [(310, 29, 38400, 65537), (320, 41, 38400, 65537)] * 2)
+        for bad in (records[:-1], bytes(8) + records[8:], struct.pack("<IHH", 2, 0, 8) + records[8:]):
+            with self.assertRaises(ValueError):
+                udp["binary_events"](header + bad, {71: udp["COMPLETE"]}, BytesIO())
+
+    def test_udp_counts_locate_a_capture_or_reader_error_even_when_both_perf_commands_agree(self):
+        udp = runpy.run_path(str(Path(__file__).with_name("udp.py")))
+        complete = udp["COMPLETE"]
+        counts = dict(zip(udp["RECEIVER_EVENTS"], (10, 4, 4, 5), strict=True))
+        stats = "".join(f"{name} stats:\n    SAMPLE events:    {n}\n" for name, n in counts.items())
+        row = dict(binary_counts=counts, perf_stats=stats, decoded_counts=counts,
+                   counts={complete: 5}, result=dict(completions=[0] * 31 + [5]))
+        check = udp["check_events"]
+        check(row)
+        with self.assertRaisesRegex(ValueError, "tracepoint"):
+            check(dict(row, counts={complete: 4}))
+        for key in ("binary_counts", "decoded_counts"):
+            with self.assertRaisesRegex(ValueError, "binary"):
+                check(dict(row, **{key: {**counts, "sched:sched_switch": 9}}))
+        with self.assertRaisesRegex(ValueError, "binary"):
+            check(dict(row, perf_stats=stats.replace("    10", "    9")))
+
     def test_udp_keepalive_comparison_rejects_reconnects_and_missing_updates(self):
         read = runpy.run_path(str(Path(__file__).with_name("udp.py")))["idle_updates"]
         log = ("fresh 17 0 101.200000 101.210000\n"

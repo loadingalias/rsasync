@@ -491,10 +491,15 @@ python3 -u -I probe/udp.py "$revision" benchmark_results/udp-switches.json --tra
 2. Record every [switch](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/sched.h) on the worker CPU. Keep wake events from all CPUs.
    Use the names and IDs in the switch record. The event header can give `-1` at thread exit.
    The next switch must start with that incoming thread ID. Stop on a broken sequence or a different switch CPU.
-   Compare each event count in `.events` with `perf_stats` from [the binary recording](https://man7.org/linux/man-pages/man1/perf-report.1.html).
+   Compare `decoded_counts` from `.events` with `perf_stats` from [perf report](https://man7.org/linux/man-pages/man1/perf-report.1.html).
+   Require agreement with `binary_counts` from the independent [record reader](https://github.com/torvalds/linux/blob/v7.0/tools/perf/Documentation/perf.data-file-format.txt).
    Keep repeated lines. A count difference invalidates the trace.
 3. Count one [completion](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/io_uring.h) per verified burst, including warmup.
    Filter by worker and result size. Multishot includes the 192 reserved bytes.
+   Check the independent kernel count in `counts.io_uring:io_uring_complete`. It uses the same filter with `perf stat`.
+   Keep the numbered `.cqe` file in recording order. Each little-endian record holds monotonic nanoseconds and `user_data` (64 bits each).
+   The signed result and unsigned completion flags follow (32 bits each). The file excludes ring and request addresses.
+   Require each timestamp to match the corresponding completion in `.events`.
    Match measured completions in order between send entry and verification. Stop on missing, extra, lost or mistimed events.
 4. Read `latency.gaps` for intervals longer than 500 µs between successive verifications.
    Split each interval at the next burst's completion. A completion before the interval leaves zero time before completion.
@@ -521,13 +526,32 @@ This adds two headroom checks per mode and four controls without kernel tracing,
 The worker and sender keep their cores. Multishot shares the sender core with the recorder first. Linked batches use the separate core first.
 Compare `latency.peak_send` with the memory sample interval from `sample_start_ns` through `sample_end_ns`.
 
+### Isolate the UDP recorder
+
+An older [perf recorder](https://github.com/torvalds/linux/commit/022c64992af554cfd8c564bff86100fb5ed98678) can write the end of one batch again.
+Both readers then report the same extra samples. Use a numbered source before comparing SSH sessions.
+
+1. Use a clean detached worktree. Inspect the plan with `bash probe/run-udp-keepalive.sh --isolate`.
+2. Get approval for one ephemeral `aws-linux-x64` host, standard setup and the recorder build.
+   Both launch modes use Ubuntu perf and install `linux-tools-aws` if necessary.
+   They use `build-essential`, `bison`, `flex`, `pkg-config`, `libelf-dev`, `libtraceevent-dev` and `zlib1g-dev`.
+   The guest checks the [perf 7.0.0 archive](https://cdn.kernel.org/pub/linux/kernel/tools/perf/v7.0.0/sha256sums.asc) and builds a temporary recorder with the upstream fix.
+   Only the recording command uses this executable. For a manual receiver trace, select it with `--perf-record /absolute/path/to/perf`.
+3. Run `bash probe/run-udp-keepalive.sh --isolate --execute`. Keep the normal host manager updates.
+   On a separate core, the probe verifies 1,048,576 consecutive `lseek` results per recorder.
+4. Inspect `benchmark_results/recorder.json`, `recorder-build` and both pairs of `.seeks` and `.events` files.
+   Each `.seeks` record holds unsigned monotonic nanoseconds and a signed return value in file order (little-endian, 64 bits each).
+   A repeated offset must have its original timestamp. A missing result or a reader count difference invalidates the check.
+   Require zero repeats with the corrected recorder. Report whether the system recorder reproduced the fault.
+5. Check collection and teardown. Confirm removal with `~/dev-machines/dev-machine status auto aws-linux-x64`.
+
 ### Compare SSH keepalives during UDP receives
 
 Use one approved ephemeral `aws-linux-x64` host and the [receiver procedure](#match-udp-verification-gaps-to-the-receiver).
 Keep all 12 observations outside qualification. The launcher needs Bash 5 and the local host manager.
 
 1. Start in a clean detached worktree. Run `bash probe/run-udp-keepalive.sh` to inspect the host plan.
-2. Get approval for the host, its standard setup and Ubuntu's `linux-tools-aws` if perf is missing.
+2. After [isolation](#isolate-the-udp-recorder), get separate approval for the host, standard setup and the same recorder build.
    Run `bash probe/run-udp-keepalive.sh --execute`. The manager retains its idle timer, lease and teardown.
    Each local update request permits one guest write. The guest exits on closed input or after 45 seconds without a request.
 3. Check both receive modes at 30,099 bursts/s with each method. Read the fixed-rate traces at 24,079 bursts/s separately.

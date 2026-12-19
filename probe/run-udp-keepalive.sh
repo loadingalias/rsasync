@@ -3,22 +3,47 @@
 set -euo pipefail
 
 if [[ ${1:-} == guest ]]; then
-    [[ $DEV_MACHINE_TARGET == aws-linux-x64 && $DM_SOURCE_STATE == clean ]]
+    [[ $DEV_MACHINE_TARGET == aws-linux-x64 && $DM_SOURCE_STATE == clean && ( $2 == isolate || $2 == compare ) ]]
+    export RUSTUP_AUTO_INSTALL=0
     mkdir benchmark_results
     uname -r
-    sudo -n sysctl -w net.core.rmem_max=4194304
-    if ! perf version; then
-        sudo -n apt-get update -qq
-        sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends linux-tools-aws
-        perf version
-    fi
-    cargo xtask test -E 'test(udp) or test(datagram)'
+    packages=(build-essential bison flex pkg-config libelf-dev libtraceevent-dev zlib1g-dev)
+    if ! perf version; then packages+=(linux-tools-aws); fi
+    sudo -n apt-get update -qq
+    sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${packages[@]}"
+    perf version
+
+    # Apply Linux 022c64992af5 to the recorder only. Keep the distribution's counters and readers.
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "$scratch"' EXIT
+    (
+        cd "$scratch"
+        curl -fsS --max-time 90 -O https://cdn.kernel.org/pub/linux/kernel/tools/perf/v7.0.0/perf-7.0.0.tar.xz
+        echo '2b14d391a632d060a45c99a2dada04b0a5ad13023bed891a08d30be91e163239  perf-7.0.0.tar.xz' | sha256sum -c -
+        tar -xf perf-7.0.0.tar.xz --strip-components=1
+        cd tools/perf
+        sed -i '/^int perf_mmap__push(/,$ {
+            s/u64 head = perf_mmap__read_head(&md->core);/u64 head;/
+            /return (rc == -EAGAIN) ? 1 : -1;/a\	head = md->core.overwrite ? md->core.start : md->core.end;
+        }' util/mmap.c
+        grep -F 'head = md->core.overwrite ? md->core.start : md->core.end;' util/mmap.c
+        make -s -j"$(nproc)" NO_LIBPERL=1 NO_LIBPYTHON=1 perf
+        ./perf version
+        sha256sum perf
+    ) | tee benchmark_results/recorder-build
+    fixed="$scratch/tools/perf/perf"
     python3 -I probe/test_record.py -k test_udp
+    if [[ $2 == isolate ]]; then
+        python3 -u -I probe/udp-recorder.py "$DM_SOURCE_REVISION" "$fixed"
+        exit
+    fi
+    sudo -n sysctl -w net.core.rmem_max=4194304
+    cargo xtask test -E 'test(udp) or test(datagram)'
     cargo build --locked --release -p probe
     python3 -I probe/udp.py verify target/release/probe
     result=0
     python3 -u -I probe/udp.py "$DM_SOURCE_REVISION" benchmark_results/udp.json \
-        --trace-rate 24079 --trace-receiver keepalive || result=$?
+        --trace-rate 24079 --trace-receiver keepalive --perf-record "$fixed" || result=$?
     # Keep only monotonic times and process IDs from the SSH service.
     sudo -n journalctl -b -u ssh.service --no-pager -o short-monotonic |
         sed -nE 's/^\[ *([0-9.]+)\] .*sshd[^[]*\[([0-9]+)\]: .*session opened for user .*/\1 \2/p' \
@@ -26,8 +51,13 @@ if [[ ${1:-} == guest ]]; then
     exit "$result"
 fi
 
+mode=compare
+if [[ ${1:-} == --isolate ]]; then mode=isolate; shift; fi
 [[ $# == 0 || ( $# == 1 && $1 == --execute ) ]]
 export DEV_REPO_ROOT="$PWD" DEV_MACHINE_OWNER=rsasync DEV_MACHINE_TASK=R633
+if [[ $mode == isolate ]]; then
+    exec "$HOME/dev-machines/dev-machine" run auto aws-linux-x64 --ephemeral "$@" bash probe/run-udp-keepalive.sh guest isolate
+fi
 source "$HOME/dev-machines/dev-machine"
 update='sudo install -d -m 755 /var/lib/idle-shutdown && date +%s | sudo tee /var/lib/idle-shutdown/last-active >/dev/null'
 [[ $(declare -f dm_keepalive_node) == *"$update"* ]] || dm_die 'check the host manager update command'
@@ -73,4 +103,4 @@ ssh() {
     if [[ $reply != persistent ]]; then wait "$pid"; fi
 }
 
-main run auto aws-linux-x64 --ephemeral "$@" bash probe/run-udp-keepalive.sh guest
+main run auto aws-linux-x64 --ephemeral "$@" bash probe/run-udp-keepalive.sh guest compare
