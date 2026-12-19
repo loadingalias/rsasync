@@ -136,21 +136,21 @@ With no pool, the call returns `Reason::Buffers`. With an exhausted pool, a sing
 A batch can end early. Use only the datagrams in its report.
 
 The [runtime](runtime.md) defaults to single UDP receives and 128 slots of 4,096 bytes per worker.
-Use `Builder::receive_buffers` to size the pool for the largest receive.
-With generic receive offload (GRO), one receive can contain many datagrams.
-For example, 32 datagrams of 1,200 bytes need 38,400 payload bytes when they arrive together.
+Use `Builder::receive_buffers` to size each slot for the largest receive.
+With generic receive offload (GRO), include all datagrams that can arrive together.
 
 On Linux io_uring, `Config::datagram_receives(Shot::Multi)` enables multishot receives for driver and local sockets.
 Check the [active mode](capability-report.md) with `Report::datagram_receives()`.
 Multishot uses 192 bytes of each slot for the header, peer address and metadata.
-A slot of 192 bytes or less fails multishot pool setup.
+This leaves 3,904 payload bytes in a default slot. A slot of 192 bytes or less fails multishot pool setup.
 
 | Payload per receive | Single slot | Multishot slot |
 | --- | ---: | ---: |
 | 4 KiB | 4,096 bytes | 4,288 bytes |
+| 32 × 1,200 bytes with GRO | 38,400 bytes | 38,592 bytes |
 | 64 KiB | 65,536 bytes | 65,728 bytes |
 
-At 128 slots per worker, single receives reserve 512 KiB or 8 MiB for these payloads.
+At 128 slots per worker, single receives reserve 512 KiB, 4,800 KiB or 8 MiB for these payloads.
 Multishot adds 24 KiB per worker for the same payload space. These figures exclude pool bookkeeping.
 
 The driver serves completed datagrams in order. An empty datagram has length zero and can end the kernel submission.
