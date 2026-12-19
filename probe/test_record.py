@@ -82,22 +82,29 @@ class Evidence(unittest.TestCase):
 
     def test_udp_gaps_count_only_the_worker_time_on_each_side_of_the_matching_completion(self):
         parts = runpy.run_path(str(Path(__file__).with_name("udp.py")))["latency_parts"]
-        row = dict(rate=2, warmup=1, window=1, worker_tid=17, bound=dict(start_ns=1_000_000_000),
+        row = dict(rate=2, warmup=1, window=1, worker_tid=17, worker_cpu=3, bound=dict(start_ns=1_000_000_000),
                    senders=[dict(lag_max_ns=50)], result=dict(p999=160))
         sends = struct.pack("<4Q", 2_000_000_010, 2_000_000_050, 2_500_000_010, 2_500_000_040)
         receives = struct.pack("<2Q", 2_000_000_060, 2_500_000_160)
+        def switch(time, prev, next_tid):
+            names = {0: "swapper/3", 17: "rsasync-local-0", 41: "other task", 49: "kworker/3:1"}
+            return (f"{prev} [003] {time}: sched:sched_switch: prev_comm={names[prev]} prev_pid={prev} "
+                    f"prev_prio=120 prev_state=R+ ==> next_comm={names[next_tid]} next_pid={next_tid} next_prio=120")
+
         # Two warmup bursts. The first measured completion precedes send return.
-        samples = """ 0 0.900000000: sched:sched_switch:
-                    17 1.100000000: io_uring:io_uring_complete:
-                    17 1.600000000: io_uring:io_uring_complete:
-                    17 2.000000030: io_uring:io_uring_complete:
-                    17 2.000000070: sched:sched_switch:
-                    28 2.500000020: sched:sched_waking:
-                     0 2.500000050: sched:sched_wakeup:
-                     0 2.500000080: sched:sched_switch:
-                    17 2.500000100: io_uring:io_uring_complete:
-                    17 2.500000110: sched:sched_switch:
-                    41 2.500000140: sched:sched_switch:""".splitlines()
+        samples = [switch("0.900000000", 0, 17),
+                   "17 [003] 1.100000000: io_uring:io_uring_complete:",
+                   "17 [003] 1.600000000: io_uring:io_uring_complete:",
+                   "17 [003] 2.000000030: io_uring:io_uring_complete:",
+                   switch("2.000000070", 17, 0),
+                   "28 [002] 2.500000020: sched:sched_waking:",
+                   "0 [003] 2.500000050: sched:sched_wakeup:",
+                   switch("2.500000055", 0, 41),
+                   switch("2.500000070", 41, 49),
+                   switch("2.500000080", 49, 17),
+                   "17 [003] 2.500000100: io_uring:io_uring_complete:",
+                   switch("2.500000110", 17, 41),
+                   switch("2.500000140", 41, 17)]
         result = parts(row, sends, receives, samples)
         gap, = result["gaps"]
         self.assertEqual(gap["before_ns"], dict(scheduled=30, before_waking=499_999_950, waking=30,
@@ -108,15 +115,23 @@ class Evidence(unittest.TestCase):
         self.assertEqual(result["tail_after_send_ns"]["before_completion"],
                          dict(scheduled=20, before_waking=0, waking=10, runnable=30, off_without_wake=0))
         self.assertEqual(result["tail_after_send_ns"]["after_completion"], gap["after_ns"])
+        self.assertEqual(gap["runnable_by_thread_ns"], {"0:swapper/3": 5, "41:other task": 15, "49:kworker/3:1": 10})
+        # A later return excludes the idle thread and part of the next thread's interval.
+        late = sends[:-8] + struct.pack("<Q", 2_500_000_064)
+        clipped = parts(dict(row, senders=[dict(lag_max_ns=64)]), late, receives, samples)
+        self.assertEqual(clipped["tail_runnable_by_thread_ns"], {"41:other task": 6, "49:kworker/3:1": 10})
         # The request can start before the worker leaves the CPU.
-        race = samples[:4] + ["28 2.000000065: sched:sched_waking:", samples[4]] + samples[6:]
+        race = samples[:4] + ["28 [002] 2.000000065: sched:sched_waking:", samples[4]] + samples[6:]
         before = parts(row, sends, receives, race)["gaps"][0]["before_ns"]
         self.assertEqual(before, dict(scheduled=30, before_waking=0, waking=499_999_980,
                                       runnable=30, off_without_wake=0))
-        for index, replacement, reason in [(1, [], "completion count"), (4, [], "worker switch"),
+        for index, replacement, reason in [(1, [], "completion count"), (4, [], "CPU switch"),
                                            (5, ["PERF_RECORD_LOST 1"], "lost"),
-                                           (8, ["17 2.500000170: io_uring:io_uring_complete:"], "timestamp"),
-                                           (8, ["41 2.500000100: io_uring:io_uring_complete:"], "outside UDP worker")]:
+                                           (8, [], "CPU switch"),
+                                           (8, [samples[8].replace("[003]", "[002]")], "outside UDP worker CPU"),
+                                           (8, [samples[8].replace("prev_pid=41", "prev_pid=0")], "invalid UDP switch"),
+                                           (10, ["17 [003] 2.500000170: io_uring:io_uring_complete:"], "timestamp"),
+                                           (10, ["41 [003] 2.500000100: io_uring:io_uring_complete:"], "outside UDP worker")]:
             with self.assertRaisesRegex(ValueError, reason):
                 parts(row, sends, receives, samples[:index] + replacement + samples[index + 1:])
         with self.assertRaisesRegex(ValueError, "outside send and verification"):

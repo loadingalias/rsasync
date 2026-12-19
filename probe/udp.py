@@ -9,6 +9,7 @@ from heapq import nlargest
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 from statistics import fmean
 import struct
@@ -24,6 +25,8 @@ SUBMIT = "io_uring:io_uring_submit_req"
 HARDWARE = ("instructions:u", "instructions:k")
 COMPLETE = "io_uring:io_uring_complete"
 SWITCH = "sched:sched_switch"
+SWITCH_FIELDS = re.compile(r"prev_comm=(.+?) prev_pid=(\d+) prev_prio=\d+ prev_state=\S+"
+                           r" ==> next_comm=(.+?) next_pid=(\d+) next_prio=\d+")
 WAKING = "sched:sched_waking"
 WAKEUP = "sched:sched_wakeup"
 GAP_NS = 500_000
@@ -75,41 +78,50 @@ def receiver_command(row, server, cpu, path):
     workers = [int(p.name) for p in tasks.iterdir() if (p / "comm").read_text().strip() == "rsasync-local-0"]
     require(len(workers) == 1 and os.sched_getaffinity(workers[0]) == {cpu}, "expected one pinned UDP worker")
     row["worker_tid"] = tid = workers[0]
+    row["worker_cpu"] = cpu
     size = 1200 * (32 if row["burst"] == "gro" else 1) + (192 if row["mode"] == "multi" else 0)
     # The waker can run on any CPU. Exclude failed links, cancellation and control entries.
     return ["sudo", "-n", "taskset", "-c", str(row["recorder_cpu"]), "perf", "record",
             "--clockid", "mono", "-a", "--no-buildid", "-m", "1024", "-o", str(path),
-            "-e", SWITCH, "--filter", f"prev_pid == {tid} || next_pid == {tid}",
+            "-e", SWITCH, "--filter", f"CPU == {cpu}",
             "-e", WAKING, "--filter", f"pid == {tid}", "-e", WAKEUP, "--filter", f"pid == {tid}",
             "-e", COMPLETE, "--filter", f"common_pid == {tid} && res == {size}"]
 
 
-def receiver_events(samples, tid):
+def receiver_events(samples, tid, cpu):
     """Read filtered perf samples in monotonic order. A wake can race a switch out."""
     completions = array("Q")
     off = []
+    occupants = []
     last = waking = ready = out = 0
     running = None
+    location = f"[{cpu:03d}]"
     for sample in samples:
-        fields = sample.split()
-        if len(fields) != 3:
+        fields = sample.split(maxsplit=4)
+        if len(fields) < 4 or "PERF_RECORD_LOST" in sample:
             raise ValueError(f"lost or malformed perf sample: {sample!r}")
-        actor, stamp, name = fields
+        actor, source, stamp, name = fields[:4]
         seconds, nanos = stamp.removesuffix(":").split(".")
         ns = int(seconds) * 1_000_000_000 + int(nanos)
         require(len(nanos) == 9 and ns >= last, "invalid perf timestamp")
         last = ns
         event = name.removesuffix(":")
         if event == SWITCH:
-            # sched_switch runs in the outgoing task. The filter selects either side.
-            incoming = int(actor) != tid
-            require(incoming != running, "missing UDP worker switch")
+            require(source == location, "switch outside UDP worker CPU")
+            switch = SWITCH_FIELDS.fullmatch(fields[4].rstrip()) if len(fields) == 5 else None
+            require(switch and switch[2] == actor, "invalid UDP switch record")
+            previous, incoming = int(actor), int(switch[4])
+            require(previous != incoming and (running is None or previous == running), "missing UDP CPU switch")
             running = incoming
-            if not incoming:
+            if previous == tid:
                 out = ns
-            elif out:
+            elif ready:
+                # The outgoing thread held the CPU from the preceding switch through this one.
+                occupants.append((ns, f"{actor}:{switch[1]}"))
+            if running == tid and out:
                 require(not waking or ready, "missing UDP wakeup")
-                off.append((ns, out, max(out, waking), ready))
+                off.append((ns, out, max(out, waking), ready, occupants))
+                occupants = []
                 out = waking = ready = 0
         elif event == WAKING:
             require(not waking, "duplicate UDP wake request")
@@ -121,7 +133,7 @@ def receiver_events(samples, tid):
             else:
                 waking = 0
         elif event == COMPLETE:
-            require(int(actor) == tid and running, "completion outside UDP worker")
+            require(source == location and int(actor) == running == tid, "completion outside UDP worker")
             completions.append(ns)
         else:
             raise ValueError(f"unexpected perf event {name}")
@@ -129,12 +141,12 @@ def receiver_events(samples, tid):
     return completions, off, out
 
 
-def worker_time(off, start, end):
+def worker_time(off, start, end, by_thread):
     """Intersect disjoint switch intervals with one part of a burst or verification gap."""
     total = Counter(scheduled=end - start, before_waking=0, waking=0, runnable=0, off_without_wake=0)
     index = bisect_right(off, start, key=lambda period: period[0])
     while index < len(off):
-        resume, out, request, ready = off[index]
+        resume, out, request, ready, occupants = off[index]
         if out >= end:
             break
         left, right = max(start, out), min(end, resume)
@@ -142,7 +154,15 @@ def worker_time(off, start, end):
         if ready:
             total["before_waking"] += max(0, min(right, request) - left)
             total["waking"] += max(0, min(right, ready) - max(left, request))
-            total["runnable"] += max(0, right - max(left, ready))
+            cursor = max(left, ready)
+            total["runnable"] += max(0, right - cursor)
+            for until, thread in occupants:
+                if cursor >= right:
+                    break
+                if until > cursor:
+                    by_thread[thread] += min(right, until) - cursor
+                    cursor = until
+            require(cursor >= right, "incomplete UDP runnable interval")
         else:
             total["off_without_wake"] += right - left
         index += 1
@@ -160,7 +180,7 @@ def latency_parts(row, sends, receives, samples=None):
     peak = {}
     warm = rate * row["warmup"]
     if samples is not None:
-        completed, off, last_out = receiver_events(samples, row["worker_tid"])
+        completed, off, last_out = receiver_events(samples, row["worker_tid"], row["worker_cpu"])
         require(len(completed) == warm + count, "wrong UDP completion count")
         require(completed[0] >= row["bound"]["start_ns"], "completion before UDP start")
         require(not last_out or last_out >= struct.unpack_from("<Q", receives, -8)[0],
@@ -184,8 +204,9 @@ def latency_parts(row, sends, receives, samples=None):
                            sent_by_next_offer=returned <= start + (index + 1) * 1_000_000_000 // rate)
                 if samples is not None:
                     cut = max(previous_end, completion)
-                    gap.update(completion_ns=completion, before_ns=worker_time(off, previous_end, cut),
-                               after_ns=worker_time(off, cut, end))
+                    threads = Counter()
+                    gap.update(completion_ns=completion, before_ns=worker_time(off, previous_end, cut, threads),
+                               after_ns=worker_time(off, cut, end, threads), runnable_by_thread_ns=threads)
                 gaps.append(gap)
             previous_return, previous_end = returned, end
             if not peak or returned - due > peak["lag_ns"]:
@@ -207,14 +228,14 @@ def latency_parts(row, sends, receives, samples=None):
                   tail_mean_ns={name: fmean(t[2][i] for t in tail) for i, name in enumerate(names)},
                   tail_verified_before_return=sum(t[3] for t in tail))
     if samples is not None:
-        before, after = Counter(), Counter()
+        before, after, threads = Counter(), Counter(), Counter()
         for _, index, parts, _ in tail:
             end, = struct.unpack_from("<Q", receives, 8 * index)
             left = end - parts[2]
             cut = max(left, completed[warm + index])
-            before.update(worker_time(off, left, cut))
-            after.update(worker_time(off, cut, end))
-        result.update(completions=len(completed), switches_off=len(off),
+            before.update(worker_time(off, left, cut, threads))
+            after.update(worker_time(off, cut, end, threads))
+        result.update(completions=len(completed), switches_off=len(off), tail_runnable_by_thread_ns=threads,
                       tail_after_send_ns=dict(before_completion=before, after_completion=after))
     return result
 
@@ -309,9 +330,17 @@ def observe(row, probe=PROBE, cpus=None):
         samples = None
         if "kernel" in monitors:
             row["decode"] = ["sudo", "-n", "perf", "script", "--ns", "--show-lost-events",
-                             "-F", "tid,time,event", "-i", str(path)]
-            samples = stack.enter_context(open(row["trace"] + ".events", "x+", encoding="ascii"))
-            parsed = subprocess.run(row["decode"], stdout=samples, stderr=subprocess.PIPE, text=True, timeout=90)
+                             "-F", "tid,cpu,time,event,trace", "-i", str(path)]
+            samples = stack.enter_context(open(row["trace"] + ".events", "x+", encoding="utf-8"))
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as raw:
+                parsed = subprocess.run(row["decode"], stdout=raw, stderr=subprocess.PIPE, text=True, timeout=90)
+                raw.seek(0)
+                # Keep switch names and IDs. Omit the kernel addresses in completion payloads.
+                for sample in raw:
+                    fields = sample.split(maxsplit=4)
+                    if len(fields) == 5 and fields[3] != SWITCH + ":":
+                        sample = " ".join(fields[:4]) + "\n"
+                    samples.write(sample)
             row["decode_log"] = parsed.stderr
             require(parsed.returncode == 0, parsed.stderr)
             require("lost" not in (row["kernel_log"] + parsed.stderr).lower(), "lost UDP perf events")
@@ -419,12 +448,13 @@ def series(data, args):
 
     if args.trace_rate is not None:
         data["trace_rate"] = args.trace_rate
-        variants = ("shared", "separate", "receiver") if args.trace_receiver else (None,)
+        variants = {None: (None,), "separate": ("receiver",),
+                    "controls": ("shared", "separate", "receiver")}[args.trace_receiver]
         for recorder in variants:
             for side in range(2):
                 run("headroom", side, (5 * args.trace_rate + 3) // 4, recorder=recorder)
                 print("checked headroom", plans[side]["mode"], recorder or "trace", flush=True)
-        if args.trace_receiver:
+        if args.trace_receiver == "controls":
             for side, recorder in ((0, "shared"), (0, "separate"), (1, "separate"), (1, "shared")):
                 run("control", side, args.trace_rate, 0, recorder)
                 print("checked recorder", plans[side]["mode"], recorder, flush=True)
@@ -472,8 +502,8 @@ def main():
     load.add_argument("--load", type=int, choices=(50, 90))
     load.add_argument("--trace-rate", type=int, metavar="BURSTS_PER_SECOND",
                       help="diagnose one fixed offer with matched sender and receiver timestamps")
-    parser.add_argument("--trace-receiver", action="store_true",
-                        help="compare recorder placement and trace local worker scheduling and completions")
+    parser.add_argument("--trace-receiver", nargs="?", choices=("controls", "separate"), const="controls",
+                        help="trace receiver CPU switches and completions. Use separate to omit placement controls")
     parser.add_argument("--stall", help="movable hold in microseconds and segment interval, MICROS:EVERY")
     args = parser.parse_args()
     if args.trace_receiver:

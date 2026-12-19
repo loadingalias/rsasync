@@ -475,32 +475,34 @@ python3 -u -I probe/udp.py "$revision" benchmark_results/udp-latency.json --trac
 
 Use the [fixed offer](#diagnose-udp-latency-at-a-fixed-offer) with one local worker and at least three physical cores.
 Linux must allow `sudo -n perf` and the scheduler and io_uring tracepoints.
-Keep all 14 observations outside [qualification](#common-method).
+Use `--trace-receiver separate` to keep the worker, sender and recorder on separate cores.
+Keep all six observations outside [qualification](#common-method).
 
 ```sh
 mkdir -p benchmark_results
-python3 -u -I probe/udp.py "$revision" benchmark_results/udp-receiver.json --trace-rate 24079 --trace-receiver
+python3 -u -I probe/udp.py "$revision" benchmark_results/udp-switches.json --trace-rate 24079 --trace-receiver separate
 ```
 
-1. Check both modes at 125% of the offer for each recorder setup.
-   The worker and sender keep the same physical cores throughout the run.
-2. Compare four controls without kernel tracing at the fixed offer.
-   Multishot shares the sender core with the recorder first. Linked batches use the separate recorder core first.
-   Compare `latency.peak_send` with the memory sample interval from `sample_start_ns` through `sample_end_ns`.
-3. Keep the recorder on the separate core for four kernel traces. Reverse the order of the two modes once.
+1. Check both modes at 125% of the offer. Trace both modes at the fixed offer in both orders.
    Save the numbered `.events` files with the sender and receiver timestamps.
-   Each line gives the current thread ID, monotonic time in seconds with nine decimal places and event name.
-4. Count one [completion](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/io_uring.h) per verified burst, including warmup.
+   Each line gives the thread ID, CPU, monotonic time in seconds with nine decimal places and event name.
+2. Record every [switch](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/sched.h) on the worker CPU. Keep wake events from all CPUs.
+   A switch gives the names and IDs of the outgoing and incoming threads.
+   The next switch must start with that incoming thread ID. Stop on a broken sequence or a different switch CPU.
+3. Count one [completion](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/io_uring.h) per verified burst, including warmup.
    Filter by worker and result size. Multishot includes the 192 reserved bytes.
    Match measured completions in order between send entry and verification. Stop on missing, extra, lost or mistimed events.
-5. Read `latency.gaps` for intervals longer than 500 µs between successive verifications.
+4. Read `latency.gaps` for intervals longer than 500 µs between successive verifications.
    Split each interval at the next burst's completion. A completion before the interval leaves zero time before completion.
    Separate gaps where the send returned by the next scheduled offer.
-6. Read `latency.tail_after_send_ns` for total time after send return in the slowest bursts.
+5. Read `latency.tail_after_send_ns` for total time after send return in the slowest bursts.
    Each burst counts its own wait. Several bursts can wait through the same gap.
+6. Check each gap's `runnable_by_thread_ns` and the slowest bursts' `latency.tail_runnable_by_thread_ns`.
+   Each sum must equal the corresponding `runnable` time before and after completion combined.
+   Each key gives the thread ID and name at switch out. Thread ID zero identifies the idle thread.
 
-The [scheduler events](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/sched.h) divide each interval before and after completion.
-The recorder clips each part to the interval.
+The recorder clips each scheduler interval to the time under study.
+An overlap shows which thread the guest scheduled. Interrupts or host pauses can take time within that interval.
 
 | Field | Worker state |
 | --- | --- |
@@ -509,6 +511,11 @@ The recorder clips each part to the interval.
 | `waking` | The worker is off CPU between `sched_waking` and `sched_wakeup`. |
 | `runnable` | The worker can run and waits for the switch back to it. |
 | `off_without_wake` | The worker left the CPU and returned without a wake event. |
+
+To compare recorder placement, use `--trace-receiver` without a value and a new output path.
+This adds two headroom checks per mode and four controls without kernel tracing, for 14 observations.
+The worker and sender keep their cores. Multishot shares the sender core with the recorder first. Linked batches use the separate core first.
+Compare `latency.peak_send` with the memory sample interval from `sample_start_ns` through `sample_end_ns`.
 
 ## R627 — Stream buffer calibration
 
