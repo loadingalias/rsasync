@@ -413,9 +413,20 @@ Only the exit comparison uses these records. Keep the normal spawn, CPU and memo
 
 ## R615 — UDP receive modes
 
-Use a quiet Linux host with io_uring, perf and a separate physical core for each generator and worker.
+Use a quiet Linux host with io_uring and perf. Reserve separate physical cores for the recorder, each generator and each worker.
 Set the host receive buffer limit to at least 4 MiB on the ephemeral host. Each socket requests 4 MiB.
-The following commands run the first setting on x64. Use a new output path for each setting.
+For one worker, preview the host from a clean detached worktree with Bash 5.
+
+```sh
+bash probe/run-udp-keepalive.sh --qualify aws-linux-x64
+```
+
+After approval, append `--execute` before any comparison options. Use `aws-linux-arm64-bench` for ARM64.
+The launcher runs the UDP tests and the comparison below. It uses one SSH session for idle updates during measurement.
+The recorder checks the session after each observation and both shutdown timers before and after the series.
+Keep the original shared-core results separate. Stop expansion on a loss or an invalid observation.
+
+For a direct run without the host manager, use a new output path for each setting.
 
 ```sh
 cargo build --locked --release -p probe
