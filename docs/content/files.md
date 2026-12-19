@@ -306,6 +306,10 @@ On Windows, the open of a file with writes makes the write-through handle, so th
 
 A sync covers the writes that ended before it. Start it after their futures are ready.
 
+On macOS, a separate sync sends a second job to the blocking service. For one write, use
+`WriteMode::Ordered` to run the barrier in the write job. Use `WriteMode::DataSync` there
+when the bytes must survive a power loss. On Linux, both modes request `RWF_DSYNC` on the write.
+
 Syncs of one file share flushes (group commit). A sync that starts while a flush of the file runs
 waits for the next flush, and that one flush serves each sync that waits, with the strongest of
 their modes. So many tasks that each commit a write and a sync pay about one flush for each batch:

@@ -124,9 +124,10 @@ one job of the blocking service, which makes the macOS call with a duplicate of 
 | --- | --- |
 | `open_file`, `open_directory` | `openat`. `Cache::Direct` then turns the data cache of the file off (`F_NOCACHE`) |
 | `read_at`, `read_vectored_at` | `pread`, `preadv` |
-| `write_at`, `write_vectored_at` | `pwrite`, `pwritev`. `WriteMode::DataSync` adds `F_FULLFSYNC` after the write, in the same job |
+| `write_at`, `write_vectored_at` | `pwrite`, `pwritev`. The same job then calls `F_BARRIERFSYNC` for `WriteMode::Ordered` or `F_FULLFSYNC` for `WriteMode::DataSync` |
 | `file_len`, `set_file_len` | `fstat`, `ftruncate` |
-| `sync`, `sync_directory` | `F_FULLFSYNC`, for `SyncMode::Data` and `SyncMode::All`. `sync_directory` runs only on APFS and HFS+ (`fstatfs`) |
+| `sync` | `F_BARRIERFSYNC` for `SyncMode::Ordered`. `F_FULLFSYNC` for `SyncMode::Data` and `SyncMode::All` |
+| `sync_directory` | `F_FULLFSYNC` only on APFS and HFS+ (`fstatfs`) |
 | `allocate` | `F_PREALLOCATE`, then `ftruncate` for `Length::Extend`. See [Preallocation](#preallocation) |
 | `punch_hole` | `F_PUNCHHOLE`, and zeros in the partial blocks. See [Hole punching](#hole-punching) |
 | `rename`, `unlink` | `renameat`, `unlinkat` |
@@ -136,13 +137,13 @@ The count of the result then tells where to go on, as on Linux.
 
 ### Durability
 
-Durable contents on macOS need `F_FULLFSYNC`: a plain `fsync` leaves the bytes in the cache of the
-device, where a power loss can lose them. So `Driver::sync` with each `SyncMode`,
-`Driver::sync_directory`, and each write with `WriteMode::DataSync` use `F_FULLFSYNC`. It writes
-the cache of the device to its media, so it costs more than a sync on Linux. A file system with no
-`F_FULLFSYNC` makes the operation give `Unsupported`. The driver never makes a weaker sync in its
-place. `Driver::report().durability()` gives `Durability::FullFsync`. No path of the driver calls a
-plain `fsync` on macOS.
+Use `SyncMode::Data`, `SyncMode::All`, or `WriteMode::DataSync` when the contents must survive a power loss.
+The driver uses `F_FULLFSYNC` to flush the device cache. A plain `fsync` leaves bytes in that cache.
+
+Use `Ordered` only when a power loss can lose the last writes. The barrier keeps earlier writes
+ahead of later writes on the media. A [shared flush](files.md#durability) uses the strongest mode
+in the group. The driver reports `Durability::FullFsync` on macOS. If the file system lacks the
+requested command, the operation gives `Unsupported`.
 
 The sync of a directory makes its creates, renames, and unlinks durable only on a file system that
 journals them: APFS and HFS+. Its job reads the type of the file system with `fstatfs`, and on each

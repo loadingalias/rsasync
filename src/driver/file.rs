@@ -645,7 +645,7 @@ impl Default for OpenOptions {
     }
 }
 
-/// What [`Driver::sync`] makes durable. On macOS, `Data` and `All` are `F_FULLFSYNC`, which also
+/// The ordering or durability that [`Driver::sync`] gives. On macOS, `Data` and `All` are `F_FULLFSYNC`, which also
 /// writes the cache of the device to its media: a plain `fsync` of macOS leaves the bytes in that
 /// cache. On Windows, each mode is `FlushFileBuffers`, which writes the contents and the metadata
 /// of the file and the cache of the device.
@@ -682,7 +682,7 @@ const fn ordered() -> u32 {
     if cfg!(target_vendor = "apple") { ORDERED } else { 0 }
 }
 
-/// How a write is durable.
+/// The result that a write must give before it ends.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum WriteMode {
     /// The write ends when the kernel has the bytes. A later [`Driver::sync`] makes them durable.
@@ -1746,17 +1746,20 @@ impl Driver {
         self.begin_fallocate(file, Op::Punch, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, len)
     }
 
-    /// Makes the writes of `file` that ended before it durable, as `mode` says
-    /// (`IORING_OP_FSYNC`, `F_FULLFSYNC` on macOS, and `FlushFileBuffers` on Windows). On
+    /// Orders the completed writes of `file` or makes them durable, as [`SyncMode`] specifies.
+    /// On macOS, [`SyncMode::Ordered`] uses `F_BARRIERFSYNC`. A power loss can still lose the
+    /// last writes. Use [`SyncMode::Data`] or [`SyncMode::All`] for `F_FULLFSYNC`.
+    ///
+    /// The io_uring backend uses `IORING_OP_FSYNC`. Windows uses `FlushFileBuffers`. On
     /// [`Backend::IoRing`](super::Backend::IoRing), it is a flush entry of the I/O ring with
     /// `FILE_FLUSH_DEFAULT`, which the SDK defines as `FlushFileBuffers`, for each mode. A drop of
     /// the future does not cancel it.
     ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation. The future gives an error of the
-    /// system: on macOS, `Unsupported` on a file system with no `F_FULLFSYNC`. The driver never
-    /// makes a weaker sync in its place.
+    /// A refusal when the driver has no room for the operation. The future gives the system
+    /// error. On macOS, a file system that lacks the requested command gives `Unsupported`.
+    /// The driver never makes a weaker sync in its place.
     pub fn sync<'a>(&mut self, file: &'a File, mode: SyncMode) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
         let completion = self.begin_sync(file.target(), mode)?;
         Ok(Operation::new(completion, finished))

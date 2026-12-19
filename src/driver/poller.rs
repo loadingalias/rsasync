@@ -1436,8 +1436,8 @@ pub(crate) fn run_file(sqe: &Sqe) -> i32 {
 /// macOS refuses a count above `INT_MAX` bytes (`EINVAL`), so the job moves at most that many in
 /// one call, as Linux moves at most about 2 GiB, and the rest stays for the next call. Durable
 /// contents need `F_FULLFSYNC`: a plain `fsync` of macOS leaves the bytes in the cache of the
-/// device. So each sync, of a file or a directory, and each durable write is `F_FULLFSYNC`, and a
-/// file system with no such command gives `ENOTSUP`, never a weaker sync. The sync of a directory
+/// device. Ordered writes and ordered file syncs use `F_BARRIERFSYNC`. A file system that lacks
+/// the requested command gives `ENOTSUP`. The sync of a directory
 /// runs only on a file system of [`NAMESPACES`].
 #[cfg(target_vendor = "apple")]
 #[expect(
