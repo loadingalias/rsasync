@@ -27,7 +27,8 @@ if [[ ${1:-} == guest ]]; then
             /return (rc == -EAGAIN) ? 1 : -1;/a\	head = md->core.overwrite ? md->core.start : md->core.end;
         }' util/mmap.c
         grep -F 'head = md->core.overwrite ? md->core.start : md->core.end;' util/mmap.c
-        make -s -j"$(nproc)" NO_LIBPERL=1 NO_LIBPYTHON=1 perf
+        # This recorder only uses tracepoints. Ubuntu perf counts hardware events.
+        make -s -j"$(nproc)" NO_LIBPERL=1 NO_LIBPYTHON=1 NO_JEVENTS=1 perf
         ./perf version
         sha256sum perf
     ) | tee benchmark_results/recorder-build

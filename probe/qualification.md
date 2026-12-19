@@ -536,7 +536,8 @@ Both readers then report the same extra samples. Use a numbered source before co
    Both launch modes use Ubuntu perf and install `linux-tools-aws` if necessary.
    They use `build-essential`, `bison`, `flex`, `pkg-config`, `libelf-dev`, `libtraceevent-dev` and `zlib1g-dev`.
    The guest checks the [perf 7.0.0 archive](https://cdn.kernel.org/pub/linux/kernel/tools/perf/v7.0.0/sha256sums.asc) and builds a temporary recorder with the upstream fix.
-   Only the recording command uses this executable. For a manual receiver trace, select it with `--perf-record /absolute/path/to/perf`.
+   This build omits the hardware event tables. It records kernel tracepoints. Ubuntu perf counts hardware events and reads the recordings.
+   For a manual receiver trace, select the corrected recorder with `--perf-record /absolute/path/to/perf`.
 3. Run `bash probe/run-udp-keepalive.sh --isolate --execute`. Keep the normal host manager updates.
    On a separate core, the probe verifies 1,048,576 consecutive `lseek` results per recorder.
 4. Inspect `benchmark_results/recorder.json`, `recorder-build` and both pairs of `.seeks` and `.events` files.
