@@ -49,10 +49,10 @@
 # the cost of the plain descriptors (R429). `GUARD_BACKEND` (`io_uring` or `epoll`) gives each
 # rsasync tree that backend (R428).
 #
-# A sixth field of a cell, `<connections>:<rate>:<workers>:<micros>:<every>:<requests>`, closes each
-# stream of the client after that many requests and connects again (`--per-stream`), so the cell
-# measures the churn of short connections, with the connect in the latency (R429). The cell
-# `1000:50000:4:::5` gives 10,000 connections each second with no stall.
+# The sixth field of `<connections>:<rate>:<workers>:<micros>:<every>:<requests>` sets `--per-stream`.
+# The client reconnects after that many requests. It can connect before the next scheduled send.
+# Use `probe client --connect-burst N` to time the handshake and close (R616).
+# The cell `1000:50000:4:::5` gives 10,000 connections each second with no stall.
 #
 # `GUARD_TARGET` selects another target of 16 vCPUs, for example `aws-linux-x64-ubuntu2604`.
 # `GUARD_RECEIVES` gives the receives of the local echo (`multi` when absent): `pool` receives into a

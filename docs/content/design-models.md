@@ -141,15 +141,16 @@ you record evidence.
 
 ### Run a profile on a remote host
 
-`models/remote.sh` runs the selected profiles on one Linux host of `~/dev-machines`, for a
-profile that needs more cores or memory than your host has. Commit the model first: the host
-runs the commit `HEAD` of a clean checkout.
+`models/remote.sh` runs the selected profiles on one Linux host. The host receives the commit at `HEAD`.
+Commit the model first. From a clean detached worktree, preview the plan for [`Slots3`](#large-profiles).
 
 ```sh
-MODEL_TARGET=aws-linux-arm64-ubuntu2604 DEV_MACHINE_MAX_LEASE_MINUTES=100 \
-  ~/dev-machines/dev-machine run rsasync aws-linux-arm64-ubuntu2604 --ephemeral --execute \
+MODEL_TARGET=aws-linux-arm64-ubuntu2604-memory DEV_MACHINE_MAX_LEASE_MINUTES=180 \
+  ~/dev-machines/dev-machine run rsasync aws-linux-arm64-ubuntu2604-memory --ephemeral \
   --local bash models/remote.sh task-lifecycle/TaskLifecycle.Slots3.cfg
 ```
+
+Check that the plan selects one `m8g.4xlarge` with 64 GiB. After approval, add `--execute` immediately after `--ephemeral`.
 
 The script sends the commit to the host as a Git bundle, so the commit needs no push, and the
 record of the run names the revision. It copies TLC and Apalache from `~/.local/opt` of your
