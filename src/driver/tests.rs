@@ -3138,6 +3138,197 @@ fn a_budget_refusal_resets_detached_streams_oldest_first_until_their_payloads_ho
     assert_eq!((teardown.detached(), teardown.resets()), (3, 3));
 }
 
+/// A detached stream that gets a release before its drain limit keeps its connection, and gets a
+/// new limit. With no release for one full limit, the driver resets it, and the last release
+/// comes with no peer.
+#[cfg(linux_kernel)]
+#[test]
+fn a_release_before_the_drain_limit_gives_a_detached_stream_a_new_limit() {
+    const LIMIT: core::time::Duration = core::time::Duration::from_millis(500);
+    const FILL: usize = 128 << 10;
+    let clock = deadline_clock();
+    let mut driver = driver(Config::new().drain_limit(LIMIT, crate::time::Suspend::Pauses));
+    let logs: [Log; 3] = Default::default();
+    let (mut stream, mut peer, [one, two]) = stream_with_two_pending_notices(&mut driver, [&logs[0], &logs[1]]);
+    // A copy send of 128 KiB comes before the third zero-copy send, so its notice waits until the
+    // peer reads those bytes too.
+    let between = driver
+        .send(&mut stream, Lease::from(numbered(FILL + 8192, FILL)))
+        .unwrap();
+    assert_eq!(
+        drive(&mut driver, between).unwrap().0.unwrap(),
+        FILL,
+        "the send queue is too small"
+    );
+    let (send, mut last) = driver
+        .send_zero_copy(&mut stream, recorded_lease(&logs[2], 2 * FILL + 8192))
+        .unwrap();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 4096);
+    let close = driver.close(stream).unwrap();
+    drive(&mut driver, close).unwrap();
+    let first = driver
+        .turn()
+        .unwrap()
+        .deadline()
+        .expect("the detached stream has a drain limit");
+
+    // The peer reads the bytes of the first two zero-copy sends and 96 KiB after them. Their
+    // notices come, and 32 KiB stay before the third send.
+    let mut left = FILL + 8192 + (96 << 10);
+    while left > 0 {
+        let receive = driver
+            .recv(&mut peer, Backing::from(Vec::with_capacity(left.min(65536))))
+            .unwrap();
+        left -= drive(&mut driver, receive).unwrap().0.unwrap();
+    }
+    for (release, log) in [(one, &logs[0]), (two, &logs[1])] {
+        drop(drive(&mut driver, release).unwrap());
+        assert_eq!(taken(log), ["released"]);
+    }
+    assert!(
+        !first.is_reached(clock.now()).unwrap(),
+        "the releases came after the first limit"
+    );
+
+    let pass = |driver: &mut Driver, limit: crate::time::Deadline| {
+        while !limit.is_reached(clock.now()).unwrap() {
+            driver.wait_until(limit, clock).unwrap();
+        }
+        driver.turn().unwrap().deadline()
+    };
+    let second = pass(&mut driver, first).expect("a stream with a release gets a new limit");
+    assert!(second != first && first.is_reached(second.instant()).unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut last).poll(&mut cx).is_pending(),
+        "the driver reset the stream at its first limit"
+    );
+    // No release comes before the new limit, so the driver resets the stream there.
+    assert_eq!(pass(&mut driver, second), None);
+    drop(drive(&mut driver, last).unwrap());
+    assert_eq!(taken(&logs[2]), ["released"]);
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (1, 1));
+}
+
+/// An address of this host that is not a loopback address: the source of its default route. The
+/// connect of a UDP socket sends no packet.
+#[cfg(linux_kernel)]
+fn host() -> IpAddr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("the test host binds UDP");
+    socket
+        .connect("192.0.2.1:9")
+        .expect("the test host has a default route");
+    let address = socket.local_addr().expect("a connected socket has an address").ip();
+    assert!(!address.is_loopback(), "the test host has no address but loopback");
+    address
+}
+
+/// A stream to `address` of this host with a send queue, and its peer, which has the smallest
+/// receive buffer and reads no byte. The queue gets 128 KiB in small regions, then a region of
+/// 8192 bytes with the release hook of `log`, then one small region. The kernel takes each
+/// byte into the send buffer, so each send of the queue ended. The regions hold a numbered stream.
+#[cfg(linux_kernel)]
+fn queue_with_a_large_region(driver: &mut Driver, address: IpAddr, log: &Log) -> (TcpStream, TcpStream) {
+    const SMALL: usize = 4096;
+    const FILL: usize = 128 << 10;
+    let small = TcpOptions {
+        receive_buffer: Some(1),
+        ..TcpOptions::default()
+    };
+    let bind = driver.bind(core::net::SocketAddr::new(address, 0), small).unwrap();
+    let mut listener = drive(driver, bind).unwrap().unwrap();
+    let large = TcpOptions {
+        send_buffer: Some(256 << 10),
+        ..TcpOptions::default()
+    };
+    let connect = driver.connect(listener.local_addr(), large).unwrap();
+    let accept = driver.accept(&mut listener).unwrap();
+    let (peer, _) = drive(driver, accept).unwrap().unwrap();
+    let mut stream = drive(driver, connect).unwrap().unwrap();
+    let close = driver.close_listener(listener).unwrap();
+    drive(driver, close).unwrap();
+    let limits = SendLimits {
+        regions: NonZeroU16::new(64).unwrap(),
+        bytes: NonZeroUsize::new(1 << 20).unwrap(),
+    };
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    driver.set_send_limits(&mut stream, limits, &budget).unwrap();
+    for start in (0..FILL).step_by(SMALL) {
+        driver.admit(&mut stream, Lease::from(numbered(start, SMALL))).unwrap();
+    }
+    let mut region = WriteLoan::new(recorded(log, LARGE_REGION));
+    assert_eq!(region.fill_from(&numbered(FILL, LARGE_REGION)), LARGE_REGION);
+    driver.admit(&mut stream, Lease::from(region.into_inner())).unwrap();
+    let end = driver
+        .admit(&mut stream, Lease::from(numbered(FILL + LARGE_REGION, SMALL)))
+        .unwrap();
+    assert_eq!(end, QUEUED_WITH_A_LARGE_REGION as u64);
+    turn_until(driver, "each admitted byte", |driver| accepted(driver, &stream) == end);
+    (stream, peer)
+}
+
+/// The bytes of the large region of [`queue_with_a_large_region`], and of each of its regions.
+#[cfg(linux_kernel)]
+const LARGE_REGION: usize = 8192;
+#[cfg(linux_kernel)]
+const QUEUED_WITH_A_LARGE_REGION: usize = (128 << 10) + LARGE_REGION + 4096;
+
+/// The send queue sends a region of at least `Config::zero_copy_bytes_min` alone with a zero-copy
+/// send, and the region drops at its release notice, not at its send result. The next send of the
+/// queue does not wait for that notice. The peer reads the bytes of each form in order.
+#[cfg(linux_kernel)]
+#[test]
+fn the_send_queue_sends_a_large_region_with_a_zero_copy_send_and_drops_it_at_its_release() {
+    let mut driver = driver(Config::new().zero_copy_bytes_min(NonZeroUsize::new(LARGE_REGION)));
+    let log = Log::default();
+    let (stream, mut peer) = queue_with_a_large_region(&mut driver, host(), &log);
+    // The kernel took each byte, also of the region after the large one. The peer read no byte,
+    // so the release of the large region waits.
+    turn_a_while(&mut driver);
+    assert!(
+        taken(&log).is_empty(),
+        "the large region dropped before its release notice"
+    );
+    let mut received = Vec::new();
+    while received.len() < QUEUED_WITH_A_LARGE_REGION {
+        let receive = driver
+            .recv(&mut peer, Backing::from(Vec::with_capacity(65536)))
+            .unwrap();
+        let (count, buffer) = drive(&mut driver, receive).unwrap();
+        assert!(count.unwrap() > 0, "the stream ended early");
+        received.extend_from_slice(buffer.bytes());
+    }
+    assert!(
+        received == numbered(0, QUEUED_WITH_A_LARGE_REGION),
+        "the peer read other bytes"
+    );
+    let mut released = Vec::new();
+    turn_until(&mut driver, "the release of the large region", |_| {
+        released.extend(taken(&log));
+        !released.is_empty()
+    });
+    assert_eq!(released, ["released"]);
+    let close = driver.close(stream).unwrap();
+    drive(&mut driver, close).unwrap();
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (0, 0));
+}
+
+/// The kernel copies a zero-copy send to a peer on a loopback address. So the send queue of such
+/// a stream uses copy sends, and a large region drops at its send result, while the peer reads
+/// no byte.
+#[cfg(linux_kernel)]
+#[test]
+fn the_send_queue_of_a_stream_to_a_loopback_address_uses_no_zero_copy_send() {
+    let mut driver = driver(Config::new().zero_copy_bytes_min(NonZeroUsize::new(LARGE_REGION)));
+    let log = Log::default();
+    let loopback = IpAddr::V4(core::net::Ipv4Addr::LOCALHOST);
+    let (_stream, _peer) = queue_with_a_large_region(&mut driver, loopback, &log);
+    assert_eq!(taken(&log), ["released"]);
+    driver.teardown().unwrap();
+}
+
 /// The options of a receiver that reports the metadata of each datagram.
 const METADATA: UdpOptions = UdpOptions {
     only_v6: None,

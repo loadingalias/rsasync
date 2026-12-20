@@ -32,7 +32,7 @@ pub(crate) enum Form {
 }
 
 impl Form {
-    fn scalar(bytes: &[u8], ring: Option<&Ring>) -> Self {
+    pub(super) fn scalar(bytes: &[u8], ring: Option<&Ring>) -> Self {
         if ring.is_some_and(|ring| ring.registered(bytes)) {
             Self::Registered
         } else {
@@ -285,6 +285,7 @@ pub(in crate::driver) fn completed(
     event: Event,
 ) {
     let loan = table.release(release).expect("the send reserved the release slot");
+    let queued = table.resources(send).is_some_and(|tag| tag.kind == Kind::Queued);
     shared.entries[send.index() as usize].update(send, |held| {
         let held = held.as_mut().expect("a send owns its payload until the send result");
         let payload = if matches!(held.payload, Payload::SendTo { .. }) {
@@ -292,9 +293,17 @@ pub(in crate::driver) fn completed(
             held.payload = Payload::SentTo(result);
             Payload::Lease(datagram.contents)
         } else {
-            // The abandoned rule of a stream still needs the length of the payload.
+            // The abandoned rule of a stream still needs the length of the payload. A region of
+            // a send queue that went in part leaves a view of its rest, which the queue sends next.
             let len = held.payload.sent_len();
-            core::mem::replace(&mut held.payload, Payload::Sent(len))
+            let rest = match &held.payload {
+                Payload::Lease(lease) if queued => usize::try_from(event.result)
+                    .ok()
+                    .filter(|&sent| sent < len)
+                    .and_then(|sent| lease.view(sent..)),
+                _ => None,
+            };
+            core::mem::replace(&mut held.payload, rest.map_or(Payload::Sent(len), Payload::Lease))
         };
         shared.entries[loan.index() as usize].update(loan, |slot| {
             slot.as_mut().expect("the send reserved the release slot").payload = payload;
@@ -327,6 +336,7 @@ pub(in crate::driver) fn notified(
         .and_then(|resource| resources.get(resource))
         .expect("close waits for each notice");
     socket.running -= 1;
+    socket.directions.released();
     released(
         shared,
         table,
@@ -453,8 +463,10 @@ impl Driver {
         crate::clock::Until::checked(deadline?.instant(), self.detached.clock?)
     }
 
-    /// Resets each detached stream whose drain limit passed, and gives the earliest limit that
-    /// remains. It reads the clock only while a stream waits.
+    /// Resets each detached stream whose drain limit passed with no release, and gives the
+    /// earliest limit that remains. A stream that got a release since its last limit gets a new
+    /// limit, so a peer that still acknowledges bytes keeps its connection. It reads the clock
+    /// only while a stream waits.
     pub(super) fn drain_detached(&mut self) -> Option<Deadline> {
         if self.detached.waiting.is_empty() {
             return None;
@@ -467,7 +479,18 @@ impl Driver {
                 return deadline;
             }
             self.detached.waiting.pop_front();
-            if waits {
+            if !waits {
+                continue;
+            }
+            let released = self
+                .resources
+                .get(resource)
+                .is_some_and(|owned| owned.directions.take_released());
+            if released {
+                // The new limit is the latest one, and the place of the old entry holds it.
+                let limit = now.checked_add(self.detached.limit).ok().map(Deadline::at);
+                self.detached.waiting.push_back((resource, limit));
+            } else {
                 self.reset(resource);
             }
         }

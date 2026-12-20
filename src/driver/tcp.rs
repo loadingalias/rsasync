@@ -34,6 +34,8 @@ use super::{
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::sync::Arc;
+#[cfg(linux_kernel)]
+use crate::table::Shape;
 use crate::table::{Cause, OpId};
 use crate::uring::Sqe;
 
@@ -957,6 +959,10 @@ struct QueueHead {
     progress: SendProgress,
     /// The limits of the queue, or `None` for a stream with no queue.
     limits: Option<SendLimits>,
+    /// The fewest bytes of a region that the queue sends alone with a zero-copy send, or `None`
+    /// for copy sends only (`Config::zero_copy_bytes_min`).
+    #[cfg(linux_kernel)]
+    large: Option<NonZeroUsize>,
     /// The error number of the send that failed the write direction.
     error: Option<NonZeroI32>,
     /// A send of the queue runs.
@@ -1359,9 +1365,10 @@ enum Closing {
     #[cfg(local_io)]
     Dropped,
     /// No one: the close gave its report, and the descriptor waits for the last release notice of
-    /// the stream. `reset` says that a reset ended the wait for the peer.
+    /// the stream. `reset` says that a reset ended the wait for the peer. `released` says that a
+    /// release notice came since the last drain limit of the stream.
     #[cfg(linux_kernel)]
-    Detached { reset: bool },
+    Detached { reset: bool, released: bool },
 }
 
 #[cfg(linux_kernel)]
@@ -1376,16 +1383,37 @@ impl Directions {
     pub(super) const fn detach(&mut self) -> bool {
         let open = self.closing.is_none();
         if open {
-            self.closing = Some(Closing::Detached { reset: false });
+            self.closing = Some(Closing::Detached {
+                reset: false,
+                released: false,
+            });
         }
         open
     }
 
+    /// A release notice of the stream came. A detached stream then gets a new drain limit.
+    pub(super) const fn released(&mut self) {
+        if let Some(Closing::Detached { released, .. }) = &mut self.closing {
+            *released = true;
+        }
+    }
+
+    /// Whether a release notice came since the last call, for a detached stream.
+    pub(super) const fn take_released(&mut self) -> bool {
+        match &mut self.closing {
+            Some(Closing::Detached { released, .. }) => core::mem::replace(released, false),
+            _ => false,
+        }
+    }
+
     /// Marks a detached stream reset, one time. Gives `false` for each other stream.
     pub(super) const fn reset(&mut self) -> bool {
-        let first = matches!(self.closing, Some(Closing::Detached { reset: false }));
+        let first = matches!(self.closing, Some(Closing::Detached { reset: false, .. }));
         if first {
-            self.closing = Some(Closing::Detached { reset: true });
+            self.closing = Some(Closing::Detached {
+                reset: true,
+                released: false,
+            });
         }
         first
     }
@@ -1801,26 +1829,34 @@ impl Directions {
     /// error fails the write direction and keeps the count. The waiter wakes, and the home starts
     /// the next send ([`Directions::needs_home`]).
     fn queued(&mut self, result: i32, held: Held) {
-        let Payload::Regions(mut regions) = held.payload else {
-            return;
-        };
         let Some(queue) = self.queue.as_deref_mut() else {
             return;
         };
         let sent = usize::try_from(result).unwrap_or(0);
-        let before = regions.leases.len();
-        regions.advance(sent);
         let head = &mut self.head;
-        head.progress.regions -= before - regions.leases.len();
+        match held.payload {
+            Payload::Regions(mut regions) => {
+                let before = regions.leases.len();
+                regions.advance(sent);
+                head.progress.regions -= before - regions.leases.len();
+                // The rest and the regions that wait fit in the capacity of the limit.
+                regions.leases.append(&mut queue.waiting.leases);
+                queue.spare = core::mem::replace(&mut queue.waiting, regions);
+            }
+            // A zero-copy send of one region, whose release has the region. A region that went in
+            // part left a view of its rest, which goes first in the next send.
+            #[cfg(linux_kernel)]
+            Payload::Lease(rest) => queue.waiting.leases.insert(0, rest),
+            #[cfg(linux_kernel)]
+            Payload::Sent(_) => head.progress.regions -= 1,
+            _ => return,
+        }
         head.progress.accepted += sent as u64;
         head.runs = false;
         if result < 0 && result != -ECANCELED {
             head.error = NonZeroI32::new(result.saturating_neg());
             self.sent = Sent::Reported;
         }
-        // The rest and the regions that wait fit in the capacity of the limit.
-        regions.leases.append(&mut queue.waiting.leases);
-        queue.spare = core::mem::replace(&mut queue.waiting, regions);
         if queue.waiting.is_empty() && self.sent == Sent::Queued {
             self.sent = Sent::Ok;
         }
@@ -2570,6 +2606,14 @@ impl Driver {
             value: (),
         })?);
         owned.directions.head.limits = Some(limits);
+        // The kernel copies a zero-copy send to a peer on a loopback address, and a Unix-domain
+        // stream has no such send. Both keep the copy send.
+        #[cfg(linux_kernel)]
+        if let Some(fd) = &owned.fd
+            && socket_addr(peer_address(borrow(fd))).is_ok_and(|peer| !peer.ip().to_canonical().is_loopback())
+        {
+            owned.directions.head.large = self.zero_copy_bytes_min;
+        }
         Ok(())
     }
 
@@ -2622,6 +2666,9 @@ impl Driver {
         }
         #[cfg(local_io)]
         let idle = head.progress.regions == 0;
+        // A large region goes with a zero-copy send of the queue, not at once with a copy.
+        #[cfg(all(linux_kernel, local_io))]
+        let idle = idle && head.large.is_none_or(|min| len < min.get());
         head.progress.admitted = end;
         // A full send on an idle stream needs no entry or completion. After a short send
         // only the suffix enters the queue. Controlled delivery holds the whole send.
@@ -2765,6 +2812,10 @@ impl Driver {
     /// regions wait: one operation with no future, of the regions that wait, up to
     /// [`GATHER_MAX`]. With no room for it, the next turn tries again.
     fn drain(&mut self, resource: Resource) {
+        #[cfg(linux_kernel)]
+        if self.drain_large(resource) {
+            return;
+        }
         #[cfg(local_io)]
         if self.drain_in_record(resource) {
             return;
@@ -2783,8 +2834,19 @@ impl Driver {
             return;
         }
         let mut later = core::mem::replace(&mut queue.spare, Regions::with_capacity(0));
-        if queue.waiting.leases.len() > GATHER_MAX {
-            later.leases.extend(queue.waiting.leases.drain(GATHER_MAX..));
+        let gather = GATHER_MAX.min(queue.waiting.leases.len());
+        // A gather stops before the next large region, which goes alone with a zero-copy send.
+        #[cfg(linux_kernel)]
+        let gather = directions
+            .head
+            .large
+            .and_then(|min| {
+                let large = |lease: &Lease| lease.initialized() >= min.get();
+                queue.waiting.leases.iter().take(gather).skip(1).position(large)
+            })
+            .map_or(gather, |small| small + 1);
+        if queue.waiting.leases.len() > gather {
+            later.leases.extend(queue.waiting.leases.drain(gather..));
         }
         let regions = core::mem::replace(&mut queue.waiting, later);
         directions.head.runs = true;
@@ -2816,6 +2878,77 @@ impl Driver {
         }
         // No future owns the send: its end gives its count to the queue ([`Directions::queued`]).
         self.forgo(id);
+    }
+
+    /// Starts a zero-copy send of the region that waits first in the send queue of `resource`,
+    /// alone, when it has the bytes of `QueueHead::large` and no send of the queue runs. The
+    /// release slot has no future: the region drops at its release notice. Gives `false`, and
+    /// changes nothing, for a smaller region and when no operation slot is free. The region then
+    /// goes with a copy send.
+    #[cfg(linux_kernel)]
+    fn drain_large(&mut self, resource: Resource) -> bool {
+        let large = |driver: &mut Self| {
+            driver.resources.get(resource).is_some_and(|owned| {
+                let directions = &owned.directions;
+                directions.sent == Sent::Queued
+                    && directions.closing.is_none()
+                    && !directions.head.runs
+                    && directions.head.large.is_some_and(|min| {
+                        let first = directions
+                            .queue
+                            .as_deref()
+                            .and_then(|queue| queue.waiting.leases.first());
+                        first.is_some_and(|lease| lease.initialized() >= min.get())
+                    })
+            })
+        };
+        if !large(self) {
+            return false;
+        }
+        let Some(loan) = self.reserve_operation(Tag::new(Some(resource), Kind::Other), Shape::Notice) else {
+            return false;
+        };
+        // The take of requests in the reservation can start a send of the queue.
+        let lease = large(self)
+            .then(|| self.resources.get(resource)?.directions.queue.as_deref_mut())
+            .flatten()
+            .map(|queue| queue.waiting.leases.remove(0));
+        let Some(lease) = lease else {
+            self.table.withdraw(loan);
+            return false;
+        };
+        let form = super::zero_copy::Form::scalar(lease.bytes(), self.queue.as_ring());
+        let slot = &self.shared.entries[loan.index() as usize];
+        slot.start(loan, Held::default(), |_| ());
+        let tag = Tag::new(Some(resource), Kind::Queued).zero_copy(loan, form);
+        let id = match self.open(tag, 1, lease, |lease| Held::with_payload(Payload::Lease(lease))) {
+            Ok(id) => id,
+            Err((_, lease)) => {
+                self.table.withdraw(loan);
+                self.shared.entries[loan.index() as usize].reclaim(loan);
+                if let Some(queue) = self
+                    .resources
+                    .get(resource)
+                    .and_then(|owned| owned.directions.queue.as_deref_mut())
+                {
+                    queue.waiting.leases.insert(0, lease);
+                }
+                return false;
+            }
+        };
+        // No caller waits for the region: its release drops it.
+        let _live = self.table.end_interest(loan);
+        if let Some(owned) = self.resources.get(resource) {
+            owned.directions.head.runs = true;
+        }
+        if let Some(direction) = self.direction(resource, Kind::Queued) {
+            direction.current = Some(id);
+        }
+        if !self.start(id, resource, Kind::Queued) {
+            self.wait_first(resource, Kind::Queued, id);
+        }
+        self.forgo(id);
+        true
     }
 
     /// Starts the next send of the send queue of `resource` in the record of the stream, when one
@@ -4425,7 +4558,10 @@ impl Driver {
                     // The close releases the data that no receive took.
                     owned.directions.unshelve(shelf);
                     owned.directions.kept = None;
-                    owned.directions.closing = Some(Closing::Detached { reset: false });
+                    owned.directions.closing = Some(Closing::Detached {
+                        reset: false,
+                        released: false,
+                    });
                 }
                 if let Some(fd) = fd {
                     self.detach(resource, fd);
