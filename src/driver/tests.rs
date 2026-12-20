@@ -2938,6 +2938,154 @@ fn zero_copy_stream_keeps_a_registered_view_until_its_own_notice() {
     driver.teardown().unwrap();
 }
 
+/// A stream and its peer on one driver, with two zero-copy sends of 4096 bytes whose release
+/// notices wait for the peer: the peer has the smallest receive buffer and reads no byte, and a
+/// copy send of 128 KiB before them holds the send queue. The peer gets a numbered stream.
+#[cfg(linux_kernel)]
+fn stream_with_two_pending_notices(
+    driver: &mut Driver,
+    logs: [&Log; 2],
+) -> (TcpStream, TcpStream, [super::Release; 2]) {
+    const FILL: usize = 128 << 10;
+    let small = TcpOptions {
+        receive_buffer: Some(1),
+        ..TcpOptions::default()
+    };
+    let bind = driver.bind("127.0.0.1:0".parse().unwrap(), small).unwrap();
+    let mut listener = drive(driver, bind).unwrap().unwrap();
+    let large = TcpOptions {
+        send_buffer: Some(256 << 10),
+        ..TcpOptions::default()
+    };
+    let connect = driver.connect(listener.local_addr(), large).unwrap();
+    let accept = driver.accept(&mut listener).unwrap();
+    let (peer, _) = drive(driver, accept).unwrap().unwrap();
+    let mut stream = drive(driver, connect).unwrap().unwrap();
+    let close = driver.close_listener(listener).unwrap();
+    drive(driver, close).unwrap();
+    let fill = driver.send(&mut stream, Lease::from(numbered(0, FILL))).unwrap();
+    assert_eq!(
+        drive(driver, fill).unwrap().0.unwrap(),
+        FILL,
+        "the send queue is too small"
+    );
+    let releases = [0, 1].map(|index| {
+        let lease = recorded_lease(logs[index], FILL + index * 4096);
+        let (send, release) = driver.send_zero_copy(&mut stream, lease).unwrap();
+        assert_eq!(drive(driver, send).unwrap().unwrap(), 4096);
+        release
+    });
+    (stream, peer, releases)
+}
+
+/// The close of a stream returns while its peer reads no byte and two release notices wait. The
+/// peer then reads each byte and the end of the stream, and each notice releases its lease with
+/// no reset.
+#[cfg(linux_kernel)]
+#[test]
+fn a_close_with_pending_notices_returns_and_the_peer_reads_each_byte_then_the_end() {
+    const SENT: usize = (128 << 10) + 8192;
+    let mut driver = driver(Config::new());
+    let (first, second) = (Log::default(), Log::default());
+    let (stream, mut peer, [mut one, two]) = stream_with_two_pending_notices(&mut driver, [&first, &second]);
+    let close = driver.close(stream).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().sent(), SendCount::Settled);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut one).poll(&mut cx).is_pending(),
+        "the close released a lease"
+    );
+    assert!(
+        driver.turn().unwrap().deadline().is_some(),
+        "the detached stream has no drain limit"
+    );
+
+    let mut received = Vec::new();
+    loop {
+        let receive = driver
+            .recv(&mut peer, Backing::from(Vec::with_capacity(65536)))
+            .unwrap();
+        let (count, buffer) = drive(&mut driver, receive).unwrap();
+        if count.unwrap() == 0 {
+            break;
+        }
+        received.extend_from_slice(buffer.bytes());
+    }
+    assert!(received == numbered(0, SENT), "the peer read other bytes");
+    for (release, log) in [(one, &first), (two, &second)] {
+        drop(drive(&mut driver, release).unwrap());
+        assert_eq!(taken(log), ["released"]);
+    }
+    assert_eq!(driver.turn().unwrap().deadline(), None);
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (1, 0));
+}
+
+/// The first turn after the drain limit resets a detached stream whose peer reads no byte, and
+/// each notice then releases its lease. The turn before it reports the limit as its deadline.
+#[cfg(linux_kernel)]
+#[test]
+fn the_drain_limit_resets_a_detached_stream_and_its_notices_release_the_leases() {
+    const LIMIT: core::time::Duration = core::time::Duration::from_millis(500);
+    let clock = deadline_clock();
+    let mut driver = driver(Config::new().drain_limit(LIMIT, crate::time::Suspend::Pauses));
+    let (first, second) = (Log::default(), Log::default());
+    let (stream, _peer, [mut one, two]) = stream_with_two_pending_notices(&mut driver, [&first, &second]);
+    let before = clock.now();
+    let close = driver.close(stream).unwrap();
+    drive(&mut driver, close).unwrap();
+    let after = clock.now();
+    let deadline = driver
+        .turn()
+        .unwrap()
+        .deadline()
+        .expect("the detached stream has a drain limit");
+    // The limit counts from the close, which is between the two readings.
+    let earliest = crate::time::Deadline::at(before.checked_add(LIMIT).unwrap());
+    assert!(
+        earliest.is_reached(deadline.instant()).unwrap()
+            && deadline.is_reached(after.checked_add(LIMIT).unwrap()).unwrap(),
+        "the deadline is not the drain limit after the close"
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut one).poll(&mut cx).is_pending(),
+        "released before the drain limit"
+    );
+    assert!(taken(&first).is_empty() && taken(&second).is_empty());
+
+    driver.wait_until(deadline, clock).unwrap();
+    while !deadline.is_reached(clock.now()).unwrap() {
+        driver.wait_until(deadline, clock).unwrap();
+    }
+    assert_eq!(driver.turn().unwrap().deadline(), None);
+    for (release, log) in [(one, &first), (two, &second)] {
+        drop(drive(&mut driver, release).unwrap());
+        assert_eq!(taken(log), ["released"]);
+    }
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (1, 1));
+}
+
+/// Teardown waits for no peer. It resets a detached stream and a stream that is still open, each
+/// with two release notices that wait, and it returns after their notices.
+#[cfg(linux_kernel)]
+#[test]
+fn teardown_resets_each_stream_that_waits_for_a_release_notice() {
+    let mut driver = driver(Config::new());
+    let logs: [Log; 4] = core::array::from_fn(|_| Log::default());
+    let (closed, _peer, _releases) = stream_with_two_pending_notices(&mut driver, [&logs[0], &logs[1]]);
+    let (_open, _other, _waiting) = stream_with_two_pending_notices(&mut driver, [&logs[2], &logs[3]]);
+    let close = driver.close(closed).unwrap();
+    drive(&mut driver, close).unwrap();
+    assert!(logs.iter().all(|log| taken(log).is_empty()));
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (2, 2));
+    for log in &logs {
+        assert_eq!(taken(log), ["released"]);
+    }
+}
+
 /// The options of a receiver that reports the metadata of each datagram.
 const METADATA: UdpOptions = UdpOptions {
     only_v6: None,

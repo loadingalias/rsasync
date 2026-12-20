@@ -126,4 +126,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// `int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen)`.
     pub(super) fn connect(sockfd: c_int, addr: *const core::ffi::c_void, addrlen: c_uint) -> c_int;
+
+    /// `int shutdown(int sockfd, int how)`.
+    pub(super) fn shutdown(sockfd: c_int, how: c_int) -> c_int;
 }

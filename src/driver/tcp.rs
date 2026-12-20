@@ -1358,6 +1358,37 @@ enum Closing {
     /// No one: a drop of a local type recorded the close.
     #[cfg(local_io)]
     Dropped,
+    /// No one: the close gave its report, and the descriptor waits for the last release notice of
+    /// the stream. `reset` says that a reset ended the wait for the peer.
+    #[cfg(linux_kernel)]
+    Detached { reset: bool },
+}
+
+#[cfg(linux_kernel)]
+impl Directions {
+    /// The close of the stream returned, and its descriptor waits for its last release notice.
+    pub(super) const fn detached(&self) -> bool {
+        matches!(self.closing, Some(Closing::Detached { .. }))
+    }
+
+    /// Teardown closes an open stream that waits for a release notice, with no report. Gives
+    /// `false` for a stream that closes already.
+    pub(super) const fn detach(&mut self) -> bool {
+        let open = self.closing.is_none();
+        if open {
+            self.closing = Some(Closing::Detached { reset: false });
+        }
+        open
+    }
+
+    /// Marks a detached stream reset, one time. Gives `false` for each other stream.
+    pub(super) const fn reset(&mut self) -> bool {
+        let first = matches!(self.closing, Some(Closing::Detached { reset: false }));
+        if first {
+            self.closing = Some(Closing::Detached { reset: true });
+        }
+        first
+    }
 }
 
 impl Directions {
@@ -3085,6 +3116,10 @@ impl Driver {
     /// too, waits until each one ends, releases the bytes that no receive took, and closes the
     /// socket. The future gives the progress that dropped sends owe.
     ///
+    /// On Linux, the close does not wait for the release of a zero-copy send, which waits for the
+    /// peer. It ends the write side and returns. The driver keeps the descriptor until the last
+    /// release, and resets the connection one drain limit after the close (`Config::drain_limit`).
+    ///
     /// # Errors
     ///
     /// A refusal, with the stream, when the driver has no room for the operation.
@@ -4364,14 +4399,37 @@ impl Driver {
             || directions.armed != Armed::No
             || directions.record_sends()
             || directions.read.first.is_some()
-            || directions.write.first.is_some()
-            || running(owned);
+            || directions.write.first.is_some();
         if runs {
             return;
         }
         let closed = directions.closed();
+        if running(owned) {
+            // A release notice of a stream waits for its peer, so the close does not wait for it:
+            // the stream detaches. A datagram needs no peer, and a file operation ends by itself.
+            #[cfg(linux_kernel)]
+            if owned.medium == Medium::Stream && !directions.detached() {
+                let fd = owned.number();
+                if let Some((owned, shelf)) = self.resources.with_shelf(resource) {
+                    // The close releases the data that no receive took.
+                    owned.directions.unshelve(shelf);
+                    owned.directions.kept = None;
+                    owned.directions.closing = Some(Closing::Detached { reset: false });
+                }
+                if let Some(fd) = fd {
+                    self.detach(resource, fd);
+                }
+                self.report_close(closing, closed);
+            }
+            return;
+        }
         // The release drops the kept bytes and connections, and the descriptor.
         drop(self.resources.release(resource));
+        self.report_close(closing, closed);
+    }
+
+    /// Gives the report of a close to the one that waits for it.
+    fn report_close(&mut self, closing: Closing, closed: Closed) {
         match closing {
             Closing::Future(id) => {
                 if let Some(slot) = self.shared.entries.get(id.index() as usize) {
@@ -4389,14 +4447,13 @@ impl Driver {
                     self.shared.add_dropped_sent(sent);
                 }
             }
+            // The close gave its report when the stream detached.
+            #[cfg(linux_kernel)]
+            Closing::Detached { .. } => {}
         }
     }
 }
 
-/// The submission of an operation of `kind` on the descriptor `fd`, from its resources `held`:
-/// `pipe` selects the calls of a pipe end, and a selecting receive takes a buffer of `slot_len`
-/// bytes from the buffer group `group`. A batch submits in `start_batch`, and each other kind
-/// always has its resources, so the last arm gives no entry that the kernel runs.
 /// How the entries of an operation reach its descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Path {

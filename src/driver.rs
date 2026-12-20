@@ -237,6 +237,9 @@ pub struct Config {
     /// The threads that can turn a ring of the driver.
     #[cfg(linux_kernel)]
     issuers: Issuers,
+    /// The drain limit of a detached stream, and the suspend rule of the clock that counts it.
+    #[cfg(linux_kernel)]
+    drain: (core::time::Duration, crate::time::Suspend),
 }
 
 /// The wake latency policy while a file operation runs on io_uring.
@@ -286,6 +289,22 @@ impl Config {
             accepts: Shot::Single,
             #[cfg(linux_kernel)]
             issuers: Issuers::Owner,
+            #[cfg(linux_kernel)]
+            drain: (core::time::Duration::from_secs(5), crate::time::Suspend::Pauses),
+        }
+    }
+
+    /// The drain limit of a stream that closes while its zero-copy sends still wait for a release.
+    /// The close returns at once. The first turn at `limit` after it, or later, resets the
+    /// connection, so that each release comes with no peer. The driver counts the limit on the
+    /// native clock with `suspend`, and [`Turn::deadline`] gives the earliest limit as an instant
+    /// of that clock. The default is 5 s on the clock that pauses with the system.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn drain_limit(self, limit: core::time::Duration, suspend: crate::time::Suspend) -> Self {
+        Self {
+            drain: (limit, suspend),
+            ..self
         }
     }
 
@@ -488,6 +507,8 @@ enum Enter {
 pub struct Turn {
     completed: u32,
     more: bool,
+    #[cfg(linux_kernel)]
+    deadline: Option<crate::time::Deadline>,
 }
 
 impl Turn {
@@ -506,6 +527,15 @@ impl Turn {
     pub const fn more(self) -> bool {
         self.more
     }
+
+    /// The earliest drain limit of a closed stream that still waits for a release
+    /// ([`Config::drain_limit`]), or `None` when no stream waits. Turn the driver again at that
+    /// instant, or after it: that turn resets the connection.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn deadline(self) -> Option<crate::time::Deadline> {
+        self.deadline
+    }
 }
 
 /// What [`Driver::teardown`] did.
@@ -513,6 +543,10 @@ impl Turn {
 pub struct Teardown {
     cancelled: u32,
     kept: u32,
+    #[cfg(linux_kernel)]
+    detached: u32,
+    #[cfg(linux_kernel)]
+    resets: u32,
 }
 
 impl Teardown {
@@ -528,6 +562,22 @@ impl Teardown {
     #[must_use]
     pub const fn kept(self) -> u32 {
         self.kept
+    }
+
+    /// The closes of this driver that returned while a zero-copy send of the stream still waited
+    /// for its release, with the streams that teardown closed in that state.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn detached(self) -> u32 {
+        self.detached
+    }
+
+    /// The resets that ended the wait of such a stream for its peer: at its drain limit, or in
+    /// this teardown.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn resets(self) -> u32 {
+        self.resets
     }
 }
 
@@ -1694,6 +1744,12 @@ impl Resources {
         Some((owned, &mut self.shelf))
     }
 
+    /// Whether `resource` is a stream whose close returned and that waits for a release notice.
+    #[cfg(linux_kernel)]
+    fn detached(&mut self, resource: Resource) -> bool {
+        self.get(resource).is_some_and(|owned| owned.directions.detached())
+    }
+
     /// The slot of `resource`, when this driver made it and the slot has its generation.
     fn slot(&self, resource: Resource) -> Option<&Owned> {
         self.slots
@@ -2133,6 +2189,9 @@ pub struct Driver {
     waking: bool,
     #[cfg(linux_kernel)]
     file_wait: FileWait,
+    /// The streams whose close returned while a zero-copy send still waited for its release.
+    #[cfg(linux_kernel)]
+    detached: zero_copy::Detached,
     /// Something reads the wake descriptor outside a wait: the poller, from the start, or the
     /// reactor of a host, from the first `AsFd` of a ring. Each turn then clears the descriptor.
     /// A ring that only its caller waits in never sets it: the kernel then signals no descriptor
@@ -2539,6 +2598,7 @@ impl Driver {
             completions_per_turn: config.completions_per_turn,
             waking: false,
             file_wait: config.file_wait,
+            detached: zero_copy::Detached::new(config.drain),
             watched,
             rearm_wake: Cell::new(false),
             wake_failed: Cell::new(None),
@@ -2759,6 +2819,10 @@ impl Driver {
             return Err(error);
         }
         self.take_requests();
+        // A detached stream at its drain limit is reset before the submit, so that its release
+        // notices can come in this turn.
+        #[cfg(linux_kernel)]
+        let deadline = self.drain_detached();
         if let Some(selected) = &mut self.selected {
             selected.refill(&mut self.resources.shelf);
             #[cfg(linux_kernel)]
@@ -2845,7 +2909,12 @@ impl Driver {
         {
             more |= self.shared.closes.posted();
         }
-        Ok(Turn { completed, more })
+        Ok(Turn {
+            completed,
+            more,
+            #[cfg(linux_kernel)]
+            deadline,
+        })
     }
 
     /// Blocks in the kernel until a completion is ready, or a request or wake from another thread
@@ -3082,6 +3151,9 @@ impl Driver {
             // cancel ends it here.
             #[cfg(linux_kernel)]
             self.step_pipes();
+            // A release notice of a stream waits for its peer. A reset ends that wait.
+            #[cfg(linux_kernel)]
+            self.reset_waiting();
             if !self.busy() {
                 break;
             }
@@ -3102,6 +3174,10 @@ impl Driver {
         Ok(Teardown {
             cancelled,
             kept: self.children.kept,
+            #[cfg(linux_kernel)]
+            detached: self.detached.drains,
+            #[cfg(linux_kernel)]
+            resets: self.detached.resets,
         })
     }
 

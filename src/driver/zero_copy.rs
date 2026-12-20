@@ -1,21 +1,26 @@
 //! Zero-copy sends on io_uring, for a stream and for a UDP socket. The send result frees the
-//! direction. The release gives the payload back, after a promised notice.
+//! direction. The release gives the payload back, after a promised notice. A stream that closes
+//! with pending notices detaches: its close returns, and a reset ends its wait at the drain limit.
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use core::time::Duration;
 use std::io;
 
 use super::tcp::{self, Regions};
 use super::udp::{Datagram, send_held, sent_datagram};
 use super::{
     Completion, Driver, Ended, Feature, Held, Kind, Medium, Operation, Payload, Reason, Refused, Resource, Resources,
-    Shared, Tag, WriteHalf,
+    Shared, Tag, WriteHalf, sys,
 };
 use crate::buffer::{Buffer as _, Lease};
+use crate::clock::NativeClock;
 use crate::sync::Arc;
 use crate::table::{Event, OpId, Outcome, Shape, Table};
+use crate::time::{Deadline, Suspend};
 use crate::uring::{Ring, Sqe};
 
 /// Only the scalar opcode accepts a fixed buffer on all supported kernels.
@@ -174,7 +179,9 @@ impl Driver {
     /// direction. Start the next send after that result: the bytes keep the order of the sends.
     /// The second future gives the copy report and the lease when the kernel no longer uses the
     /// buffer, which for TCP is after the peer acknowledged the bytes. A failed, cancelled, or
-    /// dropped send has its release too. Close waits for each release.
+    /// dropped send has its release too. [`Driver::close`] does not wait for a release: it
+    /// returns, and a reset ends the wait at the drain limit
+    /// ([`Config::drain_limit`](super::Config::drain_limit)).
     ///
     /// # Errors
     ///
@@ -336,4 +343,142 @@ fn released(shared: &Shared, table: &mut Table<Tag>, loan: OpId, usage: SendUsag
         Outcome::Abandoned(_) => drop(slot.reclaim(loan)),
         _ => {}
     }
+}
+
+/// The detached debt of a driver: the streams whose close returned while their release notices
+/// still wait for the peer. Each one keeps its descriptor until its last notice.
+#[derive(Debug)]
+pub(super) struct Detached {
+    limit: Duration,
+    suspend: Suspend,
+    /// The clock of the drain limit, from the first detached close.
+    clock: Option<NativeClock>,
+    /// The streams that wait for their drain limit, in close order, which is the order of their
+    /// limits. The entry of a stream that ended stays until it is first, or until the list is full.
+    waiting: VecDeque<(Resource, Deadline)>,
+    /// The closes that detached a stream.
+    pub(super) drains: u32,
+    /// The resets that ended the wait of a detached stream for its peer.
+    pub(super) resets: u32,
+}
+
+impl Detached {
+    pub(super) const fn new((limit, suspend): (Duration, Suspend)) -> Self {
+        Self {
+            limit,
+            suspend,
+            clock: None,
+            waiting: VecDeque::new(),
+            drains: 0,
+            resets: 0,
+        }
+    }
+
+    /// Counts a close that detached a stream.
+    pub(super) const fn count(&mut self) {
+        self.drains = self.drains.saturating_add(1);
+    }
+}
+
+impl Driver {
+    /// The close of the stream `resource` returns while its release notices wait. Half-close it on
+    /// `fd`, so that the peer reads each byte and then the end of the stream, and give it its
+    /// drain limit. With no clock or no memory for its entry, reset it now.
+    pub(super) fn detach(&mut self, resource: Resource, fd: i32) {
+        half_close(fd);
+        let Self {
+            detached, resources, ..
+        } = self;
+        detached.count();
+        if detached.clock.is_none() {
+            detached.clock = NativeClock::new(detached.suspend).ok();
+        }
+        let deadline = detached
+            .clock
+            .and_then(|clock| clock.now().checked_add(detached.limit).ok())
+            .map(Deadline::at);
+        // A full list first drops the streams that ended, so it has at most one entry for each
+        // resource slot.
+        if detached.waiting.len() == detached.waiting.capacity() {
+            detached.waiting.retain(|&(waiting, _)| resources.detached(waiting));
+        }
+        match deadline {
+            Some(deadline) if detached.waiting.try_reserve(1).is_ok() => {
+                detached.waiting.push_back((resource, deadline));
+            }
+            _ => self.reset(resource),
+        }
+    }
+
+    /// Resets each detached stream whose drain limit passed, and gives the earliest limit that
+    /// remains. It reads the clock only while a stream waits.
+    pub(super) fn drain_detached(&mut self) -> Option<Deadline> {
+        if self.detached.waiting.is_empty() {
+            return None;
+        }
+        let now = self.detached.clock?.now();
+        while let Some(&(resource, deadline)) = self.detached.waiting.front() {
+            let waits = self.resources.detached(resource);
+            // An instant of the clock of the limit always compares.
+            if waits && !deadline.is_reached(now).unwrap_or(true) {
+                return Some(deadline);
+            }
+            self.detached.waiting.pop_front();
+            if waits {
+                self.reset(resource);
+            }
+        }
+        None
+    }
+
+    /// Teardown waits for no peer: it closes each stream that still waits for a release notice,
+    /// and resets it. A stream whose close still waits for an operation detaches at its end.
+    pub(super) fn reset_waiting(&mut self) {
+        for index in 0..self.resources.slots.len() {
+            let Some(owned) = self.resources.slots.get_mut(index) else {
+                continue;
+            };
+            if owned.medium != Medium::Stream || owned.running == 0 || !owned.used() {
+                continue;
+            }
+            let resource = Resource {
+                driver: self.resources.driver,
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                generation: owned.generation,
+            };
+            if owned.directions.detach() {
+                self.detached.count();
+            }
+            self.reset(resource);
+        }
+    }
+
+    /// Ends the wait of the detached stream `resource` for its peer, one time. `connect` with
+    /// `AF_UNSPEC` purges its send queue, and its release notices then come with no peer. A reset
+    /// is not a release: each notice is still the terminal event of its buffer.
+    pub(super) fn reset(&mut self, resource: Resource) {
+        if let Some(owned) = self.resources.get(resource)
+            && let Some(fd) = owned.number()
+            && owned.directions.reset()
+        {
+            disconnect(fd);
+            self.detached.resets = self.detached.resets.saturating_add(1);
+        }
+    }
+}
+
+/// Ends the write side of the stream socket `fd`, after the bytes that it holds.
+#[expect(unsafe_code, reason = "the call takes only a descriptor")]
+fn half_close(fd: i32) {
+    // SAFETY: the call reads no memory. A stream that its peer reset has no write side to end.
+    let _ended = unsafe { sys::shutdown(fd, rssocket::sys::SHUT_WR) };
+}
+
+/// Ends the connection of the stream socket `fd`, and keeps the descriptor.
+#[expect(unsafe_code, reason = "the call reads the address, which lives during it")]
+fn disconnect(fd: i32) {
+    // An address whose family is `AF_UNSPEC`, which is 0.
+    let unspecified = [0_u8; 16];
+    // SAFETY: `unspecified` holds 16 bytes during the call. A socket with no connection stays so.
+    let _ended = unsafe { sys::connect(fd, unspecified.as_ptr().cast(), 16) };
 }

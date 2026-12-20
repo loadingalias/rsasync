@@ -231,10 +231,33 @@ whose slots all wait for a release gives no slot, and the next send waits for a 
 - A dropped send runs on, and a dropped send that fails or goes in part fails the write direction
   ([A failed write direction](#a-failed-write-direction)). Its release still gives the payload.
 - `Driver::release_stream` refuses with `Reason::Busy` while a release is pending.
-- Close waits for each release, so it waits for the peer to acknowledge the bytes. A peer that
-  never reads can hold a close. Half-close and wait for the end of the stream of the peer first.
+- Close does not wait for a release. See [Close with a pending release](#close-with-a-pending-release).
 - A Unix-domain stream has no zero-copy send: the send result gives the error of the kernel.
 - On another backend or platform, the call refuses with `Reason::Unsupported`. Use `send`.
+
+### Close with a pending release
+
+A release of a TCP send waits for the peer, and no cancel ends that wait. So a close does not wait
+for it. After each operation of the stream ended, the close ends the write side and returns its
+report. The peer reads each byte and then the end of the stream. The driver keeps the descriptor
+and each payload until the last release.
+
+One drain limit after the close, the driver resets the connection. Each release then comes with
+no peer, and the peer gets a reset in place of the bytes that it did not read. To be sure that
+the peer has each byte, half-close the stream and wait for the end of the stream of the peer
+before the close.
+
+| Setting or result | Use |
+| --- | --- |
+| `Config::drain_limit(limit, suspend)` | The drain limit, and the suspend rule of the native clock that counts it. The default is 5 s on the clock that pauses with the system |
+| `Turn::deadline()` | The earliest drain limit of a stream that still waits, or `None`. Turn the driver at that instant: that turn resets the connection |
+| `Teardown::detached()`, `Teardown::resets()` | The closes that returned with a pending release, and the resets that ended such a wait |
+
+- A reset is not a release. Each payload stays with the driver until the notice of the kernel.
+- `Driver::teardown` waits for no peer. It resets each stream that still waits for a release.
+- The driver resets only in a turn. In a runtime, a worker that sleeps does not wake for a drain
+  limit. Its next turn resets the connection.
+- The close of a UDP socket waits for its releases, because they need no peer.
 
 ## Send in order through a queue
 

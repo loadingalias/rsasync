@@ -119,6 +119,7 @@ child gives `SignalChildError::OtherDriver`.
 | `Driver::turn()` | One bounded turn that never blocks. It takes the requests of other threads, submits, enters the kernel only when there is work for it, and takes up to `Config::completions_per_turn` completions from the ring. It gives the completion of each operation to its future. The bound and `Turn::completed()` also count the completions of the driver itself, such as cancel results |
 | `Driver::turn_before_wait()` | Takes ready completions and leaves submissions for the next wait. If work remains, call `turn()` to submit before you run it |
 | `Turn::more()` | Work remains. Turn again before you wait |
+| `Turn::deadline()` | On Linux, the earliest drain limit of a stream that closed with a pending [zero-copy release](tcp.md#close-with-a-pending-release), or `None`. Wait at most until that instant, then turn again |
 | `Driver::wait()` | Blocks in the kernel until a completion is ready, or a request or a wake from another thread comes. A handled signal also ends the wait, with no completion. The kernel runs its deferred work during the wait. By default, a pending file operation on io_uring limits each kernel entry to 250 µs. See [Wake latency of a wait](#wake-latency-of-a-wait) |
 | `Driver::wait_until(deadline, clock)` | Blocks as `wait()` does, but at most until `deadline`, an instant of the `NativeClock` `clock`. See [Wait until a deadline](#wait-until-a-deadline) |
 | The wake descriptor (`AsFd` of the driver) | Becomes readable when work comes: a completion, deferred work of the kernel, or a request or a wake from another thread. On io_uring, the first `as_fd()` registers it. Some kernels signal deferred work only one time; see [Drive it from another reactor](#drive-it-from-another-reactor) |
@@ -527,7 +528,10 @@ Each io_uring driver can pin one pool for reads and writes. Ordinary buffers rem
 
 Call `Driver::teardown()`. It cancels each operation that still runs, by its own identity, and it
 waits until the kernel ends each one, so it releases no buffer that the kernel can still use. Then
-it closes each resource. `Teardown::cancelled()` gives the number of cancelled operations. A future
+it closes each resource. `Teardown::cancelled()` gives the number of cancelled operations. On Linux,
+teardown waits for no peer: it resets each stream that still waits for a
+[zero-copy release](tcp.md#close-with-a-pending-release), and `Teardown::detached()` and
+`Teardown::resets()` count them. A future
 that did not take its result before teardown then ends with no result. Teardown also applies the end
 policy of each child process: it kills a child with `End::Kill` and waits for its reap, and it
 leaves a child with `End::Keep` running. `Teardown::kept()` counts those children (see
