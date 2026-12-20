@@ -41,6 +41,9 @@ these outcomes:
   receive uses that buffer.
 - A dropped receive and a dropped accept. A drop ends the interest, and the driver keeps the buffer
   until the kernel ends the operation. The next receive gets the bytes.
+- On Linux, a close while a [zero-copy send waits for its release](tcp.md#close-with-a-pending-release).
+  The close returns, the loop waits at most until `Turn::deadline()`, and the turn after the drain
+  limit resets the connection. The release then gives the payload back.
 - Close of each resource. Then teardown cancels 0 operations, because no operation of the driver
   still runs.
 
@@ -75,16 +78,20 @@ tcp: the same buffer then received "again"
 tcp: after a dropped receive, the next receive gave "late"
 tcp: closed the listener after a dropped accept
 tcp: closed both streams; Closed::sent() gives [Settled, Settled]
+tcp: a zero-copy send sent 4096 bytes, and the close returned before its release; a drain limit waits: true
+tcp: after the drain limit, the release gave the 4096 bytes back
 udp: a receive into 4 bytes gave "ping", truncated: true
 udp: the same buffer then received "pong", truncated: false
 udp: after a dropped receive, the next receive gave "late"
 udp: closed both sockets
 driver: teardown cancelled 0 operations and kept 0 children
+driver: teardown counted 1 close with a pending release and 1 reset
 blocking service: teardown found 0 running jobs and dropped 0 jobs
 ```
 
 On macOS and before Linux 6.9, the first line ends with `set_file_len route: BlockingService`.
-The blocking service changes the length of the file. The other lines stay the same.
+The blocking service changes the length of the file. macOS does not print the two lines of the
+zero-copy send and the line of the count of teardown. The other lines stay the same.
 On Linux and macOS, `cargo xtask test` runs the steps and checks the output.
 
 On Linux and macOS, `cargo tree --locked -p driver_only -e features` shows `rsasync feature "driver"` and

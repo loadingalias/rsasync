@@ -25,11 +25,17 @@ const ECANCELED: i32 = 125;
 #[cfg(target_vendor = "apple")]
 const ECANCELED: i32 = 89;
 
+/// The drain limit of the example, so that the step of the zero-copy close takes little time.
+#[cfg(target_os = "linux")]
+const DRAIN_LIMIT: core::time::Duration = core::time::Duration::from_millis(200);
+
 /// Runs each step on one driver, then ends the driver and the blocking service.
 pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let config = Config::new();
     #[cfg(target_vendor = "apple")]
     let config = config.backend(rsasync::driver::Backend::Kqueue);
+    #[cfg(target_os = "linux")]
+    let config = config.drain_limit(DRAIN_LIMIT, rsasync::time::Suspend::Pauses);
     let mut driver = Driver::new(config)?;
     let report = driver.report();
     writeln!(
@@ -45,6 +51,8 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
 
     file(&mut driver, out)?;
     tcp(&mut driver, out)?;
+    #[cfg(target_os = "linux")]
+    zero_copy_close(&mut driver, out)?;
     udp(&mut driver, out)?;
 
     // Each close ended each operation of its resource, so teardown has nothing to cancel.
@@ -54,6 +62,13 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
         "driver: teardown cancelled {} operations and kept {} children",
         teardown.cancelled(),
         teardown.kept()
+    )?;
+    #[cfg(target_os = "linux")]
+    writeln!(
+        out,
+        "driver: teardown counted {} close with a pending release and {} reset",
+        teardown.detached(),
+        teardown.resets()
     )?;
     let teardown = service.teardown();
     writeln!(
@@ -210,6 +225,64 @@ fn tcp(driver: &mut Driver, out: &mut impl Write) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
+/// A zero-copy send whose release waits for the peer, and a close that does not wait for it. The
+/// driver resets the connection at its drain limit, and the release then gives the payload back.
+#[cfg(target_os = "linux")]
+fn zero_copy_close(driver: &mut Driver, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    if !driver
+        .report()
+        .probed()
+        .contains(rsasync::driver::Feature::ZeroCopySend)
+    {
+        writeln!(out, "tcp: this kernel has no zero-copy send")?;
+        return Ok(());
+    }
+    let waiter = Arc::default();
+    // The peer reads no byte and has the smallest receive buffer, and a copy send fills the send
+    // queue. So the kernel keeps the bytes of the zero-copy send, and its release waits.
+    let small = TcpOptions {
+        receive_buffer: Some(1),
+        ..TcpOptions::default()
+    };
+    let large = TcpOptions {
+        send_buffer: Some(256 << 10),
+        ..TcpOptions::default()
+    };
+    let bind = driver.bind(loopback(), small)?;
+    let mut listener = drive(driver, &waiter, bind)???;
+    let connect = driver.connect(listener.local_addr(), large)?;
+    let mut stream = drive(driver, &waiter, connect)???;
+    let accept = driver.accept(&mut listener)?;
+    let (peer, _address) = drive(driver, &waiter, accept)???;
+    let fill = driver.send(&mut stream, Lease::from(vec![0; 128 << 10]))?;
+    drive(driver, &waiter, fill)??.0?;
+    let (send, release) = driver.send_zero_copy(&mut stream, Lease::from(vec![1; 4096]))?;
+    let sent = drive(driver, &waiter, send)???;
+
+    // The close does not wait for the release. The driver keeps the payload and the descriptor,
+    // and the next turn reports the drain limit of the stream.
+    let close = driver.close(stream)?;
+    drive(driver, &waiter, close)??;
+    writeln!(
+        out,
+        "tcp: a zero-copy send sent {sent} bytes, and the close returned before its release; a drain limit waits: {}",
+        driver.turn()?.deadline().is_some()
+    )?;
+    // The loop waits at most until the drain limit. The turn after it resets the connection, and
+    // the release then comes with no peer.
+    let (_usage, lease) = drive(driver, &waiter, release)??;
+    writeln!(
+        out,
+        "tcp: after the drain limit, the release gave the {} bytes back",
+        lease.bytes().len()
+    )?;
+    let close = driver.close_listener(listener)?;
+    drive(driver, &waiter, close)??;
+    let close = driver.close(peer)?;
+    drive(driver, &waiter, close)??;
+    Ok(())
+}
+
 /// UDP datagrams: a truncated receive, the same buffer for the next datagram, a dropped receive,
 /// and close.
 fn udp(driver: &mut Driver, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
@@ -266,7 +339,9 @@ fn udp(driver: &mut Driver, out: &mut impl Write) -> Result<(), Box<dyn Error>> 
 
 /// Drives `driver` until `future` is ready: the loop of the caller. The loop polls the future
 /// again only after the future woke `waiter`, because the driver gives each completion through
-/// the waker of the latest poll.
+/// the waker of the latest poll. On Linux, a stream that closed with a pending zero-copy release
+/// has a drain limit, and the turn at that instant resets its connection. So the loop waits at
+/// most until the deadline of the turn.
 fn drive<F: Future>(driver: &mut Driver, waiter: &Arc<Count>, future: F) -> io::Result<F::Output> {
     let waker = Waker::from(Arc::clone(waiter));
     let mut cx = Context::from_waker(&waker);
@@ -277,9 +352,18 @@ fn drive<F: Future>(driver: &mut Driver, waiter: &Arc<Count>, future: F) -> io::
             return Ok(output);
         }
         while waiter.wakes() == seen {
-            if !driver.turn()?.more() && waiter.wakes() == seen {
-                driver.wait()?;
+            let turn = driver.turn()?;
+            if turn.more() || waiter.wakes() != seen {
+                continue;
             }
+            #[cfg(target_os = "linux")]
+            if let Some(limit) = turn.deadline() {
+                let clock =
+                    rsasync::clock::NativeClock::new(rsasync::time::Suspend::Pauses).map_err(io::Error::other)?;
+                driver.wait_until(limit, clock)?;
+                continue;
+            }
+            driver.wait()?;
         }
     }
 }
