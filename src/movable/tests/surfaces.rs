@@ -51,22 +51,37 @@ fn buffer(capacity: usize) -> Backing {
 #[cfg(unix)]
 const FILLS: usize = 16;
 
-/// Waits while the worker turns until the control holds the completion of `id`, and gives its
-/// result. Each wait is a timer of the owner of this thread: it fires at a turn of this worker, so
-/// a movable task stays at the home of `id`. A wake from another thread lets the other worker
-/// steal the task first.
-async fn held(id: OperationId) -> i64 {
-    loop {
+/// Only the operation's driver can inspect and deliver its completion. A timer
+/// wake can move the caller, so keep the controls in a local task on this worker.
+async fn deliver(id: OperationId, failure: Option<i32>) -> u32 {
+    let home = crate::task::spawn_local(async move {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let start = std::time::Instant::now();
         let clock = crate::clock::NativeClock::new(crate::time::Suspend::Pauses).unwrap();
-        let later = clock.now().checked_add(Duration::from_millis(1)).unwrap();
-        crate::task::timer(crate::time::Deadline::at(later))
-            .unwrap()
-            .await
-            .unwrap();
-        let result = control(|c| Ok(c.posted(id)?.next())).unwrap();
-        if let Some(result) = result {
-            return i64::from(result.unwrap());
+        loop {
+            if let Some(result) = control(|c| Ok(c.posted(id)?.next())).unwrap() {
+                let result = result.unwrap();
+                control(|c| {
+                    if let Some(code) = failure {
+                        c.fail(id, &std::io::Error::from_raw_os_error(code))?;
+                    }
+                    c.deliver(id)
+                })
+                .unwrap();
+                return result;
+            }
+            assert!(start.elapsed() < LIMIT, "the driver did not receive the completion");
+            let later = clock.now().checked_add(Duration::from_millis(1)).unwrap();
+            crate::task::timer(crate::time::Deadline::at(later))
+                .unwrap()
+                .await
+                .unwrap();
         }
+    })
+    .unwrap();
+    match home.join().await {
+        crate::task::Outcome::Completed(result) => result,
+        other => panic!("the completion control ended with {other:?}"),
     }
 }
 
@@ -257,11 +272,7 @@ surfaces! {
             control(|c| c.hold(id)).unwrap();
             let mut client = net::TcpStream::connect(address).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-            held(id).await;
-            control(|c| {
-                c.fail(id, &std::io::Error::from_raw_os_error(5))?;
-                c.deliver(id)
-            }).unwrap();
+            deliver(id, Some(5)).await;
             let error = accept.await.unwrap().unwrap_err();
             assert_eq!(error.raw_os_error(), Some(5));
             assert_eq!(client.read(&mut [0]).unwrap(), 0);
@@ -282,8 +293,7 @@ surfaces! {
             let receive = stream.recv(recorded(&log, 64)).unwrap();
             let id = operation_id(&receive);
             control(|c| c.hold(id)).unwrap();
-            let received = held(id).await;
-            control(|c| c.deliver(id)).unwrap();
+            let received = deliver(id, None).await;
             drop(receive);
             wake_after(Duration::from_millis(1)).await;
             let kept = taken(&log).is_empty();
@@ -294,8 +304,7 @@ surfaces! {
             control(|c| c.hold(id)).unwrap();
             let client = net::TcpStream::connect(address).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            held(id).await;
-            control(|c| c.deliver(id)).unwrap();
+            deliver(id, None).await;
             drop(accept);
             wake_after(Duration::from_millis(1)).await;
 
