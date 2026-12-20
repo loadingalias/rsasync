@@ -101,7 +101,7 @@ fn the_probe_reads_the_opcode_table_and_leaves_the_ring_empty() {
     assert_eq!(ring.completions().count(), 0);
 }
 
-/// An opcode probe alone accepts Linux 6.1, which refuses the flag for copy reports.
+/// The opcode list omits the copy flag. Two builds of Linux 6.1 can differ.
 #[test]
 #[expect(unsafe_code, reason = "the sender and the static bytes outlive both completions")]
 fn zero_copy_send_requires_a_copy_report_on_the_release_notice() {

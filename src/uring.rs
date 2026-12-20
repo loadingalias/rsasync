@@ -1069,7 +1069,7 @@ impl Ring {
         })
     }
 
-    /// Linux 6.1 lists both opcodes but refuses REPORT_USAGE before it arms a notice.
+    /// Upstream v6.1 lists both opcodes but refuses REPORT_USAGE before it arms a notice.
     /// With the flag, a send on the wake descriptor fails after preparation.
     #[expect(
         unsafe_code,

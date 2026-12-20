@@ -43,7 +43,8 @@ the deadline (see [Wait until a deadline](driver-only.md#wait-until-a-deadline))
 
 Check `report.probed().contains(Feature::ZeroCopySend)` for both io_uring send opcodes and the kernel copy report.
 The driver checks the flag on a descriptor that cannot send data. It consumes the failure and any promised notification.
-[Linux 6.1](https://github.com/torvalds/linux/blob/v6.1/io_uring/net.c#L882-L884) lists both opcodes but rejects the flag.
+[Upstream Linux v6.1](https://github.com/torvalds/linux/blob/v6.1/io_uring/net.c#L882-L884) lists both opcodes but rejects the flag.
+Debian 12 on x64 (`6.1.0-59-cloud-amd64`) accepted the flag and reported a copy on loopback.
 Use `Config::require(Feature::ZeroCopySend)` to refuse startup without this support.
 The probe leaves send defaults unchanged. It cannot tell whether a particular socket or device will copy a payload.
 
