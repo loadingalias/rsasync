@@ -34,6 +34,8 @@
 //! `probe time` checks measured physical time against a PTP hardware clock (`probe/run-time.sh`).
 //! `probe build` measures one build root and the children that it supervises.
 //! `probe udp` sends scheduled loopback bursts or verifies each received segment (`probe/udp.py`).
+//! `probe send` sends one payload size to a `probe sink` on another host with a copy send or a
+//! zero-copy send, and prints the bytes and the busy time of its host (`probe/run-send.sh`).
 
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
@@ -57,6 +59,11 @@ mod histogram;
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod send;
 mod server;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod time;
@@ -85,6 +92,10 @@ fn main() -> Result<(), String> {
         Some((command, rest)) if command == "client" => client::run(client::Plan::parse(rest)?),
         #[cfg(unix)]
         Some((command, rest)) if command == "udp" => udp::run(rest).map_err(|error| error.to_string()),
+        #[cfg(unix)]
+        Some((command, rest)) if command == "send" => send::run(rest).map_err(|error| error.to_string()),
+        #[cfg(unix)]
+        Some((command, rest)) if command == "sink" => send::sink(rest).map_err(|error| error.to_string()),
         #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "file" => file::run(&file::Plan::parse(rest)?),
         #[cfg(target_os = "linux")]
@@ -96,7 +107,9 @@ fn main() -> Result<(), String> {
                   --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] [--bytes 64|4096] [--per-stream N|--connect-burst N] | \
                   probe file --path FILE --op read|write --block BYTES --size BYTES \
                   --count N --seed N --drive turn|spin [--depth N] [--host-idle] [--fixed | --pool plain|registered] \
-                  [--files plain|registered] | probe time publish|read|check | probe udp send|receive"
+                  [--files plain|registered] | probe time publish|read|check | probe udp send|receive | \
+                  probe send --target ADDRESS --protocol tcp|udp --mode copy|plain|registered --bytes N \
+                  [--segment BYTES] --warmup SECONDS --window SECONDS | probe sink --port P"
                 .to_owned(),
         ),
     }

@@ -577,6 +577,31 @@ Keep all 12 observations outside qualification. The launcher needs Bash 5 and th
    Report exposure, bursts at or above 84.480 µs, latency percentiles and runnable waits by thread. Retain all bursts.
 6. Check the collection and teardown results. Confirm removal with `~/dev-machines/dev-machine status auto aws-linux-x64`.
 
+## R603 — Zero-copy send on a network path
+
+Use one quiet E6 pair in one cluster placement group. Node 1 sends and node 2 runs the sink.
+The sender is one local io_uring worker on CPU 2 with one stream or one UDP socket and 64 pages of 64 KiB.
+A page goes again only after each release of its earlier sends. The sink counts the bytes of each stream.
+
+```sh
+DEV_MACHINE_AWS_PLACEMENT_GROUP=<cluster group> \
+  ~/dev-machines/dev-machine run rsasync aws-pair-arm64 --ephemeral --execute --local \
+  bash probe/run-send.sh | tee send.jsonl
+python3 -I probe/send.py send.jsonl
+```
+
+1. Compare a copy send with a zero-copy send from ordinary pages (`plain`) and from the registered pool (`registered`).
+   Use TCP payloads of 4,096, 8,192, 16,384, 32,768 and 65,536 bytes, and UDP datagrams of 1,200, 4,096 and 8,192 bytes.
+   Use one segmented UDP send of 61,200 bytes in segments of 1,200 bytes. It has the `plain` mode only.
+2. Use 12 trials for each setting. Run each mode one time in each trial, in each of the six orders two times.
+   Use 1 s of warm-up and a window of 5 s. Divide the busy time of all sender CPUs by the bytes of the window.
+3. Reject a setting when the sink counted other bytes, the device sent fewer packets or reported a drop, or a release had no notice.
+   A setting with a copied send is no evidence for a zero-copy send.
+4. A mode wins when the lower bound of its cost ratio reaches 1.10 and that of its throughput ratio reaches 0.97.
+   The default threshold is the smallest measured size from which each larger measured size is a win.
+
+Check the report with twelve synthetic trials before a campaign. `probe sink` and `probe send --mode copy` also run on macOS.
+
 ## R627 — Stream buffer calibration
 
 Use one quiet four-CPU Linux ARM64 host with native io_uring and incremental buffer rings.
