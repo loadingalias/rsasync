@@ -1,9 +1,10 @@
 //! The cost of the durability levels and of the group commit of the syncs of a file (R533), from a
 //! loop that owns its driver. Run it on a quiet host, on the file system to measure:
-//! `cargo bench --locked --bench durability -- <directory>`.
+//! `cargo bench --locked --bench durability -- <directory>`. Add `--ordered` to measure only
+//! ordered syncs and the cost of sending the same call to the blocking service.
 //!
 //! 1. Depth 1: a 4 KiB write, then a sync of each level, against the bare call of the system after
-//!    a `pwrite`: the median of each, in microseconds.
+//!    a `pwrite`: the median of each, in nanoseconds.
 //! 2. `COMMITS` commits at a time on one file, each a 4 KiB write and a sync, against the same
 //!    commits in turn: commits each second.
 
@@ -65,49 +66,96 @@ mod measure {
         .expect("the service starts");
         driver.use_blocking(service.submitter());
         let open = driver
-            .open_file(&path, OpenOptions::new().write(true).create(true))
+            .open_file(&path, OpenOptions::new().write(true).create_new(true))
             .expect("the driver has room");
         let file = drive(&mut driver, open)
             .expect("the operation ends")
             .expect("the call works");
         println!("backend {:?}", driver.report().backend());
+        let bare = fs::OpenOptions::new().write(true).open(&path).expect("the file opens");
+        let ordered = std::env::args().any(|arg| arg == "--ordered");
+        let samples = if ordered { 10 * SAMPLES } else { SAMPLES };
         for (name, mode) in [("Ordered", SyncMode::Ordered), ("Data", SyncMode::Data)] {
-            let mut driven: Vec<u128> = (0..SAMPLES)
-                .map(|_| {
+            let mut driven = Vec::with_capacity(samples);
+            let mut direct = Vec::with_capacity(samples);
+            // Reverse the order of each pair to spread device drift over both paths.
+            for index in 0..samples {
+                for side in 0..2 {
+                    if side == index % 2 {
+                        bare_write(&bare);
+                        direct.push(bare_sync(&bare, mode));
+                        continue;
+                    }
                     commit(&mut driver, &file, 0);
                     let start = Instant::now();
                     let sync = driver.sync(&file, mode).expect("the driver has room");
                     drive(&mut driver, sync)
                         .expect("the operation ends")
                         .expect("the call works");
-                    start.elapsed().as_nanos()
-                })
-                .collect();
-            let mut bare: Vec<u128> = (0..SAMPLES).map(|_| bare(&path, mode)).collect();
+                    driven.push(start.elapsed().as_nanos());
+                }
+            }
             println!(
-                "sync {name}: driver {} us, bare call {} us",
-                median(&mut driven) / 1000,
-                median(&mut bare) / 1000
+                "sync {name} ({samples} pairs): driver {} ns, bare call {} ns",
+                median(&mut driven),
+                median(&mut direct)
             );
+            if ordered {
+                break;
+            }
         }
+        if ordered {
+            handoff(&service, bare, samples);
+        } else {
+            drop(bare);
+            rates(&mut driver, &file);
+        }
+        let close = driver.close_file(file).expect("the driver has room");
+        drive(&mut driver, close).expect("the close ends");
+        fs::remove_file(path).expect("the file goes");
+    }
+
+    /// Time the same sync inside one job. The caller waits on its reply without the driver.
+    fn handoff(service: &Service, mut file: fs::File, samples: usize) {
+        let submitter = service.submitter();
+        let mut calls = Vec::with_capacity(samples);
+        let mut costs = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            bare_write(&file);
+            let start = Instant::now();
+            let (call, returned) = submitter
+                .submit(move || (bare_sync(&file, SyncMode::Ordered), file))
+                .expect("the service has room")
+                .wait_blocking()
+                .expect("the job ends");
+            costs.push(start.elapsed().as_nanos() - call);
+            calls.push(call);
+            file = returned;
+        }
+        println!(
+            "service: call {} ns, handoff {} ns",
+            median(&mut calls),
+            median(&mut costs)
+        );
+    }
+
+    /// Compare one commit at a time with groups of commits.
+    fn rates(driver: &mut Driver, file: &File) {
         let start = Instant::now();
         for index in 0..SAMPLES {
-            commit(&mut driver, &file, index % COMMITS);
-            let sync = driver.sync(&file, SyncMode::Data).expect("the driver has room");
-            drive(&mut driver, sync)
+            commit(driver, file, index % COMMITS);
+            let sync = driver.sync(file, SyncMode::Data).expect("the driver has room");
+            drive(driver, sync)
                 .expect("the operation ends")
                 .expect("the call works");
         }
         let in_turn = rate(SAMPLES, start);
         let start = Instant::now();
-        grouped(&mut driver, &file);
+        grouped(driver, file);
         println!(
             "{COMMITS} commits at a time: {:.0} commits/s, in turn {in_turn:.0} commits/s",
             rate(SAMPLES, start)
         );
-        let close = driver.close_file(file).expect("the driver has room");
-        drive(&mut driver, close).expect("the close ends");
-        fs::remove_file(path).expect("the file goes");
     }
 
     /// One commit of a write, or the step of one.
@@ -176,17 +224,23 @@ mod measure {
         assert_eq!(written.expect("the write works"), BLOCK);
     }
 
-    /// The nanoseconds of the bare call of `mode` after a `pwrite` of one block of `path`.
-    #[cfg(unix)]
-    fn bare(path: &std::path::Path, mode: SyncMode) -> u128 {
-        use std::os::fd::AsRawFd as _;
-        use std::os::unix::fs::FileExt as _;
+    /// Make one whole block dirty before starting the timer.
+    fn bare_write(file: &fs::File) {
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::write_all_at(file, &[0x5a; BLOCK], 0).expect("the write ends");
+        #[cfg(windows)]
+        assert_eq!(
+            std::os::windows::fs::FileExt::seek_write(file, &[0x5a; BLOCK], 0).expect("the write ends"),
+            BLOCK
+        );
+    }
 
-        let file = fs::OpenOptions::new().write(true).open(path).expect("the file opens");
-        file.write_all_at(&[0x5a; BLOCK], 0).expect("the write ends");
+    /// The nanoseconds of the bare sync after one write.
+    fn bare_sync(file: &fs::File, mode: SyncMode) -> u128 {
         let start = Instant::now();
         #[cfg(target_os = "macos")]
         {
+            use std::os::fd::AsRawFd as _;
             #[expect(unsafe_code, reason = "the command takes no argument")]
             unsafe extern "C" {
                 fn fcntl(fd: core::ffi::c_int, command: core::ffi::c_int, ...) -> core::ffi::c_int;
@@ -198,37 +252,32 @@ mod measure {
             let result = unsafe { fcntl(file.as_raw_fd(), command) };
             assert_eq!(result, 0);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
-            let _ = (mode, file.as_raw_fd());
+            let _ = mode;
             file.sync_data().expect("the sync ends");
         }
-        start.elapsed().as_nanos()
-    }
-
-    /// The nanoseconds of the bare call of `mode` after a write of one block of `path`.
-    #[cfg(windows)]
-    fn bare(path: &std::path::Path, _mode: SyncMode) -> u128 {
-        use std::os::windows::fs::FileExt as _;
-
-        let file = fs::OpenOptions::new().write(true).open(path).expect("the file opens");
-        file.seek_write(&[0x5a; BLOCK], 0).expect("the write ends");
-        let start = Instant::now();
-        file.sync_all().expect("the flush ends");
+        #[cfg(windows)]
+        {
+            let _ = mode;
+            file.sync_all().expect("the flush ends");
+        }
         start.elapsed().as_nanos()
     }
 
     /// Polls `future` and drives `driver` until the future gives its output.
     fn drive<F: Future + Unpin>(driver: &mut Driver, mut future: F) -> F::Output {
         let mut cx = Context::from_waker(Waker::noop());
+        // At depth one, a file call that still waits has already queued its work.
+        let mut more = false;
         loop {
-            let more = driver.turn().expect("a turn works").more();
             if let Poll::Ready(output) = Pin::new(&mut future).poll(&mut cx) {
                 return output;
             }
             if !more {
                 driver.wait().expect("a wait works");
             }
+            more = driver.turn_before_wait().expect("a turn works").more();
         }
     }
 

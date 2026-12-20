@@ -27,6 +27,8 @@ Usage: python3 -I probe/compare-guard.py <evidence directory>...
 
 For R428 run python3 -I probe/compare-guard.py --r428 <one host directory>.
 Use the trees movable and tokio. Compare task time and p99 independently on each host.
+For R429 use --r429 and the order local movable tokio tokio movable local twice.
+Each comparison then has eight windows in the same order and shares the four Tokio windows.
 """
 import json
 import pathlib
@@ -35,10 +37,10 @@ import statistics
 import sys
 
 directories = sys.argv[1:]
-movable = directories[:1] == ['--r428']
-if movable:
+modes = {'--r428': ['movable'], '--r429': ['local', 'movable']}.get(directories[0]) if directories else None
+if modes:
     directories = directories[1:]
-if not directories or movable and len(directories) != 1:
+if not directories or modes and len(directories) != 1:
     sys.exit(__doc__)
 
 cells = {}
@@ -47,15 +49,15 @@ for session, directory in enumerate(directories):
     files = list(evidence.glob('c*-w*-*.perf.csv'))
     if not files or (evidence / 'skipped.txt').exists():
         sys.exit(f'{directory} has missing windows')
-    if movable or (evidence / 'plan.txt').is_file():
+    if modes or (evidence / 'plan.txt').is_file():
         plan = (evidence / 'plan.txt').read_text().splitlines()
         if (not (evidence / 'complete.txt').is_file() or len(plan) != 4
                 or len(files) != len(plan[0].split()) * len(plan[1].split())):
             sys.exit(f'{directory} is incomplete')
-    if movable:
-        order = 'movable tokio tokio movable movable tokio tokio movable'
+    if modes:
+        order = ' '.join((modes + ['tokio', 'tokio'] + modes[::-1]) * 2)
         if plan != ['1000:100000:4 10000:100000:4', order, 'stat', '10']:
-            sys.exit('R428 requires both loads, four workers and eight ordered windows per load')
+            sys.exit('expected both loads, four workers and eight ordered windows per comparison')
         expected = {f'c{n}-r100000-w{i}-{tree}.perf.csv' for n in (1000, 10000)
                     for i, tree in enumerate(order.split(), 1)}
         if {p.name for p in files} != expected:
@@ -66,7 +68,7 @@ for session, directory in enumerate(directories):
         client = (evidence / f'{name}.client.json').read_text().strip().splitlines()
         reply = json.loads(client[-1])
         achieved = reply['achieved']
-        if movable:
+        if modes:
             if (reply['connections'] != int(cell[1:].split('-')[0]) or reply['offered'] != 100000
                     or reply['scheduled'] != reply['requests'] or reply['requests'] <= 0):
                 sys.exit(f'{name} has a different load or missing replies')
@@ -81,15 +83,20 @@ for session, directory in enumerate(directories):
         for line in perf.read_text().splitlines():
             parts = line.split(',')
             if len(parts) > 2 and parts[0].replace('.', '', 1).isdigit():
-                if movable and parts[2] == 'task-clock' and (
-                        parts[2] in values or parts[1] != 'msec' or len(parts) < 5 or float(parts[4]) < 99):
-                    sys.exit(f'{name} has invalid task time')
+                if modes and parts[2] in ('task-clock', 'instructions:u', 'instructions:k') and (
+                        parts[2] in values or len(parts) < 5 or not 99 <= float(parts[4]) <= 100
+                        or parts[2] == 'task-clock' and parts[1] != 'msec'):
+                    sys.exit(f'{name} has an invalid counter for {parts[2]}')
                 values[parts[2]] = float(parts[0])
         requests = achieved * 8
         per = {name: value / requests for name, value in values.items()}
         per['p99'] = reply['latency_ns']['p99']
-        if movable and (per.get('task-clock', 0) <= 0 or per['p99'] <= 0):
+        if modes and (per.get('task-clock', 0) <= 0 or per['p99'] <= 0):
             sys.exit(f'{name} lacks task time or p99')
+        if modes and 'local' in modes:
+            if min(per.get('instructions:u', 0), per.get('instructions:k', 0)) <= 0:
+                sys.exit(f'{name} lacks user or kernel instructions')
+            per['total'] = per['instructions:u'] + per['instructions:k']
         cells.setdefault(cell, []).append((session, window, tree, per))
 
 
@@ -118,13 +125,18 @@ for cell, windows in cells.items():
     trees = {}
     for session, _, tree, per in windows:
         trees.setdefault(tree, {}).setdefault(session, []).append(per)
-    if movable:
-        for metric, floor in (('task-clock', 0.97), ('p99', 0.95)):
-            pairs = [tuple([p[metric] for p in trees[tree][0]] for tree in ('movable', 'tokio'))]
-            low, high = interval(pairs)
-            result = 'pass' if low >= floor else 'loss' if high < floor else 'inconclusive'
-            print(f'Tokio / movable {metric} {ratio(pairs):.4f}, 95% interval {low:.4f} to {high:.4f}, {result}')
-            verdict &= low >= floor
+    if modes:
+        for mode in modes:
+            if 'local' in modes:
+                ours, rival = (statistics.fmean(p['total'] for p in trees[tree][0]) for tree in (mode, 'tokio'))
+                print(f'{mode} / Tokio instructions total {ours:.1f} / {rival:.1f}, {"pass" if ours <= rival else "loss"}')
+                verdict &= ours <= rival
+            for metric, floor in (('task-clock', 0.97), ('p99', 0.95)):
+                pairs = [tuple([p[metric] for p in trees[tree][0]] for tree in (mode, 'tokio'))]
+                low, high = interval(pairs)
+                result = 'pass' if low >= floor else 'loss' if high < floor else 'inconclusive'
+                print(f'Tokio / {mode} {metric} {ratio(pairs):.4f}, 95% interval {low:.4f} to {high:.4f}, {result}')
+                verdict &= low >= floor
         continue
     references = {name: trees.pop(name) for name in ('base', 'baseA') if name in trees}
     for name, cand in trees.items():
@@ -157,7 +169,7 @@ for cell, windows in cells.items():
             pairs = [([p[metric] for p in base[s]], [p[metric] for p in cand[s]]) for s in sessions]
             low, high = interval(pairs)
             print(f'{name}: {metric} {ratio(pairs):.4f} of base, 95% interval {low:.4f} to {high:.4f}')
-if movable:
+if modes:
     sys.exit(0 if verdict else 1)
 if judged:
     print('verdict:', 'pass' if verdict else 'fail')

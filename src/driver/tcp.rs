@@ -2105,7 +2105,12 @@ pub(super) fn after(resources: &mut Resources, pending: &mut Vec<Resource>, tag:
 
 /// The output of a receive: the count of received bytes, and the buffer.
 pub(crate) fn received(result: i32, held: &mut Held) -> Option<(io::Result<usize>, Backing)> {
-    Some((count(result), held.loan.take()?.into_inner()))
+    Some(received_loan(result, held.loan.take()?))
+}
+
+/// A receive on a ready socket needs only its loan to give the same output.
+pub(crate) fn received_loan(result: i32, loan: WriteLoan<Backing>) -> (io::Result<usize>, Backing) {
+    (count(result), loan.into_inner())
 }
 
 /// The output of a vectored send: the count of sent bytes, or the failure of the write direction,
@@ -2541,10 +2546,38 @@ impl Driver {
         // An empty queue runs no send, and no region waits.
         #[cfg(local_io)]
         let idle = head.regions == 0;
-        head.regions += 1;
         head.admitted += len;
         let end = head.admitted;
-        directions.sent = Sent::Queued;
+        // A full send on an idle stream needs no entry or completion. After a short send
+        // only the suffix enters the queue. Controlled delivery holds the whole send.
+        #[cfg(all(linux_kernel, local_io))]
+        let lease = if idle
+            && self.control.is_none()
+            && self.queue.is_ring()
+            && owned.medium == Medium::Stream
+            && let Some(fd) = owned.number()
+        {
+            match super::poller::send_now(fd, lease.as_ref()) {
+                Ok(0) | Err(EAGAIN) => lease,
+                Ok(sent) => {
+                    owned.directions.head.accepted += sent as u64;
+                    if sent as u64 == len {
+                        return Ok(end);
+                    }
+                    lease.view(sent..).expect("the send fits the lease")
+                }
+                Err(errno) if super::retryable(&io::Error::from_raw_os_error(errno)) => lease,
+                Err(errno) => {
+                    owned.directions.head.error = NonZeroI32::new(errno);
+                    owned.directions.sent = Sent::Reported;
+                    return Ok(end);
+                }
+            }
+        } else {
+            lease
+        };
+        owned.directions.head.regions += 1;
+        owned.directions.sent = Sent::Queued;
         // A queue at rest sends the region at once, in the record of the stream on io_uring.
         #[cfg(local_io)]
         let lease = if idle {
@@ -4094,7 +4127,7 @@ impl Driver {
     }
 
     /// Starts each operation that waits for an operation that ended, and ends each close whose
-    /// resource has no running operation. A turn calls it three times, mostly with no resource,
+    /// resource has no running operation. A turn usually finds no resource,
     /// so the look at the list is inline.
     #[inline(always)]
     pub(super) fn attend(&mut self) {

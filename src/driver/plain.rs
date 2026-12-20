@@ -242,6 +242,7 @@ impl Descriptor {
 
     /// The number of the descriptor.
     #[cfg(unix)]
+    #[inline]
     pub(crate) fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
@@ -297,6 +298,7 @@ impl Descriptor {
     /// waits for the next event of the readiness registration. An event between the take and
     /// the call marks again, so no data waits with no mark.
     #[cfg(linux_kernel)]
+    #[inline]
     pub(crate) fn poll_readable(&self, cx: &Context<'_>) -> Poll<()> {
         self.readable.poll_take(cx)
     }
@@ -1021,6 +1023,7 @@ impl Direction {
     /// a receive that calls the socket with no wait and waits for its readiness, with no operation:
     /// an idle read direction on a ring, under native delivery (R429). The first such receive
     /// registers the readiness of the socket at this home, in `watch`.
+    #[inline]
     pub(crate) fn recv_stream(
         &mut self,
         watch: &mut Watched,
@@ -1048,6 +1051,7 @@ impl Direction {
     /// byte of an idle direction with no wait ends the send in this call: it gives the count and
     /// the lease, and the driver records no operation (R429). A part of the bytes ends the send at
     /// once too, as an operation, so that a drop of its future owes that count as a short send does.
+    #[inline]
     pub(crate) fn send(
         &mut self,
         driver: &mut Driver,
@@ -1055,13 +1059,16 @@ impl Direction {
         lease: Lease,
     ) -> Result<Option<(usize, Lease)>, Refused<Lease>> {
         #[cfg(unix)]
-        let copied = match (self.tail.is_none() && self.chain.is_none() && fd.medium == Medium::Stream)
-            .then(|| driver.send_now(fd, lease.as_ref()))
-            .flatten()
-        {
-            Some(sent) if sent == lease.as_ref().len() => return Ok(Some((sent, lease))),
-            now => now.unwrap_or(0),
-        };
+        let copied =
+            if self.tail.is_none() && self.chain.is_none() && fd.medium == Medium::Stream && driver.control.is_none() {
+                let sent = super::poller::send_now(fd.as_raw_fd(), lease.as_ref()).unwrap_or(0);
+                if sent > 0 && sent == lease.as_ref().len() {
+                    return Ok(Some((sent, lease)));
+                }
+                sent
+            } else {
+                0
+            };
         #[cfg(not(unix))]
         let copied = 0;
         self.begin(driver, fd, (Kind::Send, 1), lease, |lease| Held {
@@ -1526,11 +1533,10 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
     unsafe_code,
     reason = "the kernel wrote the bytes that the result counts into the loan"
 )]
+#[inline]
 pub(crate) fn recv_now(fd: &PlainFd, loan: &mut WriteLoan<Backing>) -> Option<i32> {
     // At most `i32::MAX` bytes, so that the count fits the result of an operation.
-    let len = u32::try_from(loan.capacity())
-        .unwrap_or(u32::MAX)
-        .min(i32::MAX.cast_unsigned());
+    let len = i32::try_from(loan.capacity()).unwrap_or(i32::MAX).cast_unsigned();
     let result =
         super::poller::call(&Sqe::recv(fd.as_raw_fd(), loan.as_mut_ptr(), len), None).unwrap_or_else(|errno| -errno);
     if let Ok(count) = usize::try_from(result) {
@@ -1555,22 +1561,6 @@ pub(super) fn pipe_fd(held: &Held) -> Option<RawFd> {
 }
 
 impl Driver {
-    /// Sends `bytes` on the stream `fd` with no wait and no entry. Gives their count when the socket
-    /// took at least one byte. Else the caller starts the send, which gives the same result.
-    /// Controlled delivery holds each send, so it gives `None` there.
-    #[cfg(unix)]
-    fn send_now(&self, fd: &PlainFd, bytes: &[u8]) -> Option<usize> {
-        if self.control.is_some() {
-            return None;
-        }
-        // At most `i32::MAX` bytes, so that the count fits the result of an operation.
-        let len = u32::try_from(bytes.len())
-            .unwrap_or(u32::MAX)
-            .min(i32::MAX.cast_unsigned());
-        let sent = super::poller::call(&Sqe::send(fd.as_raw_fd(), bytes.as_ptr(), len), None).ok()?;
-        usize::try_from(sent).ok().filter(|&sent| sent > 0)
-    }
-
     /// Starts the drain of a movable send queue on `socket` at this home: one operation with no
     /// future, of `regions`, which goes again after each send while regions wait ([`drained`]).
     /// Gives its home and its operation, which a close cancels.

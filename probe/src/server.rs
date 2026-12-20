@@ -590,23 +590,27 @@ const SEND_LIMITS: SendLimits = SendLimits {
 
 /// Sends back each byte that `stream` receives into a provided buffer, until the end of its stream.
 /// Each response goes through the send queue of the stream, which sends it while the task waits for
-/// the next request. The task waits for the queue only when it has no room.
+/// the next request. At EOF, let the last reply reach the kernel before close cancels the queue.
 async fn echo_selected(mut stream: TcpStream) {
     if stream.set_send_limits(SEND_LIMITS).is_ok() {
+        let mut end = 0;
         'echo: while let Ok(Ok(buffer)) = poll_fn(|cx| stream.poll_recv_selected(cx)).await {
             if buffer.bytes().is_empty() {
+                let _sent = stream.settled(end).await;
                 break;
             }
             let mut lease = Lease::from(buffer);
-            while let Err(refused) = stream.admit(lease) {
-                if refused.reason() != Reason::Full {
-                    break 'echo;
-                }
+            end = loop {
+                let refused = match stream.admit(lease) {
+                    Ok(end) => break end,
+                    Err(refused) if refused.reason() == Reason::Full => refused,
+                    Err(_) => break 'echo,
+                };
                 lease = refused.into_inner();
                 if stream.room(lease.initialized()).await.is_err() {
                     break 'echo;
                 }
-            }
+            };
         }
     }
     if let Ok(close) = stream.close() {
@@ -810,7 +814,7 @@ async fn serve_movable(
 /// `pool`. Before every `every`-th response of `stall`, from `offset`, it holds its worker.
 async fn echo_movable(mut stream: movable::TcpStream, mut pool: Pool, stall: Option<Stall>, offset: u32) {
     let mut responses = offset;
-    loop {
+    'echo: loop {
         // The send of the last response gave its buffer back. A slow give-back gets one allocation.
         let buffer = pool
             .acquire()
@@ -829,20 +833,23 @@ async fn echo_movable(mut stream: movable::TcpStream, mut pool: Pool, stall: Opt
                 }
             }
         }
-        // The drop of the lease at the end of this response gives its buffer back to the pool.
-        let lease = Lease::from(buffer);
-        let mut sent = 0;
-        while sent < lease.initialized() {
-            let Some(rest) = lease.view(sent..) else { break };
-            let Ok(send) = stream.send(rest) else { break };
-            let Ok((Ok(count), _)) = send.await else { break };
-            if count == 0 {
+        // Only a short send needs a view of the rest.
+        let mut lease = Lease::from(buffer);
+        loop {
+            let Ok(send) = stream.send(lease) else { break 'echo };
+            let Ok((Ok(count), returned)) = send.await else {
+                break 'echo;
+            };
+            if count == returned.initialized() {
                 break;
             }
-            sent += count;
-        }
-        if sent < lease.initialized() {
-            break;
+            if count == 0 {
+                break 'echo;
+            }
+            let Some(rest) = returned.view(count..) else {
+                break 'echo;
+            };
+            lease = rest;
         }
     }
     if let Ok(close) = stream.close() {

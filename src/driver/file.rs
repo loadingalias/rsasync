@@ -99,6 +99,20 @@ pub(crate) type Name = CString;
 #[cfg(target_os = "windows")]
 pub(crate) type Name = Vec<u16>;
 
+/// The driver and its blocking jobs keep one descriptor open until the last user drops it.
+#[cfg(target_vendor = "apple")]
+pub(super) type Handles = alloc::sync::Arc<OwnedFd>;
+
+#[cfg(target_vendor = "apple")]
+enum JobFile {
+    Local(Handles),
+    #[cfg(movable_io)]
+    Movable(super::PlainFd),
+}
+
+#[cfg(not(target_vendor = "apple"))]
+type JobFile = Duplicate;
+
 /// The handles of a file that the driver owns on Windows: the file, and for a file with writes a
 /// second handle of the same file with `FILE_FLAG_WRITE_THROUGH`, for the durable writes
 /// ([`WriteMode::DataSync`]).
@@ -869,7 +883,17 @@ pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, reso
             }
             #[cfg(not(movable_io))]
             let Owner::Driver = owner;
-            match resources.adopt(fd, Medium::File) {
+            #[cfg(linux_kernel)]
+            let accepted = resources.adopt(fd, Medium::File);
+            #[cfg(target_vendor = "apple")]
+            let accepted = {
+                let Ok(file) = Handles::try_new(fd) else {
+                    held.error = Some(io::ErrorKind::OutOfMemory);
+                    return;
+                };
+                resources.adopt_handles(file, Medium::File)
+            };
+            match accepted {
                 Ok(resource) => {
                     held.accepted = Some(resource);
                     if let Payload::Open(opening) = &mut held.payload {
@@ -1176,11 +1200,10 @@ fn free(owned: &super::Owned, table: &crate::table::Table<Tag>, op: Op, waiting:
     !exclusive && (op != Op::Alone || others == 0)
 }
 
-/// The job of a file entry on the blocking service: its entry, and the duplicate of its descriptor
-/// or handle, which stays open until the job returns.
+/// The job keeps its descriptor open even if the driver drops before the call ends.
 struct FileJob {
     sqe: Sqe,
-    _fd: Option<Duplicate>,
+    _fd: Option<JobFile>,
 }
 
 impl Job for FileJob {
@@ -1198,7 +1221,7 @@ impl Job for FileJob {
 }
 
 /// The number of the descriptor `fd` in an entry.
-#[cfg(unix)]
+#[cfg(linux_kernel)]
 fn raw(fd: &Duplicate) -> Option<i32> {
     Some(fd.as_raw_fd())
 }
@@ -1238,22 +1261,37 @@ fn handle(handles: &Handles, op: Op) -> &OwnedHandle {
 
 /// The waker of the driver: it wakes the driver, also in a wait, at the end of a job of the
 /// blocking service and at the return of a slot of the provided pool.
-struct DriverWaker(super::WakeHandle);
+struct DriverWaker {
+    wake: super::WakeHandle,
+    #[cfg(target_vendor = "apple")]
+    registrar: poller::Registrar,
+}
 
 /// The waker of the driver whose shared state is `shared`. The driver makes it with its other
 /// state, so [`Driver::use_blocking`] and a wait for a slot of its pool allocate nothing.
-pub(super) fn driver_waker(shared: &Arc<super::Shared>) -> Result<core::task::Waker, AllocError> {
-    let waker = alloc::sync::Arc::try_new(DriverWaker(super::WakeHandle(Arc::clone(shared))))?;
+pub(super) fn driver_waker(
+    shared: &Arc<super::Shared>,
+    #[cfg(target_vendor = "apple")] registrar: poller::Registrar,
+) -> Result<core::task::Waker, AllocError> {
+    let waker = alloc::sync::Arc::try_new(DriverWaker {
+        wake: super::WakeHandle(Arc::clone(shared)),
+        #[cfg(target_vendor = "apple")]
+        registrar,
+    })?;
     Ok(core::task::Waker::from(waker))
 }
 
 impl alloc::task::Wake for DriverWaker {
     fn wake(self: alloc::sync::Arc<Self>) {
-        self.0.wake();
+        self.wake_by_ref();
     }
 
     fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
-        self.0.wake();
+        #[cfg(target_vendor = "apple")]
+        if self.registrar.notify().is_ok() {
+            return;
+        }
+        self.wake.wake();
     }
 }
 
@@ -2104,9 +2142,13 @@ impl Driver {
                 .filter(|owned| owned.medium == Medium::File)
                 .and_then(|owned| {
                     place = owned.place(*resource);
-                    #[cfg(unix)]
+                    #[cfg(linux_kernel)]
                     {
                         owned.number()
+                    }
+                    #[cfg(target_vendor = "apple")]
+                    {
+                        Some(owned.file.as_ref()?.as_raw_fd())
                     }
                     #[cfg(target_os = "windows")]
                     {
@@ -2187,7 +2229,11 @@ impl Driver {
             .resources
             .get(resource)
             .filter(|owned| owned.medium == Medium::File)?;
-        owned.fd.as_ref().map(OwnedFd::try_clone)
+        #[cfg(target_vendor = "apple")]
+        let fd = owned.file.as_deref();
+        #[cfg(linux_kernel)]
+        let fd = owned.fd.as_ref();
+        fd.map(OwnedFd::try_clone)
     }
 
     /// A duplicate of the handle of the file `resource`, for a job, or `None` when the driver does
@@ -2204,7 +2250,7 @@ impl Driver {
     /// Starts the file operation `op` of [`Driver::begin_file`] as a job of the blocking service,
     /// which makes the call of its entry with one positional call (`run_file`), because epoll and
     /// kqueue cannot wait on a file, and IOCP has no overlapped form of the call. The job owns a
-    /// duplicate of the descriptor, so it never names a descriptor number that the driver closed
+    /// reference to the file, so it never names a descriptor number that the driver closed
     /// and the system gave to another file. The job posts the completion of the entry to the
     /// poller or the port when it returns.
     fn begin_file_job<P>(
@@ -2216,7 +2262,7 @@ impl Driver {
         entry: impl FnOnce(i32, &mut Held) -> Sqe,
         cancel_on_drop: bool,
     ) -> Result<Completion, Refused<P>> {
-        let Some(submitter) = self.blocking.clone() else {
+        let Some(submitter) = &self.blocking else {
             return Err(Refused {
                 reason: Reason::Blocking,
                 value,
@@ -2241,12 +2287,35 @@ impl Driver {
             .open(tag, 0, value, |value| file.hold(held(value)))
             .map_err(|(reason, value)| Refused { reason, value })?;
         self.count_start(&file);
+        #[cfg(target_vendor = "apple")]
+        let (fd, raw) = {
+            let fd = match file {
+                Target::Path => None,
+                Target::Resource(resource, _) => self
+                    .resources
+                    .get(resource)
+                    .and_then(|owned| owned.file.clone())
+                    .map(JobFile::Local),
+                #[cfg(movable_io)]
+                Target::Plain(fd, _) => Some(JobFile::Movable(fd)),
+            };
+            let raw = match &fd {
+                Some(JobFile::Local(file)) => Some(file.as_raw_fd()),
+                #[cfg(movable_io)]
+                Some(JobFile::Movable(file)) => Some(file.as_raw_fd()),
+                None if resource.is_none() => Some(CWD),
+                None => None,
+            };
+            (fd, raw)
+        };
+        #[cfg(not(target_vendor = "apple"))]
         let duplicate = match &file {
             Target::Path => Ok(None),
             Target::Resource(resource, _) => self.duplicate(*resource).transpose(),
             #[cfg(movable_io)]
             Target::Plain(fd, _) => fd.duplicate().map(Some),
         };
+        #[cfg(not(target_vendor = "apple"))]
         let (fd, raw) = match duplicate {
             Ok(fd) => {
                 let raw = fd.as_ref().map_or(Some(CWD), raw);

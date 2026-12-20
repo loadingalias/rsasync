@@ -3,6 +3,7 @@
 //! no resource has a one-shot registration (`EV_ONESHOT`) of the filter of its direction. The read
 //! end of the wake pipe has a level-triggered registration of `EVFILT_READ`: another thread, or a
 //! signal handler, writes the pipe, and `write` is async-signal-safe, which `kevent` is not.
+//! A job of the blocking service wakes the driver through a separate `EVFILT_USER` event.
 //!
 //! A poll of the exit of a process ([`EXITED`]) is a one-shot registration of `EVFILT_PROC` with
 //! `NOTE_EXIT`, whose identifier is the process ID. A process that ended, also one that is a zombie
@@ -15,7 +16,7 @@
 //! `POLLOUT` for `EVFILT_WRITE`, [`EXITED`] for `EVFILT_PROC`, and [`ELAPSED`] for `EVFILT_TIMER`. The declarations agree with `sys/event.h` and
 //! `sys/_types/_timespec.h` of the macOS 27.2 SDK (`MacOSX27.2.sdk`) on aarch64.
 
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use core::ffi::{c_int, c_long, c_void};
 use core::mem::{offset_of, size_of};
 use core::ptr;
@@ -30,7 +31,7 @@ use crate::time::Suspend;
 
 /// The kqueue of a poller. A clone refers to the same kqueue.
 #[derive(Debug, Clone)]
-pub(super) struct Selector(Rc<OwnedFd>);
+pub(super) struct Selector(Arc<OwnedFd>);
 
 impl Selector {
     /// A new kqueue that closes at an exec, with the read end `wake` of the wake pipe registered,
@@ -52,9 +53,22 @@ impl Selector {
         if unsafe { fcntl(fd.as_raw_fd(), F_SETFD, FD_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let selector = Self(Rc::try_new(fd).map_err(out_of_memory)?);
-        change(&selector.0, registration(wake.as_raw_fd(), EVFILT_READ, EV_ADD, WAKE))?;
+        let selector = Self(Arc::try_new(fd).map_err(out_of_memory)?);
+        let pipe = registration(wake.as_raw_fd(), EVFILT_READ, EV_ADD, WAKE);
+        let notify = registration(0, EVFILT_USER, EV_ADD | EV_CLEAR, super::NOTIFY);
+        changes_all(&selector.0, &[pipe, notify])?;
         Ok(selector)
+    }
+
+    /// Wake a waiter without a byte in the pipe. The kernel clears the event on delivery.
+    pub(super) fn notify(&self) -> io::Result<()> {
+        let trigger = Kevent {
+            fflags: NOTE_TRIGGER,
+            ..registration(0, EVFILT_USER, 0, super::NOTIFY)
+        };
+        // An empty event list takes no event. A failed change sets errno.
+        let now = Timespec { tv_sec: 0, tv_nsec: 0 };
+        self.wait_with(&mut [], Some(&trigger), Some(&now)).map(drop)
     }
 
     /// The kqueue: it is readable when an event waits.
@@ -386,6 +400,8 @@ const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
 const EVFILT_PROC: i16 = -5;
 const EVFILT_TIMER: i16 = -7;
+const EVFILT_USER: i16 = -10;
+const NOTE_TRIGGER: u32 = 0x0100_0000;
 const EV_ADD: u16 = 0x0001;
 const EV_DELETE: u16 = 0x0002;
 const EV_ONESHOT: u16 = 0x0010;

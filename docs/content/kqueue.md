@@ -117,8 +117,8 @@ let service = service.teardown();
 
 ## Files
 
-The file operations of [Files on the driver](files.md) run on kqueue with the same API. Each one is
-one job of the blocking service, which makes the macOS call with a duplicate of the descriptor:
+Use the same [file operations](files.md) on kqueue. Each call runs as one job of the blocking service.
+The job holds a reference to the descriptor until the call ends. This saves a duplicate and a close per job.
 
 | Operation | macOS call |
 | --- | --- |
@@ -194,11 +194,13 @@ an accepted connection stays with its listener for the next accept.
 ## Drive it
 
 `turn`, `wait`, and `teardown` work as on io_uring ([driver-only use](driver-only.md)). Each turn
-takes the events of the kqueue with no wait. A wake from another thread, each request of a future
-on another thread, and the handler of a [signal stream](signals.md) write the wake pipe of the
-driver. kqueue watches its read end, level-triggered, so the write ends a wait, and each turn
-takes the bytes. A pipe, because a signal handler can call `write` and not `kevent`. Each driver
-thus holds two more descriptors. Both ends stay open while a `WakeHandle` or a signal stream of
+takes the events of the kqueue with no wait.
+A completed service job or a returned buffer triggers a user event (`EVFILT_USER`).
+The kernel clears this event when it delivers it. If the trigger fails, the driver uses its wake pipe.
+
+A `WakeHandle`, a request from a future on another thread, and a [signal handler](signals.md) write the wake pipe.
+The read end stays ready until the driver reads the bytes. A signal handler can call `write` safely.
+The pipe uses two descriptors. Both ends stay open while a `WakeHandle` or a signal stream of
 the driver lives, so a write after the drop of the driver raises no `SIGPIPE`. The wake descriptor (`AsFd` of the driver) is the
 kqueue: it is readable when an event waits or another thread wakes the driver, so a host reactor
 watches it, for example with `poll`.

@@ -56,23 +56,35 @@ turn then runs the tasks, or the monitor moves them within its bound.
 
 ## CPU time of a movable request
 
-The movable echo used less server CPU time per request than Tokio 1.54.1 on both Linux hosts.
-Each server used four workers for 100,000 loopback TCP requests per second.
-Each connection had one task. Tokio used one multithreaded runtime.
+Both the local and movable TCP echoes used less CPU time per request than Tokio 1.54.1 on these two Linux hosts.
+Each used four workers and one task per connection. Tokio used one multithreaded runtime.
+The client sent 100,000 requests per second over loopback. Each server returned every reply.
 
-The table gives the mean of four windows per server. Each pair shows rsasync first and Tokio second.
-CPU time includes the kernel. The client measured the 99th percentile (p99) of response time.
+The table gives the mean of four ten-second windows per server, after connection setup and warmup.
+The instruction counts and server CPU time cover the middle eight seconds of each window.
+The client measured the 99th percentile (p99) of response time over the full window.
 
-| Host | Connections | CPU per request (µs) | p99 (µs) |
-| --- | ---: | ---: | ---: |
-| Graviton4 VM (c8g.4xlarge) | 1,000 | 7.21 / 9.05 | 32.38 / 32.90 |
-| Graviton4 VM (c8g.4xlarge) | 10,000 | 9.37 / 11.22 | 56.90 / 61.76 |
-| Xeon bare metal (c7i.metal-48xl) | 1,000 | 8.19 / 9.02 | 28.22 / 33.79 |
-| Xeon bare metal (c7i.metal-48xl) | 10,000 | 10.06 / 10.93 | 46.02 / 47.04 |
+| Host | Connections | Echo | User instructions | Kernel instructions | Total | CPU (µs) | p99 (µs) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Graviton4 VM | 1,000 | Local | 1,995 | 41,483 | 43,479 | 6.45 | 32.70 |
+| Graviton4 VM | 1,000 | Movable | 2,845 | 41,530 | 44,375 | 7.28 | 34.69 |
+| Graviton4 VM | 1,000 | Tokio | 3,220 | 42,971 | 46,191 | 8.95 | 34.37 |
+| Graviton4 VM | 10,000 | Local | 1,996 | 51,732 | 53,728 | 8.33 | 49.60 |
+| Graviton4 VM | 10,000 | Movable | 2,783 | 51,393 | 54,175 | 9.35 | 58.17 |
+| Graviton4 VM | 10,000 | Tokio | 3,461 | 53,427 | 56,889 | 11.05 | 61.50 |
+| Xeon bare metal | 1,000 | Local | 2,108 | 24,655 | 26,762 | 7.22 | 25.86 |
+| Xeon bare metal | 1,000 | Movable | 2,760 | 24,783 | 27,543 | 8.10 | 27.93 |
+| Xeon bare metal | 1,000 | Tokio | 2,701 | 25,026 | 27,727 | 9.17 | 34.05 |
+| Xeon bare metal | 10,000 | Local | 2,100 | 31,465 | 33,566 | 8.86 | 38.46 |
+| Xeon bare metal | 10,000 | Movable | 2,735 | 31,810 | 34,546 | 10.15 | 46.27 |
+| Xeon bare metal | 10,000 | Tokio | 2,789 | 32,599 | 35,389 | 10.61 | 45.70 |
 
-Both hosts ran Linux 7.0.0-1021-aws. The client completed every scheduled request.
-Each ten-second window excluded connection setup and warmup. Server counters covered the middle eight seconds.
-These measurements apply to the io_uring echo without worker stalls.
+The Graviton4 VM (c8g.4xlarge) counted instructions on all four server CPUs.
+The Xeon host (c7i.metal-48xl) counted instructions in the server process.
+Each host measured CPU time in the server process, including kernel time.
+Compare rows on the same host. Rounding can change a total by one instruction.
+
+Both hosts ran Linux 7.0.0-1021-aws. These results apply to the io_uring echo without worker stalls.
 
 ## Where a spawned task starts
 

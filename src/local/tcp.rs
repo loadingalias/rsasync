@@ -364,7 +364,7 @@ impl TcpStream {
                 // One call of the driver polls the record of the stream, or starts the operation.
                 crate::coop::poll(cx, |cx| {
                     let polled = with_driver_task(cx.waker(), (), |driver, polled, ()| {
-                        if !driver.by_record(reader)? {
+                        if matches!(kept, Kept::None) && !driver.by_record(reader)? {
                             let receive = driver.home_call(|driver| driver.recv_selected(reader))?;
                             *kept = Kept::Operation(receive.detached());
                             return Ok(Poll::Pending);

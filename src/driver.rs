@@ -195,6 +195,8 @@ pub(crate) use plain::{Single, opened_file as plain_opened_file};
 pub(crate) use plain::{connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made};
 #[cfg(movable_io)]
 pub(crate) use process::{MovableChild, MovableExit, spawned_movable};
+#[cfg(all(movable_io, linux_kernel))]
+pub(crate) use tcp::received_loan;
 #[cfg(movable_io)]
 pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
 #[cfg(movable_io)]
@@ -1214,9 +1216,8 @@ struct Owned {
     /// (skip-on-success).
     #[cfg(target_os = "windows")]
     skips: bool,
-    /// The handles of the file, the directory, or the named pipe of the slot, on Windows, where
-    /// `fd` holds only sockets.
-    #[cfg(target_os = "windows")]
+    /// The file or directory of this slot. On Windows this can also hold a named pipe.
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     file: Option<file::Handles>,
     /// What a pipe listener keeps to make its next instance, on Windows.
     #[cfg(target_os = "windows")]
@@ -1261,13 +1262,13 @@ impl Owned {
     }
 
     /// Whether the slot holds a resource.
-    #[cfg(unix)]
+    #[cfg(linux_kernel)]
     const fn used(&self) -> bool {
         self.fd.is_some()
     }
 
-    /// Whether the slot holds a resource: a socket, or a file, a directory, or a named pipe.
-    #[cfg(target_os = "windows")]
+    /// A file and a socket use different fields on macOS and Windows.
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     const fn used(&self) -> bool {
         self.fd.is_some() || self.file.is_some()
     }
@@ -1524,15 +1525,14 @@ impl Resources {
         })
     }
 
-    /// Takes the handles of a file, a directory, or a named pipe of `medium` into the first free
-    /// slot, and with `associate` associates them with the port. Refuses with them when each slot
-    /// that no spawn keeps is in use or the port does not take them.
-    #[cfg(target_os = "windows")]
+    /// Takes a file or directory into the first free slot. On Windows the port can also
+    /// associate a named pipe.
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     fn adopt_handles(
         &mut self,
         file: file::Handles,
         medium: Medium,
-        associate: bool,
+        #[cfg(target_os = "windows")] associate: bool,
     ) -> Result<Resource, (Reason, file::Handles)> {
         if self.reserved > 0 && self.free() <= self.reserved {
             return Err((Reason::Resources, file));
@@ -1541,23 +1541,26 @@ impl Resources {
         let Some(slot) = self.slots.get_mut(index as usize) else {
             return Err((Reason::Resources, file));
         };
-        if associate && medium == Medium::Pipe && mem::take(&mut self.fail_registration) {
-            return Err((Reason::Register, file));
-        }
-        // The ring refuses a file on a port, so a driver with a ring keeps its files off the port.
-        let associated = !associate
-            || medium == Medium::File && self.registrar.ring
-            || self.registrar.add_file(&file.file).is_ok()
-                && file
-                    .through
-                    .as_ref()
-                    .is_none_or(|through| self.registrar.add_file(through).is_ok());
-        if !associated {
-            return Err((Reason::Register, file));
+        #[cfg(target_os = "windows")]
+        {
+            if associate && medium == Medium::Pipe && mem::take(&mut self.fail_registration) {
+                return Err((Reason::Register, file));
+            }
+            // The ring refuses a file on a port, so a driver with a ring keeps its files off the port.
+            let associated = !associate
+                || medium == Medium::File && self.registrar.ring
+                || self.registrar.add_file(&file.file).is_ok()
+                    && file
+                        .through
+                        .as_ref()
+                        .is_none_or(|through| self.registrar.add_file(through).is_ok());
+            if !associated {
+                return Err((Reason::Register, file));
+            }
+            slot.skips = false;
         }
         slot.file = Some(file);
         slot.medium = medium;
-        slot.skips = false;
         self.first_free = slot.next_free;
         self.free -= 1;
         Ok(Resource {
@@ -1597,8 +1600,6 @@ impl Resources {
         Some((resource, half))
     }
 
-    /// The slot of `resource`, as [`Resources::get`] gives it, and the shelf of the buffers that
-    /// its directions keep.
     /// Asks the CPU to load the first three cache lines of the slot of `resource`, which hold the
     /// record of a stream and the counts of its send queue ([`Owned`]).
     fn prefetch(&self, resource: Resource) {
@@ -1607,6 +1608,7 @@ impl Resources {
         }
     }
 
+    /// The resource and the shelf of the buffers that its directions keep.
     fn with_shelf(&mut self, resource: Resource) -> Option<(&mut Owned, &mut tcp::Shelf)> {
         let driver = self.driver;
         let owned = self
@@ -1653,9 +1655,10 @@ impl Resources {
         }
         // A file or a pipe closes here. It stays associated with its port until then, as a socket
         // does.
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+        drop(slot.file.take());
         #[cfg(target_os = "windows")]
         {
-            drop(slot.file.take());
             slot.listening = None;
             slot.client = None;
         }
@@ -2317,7 +2320,7 @@ impl Driver {
             dropped_sent: AtomicU64::new(0),
         })
         .map_err(refused)?;
-        let waker = file::driver_waker(&shared).map_err(refused)?;
+        let waker = file::driver_waker(&shared, poller.registrar()).map_err(refused)?;
         let queue = Queue::Poller(poller);
         #[cfg(local_io)]
         let wakes = home::Wakes::new(&queue, &shared).map_err(Error::System)?;
@@ -2751,14 +2754,6 @@ impl Driver {
         if !self.starved.is_empty() {
             more |= self.restart_starved();
         }
-        // Start the operations that waited for an operation that ended, and end the closes.
-        self.attend();
-        #[cfg(movable_io)]
-        self.follow();
-        #[cfg(all(movable_io, linux_kernel))]
-        self.arm_again();
-        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
-        self.start_waiting();
         // Clear the wake descriptor, then look again: work that came after the harvest has woken
         // the descriptor already, so this turn reports it, or a later wake comes.
         #[cfg(linux_kernel)]
@@ -2781,17 +2776,21 @@ impl Driver {
         // sees it, and a later one wakes the descriptor again. This is an R220 correction: a look
         // before the clear lost the wake of a signal between the two.
         signal::wake(&mut self.signals);
-        // The jobs of the driver are polled after the clear too, for the same reason: a job that
-        // ended before it is taken now. The end of a job can end the wait of a close. So are the
-        // operations that wait for an earlier one at another home: its end wakes this driver, and
-        // a wake between the `follow` above and the clear would be lost.
+        // A job can release a close. An operation at another home can release the next one
+        // here. Check both after the clear so that it cannot consume their only wake.
         #[cfg(unix)]
-        {
-            self.poll_jobs();
-            self.attend();
-            #[cfg(movable_io)]
+        self.poll_jobs();
+        self.attend();
+        #[cfg(movable_io)]
+        if !self.following.is_empty() {
             self.follow();
         }
+        #[cfg(all(movable_io, linux_kernel))]
+        if self.watches.needs_arm() {
+            self.arm_again();
+        }
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+        self.start_waiting();
         // At `Enter::AtWait`, the pushed entries and the deferred work of the kernel wait for the
         // entry of the wait, which comes next.
         more |= self.queue.ready()
@@ -3731,9 +3730,12 @@ impl Driver {
             // waits wakes. The operation that waits takes it after the harvest, and a full shelf
             // ends the multishot receive there.
             let record = resources.of_record(cqe.user_data);
-            // The lines of the record load together: the record reads the later lines after the
-            // first.
-            if let Some((resource, _)) = record {
+            // The ring already loaded the first records together.
+            #[cfg(linux_kernel)]
+            let ahead = completed <= RECORDS_AHEAD;
+            #[cfg(not(linux_kernel))]
+            let ahead = false;
+            if !ahead && let Some((resource, _)) = record {
                 resources.prefetch(resource);
             }
             if let Some((resource, Half::Read)) = record {

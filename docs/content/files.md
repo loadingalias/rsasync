@@ -221,8 +221,8 @@ for it:
 - The admission of the job comes before the operation exists: its job slot, its charge, and its
   memory. An operation that waits for an operation that runs alone on its file keeps that
   admission, so an accepted operation never refuses later.
-- The job owns a duplicate of the descriptor. The operation ends when the job returns, as an
-  operation of the ring ends at its completion, so a close and a teardown wait for it.
+- On Linux, the job owns a duplicate of the descriptor. On macOS, it holds a reference to the open file.
+  A close and a teardown wait for the job to finish.
 
 On epoll and kqueue, each file operation is such a job, `set_file_len` too. On IOCP, each file
 operation with no overlapped form is such a job, `set_file_len` too (see [Files](iocp.md#files)).
@@ -318,6 +318,34 @@ in turn gave 146. A sync that waits holds its operation slot, as a sync that run
 To learn the namespace result of a directory before your first commit, open the directory and sync
 it once when your program starts. A sync that gives `Unsupported` tells that the file system of the
 directory has no qualified sync of a directory, so choose a commit that does not need one.
+
+### Cost of an ordered sync on macOS
+
+After a 4 KiB write on APFS, a separate `SyncMode::Ordered` took 410.7 µs at the median.
+The bare `F_BARRIERFSYNC` took 411.9 µs in the same run on an Apple M1 Pro.
+The comparison alternated the order of 4,000 pairs at depth one. It timed only the sync.
+A separate service measurement gave a median handoff of 6.0 µs.
+Device times varied between runs. Measure on your volume before you choose a commit strategy.
+
+### Cost of a direct write
+
+For a single durable write on Linux, use `WriteMode::DataSync`.
+On io_uring, poll the write first. If it returns `Pending` and no other work waits, call `Driver::wait`.
+This submits the write and waits in one ring call. Take a turn and poll the write again.
+
+The table compares 4 KiB random writes at depth one on a 4 GiB ext4 file on local NVMe.
+Both programs used direct I/O and data sync on io_uring. Neither registered the file or the buffer.
+Each row gives rsasync first and fio 3.41 second.
+
+| Host | CPU per write (µs) | Median latency (µs) |
+| --- | ---: | ---: |
+| x64 (i7ie.2xlarge) | 3.58 / 3.19 | 16.90 / 16.56 |
+| ARM64 (c8gd.4xlarge) | 2.92 / 2.93 | 17.33 / 16.77 |
+
+Both programs ran on one CPU with a 1 µs wake limit on Linux 7.0.0-1021-aws.
+Each result covers five rounds of 40,000 writes. The latency column gives the mean of the five medians.
+The driver used [`FileWait::Host`](driver-only.md#wake-latency-of-a-wait).
+Without the host limit, x64 took 20.10 µs against 18.82 µs. A lower wake limit can increase idle power use.
 
 ## File systems
 

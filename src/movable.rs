@@ -258,6 +258,7 @@ impl TcpStream {
     ///
     /// A refusal, with the buffer, when the driver has no room for the operation, or when no
     /// driver runs on this thread.
+    #[inline]
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
         let Self {
             socket, read, watch, ..
@@ -313,6 +314,7 @@ impl TcpStream {
     /// # Errors
     ///
     /// As for [`TcpStream::recv`], with the lease.
+    #[inline]
     pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
         let Self {
             socket, write, queue, ..
@@ -1371,7 +1373,9 @@ fn accepted(queue: Option<&QueueHandle>) -> io::Result<Accepted> {
 /// The place of the operation of a future: the direction that the future borrows, its own place
 /// when the operation has no resource yet, or for an operation of a file, which no direction
 /// orders, the operation itself.
-enum Place<'a> {
+enum Place<'a, T> {
+    /// The whole send ended in its call. Only its result remains.
+    Sent(Option<T>),
     Borrowed(&'a mut Direction),
     Owned(Direction),
     Single(Single),
@@ -1382,6 +1386,7 @@ enum Place<'a> {
         direction: &'a mut Direction,
         socket: &'a PlainFd,
         loan: Option<WriteLoan<Backing>>,
+        received: fn(i32, WriteLoan<Backing>) -> T,
     },
 }
 
@@ -1397,35 +1402,30 @@ enum Place<'a> {
 ///
 /// A poll after the future gave `Ready` panics, as for the futures of the standard library.
 pub struct Operation<'a, T> {
-    place: Place<'a>,
+    place: Place<'a, T>,
     output: fn(i32, &mut Held) -> Option<T>,
     done: bool,
     /// [`Operation::cancel`] asked the home to cancel the operation.
     cancelled: AtomicBool,
-    /// The output of an operation that ended in its call, with no operation of the driver.
-    ready: Option<T>,
 }
 
 impl<'a, T> Operation<'a, T> {
-    const fn borrowed(direction: &'a mut Direction, output: fn(i32, &mut Held) -> Option<T>) -> Self {
+    const fn new(place: Place<'a, T>, output: fn(i32, &mut Held) -> Option<T>) -> Self {
         Self {
-            place: Place::Borrowed(direction),
+            place,
             output,
             done: false,
             cancelled: AtomicBool::new(false),
-            ready: None,
         }
+    }
+
+    const fn borrowed(direction: &'a mut Direction, output: fn(i32, &mut Held) -> Option<T>) -> Self {
+        Self::new(Place::Borrowed(direction), output)
     }
 
     /// The operation of a file or of a path, which the future owns.
     const fn single(single: Single, output: fn(i32, &mut Held) -> Option<T>) -> Self {
-        Self {
-            place: Place::Single(single),
-            output,
-            done: false,
-            cancelled: AtomicBool::new(false),
-            ready: None,
-        }
+        Self::new(Place::Single(single), output)
     }
 
     /// The identity of the operation that the future waits for, or `None` after the future gave
@@ -1440,6 +1440,7 @@ impl<'a, T> Operation<'a, T> {
             Place::Borrowed(direction) => direction.id(),
             Place::Owned(direction) => direction.id(),
             Place::Single(single) => Some(single.id()),
+            Place::Sent(_) => None,
             #[cfg(linux_kernel)]
             Place::Ready { .. } => None,
         }
@@ -1463,6 +1464,7 @@ impl<'a, T> Operation<'a, T> {
                 Place::Borrowed(direction) => direction.cancel(),
                 Place::Owned(direction) => direction.cancel(),
                 Place::Single(single) => single.cancel(),
+                Place::Sent(_) => {}
                 #[cfg(linux_kernel)]
                 Place::Ready { socket, .. } => socket.wake_reader(),
             }
@@ -1472,42 +1474,36 @@ impl<'a, T> Operation<'a, T> {
 
 impl<T> Operation<'static, T> {
     const fn owned(place: Direction, output: fn(i32, &mut Held) -> Option<T>) -> Self {
-        Self {
-            place: Place::Owned(place),
-            output,
-            done: false,
-            cancelled: AtomicBool::new(false),
-            ready: None,
-        }
+        Self::new(Place::Owned(place), output)
     }
 }
 
 impl<'a> Operation<'a, (io::Result<usize>, Lease)> {
     /// The send of `write`, or its output when the send ended in its call with `now`.
+    #[inline]
     fn sent(write: &'a mut Direction, now: Option<(usize, Lease)>) -> Self {
-        let mut operation = Self::borrowed(write, driver::sent);
-        operation.ready = now.map(|(sent, lease)| (Ok(sent), lease));
-        operation
+        let place = match now {
+            Some((sent, lease)) => Place::Sent(Some((Ok(sent), lease))),
+            None => Place::Borrowed(write),
+        };
+        Self::new(place, driver::sent)
     }
 }
 
 impl<'a> Operation<'a, (io::Result<usize>, Backing)> {
     /// The receive of `read` on `socket`: its operation, or a receive that waits for readiness
     /// with the buffer that `waiting` gives back (R429).
+    #[inline]
     fn received(read: &'a mut Direction, socket: &'a PlainFd, waiting: Option<Backing>) -> Self {
         #[cfg(linux_kernel)]
         if let Some(buffer) = waiting {
-            return Self {
-                place: Place::Ready {
-                    direction: read,
-                    socket,
-                    loan: Some(WriteLoan::new(buffer)),
-                },
-                output: driver::received,
-                done: false,
-                cancelled: AtomicBool::new(false),
-                ready: None,
+            let place = Place::Ready {
+                direction: read,
+                socket,
+                loan: Some(WriteLoan::new(buffer)),
+                received: driver::received_loan,
             };
+            return Self::new(place, driver::received);
         }
         #[cfg(not(linux_kernel))]
         {
@@ -1522,12 +1518,13 @@ impl<'a> Operation<'a, (io::Result<usize>, Backing)> {
 /// the socket on this thread, until the call gives data, the end of the stream, or an error. A
 /// cancel ends it with `ECANCELED`, and the kernel never held its buffer.
 #[cfg(linux_kernel)]
+#[inline]
 fn poll_ready<T>(
     socket: &PlainFd,
     loan: &mut Option<WriteLoan<Backing>>,
     cancelled: &AtomicBool,
     cx: &Context<'_>,
-    output: fn(i32, &mut Held) -> Option<T>,
+    received: fn(i32, WriteLoan<Backing>) -> T,
 ) -> Poll<Result<Option<T>, crate::completion::Gone>> {
     let result = loop {
         // Ordering: `Relaxed`: the cancel wakes the receive after its store.
@@ -1542,11 +1539,7 @@ fn poll_ready<T>(
             break result;
         }
     };
-    let mut held = Held {
-        loan: loan.take(),
-        ..Held::default()
-    };
-    Poll::Ready(Ok(output(result, &mut held)))
+    Poll::Ready(Ok(loan.take().map(|loan| received(result, loan))))
 }
 
 // The future never pins its output: a poll moves it out.
@@ -1563,18 +1556,17 @@ impl<T> Future for Operation<'_, T> {
         if self.done {
             panic!("an `Operation` was polled after it gave `Ready`");
         }
-        if let Some(ready) = self.ready.take() {
-            self.done = true;
-            return Poll::Ready(Ok(ready));
-        }
         let this = &mut *self;
         let output = this.output;
         let taken = ready!(match &mut this.place {
+            Place::Sent(result) => Poll::Ready(Ok(result.take())),
             Place::Borrowed(direction) => direction.poll(cx, output),
             Place::Owned(direction) => direction.poll(cx, output),
             Place::Single(single) => single.poll(cx, output),
             #[cfg(linux_kernel)]
-            Place::Ready { socket, loan, .. } => poll_ready(socket, loan, &this.cancelled, cx, output),
+            Place::Ready {
+                socket, loan, received, ..
+            } => poll_ready(socket, loan, &this.cancelled, cx, *received),
         });
         self.done = true;
         Poll::Ready(taken.ok().flatten().ok_or(Ended))
@@ -1591,7 +1583,7 @@ impl<T> Drop for Operation<'_, T> {
             match &mut self.place {
                 Place::Borrowed(direction) => direction.forgo(cancelled),
                 Place::Owned(direction) => direction.forgo(cancelled),
-                Place::Single(_) => {}
+                Place::Single(_) | Place::Sent(_) => {}
                 #[cfg(linux_kernel)]
                 Place::Ready { .. } => {}
             }
@@ -1606,6 +1598,7 @@ impl<T> fmt::Debug for Operation<'_, T> {
             Place::Borrowed(direction) => debug.field("direction", direction),
             Place::Owned(direction) => debug.field("direction", direction),
             Place::Single(single) => debug.field("operation", single),
+            Place::Sent(_) => debug.field("sent", &true),
             #[cfg(linux_kernel)]
             Place::Ready { direction, .. } => debug.field("direction", direction),
         };

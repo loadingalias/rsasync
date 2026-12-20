@@ -207,8 +207,13 @@ complete TLS records.
 
 A local stream has the same calls with no driver argument: `TcpStream::set_send_limits(limits)`
 charges the budget of its owner, and `TcpStream::admit(lease)`, `accepted`, `room`, and `settled`
-follow the steps below. On io_uring, the queue of a local stream sends one waiting region with no
-operation slot.
+follow the steps below. On io_uring, an empty local queue first tries a nonblocking send.
+A full send uses no queue entry. After a short send, only the remaining bytes enter the queue.
+The queue sends one waiting region without an operation slot.
+
+Before you close a stream, call `stream.settled(end).await` if the last reply must reach the kernel.
+Use the final offset from `admit`. A peer can finish sending requests while it still waits for replies.
+A close cancels any send that still runs.
 
 1. Call `Driver::set_send_limits(&mut stream, limits, &budget)` one time. `SendLimits` holds the
    most regions and the most bytes that the queue holds: the regions that did not go in full, and

@@ -297,6 +297,7 @@ impl Mark {
     }
 
     /// Takes a mark for one attempt. Else the waker of `cx` waits for the next publication.
+    #[inline]
     pub(crate) fn poll_take(&self, cx: &Context<'_>) -> Poll<()> {
         self.waiter.poll_wait(cx, || {
             // Ordering: `Relaxed` for the words of the consumer, as in `keep`. `Acquire` reads the

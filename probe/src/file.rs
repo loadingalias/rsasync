@@ -563,18 +563,45 @@ fn write(
     latency: &mut Histogram,
     counts: &mut Counts,
 ) -> Result<(), String> {
+    // Reuse the aligned page. Only the lease of the current write can share it.
+    struct Page(Arc<rsasync::buffer::Backing>);
+
+    impl AsRef<[u8]> for Page {
+        fn as_ref(&self) -> &[u8] {
+            self.0.bytes()
+        }
+    }
+
     let mut loan = WriteLoan::new(pool.acquire().map_err(|error| format!("acquire: {error}"))?);
-    loan.fill_from(&vec![0x5a; plan.block]);
-    let mut lease = Lease::from(loan.into_inner());
+    let mut bytes = vec![0; plan.block];
+    let mut key = [0; 32];
+    key[..8].copy_from_slice(&plan.seed.to_le_bytes());
+    rsasync::runtime::ChaCha20Rng::from_seed(key).fill_bytes(&mut bytes);
+    loan.fill_from(&bytes);
+    let mut page = Arc::new(loan.into_inner());
+    let epoch = Instant::now();
     for _ in 0..plan.count {
         let offset = offsets.next();
         let start = Instant::now();
+        // As in fio's small_content_scramble, stamp the first line of each sector
+        // with the time and one of its eight lines with the file offset.
+        let stamp = start.duration_since(epoch);
+        let nanos_in_second = u64::from(stamp.subsec_nanos()).to_le_bytes();
+        let line = usize::from(nanos_in_second[0] % 8) * 64;
+        let bytes = Arc::get_mut(&mut page).ok_or("write still owns the page")?.bytes_mut();
+        for (i, sector) in bytes.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+            sector[line..line + 8].copy_from_slice(&(offset + i as u64 * 512).to_le_bytes());
+            sector[48..56].copy_from_slice(&stamp.as_secs().to_le_bytes());
+            sector[56..64].copy_from_slice(&nanos_in_second);
+        }
+        let lease =
+            Lease::from_owner(Page(page.clone()), page.allocation_size()).map_err(|_| "write lease allocation")?;
         let write = driver
             .write_at(file, lease, offset, WriteMode::DataSync)
             .map_err(|refused| format!("write: {refused}"))?;
         let (count, returned) =
             run_to_end(driver, write, plan.drive, counts)?.map_err(|ended| format!("write: {ended}"))?;
-        lease = returned;
+        drop(returned);
         latency.record(nanos(start));
         whole(count, offset, plan)?;
     }

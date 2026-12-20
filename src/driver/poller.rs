@@ -56,6 +56,10 @@ use crate::uring::{Cqe, Group, Sqe};
 /// The data of the registration of the wake descriptor.
 const WAKE: u64 = u64::MAX;
 
+/// A wake that kqueue clears on delivery.
+#[cfg(target_vendor = "apple")]
+const NOTIFY: u64 = u64::MAX - 3;
+
 /// The bit of the data of a one-shot wait, with the index of its slot in the low bits. On Linux,
 /// the registration has the number of its descriptor in the low bits, and [`OneShots`] gives
 /// each event to the waits of that descriptor.
@@ -147,6 +151,12 @@ pub(crate) struct Registrar {
 }
 
 impl Registrar {
+    /// Wake the driver when a job ends or a buffer returns.
+    #[cfg(target_vendor = "apple")]
+    pub(super) fn notify(&self) -> io::Result<()> {
+        self.selector.notify()
+    }
+
     /// Registers the resource `fd` of `token`, edge-triggered for reads and writes.
     ///
     /// # Errors
@@ -704,7 +714,6 @@ impl Poller {
                 woke |= self.happened(data, events);
             }
         }
-        self.woken |= woke;
         Ok(woke)
     }
 
@@ -716,7 +725,12 @@ impl Poller {
             self.retried();
             return false;
         }
+        #[cfg(target_vendor = "apple")]
+        if data == NOTIFY {
+            return true;
+        }
         if data == WAKE {
+            self.woken = true;
             return true;
         }
         if data == DEADLINE {
@@ -1282,12 +1296,22 @@ unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Resul
     Ok(batch.len())
 }
 
+/// Sends on an idle stream without a wait. The caller submits any bytes that remain.
+#[cfg(any(movable_io, all(linux_kernel, local_io)))]
+#[inline]
+pub(super) fn send_now(fd: RawFd, bytes: &[u8]) -> Result<usize, i32> {
+    let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX).cast_unsigned();
+    call(&Sqe::send(fd, bytes.as_ptr(), len), None).map(|sent| sent.cast_unsigned() as usize)
+}
+
 /// Runs the nonblocking call of a readiness entry on the thread of the driver, into the selected
 /// buffer `buffer` when it has one. Gives the result of the call, or its `errno`.
 #[expect(
     unsafe_code,
     reason = "the entry names memory that the driver keeps until the completion"
 )]
+// A send or receive in its caller has a constant opcode and no selected buffer.
+#[inline(always)]
 pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i32> {
     let fd = sqe.fd;
     // The memory of the entry, and the region of a read or a receive: the selected buffer, at

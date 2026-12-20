@@ -31,7 +31,9 @@
 # Each tree links its hot functions first, so the guard compares code and not where the link puts
 # it: one tree moved 3.4% between four layouts of its link (R418). A third field `plain` keeps the
 # link as it is, and `aligned` puts each function at 64 bytes, for a study of the layout.
-# `probe/compare-guard.py` gives the numbers.
+# `probe/compare-guard.py` gives the numbers. For --r429, use GUARD_EVENTS=instructions:u,instructions:k
+# and GUARD_TREES='local:<rev> movable:<rev> tokio:-'. Repeat 'local movable tokio tokio movable local'
+# twice in GUARD_ORDER. Each comparison then covers eight windows without multiplexing on c8g.
 #
 # A tree named `tokio`, with no commit (`tokio:-`), is a Tokio echo server on one work-stealing
 # runtime with the workers of the cell, and with the stalls of `--stall`: the rival of the movable
@@ -266,7 +268,7 @@ for tree in $trees; do
     on "sudo perf record -q -e instructions:u -F 4999 -o /tmp/order.data -p \$(cat /tmp/server.pid) -- sleep 6 > /dev/null 2>&1
         sudo perf report -q -i /tmp/order.data --stdio --no-children --no-demangle --sort symbol --percent-limit 0.05 2>/dev/null \
             | sed -n 's/.*\[\.\] \([^ ]*\).*/\1/p' > ~/t-$name/order.txt"
-    wait "$client" || true
+    wait "$client"
     on 'kill -TERM $(cat /tmp/server.pid); sleep 2'
     # The relink keeps the line tables of `lines`, so it rebuilds only the probe crate.
     debug=""

@@ -97,6 +97,11 @@ impl Watches {
         self.removing > 0
     }
 
+    /// Whether a full completion queue ended a poll that still needs its registration.
+    pub(in crate::driver) const fn needs_arm(&self) -> bool {
+        !self.again.is_empty()
+    }
+
     /// The slot of the registration `id` while it is in use.
     fn live(&mut self, id: OpId) -> Option<&mut Slot> {
         self.slots
