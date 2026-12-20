@@ -74,7 +74,7 @@
 //! | IOCP, immediate return with an error status | On Windows, `a_refused_datagram_ends_its_batch_and_the_report_counts_the_datagrams_before_it`: the stack refuses a datagram above 65507 bytes at once |
 //! | IOCP, immediate return with any other status | `a_dropped_receive_leaves_its_bytes_to_the_next_receives_in_order` covers success. `an_immediate_warning_obeys_the_socket_packet_mode` checks the warning decision with fixed inputs. `a_datagram_warning_ends_at_the_event_windows_delivers` records the native return and packet in both modes. `an_oversized_datagram_gives_the_truncation_outcome` checks the bytes and the single release |
 //! | Windows IoRing | On Windows, `law::io_ring`: `a_dropped_write_that_returns_pending_keeps_its_lease_until_its_packet`, whose write ends at its completion queue entry, which the packet of the ring brings, and `two_reads_started_in_one_turn_each_end_with_their_bytes`, whose two entries end in one drain of the completion queue |
-//! | Windows Registered I/O | No Registered I/O: R6 adds it |
+//! | Windows Registered I/O | `law::rio` checks TCP and addressed UDP, dropped and forgotten receives, close before the error entry, and pool retirement. |
 //! | epoll and kqueue readiness operations | On epoll, each case of `law::epoll`, for example `a_forgotten_future_releases_its_buffer_only_after_the_terminal_completion`. On kqueue, each case of `law::kqueue`, for example `a_dropped_receive_leaves_its_bytes_to_the_next_receives_in_order` |
 //! | The blocking service | `a_dropped_spawn_ends_at_the_return_of_its_job_and_its_child_ends_by_its_policy`. Before Linux 6.9, also the length change of the operation suite. On epoll and kqueue, each file case, for example `a_dropped_write_changes_the_file_and_keeps_its_lease_until_its_completion`. On IOCP, each file case that opens, syncs, or changes the length or the space of a file, and on IoRing each one that opens, changes the length or the space, or punches a hole |
 //! | Child wait | `a_dropped_wait_and_child_leave_no_zombie_after_the_exit` |
@@ -131,7 +131,7 @@
 //!     `a_cancel_and_a_close_end_the_wait_of_a_selected_receive_for_a_buffer`.
 //!   - Half-close: `a_half_close_ends_the_peer_receive_at_the_sent_count_and_local_receives_go_on`
 //!     and `a_half_close_on_a_failed_write_direction_sends_no_end_of_stream`.
-//!   - Zero-copy send: no case before R611 adds the operation.
+//!   - Zero-copy sends and their release notices have the ownership cases above.
 //! - The timed wait of a loop that owns the driver:
 //!   `a_timed_wait_with_no_work_ends_at_its_deadline_on_its_clock`,
 //!   `a_timed_wait_whose_deadline_passed_does_not_block`,
@@ -368,6 +368,9 @@ macro_rules! once {
 
 /// The ownership law.
 mod law {
+    #[cfg(target_os = "windows")]
+    mod rio;
+
     cases! {
         files {
             // Short I/O.

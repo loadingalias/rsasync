@@ -89,6 +89,7 @@
 //! runs as a job of the blocking service, on a file that no port holds.
 
 pub(crate) mod io_ring;
+mod rio;
 pub(crate) mod sys;
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).
 #[cfg(test)]
@@ -136,6 +137,8 @@ const EVENT: usize = 3;
 
 /// The key of the packet of the timer of a timed wait.
 const TIMER: usize = 4;
+/// A one-shot notification of the registered socket completion queue.
+const REGISTERED: usize = 5;
 
 /// The packets that one wait removes at most.
 const EVENTS: usize = 128;
@@ -153,6 +156,8 @@ const _: () = assert!(2 * ACCEPT_ADDRESS as usize <= size_of::<SockAddrStorage>(
 /// The facts of the socket or the file of an entry that the port needs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Token {
+    /// The registered request queue of the socket.
+    pub(crate) rio: Option<core::num::NonZeroUsize>,
     /// The socket queues no packet for a call that ends at once.
     pub(crate) skips: bool,
     /// The handle is a file or a directory, not a socket.
@@ -580,6 +585,7 @@ pub(crate) struct Full;
 #[derive(Debug)]
 struct Slot {
     sqe: Sqe,
+    rio: Option<core::num::NonZeroUsize>,
     skips: bool,
     /// The entry is an operation of a file.
     file: bool,
@@ -648,6 +654,7 @@ pub(crate) struct Port {
     shared: Arc<Shared>,
     /// The ring of the files, on [`Backend::IoRing`](super::Backend::IoRing).
     ring: Option<io_ring::Ring>,
+    rio: Option<Box<rio::State>>,
     /// The drain of the ring runs: the next region of a vectored operation waits in `later` until
     /// the completion queue is empty, so the drain ends after the entries that were in flight at
     /// its start.
@@ -727,6 +734,7 @@ impl Port {
         Ok(Self {
             shared,
             ring: None,
+            rio: None,
             draining: false,
             // Each slot waits at most once in a drain of the ring of the files.
             later: room(completions as usize).map_err(out_of_memory)?,
@@ -957,6 +965,7 @@ impl Port {
                     skips: token.is_none_or(|token| token.skips),
                     file: token.is_some_and(|token| token.file),
                     ring: token.is_some_and(|token| token.ring),
+                    rio: token.and_then(|token| token.rio),
                     done: 0,
                     step: 0,
                     queued: false,
@@ -1018,6 +1027,10 @@ impl Port {
         reason = "no call of the slot runs, so the kernel does not use its OVERLAPPED"
     )]
     fn call(&mut self, index: u32) {
+        if let Some(queue) = self.slots[index as usize].as_ref().and_then(|slot| slot.rio) {
+            self.start_rio(index, queue);
+            return;
+        }
         if self.slots[index as usize].as_ref().is_some_and(|slot| slot.ring) {
             self.ring_call(index);
             return;
@@ -1211,6 +1224,9 @@ impl Port {
     /// whether a wake came.
     #[expect(unsafe_code, reason = "the kernel writes the event array")]
     fn poll(&mut self, timeout: u32) -> io::Result<bool> {
+        if let Some(state) = &mut self.rio {
+            state.arm()?;
+        }
         let capacity = u32::try_from(self.events.len()).unwrap_or(u32::MAX);
         let mut removed = 0;
         // SAFETY: the array has `capacity` entries, and the kernel writes at most that many.
@@ -1246,6 +1262,10 @@ impl Port {
             }
             if key == RING {
                 self.drain()?;
+                continue;
+            }
+            if key == REGISTERED {
+                self.drain_rio()?;
                 continue;
             }
             if key == TIMER {
@@ -1554,7 +1574,7 @@ impl Port {
     fn cancel(&mut self, index: u32, user_data: u64) {
         let target = self.slots.iter().position(|slot| {
             slot.as_ref()
-                .is_some_and(|slot| slot.sqe.user_data == user_data && slot.queued)
+                .is_some_and(|slot| slot.sqe.user_data == user_data && slot.queued && slot.rio.is_none())
         });
         let Some((target, fd, on_ring, opcode)) = target.and_then(|target| {
             let slot = self.slots[target].as_ref()?;
@@ -1732,7 +1752,13 @@ impl Drop for Port {
     /// The kernel can still write the `OVERLAPPED` of a call that runs, until its packet, also after
     /// its socket closes, so the array leaks then.
     fn drop(&mut self) {
-        if self.slots.iter().flatten().any(|slot| slot.queued && !slot.ring) {
+        self.end_rio();
+        if self
+            .slots
+            .iter()
+            .flatten()
+            .any(|slot| slot.queued && !slot.ring && slot.rio.is_none())
+        {
             Box::leak(mem::take(&mut self.overlapped));
         }
     }
@@ -2316,10 +2342,22 @@ fn nonblocking(socket: RawSocket) -> io::Result<()> {
 ///
 /// The error of `WSASocketW` or of `ioctlsocket`, or `WSAEMFILE` when an entry cannot name the
 /// socket ([`fits`]).
-#[expect(unsafe_code, reason = "the call gives a new socket")]
 pub(crate) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<OwnedSocket> {
+    let socket = open_socket(family, kind, 0)?;
+    nonblocking(socket.as_raw_socket())?;
+    Ok(socket)
+}
+
+/// A registered socket refuses `FIONBIO`. Its requests always use a completion queue.
+pub(super) fn registered_socket(family: SaFamily, kind: c_int) -> io::Result<OwnedSocket> {
+    const WSA_FLAG_REGISTERED_IO: u32 = 0x100;
+    open_socket(family, kind, WSA_FLAG_REGISTERED_IO)
+}
+
+#[expect(unsafe_code, reason = "the call gives a new socket")]
+fn open_socket(family: SaFamily, kind: c_int, extra: u32) -> io::Result<OwnedSocket> {
     startup()?;
-    let flags = sys::WSA_FLAG_OVERLAPPED | sys::WSA_FLAG_NO_HANDLE_INHERIT;
+    let flags = sys::WSA_FLAG_OVERLAPPED | sys::WSA_FLAG_NO_HANDLE_INHERIT | extra;
     // SAFETY: the call names no memory.
     let raw = unsafe { sys::WSASocketW(c_int::from(family), kind, 0, ptr::null_mut(), 0, flags) };
     if raw == sys::INVALID_SOCKET {
@@ -2330,7 +2368,6 @@ pub(crate) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<OwnedSocke
     if !fits(socket.as_socket()) {
         return Err(io::Error::from_raw_os_error(WSAEMFILE));
     }
-    nonblocking(raw)?;
     Ok(socket)
 }
 

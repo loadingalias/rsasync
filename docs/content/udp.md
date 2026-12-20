@@ -6,6 +6,7 @@ forget a future. [Drive the I/O driver yourself](driver-only.md) tells how to st
 the driver. For datagram I/O on a socket of another runtime, with no driver, see
 [Datagram I/O on any socket](datagram-io.md): both use the same metadata and the same control
 messages. Ordinary sends also run on [macOS](kqueue.md) and [Windows](iocp.md#udp).
+On Windows, [Registered I/O](iocp.md#registered-io) can send and receive one datagram with its peer address.
 The [zero-copy send](#request-a-zero-copy-send) requires Linux and io_uring.
 
 ## Operations

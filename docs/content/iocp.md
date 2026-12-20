@@ -37,6 +37,41 @@ if report.backend() == Backend::Iocp {
 }
 ```
 
+## Registered I/O
+
+Windows Registered I/O (RIO) is an opt-in socket path for a [driver that you drive](driver-only.md).
+Use it for a TCP connection that you open or for UDP with a destination address per datagram.
+Use ordinary sockets for accepts, control messages, segmentation, selected buffers, vectored sends and batches.
+They keep the existing IOCP path. The file backend does not change.
+
+1. Call `driver.register_socket_pool(&budget, slots, bytes)` once on each driver.
+   Both counts are `NonZeroU32`. The budget covers descriptors and the pool. Each slot rounds up to 4 KiB.
+   A refusal gives `Error::Refused` with the system error. Keep using ordinary sockets on that driver.
+2. Check `driver.report().route(Call::RegisteredSocket)` for `Route::Registered`.
+   `Call::Socket` reports `Route::Port` for ordinary sockets.
+3. Call `driver.connect_registered(address, options)` for TCP or `driver.bind_registered_udp(address, options)` for UDP.
+   Drive the operation as for [ordinary TCP](tcp.md#operations). The result contains a `Registered` socket.
+4. Take a buffer with `driver.socket_buffer()`. If it returns `None`, wait for a slot to return.
+   Use `socket.recv(&mut driver, buffer)` or `socket.recv_from(&mut driver, buffer)`.
+   For a send, use `socket.send(&mut driver, lease)` or `socket.send_to(&mut driver, datagram)`.
+   A datagram needs a destination. Use a lease from this pool. One request reserves the whole slot, even for a view.
+5. Use `let (mut reader, mut writer) = socket.split()` to run a receive and a send together.
+   Post the receive and turn the driver before you send. UDP can lose a reply if no receive waits.
+6. Call `socket.close(&mut driver)` and drive its result. Call `driver.teardown()` to end the driver.
+
+Each socket gets one request queue on first use. A refusal gives `Reason::Register` and returns your input.
+The first use can fail when the driver has more active registered sockets than pool slots.
+A notification on the completion port tells the driver to read the completion queue.
+Only the entry for that request ends the use of its buffer.
+Winsock cannot cancel one RIO request. A receive can still take bytes after you drop its future.
+Close ends the socket and waits for each outstanding entry. A forgotten future cannot release the slot early.
+
+Run `cargo run --locked --release -p probe -- rio` on Windows to compare both paths on loopback.
+It checks each numbered echo and reports the mean send and receive times in nanoseconds per batch.
+Receive time includes submission and the wait after the send completes.
+On Windows Server 2025 x64, registered TCP sends took longer at this depth.
+The median exchange time fell for both protocols. Measure your workload before you select RIO.
+
 ## How each operation runs
 
 | Operation | On IOCP |
@@ -58,7 +93,7 @@ stays with its listener for the next accept.
 
 ## The terminal event
 
-Before each call, the driver sets the NT status of the `OVERLAPPED` of the call to
+Before each overlapped call, the driver sets the NT status of the `OVERLAPPED` to
 `STATUS_PENDING`. The Win32 return separates three cases, and the NT status decides the third:
 
 | Return of the call | Terminal event |

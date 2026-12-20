@@ -161,7 +161,7 @@ pub(super) const UNSEGMENTED: i32 = -ENOTSUP;
 
 impl UdpOptions {
     /// Sets the options on the new socket `socket`.
-    fn apply(self, socket: Borrowed<'_>) -> io::Result<()> {
+    pub(super) fn apply(self, socket: Borrowed<'_>) -> io::Result<()> {
         TcpOptions {
             only_v6: self.only_v6,
             send_buffer: self.send_buffer,
@@ -718,7 +718,9 @@ impl Driver {
         address: SocketAddr,
         options: UdpOptions,
     ) -> Result<Operation<'static, io::Result<UdpSocket>>, Refused<()>> {
-        let completion = self.bind_socket(SockAddrStorage::new(address), false, |socket| options.apply(socket))?;
+        let completion = self.bind_socket(SockAddrStorage::new(address), false, super::tcp::new_socket, |socket| {
+            options.apply(socket)
+        })?;
         Ok(Operation::new(completion, bound))
     }
 

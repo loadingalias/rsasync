@@ -24,7 +24,7 @@ println!("{report:#?}");
 | Resolved | `fallback()` | The error number of the ring creation (`EPERM` or `ENOSYS`) when the permissive selection runs epoll for that reason, else `None`. On Windows, the `HRESULT` of the step of the IoRing probe that refused the ring when the permissive selection runs IOCP for that reason, for example `0x80460003` (`IORING_E_VERSION_NOT_SUPPORTED`) for a ring before version 3 (see [IoRing files](iocp.md#ioring-files)) |
 | Requested | `required()` | The features of `Config::require`. The driver has each of them |
 | Resolved | `probed()` | The features that the probes found on the ring of the driver. A probe runs the feature or reads it from the kernel. The version of the kernel proves nothing. On epoll, kqueue, IOCP, and IoRing, no feature probe runs, and the set is empty |
-| Resolved | `route(call)` | How `call` runs on this kernel: `Route::Ring` (an entry of io_uring, or of the I/O ring on `Backend::IoRing`), `Route::SystemCall`, `Route::BlockingService`, `Route::Poll`, or on Windows `Route::Port` |
+| Resolved | `route(call)` | How `call` runs on this kernel: `Route::Ring` (an entry of io_uring, or of the I/O ring on `Backend::IoRing`), `Route::SystemCall`, `Route::BlockingService`, `Route::Poll`, or on Windows `Route::Port` and `Route::Registered` |
 | Resolved | `durability()` | The calls that make writes durable: `Durability::Fsync` on io_uring and epoll (`fdatasync`, `fsync`, and `RWF_DSYNC`), `Durability::FullFsync` on kqueue (`F_FULLFSYNC`, and `F_BARRIERFSYNC` for the ordered level, never a plain `fsync`), and `Durability::FlushFileBuffers` on IOCP and IoRing. See [Durability](files.md#durability) and [File systems](files.md#file-systems) |
 | Resolved | `receives()` | [Selected stream receives](driver-only.md#one-multishot-receive-for-each-stream). The io_uring default is `Shot::Multi`. Other backends use `Shot::Single`. |
 | Resolved | `accepts()` | [Local TCP accepts](tcp.md#accept-a-burst-of-connections) use `Shot::Single` by default. With `Shot::Multi`, a backlog can trigger a nonwaiting burst on io_uring. |
@@ -49,6 +49,11 @@ Use `Config::require(Feature::ZeroCopySend)` to refuse startup without this supp
 The probe leaves send defaults unchanged. Use the release report of a [UDP](udp.md#request-a-zero-copy-send) or a [TCP](tcp.md#request-a-zero-copy-send) send to check a particular send.
 
 ## Routes
+
+On Windows, `Call::Socket` and `Call::RegisteredSocket` start on `Route::Port`.
+After `Driver::register_socket_pool` succeeds, take a new report.
+`Call::RegisteredSocket` now gives `Route::Registered` for [Registered I/O](iocp.md#registered-io).
+Ordinary socket operations, including control messages and batches, stay on `Route::Port`.
 
 | Call | `Route::Ring` when the kernel has | Else |
 | --- | --- | --- |

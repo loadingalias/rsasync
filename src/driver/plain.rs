@@ -489,6 +489,7 @@ impl Plain {
                 skips: false,
                 file: true,
                 ring: true,
+                rio: None,
                 away: false,
             });
         }
@@ -529,6 +530,7 @@ impl Plain {
             skips: !joined || self.fd.skips.load(Ordering::Relaxed),
             file,
             ring: false,
+            rio: None,
             away: !joined,
         })
     }

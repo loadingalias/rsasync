@@ -2365,7 +2365,7 @@ impl Driver {
         options: TcpOptions,
     ) -> Result<Operation<'static, io::Result<TcpListener>>, Refused<()>> {
         let setup = |socket: Borrowed<'_>| set_up_listener(socket, options);
-        let completion = self.bind_socket(SockAddrStorage::new(address), true, setup)?;
+        let completion = self.bind_socket(SockAddrStorage::new(address), true, new_socket, setup)?;
         Ok(Operation::new(completion, bound))
     }
 
@@ -2378,6 +2378,7 @@ impl Driver {
         &mut self,
         (storage, len): (SockAddrStorage, u32),
         listen: bool,
+        make: fn(SaFamily, c_int) -> io::Result<Handle>,
         setup: impl FnOnce(Borrowed<'_>) -> io::Result<()>,
     ) -> Result<Completion, Refused<()>> {
         let call = if listen { Call::Bind } else { Call::BindUdp };
@@ -2403,7 +2404,7 @@ impl Driver {
             .map_err(|(reason, value)| Refused { reason, value })?;
         let completion = self.completion(id, true);
         let kind = if listen { sys::SOCK_STREAM } else { sys::SOCK_DGRAM };
-        match self.socket(id, storage.ss_family, kind, setup) {
+        match self.socket(id, make(storage.ss_family, kind), kind, setup) {
             Err(error) => self.complete_now(id, errno(&error)),
             Ok((_, fd)) if ring => {
                 // SAFETY: the bind names the address in the resources of `id`, which the home keeps
@@ -2468,15 +2469,18 @@ impl Driver {
         address: SocketAddr,
         options: TcpOptions,
     ) -> Result<Operation<'static, io::Result<TcpStream>>, Refused<()>> {
-        let completion = self.connect_socket(SockAddrStorage::new(address), |socket| options.apply(socket))?;
+        let completion = self.connect_socket(SockAddrStorage::new(address), new_socket, |socket| {
+            options.apply(socket)
+        })?;
         Ok(Operation::new(completion, connected))
     }
 
     /// Makes a stream socket of the family of the address `storage` of `len` bytes, sets it up with
     /// `setup`, and connects it to that address on the ring. Its resources then hold the socket.
-    fn connect_socket(
+    pub(super) fn connect_socket(
         &mut self,
         (storage, len): (SockAddrStorage, u32),
+        make: fn(SaFamily, c_int) -> io::Result<Handle>,
         setup: impl FnOnce(Borrowed<'_>) -> io::Result<()>,
     ) -> Result<Completion, Refused<()>> {
         let tag = Tag::new(None, Kind::Connect);
@@ -2492,7 +2496,7 @@ impl Driver {
             .open(tag, 1, (), held)
             .map_err(|(reason, value)| Refused { reason, value })?;
         let completion = self.completion(id, true);
-        match self.socket(id, storage.ss_family, sys::SOCK_STREAM, setup) {
+        match self.socket(id, make(storage.ss_family, sys::SOCK_STREAM), sys::SOCK_STREAM, setup) {
             Err(error) => self.complete_now(id, errno(&error)),
             Ok((_, fd)) => {
                 // SAFETY: the connect names the address in the resources of `id`, which the home
@@ -3023,17 +3027,15 @@ impl Driver {
         socket_addr(local_address(fd))
     }
 
-    /// Makes the socket of the connect or the bind `id`: a new nonblocking socket of `family` and
-    /// `kind`, which `setup` sets up before the bind or the connect, as a resource that `id`
-    /// holds. Gives the resource and its descriptor.
+    /// Apply `setup` before the bind or connect. Give the operation its socket resource and descriptor.
     fn socket(
         &mut self,
         id: OpId,
-        family: SaFamily,
+        socket: io::Result<Handle>,
         kind: c_int,
         setup: impl FnOnce(Borrowed<'_>) -> io::Result<()>,
     ) -> io::Result<(Resource, i32)> {
-        let socket = new_socket(family, kind)?;
+        let socket = socket?;
         setup(borrow(&socket))?;
         let fd = number(borrow(&socket));
         let medium = if kind == sys::SOCK_DGRAM {
@@ -3467,6 +3469,7 @@ impl Driver {
         #[cfg(target_os = "windows")]
         let token = super::iocp::Token {
             skips: owned.skips,
+            rio: owned.rio,
             file: owned.file.is_some(),
             ring: ring && owned.medium == Medium::File,
             away: false,
@@ -4476,6 +4479,8 @@ impl Driver {
 
     /// Marks `resource` closing, cancels each of its operations, and closes it after each one ends.
     fn start_close(&mut self, resource: Resource, closing: Closing) {
+        #[cfg(target_os = "windows")]
+        self.close_registered(resource);
         self.unstarve(super::Starved::Multishot(resource));
         if let Some(owned) = self.resources.get(resource) {
             owned.directions.closing = Some(closing);
@@ -4840,7 +4845,7 @@ fn record_send(
     Ok(())
 }
 
-/// Whether close must wait for file operations or datagram release notices.
+/// Whether file operations or zero-copy notices still need the descriptor.
 const fn running(owned: &super::Owned) -> bool {
     owned.running > 0
 }

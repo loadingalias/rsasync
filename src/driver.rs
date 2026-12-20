@@ -66,6 +66,10 @@ mod home;
 pub(crate) use home::LocalTask;
 #[cfg(target_os = "windows")]
 mod iocp;
+#[cfg(target_os = "windows")]
+mod registered;
+#[cfg(target_os = "windows")]
+pub use registered::Registered;
 mod ipc;
 mod pipe;
 #[cfg(movable_io)]
@@ -237,10 +241,10 @@ pub struct Config {
     /// The threads that can turn a ring of the driver.
     #[cfg(linux_kernel)]
     issuers: Issuers,
-    /// The drain limit of a detached stream, and the suspend rule of the clock that counts it.
+    /// The drain limit for TCP and UDP and the suspend rule of its clock.
     #[cfg(linux_kernel)]
     drain: (core::time::Duration, crate::time::Suspend),
-    /// The fewest bytes of a region that a send queue sends with a zero-copy send.
+    /// The smallest kernel send eligible for zero-copy.
     #[cfg(linux_kernel)]
     zero_copy_bytes_min: Option<core::num::NonZeroUsize>,
 }
@@ -1370,7 +1374,7 @@ struct Owned {
     directions: tcp::Directions,
     /// The next free slot after this free slot, or `NO_SLOT`.
     next_free: u32,
-    /// Close waits for file operations or outstanding datagram release notices.
+    /// File operations or zero-copy notices that still need this descriptor.
     running: u32,
     /// The last operation of the file that runs alone on it (`file::Op::Alone`), on macOS and
     /// Windows, while the table says that it runs.
@@ -1380,6 +1384,9 @@ struct Owned {
     /// (skip-on-success).
     #[cfg(target_os = "windows")]
     skips: bool,
+    /// The request queue marks a closed RIO socket until its last entry.
+    #[cfg(target_os = "windows")]
+    rio: Option<core::num::NonZeroUsize>,
     /// The file or directory of this slot. On Windows this can also hold a named pipe.
     #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     file: Option<file::Handles>,
@@ -1434,6 +1441,10 @@ impl Owned {
     /// A file and a socket use different fields on macOS and Windows.
     #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     const fn used(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        if self.rio.is_some() {
+            return true;
+        }
         self.fd.is_some() || self.file.is_some()
     }
 
@@ -1831,6 +1842,7 @@ impl Resources {
         {
             slot.listening = None;
             slot.client = None;
+            slot.rio = None;
         }
         #[cfg(any(linux_kernel, target_vendor = "apple"))]
         {
@@ -2227,11 +2239,10 @@ pub struct Driver {
     waking: bool,
     #[cfg(linux_kernel)]
     file_wait: FileWait,
-    /// The streams whose close returned while a zero-copy send still waited for its release.
+    /// Sockets that wait for zero-copy releases at close.
     #[cfg(linux_kernel)]
     detached: zero_copy::Detached,
-    /// The fewest bytes of a region that a send queue sends with a zero-copy send, or `None` when
-    /// the kernel has no such send or the configuration stops the selection.
+    /// The minimum kernel send size for zero-copy, or `None` if disabled or unavailable.
     #[cfg(linux_kernel)]
     zero_copy_bytes_min: Option<core::num::NonZeroUsize>,
     /// Something reads the wake descriptor outside a wait: the poller, from the start, or the
@@ -3163,6 +3174,8 @@ impl Driver {
                     self.complete_now(id, -ECANCELED);
                 }
             }
+            #[cfg(target_os = "windows")]
+            self.close_registered(resource);
             // A receive that waits for the multishot receive of its stream has no submission.
             self.end_awaiting(resource);
             self.cancel_armed(resource)?;
@@ -3396,6 +3409,7 @@ impl Driver {
                 .and_then(|resource| self.resources.get(resource))
                 .map(|owned| iocp::Token {
                     skips: owned.skips,
+                    rio: owned.rio,
                     file: owned.file.is_some(),
                     ring: ring && owned.medium == Medium::File,
                     away: false,

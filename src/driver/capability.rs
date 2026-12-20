@@ -165,6 +165,12 @@ impl Features {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Call {
+    /// One buffer on a registered TCP socket or one addressed UDP datagram on Windows.
+    #[cfg(target_os = "windows")]
+    RegisteredSocket,
+    /// Ordinary socket data, including batches, vectored sends and control messages.
+    #[cfg(target_os = "windows")]
+    Socket,
     /// [`Driver::bind`](super::Driver::bind): a bind and a listen of a TCP listener.
     Bind,
     /// `Driver::bind_udp`, on Linux: a bind of a UDP socket.
@@ -195,6 +201,9 @@ pub enum Call {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Route {
+    /// A Winsock Registered I/O request. Its entry arrives through a port notification.
+    #[cfg(target_os = "windows")]
+    Registered,
     /// An entry of the ring: io_uring on Linux, and the I/O ring on Windows ([`Backend::IoRing`]).
     Ring,
     /// System calls on the thread of the driver, which end at once.
@@ -244,7 +253,11 @@ pub enum Durability {
 }
 
 /// Each call, in the order of the report.
-const CALLS: [Call; 10] = [
+const CALLS: &[Call] = &[
+    #[cfg(target_os = "windows")]
+    Call::RegisteredSocket,
+    #[cfg(target_os = "windows")]
+    Call::Socket,
     Call::Bind,
     Call::BindUdp,
     Call::SetFileLen,
@@ -309,6 +322,8 @@ pub struct Report {
     datagram_receives: Shot,
     accepts: Shot,
     incremental_streams: bool,
+    #[cfg(target_os = "windows")]
+    pub(super) registered: bool,
 }
 
 impl Report {
@@ -325,6 +340,8 @@ impl Report {
             datagram_receives: Shot::Single,
             accepts: Shot::Single,
             incremental_streams: false,
+            #[cfg(target_os = "windows")]
+            registered: false,
         }
     }
 
@@ -434,6 +451,8 @@ impl Report {
     pub const fn route(&self, call: Call) -> Route {
         let uring = matches!(self.backend, Backend::IoUring);
         let ring = match call {
+            #[cfg(target_os = "windows")]
+            Call::RegisteredSocket | Call::Socket => false,
             Call::Bind => self.probed.contains(Feature::Bind) && self.probed.contains(Feature::Listen),
             Call::BindUdp => self.probed.contains(Feature::Bind),
             Call::SetFileLen => self.probed.contains(Feature::Truncate),
@@ -443,6 +462,10 @@ impl Report {
             Call::PunchHole | Call::SyncDirectory | Call::File => uring,
         };
         match (ring, call) {
+            #[cfg(target_os = "windows")]
+            (false, Call::RegisteredSocket) if self.registered => Route::Registered,
+            #[cfg(target_os = "windows")]
+            (false, Call::Socket | Call::RegisteredSocket) => Route::Port,
             (true, _) => Route::Ring,
             (false, Call::FileData | Call::PunchHole) if matches!(self.backend, Backend::Iocp) => Route::Port,
             (false, Call::WaitChild | Call::PipeData) if matches!(self.backend, Backend::Iocp | Backend::IoRing) => {
@@ -500,7 +523,7 @@ impl fmt::Debug for Report {
         impl fmt::Debug for Routes<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_map()
-                    .entries(CALLS.into_iter().map(|call| (call, self.0.route(call))))
+                    .entries(CALLS.iter().map(|&call| (call, self.0.route(call))))
                     .finish()
             }
         }

@@ -37,6 +37,7 @@
 //! `probe send` sends one payload size to a `probe sink` on another host with a copy send or a
 //! zero-copy send, and prints the bytes and the busy time of its host (`probe/run-send.sh`).
 //! `probe close` measures the memory that short TCP connections keep until their release notices.
+//! `probe rio` compares TCP and UDP sends and receives on IOCP and Registered I/O on Windows.
 
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
@@ -58,6 +59,8 @@ mod file;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod histogram;
+#[cfg(all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod rio;
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -101,6 +104,8 @@ fn main() -> Result<(), String> {
         Some((command, rest)) if command == "sink" => send::sink(rest).map_err(|error| error.to_string()),
         #[cfg(target_os = "linux")]
         Some((command, [])) if command == "close" => close::run().map_err(|error| error.to_string()),
+        #[cfg(target_os = "windows")]
+        Some((command, [])) if command == "rio" => rio::run().map_err(|error| error.to_string()),
         #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "file" => file::run(&file::Plan::parse(rest)?),
         #[cfg(target_os = "linux")]
@@ -114,7 +119,7 @@ fn main() -> Result<(), String> {
                   --count N --seed N --drive turn|spin [--depth N] [--host-idle] [--fixed | --pool plain|registered] \
                   [--files plain|registered] | probe time publish|read|check | probe udp send|receive | \
                   probe send --target ADDRESS --protocol tcp|udp --mode copy|plain|registered --bytes N \
-                  [--segment BYTES] --warmup SECONDS --window SECONDS | probe sink --port P | probe close"
+                  [--segment BYTES] --warmup SECONDS --window SECONDS | probe sink --port P | probe close | probe rio"
                 .to_owned(),
         ),
     }

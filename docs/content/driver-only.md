@@ -10,6 +10,7 @@ The `driver` feature is on by default and enables `std`. The driver runs on Linu
 x86_64 and aarch64, and on macOS on aarch64. Linux uses io_uring or [epoll](epoll.md) if the
 kernel refuses io_uring. macOS uses [kqueue](kqueue.md). Windows uses an
 [I/O completion port](iocp.md) for sockets, named pipes, child processes and console events.
+For TCP and UDP with a dedicated pool, see [Registered I/O](iocp.md#registered-io).
 Where available, an [I/O ring](iocp.md#ioring-files) handles file reads, writes and syncs.
 The [Intel macOS](platform-support.md#macos) and [iOS](platform-support.md#ios) builds link the kqueue driver.
 Neither target has run evidence.

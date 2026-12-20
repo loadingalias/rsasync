@@ -87,6 +87,7 @@ A movable task can resume on another worker. The driver keeps an operation and i
 | Files, directories, pipes, children and signals | Linux x86_64 and ARM64, glibc and musl | io_uring, epoll | io_uring, epoll | io_uring, epoll |
 | TCP, UDP, IPC streams, files, directories, pipes, children and signals | macOS ARM64 | kqueue | kqueue | kqueue |
 | TCP, UDP and IPC streams | Windows x86_64 and ARM64 | IOCP | IOCP | IOCP |
+| Outbound TCP and addressed UDP with [Registered I/O](iocp.md#registered-io) | Windows x86_64 | RIO | — | — |
 | File reads, writes and syncs | Windows x86_64 and ARM64 | IOCP, IoRing | IOCP, IoRing | IOCP, IoRing |
 | Other file and directory operations | Windows x86_64 and ARM64 | IOCP, IoRing | IOCP, IoRing | IOCP, IoRing |
 | Pipes, children and console events | Windows x86_64 and ARM64 | IOCP | IOCP | IOCP |

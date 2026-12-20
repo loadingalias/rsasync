@@ -336,7 +336,7 @@ pub(in crate::driver) fn notified(
     let socket = tag
         .resource
         .and_then(|resource| resources.get(resource))
-        .expect("close waits for each notice");
+        .expect("the descriptor lives through the last notice");
     socket.running -= 1;
     socket.directions.released();
     released(
@@ -359,13 +359,12 @@ fn released(shared: &Shared, table: &mut Table<Tag>, loan: OpId, usage: SendUsag
     }
 }
 
-/// The detached debt of a driver: the streams whose close returned while their release notices
-/// still wait for the peer. Each one keeps its descriptor until its last notice.
+/// TCP and UDP drain deadlines. Each socket keeps its descriptor until its last notice.
 #[derive(Debug)]
 pub(super) struct Detached {
     limit: Duration,
     suspend: Suspend,
-    /// The clock of the drain limit, from the first detached close.
+    /// The clock starts at the first close with a pending notice.
     clock: Option<NativeClock>,
     /// The sockets that wait for their drain limit, in deadline order. A stream can renew its
     /// limit. `None` is a limit after the last instant of the clock, which never comes.
@@ -472,18 +471,15 @@ impl Driver {
         bytes
     }
 
-    /// The earliest drain limit as the end of a wait of the owner of this driver, which turns the
-    /// driver then. `None` when no detached stream waits for its limit.
+    /// Wake the owner at the next TCP or UDP drain deadline.
     #[cfg(local_io)]
     pub(crate) fn drain_until(&self) -> Option<crate::clock::Until> {
         let &(_, deadline) = self.detached.waiting.front()?;
         crate::clock::Until::checked(deadline?.instant(), self.detached.clock?)
     }
 
-    /// Resets each detached stream whose drain limit passed with no release, and gives the
-    /// earliest limit that remains. A stream that got a release since its last limit gets a new
-    /// limit, so a peer that still acknowledges bytes keeps its connection. It reads the clock
-    /// only while a stream waits.
+    /// End the UDP close wait at its deadline. Reset a detached stream only after a full
+    /// period without a release. Return the earliest remaining deadline.
     pub(super) fn drain_detached(&mut self) -> Option<Deadline> {
         if self.detached.waiting.is_empty() {
             return None;
