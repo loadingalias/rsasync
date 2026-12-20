@@ -2937,6 +2937,30 @@ fn zero_copy_stream_keeps_a_registered_view_until_its_own_notice() {
     driver.teardown().unwrap();
 }
 
+/// A stream to `address` of this host and its peer on one driver. The peer has the smallest
+/// receive buffer, so it takes few bytes while it reads none, and the stream asks for a send
+/// buffer of 256 KiB.
+#[cfg(linux_kernel)]
+fn stream_to_a_small_receiver(driver: &mut Driver, address: IpAddr) -> (TcpStream, TcpStream) {
+    let small = TcpOptions {
+        receive_buffer: Some(1),
+        ..TcpOptions::default()
+    };
+    let bind = driver.bind(core::net::SocketAddr::new(address, 0), small).unwrap();
+    let mut listener = drive(driver, bind).unwrap().unwrap();
+    let large = TcpOptions {
+        send_buffer: Some(256 << 10),
+        ..TcpOptions::default()
+    };
+    let connect = driver.connect(listener.local_addr(), large).unwrap();
+    let accept = driver.accept(&mut listener).unwrap();
+    let (peer, _) = drive(driver, accept).unwrap().unwrap();
+    let stream = drive(driver, connect).unwrap().unwrap();
+    let close = driver.close_listener(listener).unwrap();
+    drive(driver, close).unwrap();
+    (stream, peer)
+}
+
 /// A stream and its peer on one driver, with two zero-copy sends of 4096 bytes whose release
 /// notices wait for the peer: the peer has the smallest receive buffer and reads no byte, and a
 /// copy send of 128 KiB before them holds the send queue. The peer gets a numbered stream.
@@ -2946,22 +2970,7 @@ fn stream_with_two_pending_notices(
     logs: [&Log; 2],
 ) -> (TcpStream, TcpStream, [super::Release; 2]) {
     const FILL: usize = 128 << 10;
-    let small = TcpOptions {
-        receive_buffer: Some(1),
-        ..TcpOptions::default()
-    };
-    let bind = driver.bind("127.0.0.1:0".parse().unwrap(), small).unwrap();
-    let mut listener = drive(driver, bind).unwrap().unwrap();
-    let large = TcpOptions {
-        send_buffer: Some(256 << 10),
-        ..TcpOptions::default()
-    };
-    let connect = driver.connect(listener.local_addr(), large).unwrap();
-    let accept = driver.accept(&mut listener).unwrap();
-    let (peer, _) = drive(driver, accept).unwrap().unwrap();
-    let mut stream = drive(driver, connect).unwrap().unwrap();
-    let close = driver.close_listener(listener).unwrap();
-    drive(driver, close).unwrap();
+    let (mut stream, peer) = stream_to_a_small_receiver(driver, IpAddr::V4(core::net::Ipv4Addr::LOCALHOST));
     let fill = driver.send(&mut stream, Lease::from(numbered(0, FILL))).unwrap();
     assert_eq!(
         drive(driver, fill).unwrap().0.unwrap(),
@@ -3145,49 +3154,55 @@ fn a_budget_refusal_resets_detached_streams_oldest_first_until_their_payloads_ho
 #[test]
 fn a_release_before_the_drain_limit_gives_a_detached_stream_a_new_limit() {
     const LIMIT: core::time::Duration = core::time::Duration::from_millis(500);
-    const FILL: usize = 128 << 10;
+    // The kernel links the notices of two zero-copy sends in one packet buffer of 64 KiB, and
+    // they then come together. So the stream holds 80 KiB, the first zero-copy send, 64 KiB, and
+    // the second one: two packet buffers have them.
+    const HEAD: usize = 80 << 10;
+    const GAP: usize = 64 << 10;
     let clock = deadline_clock();
     let mut driver = driver(Config::new().drain_limit(LIMIT, crate::time::Suspend::Pauses));
-    let logs: [Log; 3] = Default::default();
-    let (mut stream, mut peer, [one, two]) = stream_with_two_pending_notices(&mut driver, [&logs[0], &logs[1]]);
-    // A copy send of 128 KiB comes before the third zero-copy send, so its notice waits until the
-    // peer reads those bytes too.
-    let between = driver
-        .send(&mut stream, Lease::from(numbered(FILL + 8192, FILL)))
-        .unwrap();
-    assert_eq!(
-        drive(&mut driver, between).unwrap().0.unwrap(),
-        FILL,
-        "the send queue is too small"
-    );
-    let (send, mut last) = driver
-        .send_zero_copy(&mut stream, recorded_lease(&logs[2], 2 * FILL + 8192))
-        .unwrap();
-    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 4096);
+    let logs: [Log; 2] = Default::default();
+    let (mut stream, mut peer) = stream_to_a_small_receiver(&mut driver, IpAddr::V4(core::net::Ipv4Addr::LOCALHOST));
+    let copy = |driver: &mut Driver, stream: &mut TcpStream, start: usize, len: usize| {
+        let send = driver.send(stream, Lease::from(numbered(start, len))).unwrap();
+        assert_eq!(
+            drive(driver, send).unwrap().0.unwrap(),
+            len,
+            "the send buffer is too small"
+        );
+    };
+    let zero_copy = |driver: &mut Driver, stream: &mut TcpStream, log: &Log, start: usize| {
+        let (send, release) = driver.send_zero_copy(stream, recorded_lease(log, start)).unwrap();
+        assert_eq!(drive(driver, send).unwrap().unwrap(), 4096);
+        release
+    };
+    copy(&mut driver, &mut stream, 0, HEAD);
+    let one = zero_copy(&mut driver, &mut stream, &logs[0], HEAD);
+    copy(&mut driver, &mut stream, HEAD + 4096, GAP);
+    let mut last = zero_copy(&mut driver, &mut stream, &logs[1], HEAD + 4096 + GAP);
     let close = driver.close(stream).unwrap();
     drive(&mut driver, close).unwrap();
+    assert!(taken(&logs[0]).is_empty(), "a release came before the peer read a byte");
     let first = driver
         .turn()
         .unwrap()
         .deadline()
         .expect("the detached stream has a drain limit");
 
-    // The peer reads the bytes of the first two zero-copy sends and 96 KiB after them. Their
-    // notices come, and 32 KiB stay before the third send.
-    let mut left = FILL + 8192 + (96 << 10);
+    // The peer reads 128 KiB: each byte of the packet buffer of the first zero-copy send, and
+    // no byte of the second one, which is the last 4096 bytes of the stream.
+    let mut left = 128 << 10;
     while left > 0 {
         let receive = driver
             .recv(&mut peer, Backing::from(Vec::with_capacity(left.min(65536))))
             .unwrap();
         left -= drive(&mut driver, receive).unwrap().0.unwrap();
     }
-    for (release, log) in [(one, &logs[0]), (two, &logs[1])] {
-        drop(drive(&mut driver, release).unwrap());
-        assert_eq!(taken(log), ["released"]);
-    }
+    drop(drive(&mut driver, one).unwrap());
+    assert_eq!(taken(&logs[0]), ["released"]);
     assert!(
         !first.is_reached(clock.now()).unwrap(),
-        "the releases came after the first limit"
+        "the release came after the first limit"
     );
 
     let pass = |driver: &mut Driver, limit: crate::time::Deadline| {
@@ -3206,7 +3221,7 @@ fn a_release_before_the_drain_limit_gives_a_detached_stream_a_new_limit() {
     // No release comes before the new limit, so the driver resets the stream there.
     assert_eq!(pass(&mut driver, second), None);
     drop(drive(&mut driver, last).unwrap());
-    assert_eq!(taken(&logs[2]), ["released"]);
+    assert_eq!(taken(&logs[1]), ["released"]);
     let teardown = driver.teardown().unwrap();
     assert_eq!((teardown.detached(), teardown.resets()), (1, 1));
 }
@@ -3232,22 +3247,7 @@ fn host() -> IpAddr {
 fn queue_with_a_large_region(driver: &mut Driver, address: IpAddr, log: &Log) -> (TcpStream, TcpStream) {
     const SMALL: usize = 4096;
     const FILL: usize = 128 << 10;
-    let small = TcpOptions {
-        receive_buffer: Some(1),
-        ..TcpOptions::default()
-    };
-    let bind = driver.bind(core::net::SocketAddr::new(address, 0), small).unwrap();
-    let mut listener = drive(driver, bind).unwrap().unwrap();
-    let large = TcpOptions {
-        send_buffer: Some(256 << 10),
-        ..TcpOptions::default()
-    };
-    let connect = driver.connect(listener.local_addr(), large).unwrap();
-    let accept = driver.accept(&mut listener).unwrap();
-    let (peer, _) = drive(driver, accept).unwrap().unwrap();
-    let mut stream = drive(driver, connect).unwrap().unwrap();
-    let close = driver.close_listener(listener).unwrap();
-    drive(driver, close).unwrap();
+    let (mut stream, peer) = stream_to_a_small_receiver(driver, address);
     let limits = SendLimits {
         regions: NonZeroU16::new(64).unwrap(),
         bytes: NonZeroUsize::new(1 << 20).unwrap(),

@@ -260,10 +260,11 @@ for it. After each operation of the stream ended, the close ends the write side 
 report. The peer reads each byte and then the end of the stream. The driver keeps the descriptor
 and each payload until the last release.
 
-One drain limit after the close, the driver resets the connection. Each release then comes with
-no peer, and the peer gets a reset in place of the bytes that it did not read. To be sure that
-the peer has each byte, half-close the stream and wait for the end of the stream of the peer
-before the close.
+The driver gives the stream one drain limit after the close. A stream that got a release since
+its last limit gets a new limit, so a peer that still acknowledges bytes gets each byte. After one
+full limit with no release, the driver resets the connection. Each release then comes with no
+peer, and the peer gets a reset in place of the bytes that it did not read. That is at most two
+limits after the last release.
 
 | Setting or result | Use |
 | --- | --- |
@@ -317,6 +318,20 @@ A close cancels any send that still runs.
 4. To wait, poll `Driver::poll_room(&mut stream, len, cx)` for room for a region of `len` bytes,
    or `Driver::poll_settled(&mut stream, end, cx)` until `bytes` reaches `end`. A wait submits
    nothing, and a drop of it changes nothing: the queue sends on.
+
+On Linux, the queue sends a region of 65,536 bytes or more alone, with a
+[zero-copy send](#request-a-zero-copy-send). You change no code: admit regions of that size. The
+driver keeps such a region until its release notice, and then drops it. `accepted` still counts
+the region at its send result, and the next send does not wait for the notice.
+
+| Fact | Detail |
+| --- | --- |
+| Setting | `Config::zero_copy_bytes_min(bytes)`. The default is `NonZeroUsize::new(65_536)`. `None` gives copy sends only |
+| Where it applies | An io_uring driver on a kernel with `Feature::ZeroCopySend`, and a TCP stream whose peer has no loopback address. The kernel copies on the loopback device, and a Unix-domain stream has no such send |
+| Smaller regions | They gather in a copy send, which uses less CPU below 16,384 bytes. A gather stops before a region of the limit |
+| No free operation slot | The region goes with a copy send. A zero-copy send holds two operation slots until its release |
+| Memory | A region of the limit keeps its pool slot and its charge until the peer acknowledges its bytes. The send buffer of the socket bounds those bytes for each stream |
+| Close | A close with a region that waits for its release follows [Close with a pending release](#close-with-a-pending-release) |
 
 The driver keeps one send of the kernel in flight for each stream. It gathers the regions that
 wait, with no copy, in one vectored send of at most 1,024 regions. After a short send, the next
