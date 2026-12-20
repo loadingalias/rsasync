@@ -582,9 +582,11 @@ Keep all 12 observations outside qualification. The launcher needs Bash 5 and th
 Use one quiet E6 pair in one cluster placement group. Node 1 sends and node 2 runs the sink.
 The sender is one local io_uring worker on CPU 2 with one stream or one UDP socket and 64 pages of 64 KiB.
 A page goes again only after each release of its earlier sends. The sink counts the bytes of each stream.
+The security group must let node 1 reach TCP and UDP port 7603 of node 2. The standard group has no inbound rule.
+Each host stops at its lease limit. Set the limit to the stop time of the campaign.
 
 ```sh
-DEV_MACHINE_AWS_PLACEMENT_GROUP=<cluster group> \
+DEV_MACHINE_AWS_PLACEMENT_GROUP=<cluster group> DEV_MACHINE_MAX_LEASE_MINUTES=90 \
   ~/dev-machines/dev-machine run rsasync aws-pair-arm64 --ephemeral --execute --local \
   bash probe/run-send.sh | tee send.jsonl
 python3 -I probe/send.py send.jsonl
@@ -599,6 +601,8 @@ python3 -I probe/send.py send.jsonl
    A setting with a copied send is no evidence for a zero-copy send.
 4. A mode wins when the lower bound of its cost ratio reaches 1.10 and that of its throughput ratio reaches 0.97.
    The default threshold is the smallest measured size from which each larger measured size is a win.
+5. The runner first runs each setting one time for 1 s. A closed port or a mode that fails stops it before the first trial.
+   The `preflight` lines are no evidence.
 
 Check the report with twelve synthetic trials before a campaign. `probe sink` and `probe send --mode copy` also run on macOS.
 
