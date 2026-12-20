@@ -279,11 +279,10 @@ struct ChildId {
 /// end keeps its descriptor open until teardown, as for each resource of the driver: close the
 /// pipe ends that you take.
 ///
-/// A spawn of `echo`, a receive of its output, and the wait for its exit, with `run` as in
-/// [`Operation`]. On Windows, `echo` is a command of `cmd.exe`, not a program:
+/// Run `echo`, read its output and wait for exit. Use `run` from [`Operation`].
+/// On Windows, `cmd.exe` supplies `echo`. Pass only fixed arguments to the shell.
 ///
-#[cfg_attr(unix, doc = "```")]
-#[cfg_attr(not(unix), doc = "```ignore")]
+/// ```
 /// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
 /// #     use std::future::Future as _;
 /// #     let mut future = std::pin::pin!(future);
@@ -313,7 +312,10 @@ struct ChildId {
 /// let mut driver = Driver::new(Config::new())?;
 /// driver.use_blocking(service.submitter());
 ///
-/// let mut command = Command::new("echo");
+/// let mut command = Command::new(if cfg!(windows) { "cmd.exe" } else { "echo" });
+/// if cfg!(windows) {
+///     command.args(["/d", "/c", "echo"]);
+/// }
 /// command.arg("hello").stdout(Stdio::piped());
 /// let spawn = driver.spawn(command, ChildOptions::new())?;
 /// let mut child = run(&mut driver, spawn)???;
@@ -321,7 +323,8 @@ struct ChildId {
 /// let mut stdout = child.stdout.take().unwrap();
 /// let receive = driver.recv(&mut stdout, Backing::from(Vec::with_capacity(64)))?;
 /// let (received, buffer) = run(&mut driver, receive)??;
-/// assert_eq!((received?, buffer.bytes()), (6, &b"hello\n"[..]));
+/// let expected: &[u8] = if cfg!(windows) { b"hello\r\n" } else { b"hello\n" };
+/// assert_eq!((received?, buffer.bytes()), (expected.len(), expected));
 /// let status = run(&mut driver, child.wait())??;
 /// assert!(status?.success());
 ///

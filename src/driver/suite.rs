@@ -67,9 +67,9 @@
 //! | Terminal-event row | Case, or the reason that no case applies |
 //! | --- | --- |
 //! | io_uring, single-completion request | `a_forgotten_future_releases_its_buffer_only_after_the_terminal_completion` |
-//! | io_uring, multishot request | No driver operation is multishot. The table rule runs in `uring::table_tests::a_multishot_operation_releases_at_its_last_completion` on the kernel, and in `table::tests::each_shape_releases_its_resources_once_at_its_terminal_event` with the events of the test |
-//! | io_uring, zero-copy send | No driver operation is a zero-copy send before R611. The table rule runs in `table::tests::each_shape_releases_its_resources_once_at_its_terminal_event` |
-//! | epoll, `MSG_ZEROCOPY` send | No driver operation is a zero-copy send before R611, which adds it on epoll too |
+//! | io_uring, multishot request | `uring::table_tests::a_multishot_operation_releases_at_its_last_completion` checks release. `driver::tests` checks accept and TCP and UDP receives. |
+//! | io_uring, zero-copy send | R603 adds the send and its release notification. R611 covers close with pending notifications. |
+//! | epoll, `MSG_ZEROCOPY` send | R604 adds error-queue notifications. |
 //! | IOCP, initiating call returns `STATUS_PENDING` | `law::iocp` and `law::controlled` run `a_dropped_accept_leaves_its_connection_to_the_next_accept`, `a_cancelled_receive_keeps_its_buffer_until_its_packet` and `a_dropped_write_that_returns_pending_keeps_its_lease_until_its_packet` |
 //! | IOCP, immediate return with an error status | On Windows, `a_refused_datagram_ends_its_batch_and_the_report_counts_the_datagrams_before_it`: the stack refuses a datagram above 65507 bytes at once |
 //! | IOCP, immediate return with any other status | `a_dropped_receive_leaves_its_bytes_to_the_next_receives_in_order` covers success. `an_immediate_warning_obeys_the_socket_packet_mode` checks the warning decision with fixed inputs. `a_datagram_warning_ends_at_the_event_windows_delivers` records the native return and packet in both modes. `an_oversized_datagram_gives_the_truncation_outcome` checks the bytes and the single release |

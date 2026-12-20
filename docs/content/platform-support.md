@@ -6,7 +6,7 @@ Check the [capability report](capability-report.md) for the backend and limits o
 - On Linux, check the [C library](#linux-c-libraries), [io_uring driver](#the-io_uring-driver-on-linux) and [runtime](#the-runtime-on-linux).
 - For other systems, see [macOS](#macos), [iOS](#ios), [Android](#android), [Windows](#windows) or [WebAssembly](#webassembly).
 
-Each test result applies to the listed host and revision.
+Each result applies to its host and revision. See [tests that need a host setup](#tests-that-need-a-host-setup) for current exclusions.
 Before 2026-12-03, tests used the name `rsnetwork-udp` for `rssocket`.
 
 ## Linux C libraries
@@ -54,6 +54,27 @@ The negative-path cases also ran with injected completions, from the test seam t
 different routes for some calls: see the [capability report](capability-report.md).
 
 ## Evidence today
+
+### Tests that need a host setup
+
+The default workspace run skips these tests. Counts include each backend that runs the same case.
+Use a disposable host for changes to users, devices, the clock or kernel settings.
+
+| Host | Identity checks | File systems | Other requirements |
+| --- | --- | --- | --- |
+| macOS | 6 need root to change the peer or file owner | 3 attach APFS, HFS+ and exFAT images | None |
+| Linux | 15 need root to change the peer or file owner | 4 mount ramfs or loop devices with ext4, XFS or exFAT | 6 need `fe80::1` on loopback, 5 create control groups, 2 need disabled io_uring and 1 steps the clock |
+| Windows | 4 need a second account and its password | 3 attach NTFS, ReFS and exFAT virtual disks | 3 need `fe80::1` on loopback |
+
+Select one group at a time. For example, on macOS, run the disk images in sequence.
+
+```sh
+cargo xtask test --run-ignored ignored-only -E 'test(driver::file::tests::on_)' -j 1 --no-fail-fast
+```
+
+The optional [packet steering](packet-steering.md) tests need a private network namespace and BPF privileges.
+The [kernel TLS](kernel-tls.md) refusal test needs an unprivileged process with the `tls` module absent at run time.
+A test outside the selected group counts as skipped.
 
 ### Native operations
 

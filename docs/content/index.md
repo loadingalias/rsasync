@@ -31,4 +31,5 @@ Check [platform support](platform-support.md) and the [features that need nightl
 ## Inspect behavior
 
 - [Observe runtime events](hook.md) and [control completion delivery in a test](controlled-delivery.md).
-- [Explore concurrent Rust code](concurrency-exploration.md) and [check the design models](design-models.md).
+- [Check thread races with Loom](concurrency-exploration.md) or [check protocols with TLA+](design-models.md).
+- [Identify tests that need special hosts](platform-support.md#tests-that-need-a-host-setup).

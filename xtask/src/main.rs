@@ -326,15 +326,8 @@ impl Repo {
         )
     }
 
-    /// Runs the exploration tests, in `LOOM_PACKAGES` unless the arguments
-    /// select packages. `--cfg loom` gives each `sync` module its loom form,
-    /// which works only inside a loom model, so the other unit tests do not
-    /// run. The release build with debug assertions makes each
-    /// model fast and keeps its assertions. Its own target directory keeps the
-    /// builds of the other commands valid. Loom ends a search early at
-    /// `LOOM_MAX_DURATION` or `LOOM_MAX_PERMUTATIONS`, and starts it from
-    /// `LOOM_CHECKPOINT_FILE`. The test then passes after a partial search, so the
-    /// command removes the three variables.
+    /// Run only exploration tests with the Loom shims. Keep assertions in the release build.
+    /// Inherited limits or checkpoints can make a partial search pass.
     fn explore(&self, args: &[String]) -> Result<(), Failure> {
         step(
             "nextest with loom",
@@ -353,6 +346,7 @@ impl Repo {
             .env("RUSTFLAGS", "--cfg loom -C debug-assertions")
             .env_remove("LOOM_MAX_DURATION")
             .env_remove("LOOM_MAX_PERMUTATIONS")
+            .env_remove("LOOM_MAX_PREEMPTIONS")
             .env_remove("LOOM_CHECKPOINT_FILE"),
         )
     }

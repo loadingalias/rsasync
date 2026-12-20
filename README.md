@@ -1,26 +1,23 @@
 # rsasync
 
-rsasync runs local and movable Rust tasks in one runtime. They share a resource budget and one shutdown report.
+Run local and movable Rust tasks under one budget. Shutdown waits for all tasks and reports outstanding I/O.
 
-- A **local task** stays on its worker. It can keep an `Rc` across a wait.
-- An idle worker can steal a ready **movable task**. Its pending I/O stays with the driver that submitted it.
-- A **driver** can also run in your own event loop without the scheduler.
+- **Local tasks** stay on one worker and can hold an `Rc` across a wait.
+- **Movable tasks** can move to an idle worker. Pending I/O stays with the driver that submitted it.
+- **Driver only** lets you run completion I/O in your own event loop.
 
 ## Run both kinds of task
 
-Use a checkout with the [pinned Rust toolchain](rust-toolchain.toml).
-The example needs four available CPUs on Linux or Windows (x86_64 or ARM64) or macOS (ARM64).
-From the repository root, run
+Use the [pinned Rust toolchain](rust-toolchain.toml) and four available CPUs.
+Run this example on Linux or Windows (x86_64 or ARM64) or macOS (ARM64).
 
 ```sh
 cargo run --locked -p mixed_mode
 ```
 
-A local task sends three requests through a bounded channel. A movable task returns the sums `[45, 4950, 499500]`.
-The local task also reads 11 bytes from a TCP stream in two parts. Shutdown reports zero outstanding operations.
-
-See the [example source](examples/mixed_mode/src/journey.rs) and [expected output](docs/content/mixed-mode.md#run-the-examples).
-On Linux or macOS with one CPU, start with [the driver example](docs/content/driver-only.md#run-the-example).
+Expect sums of `[45, 4950, 499500]`, an 11-byte TCP read in two parts and zero outstanding operations at shutdown.
+See the [source](examples/mixed_mode/src/journey.rs) and [output](docs/content/mixed-mode.md#run-the-examples).
+With one CPU on Linux or macOS, use the [driver example](docs/content/driver-only.md#run-the-example).
 
 ## Choose an interface
 
@@ -31,11 +28,10 @@ On Linux or macOS with one CPU, start with [the driver example](docs/content/dri
 | Integrate completion I/O into another loop | [Driver only](docs/content/driver-only.md) |
 | Check an operating system or backend | [Platform support](docs/content/platform-support.md) |
 
-I/O takes owned buffers. If you drop or forget a future, the driver keeps its buffer until the kernel releases it.
-Queues, tasks, timers and buffers have limits. A refused spawn returns the future or factory.
-See [the guides](docs/content/index.md) for capacity planning, cancellation and recovery.
+The driver keeps each owned buffer until the kernel releases it, even if you drop or forget the future.
+A refused spawn returns the future or factory.
 
-The API can change during alpha development. These guides describe this checkout.
-The runtime uses Rust and the system ABI. It supplies no HTTP stack or TLS handshake.
+[All guides](docs/content/index.md) describe this checkout. The API can change during alpha development.
+The runtime uses Rust and the system ABI. Applications supply HTTP and TLS handshakes.
 
 [Apache License 2.0](LICENSE)

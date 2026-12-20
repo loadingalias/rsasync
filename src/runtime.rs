@@ -462,16 +462,11 @@ impl Builder {
                 Some(try_arc(pool).map_err(|_| fail(Cause::Allocation))?)
             }
         };
-        let lifecycle = try_arc(Lifecycle {
-            routes: OnceLock::new(),
-            handles: AtomicU32::new(self.handles),
+        let lifecycle = try_arc(Lifecycle::new(
+            self.handles,
             #[cfg(feature = "movable")]
             pool,
-            drain: OnceLock::new(),
-            // Startup holds one place until close, even if every ready worker fails.
-            active: AtomicU32::new(1),
-            done: OnceLock::new(),
-        })
+        ))
         .map_err(|_| fail(Cause::Allocation))?;
         // The monitor of a pool with two or more workers. It starts before them, so each worker
         // that comes back from its park can wake it.
@@ -575,6 +570,19 @@ pub(crate) struct Lifecycle {
 }
 
 impl Lifecycle {
+    fn new(handles: u32, #[cfg(feature = "movable")] pool: Option<Arc<Pool>>) -> Self {
+        Self {
+            routes: OnceLock::new(),
+            handles: AtomicU32::new(handles),
+            #[cfg(feature = "movable")]
+            pool,
+            drain: OnceLock::new(),
+            // Startup holds one place until close, even if every ready worker fails.
+            active: AtomicU32::new(1),
+            done: OnceLock::new(),
+        }
+    }
+
     fn routes(&self) -> &[Route] {
         self.routes
             .get()
@@ -1692,6 +1700,8 @@ impl<F> core::error::Error for BlockOnError<F> {
     }
 }
 
+#[cfg(all(test, loom))]
+mod explore;
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).
 #[cfg(test)]
 #[cfg(not(loom))]

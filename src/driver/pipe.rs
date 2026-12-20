@@ -23,11 +23,11 @@ use super::{Driver, Operation, Reason, Refused, Resource};
 /// operation at a time, and the bytes of a dropped receive go to the next receive. A receive gives
 /// 0 at the end of the stream: after the close of each write end.
 ///
-/// A send, the close of the writer, and the receives until the end of the stream, with `run` as in
-/// [`Operation`]:
+/// On Unix, send bytes, close the writer and receive until the stream ends. Use `run` from [`Operation`].
+/// On Windows, [`std::io::pipe`] gives synchronous handles. Recover the handle or use a [child's output](super::Child).
 ///
-#[cfg_attr(unix, doc = "```")]
-#[cfg_attr(not(unix), doc = "```ignore")]
+/// ```
+/// # #[cfg(unix)]
 /// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
 /// #     use std::future::Future as _;
 /// #     let mut future = std::pin::pin!(future);
@@ -45,28 +45,41 @@ use super::{Driver, Operation, Reason, Refused, Resource};
 /// #     }
 /// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use std::os::fd::OwnedFd;
-///
-/// use rsasync::buffer::{Backing, Buffer as _, Lease};
 /// use rsasync::driver::{Config, Driver};
 ///
 /// let mut driver = Driver::new(Config::new())?;
 /// let (read, write) = std::io::pipe()?;
-/// let mut reader = driver.adopt_reader(OwnedFd::from(read))?;
-/// let mut writer = driver.adopt_writer(OwnedFd::from(write))?;
+/// #[cfg(windows)]
+/// {
+///     use std::io::{Read, Write};
+///     use rsasync::driver::Reason;
+///     let refused = driver.adopt_reader(read.into()).unwrap_err();
+///     assert_eq!(refused.reason(), Reason::Unsupported);
+///     let mut reader = std::io::PipeReader::from(refused.into_inner());
+///     let mut bytes = [0; 5];
+///     (&write).write_all(b"hello")?;
+///     reader.read_exact(&mut bytes)?;
+///     assert_eq!(&bytes, b"hello");
+/// }
+/// #[cfg(unix)]
+/// {
+///     use rsasync::buffer::{Backing, Buffer as _, Lease};
+///     let mut reader = driver.adopt_reader(read.into())?;
+///     let mut writer = driver.adopt_writer(write.into())?;
 ///
-/// let send = driver.send(&mut writer, Lease::from(b"hello".to_vec()))?;
-/// let (sent, _lease) = run(&mut driver, send)??;
-/// assert_eq!(sent?, 5);
-/// let close = driver.close_writer(writer)?;
-/// run(&mut driver, close)??;
+///     let send = driver.send(&mut writer, Lease::from(b"hello".to_vec()))?;
+///     let (sent, _lease) = run(&mut driver, send)??;
+///     assert_eq!(sent?, 5);
+///     let close = driver.close_writer(writer)?;
+///     run(&mut driver, close)??;
 ///
-/// let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-/// let (received, buffer) = run(&mut driver, receive)??;
-/// assert_eq!((received?, buffer.bytes()), (5, &b"hello"[..]));
-/// let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-/// let (end, _buffer) = run(&mut driver, receive)??;
-/// assert_eq!(end?, 0, "the end of the stream");
+///     let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+///     let (received, buffer) = run(&mut driver, receive)??;
+///     assert_eq!((received?, buffer.bytes()), (5, &b"hello"[..]));
+///     let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+///     let (end, _buffer) = run(&mut driver, receive)??;
+///     assert_eq!(end?, 0, "the end of the stream");
+/// }
 /// # Ok(())
 /// # }
 /// ```

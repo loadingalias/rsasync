@@ -216,6 +216,28 @@ fn the_drop_of_the_last_sender_that_races_a_pending_receive_ends_it_after_the_la
     });
 }
 
+#[cfg(local_io)]
+#[test]
+fn closing_a_worker_inbox_wakes_the_receiver_while_a_handle_keeps_the_sender() {
+    model(|| {
+        let (sender, mut receiver) = channel::<u32>(&budget(), 1, 1).unwrap();
+        let (count, waker) = counter();
+        let closer = loom::thread::spawn(move || {
+            sender.close();
+            sender
+        });
+        let mut recv = receiver.recv();
+        let mut polled = poll(&mut recv, &waker);
+        let mut sender = closer.join().unwrap();
+        if polled.is_pending() {
+            assert_eq!(count.get(), 1);
+            polled = poll(&mut recv, &waker);
+        }
+        assert_eq!(polled, Poll::Ready(Err(Closed)));
+        assert_eq!(sender.try_send(1), Err(TrySendError::Closed(1)));
+    });
+}
+
 #[test]
 fn a_clone_and_a_drop_that_race_use_each_place_once() {
     model(|| {

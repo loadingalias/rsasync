@@ -14,7 +14,7 @@ use super::{IDLE_LOOKS, Look, Place, Pool, Target, Turn, Wait};
 use crate::capacity::Budget;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU32, Ordering};
-use crate::task::{JoinHandle, Outcome};
+use crate::task::{JoinHandle, Outcome, Reason, SpawnRefused};
 
 fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 20).unwrap())
@@ -86,6 +86,34 @@ fn a_task_is_polled_by_one_worker_at_a_time_and_its_location_is_that_worker() {
     });
 }
 
+/// A pending task cannot finish on its own. Only shutdown can end it.
+fn check_shutdown<F>(spawn: Result<JoinHandle<()>, SpawnRefused<F>>) {
+    match spawn {
+        Ok(handle) => assert!(matches!(handle.join_blocking(), Outcome::Cancelled)),
+        Err(refused) => assert_eq!(refused.reason(), Reason::Closed),
+    }
+}
+
+#[cfg(local_io)]
+#[test]
+fn the_last_failed_worker_cancels_a_spawn_that_reaches_a_detached_lane() {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(3);
+    model.check(|| {
+        let pool = pool(1);
+        pool.detach(0);
+        let last = {
+            let pool = Arc::clone(&pool);
+            loom::thread::spawn(move || pool.detach(1))
+        };
+        // The first external spawn goes to lane 0. No worker will take another turn.
+        let spawn = Pool::spawn(Some(&pool), pending::<()>(), Place::Here);
+        last.join().unwrap();
+        assert!(pool.ended());
+        check_shutdown(spawn);
+    });
+}
+
 #[test]
 fn a_close_that_races_a_spawn_cancels_its_task_and_the_pool_ends() {
     let mut model = loom::model::Builder::new();
@@ -94,24 +122,14 @@ fn a_close_that_races_a_spawn_cancels_its_task_and_the_pool_ends() {
         let pool = pool(1);
         let spawner = {
             let pool = Arc::clone(&pool);
-            loom::thread::spawn(move || Pool::spawn(Some(&pool), pending::<()>(), Place::Here).ok())
+            loom::thread::spawn(move || Pool::spawn(Some(&pool), pending::<()>(), Place::Here))
         };
         let worker = worker(&pool, 0);
         pool.close();
-        let handle = spawner.join().unwrap();
+        let spawn = spawner.join().unwrap();
         worker.join().unwrap();
-        // The task never ends by itself: only the cancel of the close ends it.
-        let mut ended = false;
-        for _ in 0..3 {
-            if pool.turn(1, &mut || 0) == Turn::Ended {
-                ended = true;
-                break;
-            }
-        }
-        assert!(ended, "the pool ends after its last task");
-        if let Some(handle) = handle {
-            assert!(matches!(handle.join_blocking(), Outcome::Cancelled));
-        }
+        assert!((0..3).any(|_| pool.turn(1, &mut || 0) == Turn::Ended));
+        check_shutdown(spawn);
     });
 }
 
