@@ -1,8 +1,8 @@
 # Operation ownership, close, and shutdown
 
-This directory holds two TLA+ modules. `OperationOwnership` checks the operation table, cancellation, close and shutdown.
+`OperationOwnership` checks the operation table, cancellation, close and shutdown.
 [`SendQueue`](#the-send-queue-r419) checks byte order and progress after partial sends.
-The [evidence record](#evidence-record) separates the 61 ownership profiles from the 20 queue profiles.
+[`RegisteredSend`](#registered-sends) checks the lifetime of a registered pool through late notices and driver teardown.
 
 The design includes zero-copy notifications. The Rust table currently has only `Single` and `Multishot` shapes.
 R603 and R611 own the new submission and close paths. The [worker exit check](../task-lifecycle/README.md#worker-exit-in-the-runtime) covers both task modes.
@@ -704,7 +704,53 @@ Only `Drains` assumes that the transport can eventually accept bytes from a pend
 `CallDriven_bad` detects a stalled submission after a short send. `WaitForPeer_bad` leaves a send in flight forever during close.
 Neither admission nor a close request has to occur.
 
+## Registered sends
+
+A send can fail after the kernel arms its notice. Reusing its slot on the error can change bytes that the device still reads.
+A refusal before the kernel arms a notice has the opposite risk. Teardown can wait forever for an event that cannot occur.
+
+[RegisteredSend](RegisteredSend.tla) separates the generations that the kernel still holds (`due` plus the live send)
+from the charges that the driver keeps (`held`). `Protected` requires both sets to match after each step.
+It also checks capacity, ownership of the registration and the absence of loans after retirement.
+`TeardownEnds` requires each teardown to finish.
+
+| Atomic step at one home | Correspondence |
+| --- | --- |
+| `Submit` | Charge one slot before the kernel can use it. Each generation identifies a separate loan. |
+| `Result` | Free the direction. Keep the loan if the completion promises a notice, even after an error. A refusal promises none. |
+| `Notice(g)` | Release only the loan of generation `g`. A later send can already be in flight. |
+| `Stop`, `Reset` | Stop admission, then reset a stream with outstanding notices after the last send result. A reset releases no charge. |
+| `Retire` | After the last loan, `Driver::teardown` can call `Ring::unregister_pool`. This step models a successful removal. |
+| `Drop`, `LastWake` | If removal fails or the driver skips it, `Home::fixed` keeps the charge through the last duplicate descriptor. A busy drop leaves the live loans intact. |
+
+Each step represents one decision at the home. No other turn can see part of that decision.
+The model starts after registration. It omits other pool users, which can extend the mapping lifetime.
+It checks one direction with two slots and three submissions, then three slots and four submissions.
+This permits out-of-order notices and a new submission while an old notice remains pending.
+The parent model covers cancellation and multiple homes. Neither model checks address arithmetic or kernel delivery.
+
+Only teardown requires progress. The caller must keep driving and the kernel must complete a cancelled send.
+A reset must eventually run if debt remains. Only then must the kernel deliver each remaining notice.
+The driver must remove an idle registration when removal succeeds.
+There is no fairness assumption for a peer, a caller that drops a driver, or a wake handle.
+A permanent removal error is outside the progress claim.
+
+- `Failure` and `Refusal` distinguish a failed send with a notice from a refusal while an older notice remains pending.
+- `Late` delivers the second of two notices after reset. `Reuse` starts the third send with the first notice pending.
+- `Wake` drops the driver with an outstanding notice and a live duplicate descriptor.
+- `Sign`, `Latest` and `ResetFrees` release on an error, release the newest loan on an older notice, or release at reset.
+- `Idle` retires with a pending notice. `ForgetWake` drops the registration charge before the last descriptor.
+- `NoReset` leaves delivery to the peer. `Phantom` waits for a notice after refusal. Both prevent teardown from finishing.
+
 ## Evidence record
+
+### Registered send checks on 2026-12-20
+
+The Mac ran all 14 `RegisteredSend*.cfg` profiles with Temurin 21.0.13.1+2 and TLC 1.8.0+7c00e6c4f31e.
+The 98 inputs gave `sha256:a97fc9ca8ad694c4feb5b80533fa5892c79460caf2a8a977a7478167c133846d`.
+The two searches finished with empty queues and no violation. They reached 187 states at depth 10 and 422 at depth 13.
+All five witnesses reached their targets. All seven faults violated the expected property.
+The two earlier modules and their 81 profiles share no inputs with this module. Their results below still apply.
 
 ### Checks on 2026-12-19
 
