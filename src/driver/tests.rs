@@ -2937,16 +2937,16 @@ fn zero_copy_stream_keeps_a_registered_view_until_its_own_notice() {
     driver.teardown().unwrap();
 }
 
-/// A stream to `address` of this host and its peer on one driver. The peer has the smallest
-/// receive buffer, so it takes few bytes while it reads none, and the stream asks for a send
-/// buffer of 256 KiB.
+/// A stream to `address` of this host and its peer on one driver. The stream asks for a send
+/// buffer of 256 KiB. With `receive_buffer`, the peer has that receive buffer: the smallest one
+/// takes few bytes while the peer reads none, and the kernel then moves its bytes slowly.
 #[cfg(linux_kernel)]
-fn stream_to_a_small_receiver(driver: &mut Driver, address: IpAddr) -> (TcpStream, TcpStream) {
-    let small = TcpOptions {
-        receive_buffer: Some(1),
+fn stream_to_a_receiver(driver: &mut Driver, address: IpAddr, receive_buffer: Option<u32>) -> (TcpStream, TcpStream) {
+    let options = TcpOptions {
+        receive_buffer,
         ..TcpOptions::default()
     };
-    let bind = driver.bind(core::net::SocketAddr::new(address, 0), small).unwrap();
+    let bind = driver.bind(core::net::SocketAddr::new(address, 0), options).unwrap();
     let mut listener = drive(driver, bind).unwrap().unwrap();
     let large = TcpOptions {
         send_buffer: Some(256 << 10),
@@ -2970,7 +2970,7 @@ fn stream_with_two_pending_notices(
     logs: [&Log; 2],
 ) -> (TcpStream, TcpStream, [super::Release; 2]) {
     const FILL: usize = 128 << 10;
-    let (mut stream, peer) = stream_to_a_small_receiver(driver, IpAddr::V4(core::net::Ipv4Addr::LOCALHOST));
+    let (mut stream, peer) = stream_to_a_receiver(driver, IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), Some(1));
     let fill = driver.send(&mut stream, Lease::from(numbered(0, FILL))).unwrap();
     assert_eq!(
         drive(driver, fill).unwrap().0.unwrap(),
@@ -3162,7 +3162,7 @@ fn a_release_before_the_drain_limit_gives_a_detached_stream_a_new_limit() {
     let clock = deadline_clock();
     let mut driver = driver(Config::new().drain_limit(LIMIT, crate::time::Suspend::Pauses));
     let logs: [Log; 2] = Default::default();
-    let (mut stream, mut peer) = stream_to_a_small_receiver(&mut driver, IpAddr::V4(core::net::Ipv4Addr::LOCALHOST));
+    let (mut stream, mut peer) = stream_to_a_receiver(&mut driver, IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), Some(1));
     let copy = |driver: &mut Driver, stream: &mut TcpStream, start: usize, len: usize| {
         let send = driver.send(stream, Lease::from(numbered(start, len))).unwrap();
         assert_eq!(
@@ -3247,7 +3247,7 @@ fn host() -> IpAddr {
 fn queue_with_a_large_region(driver: &mut Driver, address: IpAddr, log: &Log) -> (TcpStream, TcpStream) {
     const SMALL: usize = 4096;
     const FILL: usize = 128 << 10;
-    let (mut stream, peer) = stream_to_a_small_receiver(driver, address);
+    let (mut stream, peer) = stream_to_a_receiver(driver, address, Some(1));
     let limits = SendLimits {
         regions: NonZeroU16::new(64).unwrap(),
         bytes: NonZeroUsize::new(1 << 20).unwrap(),
@@ -3315,9 +3315,9 @@ fn the_send_queue_sends_a_large_region_with_a_zero_copy_send_and_drops_it_at_its
     assert_eq!((teardown.detached(), teardown.resets()), (0, 0));
 }
 
-/// A large region that the send buffer does not hold goes in several zero-copy sends: the queue
-/// sends the rest of a region that went in part before each later region. The peer reads each
-/// byte in order, and the region drops one time, after its last release.
+/// A large region that the buffers of both sockets do not hold goes in several zero-copy sends:
+/// the queue sends the rest of a region that went in part before each later region. The peer
+/// reads each byte in order, and the region drops one time, after its last release.
 #[cfg(linux_kernel)]
 #[test]
 fn the_send_queue_sends_the_rest_of_a_large_region_that_went_in_part() {
@@ -3325,7 +3325,8 @@ fn the_send_queue_sends_the_rest_of_a_large_region_that_went_in_part() {
     const TAIL: usize = 4096;
     let mut driver = driver(Config::new().zero_copy_bytes_min(NonZeroUsize::new(LARGE_REGION)));
     let log = Log::default();
-    let (mut stream, mut peer) = stream_to_a_small_receiver(&mut driver, host());
+    // The peer has the default receive buffer and reads no byte before the check of the part.
+    let (mut stream, mut peer) = stream_to_a_receiver(&mut driver, host(), None);
     let limits = SendLimits {
         regions: NonZeroU16::new(4).unwrap(),
         bytes: NonZeroUsize::new(2 * REGION).unwrap(),
