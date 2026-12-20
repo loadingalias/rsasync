@@ -211,7 +211,12 @@ where
 {
     let options = M::shared(options);
     let workers = handle.workers();
-    let Some(budget) = handle.routes.first().map(|route| route.placer.budget().clone()) else {
+    let Some(budget) = handle
+        .lifecycle
+        .routes()
+        .first()
+        .map(|route| route.placer.budget().clone())
+    else {
         return Err(GroupError::Spawn(WorkerId::new(0), task::Reason::NoWorker));
     };
     // The start signals are state of the runtime, so the budget pays for their list. The list of

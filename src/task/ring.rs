@@ -22,7 +22,6 @@ use alloc::rc::Rc;
 use core::future::Future;
 use core::pin::{Pin, pin};
 use std::io;
-use std::sync::OnceLock;
 
 use super::Refused;
 use super::owner::{Enter, Local, Next, Park};
@@ -30,59 +29,10 @@ use super::slot::Home;
 use crate::capacity::Budget;
 use crate::clock::{NativeClock, Until};
 use crate::driver::{self, Config, Driver};
-use crate::sync::atomic::{AtomicU32, Ordering};
+use crate::runtime::Active;
 use crate::sync::{Arc, thread};
 use crate::time::TimeError;
 use crate::timer::Timers;
-
-/// One admission gate and one drain deadline. Count worker lifetimes, so task polls
-/// and completions need no new shared counter.
-pub(crate) struct Lifecycle {
-    pub(crate) drain: OnceLock<Drain>,
-    active: AtomicU32,
-    pub(crate) done: OnceLock<()>,
-}
-
-impl Lifecycle {
-    pub(crate) fn new() -> Self {
-        Self {
-            drain: OnceLock::new(),
-            // Startup holds one place until close, even if every ready worker fails.
-            active: AtomicU32::new(1),
-            done: OnceLock::new(),
-        }
-    }
-
-    pub(crate) fn close(&self, drain: Drain) {
-        self.drain.set(drain).expect("the runtime closes once");
-        self.leave();
-    }
-
-    fn leave(&self) {
-        // Each release publishes the end of one owner's tasks to the last owner.
-        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.done.set(()).expect("only the last owner signals");
-        }
-    }
-}
-
-/// Register before the ready report. Failure and unwind release the same place after
-/// the owner drops its tasks. A worker that never starts has no place to release.
-pub(crate) struct Active<'a>(&'a Arc<Lifecycle>);
-
-impl<'a> Active<'a> {
-    pub(crate) fn new(lifecycle: &'a Arc<Lifecycle>) -> Self {
-        // The ready report orders this count before close. MAX_WORKERS bounds it.
-        lifecycle.active.fetch_add(1, Ordering::Relaxed);
-        Self(lifecycle)
-    }
-}
-
-impl Drop for Active<'_> {
-    fn drop(&mut self) {
-        self.0.leave();
-    }
-}
 
 /// A local owner whose home waits in the ring of its driver.
 pub(crate) struct RingOwner {
@@ -159,7 +109,7 @@ impl RingOwner {
     ///
     /// As for [`RingOwner::block_on`].
     pub(crate) fn serve(self, active: Active<'_>, root: impl Future<Output = ()>) -> Result<Ended, Failure> {
-        let lifecycle = self.local.lifecycle.get_or_init(|| Arc::clone(active.0));
+        let lifecycle = self.local.lifecycle.get_or_init(|| active.lifecycle());
         // On failure, hand off movable work after local cleanup and before releasing this owner.
         #[cfg(feature = "movable")]
         let lane = core::mem::DropGuard::new(self.local.worker.get(), |worker| {

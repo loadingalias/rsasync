@@ -44,7 +44,6 @@ const UNPLACED: u32 = u32::MAX;
 const REMOTE: usize = arc_size::<Remote>();
 
 /// The side of an owner that another thread uses to spawn on it.
-#[derive(Clone)]
 pub(crate) struct Placer {
     shared: Arc<Shared>,
     budget: Budget,

@@ -152,7 +152,7 @@ match Runtime::builder().local_workers(4).build() {
 | `Placement(io::Error)` | The system refused a strict placement | Use a CPU of the CPU set of the process, or `Selection::Permissive` |
 | `Driver(driver::Error)` | The driver did not start, for example at the descriptor limit | Raise `ulimit -n`, or give smaller driver limits |
 | `Owner(task::Refused)` | The task tables of the worker do not fit in the budget | Give a larger budget or fewer task slots |
-| `Inbox(channel::Refused)` | The inbox of the worker does not fit in the budget | Give a larger budget, fewer task slots, or fewer handles |
+| `Inbox(channel::Refused)` | The local inbox or the worker's ready report does not fit in the budget | Increase the budget or decrease the number of task slots |
 | `Timers(TimersError)` | The timers of the worker did not start | Give a valid timer capacity and resolution |
 | `Buffers(PoolRefused)` | The pool of the provided buffers of the worker does not fit in the budget, or the allocator refused it | Give a larger budget, or fewer or smaller buffers with `receive_buffers` |
 | `Ended` | The thread of the worker ended with no report: it panicked | Report a defect |
@@ -234,10 +234,13 @@ first poll. A factory that panics before the worker sees a cancel ends the task 
 `Outcome::Panicked`. A factory that waits in the inbox when its worker stops also ends with
 `Outcome::Cancelled`, and the worker does not call it.
 
-A `Handle` can move to another thread, also to a task of a worker. Each handle holds a place in the
-inbox of each worker, so `handles` bounds them: `runtime.handle()` and `handle.try_clone()` refuse
-with `HandleRefused::TooMany` at the limit, and with `HandleRefused::Allocation` when the allocator
-does not give the memory of the handle.
+A `Handle` can move to another thread or to a worker task.
+All handles share the routes to the local workers.
+Neither `runtime.handle()` nor `handle.try_clone()` allocates memory.
+Both return `HandleRefused::TooMany` at the limit, even with no local worker.
+Drop a handle to release one place.
+
+**Migration.** Remove any match arm for `HandleRefused::Allocation`. Keep the fallback for future variants.
 
 ## Spawn movable work
 

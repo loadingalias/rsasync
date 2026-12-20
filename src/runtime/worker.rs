@@ -7,7 +7,7 @@ use std::io;
 use rscrypto::ChaCha20Rng;
 
 use super::placement::{CpuSet, Fallback, Placed, Selection};
-use super::{Mode, ReceiveBuffers, TimersError, WorkerError, WorkerReport, sys};
+use super::{Active, Lifecycle, Mode, ReceiveBuffers, TimersError, WorkerError, WorkerReport, sys};
 use crate::blocking::Submitter;
 use crate::capacity::Budget;
 use crate::channel::{mpsc, oneshot};
@@ -15,8 +15,8 @@ use crate::clock::NativeClock;
 use crate::driver::{Config, Driver, WakeHandle};
 use crate::sync::Arc;
 #[cfg(feature = "movable")]
-use crate::task::{self, Pool};
-use crate::task::{Active, Ended, Failure, Job, Lifecycle, Placer, RingOwner};
+use crate::task;
+use crate::task::{Ended, Failure, Job, Placer, RingOwner};
 use crate::time::Suspend;
 use crate::timer::Timers;
 
@@ -31,10 +31,6 @@ pub(super) enum Role {
 
 /// What a worker needs to start.
 pub(super) struct Start {
-    /// The movable pool of the runtime, if it has one: the pool of `task::spawn_movable` on this
-    /// thread.
-    #[cfg(feature = "movable")]
-    pub(super) pool: Option<Arc<Pool>>,
     pub(super) index: u32,
     pub(super) plan: Placed,
     pub(super) selection: Selection,
@@ -77,8 +73,6 @@ pub(super) fn run(
     let budget = start.budget.clone();
     #[cfg(feature = "movable")]
     let mut steal = start.generator.child(b"steal\0\0\0", 0);
-    #[cfg(feature = "movable")]
-    let pool = start.pool.clone();
     let (owner, report, wake) = match prepare(start, &role) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -90,10 +84,10 @@ pub(super) fn run(
     let mut owner = owner;
     #[cfg(feature = "movable")]
     {
-        if let (Role::Movable(lane), Some(pool)) = (&role, &pool) {
+        if let (Role::Movable(lane), Some(pool)) = (&role, &lifecycle.pool) {
             owner.attach(pool, *lane);
         }
-        let _none = task::use_pool(pool.clone());
+        let _none = task::use_pool(lifecycle.pool.clone());
     }
     let active = Active::new(&lifecycle);
     if ready.send(Ok((report, owner.placer(&budget), wake))).is_err() {
@@ -112,8 +106,8 @@ pub(super) fn run(
         }),
         #[cfg(feature = "movable")]
         (Role::Movable(lane), active) => {
-            let pool = pool.expect("a movable worker has a pool");
-            owner.serve(active, task::serve_pool(&pool, lane, || steal.next_u32()))
+            let pool = lifecycle.pool.as_ref().expect("a movable worker has a pool");
+            owner.serve(active, task::serve_pool(pool, lane, || steal.next_u32()))
         }
     };
     served.map_err(|failure| match failure {
@@ -126,8 +120,6 @@ pub(super) fn run(
 /// thread, so that their memory is local to its node.
 fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHandle), WorkerError> {
     let Start {
-        #[cfg(feature = "movable")]
-            pool: _,
         index: _,
         mut plan,
         selection,

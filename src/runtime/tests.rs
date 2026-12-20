@@ -1033,21 +1033,29 @@ fn a_block_on_that_the_allocator_refuses_gives_its_root_back() {
     }
 }
 
-/// A refusal of the allocator in a clone of a handle gives `Allocation`, not `TooMany`, and keeps
-/// no memory.
+/// The limit covers every handle, even when no local inbox exists. A clone shares
+/// the routes that the runtime published at startup.
 #[test]
-fn a_handle_that_the_allocator_refuses_gives_allocation() {
-    use crate::table::tests::allocations::each_refusal;
+fn handles_share_one_limit_and_allocate_nothing() {
+    use crate::table::tests::allocations::count;
 
-    let runtime = Runtime::builder().local_workers(1).build().unwrap();
-    let handle = runtime.handle().unwrap();
-    let refusals = each_refusal(|| handle.try_clone());
-    assert!(!refusals.is_empty());
-    assert!(
-        refusals
-            .iter()
-            .all(|refusal| *refusal == (HandleRefused::Allocation, 0))
-    );
+    for locals in [0, 2] {
+        let builder = Runtime::builder()
+            .local_workers(locals)
+            .oversubscription(Oversubscription::Allow)
+            .handles(2);
+        #[cfg(feature = "movable")]
+        let builder = builder.movable_workers(1);
+        let runtime = builder.build().unwrap();
+        let before = count();
+        let first = runtime.handle().unwrap();
+        let second = first.try_clone().unwrap();
+        assert_matches!(runtime.handle(), Err(HandleRefused::TooMany));
+        assert_matches!(second.try_clone(), Err(HandleRefused::TooMany));
+        drop(first);
+        let _last = second.try_clone().unwrap();
+        assert_eq!(count(), before);
+    }
 }
 
 /// A timer calls the waker outside the task poll. Its panic fails the worker itself.
@@ -1078,7 +1086,7 @@ fn shutdown_releases_the_peers_and_tasks_of_a_failed_worker() {
     let failed = handle.spawn_on(WorkerId::new(0), fail_worker).unwrap();
     assert_matches!(failed.join_blocking(), TaskOutcome::OwnerFailed(_));
     #[cfg(feature = "movable")]
-    let stranded = {
+    {
         let task = handle.spawn_movable(pending::<()>()).unwrap();
         // The survivor must run the next task. The last failure must end the pending one.
         for _ in 0..2 {
@@ -1090,8 +1098,11 @@ fn shutdown_releases_the_peers_and_tasks_of_a_failed_worker() {
                 TaskOutcome::OwnerFailed(_)
             );
         }
-        task
-    };
+        assert_matches!(task.join_blocking(), TaskOutcome::Cancelled);
+        assert_eq!(handle.spawn_movable(async {}).unwrap_err().reason(), Reason::Closed);
+        // Pool failure alone leaves the healthy local worker open.
+        completed(handle.spawn_on(WorkerId::new(1), || async {}).unwrap().join_blocking());
+    }
     let report = runtime.shutdown();
     assert_eq!(report.workers()[0].outcome(), &Outcome::Panicked);
     assert_eq!(report.workers()[1].outcome(), &Outcome::Joined);
@@ -1100,10 +1111,6 @@ fn shutdown_releases_the_peers_and_tasks_of_a_failed_worker() {
         assert_eq!(report.workers()[2].outcome(), &Outcome::Panicked);
         assert_eq!(report.workers()[3].outcome(), &Outcome::Panicked);
         assert_eq!(report.movable_cancelled(), 1);
-        assert_matches!(
-            core::pin::pin!(stranded.join()).poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(TaskOutcome::Cancelled)
-        );
     }
 }
 
@@ -1441,10 +1448,23 @@ fn an_operation_that_outlives_its_task_ends_5_s_after_the_request_by_default() {
 /// After the start of a shutdown, a spawn refuses with `Reason::Closed` and gives its factory back.
 #[test]
 fn a_spawn_after_the_start_of_a_shutdown_refuses_with_closed() {
-    let runtime = Runtime::builder().local_workers(1).build().unwrap();
+    let builder = Runtime::builder()
+        .local_workers(1)
+        .oversubscription(Oversubscription::Allow);
+    #[cfg(feature = "movable")]
+    let builder = builder.movable_workers(1);
+    let runtime = builder.build().unwrap();
     let mut handle = runtime.handle().unwrap();
-    let _report = runtime.shutdown();
-    let refused = handle.spawn_on(WorkerId::new(0), || async { 7 }).unwrap_err();
+    // Pause shutdown between closing admission and waking the local inbox.
+    runtime.lifecycle.close(Drain::Now);
+    let local = handle.spawn_on(WorkerId::new(0), || async { 7 });
+    #[cfg(feature = "movable")]
+    let movable = handle.spawn_movable(async {});
+    stop(runtime.lifecycle.routes());
+    drop(runtime);
+    #[cfg(feature = "movable")]
+    assert_eq!(movable.unwrap_err().reason(), Reason::Closed);
+    let refused = local.unwrap_err();
     assert_eq!(refused.reason(), Reason::Closed);
     let factory = refused.into_future();
     let mut future = core::pin::pin!(factory());

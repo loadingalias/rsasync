@@ -476,7 +476,7 @@ pub(super) struct Local {
     closed: Cell<bool>,
     /// A worker also refuses spawns from a poll that spans the shutdown request.
     #[cfg(local_io)]
-    pub(super) lifecycle: core::cell::OnceCell<Arc<super::Lifecycle>>,
+    pub(super) lifecycle: core::cell::OnceCell<Arc<crate::runtime::Lifecycle>>,
     /// The waker of the root future of each `block_on`, which `new` makes once.
     root: Waker,
     /// The poll budget of each poll of a task or of the root (`crate::coop`).
@@ -736,7 +736,7 @@ impl Local {
     pub(super) fn closed(&self) -> bool {
         #[cfg(local_io)]
         if let Some(lifecycle) = self.lifecycle.get() {
-            return self.closed.get() || lifecycle.drain.get().is_some();
+            return self.closed.get() || lifecycle.closed();
         }
         self.closed.get()
     }

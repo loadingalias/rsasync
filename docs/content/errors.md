@@ -72,7 +72,6 @@ The errors of `rsasync::runtime`, on Linux (see [Runtime](runtime.md)).
 | `BlockOnError<F>` | `Runtime::block_on` got no task tables or timers, and `into_root` gives the root back, or its driver did not start (`Start`, with the `driver::Error`), or its driver failed (`Driver`) | See [Run the calling thread with block_on](runtime.md#run-the-calling-thread-with-block_on) |
 | `GroupError` | `Handle::tcp_group` or `Handle::udp_group` started no group: `Budget`, `Allocation`, or `Channel` for the state of the start, or `Spawn`, `Refused`, `Bind`, or `Ended` with the worker | See [Bind one socket on each worker](runtime.md#bind-one-socket-on-each-worker). Each member that bound closed |
 | `HandleRefused::TooMany` | `Builder::handles` handles exist | Drop a handle, or give a larger limit |
-| `HandleRefused::Allocation` | The allocator did not give the memory of the handle | Try again when memory is free |
 
 ## Channels
 

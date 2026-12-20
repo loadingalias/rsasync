@@ -322,8 +322,7 @@ impl<T> Sender<T> {
         })
     }
 
-    /// Stop a worker inbox while other handles still own senders. A waiting receiver
-    /// must recheck the closed bit even when no job arrives.
+    /// Stop a shared worker inbox. Wake the receiver even when no job arrives.
     #[cfg(local_io)]
     pub(crate) fn close(&self) {
         self.shared.close();
@@ -332,10 +331,7 @@ impl<T> Sender<T> {
 
     /// Sends `value` if a slot is free and the channel is open. Otherwise the value comes back.
     pub fn try_send(&mut self, value: T) -> Result<(), TrySendError<T>> {
-        self.send_now(value).map_err(|(refusal, value)| match refusal {
-            Refusal::Full => TrySendError::Full(value),
-            Refusal::Closed => TrySendError::Closed(value),
-        })
+        self.send_now(value)
     }
 
     /// Gives a future that waits for a free slot and then sends `value`. The future holds the
@@ -426,13 +422,13 @@ impl<T> Sender<T> {
         }
     }
 
-    /// Claims a slot, writes `value` into it, and publishes it.
-    fn send_now(&self, value: T) -> Result<(), (Refusal, T)> {
+    /// Worker handles share a sender. This path claims a ring slot directly and
+    /// never uses the sender's wait place.
+    pub(crate) fn send_now(&self, value: T) -> Result<(), TrySendError<T>> {
         match self.claim(1) {
-            Ok(position) => self
-                .send_claimed(position, value)
-                .map_err(|value| (Refusal::Closed, value)),
-            Err(refusal) => Err((refusal, value)),
+            Ok(position) => self.send_claimed(position, value).map_err(TrySendError::Closed),
+            Err(Refusal::Full) => Err(TrySendError::Full(value)),
+            Err(Refusal::Closed) => Err(TrySendError::Closed(value)),
         }
     }
 
@@ -461,7 +457,7 @@ impl<T> Sender<T> {
         register: impl FnOnce(&Waiter),
     ) -> Result<Result<(), SendError<T>>, T> {
         let result = match self.send_now(value) {
-            Err((Refusal::Full, value)) => {
+            Err(TrySendError::Full(value)) => {
                 let shared = &*self.shared;
                 register(shared.senders.waiter(self.place));
                 *waits = true;
@@ -470,7 +466,7 @@ impl<T> Sender<T> {
                 // this change reads that receive, and the retry sees the free slot (module docs).
                 shared.head.0.fetch_or(SENDERS_WAIT, Ordering::AcqRel);
                 match self.send_now(value) {
-                    Err((Refusal::Full, value)) => return Err(value),
+                    Err(TrySendError::Full(value)) => return Err(value),
                     result => result,
                 }
             }
@@ -480,7 +476,7 @@ impl<T> Sender<T> {
             self.shared.senders.unwait(self.place, false);
             *waits = false;
         }
-        Ok(result.map_err(|(_, value)| SendError(value)))
+        Ok(result.map_err(|(TrySendError::Full(value) | TrySendError::Closed(value))| SendError(value)))
     }
 }
 

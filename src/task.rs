@@ -204,7 +204,7 @@ pub(crate) use owner::MAX_SLOTS;
 ))]
 pub(crate) use pool::{Place, Pool, serve as serve_pool};
 #[cfg(local_io)]
-pub(crate) use ring::{Active, Drain, Ended, Failure, Lifecycle, RingOwner, settle_wakes};
+pub(crate) use ring::{Drain, Ended, Failure, RingOwner, settle_wakes};
 
 use owner::{Enter, Local};
 use slot::TaskRef;

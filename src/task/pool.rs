@@ -974,6 +974,8 @@ impl Pool {
         let mut current = self.admission.load(Ordering::Relaxed);
         loop {
             if current & CLOSED != 0 {
+                // A later local spawn must see the deadline published before this close.
+                atomic::fence(Ordering::Acquire);
                 return Err(Reason::Closed);
             }
             if current >= u64::from(self.slots) {
@@ -1112,6 +1114,11 @@ impl Pool {
         self.cancelled.load(Ordering::Relaxed)
     }
 
+    /// Read the close that stops admission and wakes the monitor.
+    pub(crate) fn closed(&self) -> bool {
+        self.admission.load(Ordering::Acquire) & CLOSED != 0
+    }
+
     /// Whether the pool closed and no task remains.
     fn ended(&self) -> bool {
         // Ordering: `Acquire` reads the release of the end of the last task.
@@ -1162,8 +1169,7 @@ impl Pool {
                 Look::Busy => thread::sleep(INTERVAL),
                 _ => thread::park(),
             }
-            // Ordering: `Acquire` reads the close, which unparks this thread after it.
-            if self.admission.load(Ordering::Acquire) & CLOSED != 0 {
+            if self.closed() {
                 return;
             }
             look = self.look(
