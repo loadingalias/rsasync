@@ -626,6 +626,7 @@ To finish application work gracefully, signal and join those tasks before you ca
 | `worker.outcome()` | How the thread of the worker ended: `Joined`, `Failed`, or `Panicked` |
 | `worker.cancelled()` | Local tasks that shutdown cancelled, including queued factories that never ran |
 | `worker.debt()` | The operations that still ran at the end of the grace period. Each one ended before the shutdown returned |
+| `worker.detached()`, `worker.resets()` | On Linux, the closes of streams that returned with a pending [zero-copy release](tcp.md#close-with-a-pending-release), and the resets that ended such a wait |
 | `worker.sent()` | The bytes that dropped sends had sent when the shutdown closed their resources, counted from the start of the shutdown: of the resources of the tasks of the worker, and of each movable resource whose send started on the worker. A count that a send or a half-close already gave you with [`WriteFailed`](tcp.md#a-failed-write-direction) is not in it. With `Failed` or `Panicked`, 0 |
 | `worker.kept()` | The children with `End::Keep` that still ran at teardown. On Unix, the driver no longer reaps them. On Windows, the driver closed its process handles. See [End policy](processes.md#end-policy-and-teardown). |
 

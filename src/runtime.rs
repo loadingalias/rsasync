@@ -415,6 +415,12 @@ impl Builder {
         };
         // The clock of the grace period of the shutdown.
         let clock = NativeClock::new(Suspend::Pauses).map_err(|error| fail(Cause::Clock(error)))?;
+        // The drain limit of a stream that closes with a pending zero-copy release is the grace
+        // period, on the same clock, so the runtime adds no setting.
+        #[cfg(linux_kernel)]
+        let drivers = self.driver.drain_limit(self.grace, Suspend::Pauses);
+        #[cfg(not(linux_kernel))]
+        let drivers = self.driver;
         let host = topology::discover().map_err(|_| fail(Cause::Allocation))?;
         // The compute threads run their jobs on the CPUs of the workers.
         let compute_threads = self.compute.map_or(0, blocking::Config::thread_count);
@@ -482,7 +488,7 @@ impl Builder {
                 selection: self.selection,
                 budget: budget.clone(),
                 slots: self.task_slots,
-                driver: self.driver,
+                driver: drivers,
                 timers: self.timers,
                 generator: generator.child(b"worker\0\0", u64::from(index)),
                 blocking: submitter.clone(),
@@ -518,7 +524,7 @@ impl Builder {
             clock,
             budget,
             slots: self.task_slots,
-            driver: self.driver,
+            driver: drivers,
             receive_buffers: self.receive_buffers,
             timers: self.timers,
             generator,
@@ -1484,6 +1490,22 @@ impl WorkerShutdown {
     #[must_use]
     pub const fn kept(&self) -> u32 {
         self.ended.kept
+    }
+
+    /// The closes of streams of this worker that returned while a zero-copy send still waited for
+    /// its release, with the streams that the shutdown closed in that state.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn detached(&self) -> u32 {
+        self.ended.detached
+    }
+
+    /// The resets that ended the wait of such a stream for its peer: one grace period after its
+    /// close, or at the shutdown.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn resets(&self) -> u32 {
+        self.ended.resets
     }
 
     /// Whether the grace period ended while an operation of this worker still ran.

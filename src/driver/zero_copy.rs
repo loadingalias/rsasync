@@ -393,21 +393,31 @@ impl Driver {
         if detached.clock.is_none() {
             detached.clock = NativeClock::new(detached.suspend).ok();
         }
-        let deadline = detached
-            .clock
-            .and_then(|clock| clock.now().checked_add(detached.limit).ok())
-            .map(Deadline::at);
+        let Some(clock) = detached.clock else {
+            return self.reset(resource);
+        };
+        // A limit after the last instant of the clock never comes: only teardown resets then.
+        let Ok(limit) = clock.now().checked_add(detached.limit) else {
+            return;
+        };
         // A full list first drops the streams that ended, so it has at most one entry for each
         // resource slot.
         if detached.waiting.len() == detached.waiting.capacity() {
             detached.waiting.retain(|&(waiting, _)| resources.detached(waiting));
         }
-        match deadline {
-            Some(deadline) if detached.waiting.try_reserve(1).is_ok() => {
-                detached.waiting.push_back((resource, deadline));
-            }
-            _ => self.reset(resource),
+        if detached.waiting.try_reserve(1).is_ok() {
+            detached.waiting.push_back((resource, Deadline::at(limit)));
+        } else {
+            self.reset(resource);
         }
+    }
+
+    /// The earliest drain limit as the end of a wait of the owner of this driver, which turns the
+    /// driver then. `None` when no detached stream waits for its limit.
+    #[cfg(local_io)]
+    pub(crate) fn drain_until(&self) -> Option<crate::clock::Until> {
+        let &(_, deadline) = self.detached.waiting.front()?;
+        crate::clock::Until::checked(deadline.instant(), self.detached.clock?)
     }
 
     /// Resets each detached stream whose drain limit passed, and gives the earliest limit that

@@ -249,14 +249,16 @@ before the close.
 
 | Setting or result | Use |
 | --- | --- |
-| `Config::drain_limit(limit, suspend)` | The drain limit, and the suspend rule of the native clock that counts it. The default is 5 s on the clock that pauses with the system |
+| `Config::drain_limit(limit, suspend)` | The drain limit, and the suspend rule of the native clock that counts it. The default is 5 s on the clock that pauses with the system. A runtime sets it to its grace period |
 | `Turn::deadline()` | The earliest drain limit of a stream that still waits, or `None`. Turn the driver at that instant: that turn resets the connection |
 | `Teardown::detached()`, `Teardown::resets()` | The closes that returned with a pending release, and the resets that ended such a wait |
 
 - A reset is not a release. Each payload stays with the driver until the notice of the kernel.
 - `Driver::teardown` waits for no peer. It resets each stream that still waits for a release.
-- The driver resets only in a turn. In a runtime, a worker that sleeps does not wake for a drain
-  limit. Its next turn resets the connection.
+- The driver resets only in a turn. With the driver alone, wait at most until `Turn::deadline()`.
+- In a runtime, the drain limit is the [grace period](runtime.md#start-a-runtime). A worker wakes
+  for it. `WorkerShutdown::detached()` and `WorkerShutdown::resets()` count the closes and the
+  resets of each worker.
 - The close of a UDP socket waits for its releases, because they need no peer.
 
 ## Send in order through a queue

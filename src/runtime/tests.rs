@@ -1433,6 +1433,70 @@ fn an_operation_that_outlives_its_task_ends_at_the_grace_period_of_the_builder()
     assert_eq!((report.workers()[0].debt(), report.workers()[0].cancelled()), (1, 0));
 }
 
+/// The drain limit of a stream that closes with a pending zero-copy release is the grace period
+/// of the runtime. A worker with no other work wakes for it and resets the connection, so the
+/// release comes while the peer reads no byte. The report of the worker counts the close and the
+/// reset.
+#[cfg(linux_kernel)]
+#[test]
+fn a_sleeping_worker_resets_a_detached_stream_at_the_grace_period() {
+    use crate::buffer::{Buffer as _, Lease};
+    use crate::local::{TcpListener, TcpStream};
+
+    const GRACE: Duration = Duration::from_millis(300);
+    const FILL: usize = 128 << 10;
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(Backend::IoUring))
+        .grace_period(GRACE)
+        .local_workers(1)
+        .build()
+        .unwrap();
+    let mut handle = runtime.handle().unwrap();
+    let task = handle
+        .spawn_on(WorkerId::new(0), || async {
+            // The peer has the smallest receive buffer and reads no byte, and a copy send holds
+            // the send queue, so the release of the zero-copy send waits for the peer.
+            let small = driver::TcpOptions {
+                receive_buffer: Some(1),
+                ..driver::TcpOptions::default()
+            };
+            let large = driver::TcpOptions {
+                send_buffer: Some(256 << 10),
+                ..driver::TcpOptions::default()
+            };
+            let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), small)
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let connect = TcpStream::connect(listener.local_addr(), large).unwrap();
+            let (_peer, _) = listener.accept().unwrap().await.unwrap().unwrap();
+            let mut stream = connect.await.unwrap().unwrap();
+            let fill = stream.send(Lease::from(alloc::vec![0; FILL])).unwrap();
+            assert_eq!(fill.await.unwrap().0.unwrap(), FILL, "the send queue is too small");
+            let (send, release) = stream.send_zero_copy(Lease::from(alloc::vec![1; 4096])).unwrap();
+            assert_eq!(send.await.unwrap().unwrap(), 4096);
+            let start = std::time::Instant::now();
+            stream.close().unwrap().await.unwrap();
+            // No other event wakes this worker: only the drain limit ends its sleep.
+            let (_, lease) = release.await.unwrap();
+            (start.elapsed(), lease.bytes().len())
+        })
+        .unwrap();
+    let TaskOutcome::Completed((elapsed, len)) = task.join_blocking() else {
+        panic!("the task did not complete");
+    };
+    assert!(
+        elapsed >= GRACE && len == 4096,
+        "the release came {elapsed:?} after the close"
+    );
+    let report = runtime.shutdown();
+    let [worker] = report.workers() else {
+        panic!("the runtime has one worker");
+    };
+    assert_eq!((worker.detached(), worker.resets()), (1, 1));
+}
+
 /// With no grace period of the builder, the operation that outlives its task ends 5 s after the
 /// request.
 #[test]

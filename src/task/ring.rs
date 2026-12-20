@@ -149,6 +149,9 @@ impl RingOwner {
             };
             // The turn can consume the last worker's wake. Check again before parking.
             if !driver.turn().map_err(Failure::Driver)?.more() && needed(&driver) {
+                // A detached stream at its drain limit needs a turn, which resets it.
+                #[cfg(linux_kernel)]
+                let until = earliest(until, driver.drain_until());
                 match until {
                     Some(until) => driver.wait_to(until),
                     None => driver.wait(),
@@ -162,6 +165,10 @@ impl RingOwner {
             debt: teardown.cancelled(),
             kept: teardown.kept(),
             expired,
+            #[cfg(linux_kernel)]
+            detached: teardown.detached(),
+            #[cfg(linux_kernel)]
+            resets: teardown.resets(),
         })
     }
 
@@ -221,6 +228,21 @@ pub(crate) struct Ended {
     pub(crate) kept: u32,
     /// The deadline came while an operation still ran.
     pub(crate) expired: bool,
+    /// The closes that returned while a zero-copy send of the stream waited for its release.
+    #[cfg(linux_kernel)]
+    pub(crate) detached: u32,
+    /// The resets that ended the wait of such a stream for its peer.
+    #[cfg(linux_kernel)]
+    pub(crate) resets: u32,
+}
+
+/// The earlier end of two waits.
+#[cfg(linux_kernel)]
+fn earliest(first: Option<Until>, second: Option<Until>) -> Option<Until> {
+    match (first, second) {
+        (Some(first), Some(second)) if second.remaining() < first.remaining() => Some(second),
+        (first, second) => first.or(second),
+    }
 }
 
 /// Why the owner of a home that can have a ring failed.
@@ -269,6 +291,9 @@ impl Drive<'_> {
         let _use = local.use_driver();
         // The turn of `drive` can wake a task of another home after its own flush.
         flush(local, driver);
+        // A detached stream at its drain limit needs a turn, which resets it.
+        #[cfg(linux_kernel)]
+        let until = earliest(until, driver.drain_until());
         match until {
             Some(until) => driver.wait_to(until),
             None => driver.wait(),
