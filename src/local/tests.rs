@@ -648,7 +648,8 @@ fn a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend: B
         .unwrap();
 }
 
-/// Close drains both leases before the caller polls either report. The reports can outlive the socket.
+/// Close waits for both notices before the caller polls either release. Each release outlives
+/// the socket and gives the lease of its own send.
 #[cfg(linux_kernel)]
 #[test]
 fn local_zero_copy_udp_reports_survive_close_of_the_socket_and_its_halves() {
@@ -679,8 +680,9 @@ fn local_zero_copy_udp_reports_survive_close_of_the_socket_and_its_halves() {
                 assert_eq!(data.bytes(), expected);
             }
             socket.close().unwrap().await.unwrap();
-            for report in [second, first] {
-                assert_eq!(report.await.unwrap(), crate::driver::SendUsage::Copied);
+            for (release, sent) in [(second, b"two"), (first, b"one")] {
+                let (usage, lease) = release.await.unwrap();
+                assert_eq!((usage, lease.bytes()), (crate::driver::SendUsage::Copied, &sent[..]));
             }
         })
         .unwrap();

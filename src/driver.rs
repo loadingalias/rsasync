@@ -686,9 +686,9 @@ pub(crate) enum Payload {
     /// The send result no longer owns the datagram.
     #[cfg(linux_kernel)]
     SentTo(io::Result<usize>),
-    /// The kernel released the send buffer.
+    /// The kernel no longer uses the lease of a zero-copy send, and its release future takes it.
     #[cfg(linux_kernel)]
-    Usage(SendUsage),
+    Released(SendUsage, Lease),
     /// The datagrams of a batch, and its progress while its completions come.
     Batch { batch: udp::Batch, progress: udp::Progress },
     /// The paths of a rename or an unlink, which the kernel reads: C strings, and UTF-16 strings on

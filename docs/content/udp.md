@@ -100,18 +100,19 @@ A socket or device can still copy the data. No size threshold selects this path 
 1. Call `let (sent, release) = driver.send_to_zero_copy(&mut socket, datagram)?;`.
    A local task can call `socket.send_to_zero_copy(datagram)` or use the write half.
 2. Drive `sent` to get the datagram count or send error. You can now send again.
-3. Drive `release` for the copy report, or drop it to discard the report.
+3. Drive `release` for the copy report and the lease: `let (usage, lease) = release.await?;`.
+   Drop `release` to discard both. The driver then drops the lease after the kernel releases it.
    Keep driving the home until it releases each lease, even after an error.
 
-| `driver::SendUsage` | When the driver releases the lease |
+| `driver::SendUsage` | When `release` gives the lease |
 | --- | --- |
 | `Copied` | The kernel sends a notice that it copied some or all of the data. |
 | `ZeroCopy` | The kernel sends a notice without the copy flag. |
-| `NoNotice` | The send ends without a promised notice. The result releases the lease. |
+| `NoNotice` | The send ends without a promised notice, for example after a cancel before its submission. The lease is free at the send result. |
 
 A send reserves two operation slots. A notice keeps the send identity valid after the caller takes the result.
-The driver releases the lease when the notice arrives, even if the caller never polls `release`.
-You can read the report after socket close. Close waits for the notices and does not need a peer response.
+A lease stays with `release` until the caller takes it or drops `release`. Its pool slot and its charge stay in use until then.
+You can take the release after socket close. Close waits for the notices and does not need a peer response.
 
 A refusal returns the datagram in `error.into_inner()`. Use `send_to` on `Reason::Unsupported`.
 On `Reason::Operations`, collect or drop outstanding reports and turn the driver to reclaim slots.

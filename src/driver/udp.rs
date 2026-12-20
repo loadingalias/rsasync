@@ -97,8 +97,8 @@ use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 /// ```
 #[derive(Debug)]
 pub struct UdpSocket {
-    read: ReadHalf,
-    write: WriteHalf,
+    read: ReadHalf<[(); 0]>,
+    write: WriteHalf<[(); 0]>,
     local: SocketAddr,
 }
 
@@ -698,8 +698,8 @@ pub(crate) fn bound(result: i32, held: &mut Held) -> Option<io::Result<UdpSocket
             .and_then(|(peer, len)| peer.to_socket_addr(*len))
             .ok_or(io::ErrorKind::InvalidData)?;
         Ok(UdpSocket {
-            read: ReadHalf { resource },
-            write: WriteHalf { resource },
+            read: ReadHalf::new(resource),
+            write: WriteHalf::new(resource),
             local,
         })
     }))
@@ -731,7 +731,7 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the datagram, when the driver has no room for the operation.
-    pub fn send_to<'a, W: AsMut<WriteHalf>>(
+    pub fn send_to<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
         datagram: Datagram,
@@ -752,7 +752,7 @@ impl Driver {
     /// A refusal, with the batch, when the driver has no room for the operation or its queue has
     /// no room for each datagram. A batch of more datagrams than the queue has entries always
     /// refuses with [`Reason::Queue`].
-    pub fn send_batch<'a, W: AsMut<WriteHalf>>(
+    pub fn send_batch<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
         datagrams: Datagrams,
@@ -775,7 +775,7 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the buffer, when the driver has no room for the operation.
-    pub fn recv_from<'a, R: AsMut<ReadHalf>>(
+    pub fn recv_from<'a, R: AsMut<ReadHalf> + ?Sized>(
         &mut self,
         reader: &'a mut R,
         buffer: Backing,
@@ -791,7 +791,7 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal when the driver has no provided buffers or no room for the operation.
-    pub fn recv_selected_from<'a, R: AsMut<ReadHalf>>(
+    pub fn recv_selected_from<'a, R: AsMut<ReadHalf> + ?Sized>(
         &mut self,
         reader: &'a mut R,
     ) -> Result<Operation<'a, io::Result<(Received, Backing)>>, Refused<()>> {
@@ -818,7 +818,7 @@ impl Driver {
     /// A refusal, with `arrivals`, when the driver has no provided buffers, no room for the
     /// operation, or no room in its queue for each receive. An `arrivals` with a capacity above the
     /// entries of the queue always refuses with [`Reason::Queue`].
-    pub fn recv_batch<'a, R: AsMut<ReadHalf>>(
+    pub fn recv_batch<'a, R: AsMut<ReadHalf> + ?Sized>(
         &mut self,
         reader: &'a mut R,
         arrivals: Arrivals,

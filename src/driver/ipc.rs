@@ -116,8 +116,8 @@ const OWNER_ONLY: u16 = 0o600;
 /// ```
 #[derive(Debug)]
 pub struct IpcStream {
-    read: ReadHalf,
-    write: WriteHalf,
+    read: ReadHalf<[(); 0]>,
+    write: WriteHalf<[(); 0]>,
 }
 
 /// The output of a bind of an IPC listener.
@@ -139,8 +139,8 @@ pub(crate) fn ipc_connected(result: i32, held: &mut Held) -> Option<io::Result<I
 impl IpcStream {
     fn new(resource: Resource) -> Self {
         Self {
-            read: ReadHalf { resource },
-            write: WriteHalf { resource },
+            read: ReadHalf::new(resource),
+            write: WriteHalf::new(resource),
         }
     }
 

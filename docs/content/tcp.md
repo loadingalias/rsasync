@@ -40,12 +40,15 @@ when no listener has the port, or `OutOfMemory` when each resource slot of the d
 
 A refusal gives a `Reason`: `Operations` (each operation slot is in use), `Queue` (the submission
 queue stays full), `Resource` (the driver does not own the socket), or `Buffers`. A release gives
-`Busy`, or `NotTcp` when a swap put the read half of a UDP socket or a pipe in the stream. An adopt
-gives `NotTcp`, `Resources`, or `Register`.
+`Busy`, and an adopt gives `NotTcp`, `Resources`, or `Register`.
 
 `TcpStream::split` gives the read half and the write half, so that a receive and a send can run at
 one time. A receive and a send take the stream or its half: `driver.recv(&mut stream, ...)` and
 `driver.recv(reader, ...)` are the same operation.
+
+`ReadHalf` and `WriteHalf` are unsized types, so `mem::swap` cannot exchange the halves of two
+sockets. A generic function that takes a half needs the `?Sized` bound, for example
+`fn send_it<W: AsMut<WriteHalf> + ?Sized>(writer: &mut W)`.
 
 ## Bind and listen
 

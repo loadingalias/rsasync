@@ -1737,13 +1737,13 @@ impl Driver {
         self.resources.unreserve(reserved);
         let mut pipe = |end: Option<PipeEnd>| self.resources.adopt_pipe(end?).ok();
         let stdin = pipe(stdin).map(|resource| PipeWriter {
-            write: WriteHalf { resource },
+            write: WriteHalf::new(resource),
         });
         let stdout = pipe(stdout).map(|resource| PipeReader {
-            read: ReadHalf { resource },
+            read: ReadHalf::new(resource),
         });
         let stderr = pipe(stderr).map(|resource| PipeReader {
-            read: ReadHalf { resource },
+            read: ReadHalf::new(resource),
         });
         Child {
             stdin,

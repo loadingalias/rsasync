@@ -2558,7 +2558,8 @@ fn udp(driver: &mut Driver, address: &str, options: UdpOptions) -> UdpSocket {
 }
 
 /// Keep the first notice until after the second send and its release. A failed result with MORE
-/// has the same lifetime as a successful one. A copy on loopback still needs its notice.
+/// has the same lifetime as a successful one. A copy on loopback still needs its notice. Each
+/// release gives its own lease, and the driver does not drop it.
 #[cfg(linux_kernel)]
 #[test]
 fn zero_copy_udp_releases_each_lease_at_its_notice_and_close_waits_for_the_last() {
@@ -2589,8 +2590,13 @@ fn zero_copy_udp_releases_each_lease_at_its_notice_and_close_waits_for_the_last(
         "the first notice blocked the second submission"
     );
     assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
-    assert!(taken(&second).is_empty(), "released at the successful send result");
-    assert_eq!(drive(&mut driver, other).unwrap(), super::SendUsage::Copied);
+    let (usage, lease) = drive(&mut driver, other).unwrap();
+    assert_eq!(usage, super::SendUsage::Copied);
+    assert!(
+        taken(&second).is_empty(),
+        "the driver dropped a lease that its release gives"
+    );
+    drop(lease);
     assert_eq!(taken(&second), ["released"]);
     let (received, bytes) = receive(&mut driver, &mut receiver, 4096);
     assert_eq!(received.metadata.ecn, Some(Ecn::Ect0));
@@ -2603,16 +2609,20 @@ fn zero_copy_udp_releases_each_lease_at_its_notice_and_close_waits_for_the_last(
     assert!(taken(&first).is_empty());
     driver.control().unwrap().deliver(id).unwrap();
     drive(&mut driver, close).unwrap();
+    let (usage, lease) = drive(&mut driver, release).unwrap();
+    assert_eq!(usage, super::SendUsage::Copied);
+    assert!(taken(&first).is_empty());
+    drop(lease);
     assert_eq!(taken(&first), ["released"]);
-    assert_eq!(drive(&mut driver, release).unwrap(), super::SendUsage::Copied);
     driver.control().unwrap().repeat(id).unwrap();
     driver.turn().unwrap();
     driver.teardown().unwrap();
     assert!(taken(&first).is_empty() && taken(&second).is_empty());
 }
 
-/// A send that waits for a dropped send has no kernel request. Its cancel releases the buffer
-/// immediately. Teardown must still drain the dropped send even if nobody reads its report.
+/// A send that waits for a dropped send has no kernel request. Its cancel gives the buffer back
+/// immediately, through its release. Teardown must still drain the dropped send, and the driver
+/// drops the lease of a dropped release.
 #[cfg(linux_kernel)]
 #[test]
 fn zero_copy_udp_cancellation_before_submission_needs_no_notice() {
@@ -2632,8 +2642,11 @@ fn zero_copy_udp_cancellation_before_submission_needs_no_notice() {
     assert_eq!(driver.queue.unsubmitted(), 0);
     send.cancel();
     drive(&mut driver, send).unwrap().unwrap_err();
+    let (usage, lease) = drive(&mut driver, report).unwrap();
+    assert_eq!(usage, super::SendUsage::NoNotice);
+    assert!(lease.bytes() == numbered(1, 4096) && taken(&waiting).is_empty());
+    drop(lease);
     assert_eq!(taken(&waiting), ["released"]);
-    assert_eq!(drive(&mut driver, report).unwrap(), super::SendUsage::NoNotice);
     assert!(taken(&first).is_empty());
     driver.teardown().unwrap();
     assert_eq!(taken(&first), ["released"]);
@@ -2698,7 +2711,7 @@ fn zero_copy_udp_keeps_a_registered_view_until_its_own_notice() {
     );
     assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
     driver.control().unwrap().deliver(id).unwrap();
-    assert_eq!(drive(&mut driver, release).unwrap(), super::SendUsage::Copied);
+    assert_eq!(drive(&mut driver, release).unwrap().0, super::SendUsage::Copied);
 
     let (send, release) = driver
         .send_to_zero_copy(&mut socket, datagram(pool.acquire().unwrap()))
@@ -2712,41 +2725,6 @@ fn zero_copy_udp_keeps_a_registered_view_until_its_own_notice() {
     drive(&mut driver, release).unwrap();
     drop(pool);
     assert_eq!(budget.available(), budget.bound());
-    driver.teardown().unwrap();
-}
-
-/// A swap of read halves makes a stream handle name a UDP socket. The release refuses that handle
-/// and the driver keeps the socket. On Linux, a later release notice still finds its socket.
-#[test]
-fn release_stream_refuses_a_read_half_that_names_a_udp_socket() {
-    let mut driver = driver(Config::new().delivery(Delivery::Controlled).completions_per_turn(1));
-    let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
-    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
-    #[cfg(linux_kernel)]
-    let (log, id, release) = {
-        let log = Log::default();
-        let datagram = Datagram::new(recorded_lease(&log, 0), socket.local_addr());
-        let (send, release) = driver.send_to_zero_copy(&mut socket, datagram).unwrap();
-        let id = send.id();
-        assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
-        driver.control().unwrap().hold(id).unwrap();
-        (log, id, release)
-    };
-    mem::swap(stream.split().0, socket.split().0);
-    let refused = driver
-        .release_stream(stream)
-        .expect_err("the read half names a UDP socket");
-    assert_eq!(refused.reason(), Reason::NotTcp);
-    mem::swap(refused.into_inner().split().0, socket.split().0);
-    #[cfg(linux_kernel)]
-    {
-        assert!(taken(&log).is_empty(), "released before the notice");
-        driver.control().unwrap().deliver(id).unwrap();
-        drive(&mut driver, release).unwrap();
-        assert_eq!(taken(&log), ["released"]);
-    }
-    let close = driver.close_udp(socket).expect("the driver still owns the socket");
-    drive(&mut driver, close).unwrap();
     driver.teardown().unwrap();
 }
 

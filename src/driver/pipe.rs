@@ -85,7 +85,7 @@ use super::{Driver, Operation, Reason, Refused, Resource};
 /// ```
 #[derive(Debug)]
 pub struct PipeReader {
-    pub(super) read: ReadHalf,
+    pub(super) read: ReadHalf<[(); 0]>,
 }
 
 impl PipeReader {
@@ -107,7 +107,7 @@ impl PipeReader {
 /// `ERROR_NO_DATA`, which is `BrokenPipe` too.
 #[derive(Debug)]
 pub struct PipeWriter {
-    pub(super) write: WriteHalf,
+    pub(super) write: WriteHalf<[(); 0]>,
 }
 
 impl PipeWriter {
@@ -154,7 +154,7 @@ impl Driver {
     pub fn adopt_reader(&mut self, end: End) -> Result<PipeReader, Refused<End>> {
         let resource = self.adopt_pipe(end, true)?;
         Ok(PipeReader {
-            read: ReadHalf { resource },
+            read: ReadHalf::new(resource),
         })
     }
 
@@ -173,7 +173,7 @@ impl Driver {
     pub fn adopt_writer(&mut self, end: End) -> Result<PipeWriter, Refused<End>> {
         let resource = self.adopt_pipe(end, false)?;
         Ok(PipeWriter {
-            write: WriteHalf { resource },
+            write: WriteHalf::new(resource),
         })
     }
 

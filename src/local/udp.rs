@@ -98,7 +98,8 @@ impl UdpSocket {
         submit(datagram, |driver, datagram| driver.send_to(socket, datagram)).map(Operation::home)
     }
 
-    /// Send a datagram and get a separate release report. See [`Driver::send_to_zero_copy`].
+    /// Send a datagram and get a separate release, which gives the lease back. See
+    /// [`Driver::send_to_zero_copy`].
     ///
     /// # Errors
     ///
@@ -356,19 +357,21 @@ impl ReadHalf<'_> {
 
 #[cfg(linux_kernel)]
 fn zero_copy(
-    writer: &mut impl AsMut<driver::WriteHalf>,
+    writer: &mut (impl AsMut<driver::WriteHalf> + ?Sized),
     datagram: Datagram,
 ) -> Result<(Operation<'_, io::Result<usize>>, driver::Release), Refused<Datagram>> {
     submit(datagram, |driver, datagram| driver.send_to_zero_copy(writer, datagram))
         .map(|(send, release)| (Operation::home(send), release))
 }
 
-fn selected(reader: &mut impl AsMut<driver::ReadHalf>) -> Result<Operation<'_, driver::SelectedFrom>, Refused<()>> {
+fn selected(
+    reader: &mut (impl AsMut<driver::ReadHalf> + ?Sized),
+) -> Result<Operation<'_, driver::SelectedFrom>, Refused<()>> {
     submit((), |driver, ()| driver.recv_selected_from(reader)).map(Operation::home)
 }
 
 fn batch(
-    reader: &mut impl AsMut<driver::ReadHalf>,
+    reader: &mut (impl AsMut<driver::ReadHalf> + ?Sized),
     arrivals: Arrivals,
 ) -> Result<Operation<'_, (io::Result<usize>, Arrivals)>, Refused<Arrivals>> {
     submit(arrivals, |driver, arrivals| driver.recv_batch(reader, arrivals)).map(Operation::home)

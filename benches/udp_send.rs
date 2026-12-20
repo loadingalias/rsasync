@@ -72,7 +72,7 @@ mod measure {
                 Mode::Plain | Mode::Registered => {
                     let (sent, release) = socket.send_to_zero_copy(packet)?;
                     assert_eq!(sent.await??, 1);
-                    match release.await? {
+                    match release.await?.0 {
                         SendUsage::ZeroCopy => {}
                         SendUsage::Copied => copies += 1,
                         SendUsage::NoNotice => return Err("missing copy report".into()),

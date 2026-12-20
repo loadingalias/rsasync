@@ -243,15 +243,15 @@ impl Accepts {
 /// ```
 #[derive(Debug)]
 pub struct TcpStream {
-    read: ReadHalf,
-    write: WriteHalf,
+    read: ReadHalf<[(); 0]>,
+    write: WriteHalf<[(); 0]>,
 }
 
 impl TcpStream {
     fn new(resource: Resource) -> Self {
         Self {
-            read: ReadHalf { resource },
-            write: WriteHalf { resource },
+            read: ReadHalf::new(resource),
+            write: WriteHalf::new(resource),
         }
     }
 
@@ -268,17 +268,38 @@ impl TcpStream {
 }
 
 /// The read half of a [`TcpStream`], and on Linux of a `UdpSocket` or a `PipeReader`: its receives
-/// borrow it.
+/// borrow it. The type is unsized, so safe code cannot swap the halves of two sockets:
+///
+/// ```compile_fail,E0277
+/// fn swap(one: &mut rsasync::driver::TcpStream, other: &mut rsasync::driver::TcpStream) {
+///     core::mem::swap(one.split().0, other.split().0);
+/// }
+/// ```
 #[derive(Debug)]
-pub struct ReadHalf {
+pub struct ReadHalf<Tail: ?Sized = [()]> {
     pub(super) resource: Resource,
+    /// A socket holds the sized form, and gives only the unsized one.
+    _unsized: Tail,
 }
 
 /// The write half of a [`TcpStream`], and on Linux of a `UdpSocket` or a `PipeWriter`: its sends
-/// borrow it.
+/// borrow it. The type is unsized, as [`ReadHalf`] is.
 #[derive(Debug)]
-pub struct WriteHalf {
+pub struct WriteHalf<Tail: ?Sized = [()]> {
     pub(super) resource: Resource,
+    _unsized: Tail,
+}
+
+impl ReadHalf<[(); 0]> {
+    pub(super) const fn new(resource: Resource) -> Self {
+        Self { resource, _unsized: [] }
+    }
+}
+
+impl WriteHalf<[(); 0]> {
+    pub(super) const fn new(resource: Resource) -> Self {
+        Self { resource, _unsized: [] }
+    }
 }
 
 impl AsMut<ReadHalf> for TcpStream {
@@ -2424,7 +2445,7 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the regions, when the driver has no room for the operation.
-    pub fn send_vectored<'a, W: AsMut<WriteHalf>>(
+    pub fn send_vectored<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
         regions: Regions,
@@ -2447,7 +2468,7 @@ impl Driver {
     /// A refusal when the driver has no room for the operation, and [`Reason::Unsupported`] for a
     /// resource that is not a TCP or IPC stream: a `PipeWriter`, which you close instead, or a
     /// `UdpSocket`. A refusal changes nothing.
-    pub fn shutdown_write<'a, W: AsMut<WriteHalf>>(
+    pub fn shutdown_write<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
     ) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
@@ -2480,7 +2501,7 @@ impl Driver {
     /// [`Reason::Busy`] for a stream that has a queue, [`Reason::Budget`] when `budget` refuses the
     /// memory of the queue, [`Reason::Allocation`] when the allocator refuses it, or
     /// [`Reason::Resource`] for a stream of another driver. A refusal changes nothing.
-    pub fn set_send_limits<W: AsMut<WriteHalf>>(
+    pub fn set_send_limits<W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &mut W,
         limits: SendLimits,
@@ -2496,7 +2517,7 @@ impl Driver {
 
     /// [`Driver::set_send_limits`] with `charge`, which holds the memory of the queue: the size of
     /// [`SendQueue::size`] for `limits`.
-    pub(crate) fn set_send_queue<W: AsMut<WriteHalf>>(
+    pub(crate) fn set_send_queue<W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &mut W,
         limits: SendLimits,
@@ -2536,7 +2557,7 @@ impl Driver {
     /// Another send or a close in progress gives [`Reason::Busy`]. A stream without a queue
     /// gives [`Reason::Unsupported`]. A stream of another driver gives [`Reason::Resource`].
     #[inline]
-    pub fn admit<W: AsMut<WriteHalf>>(&mut self, writer: &mut W, lease: Lease) -> Result<u64, Refused<Lease>> {
+    pub fn admit<W: AsMut<WriteHalf> + ?Sized>(&mut self, writer: &mut W, lease: Lease) -> Result<u64, Refused<Lease>> {
         let resource = writer.as_mut().resource;
         let table = &self.table;
         let Some(owned) = self.resources.get(resource) else {
@@ -2633,7 +2654,7 @@ impl Driver {
     ///
     /// `NotFound` for a stream of another driver, and `Unsupported` for a stream with no send
     /// queue.
-    pub fn accepted<W: AsRef<WriteHalf>>(&mut self, writer: &W) -> io::Result<Accepted> {
+    pub fn accepted<W: AsRef<WriteHalf> + ?Sized>(&mut self, writer: &W) -> io::Result<Accepted> {
         let owned = self
             .resources
             .get(writer.as_ref().resource)
@@ -2656,7 +2677,7 @@ impl Driver {
     ///
     /// `InvalidInput` if the region exceeds the byte limit or its end would exceed `u64::MAX`.
     /// A failed write direction gives its error. See also [`Driver::accepted`].
-    pub fn poll_room<W: AsMut<WriteHalf>>(
+    pub fn poll_room<W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &mut W,
         len: usize,
@@ -2673,7 +2694,7 @@ impl Driver {
     ///
     /// The error that failed the write direction before `end`, `InvalidInput` for an offset that
     /// the queue did not admit, and the errors of [`Driver::accepted`].
-    pub fn poll_settled<W: AsMut<WriteHalf>>(
+    pub fn poll_settled<W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &mut W,
         end: u64,
@@ -2925,7 +2946,7 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the buffer, when the driver has no room for the operation.
-    pub fn recv<'a, R: AsMut<ReadHalf>>(
+    pub fn recv<'a, R: AsMut<ReadHalf> + ?Sized>(
         &mut self,
         reader: &'a mut R,
         buffer: Backing,
@@ -2953,7 +2974,7 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal when the driver has no provided buffers or no room for the operation.
-    pub fn recv_selected<'a, R: AsMut<ReadHalf>>(
+    pub fn recv_selected<'a, R: AsMut<ReadHalf> + ?Sized>(
         &mut self,
         reader: &'a mut R,
     ) -> Result<Operation<'a, io::Result<Backing>>, Refused<()>> {
@@ -2976,7 +2997,7 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the lease, when the driver has no room for the operation.
-    pub fn send<'a, W: AsMut<WriteHalf>>(
+    pub fn send<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
         lease: Lease,
@@ -2997,7 +3018,7 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the lease, when the driver has no room for the operation.
-    pub fn send_all<'a, W: AsMut<WriteHalf>>(
+    pub fn send_all<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
         lease: Lease,
@@ -3041,16 +3062,13 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the stream, that gives [`Reason::Busy`] while the stream has a state, or
-    /// [`Reason::Resource`] for a stream of another driver. It gives [`Reason::NotTcp`] when a swap
-    /// put the read half of a UDP socket or a pipe in the stream. On Windows, the driver ends the
+    /// [`Reason::Resource`] for a stream of another driver. On Windows, the driver ends the
     /// association of the socket with its port first, so that another port can take it, and
     /// [`Reason::Register`] says that the system refused that.
     pub fn release_stream(&mut self, stream: TcpStream) -> Result<Handle, Refused<TcpStream>> {
         let resource = stream.read.resource;
         let table = &self.table;
         let reason = match self.resources.get(resource) {
-            // A swap of halves can name a UDP socket, whose release notices need its slot, or a pipe.
-            Some(owned) if owned.medium != Medium::Stream => Some(Reason::NotTcp),
             Some(owned) if owned.directions.idle(|id| table.runs(id)) => {
                 #[cfg(target_os = "windows")]
                 if let Some(fd) = owned.fd.as_ref()

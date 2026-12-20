@@ -1,4 +1,4 @@
-//! The send result frees the direction. A promised notice keeps the payload and its charge.
+//! The send result frees the direction. The release gives the payload back, after a promised notice.
 
 use alloc::vec::Vec;
 use core::pin::Pin;
@@ -6,7 +6,7 @@ use core::task::{Context, Poll};
 use std::io;
 
 use super::{Datagram, Message, send_held, sent_datagram};
-use crate::buffer::Buffer as _;
+use crate::buffer::{Buffer as _, Lease};
 use crate::driver::{
     Completion, Driver, Ended, Feature, Held, Kind, Medium, Operation, Payload, Reason, Refused, Resource, Resources,
     Shared, Tag, WriteHalf, tcp,
@@ -61,39 +61,40 @@ pub enum SendUsage {
     ZeroCopy,
     /// The kernel copied some or all of the payload.
     Copied,
-    /// The send result released the buffer without a notice.
+    /// The send ended without a notice, so the kernel kept no reference.
     NoNotice,
 }
 
-/// The release of the driver's lease after a zero-copy send. This future borrows no socket.
-/// Drop it to discard the report. The driver still waits for the kernel before it releases the lease.
+/// The release of a zero-copy send: the copy report and the lease, when the kernel no longer uses
+/// it. This future borrows no socket. Drop it to discard both. The driver then drops the lease, and
+/// it still waits for the kernel first.
 #[derive(Debug)]
-#[must_use = "await the release or drop it to discard the copy report"]
+#[must_use = "await the release for the lease, or drop it to discard the lease and the copy report"]
 pub struct Release(Completion);
 
 impl Future for Release {
-    type Output = Result<SendUsage, Ended>;
+    type Output = Result<(SendUsage, Lease), Ended>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.0
-            .poll_with(cx, |_, held, _| match held.payload {
-                Payload::Usage(usage) => Some(usage),
+            .poll_with(cx, |_, held, _| match core::mem::take(&mut held.payload) {
+                Payload::Released(usage, lease) => Some((usage, lease)),
                 _ => None,
             })
-            .map(|usage| usage.ok().flatten().ok_or(Ended))
+            .map(|released| released.ok().flatten().ok_or(Ended))
     }
 }
 
 impl Driver {
     /// Request a zero-copy send of `datagram`. The first future gives the datagram count or a send error.
-    /// Start the next send after that result. The second future gives the copy report when the buffer is free.
-    /// A failed send can also have a later release. Close waits for each release.
+    /// Start the next send after that result. The second future gives the copy report and the lease
+    /// when the buffer is free, also after a failed or cancelled send. Close waits for each release.
     ///
     /// # Errors
     ///
     /// Returns the datagram on refusal. This call needs two free operation slots and one submission.
     /// On [`Reason::Unsupported`], use [`Driver::send_to`] on a UDP socket.
-    pub fn send_to_zero_copy<'a, W: AsMut<WriteHalf>>(
+    pub fn send_to_zero_copy<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
         datagram: Datagram,
@@ -136,7 +137,7 @@ impl Driver {
     }
 }
 
-/// Move the lease before publishing the send result. Only the MORE bit determines its lifetime.
+/// Move the lease before publishing the send result. Only the MORE bit says that a notice follows.
 pub(in crate::driver) fn sent_zero_copy(
     shared: &Shared,
     table: &mut Table<Tag>,
@@ -149,11 +150,9 @@ pub(in crate::driver) fn sent_zero_copy(
         let held = held.as_mut().expect("a send owns its datagram until the send result");
         let (result, datagram) = sent_datagram(event.result, held).expect("a datagram send has a message");
         held.payload = Payload::SentTo(result);
-        if event.more {
-            shared.entries[loan.index() as usize].update(loan, |slot| {
-                slot.as_mut().expect("the send reserved the release slot").payload = Payload::Lease(datagram.contents);
-            });
-        }
+        shared.entries[loan.index() as usize].update(loan, |slot| {
+            slot.as_mut().expect("the send reserved the release slot").payload = Payload::Lease(datagram.contents);
+        });
     });
     if event.more {
         table.arm_notice(send, loan);
@@ -193,12 +192,15 @@ pub(in crate::driver) fn notified(
 
 fn release(shared: &Shared, table: &mut Table<Tag>, loan: OpId, usage: SendUsage) {
     let slot = &shared.entries[loan.index() as usize];
-    // Release the charge here even if the caller never polls the report.
     slot.update(loan, |held| {
-        held.as_mut().expect("a release owns its slot").payload = Payload::Usage(usage);
+        let held = held.as_mut().expect("a release owns its slot");
+        if let Payload::Lease(lease) = core::mem::take(&mut held.payload) {
+            held.payload = Payload::Released(usage, lease);
+        }
     });
     match table.complete(loan.user_data(), Event { result: 0, more: false }) {
         Outcome::Ready => slot.publish(loan, 0),
+        // No caller waits for the lease, so its charge returns here.
         Outcome::Abandoned(_) => drop(slot.reclaim(loan)),
         _ => {}
     }
