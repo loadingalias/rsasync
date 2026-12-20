@@ -411,6 +411,14 @@ async fn queued(plan: &Plan, pages: &[Lease], meter: &mut Meter) -> Result<()> {
     }
     stream.settled(end).await?;
     stream.shutdown_write()?.await??;
+    // The sink closes its side after it read the last byte. No byte then waits for an
+    // acknowledgement, so no region of the queue waits for its release at the close.
+    let (count, _buffer) = stream
+        .recv(rsasync::buffer::Backing::from(Vec::with_capacity(1)))?
+        .await?;
+    if count? != 0 {
+        return Err("the sink sent a byte".into());
+    }
     stream.close()?.await?;
     Ok(())
 }
@@ -492,12 +500,23 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
             datagrams(&plan, &pages, &mut meter).await?;
         }
         drop(pages);
+        // A region of the queue can still wait for its release, and its pool is busy until then.
+        // The shutdown then ends the pool.
         #[cfg(target_os = "linux")]
-        if plan.mode == Mode::Registered {
+        if plan.mode == Mode::Registered && !plan.queue {
             rsasync::local::file::unregister_pool()?;
         }
         Ok::<_, Box<dyn core::error::Error>>((plan, meter.record))
     })??;
+    // The shutdown waits one grace period for the releases of the queue. A drop of the runtime
+    // resets a stream with unacknowledged zero-copy bytes at once, and the sink then loses them.
+    let report = runtime.shutdown();
+    #[cfg(target_os = "linux")]
+    if report.workers().iter().any(|worker| worker.resets() > 0) {
+        return Err("the shutdown reset a stream".into());
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(report);
     println!(
         "{{\"protocol\":\"{}\",\"mode\":\"{}\",\"bytes\":{},\"regions\":{},\"queue\":{},\"segment\":{},\"sends\":{},\"sent\":{},\"total\":{},\
          \"elapsed_ns\":{},\"busy_ticks\":{},\"all_ticks\":{},\"copied\":{},\"unreported\":{}}}",

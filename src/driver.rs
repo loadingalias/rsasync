@@ -295,18 +295,25 @@ impl Config {
             #[cfg(linux_kernel)]
             drain: (core::time::Duration::from_secs(5), crate::time::Suspend::Pauses),
             #[cfg(linux_kernel)]
-            zero_copy_bytes_min: core::num::NonZeroUsize::new(65_536),
+            zero_copy_bytes_min: None,
         }
     }
 
     /// The fewest bytes of a region that a send queue ([`Driver::admit`]) sends with a zero-copy
-    /// send, or `None` for copy sends only. The default is 65,536 bytes: from that size, a
-    /// zero-copy send used 1.8 to 2.3 times less CPU for each byte than a copy send between two
-    /// hosts, on ARM64 and on x64. At 8,192 bytes and below it used more. The queue selects the
-    /// send only on a kernel with [`Feature::ZeroCopySend`], and only for a TCP stream whose peer
-    /// has no loopback address: the kernel copies on the loopback device. Each such send holds
-    /// two operation slots until its release, so the queue selects it only while more than half
-    /// of the slots are free ([`Config::operations`]).
+    /// send, or `None` for copy sends only, which is the default. Use 65,536 bytes: from that
+    /// size, a zero-copy send used 1.8 to 2.3 times less CPU for each byte than a copy send
+    /// between two hosts, on ARM64 and on x64. At 8,192 bytes and below it used more. The queue
+    /// selects the send only on a kernel with [`Feature::ZeroCopySend`], and only for a TCP
+    /// stream whose peer has no loopback address: the kernel copies on the loopback device. Each
+    /// such send holds two operation slots until its release, so the queue selects it only while
+    /// more than half of the slots are free ([`Config::operations`]).
+    ///
+    /// The setting is off by default because it changes what a close gives. The kernel sends the
+    /// bytes of a copy send after the close, also after the end of the process. The driver owns
+    /// the region of a zero-copy send until the peer acknowledges its bytes, so its teardown
+    /// resets a stream with such bytes, and the peer then loses them. With this setting, end the
+    /// runtime with its shutdown, which waits one grace period for the releases, or wait for the
+    /// end of the stream of the peer before the close.
     #[cfg(linux_kernel)]
     #[must_use]
     pub const fn zero_copy_bytes_min(self, bytes: Option<core::num::NonZeroUsize>) -> Self {

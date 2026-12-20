@@ -319,14 +319,22 @@ A close cancels any send that still runs.
    or `Driver::poll_settled(&mut stream, end, cx)` until `bytes` reaches `end`. A wait submits
    nothing, and a drop of it changes nothing: the queue sends on.
 
-On Linux, the queue sends a region of 65,536 bytes or more alone, with a
-[zero-copy send](#request-a-zero-copy-send). You change no code: admit regions of that size. The
-driver keeps such a region until its release notice, and then drops it. `accepted` still counts
-the region at its send result, and the next send does not wait for the notice.
+On Linux, the queue can send a large region alone, with a
+[zero-copy send](#request-a-zero-copy-send). Set `Config::zero_copy_bytes_min` to 65,536 bytes, and
+admit regions of that size: the sends need no other code. The driver keeps such a region until its
+release notice, and then drops it. `accepted` still counts the region at its send result, and
+the next send does not wait for the notice.
+
+The setting is off by default, because it changes what a close gives. The kernel sends the bytes
+of a copy send after the close, also after the end of the process. The driver owns the region of a
+zero-copy send until the peer acknowledges its bytes. So a teardown of the driver, or a drop of
+the runtime, resets a stream with such bytes, and the peer loses them. With this setting, end the
+runtime with `shutdown`, which waits one grace period for the releases. To be sure of each byte,
+half-close the stream and wait for the end of the stream of the peer before the close.
 
 | Fact | Detail |
 | --- | --- |
-| Setting | `Config::zero_copy_bytes_min(bytes)`. The default is `NonZeroUsize::new(65_536)`. `None` gives copy sends only |
+| Setting | `Config::zero_copy_bytes_min(bytes)`. The default is `None`: copy sends only. Use `NonZeroUsize::new(65_536)`, the smallest size that used less CPU on each measured host |
 | Where it applies | An io_uring driver on a kernel with `Feature::ZeroCopySend`, and a TCP stream whose peer has no loopback address. The kernel copies on the loopback device, and a Unix-domain stream has no such send |
 | Smaller regions | They gather in a copy send, which uses less CPU below 16,384 bytes. A gather stops before a region of the limit |
 | Operation slots | A zero-copy send holds two operation slots until its release. The queue selects it only while more than half of the slots are free, and a region goes with a copy send then. Give `Config::operations` two slots for each region in flight, and as many again for your operations |
