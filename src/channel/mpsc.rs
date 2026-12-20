@@ -168,6 +168,14 @@ struct Shared<T> {
 }
 
 impl<T> Shared<T> {
+    fn close(&self) {
+        // The order of the tail puts each claim before or after close. The waiting words
+        // order the close before the recheck of each waiting sender.
+        if self.tail.0.fetch_or(CLOSED, Ordering::Relaxed) & CLOSED == 0 {
+            self.senders.wake_all();
+        }
+    }
+
     fn slot(&self, position: u64) -> &Slot<T> {
         &self.slots[self.ring.index(position)]
     }
@@ -312,6 +320,14 @@ impl<T> Sender<T> {
             shared: Arc::clone(&self.shared),
             place,
         })
+    }
+
+    /// Stop a worker inbox while other handles still own senders. A waiting receiver
+    /// must recheck the closed bit even when no job arrives.
+    #[cfg(local_io)]
+    pub(crate) fn close(&self) {
+        self.shared.close();
+        self.shared.receiver.wake();
     }
 
     /// Sends `value` if a slot is free and the channel is open. Otherwise the value comes back.
@@ -702,13 +718,7 @@ impl<T> Receiver<T> {
     /// The drain: later sends and reservations fail, and each pending send ends with its value.
     /// The receiver still gets each value that is in the channel or in an accepted reservation.
     pub fn close(&mut self) {
-        let shared = &*self.shared;
-        // Ordering: `Relaxed`: the close publishes no data. The total order of `tail` puts each
-        // claim before or after it, and the waiting words order it before the recheck of each
-        // waiting sender.
-        if shared.tail.0.fetch_or(CLOSED, Ordering::Relaxed) & CLOSED == 0 {
-            shared.senders.wake_all();
-        }
+        self.shared.close();
     }
 
     /// Frees the slot at the read position, moves on, and wakes a waiting sender.

@@ -203,11 +203,8 @@ pub(crate) use owner::MAX_SLOTS;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) use pool::{Place, Pool, serve as serve_pool};
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub(crate) use ring::{Drain, Ended, Failure, RingOwner};
+#[cfg(local_io)]
+pub(crate) use ring::{Active, Drain, Ended, Failure, Lifecycle, RingOwner, settle_wakes};
 
 use owner::{Enter, Local};
 use slot::TaskRef;

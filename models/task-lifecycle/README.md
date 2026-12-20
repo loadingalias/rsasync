@@ -5,7 +5,7 @@ The [correspondence table](#correspondence) maps each action to Rust.
 The owner of a local task keeps its state in thread-local cells. Other threads update its remote word.
 
 The [35 profiles](#evidence-record) check the design at finite bounds.
-**The runtime does not yet meet the [worker exit rule](#worker-exit-in-the-runtime).**
+The [worker exit regression](#worker-exit-in-the-runtime) checks the implementation separately.
 
 ## The promise and a concrete failure
 
@@ -155,7 +155,7 @@ all of them, each known-bad variant still fails its own property (see the eviden
    between the two lands in the list for the next turn, which is the same as a push just after
    the step.
 5. The exit notice and exit form one step. The model requires closed ingress and no live tasks before that step.
-   The [runtime lacks the second check](#worker-exit-in-the-runtime). `EarlyExit_bad` shows the risk.
+   The [runtime](#worker-exit-in-the-runtime) counts active owners. `EarlyExit_bad` omits the check for tasks on other workers.
 6. Grace expiry is no separate step. After the shutdown request, `Doom(s)` cancels each task, and
    each task can run until its own cancel, so the model has each drain and each order of the
    cancels. Known-bad: `NoGraceWake_bad`.
@@ -343,7 +343,7 @@ atomicity:
 | `Park`, `Unpark` | The signal is sticky: the eventfd counter, the completion of a message, and the token of `Thread::unpark` stay until the home takes them. The owner harvests its list, takes the signal flag, and then reads the list head again (`Shared::has_remote`) before it parks. A push after the harvest found the list empty and signals |
 | `TimerArm`, `TimerFire` | The timer storage and the park deadline belong to the owner's thread (`Local::timers`, `Local::until`). The state of a timer and its waiter registration follow the R102 handshake (`Waiter::poll_wait`, `Waiter::wake`) |
 | `Register`, `PublishEffect` | The event and the waiter registration are one atomic word, or a sequentially consistent fence orders each side: the publisher stores the event before it takes the waker, and the waiter registers before it rechecks |
-| `Admit`, `SpawnLocal`, `Refuse`, `Exit` | A local owner places its tasks. A movable admission and pool closure share one atomic word. It counts reservations through task completion. `Pool::ended` tests for closed with count zero. It covers the pool only |
+| `Admit`, `SpawnLocal`, `Refuse`, `Exit` | A local owner places its tasks. A movable admission and pool closure share one atomic word. It counts reservations through task completion. `Pool::ended` requires closure and zero reservations. `Lifecycle::leave` publishes the end of each owner's tasks to the last owner with `AcqRel` |
 | `SigRaise`, `SigHandle` | The handler adds one to the delivery count of the signal (sequentially consistent) before it writes the descriptor. The turn of the home compares the count with the count of its last wake (`signal::wake`) |
 
 ## Correspondence
@@ -366,16 +366,16 @@ it. A change to either side reopens the check. All paths are in `src/`.
 | `Push`, `Flush` | Future and Wake Contract: one unpark of the home for each batch, through its native signal. A thread that owns a ring sends a cross-ring message. A thread that owns no ring writes an event descriptor | One step each (reduction 14) | `Shared::push` and `Shared::signal` (`task/slot.rs`). `ring::post` (`task/ring.rs`) puts the home in the outbox, and `ring::flush` sends it in `Drive::drive` and `Drive::park` with `Driver::message` (`driver/home.rs`). `Enter::drop` (`task/owner.rs`) writes the interrupt descriptor of each home that is still in the outbox |
 | `Park`, `Unpark` | Future and Wake Contract: the home parks until its native signal; Time, Hardware, and Backends: the owner parks at most until its next timer | One step each | The park condition in `Local::settle`, which the loop of `Local::block_on` calls (`task/owner.rs`). It parks only when no timer is due, the local queue is empty, and a look after the drive finds the list empty and the root flag clear (`Shared::has_remote`, `Shared::root_woken`): the drive clears the wake descriptor, so a look before it could miss a push, the deadline from `Local::until`, and `Park::park`: `Thread::park` (`task/owner.rs`) and `Drive::park` (`task/ring.rs`) |
 | `SigRaise`, `SigHandle` | Future and Wake Contract: a thread that owns no ring writes an event descriptor that the home watches | One step each | R220: the handler `handle` (`driver/signal.rs`), and `signal::wake` in `Driver::turn` (`driver.rs`) |
-| `Shutdown`, `Doom`, `Exit` | Close ingress, request cancellation and wait for every task before exit | Separate steps | `Runtime::close` closes admission and calls `Pool::close`. `Local::cancel_all` cancels local tasks. The runtime requests cancellation immediately. The grace period limits the operation drain. The [global exit condition](#worker-exit-in-the-runtime) remains open |
+| `Shutdown`, `Doom`, `Exit` | Close ingress, request cancellation and wait for every task before exit | Separate steps | `Runtime::close` closes admission and calls `Pool::close`. `Local::cancel_all` cancels local tasks. The runtime requests cancellation immediately. The grace period limits the operation drain. `worker::run` waits for the [global exit condition](#worker-exit-in-the-runtime) |
 | `BlockOnStart`, `RootDone`, `BlockOnEnd` | Startup, Shutdown, and Failures: block_on makes the calling thread a local owner; after the root completes, it cancels each task still on that owner and returns after they end | One step each | `LocalOwner::block_on` (`task.rs`) and `Local::block_on` (`task/owner.rs`). The wake of the root is `Shared::wake_root` and `Shared::take_root` (`task/slot.rs`) |
 | `Terminated` | None. The end state stutters, so deadlock checking stays on | One step | None |
 
 ## Worker exit in the runtime
 
-**Open at `e44f481` on 2026-12-19.** The design requires every worker to stay alive until the last runtime task ends.
+The design requires every worker to stay alive until the last runtime task ends.
 `ExitAfterWork` checks this property. `EarlyExit_bad` violates it when one worker exits after its own queue drains.
 The model checks the exit condition with one local worker and one signal home.
-Production assigns each worker one mode. A separate two-local-worker run showed the same ordering failure on macOS ARM64.
+Two local workers reproduced the failure on macOS ARM64 at `e44f481` and `8e100f4` on 2026-12-19.
 
 1. Start two local workers. On worker 0, install a thread-local destructor that signals a channel on thread exit.
 2. Keep that task pending. Hold worker 1 inside a poll until the test releases it through a separate channel.
@@ -387,11 +387,28 @@ Worker 0 signalled before the release. Its task ended with `Cancelled`. Worker 1
 Both threads joined and `Shutdown::expired()` was false.
 The check observed thread exit independently of the order in which shutdown joins the threads.
 
-[`serve`](../../src/runtime/worker.rs) ends on its own stop message. [`Local::block_on`](../../src/task/owner.rs) cancels and drains that owner's tasks.
-`serve_movable` waits for the movable pool to end. [`RingOwner::serve`](../../src/task/ring.rs) drains the driver's operations.
-None of those checks establishes the end of every other local task.
-The [driver model](../operation-ownership/README.md#correspondence) also assumes the consumer has ended before worker exit.
-The defect concerns exit ordering. This run provides no evidence of early kernel buffer release.
+The local worker checked only its own tasks. A movable worker also checked its pool.
+Neither checked every local owner. This failure showed early thread exit. It gave no evidence of early kernel buffer release.
+
+[Startup](../../src/runtime/worker.rs) registers each worker before its ready report.
+[Lifecycle](../../src/task/ring.rs) holds one extra place until admission closes.
+Each worker releases its place after local cleanup and any handoff of movable work, including on unwind.
+The last release publishes completion. No task needs a new global counter.
+
+[Shutdown](../../src/runtime.rs) uses one deadline. It sends pending wakes before blocking.
+When the last owner finishes, the shutdown thread wakes each driver directly.
+A driver checks for work again after a turn can clear that wake.
+At grace expiry, teardown still waits for [terminal release](../operation-ownership/README.md#correspondence).
+The thread waits for every owner's tasks even after teardown or a worker failure.
+
+The [runtime tests](../../src/runtime/tests.rs) exercise conditions outside the model bounds.
+
+- `workers_stay_until_the_last_local_poll_ends` observes thread exit at zero grace, with and without a movable worker.
+- `shutdown_drives_a_receive_for_a_poll_on_another_worker` delivers a TCP byte after the local task ends.
+- `shutdown_cancels_local_tasks_before_the_pool_drains` checks a movable poll that needs a local task to release a resource.
+- `shutdown_releases_the_peers_and_tasks_of_a_failed_worker` fails a local worker and each movable worker in turn.
+- `a_nested_shutdown_sends_its_wakes_before_it_joins` stops another runtime from a poll with a driver.
+- `a_failure_at_worker_k_stops_and_joins_each_worker_before_it` checks a partial start on Unix.
 
 ## Properties
 
@@ -559,7 +576,7 @@ The search found 438,549 distinct states at depth 30, an empty queue and no viol
 `EarlyExit_bad`, `AdmitClosed_bad` and `NoRecheck_bad` violated their required properties.
 The module and all 35 configurations match `8e2f2e2` byte for byte. The `Slots3` input digest also matches its run record.
 The records below cover the remaining three searches, 16 faults and 12 witnesses.
-See [worker exit](#worker-exit-in-the-runtime) for the separate runtime finding.
+See [worker exit](#worker-exit-in-the-runtime) for the reproduction and runtime checks.
 
 The split word of R330 (2026-12-02), at the inputs
 `sha256:c2bfafe34f6a59dba46b81999261ddaf8caf586115c2fdd39498455324d74482` (36 files). The checkers

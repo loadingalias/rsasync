@@ -214,14 +214,16 @@ where
             Arc::ptr_eq(local.shared(), &self.remote.shared),
             "a job runs on the owner that it reserved a slot of"
         );
-        if local.closed() {
-            return;
-        }
         // A cancel that came first drops the factory uncalled, and the drop of this job ends the
         // task with `Cancelled`. A cancel after this read finds the slot (`Remote::placed`).
         if self.remote.cancelled() {
             self.reserved = false;
             local.release_slot();
+            return;
+        }
+        if local.closed() {
+            // The job holds a reservation but never enters the owner's live count.
+            local.cancelled.update(|count| count + 1);
             return;
         }
         let (Some(factory), Some(sender), Some(charge), Some(memory)) = (

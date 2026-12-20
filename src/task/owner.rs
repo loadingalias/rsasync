@@ -444,7 +444,7 @@ pub(super) struct Local {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) lazy: Cell<Option<Lazy>>,
-    /// The live tasks that the end of the last `block_on` cancelled.
+    /// The local tasks and queued factories that this shutdown cancelled.
     pub(super) cancelled: Cell<u32>,
     /// The owner has a driver, so the messages of its outbox go out at its next turn or wait.
     #[cfg(all(
@@ -474,6 +474,9 @@ pub(super) struct Local {
     live: Cell<u32>,
     /// The end of `block_on` refuses new spawns.
     closed: Cell<bool>,
+    /// A worker also refuses spawns from a poll that spans the shutdown request.
+    #[cfg(local_io)]
+    pub(super) lifecycle: core::cell::OnceCell<Arc<super::Lifecycle>>,
     /// The waker of the root future of each `block_on`, which `new` makes once.
     root: Waker,
     /// The poll budget of each poll of a task or of the root (`crate::coop`).
@@ -609,6 +612,8 @@ impl Local {
             generator: RefCell::new(None),
             live: Cell::new(0),
             closed: Cell::new(false),
+            #[cfg(local_io)]
+            lifecycle: core::cell::OnceCell::new(),
             root: Waker::from(root),
             poll_budget: Cell::new(super::DEFAULT_POLL_BUDGET.get()),
             timers: RefCell::new(None),
@@ -626,7 +631,7 @@ impl Local {
     /// the memory, with the channel of its outcome. Only a refusal of the allocator comes after an
     /// allocation, and it frees it. A refusal keeps no reservation.
     fn reserve<F: Future>(&self) -> Result<Reserved<F>, Reason> {
-        if self.closed.get() {
+        if self.closed() {
             return Err(Reason::Closed);
         }
         let mut charge = self.budget.reserve(task_size::<F>()).map_err(Reason::Budget)?;
@@ -727,12 +732,12 @@ impl Local {
         identity
     }
 
-    /// Whether the `block_on` of this owner ended, or failed: it refuses each new task.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    /// The owner or its runtime stopped accepting tasks.
     pub(super) fn closed(&self) -> bool {
+        #[cfg(local_io)]
+        if let Some(lifecycle) = self.lifecycle.get() {
+            return self.closed.get() || lifecycle.drain.get().is_some();
+        }
         self.closed.get()
     }
 
@@ -1008,8 +1013,16 @@ impl Local {
         Some(Until::new(timers.next_turn()?, *clock))
     }
 
-    /// Requests the cancel of each live task.
+    /// Close once, even if the movable pool still needs more turns.
     fn cancel_all(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        // A closed inbox can already have cancelled factories that never reached a task slot.
+        self.cancelled.update(|queued| queued + self.live.get());
+        if self.live.get() == 0 {
+            return;
+        }
         for ((slot, entry), state) in (0..).zip(self.entries.iter()).zip(self.state.iter()) {
             let live = entry.take();
             if live.is_some() {
@@ -1052,6 +1065,7 @@ impl Local {
         mut root: Pin<&mut F>,
         home: &mut P,
     ) -> Result<F::Output, P::Error> {
+        self.cancelled.set(0);
         let mut cx = Context::from_waker(&self.root);
         let mut poll_root = true;
         // A poll or a drive since the last drive can leave work for the home, such as a close that
@@ -1068,13 +1082,16 @@ impl Local {
                 if let Poll::Ready(output) = polled {
                     break output;
                 }
+                // A pending pool poll can depend on a local task releasing its resources.
+                #[cfg(local_io)]
+                if self.live.get() != 0 && self.closed() {
+                    self.cancel_all();
+                }
             }
             owed |= self.turn();
             let due = self.fire_timers();
             owed = self.settle(home, due, owed, || self.shared.has_remote() || self.shared.root_woken())?;
         };
-        self.closed.set(true);
-        self.cancelled.set(self.live.get());
         self.cancel_all();
         owed = true;
         while self.live.get() > 0 {
@@ -1146,8 +1163,6 @@ impl Drop for Enter {
             any(linux_kernel, target_os = "macos", target_os = "windows"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        for home in self.local.outbox.borrow_mut().drain(..) {
-            home.interrupt();
-        }
+        self.local.interrupt_outbox();
     }
 }

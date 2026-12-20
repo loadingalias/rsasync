@@ -547,6 +547,13 @@ impl WakeHandle {
     pub fn wake(&self) {
         self.0.wake();
     }
+
+    /// The runtime reads the count at shutdown and after it joins this worker.
+    #[cfg(local_io)]
+    pub(crate) fn dropped_sent(&self) -> u64 {
+        // The join orders the final read after each add. The first read is a snapshot.
+        self.0.dropped_sent.load(Ordering::Relaxed)
+    }
 }
 
 /// The resources of a driver operation. The driver keeps them until the terminal event of the
@@ -1960,38 +1967,9 @@ struct Shared {
     wake: iocp::Wake,
     /// The bytes that dropped sends had sent when the closes of their dropped resources ended
     /// them: of a resource of this driver, and at the home of a send of a movable resource. Only
-    /// the thread of the driver adds, and the shutdown of a runtime reads it ([`DroppedSent`]).
+    /// the thread of the driver adds, and the shutdown of a runtime reads it ([`WakeHandle::dropped_sent`]).
     #[cfg(local_io)]
     dropped_sent: AtomicU64,
-}
-
-/// The count of the bytes that the dropped sends of one driver had sent ([`Shared::dropped_sent`]),
-/// which the shutdown of a runtime reads on its own thread: a mark at its start, and the count after
-/// the join of the worker of the driver.
-#[cfg(local_io)]
-#[derive(Debug)]
-pub(crate) struct DroppedSent {
-    shared: Arc<Shared>,
-    mark: u64,
-}
-
-#[cfg(local_io)]
-impl DroppedSent {
-    /// Marks the count now: the shutdown counts from here.
-    pub(crate) fn mark(&mut self) {
-        self.mark = self.count();
-    }
-
-    /// The bytes that the count got after the mark.
-    pub(crate) fn since_mark(&self) -> u64 {
-        self.count().saturating_sub(self.mark)
-    }
-
-    fn count(&self) -> u64 {
-        // Ordering: `Relaxed`: the join of the thread of the driver orders each add before the
-        // read at the end, and the mark is a read of a count that the driver changes meanwhile.
-        self.shared.dropped_sent.load(Ordering::Relaxed)
-    }
 }
 
 impl Shared {
@@ -2001,7 +1979,7 @@ impl Shared {
         #[cfg(local_io)]
         {
             let sent = u64::try_from(sent).unwrap_or(u64::MAX);
-            // Ordering: `Relaxed`: only the thread of the driver adds, as `DroppedSent::get` says.
+            // Ordering: `Relaxed`: only the thread of the driver adds, as `WakeHandle::dropped_sent` says.
             let total = self.dropped_sent.load(Ordering::Relaxed).saturating_add(sent);
             self.dropped_sent.store(total, Ordering::Relaxed);
         }
@@ -2528,16 +2506,6 @@ impl Driver {
     #[must_use]
     pub const fn copied(&self) -> u64 {
         self.copied
-    }
-
-    /// The count of the bytes that the dropped sends of this driver had sent, for the shutdown of
-    /// a runtime.
-    #[cfg(local_io)]
-    pub(crate) fn dropped_sent(&self) -> DroppedSent {
-        DroppedSent {
-            shared: Arc::clone(&self.shared),
-            mark: 0,
-        }
     }
 
     /// Whether an operation of the driver, the multishot receive of a stream, or the removal of a

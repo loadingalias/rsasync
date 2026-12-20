@@ -600,24 +600,19 @@ In its shutdown line, "children run on" is `worker.kept()`.
 
 ## Stop a runtime
 
-Call `runtime.shutdown()` to stop the runtime and get a `Shutdown` report.
-The grace period limits the drain of operations. A running poll or kernel operation can delay shutdown.
+Call `runtime.shutdown()` to stop both modes and get one `Shutdown` report.
+**No worker exits while any runtime task remains.** A poll that never returns prevents shutdown.
+To finish application work gracefully, signal and join those tasks before you call `shutdown()`.
 
-1. Each spawn refuses from now on, with `Reason::Closed`, and gives its future back.
-2. Each worker closes its inbox. Each factory that waits there ends with `Outcome::Cancelled`.
-3. The runtime requests cancellation. Each worker drops cancelled futures at a poll boundary.
-   Dropping a resource cancels its operations.
-4. Until the end of the grace period, each operation can end by itself. Then each worker closes
-   each resource that remains, cancels each operation that still runs, and kills each child with
-   `End::Kill`. The grace period is one deadline from the request, for each worker, on the
-   [clock of the runtime](clocks.md#the-clock-of-the-runtime).
-5. Each worker waits until each operation reaches its terminal event, with no deadline. No deadline
-   frees a buffer that the kernel can still use, so a shutdown can outlast its grace period.
-6. The shutdown joins each worker. Then it tears the compute service and the blocking service
-   down, and it joins the [pool monitor](#the-pool-monitor).
-
-If a consumer needs a provider on another worker, stop and join the consumer before you stop the provider.
-Then call `shutdown()`. A local worker can exit while another worker still polls a task.
+1. The runtime refuses new tasks with `Reason::Closed` and returns the future or factory.
+2. It closes each local inbox. Queued factories end with `Outcome::Cancelled` without running.
+3. It requests cancellation in both modes. Workers drop cancelled futures at a poll boundary.
+4. Each worker continues to drive I/O while another worker still needs it.
+   All workers share one deadline on the [runtime clock](clocks.md#the-clock-of-the-runtime).
+   The grace period starts at the shutdown request.
+5. At the deadline, workers close remaining resources, cancel outstanding operations and kill children with `End::Kill`.
+   Each worker waits for terminal release of its operations. A deadline cannot release a buffer while the kernel can use it.
+6. The runtime joins the workers, stops the compute and blocking services and joins the [pool monitor](#the-pool-monitor).
 
 | Report | Meaning |
 | --- | --- |
@@ -626,17 +621,12 @@ Then call `shutdown()`. A local worker can exit while another worker still polls
 | `report.compute()` | The compute service result, or `None` if the runtime had no compute service |
 | `report.blocking()` | What the teardown of the blocking service did, or `None` with no service |
 | `worker.outcome()` | How the thread of the worker ended: `Joined`, `Failed`, or `Panicked` |
-| `worker.cancelled()` | The local tasks of the worker that the shutdown cancelled |
+| `worker.cancelled()` | Local tasks that shutdown cancelled, including queued factories that never ran |
 | `worker.debt()` | The operations that still ran at the end of the grace period. Each one ended before the shutdown returned |
 | `worker.sent()` | The bytes that dropped sends had sent when the shutdown closed their resources, counted from the start of the shutdown: of the resources of the tasks of the worker, and of each movable resource whose send started on the worker. A count that a send or a half-close already gave you with [`WriteFailed`](tcp.md#a-failed-write-direction) is not in it. With `Failed` or `Panicked`, 0 |
 | `worker.kept()` | The children with `End::Keep` that still ran at teardown. On Unix, the driver no longer reaps them. On Windows, the driver closed its process handles. See [End policy](processes.md#end-policy-and-teardown). |
 
 `report.workers()` gives one entry for each worker, in the order of their indexes.
 
-A drop of the runtime is a backstop, not a bounded or reported stop. A drop stops each worker with
-no grace period. The worker closes its inbox, ends each factory that waits there with
-`Outcome::Cancelled`, cancels each of its tasks, waits until each one ended, tears its driver down,
-and ends its thread. The drop then joins each thread. Then it tears the compute service and the
-blocking service down: a job of a queue drops with no run, and the drop waits for each running job.
-Then it joins the pool monitor. So a task that never returns from its poll, or a job that never
-returns, stops the drop. The drop gives no report.
+Dropping the runtime uses zero grace and gives no report. The same task and operation waits apply.
+The services discard queued jobs and wait for running jobs to return. A job that never returns prevents cleanup.

@@ -1050,6 +1050,280 @@ fn a_handle_that_the_allocator_refuses_gives_allocation() {
     );
 }
 
+/// A timer calls the waker outside the task poll. Its panic fails the worker itself.
+async fn fail_worker() {
+    struct Fail;
+    impl alloc::task::Wake for Fail {
+        fn wake(self: Arc<Self>) {
+            panic!("timer waker failed");
+        }
+    }
+    let clock = NativeClock::new(Suspend::Pauses).unwrap();
+    let mut timer = task::timer(crate::time::Deadline::at(clock.now())).unwrap();
+    let waker = Waker::from(Arc::new(Fail));
+    assert!(Pin::new(&mut timer).poll(&mut Context::from_waker(&waker)).is_pending());
+    pending::<()>().await;
+    drop(timer);
+}
+
+#[test]
+fn shutdown_releases_the_peers_and_tasks_of_a_failed_worker() {
+    let builder = Runtime::builder()
+        .local_workers(2)
+        .oversubscription(Oversubscription::Allow);
+    #[cfg(feature = "movable")]
+    let builder = builder.movable_workers(2);
+    let runtime = builder.build().unwrap();
+    let mut handle = runtime.handle().unwrap();
+    let failed = handle.spawn_on(WorkerId::new(0), fail_worker).unwrap();
+    assert_matches!(failed.join_blocking(), TaskOutcome::OwnerFailed(_));
+    #[cfg(feature = "movable")]
+    let stranded = {
+        let task = handle.spawn_movable(pending::<()>()).unwrap();
+        // The survivor must run the next task. The last failure must end the pending one.
+        for _ in 0..2 {
+            let fail = handle
+                .spawn_movable(async { spawn_local(fail_worker()).unwrap() })
+                .unwrap();
+            assert_matches!(
+                completed(fail.join_blocking()).join_blocking(),
+                TaskOutcome::OwnerFailed(_)
+            );
+        }
+        task
+    };
+    let report = runtime.shutdown();
+    assert_eq!(report.workers()[0].outcome(), &Outcome::Panicked);
+    assert_eq!(report.workers()[1].outcome(), &Outcome::Joined);
+    #[cfg(feature = "movable")]
+    {
+        assert_eq!(report.workers()[2].outcome(), &Outcome::Panicked);
+        assert_eq!(report.workers()[3].outcome(), &Outcome::Panicked);
+        assert_eq!(report.movable_cancelled(), 1);
+        assert_matches!(
+            core::pin::pin!(stranded.join()).poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(TaskOutcome::Cancelled)
+        );
+    }
+}
+
+/// The first poll needs the local task on the other lane to release a resource.
+#[test]
+#[cfg(feature = "movable")]
+fn shutdown_cancels_local_tasks_before_the_pool_drains() {
+    let runtime = Runtime::builder()
+        .movable_workers(2)
+        .oversubscription(Oversubscription::Allow)
+        .build()
+        .unwrap();
+    let handle = runtime.handle().unwrap();
+    let (resource, released) = mpsc::channel::<()>();
+    let (polling, entered) = mpsc::channel();
+    let held = handle
+        .spawn_movable(async move {
+            polling.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(3))
+        })
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let other = handle
+        .spawn_movable(async move {
+            spawn_local(async move {
+                pending::<()>().await;
+                drop(resource);
+            })
+            .unwrap()
+        })
+        .unwrap();
+    let local = completed(other.join_blocking());
+    let report = runtime.shutdown();
+    assert_matches!(
+        completed(held.join_blocking()),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_matches!(local.join_blocking(), TaskOutcome::Cancelled);
+    assert_eq!(report.workers().iter().map(WorkerShutdown::cancelled).sum::<u32>(), 1);
+}
+
+/// Only thread exit drops the sender. The order of joins cannot hide an early exit.
+async fn watch_exit(ready: mpsc::Sender<mpsc::Receiver<()>>) {
+    std::thread_local! {
+        static EXIT: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+    }
+    let (sender, exit) = mpsc::channel();
+    EXIT.set(Some(sender));
+    ready.send(exit).unwrap();
+    pending::<()>().await;
+}
+
+#[test]
+fn workers_stay_until_the_last_local_poll_ends() {
+    const LIMIT: Duration = Duration::from_secs(5);
+    let builder = Runtime::builder()
+        .local_workers(2)
+        .grace_period(Duration::ZERO)
+        .oversubscription(Oversubscription::Allow);
+    #[cfg(feature = "movable")]
+    let builder = builder.movable_workers(1);
+    let runtime = builder.build().unwrap();
+    let mut handle = runtime.handle().unwrap();
+    let (ready, started) = mpsc::channel();
+    #[cfg(feature = "movable")]
+    let pool_ready = ready.clone();
+    let local = handle.spawn_on(WorkerId::new(0), move || watch_exit(ready)).unwrap();
+    let local_exit = started.recv_timeout(LIMIT).unwrap();
+    #[cfg(feature = "movable")]
+    let movable = handle.spawn_movable(watch_exit(pool_ready)).unwrap();
+    #[cfg(feature = "movable")]
+    let movable_exit = started.recv_timeout(LIMIT).unwrap();
+    let (release, wait) = mpsc::channel();
+    let (polling, entered) = mpsc::channel();
+    let held = handle
+        .spawn_on(WorkerId::new(1), move || async move {
+            polling.send(()).unwrap();
+            wait.recv_timeout(LIMIT).unwrap();
+            assert_eq!(spawn_local(async {}).unwrap_err().reason(), Reason::Closed);
+        })
+        .unwrap();
+    entered.recv_timeout(LIMIT).unwrap();
+    let prior = handle.spawn_on(WorkerId::new(1), pending::<()>).unwrap();
+    prior.cancel_handle().cancel();
+    let queued = handle
+        .spawn_on(WorkerId::new(1), || -> core::future::Ready<()> {
+            panic!("shutdown called a queued factory");
+        })
+        .unwrap();
+    let stop = thread::spawn(move || runtime.shutdown());
+    assert_matches!(local.join_blocking(), TaskOutcome::Cancelled);
+    #[cfg(feature = "movable")]
+    assert_matches!(movable.join_blocking(), TaskOutcome::Cancelled);
+    let early = local_exit.recv_timeout(Duration::from_millis(150));
+    #[cfg(feature = "movable")]
+    let pool = movable_exit.try_recv();
+    release.send(()).unwrap();
+    completed(held.join_blocking());
+    assert_matches!(prior.join_blocking(), TaskOutcome::Cancelled);
+    assert_matches!(queued.join_blocking(), TaskOutcome::Cancelled);
+    let report = stop.join().unwrap();
+    assert_eq!(
+        report.workers()[1].cancelled(),
+        1,
+        "only shutdown's cancellation counts"
+    );
+    assert_matches!(local_exit.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    assert_matches!(early, Err(mpsc::RecvTimeoutError::Timeout));
+    #[cfg(feature = "movable")]
+    assert_matches!(pool, Err(mpsc::TryRecvError::Empty));
+    assert!(!report.expired());
+    assert!(
+        report
+            .workers()
+            .iter()
+            .all(|worker| worker.outcome() == &Outcome::Joined)
+    );
+}
+
+#[test]
+fn a_nested_shutdown_sends_its_wakes_before_it_joins() {
+    let inner = Runtime::builder().local_workers(1).build().unwrap();
+    let (ready, started) = mpsc::channel();
+    let task = inner
+        .handle()
+        .unwrap()
+        .spawn_on(WorkerId::new(0), move || async move {
+            ready.send(()).unwrap();
+            pending::<()>().await;
+        })
+        .unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (finished, report) = mpsc::channel();
+    let caller = thread::spawn(move || {
+        Runtime::builder()
+            .build()
+            .unwrap()
+            .block_on(async {
+                with_driver((), |_, ()| ()).unwrap();
+                finished.send(inner.shutdown()).unwrap();
+            })
+            .unwrap();
+    });
+    assert_eq!(
+        report.recv_timeout(Duration::from_secs(5)).unwrap().workers()[0].cancelled(),
+        1
+    );
+    caller.join().unwrap();
+    assert_matches!(task.join_blocking(), TaskOutcome::Cancelled);
+}
+
+/// A local driver completes a receive after its last task ends. The movable consumer
+/// takes the byte before it returns from the poll in which shutdown found it.
+#[test]
+#[cfg(feature = "movable")]
+fn shutdown_drives_a_receive_for_a_poll_on_another_worker() {
+    use crate::buffer::Buffer as _;
+    use std::io::Write as _;
+
+    struct Ready(mpsc::Sender<()>);
+    impl alloc::task::Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            self.0.send(()).unwrap();
+        }
+    }
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .movable_workers(1)
+        .oversubscription(Oversubscription::Allow)
+        .grace_period(Duration::MAX)
+        .build()
+        .unwrap();
+    let mut handle = runtime.handle().unwrap();
+    let (ready, wake) = mpsc::channel();
+    let (send, take) = mpsc::channel();
+    let provider = handle
+        .spawn_on(WorkerId::new(0), move || async move {
+            let mut stream = crate::movable::TcpStream::connect(address, driver::TcpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let waker = Waker::from(Arc::new(Ready(ready)));
+            assert!(stream.poll_recv_selected(&mut Context::from_waker(&waker)).is_pending());
+            send.send(stream).unwrap();
+            pending::<()>().await;
+        })
+        .unwrap();
+    let mut stream = take.recv_timeout(LIMIT).unwrap();
+    let mut peer = listener.accept().unwrap().0;
+    let (polling, entered) = mpsc::channel();
+    let consumer = handle
+        .spawn_movable(async move {
+            polling.send(()).unwrap();
+            wake.recv_timeout(LIMIT).unwrap();
+            let Poll::Ready(Ok(Ok(data))) = stream.poll_recv_selected(&mut Context::from_waker(Waker::noop())) else {
+                panic!("the local driver did not deliver the receive");
+            };
+            assert_eq!(data.bytes(), b"x");
+        })
+        .unwrap();
+    entered.recv_timeout(LIMIT).unwrap();
+    let stop = thread::spawn(move || runtime.shutdown());
+    assert_matches!(provider.join_blocking(), TaskOutcome::Cancelled);
+    peer.write_all(b"x").unwrap();
+    completed(consumer.join_blocking());
+    let report = stop.join().unwrap();
+    assert!(!report.expired());
+    assert!(
+        report
+            .workers()
+            .iter()
+            .all(|worker| worker.outcome() == &Outcome::Joined && worker.debt() == 0)
+    );
+}
+
 /// A worker task that connects to `address` and waits for a receive that no byte ends.
 fn waiting_receive(handle: &mut Handle, worker: u32, address: core::net::SocketAddr) -> JoinHandle<()> {
     handle

@@ -65,7 +65,13 @@ fn a_refused_movable_spawn_gives_its_future_back() {
     drop(handle);
     drop(runtime.shutdown());
 
-    let runtime = Runtime::builder().movable_workers(1).task_slots(1).build().unwrap();
+    let budget = Budget::new(NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
+    let runtime = Runtime::builder()
+        .movable_workers(1)
+        .task_slots(1)
+        .budget(budget.clone())
+        .build()
+        .unwrap();
     let handle = runtime.handle().unwrap();
     let held = handle.spawn_movable(pending::<()>()).unwrap();
     let refused = handle.spawn_movable(async { 2 }).unwrap_err();
@@ -74,8 +80,13 @@ fn a_refused_movable_spawn_gives_its_future_back() {
     let report = runtime.shutdown();
     assert_eq!(report.movable_cancelled(), 1);
     assert_matches!(held.join_blocking(), Outcome::Cancelled);
+    let _all = budget.reserve(budget.available()).unwrap();
     let refused = handle.spawn_movable(async { 3 }).unwrap_err();
-    assert_eq!(refused.reason(), Reason::Closed, "the runtime stopped");
+    assert_eq!(
+        refused.reason(),
+        Reason::Closed,
+        "shutdown takes precedence over the budget"
+    );
 }
 
 /// One worker spawns each task, so each one starts in the queue of that worker. The idle workers

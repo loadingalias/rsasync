@@ -65,12 +65,13 @@ stream moves with its task (see [TCP](tcp.md#use-tcp-from-a-movable-task)).
 `runtime.shutdown()` requests cancellation in both modes and returns one `Shutdown` report.
 
 - `workers()` lists one `WorkerShutdown` per worker in `WorkerId` order.
-- `cancelled()` counts the local tasks that the worker cancelled.
+- `cancelled()` counts local tasks that shutdown cancelled, including queued factories that never ran.
 - `debt()` counts operations still running when the grace period ended. Each reached its terminal event before shutdown returned.
 - `movable_cancelled()` counts the movable tasks that the shutdown cancelled.
 
-A local worker can exit while a task still runs on another worker.
-[Join dependent tasks before shutdown](runtime.md#stop-a-runtime) if they need a service on another worker.
+Every worker stays until all local and movable tasks end.
+For example, a local driver can finish a receive for a movable task during its last poll.
+The [shared grace period](runtime.md#stop-a-runtime) limits how long operations can finish before the runtime requests cancellation.
 
 ## A build with one mode
 

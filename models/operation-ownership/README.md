@@ -5,7 +5,7 @@ This directory holds two TLA+ modules. `OperationOwnership` checks the operation
 The [evidence record](#evidence-record) separates the 61 ownership profiles from the 20 queue profiles.
 
 The design includes zero-copy notifications. The Rust table currently has only `Single` and `Multishot` shapes.
-R603 and R611 own the new submission and close paths. Worker exit has a [known implementation gap](../task-lifecycle/README.md#worker-exit-in-the-runtime).
+R603 and R611 own the new submission and close paths. The [worker exit check](../task-lifecycle/README.md#worker-exit-in-the-runtime) covers both task modes.
 
 ## The promise and a concrete failure
 
@@ -261,7 +261,7 @@ which R520 and R521 extend for their backends. R603 adds its transitions when it
 | `Notice(g)` | Terminal-event table: the zero-copy notice of send `g` releases its own buffer and charge, once. After the last notice of detached debt, the descriptor closes | The kernel posts the notice and the home of `g` harvests it in one step | R603 | — | — | — |
 | `Shutdown` | Startup, Shutdown, and Failures: shutdown closes ingress, and grace expiry escalates | The request and grace expiry are one step | — | — | — | — |
 | `EndTask` | Startup, Shutdown, and Failures: the task returns, or grace expiry cancels it. Its futures drop. Driver Topology: close first cancels each outstanding operation, a dropped send included. Each held slot and each pending notice gets the home of its submission | One step for the drops and the closes | — | Driver-only: `Driver::teardown` cancels each running operation by its own user data | Driver-only: `Driver::teardown` first ends each operation that waits, with `ECANCELED` | `Driver::teardown` waits for each spawn job, kills each child with `End::Kill`, and cancels the exit operation of each child with `End::Keep`, which `Teardown::kept` counts |
-| `Exit` | Driver Topology: a worker with live operations or pending notices cannot exit until they reach terminal release. Startup, Shutdown, and Failures: no worker exits while a task of the runtime remains. `block_on` returns only after each operation that its driver homes reaches terminal release (selected on 2026-11-11) | One step | — | Driver-only: `Driver::teardown` drives until `Driver::busy` is false: no operation of the table and no completion of a record runs. Then it closes each resource. `RingOwner::block_on` tears down its driver before returning the root output. `RingOwner::serve` drains to the shared deadline and then calls teardown. The [cross-worker condition](../task-lifecycle/README.md#worker-exit-in-the-runtime) remains open | — | — |
+| `Exit` | Driver Topology: a worker with live operations or pending notices cannot exit until they reach terminal release. Startup, Shutdown, and Failures: no worker exits while a task of the runtime remains. `block_on` returns only after each operation that its driver homes reaches terminal release (selected on 2026-11-11) | One step | — | Driver-only: `Driver::teardown` drives until `Driver::busy` is false: no operation of the table and no completion of a record runs. Then it closes each resource. `RingOwner::block_on` tears down its driver before returning the root output. `RingOwner::serve` drains to the shared deadline and then calls teardown. `worker::run` also waits for [all tasks to end](../task-lifecycle/README.md#worker-exit-in-the-runtime) | — | — |
 | `Terminated` | None. The end state stutters, so deadlock checking stays on | One step | — | — | — | — |
 
 The record of a local stream (R317, mechanism 3 of Cost of a Request on a Local Worker). On
@@ -544,7 +544,7 @@ The model does not cover these items. Each one is outside the task, or a later t
   dropped send).
 - One consumer task. Close happens when the task ends; an explicit close while the task uses the
   other resource is not modeled. The model requires workers to stay until the task ends.
-  The [runtime exit case](../task-lifecycle/README.md#worker-exit-in-the-runtime) violates that rule.
+  The [runtime tests](../task-lifecycle/README.md#worker-exit-in-the-runtime) check this order across workers.
 - The wake path (the remote-ready list and one unpark for each batch), the waker handshake, and
   the generations of task slots (stale wakes). A wake is part of the step that makes a future
   ready.

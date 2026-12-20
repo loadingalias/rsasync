@@ -336,6 +336,8 @@ pub(super) struct Shared {
     /// starts. The monitor marks the pool idle only while each worker is parked, so each worker
     /// that ends the mark finds the thread.
     monitor: Late<thread::Thread>,
+    /// The last failed worker waits here for a spawn or wake that still owns a slot.
+    cleanup: crate::wait::Waiter,
     /// The number of the pool in the identity of each of its tasks for the hook.
     #[cfg(all(
         feature = "hook",
@@ -462,8 +464,9 @@ impl Shared {
                 Err(actual) => head = actual,
             }
         }
-        if signal && head == END {
-            let _ = target.owner.with(|home| home.wake_root());
+        if signal && head == END && target.owner.with(|home| home.wake_root()) == Read::Detached {
+            // A failed worker cannot take the list. Wake a thief or the last worker in cleanup.
+            self.wake_all();
         }
     }
 
@@ -576,6 +579,7 @@ impl Shared {
 
     /// Wakes the root future of each worker: each one looks at the queues and the admission again.
     fn wake_all(&self) {
+        self.cleanup.wake();
         for lane in &self.lanes {
             let _ = lane.owner.with(|home| home.wake_root());
         }
@@ -651,6 +655,7 @@ pub(crate) struct Pool {
     free: AtomicU64,
     /// The closed bit and the count of the reserved slots.
     admission: AtomicU64,
+    failed: AtomicU32,
     /// The tasks that a worker dropped because the close cancelled them.
     cancelled: AtomicU32,
     slots: u32,
@@ -773,6 +778,7 @@ impl Pool {
             idle: AtomicBool::new(false),
             wanted: AtomicU32::new(0),
             monitor: Late::new(None),
+            cleanup: crate::wait::Waiter::new(),
             #[cfg(all(
                 feature = "hook",
                 any(linux_kernel, target_os = "macos", target_os = "windows"),
@@ -787,6 +793,7 @@ impl Pool {
             cells: cells::Cells::new(slots).map_err(refused)?,
             free: AtomicU64::new(0),
             admission: AtomicU64::new(0),
+            failed: AtomicU32::new(0),
             cancelled: AtomicU32::new(0),
             slots,
             budget: budget.clone(),
@@ -808,15 +815,6 @@ impl Pool {
     ))]
     pub(super) fn attach(&self, lane: u32, owner: Arc<Home>) {
         self.shared.lanes[lane as usize].owner.set(owner);
-    }
-
-    /// Detaches worker `lane` from its owner at its end: a later wake signals nothing.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(crate) fn detach(&self, lane: u32) {
-        self.shared.lanes[lane as usize].owner.detach();
     }
 
     /// The gate of the driver of worker `lane`, which its owner enters for each use of its driver.
@@ -861,28 +859,20 @@ impl Pool {
         self.shared.monitor.set(monitor);
     }
 
-    /// Reserves what a task of `F` needs before it takes its future: the charge, a slot, and the
-    /// memory of its cell and its identity, with the channel of its outcome. A refusal keeps no
-    /// charge and no reservation.
+    /// Check admission before charging storage. A closed pool always returns `Closed`,
+    /// even when other work holds the entire budget.
     fn reserve<F: Future>(&self) -> Result<Reserved<F>, Reason> {
+        self.admit()?;
+        let slot = core::mem::DropGuard::new(self, Self::release);
         let mut charge = self.budget.reserve(task_size::<F>()).map_err(Reason::Budget)?;
         let outcome = charge
             .split(oneshot::size::<Outcome<F::Output>>() as u64)
             .map_err(Reason::Budget)?;
-        self.admit()?;
-        oneshot::with_charge(outcome)
-            .and_then(|ends| {
-                Ok((
-                    ends,
-                    charge,
-                    Box::try_new_uninit()?,
-                    alloc::sync::Arc::try_new_uninit()?,
-                ))
-            })
-            .map_err(|_| {
-                self.release();
-                Reason::Allocation
-            })
+        let ends = oneshot::with_charge(outcome).map_err(|_| Reason::Allocation)?;
+        let cell = Box::try_new_uninit().map_err(|_| Reason::Allocation)?;
+        let identity = alloc::sync::Arc::try_new_uninit().map_err(|_| Reason::Allocation)?;
+        core::mem::DropGuard::dismiss(slot);
+        Ok((ends, charge, cell, identity))
     }
 
     /// Spawns `future` in `pool`, from any thread: on the worker of this thread if it is one, else
@@ -958,9 +948,13 @@ impl Pool {
                 pool.shared.push_list(claimed, slot, false);
                 // At once: this thread can hold its worker in a long poll before its next drive,
                 // and the monitor looks at no list.
-                let _ = pool.shared.lanes[claimed as usize]
+                if pool.shared.lanes[claimed as usize]
                     .owner
-                    .with(|home| home.wake_root_now());
+                    .with(|home| home.wake_root_now())
+                    == Read::Detached
+                {
+                    pool.shared.wake_all();
+                }
             }
             (None, Some(lane)) => pool.shared.push_local(lane, slot),
             (None, None) => {
@@ -1053,10 +1047,15 @@ impl Pool {
     /// end when the last task ends.
     pub(crate) fn close(&self) {
         // Ordering: `AcqRel`: see the admission in the module documentation.
-        self.admission.fetch_or(CLOSED, Ordering::AcqRel);
-        for slot in 0..self.slots {
-            if slot::cancel_live(&self.shared.words[slot as usize]) == Some(true) {
-                self.shared.schedule(slot);
+        let before = self.admission.fetch_or(CLOSED, Ordering::AcqRel);
+        if before == CLOSED {
+            return;
+        }
+        if before != 0 {
+            for slot in 0..self.slots {
+                if slot::cancel_live(&self.shared.words[slot as usize]) == Some(true) {
+                    self.shared.schedule(slot);
+                }
             }
         }
         // Each worker looks again, also one that parked while the tasks of a worker that failed
@@ -1065,22 +1064,41 @@ impl Pool {
         let _ = self.shared.monitor.with(|monitor| monitor.unpark());
     }
 
-    /// Worker `lane` of the pool ended with an error: each other worker wakes and looks at the
-    /// queues again, so the tasks of that worker go to a thief, also a task of a spread spawn.
+    /// Give a failed worker's queue to thieves. The last failed worker must cancel
+    /// the remaining tasks itself, even if a handle keeps the pool alive.
     #[cfg(all(
         any(linux_kernel, target_os = "macos", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    pub(crate) fn worker_failed(&self, lane: u32) {
-        // Ordering: `Relaxed`: the wake of each root future orders the end of the mark before the
-        // next look of each worker. The end of the park of the worker took its count.
-        let _ended = self.shared.lanes[lane as usize].parked.compare_exchange(
-            GIVEN,
-            AWAKE,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
-        self.shared.wake_all();
+    pub(super) fn detach(&self, lane: u32) {
+        let shared = &*self.shared;
+        let mine = &shared.lanes[lane as usize];
+        LANE.with(|cell| cell.set((ptr::null(), 0)));
+        mine.owner.detach();
+        if self.ended() {
+            return;
+        }
+        // No later push uses this queue. Even its last task must be available to a thief.
+        mine.parked.store(AWAKE, Ordering::Relaxed);
+        while let Some(slot) = mine.queue.pop() {
+            shared.push_list(lane, slot, false);
+        }
+        // Each failure publishes its queue before the last worker takes all the lists.
+        if self.failed.fetch_add(1, Ordering::AcqRel) + 1 != self.lanes() {
+            shared.wake_all();
+            return;
+        }
+        self.close();
+        while !self.ended() {
+            shared.cleanup.register_thread();
+            if let Some(slot) = (0..self.lanes()).find_map(|index| shared.take_list(index, None)) {
+                self.run(lane, slot);
+            } else if !self.ended() {
+                // A concurrent admission or wake still has to publish its entry or release its slot.
+                thread::park();
+            }
+        }
+        shared.cleanup.cancel();
     }
 
     /// The tasks that a worker dropped because the close cancelled them. A task in its last poll at

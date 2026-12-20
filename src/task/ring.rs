@@ -22,6 +22,7 @@ use alloc::rc::Rc;
 use core::future::Future;
 use core::pin::{Pin, pin};
 use std::io;
+use std::sync::OnceLock;
 
 use super::Refused;
 use super::owner::{Enter, Local, Next, Park};
@@ -29,9 +30,59 @@ use super::slot::Home;
 use crate::capacity::Budget;
 use crate::clock::{NativeClock, Until};
 use crate::driver::{self, Config, Driver};
+use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::{Arc, thread};
 use crate::time::TimeError;
 use crate::timer::Timers;
+
+/// One admission gate and one drain deadline. Count worker lifetimes, so task polls
+/// and completions need no new shared counter.
+pub(crate) struct Lifecycle {
+    pub(crate) drain: OnceLock<Drain>,
+    active: AtomicU32,
+    pub(crate) done: OnceLock<()>,
+}
+
+impl Lifecycle {
+    pub(crate) fn new() -> Self {
+        Self {
+            drain: OnceLock::new(),
+            // Startup holds one place until close, even if every ready worker fails.
+            active: AtomicU32::new(1),
+            done: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn close(&self, drain: Drain) {
+        self.drain.set(drain).expect("the runtime closes once");
+        self.leave();
+    }
+
+    fn leave(&self) {
+        // Each release publishes the end of one owner's tasks to the last owner.
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.done.set(()).expect("only the last owner signals");
+        }
+    }
+}
+
+/// Register before the ready report. Failure and unwind release the same place after
+/// the owner drops its tasks. A worker that never starts has no place to release.
+pub(crate) struct Active<'a>(&'a Arc<Lifecycle>);
+
+impl<'a> Active<'a> {
+    pub(crate) fn new(lifecycle: &'a Arc<Lifecycle>) -> Self {
+        // The ready report orders this count before close. MAX_WORKERS bounds it.
+        lifecycle.active.fetch_add(1, Ordering::Relaxed);
+        Self(lifecycle)
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
 
 /// A local owner whose home waits in the ring of its driver.
 pub(crate) struct RingOwner {
@@ -101,15 +152,21 @@ impl RingOwner {
         super::factory::Placer::new(self.local.shared(), budget)
     }
 
-    /// Runs `root`, the loop of a worker, as [`RingOwner::block_on`] does. `root` gives the drain
-    /// of the end. After the tasks ended, the driver runs until no operation runs or until the end
-    /// of the drain. Then the teardown cancels each operation that still runs, and it waits for
-    /// each terminal event, with no deadline.
+    /// Runs the worker until its tasks end. Drive its I/O while another worker has tasks,
+    /// up to the shared deadline. Neither the deadline nor teardown permits an early exit.
     ///
     /// # Errors
     ///
     /// As for [`RingOwner::block_on`].
-    pub(crate) fn serve<F: Future<Output = Drain>>(self, root: F) -> Result<Ended, Failure> {
+    pub(crate) fn serve(self, active: Active<'_>, root: impl Future<Output = ()>) -> Result<Ended, Failure> {
+        let lifecycle = self.local.lifecycle.get_or_init(|| Arc::clone(active.0));
+        // On failure, hand off movable work after local cleanup and before releasing this owner.
+        #[cfg(feature = "movable")]
+        let lane = core::mem::DropGuard::new(self.local.worker.get(), |worker| {
+            if let Some((pool, lane)) = worker {
+                pool.detach(*lane);
+            }
+        });
         let mut enter = Enter::new(&self.local);
         let mut drive = Drive {
             #[cfg(feature = "movable")]
@@ -120,27 +177,28 @@ impl RingOwner {
         #[cfg(feature = "movable")]
         self.local.withdraw();
         enter.ended = output.is_ok();
-        let drain = output?;
+        output?;
+        // No more task turns will flush this outbox. Later wakes go directly to their homes.
+        drop(enter);
+        #[cfg(feature = "movable")]
+        drop(lane);
+        drop(active);
+        let drain = *lifecycle.drain.wait();
         let cancelled = self.local.cancelled.get();
-        self.local.lazy.set(None);
-        let mut slot = self.local.driver.borrow_mut();
-        let Some(mut driver) = slot.take() else {
-            return Ok(Ended {
-                cancelled,
-                ..Ended::default()
-            });
-        };
+        let mut driver = self.local.driver.take().expect("a worker starts with its driver");
+        let needed = |driver: &Driver| driver.busy() || lifecycle.done.get().is_none();
         let mut expired = false;
-        while driver.busy() {
+        while needed(&driver) {
             let until = match drain {
                 Drain::Until(until) if !until.remaining().is_zero() => Some(until),
                 Drain::Now | Drain::Until(_) => {
-                    expired = true;
+                    expired = driver.busy();
                     break;
                 }
                 Drain::Unbounded => None,
             };
-            if !driver.turn().map_err(Failure::Driver)?.more() && driver.busy() {
+            // The turn can consume the last worker's wake. Check again before parking.
+            if !driver.turn().map_err(Failure::Driver)?.more() && needed(&driver) {
                 match until {
                     Some(until) => driver.wait_to(until),
                     None => driver.wait(),
@@ -205,7 +263,7 @@ pub(crate) enum Drain {
 /// What the end of a worker did ([`RingOwner::serve`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Ended {
-    /// The live tasks that the end cancelled.
+    /// The local tasks and queued factories that shutdown cancelled.
     pub(crate) cancelled: u32,
     /// The operations that still ran at the deadline, which the teardown cancelled.
     pub(crate) debt: u32,
@@ -400,6 +458,24 @@ fn send_outbox(local: &Local, driver: &mut Driver) -> bool {
         }
     }
     pushed
+}
+
+/// A caller inside another runtime cannot drive its outbox while it joins workers.
+pub(crate) fn settle_wakes() {
+    if let Some(local) = super::current()
+        && local.sends.get()
+    {
+        local.interrupt_outbox();
+        let _in_use = local.with_driver((), |driver, ()| driver.settle_messages());
+    }
+}
+
+impl Local {
+    pub(super) fn interrupt_outbox(&self) {
+        for home in self.outbox.borrow_mut().drain(..) {
+            home.interrupt();
+        }
+    }
 }
 
 /// Puts `home` in the outbox of the owner of this thread. Gives `false` if the owner has no driver
