@@ -3315,6 +3315,55 @@ fn the_send_queue_sends_a_large_region_with_a_zero_copy_send_and_drops_it_at_its
     assert_eq!((teardown.detached(), teardown.resets()), (0, 0));
 }
 
+/// A large region that the send buffer does not hold goes in several zero-copy sends: the queue
+/// sends the rest of a region that went in part before each later region. The peer reads each
+/// byte in order, and the region drops one time, after its last release.
+#[cfg(linux_kernel)]
+#[test]
+fn the_send_queue_sends_the_rest_of_a_large_region_that_went_in_part() {
+    const REGION: usize = 1 << 20;
+    const TAIL: usize = 4096;
+    let mut driver = driver(Config::new().zero_copy_bytes_min(NonZeroUsize::new(LARGE_REGION)));
+    let log = Log::default();
+    let (mut stream, mut peer) = stream_to_a_small_receiver(&mut driver, host());
+    let limits = SendLimits {
+        regions: NonZeroU16::new(4).unwrap(),
+        bytes: NonZeroUsize::new(2 * REGION).unwrap(),
+    };
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    driver.set_send_limits(&mut stream, limits, &budget).unwrap();
+    let mut region = WriteLoan::new(recorded(&log, REGION));
+    assert_eq!(region.fill_from(&numbered(0, REGION)), REGION);
+    driver.admit(&mut stream, Lease::from(region.into_inner())).unwrap();
+    let end = driver.admit(&mut stream, Lease::from(numbered(REGION, TAIL))).unwrap();
+    turn_a_while(&mut driver);
+    let part = accepted(&mut driver, &stream);
+    assert!(
+        part > 0 && part < REGION as u64,
+        "the send buffer took {part} bytes of the region, not a part"
+    );
+    let mut received = Vec::new();
+    while received.len() < REGION + TAIL {
+        let receive = driver
+            .recv(&mut peer, Backing::from(Vec::with_capacity(65536)))
+            .unwrap();
+        let (count, buffer) = drive(&mut driver, receive).unwrap();
+        assert!(count.unwrap() > 0, "the stream ended early");
+        received.extend_from_slice(buffer.bytes());
+    }
+    assert!(received == numbered(0, REGION + TAIL), "the peer read other bytes");
+    assert_eq!(accepted(&mut driver, &stream), end);
+    let mut released = Vec::new();
+    turn_until(&mut driver, "the release of the region", |_| {
+        released.extend(taken(&log));
+        !released.is_empty()
+    });
+    turn_a_while(&mut driver);
+    released.extend(taken(&log));
+    assert_eq!(released, ["released"]);
+    driver.teardown().unwrap();
+}
+
 /// Each zero-copy send of a send queue holds two operation slots until its release. So the queue
 /// selects it only while more than half of the slots are free, and a large region then goes with
 /// a copy send: it drops at its send result, while the peer reads no byte.
