@@ -59,7 +59,7 @@ echo "sink address: $address, sender device: $device, mtu: $mtu, memlock KiB: $(
 
 echo "== build"
 for host in "$sender" "$sink"; do on "$host" 'cd ~/rsasync && cargo build --quiet --release --locked -p probe'; done
-on "$sink" "setsid nohup ~/rsasync/target/release/probe sink --port $port > ~/sink.log 2>&1 < /dev/null & sleep 1; pgrep -f 'probe sink' > /dev/null"
+on "$sink" "setsid nohup ~/rsasync/target/release/probe sink --port $port > ~/sink.log 2>&1 < /dev/null & sleep 1; pgrep -x probe > /dev/null"
 shaped() { on "$sender" "ethtool -S $device 2>/dev/null | grep -E 'allowance_exceeded' | tr -s ' \n' ' '"; }
 echo "== shaping before: $(shaped)"
 
@@ -128,4 +128,5 @@ before="$(refused)"
 campaign
 
 echo "== shaping after: $(shaped)"
-on "$sink" "pkill -f 'probe sink' || true"
+# The pattern of `pkill -f` also matches the shell of this call, and ends it.
+on "$sink" "pkill -x probe || true"

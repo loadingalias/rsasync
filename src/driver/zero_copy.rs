@@ -82,7 +82,9 @@ impl Form {
 pub enum SendUsage {
     /// The kernel reported no copy.
     ZeroCopy,
-    /// The kernel copied some or all of the payload.
+    /// The notice had the copy flag of the kernel. For a datagram, the kernel copied some or all
+    /// of the payload. On a stream, Linux also sets the flag for a send whose bytes joined the
+    /// packet buffer of an earlier zero-copy send, so the flag there does not prove a copy.
     Copied,
     /// The send ended without a notice, so the kernel kept no reference.
     NoNotice,

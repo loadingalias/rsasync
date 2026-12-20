@@ -220,7 +220,9 @@ peer acknowledged the bytes.
 3. Drive `release` for the copy report and the payload: `let (usage, lease) = release.await?;`.
    Drop `release` to discard both. The driver then drops the payload after the kernel releases it.
 
-The [`SendUsage`](udp.md#request-a-zero-copy-send) of the release is that of a UDP send. Until
+The [`SendUsage`](udp.md#request-a-zero-copy-send) of the release is that of a UDP send. On a
+stream, `Copied` does not prove a copy. Linux can put the bytes of a send in the packet buffer of
+an earlier zero-copy send, and it then sets the copy flag of the later release. Until
 the caller takes or drops `release`, the payload keeps its pool slot and its charge. So a pool
 whose slots all wait for a release gives no slot, and the next send waits for a release.
 
