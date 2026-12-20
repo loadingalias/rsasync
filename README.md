@@ -1,34 +1,41 @@
 # rsasync
 
-rsasync is an async runtime for Rust that makes ownership explicit. It states where each task runs,
-who owns each buffer, what a cancellation does, and what remains after shutdown.
+rsasync runs local and movable Rust tasks in one runtime. They share a resource budget and one shutdown report.
 
-- **One runtime for both models.** Thread-per-core local tasks and work-stealing movable tasks run
-  under one lifecycle and one memory budget. An application does not run two runtimes to get both.
-- **Completion I/O that is safe to cancel.** I/O takes owned buffers. A dropped or forgotten future
-  never frees memory that the kernel can still write: the driver keeps each buffer until the kernel
-  releases it.
-- **Bounded by construction.** Each queue, task slot, timer, registration, and buffer has a limit,
-  and its memory is charged before it grows. A refused spawn gives the future back.
-- **A shutdown that reports.** Shutdown ends each task and each operation, and its report names
-  what remained.
-- **Physical time with a bound.** Each reading of the civil time carries its error bound and its
-  source. On EC2 with the ENA PTP clock, the bound against that clock is about 1 µs, and a read
-  makes no system call.
-- **The driver without the scheduler.** Another runtime, or the loop of a host, can use the I/O
-  driver alone.
-- **Pure Rust.** No C enters a shipped build. rsasync declares only the system calls that it uses.
+- A **local task** stays on its worker. It can keep an `Rc` across a wait.
+- An idle worker can steal a ready **movable task**. Its pending I/O stays with the driver that submitted it.
+- A **driver** can also run in your own event loop without the scheduler.
 
-The workers run on io_uring or epoll on Linux, on kqueue on macOS, and on IOCP on Windows, where
-the movable I/O types are TCP and UDP. The driver alone runs on each of these backends.
-[Platform support](docs/content/platform-support.md) gives the evidence for each
-target. rsasync is in development, and each alpha release can change the API.
+## Run both kinds of task
 
-rsasync is one part of a family of Rust libraries:
-[rscrypto](https://github.com/loadingalias/rscrypto) (cryptography),
-rsasync (runtime),
-[rsnetwork](https://github.com/loadingalias/rsnetwork) (networking),
-[rsauthnz](https://github.com/loadingalias/rsauthnz) (auth), and
-[rscodec](https://github.com/loadingalias/rscodec) (codecs).
+Use a checkout with the [pinned Rust toolchain](rust-toolchain.toml).
+The example needs four available CPUs on Linux or Windows (x86_64 or ARM64) or macOS (ARM64).
+From the repository root, run
 
-License: Apache-2.0.
+```sh
+cargo run --locked -p mixed_mode
+```
+
+A local task sends three requests through a bounded channel. A movable task returns the sums `[45, 4950, 499500]`.
+The local task also reads 11 bytes from a TCP stream in two parts. Shutdown reports zero outstanding operations.
+
+See the [example source](examples/mixed_mode/src/journey.rs) and [expected output](docs/content/mixed-mode.md#run-the-examples).
+On Linux or macOS with one CPU, start with [the driver example](docs/content/driver-only.md#run-the-example).
+
+## Choose an interface
+
+| Goal | Start here |
+| --- | --- |
+| Start workers, spawn tasks and stop the runtime | [Runtime](docs/content/runtime.md) |
+| Pass work between local and movable tasks | [Mixed mode](docs/content/mixed-mode.md) |
+| Integrate completion I/O into another loop | [Driver only](docs/content/driver-only.md) |
+| Check an operating system or backend | [Platform support](docs/content/platform-support.md) |
+
+I/O takes owned buffers. If you drop or forget a future, the driver keeps its buffer until the kernel releases it.
+Queues, tasks, timers and buffers have limits. A refused spawn returns the future or factory.
+See [the guides](docs/content/index.md) for capacity planning, cancellation and recovery.
+
+The API can change during alpha development. These guides describe this checkout.
+The runtime uses Rust and the system ABI. It supplies no HTTP stack or TLS handshake.
+
+[Apache License 2.0](LICENSE)

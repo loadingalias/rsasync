@@ -1,20 +1,15 @@
 # Runtime
 
-`rsasync::runtime` starts local workers and runs `block_on`. A local worker is a thread that owns
-its tasks, its driver, and its timers. Its tasks never move to another thread, so they can hold
-`!Send` state, such as an `Rc`. rsasync is in development, and the runtime is not in a published
-release yet.
+Use `rsasync::runtime` to run a future on the calling thread or start worker threads.
+A local task stays on one worker and can hold `!Send` state, such as an `Rc`.
+The [movable pool](mixed-mode.md) distributes `Send` tasks across workers.
 
-The runtime needs the `local` feature, which is on by default. The movable workers, `spawn_movable`,
-and `rsasync::movable` need the `movable` feature too, which is also on by default. A build with
-`default-features = false, features = ["local"]` has the local mode only: no movable code. The
-runtime is on Linux, macOS, and Windows, on x86_64 and aarch64. On Linux, a worker runs its
-driver on io_uring, or on epoll when the kernel refuses io_uring (see
-[Capability report](capability-report.md)). On macOS, it runs its driver on [kqueue](kqueue.md).
-On Windows, it runs its driver on an I/O completion port, with the reads, writes, and syncs of
-files on an I/O ring where the system has one ([IOCP](iocp.md)). [Platform support](platform-support.md)
-gives the targets with run evidence. The `hook` feature, off by default, gives the events of the
-runtime to a tracing or telemetry consumer: see [Instrumentation hook](hook.md).
+The default features include `local` and `movable`. To omit the pool, disable the defaults and enable only `local`.
+Enable [`hook`](hook.md) separately for runtime events.
+
+Linux uses io_uring or [epoll](epoll.md) when the kernel refuses io_uring.
+macOS uses [kqueue](kqueue.md). Windows uses [IOCP](iocp.md) and can use an I/O ring for files.
+Check [platform support](platform-support.md) before deployment. Inspect the [capability report](capability-report.md) at startup.
 
 ## Start a runtime
 
@@ -22,7 +17,7 @@ runtime to a tracing or telemetry consumer: see [Instrumentation hook](hook.md).
 2. Call `build()`. It gives a `Runtime`, or a `StartFailure` that tells what failed.
 3. Read `runtime.report()` to see what each worker found and applied.
 4. Call `runtime.handle()` to get a `Handle`, which spawns on the workers.
-5. Drop the runtime to stop it.
+5. Call [`runtime.shutdown()`](#stop-a-runtime) to join the workers and inspect the report.
 
 ```rust
 use rsasync::runtime::{Placement, Runtime, Selection, WorkerId};
@@ -40,6 +35,8 @@ let mut handle = runtime.handle()?;
 let task = handle
     .spawn_on(WorkerId::new(1), || async { 2 + 2 })?;
 assert!(matches!(task.join_blocking(), Outcome::Completed(4)));
+let report = runtime.shutdown();
+assert!(!report.expired());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -530,14 +527,14 @@ Each example reports its shutdown with no live debt. The three local examples ru
 - `cargo run --locked -p local_only` keeps task state in an `Rc` across file, TCP, UDP and IPC waits.
   It shows partial progress, buffer reuse after success and failure, a dropped receive and resource cleanup.
   After the task ends, the example removes its private directory, including the [IPC lock file](ipc-streams.md#the-lock-of-the-path).
-- `cargo run -p standard_futures` combines its I/O with the standard library only:
+- `cargo run --locked -p standard_futures` combines its I/O with the standard library only:
   `core::future::join!`, `poll_fn`, and a small select. Its join borrows data on the stack of the
   task, and its select abandons a receive. It shows partial progress, and the reuse of a lease
   after a failure.
-- `cargo run -p movable_only` and `cargo run -p mixed_mode` run movable workers, and a local
+- `cargo run --locked -p movable_only` and `cargo run --locked -p mixed_mode` run movable workers, and a local
   worker with them in the second one: see [Run the examples](mixed-mode.md#run-the-examples) of
   the mixed-mode page.
-- `cargo run -p process_supervision` supervises two children with piped standard streams. It
+- `cargo run --locked -p process_supervision` supervises two children with piped standard streams. It
   needs `sh`, `tee`, `sleep`, and `kill` on the host. The steps are:
   1. Register a stream of `SIGINT` with `Escalation::At(2)`, so a second interrupt ends a stuck
      process.
@@ -603,13 +600,13 @@ In its shutdown line, "children run on" is `worker.kept()`.
 
 ## Stop a runtime
 
-Call `runtime.shutdown()`. It stops the runtime in one bounded lifecycle, and it gives a
-`Shutdown` report:
+Call `runtime.shutdown()` to stop the runtime and get a `Shutdown` report.
+The grace period limits the drain of operations. A running poll or kernel operation can delay shutdown.
 
 1. Each spawn refuses from now on, with `Reason::Closed`, and gives its future back.
 2. Each worker closes its inbox. Each factory that waits there ends with `Outcome::Cancelled`.
-3. Each task is cancelled at once. Its future drops at its next poll, and the drop closes its
-   resources, which cancels their operations.
+3. The runtime requests cancellation. Each worker drops cancelled futures at a poll boundary.
+   Dropping a resource cancels its operations.
 4. Until the end of the grace period, each operation can end by itself. Then each worker closes
    each resource that remains, cancels each operation that still runs, and kills each child with
    `End::Kill`. The grace period is one deadline from the request, for each worker, on the
@@ -619,14 +616,14 @@ Call `runtime.shutdown()`. It stops the runtime in one bounded lifecycle, and it
 6. The shutdown joins each worker. Then it tears the compute service and the blocking service
    down, and it joins the [pool monitor](#the-pool-monitor).
 
-A graceful drain of work in flight is your work: end your tasks, for example with a message on a
-channel, before you call `shutdown()`. The 5 s default fits inside the 10 s stop timeout of
-`docker stop` and the 30 s default grace of Kubernetes.
+If a consumer needs a provider on another worker, stop and join the consumer before you stop the provider.
+Then call `shutdown()`. A local worker can exit while another worker still polls a task.
 
 | Report | Meaning |
 | --- | --- |
 | `report.expired()` | The grace period ended while an operation of a worker still ran |
 | `report.movable_cancelled()` | The movable tasks that the shutdown cancelled |
+| `report.compute()` | The compute service result, or `None` if the runtime had no compute service |
 | `report.blocking()` | What the teardown of the blocking service did, or `None` with no service |
 | `worker.outcome()` | How the thread of the worker ended: `Joined`, `Failed`, or `Panicked` |
 | `worker.cancelled()` | The local tasks of the worker that the shutdown cancelled |

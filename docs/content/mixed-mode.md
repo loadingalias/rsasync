@@ -1,11 +1,8 @@
 # Run local and movable work in one runtime
 
-A runtime can have local workers and movable workers at one time (Linux, macOS, and Windows, the
-default features `local` and `movable`). On Windows, a movable task has each type of
-`rsasync::movable`, as on Linux and macOS. A local worker owns its tasks, so they can hold
-`!Send` state and stay on one thread. A movable worker polls the tasks of one pool, and an idle movable worker steals them.
-Use local workers for state that one thread owns, such as the connections of a thread-per-core
-server. Use movable workers for `Send` work whose load is uneven.
+Use a local task for state that one thread owns. It can keep an `Rc` across a wait.
+Use movable tasks for `Send` work with uneven load. An idle worker can take a task from another worker in the pool.
+The default features enable both modes. See [platform support](platform-support.md) for the available I/O on each target.
 
 ## Start both modes
 
@@ -65,15 +62,15 @@ stream moves with its task (see [TCP](tcp.md#use-tcp-from-a-movable-task)).
 
 ## Stop both modes
 
-`runtime.shutdown()` cancels each task of each mode at once, and it returns one `Shutdown` report:
+`runtime.shutdown()` requests cancellation in both modes and returns one `Shutdown` report.
 
-- `workers()` has one `WorkerShutdown` for each worker, local and movable, in the order of their
-  `WorkerId`s. `cancelled()` counts the local tasks that the worker cancelled, and `debt()` the
-  operations that it still homes at its end.
+- `workers()` lists one `WorkerShutdown` per worker in `WorkerId` order.
+- `cancelled()` counts the local tasks that the worker cancelled.
+- `debt()` counts operations still running when the grace period ended. Each reached its terminal event before shutdown returned.
 - `movable_cancelled()` counts the movable tasks that the shutdown cancelled.
 
-Each worker exits after its tasks end and each operation that it homes reaches its terminal event,
-so a provider that a consumer needs stays driven until the consumer ends.
+A local worker can exit while a task still runs on another worker.
+[Join dependent tasks before shutdown](runtime.md#stop-a-runtime) if they need a service on another worker.
 
 ## A build with one mode
 
@@ -83,16 +80,16 @@ too, because each movable worker, as each `block_on`, is a local owner that runs
 
 ## Run the examples
 
-Two examples run the movable workers on Linux, macOS, and Windows, with the same output on each.
-Each one prints one line for each outcome, and it ends with a shutdown that has no live debt.
+Run these commands from the repository root with the pinned toolchain.
+Allow two CPUs for `movable_only` and four for `mixed_mode`. Both examples use loopback TCP.
 
-- `cargo run -p movable_only` runs a runtime with two movable workers and no local worker. 64 echo
+- `cargo run --locked -p movable_only` runs a runtime with two movable workers and no local worker. 64 echo
   tasks and 8 tasks that use the CPU run in the pool at one time, and an accept loop gives each
   connection to a task of its own. The accept loop joins each of these tasks before it ends: a
   shutdown cancels each task that still runs, and a join handle that drops does not wait for its
   task. Then one task shows partial progress, the reuse of a buffer after a success and of a lease
   after a failed send, and a dropped receive. The shutdown cancels a task whose receive waits.
-- `cargo run -p mixed_mode` runs one local worker, two movable workers, and a compute service. The
+- `cargo run --locked -p mixed_mode` runs one local worker, two movable workers, and a compute service. The
   local task keeps its state in an `Rc`, and it hands typed requests to a movable task, which sums
   on the compute service and replies. It shows the reuse of a value that a full channel gave back,
   a wait that drops before its reply, TCP from a movable stream to a local stream with partial

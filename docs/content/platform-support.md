@@ -1,10 +1,13 @@
 # Platform support
 
-rsasync is in development, and its alpha releases are on crates.io. This page gives the Linux C
-libraries that rsasync supports, the hosts of the io_uring driver, the macOS, iOS, Android, and Windows
-parts of the driver and of `rssocket`, the WebAssembly targets of its portable subset, and
-the evidence that its tests give today. Before 2026-12-03, the crate `rssocket` had the name
-`rsnetwork-udp`. The runs before that date ran it under that name.
+Check [native operations](#native-operations) for the operations that each backend supports.
+Check the [capability report](capability-report.md) for the backend and limits on your host.
+
+- On Linux, check the [C library](#linux-c-libraries), [io_uring driver](#the-io_uring-driver-on-linux) and [runtime](#the-runtime-on-linux).
+- For other systems, see [macOS](#macos), [iOS](#ios), [Android](#android), [Windows](#windows) or [WebAssembly](#webassembly).
+
+Each test result applies to the listed host and revision.
+Before 2026-12-03, tests used the name `rsnetwork-udp` for `rssocket`.
 
 ## Linux C libraries
 

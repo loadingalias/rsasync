@@ -28,41 +28,46 @@ CONSTANTS
   Bug         \* "none", or the defect of one known-bad variant.
 
 ASSUME Regions \in Nat /\ Size \in Nat \ {0} /\ RegionsMax \in Nat \ {0}
-ASSUME Bug \in {"none", "twoSends", "skipRest", "callDriven", "closeKeeps"}
+ASSUME Bug \in {"none", "twoSends", "skipRest", "callDriven", "closeKeeps",
+                "retryPrefix", "countTwice", "earlyRelease", "overfill", "ignoreBytes", "waitForPeer"}
 
 Rg == 1..Regions
-\* Region r holds the bytes First(r)..Last(r), numbered from 1 in stream order.
-First(r) == (r - 1) * Size + 1
+\* Higher limits cannot bind in this finite stream.
+ByteLimits == 1..(Regions * Size + 1)
 Last(r) == r * Size
 
 VARIABLES
+  limit, \* The byte limit stays fixed for this stream.
   adm,   \* The regions that the caller admitted.
   next,  \* The first byte that no send in flight names and the kernel did not take.
   fly,   \* The sends in flight: a set of ranges <<from, to>>.
   acc,   \* The accepted prefix: the bytes that the kernel took.
-  peer,  \* The bytes that the peer read, in the order of the kernel.
+  peer,  \* The bytes that the kernel took, in order.
   rel,   \* rel[r]: "none" (not admitted), "queued", "sent" (released after its
-         \* last byte went), or "returned" (a close gave it back).
+         \* last byte went), or "returned" (released on error or close).
   err,   \* A send of the kernel failed, so the direction failed.
   cl,    \* "open", "closing" (the send in flight is cancelled), or "closed".
   call   \* callDriven: the caller made a call since the last submission.
 
-vars == <<adm, next, fly, acc, peer, rel, err, cl, call>>
+vars == <<limit, adm, next, fly, acc, peer, rel, err, cl, call>>
 
 Queued == Cardinality({r \in Rg : rel[r] = "queued"})
 Admitted == adm * Size
 
 TypeOK ==
+  /\ limit \in ByteLimits
   /\ adm \in 0..Regions
   /\ next \in 1..(Regions * Size + 1)
   /\ fly \subseteq ((1..(Regions * Size)) \X (1..(Regions * Size)))
   /\ acc \in 0..(Regions * Size)
+  /\ peer \in Seq(1..(Regions * Size)) /\ Len(peer) <= Regions * Size
   /\ rel \in [Rg -> {"none", "queued", "sent", "returned"}]
   /\ err \in BOOLEAN
   /\ cl \in {"open", "closing", "closed"}
   /\ call \in BOOLEAN
 
 Init ==
+  /\ limit \in ByteLimits
   /\ adm = 0
   /\ next = 1
   /\ fly = {}
@@ -75,13 +80,33 @@ Init ==
 
 \* The caller admits the next region while the queue has room. A refusal
 \* changes nothing: the caller keeps the region.
+CanAdmit ==
+  /\ cl = "open" /\ ~err /\ adm < Regions
+  /\ Queued < RegionsMax \/ Bug = "overfill"
+  /\ Admitted + Size <= acc + limit \/ Bug = "ignoreBytes"
+
+\* This includes a nonblocking call with no progress or a retryable error.
 Admit ==
-  /\ cl = "open" /\ ~err
-  /\ adm < Regions /\ Queued < RegionsMax
+  /\ CanAdmit
   /\ adm' = adm + 1
   /\ rel' = [rel EXCEPT ![adm + 1] = "queued"]
   /\ call' = TRUE
-  /\ UNCHANGED <<next, fly, acc, peer, err, cl>>
+  /\ UNCHANGED <<limit, next, fly, acc, peer, err, cl>>
+
+\* On an idle local stream, the owner can send during admission. No other
+\* admission or close can interleave. Zero here denotes a permanent error.
+SendNow(n) ==
+  /\ CanAdmit /\ Queued = 0 /\ fly = {}
+  /\ adm' = adm + 1
+  /\ peer' = peer \o [i \in 1..n |-> Admitted + i]
+  /\ acc' = acc + (IF Bug = "countTwice" THEN 2 * n ELSE n)
+  /\ next' = IF Bug = "retryPrefix" /\ n < Size THEN next ELSE next + n
+  /\ rel' = [rel EXCEPT ![adm + 1] =
+                IF n = 0 THEN "returned"
+                ELSE IF n = Size \/ Bug = "earlyRelease" THEN "sent" ELSE "queued"]
+  /\ err' = (n = 0)
+  /\ call' = FALSE
+  /\ UNCHANGED <<limit, fly, cl>>
 
 \* The driver submits one send of each unsent admitted byte, while no send is
 \* in flight. twoSends: a second send while one runs. callDriven: only after a
@@ -94,7 +119,7 @@ Submit ==
   /\ fly' = fly \cup {<<next, Admitted>>}
   /\ next' = Admitted + 1
   /\ call' = FALSE
-  /\ UNCHANGED <<adm, acc, peer, rel, err, cl>>
+  /\ UNCHANGED <<limit, adm, acc, peer, rel, err, cl>>
 
 \* The kernel takes the first n bytes of send s, in the order of its
 \* execution. A region whose last byte went is released. After a short send,
@@ -108,27 +133,27 @@ Complete(s) ==
        /\ next' = IF n < s[2] - s[1] + 1 /\ Bug # "skipRest" THEN s[1] + n ELSE next
        /\ rel' = [r \in Rg |-> IF rel[r] = "queued" /\ Last(r) <= acc + n THEN "sent" ELSE rel[r]]
   /\ fly' = fly \ {s}
-  /\ UNCHANGED <<adm, err, cl, call>>
+  /\ UNCHANGED <<limit, adm, err, cl, call>>
 
 \* The kernel fails send s: the direction keeps the prefix and its error.
 Fail(s) ==
   /\ s \in fly
   /\ fly' = fly \ {s}
   /\ err' = TRUE
-  /\ UNCHANGED <<adm, next, acc, peer, rel, cl, call>>
+  /\ UNCHANGED <<limit, adm, next, acc, peer, rel, cl, call>>
 
 \* The caller closes the stream: the driver asks the kernel to cancel the send
 \* in flight.
 Close ==
   /\ cl = "open"
   /\ cl' = "closing"
-  /\ UNCHANGED <<adm, next, fly, acc, peer, rel, err, call>>
+  /\ UNCHANGED <<limit, adm, next, fly, acc, peer, rel, err, call>>
 
 \* The cancel takes effect before the send takes a byte.
 Cancelled(s) ==
-  /\ cl = "closing" /\ s \in fly
+  /\ cl = "closing" /\ s \in fly /\ Bug # "waitForPeer"
   /\ fly' = fly \ {s}
-  /\ UNCHANGED <<adm, next, acc, peer, rel, err, cl, call>>
+  /\ UNCHANGED <<limit, adm, next, acc, peer, rel, err, cl, call>>
 
 \* After the terminal event of the send in flight, the close returns each
 \* region that did not go in full. closeKeeps: it returns none.
@@ -136,27 +161,25 @@ CloseDone ==
   /\ cl = "closing" /\ fly = {}
   /\ cl' = "closed"
   /\ rel' = [r \in Rg |-> IF rel[r] = "queued" /\ Bug # "closeKeeps" THEN "returned" ELSE rel[r]]
-  /\ UNCHANGED <<adm, next, fly, acc, peer, err, call>>
+  /\ UNCHANGED <<limit, adm, next, fly, acc, peer, err, call>>
 
 \* A closed stream has no next step. Each other state can at least close.
 Terminated == cl = "closed" /\ UNCHANGED vars
 
 Next ==
   \/ Admit
+  \/ \E n \in 0..Size : SendNow(n)
   \/ Submit
   \/ \E s \in fly : Complete(s) \/ Fail(s) \/ Cancelled(s)
   \/ Close
   \/ CloseDone
   \/ Terminated
 
-\* The caller can stop at each step: no fairness for Admit and Close. The
-\* driver submits, the peer reads again, and the kernel ends each cancelled
-\* send.
+\* Only the driver and cancellation have fairness. A close must also finish
+\* when the peer never reads and the kernel accepts no more bytes.
 Fairness ==
   /\ WF_vars(Submit)
-  /\ \A a \in 1..(Regions * Size), b \in 1..(Regions * Size) :
-       /\ WF_vars(Complete(<<a, b>>))
-       /\ WF_vars(Cancelled(<<a, b>>))
+  /\ WF_vars(\E s \in fly : Cancelled(s))
   /\ WF_vars(CloseDone)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -164,7 +187,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 -----------------------------------------------------------------------------
 (* Properties.                                                             *)
 
-\* The peer reads each admitted byte once, in stream order, with no gap.
+\* The kernel takes each byte in stream order, with no duplicate or gap.
 InOrderOnce == \A i \in 1..Len(peer) : peer[i] = i
 
 \* The accepted prefix is exact: the bytes that the kernel took.
@@ -173,22 +196,27 @@ ExactPrefix == acc = Len(peer)
 \* The driver releases a region only after the kernel took its last byte.
 SentAfterLastByte == \A r \in Rg : rel[r] = "sent" => Last(r) <= acc
 
-\* The queue holds at most its limit.
-Bounded == Queued <= RegionsMax
+\* Check the byte limit against the observed prefix, independent of acc.
+Bounded == Queued <= RegionsMax /\ Admitted <= Len(peer) + limit
 
 \* After the close, each admitted region was released: sent or returned.
 CloseReleasesEach == cl = "closed" => \A r \in 1..adm : rel[r] \in {"sent", "returned"}
 
-\* With no call of the caller, the driver sends each admitted byte, unless
-\* the direction fails or the caller closes.
-Drains == \A m \in 0..Regions :
-  (adm = m /\ cl = "open" /\ ~err) ~> (acc >= m * Size \/ err \/ cl # "open")
+\* Drain needs a transport that makes progress. CloseEnds does not.
+Drains == WF_vars(\E s \in fly : Complete(s)) =>
+  \A m \in 0..Regions :
+    (adm = m /\ cl = "open" /\ ~err) ~> (acc >= m * Size \/ err \/ cl # "open")
 
 \* A close ends: it never waits for the peer.
 CloseEnds == cl = "closing" ~> cl = "closed"
 
 -----------------------------------------------------------------------------
 (* Reachability targets. A witness profile shows a trace to each one.      *)
+
+\* Only an immediate call can advance the prefix or fail during admission.
+UnreachedDirectShort == [][~(adm' > adm /\ acc' > acc /\ acc' < acc + Size)]_vars
+UnreachedDirectFull == [][~(adm' > adm /\ acc' = acc + Size)]_vars
+UnreachedDirectError == [][~(adm' > adm /\ err')]_vars
 
 \* The kernel takes only a prefix of a send.
 ReachShortSend == \E s \in fly : s \notin fly' /\ acc' > acc /\ acc' - acc < s[2] - s[1] + 1
@@ -201,6 +229,9 @@ UnreachedCloseReturns == [][~ReachCloseReturns]_vars
 \* A send error keeps a positive prefix.
 ReachErrorPrefix == ~err /\ err' /\ acc > 0
 UnreachedErrorPrefix == [][~ReachErrorPrefix]_vars
+
+\* A partial send makes exactly enough room for one more region.
+UnreachedByteRoom == [][~(adm' > adm /\ acc % Size # 0 /\ Admitted + Size = acc + limit)]_vars
 
 \* The queue is full, so an admission refuses until a region is released.
 ReachFull == Queued = RegionsMax /\ adm < Regions /\ cl = "open" /\ ~err

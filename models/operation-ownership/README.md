@@ -1,19 +1,11 @@
 # Operation ownership, close, and shutdown
 
-This is the design model of task R000. It checks the rules that the operation table (R203), the
-TCP rules (R206), and zero-copy close (R603, R604) build on, before that code exists. The sources
-are in the local design `docs/specs/dual-async-runtime.md`: Driver Topology and Operation Home
-(with the kept receive error of 2026-11-14, the IOCP abort of 2026-11-17, and the explicit IOCP
-send cancel of 2026-11-19), Completion I/O and
-Buffers (the terminal-event table and the cancel rule), Future and Wake Contract (generations), and
-Startup, Shutdown, and Failures. The Design Models section of `docs/specs/family-policy.md` sets the
-acceptance.
+This directory holds two TLA+ modules. `OperationOwnership` checks the operation table, cancellation, close and shutdown.
+[`SendQueue`](#the-send-queue-r419) checks byte order and progress after partial sends.
+The [evidence record](#evidence-record) separates the 61 ownership profiles from the 20 queue profiles.
 
-**Status (2026-12-14): all 61 profiles pass at the current inputs.** R524 changes one rule: on
-IOCP, an explicit cancel of a running send waits for its packet, and only a close aborts it. The 12
-positive searches complete, and all 20 fault variants and 29 witnesses give their required
-violations. See [Evidence record](#evidence-record). The design decisions of 2026-11-07,
-2026-11-08, and 2026-11-19 stay below.
+The design includes zero-copy notifications. The Rust table currently has only `Single` and `Multishot` shapes.
+R603 and R611 own the new submission and close paths. Worker exit has a [known implementation gap](../task-lifecycle/README.md#worker-exit-in-the-runtime).
 
 ## The promise and a concrete failure
 
@@ -75,7 +67,7 @@ failure means.
 | `statechart.md` | Two statecharts derived from the module |
 | `SendQueue.tla` and its profiles | The ordered send queue of a stream (R419): see [The send queue](#the-send-queue-r419) |
 
-Each profile is a TLC configuration of `OperationOwnership.tla`. The xtask passes a `_bad` or
+Each TLC configuration names its module in the prefix of its file name. The xtask passes a `_bad` or
 `_reach` profile only when TLC reports a violation of the one property that the profile names.
 
 ## What the model contains
@@ -257,7 +249,7 @@ which R520 and R521 extend for their backends. R603 adds its transitions when it
 | `BeginAc` | Driver Topology: the next accept returns a connection that the listener holds before it submits | One poll | R206 | — | `Driver::accept` through `begin` and `start`: the listener gives its kept connection (`Kept::Connection`), or `start` submits | — |
 | `Submit` (in `Begin*`) | Completion I/O: accepted submission gives the backing to the driver. Terminal-event table: an io_uring request waits for its completion; IOCP classifies the NT status of the return (pending, `NT_ERROR`, other, skip-on-success) | The submission and the return of the initiating call are one step | `Table::begin` records the resources and the `Shape` before the push. A refused push takes them back with `Table::withdraw` | — | `Driver::open` records the operation and its resources; `start` pushes its entry (`Driver::push`). An operation that waits pushes at the end of the one before it | `Driver::spawn`, `Driver::adopt_child`, `Driver::adopt_pidfd`, and on Windows `Driver::adopt_process` begin the exit operation of the child (`Kind::Exit`). `Driver::register` pushes its entry at the end of the spawn job, or at the adoption: `IORING_OP_WAITID`, a poll of the process descriptor, or on Windows the wait completion packet of the process handle. An adopted descriptor or handle takes the exit operation and the reap of a spawned child, so no rule changes. The wait is a single-completion operation |
 | `Repoll` | Future and Wake Contract: a pending poll gives a new waker, and the future honors the latest one | One poll | R204 | `Completion::poll` registers the waker of each poll (`Entry::poll_take`, through `Waiter::poll_wait`), so the wake goes to the latest waker | — | — |
-| `Claim` | Future and Wake Contract: the owned result and the slot return exactly once each. The claim of a zero-copy send returns its progress; its notice releases the backing | One step for both returns | `Table::claim`: the result and the resources, once. A zero-copy send gives its result, and `Table::complete` gives its resources at the notice | `Completion::poll` takes the result and the resources once (`Entry`: `READY` to `TAKEN`), then posts `Request::EndInterest`, so that the home frees the slot | `tcp::taken`: a send result that a future took ends the unreported count of the direction | `Wait::poll` takes the status once and keeps it in the `Child`, so a later wait takes no second result |
+| `Claim` | Future and Wake Contract: the owned result and the slot return exactly once each. The claim of a zero-copy send returns its progress; its notice releases the backing | One step for both returns | `Table::claim`: the result and the resources, once. The separate result and notification of a zero-copy send remain design work for R603 | `Completion::poll` takes the result and the resources once (`Entry`: `READY` to `TAKEN`), then posts `Request::EndInterest`, so that the home frees the slot | `tcp::taken`: a send result that a future took ends the unreported count of the direction | `Wait::poll` takes the status once and keeps it in the `Child`, so a later wait takes no second result |
 | `Cancel` | Driver Topology: an explicit cancellation returns the original buffer with its exact progress; a send direction stays usable. On IOCP, an explicit cancel of a running send has no step: the send ends at its packet with its exact count, and only a close cancels it (selected on 2026-11-19) | Posts one request entry, or on IOCP for a running send no step | `Requests::post` with `Request::Cancel(Cause::Consumer)`. On IOCP, `Driver::keeps_send` takes it at the home with no kernel cancel and no mark | — | `Operation::cancel` posts `Request::Cancel(Cause::Consumer)`. An operation that waits ends at the home with `ECANCELED` (`Driver::unqueue`). A running one gets one kernel cancel (`Held::cancelled`). The IOCP abort is in the backend table below | A kill is a cancel request: `Driver::cancel` of an exit operation kills the child by its `End`, through the process descriptor, and pushes no kernel cancel. The operation ends when the child ends |
 | `Drop` | Driver Topology: a dropped future ends interest, not the operation. A receive and an accept ask their home to cancel; a send is not cancelled. A terminal result goes by the abandoned rule | Posts at most one request entry | `Requests::post` with `Request::EndInterest`, and with `Request::Cancel(Cause::Consumer)` for a receive or an accept (R206) | `Completion::drop` posts `Request::EndInterest`, and `Request::Cancel(Cause::Consumer)` with a wake for an operation that asks for it | A send future asks no cancel (`cancel_on_drop` is false for `Kind::Send`) | A drop of a `Child` posts `Request::EndInterest`, and `Request::Cancel(Cause::Consumer)` (a kill) only with `End::Kill`. The exit operation runs on, and the home reaps the child at its end |
 | `Forget` | Driver Topology: a forgotten future ends interest with no destructor, so no request; `mem::forget` ends the exclusive borrow | One step | `Table::end_interest` when the next operation of the direction starts (R206) | No step: the result waits in its `Entry` until `Driver::teardown` releases it | `forgo` in `begin`: `Table::end_interest` on each earlier operation of the direction, then the abandoned rule (`claimed`), or a cancel of a receive or an accept that runs | — |
@@ -269,7 +261,7 @@ which R520 and R521 extend for their backends. R603 adds its transitions when it
 | `Notice(g)` | Terminal-event table: the zero-copy notice of send `g` releases its own buffer and charge, once. After the last notice of detached debt, the descriptor closes | The kernel posts the notice and the home of `g` harvests it in one step | R603 | — | — | — |
 | `Shutdown` | Startup, Shutdown, and Failures: shutdown closes ingress, and grace expiry escalates | The request and grace expiry are one step | — | — | — | — |
 | `EndTask` | Startup, Shutdown, and Failures: the task returns, or grace expiry cancels it. Its futures drop. Driver Topology: close first cancels each outstanding operation, a dropped send included. Each held slot and each pending notice gets the home of its submission | One step for the drops and the closes | — | Driver-only: `Driver::teardown` cancels each running operation by its own user data | Driver-only: `Driver::teardown` first ends each operation that waits, with `ECANCELED` | `Driver::teardown` waits for each spawn job, kills each child with `End::Kill`, and cancels the exit operation of each child with `End::Keep`, which `Teardown::kept` counts |
-| `Exit` | Driver Topology: a worker with live operations or pending notices cannot exit until they reach terminal release. Startup, Shutdown, and Failures: no worker exits while a task of the runtime remains. `block_on` returns only after each operation that its driver homes reaches terminal release (selected on 2026-11-11) | One step | — | Driver-only: `Driver::teardown` drives until `Driver::busy` is false: no operation of the table and no completion of a record runs. Then it closes each resource. The worker exit is R304 and R305. The return of `block_on` is `RingOwner::block_on` (`src/task/ring.rs`): it returns when its tasks end and does not yet drive its driver to terminal release (found on 2026-11-17). R305 makes that side true | — | — |
+| `Exit` | Driver Topology: a worker with live operations or pending notices cannot exit until they reach terminal release. Startup, Shutdown, and Failures: no worker exits while a task of the runtime remains. `block_on` returns only after each operation that its driver homes reaches terminal release (selected on 2026-11-11) | One step | — | Driver-only: `Driver::teardown` drives until `Driver::busy` is false: no operation of the table and no completion of a record runs. Then it closes each resource. `RingOwner::block_on` tears down its driver before returning the root output. `RingOwner::serve` drains to the shared deadline and then calls teardown. The [cross-worker condition](../task-lifecycle/README.md#worker-exit-in-the-runtime) remains open | — | — |
 | `Terminated` | None. The end state stutters, so deadlock checking stays on | One step | — | — | — | — |
 
 The record of a local stream (R317, mechanism 3 of Cost of a Request on a Local Worker). On
@@ -551,14 +543,14 @@ The model does not cover these items. Each one is outside the task, or a later t
   explicit cancellation, and only a receive is forgotten (a forgotten send is the same as a
   dropped send).
 - One consumer task. Close happens when the task ends; an explicit close while the task uses the
-  other resource is not modeled. Workers exit only after the task ends, which is now a design
-  rule (no worker exits while a task of the runtime remains).
+  other resource is not modeled. The model requires workers to stay until the task ends.
+  The [runtime exit case](../task-lifecycle/README.md#worker-exit-in-the-runtime) violates that rule.
 - The wake path (the remote-ready list and one unpark for each batch), the waker handshake, and
   the generations of task slots (stale wakes). A wake is part of the step that makes a future
   ready.
 - The drain before grace expiry, partial startup, panics, and unwinding.
-- The model proves no Rust code. The correspondence table has the transitions of R203 and R204;
-  R206, R219, and R603 add theirs. A change to either side reopens this check.
+- The correspondence table identifies the production transitions. Review it after a change to Rust or the model.
+  Zero-copy submission and detached close still need their production mappings.
 
 ## Decisions of 2026-11-07
 
@@ -654,41 +646,37 @@ states the rule, and `ExplicitAbort_bad` violates it.
 
 ## The send queue (R419)
 
-`SendQueue.tla` refines the send direction (`tx`) of `OperationOwnership.tla`, which counts no
-bytes, for the ordered send of a stream: the decision of R419 of 2026-11-28 in the local
-`docs/tasks/04-r4-movable-mixed.md`, and the TCP row of Initial Public I/O Surface. The caller
-admits regions within a limit, with no future for each one. The one send in flight is the one
-outstanding operation of the direction, and a queued region runs on as a dropped send does.
+`SendQueue.tla` checks the byte order and the accepted prefix of a stream. A queue can hold several regions.
+Only one send can run at a time. A queued region needs no future.
 
-The promise: the peer reads each admitted byte once and in order, also across short sends, and the
-driver sends each one when the caller makes no call. The accepted prefix is exact, a region goes
-back to its pool only after the kernel took its last byte, and a close returns each region that
-did not go and never waits for the peer.
+The driver admits each region on its owner. The movable path holds the queue lock in
+`QueueHandle::admit` in `src/driver/plain.rs`. A refusal transfers nothing.
+On an idle local stream, `Driver::admit` can call `poller::send_now` with exclusive access.
+No competing admission or close can observe the interval between the call and its accounting.
 
-| Action | Design rule |
+| Action | Production transition |
 | --- | --- |
-| `Admit` | The caller admits the next region while the queue holds fewer than its limit. A refusal keeps the region with the caller |
-| `Submit` | The home keeps at most one kernel send in flight for each stream. It gathers the unsent bytes of each admitted region, from the first byte that the kernel did not take |
-| `Complete(s)` | The kernel takes a prefix of 1 or more bytes of the range, in the order of its execution. The driver adds them to the accepted prefix and releases each region whose last byte went |
-| `Fail(s)` | A send error fails the direction. The prefix stays, and the direction keeps the error |
-| `Close`, `Cancelled(s)`, `CloseDone` | A close asks the kernel to cancel the send in flight, waits for its terminal event, and returns each region that did not go in full |
+| `Admit` | Queue a region, including a nonblocking call with zero progress or a retryable error. |
+| `SendNow(n)` | Admit and count the first `n` bytes once. Only the suffix waits. A full send releases the lease. Here `n = 0` represents a permanent failure. The owner drops the lease and keeps the error. |
+| `Submit` | `record_send` takes one region or `Driver::drain` starts a queued operation. A movable stream starts one drain under its lock. |
+| `Complete(s)` | `Directions::record_sent`, `Directions::queued` or `plain::drained` adds the accepted prefix. A short send leaves the first unsent byte at the head. |
+| `Fail(s)` | The write direction fails and keeps the prefix. The model can retain the failed region until close even when a terminal error releases the real lease earlier. |
+| `Close`, `Cancelled(s)`, `CloseDone` | `start_close` requests cancellation. `close_if_idle` releases the queue after the last terminal event. |
 
-In the code (`src/driver/tcp.rs`): `Admit` is `Driver::admit`, `Submit` is `Driver::drain`, which
-opens one `Kind::Queued` operation with no future, `Complete(s)` and `Fail(s)` are
-`Directions::queued`, which the abandoned rule calls at the end of that operation, and `Close` and
-`CloseDone` are `Driver::close` and `close_if_idle`, which drop the queue with the resource.
-`Sent::Queued` holds each other send of the direction while the queue holds bytes, so only the
-queue sends: the `fly = {}` of `Submit`.
+Here `peer` records the byte order accepted by the kernel. It cannot establish delivery to a remote application.
+Both `QueueHead::room` and `QueueState::room` check the region and byte limits before any send.
+Each search varies the byte limit from one to one more than the entire stream. Larger limits cannot refuse an admission.
+The regions have equal lengths. The model omits allocation, counter overflow and the vector limit.
 
 | Property | Kind | Meaning |
 | --- | --- | --- |
-| `InOrderOnce` | Invariant | The peer reads byte `i` at place `i`: once, in order, with no gap |
+| `InOrderOnce` | Invariant | The kernel takes byte `i` at position `i` once, in order, with no gap |
 | `ExactPrefix` | Invariant | The accepted prefix is the count of bytes that the kernel took |
 | `SentAfterLastByte` | Invariant | A region is released only after the kernel took its last byte |
-| `Bounded` | Invariant | The queue holds at most its limit |
+| `Bounded` | Invariant | The queue stays within both limits, including the unsent part of the current send |
 | `CloseReleasesEach` | Invariant | After the close, each admitted region was sent or returned |
-| `Drains` | Liveness | With no call of the caller, the driver sends each admitted byte, unless the direction fails or the caller closes |
-| `CloseEnds` | Liveness | A close ends, with no step of the peer other than the end of the send in flight |
+| `Drains` | Liveness | With transport progress, the driver sends each admitted byte without another call unless the direction fails or the caller closes |
+| `CloseEnds` | Liveness | A close ends even if the peer never reads |
 
 | Profile | Check |
 | --- | --- |
@@ -699,13 +687,39 @@ queue sends: the `fly = {}` of `Submit`.
 | `SendQueue.CallDriven_bad.cfg` | The driver submits only after a call of the caller. It must violate `Drains` |
 | `SendQueue.CloseKeeps_bad.cfg` | The close returns no region. It must violate `CloseReleasesEach` |
 | `SendQueue.ShortSend_reach.cfg`, `CloseReturns_reach`, `ErrorPrefix_reach`, `Full_reach` | The witnesses: a short send, a close that returns a region, an error with a positive prefix, and a full queue |
+| `SendQueue.RetryPrefix_bad.cfg` | Resending an accepted prefix violates `InOrderOnce`. |
+| `SendQueue.CountTwice_bad.cfg` | Counting the immediate result twice violates `ExactPrefix`. |
+| `SendQueue.EarlyRelease_bad.cfg` | Releasing the unsent suffix violates `SentAfterLastByte`. |
+| `SendQueue.Overfill_bad.cfg` | Admitting past the region limit violates `Bounded`. |
+| `SendQueue.IgnoreBytes_bad.cfg` | Checking only the region count violates `Bounded`. |
+| `SendQueue.ByteRoom_reach.cfg` | A short send frees exactly enough room for the next region. |
+| `SendQueue.WaitForPeer_bad.cfg` | Waiting for the peer instead of cancelling a pending send violates `CloseEnds`. |
+| `DirectShort_reach`, `DirectFull_reach`, `DirectError_reach` | Admission can send a prefix, send everything or report a permanent failure. |
 
-The caller and the peer are free: `Admit` and `Close` have no fairness, and the kernel takes any
-prefix. `Submit`, the end of each send, and `CloseDone` are weakly fair. Only a closed stream has no
-next step (`Terminated`). On 2026-11-28 on this Mac, each of the 10 profiles gave its required
-result: `SendQueue.cfg` explored 152 distinct states to depth 12, and `SendQueue.Wide.cfg` 477.
+Only submission, cancellation and final close have weak fairness. Each must run if it stays enabled.
+Only `Drains` assumes that the transport can eventually accept bytes from a pending send.
+`CallDriven_bad` detects a stalled submission after a short send. `WaitForPeer_bad` leaves a send in flight forever during close.
+Neither admission nor a close request has to occur.
 
 ## Evidence record
+
+### Checks on 2026-12-19
+
+The 83 inputs gave `sha256:e515a5f2e5d29baf87afe3d4de30062ede5e3bd411ad699abb47b3f62cdb7a07`.
+The Mac ran Temurin 21.0.13.1+2 and TLC 1.8.0+7c00e6c4f31e on ARM64.
+The two send queue searches finished with an empty queue and no violation.
+`SendQueue.cfg` reached 849 distinct states at depth 8. `SendQueue.Wide.cfg` reached 4,215 at depth 9.
+All ten faults violated the named property. All eight witnesses reached their targets.
+
+The main ownership searches also finished with empty queues and no violation.
+Their directory digest was `sha256:78d26883cc0341f76c908cf892154570020427bcf253984ae2f4dd1134e219cf` before the last queue change.
+`Uring` reached 1,075,462 states and `Iocp` reached 454,662.
+`ExitLive_bad`, `ExplicitAbort_bad`, `ZcEarlyRelease_bad` and `ZcNotice_reach` gave their expected results.
+The module and 60 configurations match `dea1668` byte for byte. Only `ExplicitAbort_bad` changed.
+The records below cover the remaining 55 profiles, including ten complete searches, 17 fault checks and 28 witnesses.
+The send queue has no shared TLA+ module with those searches.
+
+### Ownership checks on 2026-12-14
 
 All 61 profiles pass (R524, 2026-12-14). The 12 positive searches checked
 `sha256:eb008e8e732f686e5919eeda00e8717779be312f7b4a827f7016a121e29ed0d1` (73 files), the model

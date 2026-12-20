@@ -199,11 +199,9 @@ for a dropped send apply to it.
 
 ## Send in order through a queue
 
-A protocol binding often has the next output before the kernel took the earlier output, for
-example the next response of a connection. A send queue takes owned regions in stream order, with
-no future for each one, and the driver sends them, also when the caller makes no call. The caller
-reads the exact count of the bytes that the kernel took, for example to count the plaintext of
-complete TLS records.
+Use a queue to admit the next response while the previous send runs.
+The driver sends the regions in order. You need no future for each region.
+`accepted` counts bytes that the kernel took. The peer can still have unread data.
 
 A local stream has the same calls with no driver argument: `TcpStream::set_send_limits(limits)`
 charges the budget of its owner, and `TcpStream::admit(lease)`, `accepted`, `room`, and `settled`
@@ -220,8 +218,7 @@ A close cancels any send that still runs.
    the bytes that the kernel did not take. The queue charges its memory to `budget`, also its
    arrays for the regions, so an admission and a send allocate nothing.
 2. Call `Driver::admit(&mut stream, lease)` for each region. It returns at once with the offset
-   after the last byte of the region, counted from the first byte that the queue admitted. The
-   driver keeps the lease until the kernel took its last byte, and then drops it.
+   after the last byte of the region, counted from the first byte that the queue admitted. An offset confirms admission. A send can still fail, even during admission.
 3. Read the progress with `Driver::accepted(&stream)`: `Accepted::bytes` counts the bytes that
    the kernel took, and `Accepted::error` gives the error that failed the write direction. A
    region went in full when `bytes` reaches its offset.
@@ -236,11 +233,11 @@ one socket in flight could run out of order on io_uring, so the driver never has
 
 | Case | Result |
 | --- | --- |
-| The queue has no room for the region | `Refused` with `Reason::Full`, with the lease. Wait for room, then admit it again |
+| The queue has no room for the region | `Reason::Full` returns the lease. If the region exceeds the byte limit, split it. Otherwise wait for room and submit it again. |
 | The write direction failed | `Refused` with `Reason::Failed`, with the lease. `accepted` gives the error and the bytes that went |
 | Another send of the direction runs or waits, or the close started | `Refused` with `Reason::Busy`, with the lease |
 | The stream has no send queue | `Refused` with `Reason::Unsupported` |
-| A lease with no byte | Accepted at once, with no send |
+| An empty lease | The driver checks the limits first. On success, it returns the current offset without sending. |
 
 While the queue holds bytes, it owns the write direction: `send`, `send_all`, `send_vectored`, and
 `shutdown_write` refuse with `Reason::Busy`, so the bytes of the stream keep the order of the

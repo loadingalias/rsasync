@@ -1,17 +1,10 @@
 # Drive the I/O driver yourself
 
-An rsasync I/O driver can run with no scheduler: your code owns it and drives it. This page tells
-how to start a driver, drive it from your own loop or from the reactor of another host, use TCP on
-it, and end it. The type is `rsasync::driver::Driver`. rsasync is in development, and its alpha
-releases are on crates.io.
+Use `rsasync::driver::Driver` to run completion I/O from your own event loop.
+You own the loop and decide when to submit, wait and stop.
 
-The driver has TCP bind, connect, accept, receive, send, half-close, and close. It also has UDP
-datagrams with their metadata, IPC (inter-process communication) streams at a path, the receive, send, and close of pipe ends,
-files, and child processes. The other operations come in later changes. [TCP on the driver](tcp.md),
-[UDP on the driver](udp.md), [IPC streams on the driver](ipc-streams.md),
-[Pipes on the driver](pipes.md), [Files on the driver](files.md), and
-[Child processes on the driver](processes.md) are the references for each operation and its
-results.
+See [TCP](tcp.md), [UDP](udp.md), [IPC streams](ipc-streams.md), [pipes](pipes.md), [files](files.md),
+[child processes](processes.md) and [signals](signals.md) for the operations on each resource.
 
 The `driver` feature is on by default and enables `std`. The driver runs on Linux and Windows on
 x86_64 and aarch64, and on macOS on aarch64. Linux uses io_uring or [epoll](epoll.md) if the
@@ -99,7 +92,7 @@ On Linux and macOS, `cargo tree --locked -p driver_only -e features` shows `rsas
 Windows, `cargo tree -p rsasync --no-default-features --features driver -e normal` shows only `rstypes` and
 `rssocket`.
 A build of the whole workspace unifies the features of its packages, so the build with no scheduler
-is the build of the package alone: `cargo build -p driver_only` or `cargo run -p driver_only`.
+is the build of the package alone: `cargo build --locked -p driver_only` or `cargo run --locked -p driver_only`.
 `cargo xtask check` lints that build alone, for the host or for its `--target`.
 
 ## The contract

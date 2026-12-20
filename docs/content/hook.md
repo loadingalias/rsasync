@@ -4,12 +4,12 @@
 or a telemetry library. The consumer makes its own spans and metrics from them. The runtime has no
 dependency on a telemetry library.
 
-The hook needs the `hook` feature, which is off by default, and the runtime: Linux, macOS, and Windows, on
-x86_64 and aarch64. Without the feature, the crate has no hook code, so a build that does not
-select it pays nothing.
+Enable the `hook` feature in a runtime build. It is off by default.
+For an application next to this checkout, add this dependency to its manifest.
 
 ```toml
-rsasync = { version = "0.1.0-alpha.2", features = ["hook"] }
+[dependencies]
+rsasync = { path = "../rsasync", features = ["hook"] }
 ```
 
 ## Install a consumer
@@ -82,7 +82,7 @@ context of its thread. Code of the task then reads it on each worker that polls 
 argument and no wrapper of its future.
 
 The example `examples/hook` keeps a trace in this way. Run it on Linux, macOS, or Windows with
-`cargo run -p hook`. A task reads its trace, spawns a child on a parked worker with
+`cargo run --locked -p hook`. A task reads its trace, spawns a child on a parked worker with
 `spawn_movable_spread`, waits for it, and reads its trace again:
 
 ```text
