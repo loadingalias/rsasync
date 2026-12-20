@@ -89,7 +89,8 @@ measure() {
     local lines before after record received=0
     lines="$(on "$sink" 'wc -l < ~/sink.log')"
     read -r -a before <<<"$(counters)"
-    record="$(on "$sender" "taskset -c $cpu ~/rsasync/target/release/probe send --target $address:$port \
+    # A sender that does not end stops the campaign: the time limit is its window and 30 s.
+    record="$(on "$sender" "timeout $((warmup + window + 30)) taskset -c $cpu ~/rsasync/target/release/probe send --target $address:$port \
         --protocol $protocol --mode $mode --bytes $bytes --segment $segment --regions $regions \
         --queue $queue --warmup $warmup --window $window")"
     read -r -a after <<<"$(counters)"
@@ -155,7 +156,7 @@ trace=/sys/kernel/tracing
 proof() {
     local record copies
     on "$sender" "echo 'p:zc skb_copy_ubufs' | sudo tee -a $trace/kprobe_events > /dev/null && echo 1 | sudo tee $trace/events/kprobes/zc/enable > /dev/null"
-    record="$(on "$sender" "taskset -c $cpu ~/rsasync/target/release/probe send --target $1 --protocol tcp \
+    record="$(on "$sender" "timeout 31 taskset -c $cpu ~/rsasync/target/release/probe send --target $1 --protocol tcp \
         --mode $2 --bytes $3 --segment 0 --regions $4 --queue ${5:-0} --warmup 0 --window 1")"
     copies="$(on "$sender" "sudo awk '\$1 == \"zc\" { print \$2 }' $trace/kprobe_profile")"
     on "$sender" "echo 0 | sudo tee $trace/events/kprobes/zc/enable > /dev/null && echo '-:zc' | sudo tee -a $trace/kprobe_events > /dev/null"
