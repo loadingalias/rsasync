@@ -133,7 +133,7 @@ stream in the same way.
 Each call names an operation by its `OperationId`, which `Operation::id()` gives. An identity names
 the operation and its driver, so the control of another driver refuses it.
 
-To delay a [UDP release notice](udp.md#request-a-zero-copy-send), set `Config::completions_per_turn(1)`.
+To delay the release notice of a [UDP](udp.md#request-a-zero-copy-send) or a [TCP](tcp.md#request-a-zero-copy-send) zero-copy send, set `Config::completions_per_turn(1)`.
 Save the send ID before polling. Call `hold(id)` after the send result, before the next turn.
 Use `deliver(id)` to release the notice. `posted(id)` reports only operation results.
 

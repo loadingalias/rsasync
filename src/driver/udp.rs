@@ -8,14 +8,6 @@
 
 #[cfg(linux_kernel)]
 pub(super) mod multishot;
-#[cfg(linux_kernel)]
-mod zero_copy;
-#[cfg(linux_kernel)]
-pub(crate) use zero_copy::Form;
-#[cfg(linux_kernel)]
-pub use zero_copy::{Release, SendUsage};
-#[cfg(linux_kernel)]
-pub(super) use zero_copy::{notified, sent_zero_copy};
 
 use alloc::vec::Vec;
 #[cfg(target_os = "windows")]
@@ -387,6 +379,14 @@ impl Message {
 
 #[cfg(unix)]
 impl Message {
+    /// Keeps `destination` for a zero-copy send with no header, and gives its place and length.
+    #[cfg(linux_kernel)]
+    pub(super) fn name(&mut self, destination: SocketAddr) -> (*const u8, u32) {
+        let (name, len) = SockAddrInet::new(destination);
+        self.name = name;
+        ((&raw const self.name).cast(), len)
+    }
+
     /// The header of a send of `datagram`.
     pub(super) fn send(&mut self, datagram: &Datagram) -> *const Header {
         let (name, name_len) = datagram.destination.map_or((SockAddrInet::EMPTY, 0), SockAddrInet::new);

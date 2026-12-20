@@ -688,6 +688,42 @@ fn local_zero_copy_udp_reports_survive_close_of_the_socket_and_its_halves() {
         .unwrap();
 }
 
+/// A local stream and its write half send in order with a zero-copy request. Each release outlives
+/// the stream and gives the payload of its own send.
+#[cfg(linux_kernel)]
+#[test]
+fn local_zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_payload() {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(Backend::IoUring))
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            let (_listener, mut server, mut client) = pair().await;
+            let (send, first) = client.send_zero_copy(Lease::from(b"one".to_vec())).unwrap();
+            assert_eq!(send.await.unwrap().unwrap(), 3);
+            let (_read, mut write) = client.split();
+            let mut regions = crate::driver::Regions::with_capacity(2);
+            regions.push(Lease::from(b"tw".to_vec()));
+            regions.push(Lease::from(b"o".to_vec()));
+            let (send, second) = write.send_vectored_zero_copy(regions).unwrap();
+            assert_eq!(send.await.unwrap().unwrap(), 3);
+            let mut received = Vec::new();
+            while received.len() < 6 {
+                let (count, data) = server.recv(buffer()).unwrap().await.unwrap();
+                assert!(count.unwrap() > 0, "the stream ended after {} bytes", received.len());
+                received.extend_from_slice(data.bytes());
+            }
+            assert_eq!(received, b"onetwo");
+            client.close().unwrap().await.unwrap();
+            let (usage, regions) = second.await.unwrap();
+            assert_eq!((usage, regions.total()), (crate::driver::SendUsage::Copied, 3));
+            let (usage, lease) = first.await.unwrap();
+            assert_eq!((usage, lease.bytes()), (crate::driver::SendUsage::Copied, &b"one"[..]));
+        })
+        .unwrap();
+}
+
 /// The local UDP socket sends and receives whole datagrams with their source, also both at one
 /// time on its halves, and closes.
 fn datagrams_cross_local_udp_sockets_and_their_halves(backend: Backend) {

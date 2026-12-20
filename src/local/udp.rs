@@ -105,10 +105,7 @@ impl UdpSocket {
     ///
     /// As for [`UdpSocket::send_to`]. This call also needs two operation slots and kernel support.
     #[cfg(linux_kernel)]
-    pub fn send_to_zero_copy(
-        &mut self,
-        datagram: Datagram,
-    ) -> Result<(Operation<'_, io::Result<usize>>, driver::Release), Refused<Datagram>> {
+    pub fn send_to_zero_copy(&mut self, datagram: Datagram) -> Result<super::ZeroCopy<'_>, Refused<Datagram>> {
         self.send = None;
         zero_copy(&mut self.inner.resource, datagram)
     }
@@ -359,7 +356,7 @@ impl ReadHalf<'_> {
 fn zero_copy(
     writer: &mut (impl AsMut<driver::WriteHalf> + ?Sized),
     datagram: Datagram,
-) -> Result<(Operation<'_, io::Result<usize>>, driver::Release), Refused<Datagram>> {
+) -> Result<super::ZeroCopy<'_>, Refused<Datagram>> {
     submit(datagram, |driver, datagram| driver.send_to_zero_copy(writer, datagram))
         .map(|(send, release)| (Operation::home(send), release))
 }
@@ -404,10 +401,7 @@ impl WriteHalf<'_> {
     ///
     /// As for [`UdpSocket::send_to_zero_copy`].
     #[cfg(linux_kernel)]
-    pub fn send_to_zero_copy(
-        &mut self,
-        datagram: Datagram,
-    ) -> Result<(Operation<'_, io::Result<usize>>, driver::Release), Refused<Datagram>> {
+    pub fn send_to_zero_copy(&mut self, datagram: Datagram) -> Result<super::ZeroCopy<'_>, Refused<Datagram>> {
         zero_copy(self.write, datagram)
     }
 

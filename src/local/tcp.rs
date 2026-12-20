@@ -18,6 +18,8 @@ use std::os::fd::OwnedFd;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::OwnedSocket as OwnedFd;
 
+#[cfg(linux_kernel)]
+use super::ZeroCopy;
 use super::{
     Each, Home, Homed, Operation, ReadHalf, Receive, SendWait, Transmit, Want, WriteHalf, call, end_wait, rewrap,
     submit,
@@ -456,6 +458,32 @@ impl TcpStream {
     ) -> Result<Operation<'_, (io::Result<usize>, Regions)>, Refused<Regions>> {
         let stream = &mut self.inner.resource;
         submit(regions, |driver, regions| driver.send_vectored(stream, regions)).map(Operation::home)
+    }
+
+    /// Requests a zero-copy send of the bytes of `lease`, as
+    /// [`Driver::send_zero_copy`](crate::driver::Driver::send_zero_copy) does. The first future
+    /// gives the count of the bytes that went. The second future gives the copy report and the
+    /// lease when the kernel no longer uses the buffer.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::recv`], with the lease. This call also needs two operation slots and
+    /// kernel support.
+    #[cfg(linux_kernel)]
+    pub fn send_zero_copy(&mut self, lease: Lease) -> Result<ZeroCopy<'_>, Refused<Lease>> {
+        super::send_zero_copy(self.inner.resource.as_mut(), lease)
+    }
+
+    /// Requests a zero-copy send of the bytes of `regions` in order, as
+    /// [`Driver::send_vectored_zero_copy`](crate::driver::Driver::send_vectored_zero_copy) does.
+    /// The release gives the regions.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::send_zero_copy`], with the regions.
+    #[cfg(linux_kernel)]
+    pub fn send_vectored_zero_copy(&mut self, regions: Regions) -> Result<ZeroCopy<'_, Regions>, Refused<Regions>> {
+        super::send_vectored_zero_copy(self.inner.resource.as_mut(), regions)
     }
 
     /// Ends the write direction after the sent bytes, as

@@ -661,7 +661,7 @@ impl Regions {
     /// The header of a message of each region, for a submission. Its capacity holds the array, so
     /// it allocates nothing.
     #[cfg(unix)]
-    fn message(&mut self) -> *const MsgHdr {
+    pub(super) fn message(&mut self) -> *const MsgHdr {
         self.vectors();
         self.header = MsgHdr {
             msg_iov: self.vectors.as_mut_ptr(),
@@ -1384,8 +1384,6 @@ impl Directions {
             | Kind::Shutdown
             | Kind::SendTo
             | Kind::SendBatch => Some(&mut self.write),
-            #[cfg(linux_kernel)]
-            Kind::SendToZeroCopy(..) => Some(&mut self.write),
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind => None,
             Kind::File(_) => None,
             Kind::Spawn(_) | Kind::Exit(_) => None,
@@ -1852,11 +1850,7 @@ impl Directions {
                 } else {
                     usize::try_from(result).unwrap_or(0)
                 };
-                let len = match &held.payload {
-                    Payload::Lease(lease) => lease.initialized(),
-                    Payload::Regions(regions) => regions.total(),
-                    _ => 0,
-                };
+                let len = held.payload.sent_len();
                 self.count_unreported(sent);
                 #[cfg(target_os = "windows")]
                 if result == -sys::WSAECONNABORTED {
@@ -1917,8 +1911,6 @@ impl Directions {
                 }
             }
             // A dropped datagram send fails no direction. A datagram can be lost.
-            #[cfg(linux_kernel)]
-            Kind::SendToZeroCopy(..) => {}
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind | Kind::SendTo | Kind::SendBatch => {}
             Kind::File(_) => {}
             Kind::Spawn(_) | Kind::Exit(_) => {}
@@ -2075,8 +2067,6 @@ impl Directions {
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind | Kind::SendTo | Kind::SendBatch | Kind::Queued => {
                 false
             }
-            #[cfg(linux_kernel)]
-            Kind::SendToZeroCopy(..) => false,
             Kind::File(_) => false,
             Kind::Spawn(_) | Kind::Exit(_) => false,
         }
@@ -3069,7 +3059,8 @@ impl Driver {
         let resource = stream.read.resource;
         let table = &self.table;
         let reason = match self.resources.get(resource) {
-            Some(owned) if owned.directions.idle(|id| table.runs(id)) => {
+            // A release notice needs the slot of its stream.
+            Some(owned) if !running(owned) && owned.directions.idle(|id| table.runs(id)) => {
                 #[cfg(target_os = "windows")]
                 if let Some(fd) = owned.fd.as_ref()
                     && super::iocp::dissociate(borrow(fd)).is_err()
@@ -3143,6 +3134,24 @@ impl Driver {
         value: P,
         held: H,
     ) -> Result<Completion, Refused<P>> {
+        self.begin_tagged(Tag::new(Some(resource), kind), entries, value, held)
+    }
+
+    /// [`Driver::begin_entries`] for the operation of `tag`, which names its resource and its kind.
+    /// On Linux, the tag of a zero-copy send also names its release slot.
+    pub(super) fn begin_tagged<P, H: FnOnce(P) -> Held>(
+        &mut self,
+        tag: Tag,
+        entries: u32,
+        value: P,
+        held: H,
+    ) -> Result<Completion, Refused<P>> {
+        let (Some(resource), kind) = (tag.resource, tag.kind) else {
+            return Err(Refused {
+                reason: Reason::Resource,
+                value,
+            });
+        };
         if entries > self.queue.entries() {
             return Err(Refused {
                 reason: Reason::Queue,
@@ -3164,7 +3173,7 @@ impl Driver {
         // macOS has no segmentation offload, so a send with a segment size ends at its start.
         let (value, held) = if entries == 1 && !kind.batch() && !(cfg!(target_vendor = "apple") && kind == Kind::SendTo)
         {
-            match self.start_usual(resource, kind, value, held) {
+            match self.start_usual(resource, tag, value, held) {
                 Ok(completion) => return Ok(completion),
                 Err(general) => general,
             }
@@ -3226,7 +3235,7 @@ impl Driver {
         };
         direction.current = direction.current.filter(|&id| table.runs(id));
         let now = direction.current.is_none() && direction.first.is_none() && !record;
-        let tag = Tag::socket(resource, kind, owned.medium, &self.report);
+        let tag = tag.grouped(owned.medium, &self.report);
         #[cfg(linux_kernel)]
         let has_result = has_result || kind == Kind::Accept && resources.accepts.owns(resource);
         // An operation that waits, or that has its result here, pushes no entry now.
@@ -3256,10 +3265,11 @@ impl Driver {
     fn start_usual<P, H: FnOnce(P) -> Held>(
         &mut self,
         resource: Resource,
-        kind: Kind,
+        tag: Tag,
         value: P,
         held: H,
     ) -> Result<Completion, (P, H)> {
+        let kind = tag.kind;
         #[cfg(local_io)]
         let consumer = self.consumer();
         let multi = self.multishot(kind);
@@ -3310,10 +3320,10 @@ impl Driver {
         else {
             return Err((value, held));
         };
-        let tag = Tag::socket(resource, kind, owned.medium, &self.report);
+        let tag = tag.grouped(owned.medium, &self.report);
         #[cfg(local_io)]
         let tag = Tag { consumer, ..tag };
-        let Ok(id) = table.begin(tag, kind.shape()) else {
+        let Ok(id) = table.begin(tag, tag.shape()) else {
             return Err((value, held));
         };
         let Some(slot) = shared.entries.get(id.index() as usize) else {
@@ -3321,7 +3331,6 @@ impl Driver {
             return Err((value, held));
         };
         direction.current = Some(id);
-        let group = tag.group;
         let slot_len = selected.as_ref().map_or(0, |selected| selected.len as usize);
         hook!(emit(crate::hook::Event::Submit {
             operation: super::OperationId {
@@ -3330,7 +3339,7 @@ impl Driver {
             }
         }));
         slot.start(id, held(value), |held| {
-            let sqe = submission(held, kind, fd, path, group, slot_len).with_user_data(id.user_data());
+            let sqe = entry(held, tag, fd, path, slot_len).with_user_data(id.user_data());
             let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));
             // SAFETY: the entry names the loan, the lease, the regions, the message, or the peer
             // address in the resources of `id`, which the home keeps in their slot until its
@@ -3817,7 +3826,11 @@ impl Driver {
         if !self.room(1) {
             return false;
         }
-        let group = self.table.resources(id).map_or(super::GROUP, |tag| tag.group);
+        // The tag has the buffer group, and the release slot of a zero-copy send.
+        let tag = self
+            .table
+            .resources(id)
+            .map_or_else(|| Tag::new(None, kind), |tag| Tag { kind, ..*tag });
         let slot_len = self.selected.as_ref().map_or(0, |selected| selected.len as usize);
         // SAFETY: the entry names the loan, the lease, the regions, the message, or the peer
         // address in the resources of `id`, which the home keeps until its terminal event, and the
@@ -3826,7 +3839,7 @@ impl Driver {
         #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
         unsafe {
             self.push(id, |held| {
-                let sqe = submission(held, kind, fd, path, group, slot_len);
+                let sqe = entry(held, tag, fd, path, slot_len);
                 place.map_or(sqe, |place| sqe.fixed_file(fd, place))
             });
         }
@@ -4413,6 +4426,15 @@ impl Path {
     }
 }
 
+/// The first entry of the operation of `tag`: the zero-copy form of a send, or [`submission`].
+fn entry(held: &mut Held, tag: Tag, fd: i32, path: Path, slot_len: usize) -> Sqe {
+    #[cfg(linux_kernel)]
+    if let Some((form, _)) = tag.released() {
+        return form.entry(fd, &mut held.payload);
+    }
+    submission(held, tag.kind, fd, path, tag.group, slot_len)
+}
+
 /// The first entry of the operation `kind` with the resources `held` on `fd`: its call, or for
 /// [`Path::PipeAfterPoll`], the poll for its direction.
 pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group: u16, slot_len: usize) -> Sqe {
@@ -4485,8 +4507,6 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
             Sqe::recv_message_selected(fd, message.receive(ptr::null_mut(), slot_len), 0, group)
         }
         (Kind::SendTo, Payload::SendTo { message, datagram }, _) => Sqe::send_message(fd, message.send(datagram)),
-        #[cfg(linux_kernel)]
-        (Kind::SendToZeroCopy(_, form), Payload::SendTo { message, datagram }, _) => form.entry(fd, message, datagram),
         (Kind::Accept, Payload::Socket { peer, peer_len, .. }, _) => {
             Sqe::accept(fd, (&raw mut *peer).cast(), &raw mut *peer_len)
         }

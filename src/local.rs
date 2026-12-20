@@ -525,6 +525,27 @@ impl WriteHalf<'_> {
         submit(regions, |driver, regions| driver.send_vectored(write, regions)).map(Operation::home)
     }
 
+    /// Requests a zero-copy send of the bytes of `lease`, as [`TcpStream::send_zero_copy`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::send_zero_copy`].
+    #[cfg(linux_kernel)]
+    pub fn send_zero_copy(&mut self, lease: Lease) -> Result<ZeroCopy<'_>, Refused<Lease>> {
+        send_zero_copy(self.write, lease)
+    }
+
+    /// Requests a zero-copy send of the bytes of `regions`, as
+    /// [`TcpStream::send_vectored_zero_copy`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::send_zero_copy`], with the regions.
+    #[cfg(linux_kernel)]
+    pub fn send_vectored_zero_copy(&mut self, regions: Regions) -> Result<ZeroCopy<'_, Regions>, Refused<Regions>> {
+        send_vectored_zero_copy(self.write, regions)
+    }
+
     /// Ends the write direction after the sent bytes, as [`TcpStream::shutdown_write`] does.
     ///
     /// # Errors
@@ -573,6 +594,27 @@ impl WriteHalf<'_> {
     pub fn settled(&mut self, end: u64) -> SendWait<'_> {
         SendWait::new(self.write, Want::Settled(end))
     }
+}
+
+/// The futures of a zero-copy send on a stream: its progress, and its release with the payload.
+#[cfg(linux_kernel)]
+pub type ZeroCopy<'a, T = Lease> = (Operation<'a, io::Result<usize>>, driver::Release<T>);
+
+#[cfg(linux_kernel)]
+fn send_zero_copy(write: &mut driver::WriteHalf, lease: Lease) -> Result<ZeroCopy<'_>, Refused<Lease>> {
+    submit(lease, |driver, lease| driver.send_zero_copy(write, lease))
+        .map(|(send, release)| (Operation::home(send), release))
+}
+
+#[cfg(linux_kernel)]
+fn send_vectored_zero_copy(
+    write: &mut driver::WriteHalf,
+    regions: Regions,
+) -> Result<ZeroCopy<'_, Regions>, Refused<Regions>> {
+    submit(regions, |driver, regions| {
+        driver.send_vectored_zero_copy(write, regions)
+    })
+    .map(|(send, release)| (Operation::home(send), release))
 }
 
 /// Admits `lease` to the send queue of `write`. An admission starts no future, so it needs no

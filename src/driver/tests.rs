@@ -2728,6 +2728,216 @@ fn zero_copy_udp_keeps_a_registered_view_until_its_own_notice() {
     driver.teardown().unwrap();
 }
 
+/// The second send of a stream starts after the first send result, before the first notice. A
+/// failed result with MORE keeps its lease until its notice. Each release gives the lease of its
+/// own send. The peer reads the numbered bytes in order. A stream with a pending notice keeps its
+/// slot: the release of the stream refuses, and the close waits.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_lease_at_its_notice() {
+    let mut driver = driver(Config::new().delivery(Delivery::Controlled).completions_per_turn(1));
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    let (first, second) = (Log::default(), Log::default());
+    let (send, mut release) = driver.send_zero_copy(&mut stream, recorded_lease(&first, 0)).unwrap();
+    let id = send.id();
+    driver
+        .control()
+        .unwrap()
+        .fail(id, &io::Error::from_raw_os_error(ECANCELED))
+        .unwrap();
+    drive(&mut driver, send).unwrap().unwrap_err();
+    assert!(taken(&first).is_empty(), "the failed send result dropped the lease");
+    driver.control().unwrap().hold(id).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut release).poll(&mut cx).is_pending(),
+        "released at the send result"
+    );
+
+    let (send, other) = driver
+        .send_zero_copy(&mut stream, recorded_lease(&second, 4096))
+        .unwrap();
+    assert_eq!(
+        driver.queue.unsubmitted(),
+        1,
+        "the first notice blocked the second submission"
+    );
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 4096);
+    let mut received = std::vec![0; 8192];
+    peer.read_exact(&mut received).unwrap();
+    assert!(received == numbered(0, 8192), "the peer read other bytes");
+    let (usage, lease) = drive(&mut driver, other).unwrap();
+    assert_eq!(usage, super::SendUsage::Copied);
+    assert!(lease.bytes() == numbered(4096, 4096) && taken(&second).is_empty());
+    drop(lease);
+    assert_eq!(taken(&second), ["released"]);
+
+    let refused = driver
+        .release_stream(stream)
+        .expect_err("the stream waits for a release notice");
+    assert_eq!(refused.reason(), Reason::Busy);
+    let mut close = driver.close(refused.into_inner()).unwrap();
+    driver.turn().unwrap();
+    assert!(
+        Pin::new(&mut close).poll(&mut cx).is_pending(),
+        "the close did not wait for the notice"
+    );
+    driver.control().unwrap().deliver(id).unwrap();
+    drive(&mut driver, close).unwrap();
+    let (usage, lease) = drive(&mut driver, release).unwrap();
+    assert_eq!(usage, super::SendUsage::Copied);
+    assert!(lease.bytes() == numbered(0, 4096) && taken(&first).is_empty());
+    drop(lease);
+    assert_eq!(taken(&first), ["released"]);
+    driver.control().unwrap().repeat(id).unwrap();
+    driver.turn().unwrap();
+    driver.teardown().unwrap();
+    assert!(taken(&first).is_empty() && taken(&second).is_empty());
+}
+
+/// A zero-copy send that waits for a dropped send has no kernel request. Its cancel gives the
+/// lease back immediately, through its release, and the stream stays usable. Teardown drains the
+/// dropped send, and the driver drops the lease of a dropped release.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_stream_cancellation_before_submission_gives_the_lease_back() {
+    let mut driver = driver(Config::new().delivery(Delivery::Controlled));
+    let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
+    let (first, waiting) = (Log::default(), Log::default());
+    let (send, release) = driver.send_zero_copy(&mut stream, recorded_lease(&first, 0)).unwrap();
+    let id = hold(&mut driver, &send);
+    drop((send, release));
+    assert_eq!(held(&mut driver, id).unwrap(), 4096);
+    let (send, release) = driver.send_zero_copy(&mut stream, recorded_lease(&waiting, 1)).unwrap();
+    assert_eq!(driver.queue.unsubmitted(), 0);
+    send.cancel();
+    let cancelled = drive(&mut driver, send).unwrap().unwrap_err();
+    assert_eq!(cancelled.raw_os_error(), Some(ECANCELED));
+    let (usage, lease) = drive(&mut driver, release).unwrap();
+    assert_eq!(usage, super::SendUsage::NoNotice);
+    assert!(lease.bytes() == numbered(1, 4096) && taken(&waiting).is_empty());
+    drop(lease);
+    assert_eq!(taken(&waiting), ["released"]);
+    assert!(taken(&first).is_empty());
+    driver.teardown().unwrap();
+    assert_eq!(taken(&first), ["released"]);
+}
+
+/// A dropped zero-copy send that sends only part of its bytes fails the write direction, as a
+/// dropped copy send does: the next send gives the count. The release still gives the whole lease,
+/// after the peer read the bytes that went.
+#[cfg(linux_kernel)]
+#[test]
+fn a_dropped_partial_zero_copy_send_fails_the_write_direction_with_its_count() {
+    // Below the default locked-memory limit of 8 MiB, and above the largest send buffer of Linux.
+    const LEN: usize = 6 << 20;
+    let mut driver = driver(Config::new().delivery(Delivery::Controlled));
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    let (send, release) = driver
+        .send_zero_copy(&mut stream, Lease::from(numbered(0, LEN)))
+        .unwrap();
+    let id = hold(&mut driver, &send);
+    drop(send);
+    let sent = usize::try_from(posted(&mut driver, id).unwrap()).unwrap();
+    assert!(0 < sent && sent < LEN, "the send sent all or nothing: {sent}");
+    driver.turn().unwrap();
+
+    let next = driver.send(&mut stream, Lease::from(b"next".to_vec())).unwrap();
+    let failed = drive(&mut driver, next).unwrap().0.unwrap_err();
+    assert_eq!(
+        WriteFailed::of(&failed).map(WriteFailed::sent),
+        Some(SendCount::Sent(sent))
+    );
+    let mut received = std::vec![0; sent];
+    peer.read_exact(&mut received).unwrap();
+    assert!(received == numbered(0, sent), "the peer read other bytes");
+    let (_, lease) = drive(&mut driver, release).unwrap();
+    assert_eq!(lease.initialized(), LEN);
+    let close = driver.close(stream).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().sent(), SendCount::Settled);
+    driver.teardown().unwrap();
+}
+
+/// A vectored zero-copy send goes as one message, in the order of its regions. Its release gives
+/// the regions.
+#[cfg(linux_kernel)]
+#[test]
+fn a_vectored_zero_copy_send_goes_in_order_and_its_release_gives_the_regions() {
+    let mut driver = driver(Config::new().delivery(Delivery::Controlled));
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    let (send, release) = driver
+        .send_vectored_zero_copy(&mut stream, regions(0, &[100, 4096, 7]))
+        .unwrap();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 4203);
+    let mut received = std::vec![0; 4203];
+    peer.read_exact(&mut received).unwrap();
+    assert!(received == numbered(0, 4203), "the peer read other bytes");
+    let (usage, regions) = drive(&mut driver, release).unwrap();
+    assert_eq!(usage, super::SendUsage::Copied);
+    let bytes: Vec<u8> = regions
+        .leases()
+        .iter()
+        .flat_map(|lease| lease.bytes())
+        .copied()
+        .collect();
+    assert!(bytes == numbered(0, 4203), "the release gave other regions");
+    driver.teardown().unwrap();
+}
+
+/// A stream send from a slot of the registered pool uses the registered buffer at its byte offset.
+/// The slot cannot return to the pool before its notice, so the next send waits for that charge.
+/// Remove the kernel registration before a second submission to prove that the send uses the
+/// index. An ordinary send would succeed.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_stream_keeps_a_registered_view_until_its_own_notice() {
+    let mut driver = driver(
+        Config::new()
+            .files(Files::Registered)
+            .delivery(Delivery::Controlled)
+            .completions_per_turn(1),
+    );
+    let (mut stream, mut peer) = connected(&mut driver, "[::1]:0");
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let pages = super::FilePool::new(&budget, NonZeroU32::MIN, Layout::from_size_align(4096, 4096).unwrap()).unwrap();
+    let mut pool = driver.register_file_pool(pages).unwrap();
+    let view = |slot| {
+        let mut loan = WriteLoan::new(slot);
+        loan.fill_from(b"-fixed");
+        Lease::from(loan.into_inner()).view(1..).unwrap()
+    };
+    let (send, release) = driver
+        .send_zero_copy(&mut stream, view(pool.acquire().unwrap()))
+        .unwrap();
+    let id = send.id();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 5);
+    driver.control().unwrap().hold(id).unwrap();
+    let mut received = [0; 5];
+    peer.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"fixed");
+    assert_eq!(
+        driver.unregister_file_pool().unwrap_err().kind(),
+        ErrorKind::ResourceBusy
+    );
+    assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
+    driver.control().unwrap().deliver(id).unwrap();
+    assert_eq!(drive(&mut driver, release).unwrap().0, super::SendUsage::Copied);
+
+    let (send, release) = driver
+        .send_zero_copy(&mut stream, view(pool.acquire().unwrap()))
+        .unwrap();
+    driver.queue.ring().unwrap().unregister_pool().unwrap();
+    const EFAULT: i32 = 14;
+    assert_eq!(
+        drive(&mut driver, send).unwrap().unwrap_err().raw_os_error(),
+        Some(EFAULT)
+    );
+    drive(&mut driver, release).unwrap();
+    drop(pool);
+    assert_eq!(budget.available(), budget.bound());
+    driver.teardown().unwrap();
+}
+
 /// The options of a receiver that reports the metadata of each datagram.
 const METADATA: UdpOptions = UdpOptions {
     only_v6: None,

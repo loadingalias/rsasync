@@ -88,6 +88,8 @@ mod tcp;
 #[cfg(not(loom))]
 pub(crate) mod tests;
 mod udp;
+#[cfg(linux_kernel)]
+mod zero_copy;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -121,7 +123,7 @@ use std::os::windows::io::{BorrowedSocket as Borrowed, OwnedSocket as Handle};
 
 use rssocket::SockAddrStorage;
 
-use crate::buffer::{Arm, Backing, BufferMut as _, Lease, LocalPool, WriteLoan};
+use crate::buffer::{Arm, Backing, Buffer as _, BufferMut as _, Lease, LocalPool, WriteLoan};
 use crate::memory::{items, room};
 use crate::sync::{Arc, try_arc};
 use crate::table::{
@@ -153,7 +155,7 @@ pub use tcp::{
 };
 pub use udp::{Arrivals, Datagram, Datagrams, UdpOptions, UdpSocket};
 #[cfg(linux_kernel)]
-pub use udp::{Release, SendUsage};
+pub use zero_copy::{Release, SendUsage, ZeroCopy};
 // The outputs of the operations that make a resource, which the local I/O types wrap.
 #[cfg(local_io)]
 pub(crate) use process::spawned_child;
@@ -686,9 +688,10 @@ pub(crate) enum Payload {
     /// The send result no longer owns the datagram.
     #[cfg(linux_kernel)]
     SentTo(io::Result<usize>),
-    /// The kernel no longer uses the lease of a zero-copy send, and its release future takes it.
+    /// The payload of a zero-copy send on a stream moved to its release slot. The abandoned rule
+    /// still needs its length.
     #[cfg(linux_kernel)]
-    Released(SendUsage, Lease),
+    Sent(usize),
     /// The datagrams of a batch, and its progress while its completions come.
     Batch { batch: udp::Batch, progress: udp::Progress },
     /// The paths of a rename or an unlink, which the kernel reads: C strings, and UTF-16 strings on
@@ -717,6 +720,17 @@ pub(crate) enum Payload {
 }
 
 impl Payload {
+    /// The length of the payload of a send on a stream.
+    fn sent_len(&self) -> usize {
+        match self {
+            Self::Lease(lease) => lease.initialized(),
+            Self::Regions(regions) => regions.total(),
+            #[cfg(linux_kernel)]
+            Self::Sent(len) => *len,
+            _ => 0,
+        }
+    }
+
     /// Takes only the lease. An empty static slice needs no allocation or release.
     fn take_lease(&mut self) -> Option<Lease> {
         match self {
@@ -783,9 +797,6 @@ pub(crate) enum Kind {
     RecvBatch,
     /// A send of one datagram, or of a batch of segments.
     SendTo,
-    /// A datagram send with a separate slot for its release notice.
-    #[cfg(linux_kernel)]
-    SendToZeroCopy(OpId, udp::Form),
     /// A send of several datagrams, one linked send for each.
     SendBatch,
     /// A close, which ends after each operation of its resource ends.
@@ -804,10 +815,6 @@ impl Kind {
     /// Whether the operation uses the write direction of a stream. A drop of its future does not
     /// cancel it.
     pub(crate) const fn writes(self) -> bool {
-        #[cfg(linux_kernel)]
-        if matches!(self, Self::SendToZeroCopy(..)) {
-            return true;
-        }
         matches!(
             self,
             Self::Send
@@ -818,14 +825,6 @@ impl Kind {
                 | Self::SendTo
                 | Self::SendBatch
         )
-    }
-
-    fn shape(self) -> Shape {
-        #[cfg(linux_kernel)]
-        if matches!(self, Self::SendToZeroCopy(..)) {
-            return Shape::ZeroCopy;
-        }
-        if self.batch() { Shape::Multishot } else { Shape::Single }
     }
 
     /// A datagram receive returns the source and control messages as well as the payload.
@@ -845,10 +844,6 @@ impl Kind {
 
     /// The harvest must process part of this result before it reaches the table.
     const fn before_table(self) -> bool {
-        #[cfg(linux_kernel)]
-        if matches!(self, Self::SendToZeroCopy(..)) {
-            return true;
-        }
         matches!(
             self,
             Self::RecvBatch
@@ -870,6 +865,13 @@ pub(crate) struct Tag {
     pub(crate) kind: Kind,
     pub(crate) consumer: Consumer,
     group: u16,
+    /// The form of the entry of a zero-copy send. Its kind is the kind of the copy send, so each
+    /// rule of its direction applies. Two flat fields keep the size of the tag.
+    #[cfg(linux_kernel)]
+    form: Option<zero_copy::Form>,
+    /// The index of the release slot of a zero-copy send.
+    #[cfg(linux_kernel)]
+    release: u32,
 }
 
 impl Tag {
@@ -880,16 +882,57 @@ impl Tag {
             kind,
             consumer: Consumer::Any,
             group: GROUP,
+            #[cfg(linux_kernel)]
+            form: None,
+            #[cfg(linux_kernel)]
+            release: 0,
         }
     }
 
-    /// Remember the group through resubmission and completion, even after cancellation.
-    fn socket(resource: Resource, kind: Kind, medium: Medium, report: &Report) -> Self {
-        let mut tag = Self::new(Some(resource), kind);
-        if kind == Kind::Selected && medium == Medium::Stream && report.incremental_streams() {
-            tag.group = crate::uring::REGIONS;
+    /// The tag of a zero-copy send whose entry has `form`, with the release slot `release`.
+    #[cfg(linux_kernel)]
+    fn zero_copy(self, release: OpId, form: zero_copy::Form) -> Self {
+        Self {
+            form: Some(form),
+            release: release.index(),
+            ..self
         }
-        tag
+    }
+
+    /// The form of the entry of a zero-copy send, and the index of its release slot.
+    #[cfg(linux_kernel)]
+    fn released(&self) -> Option<(zero_copy::Form, u32)> {
+        self.form.map(|form| (form, self.release))
+    }
+
+    /// Remember the group through resubmission and completion, even after cancellation.
+    fn grouped(mut self, medium: Medium, report: &Report) -> Self {
+        if self.kind == Kind::Selected && medium == Medium::Stream && report.incremental_streams() {
+            self.group = crate::uring::REGIONS;
+        }
+        self
+    }
+
+    /// The completions that the operation posts.
+    fn shape(&self) -> Shape {
+        #[cfg(linux_kernel)]
+        if self.form.is_some() {
+            return Shape::ZeroCopy;
+        }
+        if self.kind.batch() {
+            Shape::Multishot
+        } else {
+            Shape::Single
+        }
+    }
+
+    /// The harvest must process part of this result before it reaches the table.
+    const fn before_table(&self) -> bool {
+        #[cfg(linux_kernel)]
+        if self.form.is_some() {
+            return true;
+        }
+        self.kind.before_table()
     }
 }
 
@@ -3155,7 +3198,7 @@ impl Driver {
         value: P,
         held: impl FnOnce(P) -> Result<Held, (Reason, P)>,
     ) -> Result<OpId, (Reason, P)> {
-        let Some(id) = self.reserve_operation(tag, tag.kind.shape()) else {
+        let Some(id) = self.reserve_operation(tag, tag.shape()) else {
             return Err((Reason::Operations, value));
         };
         // The check of room comes after the take of requests, because their cancels and the
@@ -3357,15 +3400,9 @@ impl Driver {
                 _ => {}
             }
             #[cfg(linux_kernel)]
-            if let Kind::SendToZeroCopy(loan, _) = tag.kind {
-                udp::sent_zero_copy(
-                    &self.shared,
-                    &mut self.table,
-                    &mut self.resources,
-                    id,
-                    loan,
-                    Event { result, more: false },
-                );
+            if let Some((_, release)) = tag.released() {
+                let event = Event { result, more: false };
+                zero_copy::completed(&self.shared, &mut self.table, &mut self.resources, id, release, event);
             }
             file::ended(&mut self.resources, &mut self.pending, tag);
         }
@@ -3709,7 +3746,7 @@ impl Driver {
             #[cfg(linux_kernel)]
             if let Some(copied) = cqe.copied() {
                 if let Some(loan) = OpId::from_user_data(cqe.user_data).and_then(|send| table.take_notice(send)) {
-                    udp::notified(shared, table, resources, pending, loan, copied);
+                    zero_copy::notified(shared, table, resources, pending, loan, copied);
                 }
                 continue;
             }
@@ -3830,13 +3867,15 @@ impl Driver {
             // each other kind pass to the table with no more work.
             if let Some(id) = op
                 && let Some(tag) = tagged
-                && tag.kind.before_table()
+                && tag.before_table()
                 && table.runs(id)
                 && let Some(slot) = shared.entries.get(id.index() as usize)
             {
+                #[cfg(linux_kernel)]
+                if let Some((_, release)) = tag.released() {
+                    zero_copy::completed(shared, table, resources, id, release, event);
+                }
                 match tag.kind {
-                    #[cfg(linux_kernel)]
-                    Kind::SendToZeroCopy(loan, _) => udp::sent_zero_copy(shared, table, resources, id, loan, event),
                     // The completion of an exit operation ends it when the home has the status of
                     // its child.
                     Kind::Exit(child) => {
@@ -4139,8 +4178,6 @@ fn finish(
         | Kind::SendTo
         | Kind::SendBatch
         | Kind::RecvBatch => {}
-        #[cfg(linux_kernel)]
-        Kind::SendToZeroCopy(..) => {}
         Kind::Spawn(_) | Kind::Exit(_) => {}
         Kind::RecvFrom => {
             if let (Ok(count), Some(loan)) = (count, held.loan.as_mut()) {

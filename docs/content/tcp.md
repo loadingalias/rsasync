@@ -21,6 +21,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::send(&mut stream, lease)` | The write half | `(io::Result<usize>, Lease)`: the count, and the lease | `Refused<Lease>`, with the lease |
 | `Driver::send_all(&mut stream, lease)` | The write half | `(io::Result<usize>, Lease)`: the length of the lease, and the lease. See [Send each byte](#send-each-byte) | `Refused<Lease>`, with the lease |
 | `Driver::send_vectored(&mut stream, regions)` | The write half | `(io::Result<usize>, Regions)`: the count across the regions, and the regions. See [Send several regions](#send-several-regions) | `Refused<Regions>`, with the regions |
+| `Driver::send_zero_copy(&mut stream, lease)`, `Driver::send_vectored_zero_copy(&mut stream, regions)` | The write half until the send result | Two futures for the [count and the buffer release](#request-a-zero-copy-send). Linux only | `Refused<Lease>` or `Refused<Regions>`, with the payload |
 | `Driver::shutdown_write(&mut stream)` | The write half | `io::Result<()>`. See [Half-close](#half-close) | `Refused<()>` |
 | `Driver::close(stream)` | Takes the stream | `Closed` | `Refused<TcpStream>`, with the stream |
 | `Driver::close_listener(listener)` | Takes the listener | `Closed` | `Refused<TcpListener>`, with the listener |
@@ -200,6 +201,40 @@ while !regions.is_empty() {
 
 A vectored send is a send of the write direction: it waits for the sends before it, and the rules
 for a dropped send apply to it.
+
+## Request a zero-copy send
+
+Use `send` by default. A zero-copy send lets the network device read the buffer in place. To
+request one on Linux, check [`Feature::ZeroCopySend`](capability-report.md). A socket or a device
+can still copy the data. No size threshold selects this path automatically.
+
+A zero-copy send has two events. The send result gives the count and frees the write direction.
+The release gives the buffer back when the kernel no longer uses it. For TCP, that is after the
+peer acknowledged the bytes.
+
+1. Call `let (sent, release) = driver.send_zero_copy(&mut stream, lease)?;`.
+   For several regions, call `send_vectored_zero_copy`. A local task calls the same methods on the
+   stream or on its write half.
+2. Drive `sent` to get the count of the bytes that went, or the error. A send can go in part, as
+   `send` does. You can now send again: the bytes keep the order of the sends.
+3. Drive `release` for the copy report and the payload: `let (usage, lease) = release.await?;`.
+   Drop `release` to discard both. The driver then drops the payload after the kernel releases it.
+
+The [`SendUsage`](udp.md#request-a-zero-copy-send) of the release is that of a UDP send. Until
+the caller takes or drops `release`, the payload keeps its pool slot and its charge. So a pool
+whose slots all wait for a release gives no slot, and the next send waits for a release.
+
+- A send reserves two operation slots, until its release. With no free slot, the call refuses with
+  `Reason::Operations` and gives the payload back.
+- A failed or cancelled send has its release too. A send that a cancel ends before its submission
+  gives `SendUsage::NoNotice` and the payload at once.
+- A dropped send runs on, and a dropped send that fails or goes in part fails the write direction
+  ([A failed write direction](#a-failed-write-direction)). Its release still gives the payload.
+- `Driver::release_stream` refuses with `Reason::Busy` while a release is pending.
+- Close waits for each release, so it waits for the peer to acknowledge the bytes. A peer that
+  never reads can hold a close. Half-close and wait for the end of the stream of the peer first.
+- A Unix-domain stream has no zero-copy send: the send result gives the error of the kernel.
+- On another backend or platform, the call refuses with `Reason::Unsupported`. Use `send`.
 
 ## Send in order through a queue
 
@@ -396,6 +431,7 @@ same as on the driver.
 | `stream.send(lease)`, `stream.send_all(lease)` | `Driver::send`, `Driver::send_all`. The future is a `rsasync::local::Transmit` |
 | `stream.recv_selected()` | `Driver::recv_selected`, into the provided buffers of the owner. The future is a `rsasync::local::Receive` |
 | `stream.poll_recv_selected(cx)` | The same receive with no future: see [Share one stream among tasks](#share-one-stream-among-tasks) |
+| `stream.send_zero_copy(lease)`, `stream.send_vectored_zero_copy(regions)` | `Driver::send_zero_copy`, `Driver::send_vectored_zero_copy`, on Linux. See [Request a zero-copy send](#request-a-zero-copy-send) |
 | `stream.shutdown_write()` | `Driver::shutdown_write` |
 | `options()`, `set_options(options)` | `Driver::options`, `Driver::set_options` |
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr` |

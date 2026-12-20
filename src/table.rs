@@ -418,12 +418,20 @@ impl<T> Table<T> {
             slot.state = State::Free;
             self.free_slot(send.index);
         }
-        let loan = self.slots.get(index as usize)?;
+        let loan = self.release(index);
         // Another slot here would give its payload to the release of this send.
-        assert!(loan.is_release(), "a notice names its live release slot");
+        assert!(loan.is_some(), "a notice names its live release slot");
+        loan
+    }
+
+    /// The identity of the release slot at `index`, which stays live from its reservation to its
+    /// release.
+    #[cfg(linux_kernel)]
+    pub(crate) fn release(&self, index: u32) -> Option<OpId> {
+        let slot = self.slots.get(index as usize).filter(|slot| slot.is_release())?;
         Some(OpId {
             index,
-            generation: loan.generation,
+            generation: slot.generation,
         })
     }
 
