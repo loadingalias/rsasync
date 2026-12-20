@@ -72,7 +72,7 @@ use core::task::{Context, Poll};
 use std::io;
 
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Cleanup, Driver, Reason, Refused, Regions};
+use crate::driver::{self, Cleanup, Driver, Reason, Refused, Regions, Want};
 use crate::task::{with_driver, with_driver_task};
 
 pub mod file;
@@ -592,15 +592,6 @@ fn set_send_limits(write: &mut driver::WriteHalf, limits: driver::SendLimits) ->
     submit((), |driver, ()| driver.set_send_queue(write, limits, charge))
 }
 
-/// What a [`SendWait`] waits for.
-#[derive(Debug, Clone, Copy)]
-enum Want {
-    /// Room for a region of this many bytes.
-    Room(usize),
-    /// The acceptance of each byte up to this offset.
-    Settled(u64),
-}
-
 /// The future of a wait of the send queue of a stream: [`TcpStream::room`] or
 /// [`TcpStream::settled`]. It submits nothing, and a drop of it changes nothing: the queue sends on.
 #[derive(Debug)]
@@ -626,12 +617,8 @@ impl Future for SendWait<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let (write, want) = (&mut *this.write, this.want);
-        with_driver((), |driver, ()| match want {
-            Want::Room(len) => driver.poll_room(write, len, cx),
-            Want::Settled(end) => driver.poll_settled(write, end, cx),
-        })
-        .unwrap_or_else(|()| Poll::Ready(Err(io::ErrorKind::NotFound.into())))
+        with_driver((), |driver, ()| driver.poll_queue(this.write, this.want, cx))
+            .unwrap_or_else(|()| Poll::Ready(Err(io::ErrorKind::NotFound.into())))
     }
 }
 

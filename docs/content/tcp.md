@@ -233,8 +233,9 @@ one socket in flight could run out of order on io_uring, so the driver never has
 
 | Case | Result |
 | --- | --- |
-| The queue has no room for the region | `Reason::Full` returns the lease. If the region exceeds the byte limit, split it. Otherwise wait for room and submit it again. |
-| The write direction failed | `Refused` with `Reason::Failed`, with the lease. `accepted` gives the error and the bytes that went |
+| The queue has no room | `Reason::Full` returns the lease. Wait for room before you try again. |
+| The region exceeds the byte limit or its end exceeds `u64::MAX` | Admission returns the lease with `Reason::Full`. The wait returns `InvalidInput`. Split the region or use a new stream when offsets run out. |
+| The write direction failed | `Reason::Failed` returns the lease. A wait for room returns the error. A wait for an accepted offset still succeeds. |
 | Another send of the direction runs or waits, or the close started | `Refused` with `Reason::Busy`, with the lease |
 | The stream has no send queue | `Refused` with `Reason::Unsupported` |
 | An empty lease | The driver checks the limits first. On success, it returns the current offset without sending. |

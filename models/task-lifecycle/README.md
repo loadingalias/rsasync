@@ -349,8 +349,7 @@ atomicity:
 ## Correspondence
 
 Each action is one atomic step. The rule column names the design rule that the action implements.
-The last column names the production transition at Git revision `00b14a3`, or the task that adds
-it. A change to either side reopens the check. All paths are in `src/`.
+The last column names the Rust transition or the task that adds it. Check the mapping again when either side changes.
 
 | Action | Design rule | Atomicity | Production transition |
 | --- | --- | --- | --- |
@@ -405,7 +404,10 @@ A [driver owner](../../src/task/ring.rs) checks for work again after a turn can 
 At grace expiry, teardown still waits for [terminal release](../operation-ownership/README.md#correspondence).
 The thread waits for every owner's tasks even after teardown or a worker failure.
 
-The [runtime tests](../../src/runtime/tests.rs) exercise conditions outside the model bounds.
+The model makes admission one step. Rust counts a movable reservation before the task becomes visible.
+If closure wins after admission, the publisher checks for closure again and cancels the task.
+Loom checks the [last owner](../../src/runtime/explore.rs) and [publication after worker failure](../../src/task/pool/explore.rs).
+The [runtime tests](../../src/runtime/tests.rs) cover thread exit, deadlines and I/O outside the model.
 
 - `a_spawn_after_the_start_of_a_shutdown_refuses_with_closed` checks both modes before shutdown closes the local inboxes.
 - `workers_stay_until_the_last_local_poll_ends` observes thread exit at zero grace, with and without a movable worker.

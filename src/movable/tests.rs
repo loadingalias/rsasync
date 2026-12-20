@@ -475,6 +475,45 @@ fn a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(b
     assert_eq!(received, b"data");
 }
 
+#[test]
+fn a_refused_drain_returns_the_lease_and_keeps_the_send_queue_storage() {
+    use crate::table::tests::allocations::count;
+
+    let runtime = Runtime::builder().driver(Config::new().operations(1)).build().unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let mut peer = connect(listener.local_addr().unwrap());
+    let socket = OwnedFd::from(listener.accept().unwrap().0);
+    runtime
+        .block_on(async {
+            let mut stream = TcpStream::adopt(socket).unwrap();
+            stream
+                .set_send_limits(SendLimits {
+                    regions: core::num::NonZeroU16::MIN,
+                    bytes: core::num::NonZeroUsize::MIN,
+                })
+                .unwrap();
+            let busy = TcpListener::bind(loopback(), TcpOptions::default()).unwrap();
+            let mut lease = Lease::from(alloc::vec![7]);
+            // The first access initializes the native mutex on macOS.
+            assert_eq!(stream.accepted().unwrap().bytes, 0);
+            let before = count();
+            for _ in 0..2 {
+                let refused = stream.admit(lease).unwrap_err();
+                assert_eq!(refused.reason(), Reason::Operations);
+                lease = refused.into_inner();
+            }
+            assert_eq!(count(), before);
+            drop(busy.await.unwrap().unwrap());
+            let end = stream.admit(lease).unwrap();
+            assert_eq!(end, 1);
+            stream.settled(end).await.unwrap();
+        })
+        .unwrap();
+    let mut byte = [0];
+    peer.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [7]);
+}
+
 /// R421, through the movable API on io_uring: the peer reads nothing, and the stream admits
 /// distinct regions while its queue has room, the first on one worker and the rest after another
 /// worker took the task. The kernel takes only a prefix. Then the task makes no call on the stream

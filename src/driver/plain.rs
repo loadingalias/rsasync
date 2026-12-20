@@ -55,7 +55,7 @@ use rssocket::sys;
 use super::file::Handles;
 #[cfg(target_os = "windows")]
 use super::iocp::sys;
-use super::tcp::{self, Accepted, Directions, Regions, SendLimits, TcpOptions};
+use super::tcp::{self, Accepted, Directions, Regions, SendLimits, SendProgress, TcpOptions, Want};
 use super::udp::{Datagram, Datagrams};
 use super::{
     Completion, Driver, ECANCELED, Handle, Held, Kind, Medium, Payload, Reason, Refused, Shared, Tag, borrow, number,
@@ -63,11 +63,13 @@ use super::{
 use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use crate::capacity::Permit;
 use crate::completion::Gone;
-use crate::sync::Arc;
+use crate::sync::{Arc, Mutex};
 use crate::table::{Cause, OpId};
 use crate::uring::Sqe;
 use crate::wait::Waiter;
 
+#[cfg(all(test, loom))]
+mod explore;
 #[cfg(any(target_vendor = "apple", target_os = "windows"))]
 mod gate;
 #[cfg(linux_kernel)]
@@ -713,7 +715,7 @@ impl Chain {
 /// at the same home, while regions wait ([`drained`]). So the regions go in order, also when the
 /// task moves and when it makes no call.
 #[derive(Debug)]
-pub(crate) struct Queue(std::sync::Mutex<QueueState>);
+pub(crate) struct Queue(Mutex<QueueState>);
 
 /// The drain of a [`Queue`] that runs: the shared state of its home, and its operation.
 type Drain = (Arc<Shared>, OpId);
@@ -727,37 +729,46 @@ struct QueueState {
     /// Room for the regions of the next drain, with the capacity of the limit, while no drain
     /// runs.
     spare: Regions,
-    /// The regions in the queue, also those of the drain.
-    regions: usize,
-    /// The bytes that the caller admitted, and that the kernel took, from the first admitted byte.
-    admitted: u64,
-    accepted: u64,
+    progress: SendProgress,
     /// The error number of the send that failed the write direction.
     error: Option<i32>,
     /// The drain that runs, which a close cancels.
     drain: Option<Drain>,
     /// A close or a drop of the stream started: the drain ends at its next send, or at its cancel.
     closing: bool,
-    /// The waker of the last wait for room or for the acceptance of bytes.
+    /// Only the write half can wait. Close takes the stream and replaces that waiter.
     waker: Option<core::task::Waker>,
-    /// The waker of the close that waits for the end of the drain.
-    closer: Option<core::task::Waker>,
     _charge: Permit,
 }
 
 impl Queue {
-    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock(&self) -> impl core::ops::DerefMut<Target = QueueState> + '_ {
+        self.0.lock()
     }
 
-    /// Whether no drain runs. Else the waker of `cx` is the waker of the close.
-    fn drained(&self, cx: &Context<'_>) -> bool {
-        let mut state = self.lock();
-        if state.drain.is_none() {
-            return true;
+    fn poll<T>(&self, cx: &Context<'_>, ready: impl Fn(&QueueState) -> Option<T>) -> Poll<T> {
+        let state = self.lock();
+        if let Some(value) = ready(&state) {
+            return Poll::Ready(value);
         }
-        state.closer = Some(cx.waker().clone());
-        false
+        if state.waker.as_ref().is_some_and(|old| old.will_wake(cx.waker())) {
+            return Poll::Pending;
+        }
+        // Clone and drop can call user code. Recheck for a completion during the clone.
+        drop(state);
+        let waker = cx.waker().clone();
+        let mut state = self.lock();
+        if let Some(value) = ready(&state) {
+            return Poll::Ready(value);
+        }
+        let old = state.waker.replace(waker);
+        drop(state);
+        drop(old);
+        Poll::Pending
+    }
+
+    fn drained(&self, cx: &Context<'_>) -> bool {
+        self.poll(cx, |state| state.drain.is_none().then_some(())).is_ready()
     }
 
     /// Starts the close: the drain that runs ends at its cancel.
@@ -768,15 +779,6 @@ impl Queue {
             home.requests.post(*id, super::Request::Cancel(Cause::Close));
             home.wake();
         }
-    }
-}
-
-impl QueueState {
-    /// Whether the queue has room for a region of `len` bytes.
-    fn room(&self, len: usize) -> bool {
-        let queued = self.admitted - self.accepted;
-        self.regions < usize::from(self.limits.regions.get())
-            && queued.saturating_add(len as u64) <= self.limits.bytes.get() as u64
     }
 }
 
@@ -793,23 +795,19 @@ impl QueueHandle {
         let regions = usize::from(limits.regions.get());
         let size = crate::sync::arc_size::<Queue>() + limits.rooms();
         let charge = charge(size).map_err(refuse)?;
-        let room = || Regions::try_room(regions).ok_or_else(|| refuse(Reason::Allocation));
+        let room = || Regions::try_with_capacity(regions).ok_or_else(|| refuse(Reason::Allocation));
         let state = QueueState {
             limits,
             waiting: room()?,
             spare: room()?,
-            regions: 0,
-            admitted: 0,
-            accepted: 0,
+            progress: SendProgress::default(),
             error: None,
             drain: None,
             closing: false,
             waker: None,
-            closer: None,
             _charge: charge,
         };
-        let queue =
-            crate::sync::try_arc(Queue(std::sync::Mutex::new(state))).map_err(|_| refuse(Reason::Allocation))?;
+        let queue = crate::sync::try_arc(Queue(Mutex::new(state))).map_err(|_| refuse(Reason::Allocation))?;
         Ok(Self(queue))
     }
 
@@ -827,89 +825,66 @@ impl QueueHandle {
         let queue = &self.0;
         let mut state = queue.lock();
         let len = lease.initialized();
-        let reason = if state.error.is_some() {
-            Some(Reason::Failed)
-        } else if state.closing || write.tail.is_some() {
-            Some(Reason::Busy)
-        } else if !state.room(len) {
-            Some(Reason::Full)
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            return refuse(reason, lease);
+        if state.error.is_some() {
+            return refuse(Reason::Failed, lease);
         }
+        if state.closing || write.tail.is_some() {
+            return refuse(Reason::Busy, lease);
+        }
+        let Some(Ok(end)) = state.progress.room(state.limits, len) else {
+            return refuse(Reason::Full, lease);
+        };
         if len == 0 {
-            return Ok(state.admitted);
+            return Ok(end);
         }
         if state.drain.is_some() {
             // The drain takes the region at the end of its send of the kernel.
             state.waiting.push(lease);
         } else {
-            // The lock stays while the drain starts, so no other admission comes before this
-            // region. No step of the start takes the lock of this queue.
+            // Only the write half admits, and no drain runs. Starting one can process
+            // other operations and drop their leases, so release the lock first.
             let mut regions = mem::replace(&mut state.spare, Regions::with_capacity(0));
-            regions.append(&mut state.waiting);
+            drop(state);
             regions.push(lease);
-            match driver.start_drain(socket, (regions, Arc::clone(queue))) {
+            let started = driver.start_drain(socket, (regions, Arc::clone(queue)));
+            state = queue.lock();
+            match started {
                 Ok(drain) => state.drain = Some(drain),
                 Err(Refused {
                     reason,
                     value: (mut regions, _),
                 }) => {
-                    let lease = regions.pop_last();
-                    regions.append(&mut state.waiting);
-                    state.waiting = regions;
-                    return match lease {
-                        Some(lease) => refuse(reason, lease),
-                        None => refuse(reason, Lease::from(alloc::vec::Vec::new())),
-                    };
+                    let lease = regions.pop_last().expect("a refused drain keeps the lease it received");
+                    state.spare = regions;
+                    return refuse(reason, lease);
                 }
             }
         }
-        state.regions += 1;
-        state.admitted += len as u64;
-        Ok(state.admitted)
+        state.progress.regions += 1;
+        state.progress.admitted = end;
+        Ok(end)
     }
 
     /// The progress of the send queue.
     pub(crate) fn accepted(&self) -> Accepted {
         let state = self.0.lock();
         Accepted {
-            bytes: state.accepted,
+            bytes: state.progress.accepted,
             error: state.error.map(io::Error::from_raw_os_error),
         }
     }
 
-    /// Polls a wait of the send queue: for room for a region of `len` bytes with `Some(len)`, and
-    /// else for the acceptance of each byte up to `end`.
-    pub(crate) fn poll(&self, room: Option<usize>, end: u64, cx: &Context<'_>) -> Poll<io::Result<()>> {
-        let mut state = self.0.lock();
-        let ready = match room {
-            Some(len) if len > state.limits.bytes.get() => Some(Err(io::ErrorKind::InvalidInput.into())),
-            Some(len) => state.room(len).then_some(Ok(())),
-            None if state.accepted >= end => Some(Ok(())),
-            None if end > state.admitted => Some(Err(io::ErrorKind::InvalidInput.into())),
-            None => None,
-        };
-        if let Some(ready) = ready {
-            return Poll::Ready(ready);
-        }
-        if let Some(error) = state.error {
-            return Poll::Ready(Err(io::Error::from_raw_os_error(error)));
-        }
-        match &state.waker {
-            Some(waker) if waker.will_wake(cx.waker()) => {}
-            _ => state.waker = Some(cx.waker().clone()),
-        }
-        Poll::Pending
+    /// Polls for room or acceptance on the worker of the caller.
+    pub(crate) fn poll(&self, want: Want, cx: &Context<'_>) -> Poll<io::Result<()>> {
+        self.0
+            .poll(cx, |state| state.progress.ready(state.limits, want, state.error))
     }
 
     /// Whether the send queue holds bytes, so no other send of the stream starts. After a send
     /// error of the queue, another send starts, and the kernel gives it the error.
     pub(crate) fn queued(&self) -> bool {
         let state = self.0.lock();
-        state.regions > 0 && state.error.is_none()
+        state.progress.regions > 0 && state.error.is_none()
     }
 }
 
@@ -919,41 +894,38 @@ impl Drop for QueueHandle {
     }
 }
 
-/// The end of a send of the drain of a movable send queue, with `result`: each region that went
-/// drops, a region that went in part keeps its rest, and the regions that wait go after it. Gives
-/// whether the drain goes again with its regions. It ends with no region, at an error, and at a
-/// cancel or a close, and then gives its room back to the queue, and wakes the close.
+/// Applies one completion to the movable send queue. The drain keeps the unsent prefix
+/// ahead of later admissions. At close or failure it releases all remaining leases.
 pub(super) fn drained(held: &mut Held, result: i32) -> bool {
-    let cancelled = held.cancelled;
     let Payload::Queued { regions, queue } = &mut held.payload else {
         return false;
     };
-    let mut state = queue.lock();
+    // Only this operation owns these regions. A lease destructor can read the queue.
     let sent = usize::try_from(result).unwrap_or(0);
     let before = regions.leases().len();
     regions.advance(sent);
-    state.regions -= before - regions.leases().len();
-    state.accepted += sent as u64;
-    if result < 0 && result != -ECANCELED {
+    let mut state = queue.lock();
+    state.progress.regions -= before - regions.leases().len();
+    state.progress.accepted += sent as u64;
+    if result < 0 {
         state.error = Some(result.saturating_neg());
+    } else if held.cancelled {
+        state.error = Some(ECANCELED);
     }
-    let ends = cancelled || result < 0 || state.closing || state.error.is_some();
-    if !ends {
-        regions.append(&mut state.waiting);
-    }
-    let again = !ends && !regions.is_empty();
-    let closer = if again {
-        None
-    } else {
-        // The regions that did not go drop, and the drain keeps no room.
-        regions.clear();
-        state.spare = mem::replace(regions, Regions::with_capacity(0));
+    regions.append(&mut state.waiting);
+    let again = !regions.is_empty() && !state.closing && state.error.is_none();
+    if !again {
         state.drain = None;
-        state.closer.take()
-    };
+        if regions.is_empty() {
+            state.spare = mem::replace(regions, Regions::with_capacity(0));
+        }
+    }
     let waker = state.waker.take();
     drop(state);
-    for waker in [waker, closer].into_iter().flatten() {
+    if !again {
+        regions.clear();
+    }
+    if let Some(waker) = waker {
         waker.wake();
     }
     again

@@ -2885,6 +2885,57 @@ const QUEUE: SendLimits = SendLimits {
     bytes: NonZeroUsize::new(32 << 20).unwrap(),
 };
 
+#[cfg(movable_io)]
+#[test]
+fn close_between_two_sends_of_a_movable_send_queue_finishes_without_another_kernel_event() {
+    use super::{Direction, QueueHandle, Watched, adopt_plain_stream};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    crate::task::LocalOwner::new(&budget, 1).unwrap().block_on(async {
+        let mut driver = driver(Config::new());
+        let fd = adopt_plain_stream(listener.accept().unwrap().0.into()).unwrap();
+        let queue = QueueHandle::new(QUEUE).unwrap();
+        let write = Direction::default();
+        for byte in [1, 2] {
+            queue
+                .admit(&mut driver, &fd, &write, Lease::from(alloc::vec![byte]))
+                .unwrap();
+        }
+        // Stop after the first completion, before the home submits the second send.
+        let bound = Bound::new();
+        while driver.following.is_empty() {
+            bound.wait(&mut driver, || "the first send".to_owned());
+            driver.harvest(u32::MAX);
+        }
+        assert_eq!(queue.accepted().bytes, 1);
+        let parts = (fd, Direction::default(), write, Some(queue), Watched::default());
+        let mut close = Direction::close(&mut driver, parts).unwrap();
+        driver.turn().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        core::assert_matches!(close.poll(&mut cx, |result, _| Some(result)), Poll::Ready(Ok(Some(0))));
+    });
+}
+
+#[test]
+fn a_send_queue_accepts_its_last_offset_and_never_waits_for_an_offset_that_would_wrap() {
+    use super::tcp::{SendProgress, Want};
+
+    let mut progress = SendProgress {
+        admitted: u64::MAX - 1,
+        accepted: u64::MAX - 1 - u64::from(QUEUE.regions.get()),
+        regions: usize::from(QUEUE.regions.get()),
+    };
+    assert!(progress.ready(QUEUE, Want::Room(1), None).is_none());
+    let error = progress.ready(QUEUE, Want::Room(2), None).unwrap().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    progress.regions = 0;
+    progress.accepted = progress.admitted;
+    assert_eq!(progress.room(QUEUE, 1).unwrap().unwrap(), u64::MAX);
+    progress.room(QUEUE, 2).unwrap().unwrap_err();
+}
+
 /// The bytes of the send queue of `stream` that the kernel took.
 fn accepted(driver: &mut Driver, stream: &TcpStream) -> u64 {
     driver.accepted(stream).expect("the stream has a send queue").bytes
@@ -3072,6 +3123,11 @@ pub(in crate::driver) fn a_send_error_of_the_queue_keeps_its_prefix_and_fails_th
     let refused = driver.admit(&mut stream, Lease::from(b"late".to_vec())).unwrap_err();
     assert_eq!(refused.reason(), Reason::Failed);
     let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(driver.poll_room(&mut stream, 1, &mut cx), Poll::Ready(Err(_))));
+    assert!(matches!(
+        driver.poll_settled(&mut stream, progress.bytes, &mut cx),
+        Poll::Ready(Ok(()))
+    ));
     assert!(matches!(
         driver.poll_settled(&mut stream, end, &mut cx),
         Poll::Ready(Err(_))

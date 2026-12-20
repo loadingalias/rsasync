@@ -8,9 +8,9 @@ Two directories contain three TLA+ modules. Each profile checks one module at sp
 | [SendQueue](../../models/operation-ownership/README.md#the-send-queue-r419) | 20 | Immediate and queued sends, prefix counts, byte and region limits, order and close without peer progress |
 | [TaskLifecycle](../../models/task-lifecycle/README.md) | 35 | Admission, wake delivery, reuse, polling, cancellation, parking and shutdown |
 
-A successful check applies to the design within the declared bounds.
-Check the mapping to Rust separately. The [worker exit case](../../models/task-lifecycle/README.md#worker-exit-in-the-runtime) shows why.
-See also [concurrent Rust checks](concurrency-exploration.md).
+A pass covers the model at its stated bounds. The [worker exit regression](../../models/task-lifecycle/README.md#worker-exit-in-the-runtime) checks the runtime separately.
+Some transitions describe planned features, including zero-copy send notifications.
+Use [Loom](concurrency-exploration.md) for shared state and native tests for kernel behavior.
 
 ## Install the checkers
 

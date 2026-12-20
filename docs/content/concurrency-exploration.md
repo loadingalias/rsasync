@@ -27,6 +27,7 @@ An empty selection fails. Check the count of tests that ran. Nextest excludes or
 | Early worker exit, handle limits and an accepted task on a failed worker | [Worker counts and handles](../../src/runtime/explore.rs), [movable pool](../../src/task/pool/explore.rs), [inbox close](../../src/channel/mpsc/explore.rs) |
 | Lost cancellation, stale wakes, concurrent steals or access after withdrawal | [Local tasks](../../src/task/explore.rs), [deque](../../src/task/deque/explore.rs), [driver access](../../src/task/gate/explore.rs), [owner lifetime](../../src/task/late/explore.rs) |
 | Wrong operation or duplicate release | [Operation table](../../src/table/explore.rs), [completion](../../src/completion/explore.rs), [file access](../../src/driver/plain/gate/explore.rs) |
+| A movable send blocks in a lease destructor or misses a wake | [Send queue](../../src/driver/plain/explore.rs) |
 | Lost wake or stale time | [Waiters](../../src/wait/explore.rs), [channels](../../src/channel), [events](../../src/event/explore.rs), [permits](../../src/acquire/explore.rs), [timers](../../src/timer/explore.rs), [clock readers](../../src/clock/measured/sequence/explore.rs) |
 | A charge or buffer returns twice | [Capacity](../../rstypes/src/capacity/explore.rs), [leases](../../rstypes/src/buffer/explore.rs), [pools](../../rstypes/src/buffer/pool/explore.rs) |
 
@@ -48,6 +49,7 @@ Access shared cells through `with` and `with_mut` so Loom can track each access.
 A pass covers the tested schedules and bounds. Keep the memory-order argument with the code.
 Loom can miss relaxed load buffering and can report impossible orders for sequentially consistent loads and stores.
 
+The file gate runs on Windows and macOS. A Linux run excludes those two tests.
 Dependencies keep native synchronization. Test `rstypes` races in `rstypes`.
 Loom sees the worker count, but the runtime's `OnceLock` and OS waits stay native.
 The [worker exit tests](../../models/task-lifecycle/README.md#worker-exit-in-the-runtime) check actual thread exit and I/O progress.

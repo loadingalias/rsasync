@@ -526,8 +526,8 @@ impl TcpStream {
     ///
     /// # Errors
     ///
-    /// A refusal, with the lease, with the reason of `Driver::admit`, for example `Reason::Full`
-    /// when the queue has no room: wait with [`TcpStream::room`], then admit it again.
+    /// A refusal returns the lease and the reason from `Driver::admit`. For `Reason::Full`, try
+    /// again only if [`TcpStream::room`] succeeds.
     pub fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
         super::admit(self.inner.resource.as_mut(), lease)
     }

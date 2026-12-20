@@ -156,7 +156,7 @@ pub use udp::{Arrivals, Datagram, Datagrams, UdpOptions, UdpSocket};
 #[cfg(local_io)]
 pub(crate) use process::spawned_child;
 #[cfg(local_io)]
-pub(crate) use tcp::{accepted, bound as tcp_bound, connected};
+pub(crate) use tcp::{Want, accepted, bound as tcp_bound, connected};
 #[cfg(local_io)]
 pub(crate) use udp::{ReceivedFrom, SelectedFrom, bound as udp_bound};
 #[cfg(local_io)]
@@ -911,7 +911,7 @@ pub enum Reason {
     /// receive. A send also gives it while the send queue of the stream holds bytes
     /// ([`Driver::admit`]), and an admission while another send runs or waits.
     Busy,
-    /// The send queue has no room for the region ([`SendLimits`]). Wait with [`Driver::poll_room`].
+    /// The region exceeds the room or offset range of the send queue. See [`Driver::poll_room`].
     /// For file buffers, the ring already has a registered pool.
     Full,
     /// The write direction of the stream failed, so it takes no region: [`Driver::accepted`]
@@ -3329,14 +3329,12 @@ impl Driver {
             Outcome::Abandoned(Done { resources, .. }) => Some(*resources),
             _ => None,
         } {
-            // An operation of a movable file ends its count here, as in a harvest (`file::finish`).
             #[cfg(movable_io)]
-            if matches!(tag.kind, Kind::File(_)) {
-                slot.update(id, |held| {
-                    if let Some(held) = held {
-                        plain::file_ended(held);
-                    }
-                });
+            match tag.kind {
+                Kind::File(_) => self.hold(id, plain::file_ended),
+                // A cancel between submissions has no kernel event to finish the drain.
+                Kind::Queued if tag.resource.is_none() => self.hold(id, |held| assert!(!plain::drained(held, result))),
+                _ => {}
             }
             file::ended(&mut self.resources, &mut self.pending, tag);
         }

@@ -240,7 +240,9 @@ each action that the table implements, or the later task that implements the act
 column names the transition of the driver-only surface (`src/driver.rs` and `src/completion.rs`).
 The R206 column names the transition of the TCP rules (`src/driver/tcp.rs` and `src/driver.rs`).
 The R219 column names the transition of child processes on io_uring (`src/driver/process.rs`),
-which R520 and R521 extend for their backends. R603 adds its transitions when its code exists.
+which R520 and R521 extend for their backends.
+The current [table](../../src/table.rs) supports single and multishot operations.
+R603 adds zero-copy results and notices. R611 adds detached close and reset. R604 maps epoll notice ranges.
 
 | Action | Design rule | Atomicity | R203 transition | R204 transition | R206 transition | R219 transition |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -257,8 +259,8 @@ which R520 and R521 extend for their backends. R603 adds its transitions when it
 | `Process` | Driver Topology: the request travels to the home through its entry, and close cancels each operation by its own `user_data`. Future and Wake Contract: the generation check rejects a stale identity. Completion I/O: a cancel result is not a terminal event; "done" and "already running" make the target's own event certain; "not found" changes nothing | One step at the home | `Table::take_requests`: the generation check, then `Taken::Cancel` with its cause for a running target. A close posts `Cause::Close`. The backend cancels it by its own user data (`Sqe::cancel` with `OpId::cancel_user_data`), and the result is `Outcome::CancelResult`, which changes nothing | `Driver::turn` takes the requests first in each turn | `Driver::cancel`: one kernel cancel for each operation, by its own user data, once | — |
 | `TakeOver` | Driver Topology: close takes each result that a dropped future left, by the abandoned rule | One step | R206 | — | `close_resource`: `Table::end_interest` on each operation of the resource, then `claimed` for one that ended, and `Driver::cancel` for one that runs | — |
 | `CloseDone` | Driver Topology: close waits for the terminal event of each operation, releases the data that no receive took, reports each owed and each cancelled send's progress, and closes each connection that no accept took. It does not wait for the pending notices: it half-closes, returns, and turns every pending notice of the stream into detached debt | One step after the last terminal event | R206 | — | `close_if_idle`: when no operation of the resource runs, it reports `Closed::sent`, the count that the direction owes (`SendCount::Unknown` after an IOCP abort), releases the kept bytes and connections and the descriptor (`Resources::release`), and completes the close | — |
-| `Reset` | Driver Topology: `connect` with `AF_UNSPEC` at the drain limit, under budget pressure, or at grace expiry | One step: the purge of the send queue, for every pending notice of the connection | R603 | — | — | — |
-| `Notice(g)` | Terminal-event table: the zero-copy notice of send `g` releases its own buffer and charge, once. After the last notice of detached debt, the descriptor closes | The kernel posts the notice and the home of `g` harvests it in one step | R603 | — | — | — |
+| `Reset` | Driver Topology: `connect` with `AF_UNSPEC` at the drain limit, under budget pressure, or at grace expiry | One step purges the queue. Only a notice releases a buffer. | R611 | — | — | — |
+| `Notice(g)` | Terminal-event table: the zero-copy notice of send `g` releases its own buffer and charge, once. After the last notice of detached debt, the descriptor closes | The kernel posts the notice and its home processes it in one step | R603 | — | R611 for detached debt | — |
 | `Shutdown` | Startup, Shutdown, and Failures: shutdown closes ingress, and grace expiry escalates | The request and grace expiry are one step | — | — | — | — |
 | `EndTask` | Startup, Shutdown, and Failures: the task returns, or grace expiry cancels it. Its futures drop. Driver Topology: close first cancels each outstanding operation, a dropped send included. Each held slot and each pending notice gets the home of its submission | One step for the drops and the closes | — | Driver-only: `Driver::teardown` cancels each running operation by its own user data | Driver-only: `Driver::teardown` first ends each operation that waits, with `ECANCELED` | `Driver::teardown` waits for each spawn job, kills each child with `End::Kill`, and cancels the exit operation of each child with `End::Keep`, which `Teardown::kept` counts |
 | `Exit` | Driver Topology: a worker with live operations or pending notices cannot exit until they reach terminal release. Startup, Shutdown, and Failures: no worker exits while a task of the runtime remains. `block_on` returns only after each operation that its driver homes reaches terminal release (selected on 2026-11-11) | One step | — | Driver-only: `Driver::teardown` drives until `Driver::busy` is false: no operation of the table and no completion of a record runs. Then it closes each resource. `RingOwner::block_on` tears down its driver before returning the root output. `RingOwner::serve` drains to the shared deadline and then calls teardown. `worker::run` also waits for [all tasks to end](../task-lifecycle/README.md#worker-exit-in-the-runtime) | — | — |
@@ -515,10 +517,9 @@ The model does not cover these items. Each one is outside the task, or a later t
   table of [Correspondence](#correspondence)). Their shapes are modeled shapes: a return
   that is terminal, or a release event after a known result. The epoll `MSG_ZEROCOPY` notice has
   the shape of the io_uring notice, and the same rules: the call's return ends the send, and the
-  notice releases the buffer.
+  notice releases the buffer. The model omits coalesced ranges and sequence number wrap on epoll (R604).
 - Time and capacity. The drain limit, grace expiry, and the pressure reset are steps with no
-  duration, and the model has no budget, so "oldest first" and the refusal record are R603
-  tests.
+  duration. R611 tests the order of resets. R603 tests refusal under budget pressure.
 - Driver-only use has no profile of its own. The model's workers are the homes that the
   schedulers keep driven. In driver-only use, the caller drives the home, so the fairness of the
   steps at a home (`Process`, the kernel's events after a cancel or a reset, and the drain-limit
@@ -526,7 +527,7 @@ The model does not cover these items. Each one is outside the task, or a later t
   outstanding operation's home must remain alive and driven until terminal resource release").
   So each progress result here is a result for driver-only use under that condition. The
   driver's own drain-limit setting and terminal teardown take the place of the grace period and
-  grace expiry (selected on 2026-11-08), and R603 tests them.
+  grace expiry (selected on 2026-11-08). R611 tests them.
 - The IOCP home rule (a movable resource binds to the pool's port). Each home is the worker that
   submitted the operation, as on io_uring.
 - Skip-on-success is a choice for each operation, not for each handle, and a stream receive can
@@ -661,12 +662,14 @@ No competing admission or close can observe the interval between the call and it
 | `Submit` | `record_send` takes one region or `Driver::drain` starts a queued operation. A movable stream starts one drain under its lock. |
 | `Complete(s)` | `Directions::record_sent`, `Directions::queued` or `plain::drained` adds the accepted prefix. A short send leaves the first unsent byte at the head. |
 | `Fail(s)` | The write direction fails and keeps the prefix. The model can retain the failed region until close even when a terminal error releases the real lease earlier. |
-| `Close`, `Cancelled(s)`, `CloseDone` | `start_close` requests cancellation. `close_if_idle` releases the queue after the last terminal event. |
+| `Close`, `Cancelled(s)`, `CloseDone` | `start_close` requests cancellation. `close_if_idle` releases the local queue. For a movable drain between sends, `Driver::ended` calls `plain::drained` without a kernel event. |
 
 Here `peer` records the byte order accepted by the kernel. It cannot establish delivery to a remote application.
-Both `QueueHead::room` and `QueueState::room` check the region and byte limits before any send.
+Both queues use [`SendProgress::room`](../../src/driver/tcp.rs) to check both limits and the end offset.
 Each search varies the byte limit from one to one more than the entire stream. Larger limits cannot refuse an admission.
 The regions have equal lengths. The model omits allocation, counter overflow and the vector limit.
+[Rust tests](../../src/driver/tests.rs) check the last offset and cancellation between submissions.
+[Loom](../../src/driver/plain/explore.rs) checks a lease destructor and a concurrent wait.
 
 | Property | Kind | Meaning |
 | --- | --- | --- |

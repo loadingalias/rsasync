@@ -94,12 +94,12 @@ use crate::buffer::WriteLoan;
 use crate::buffer::{Backing, Lease};
 #[cfg(unix)]
 use crate::driver::Signal;
-use crate::driver::Single;
 use crate::driver::{
     self, Accepted, Closed, Direction, Ended, Held, PlainFd, QueueHandle, Refused, Regions, SendLimits, TcpOptions,
     Watched,
 };
 use crate::driver::{ChildOptions, MovableChild, Peer, PipeEnd, Room, SignalChildError, Stale, Wait};
+use crate::driver::{Single, Want};
 use crate::local::{rewrap, submit_any};
 
 pub mod file;
@@ -394,8 +394,7 @@ impl TcpStream {
     pub fn room(&mut self, len: usize) -> SendWait<'_> {
         SendWait {
             queue: self.queue.as_ref(),
-            room: Some(len),
-            end: 0,
+            want: Want::Room(len),
         }
     }
 
@@ -404,8 +403,7 @@ impl TcpStream {
     pub fn settled(&mut self, end: u64) -> SendWait<'_> {
         SendWait {
             queue: self.queue.as_ref(),
-            room: None,
-            end,
+            want: Want::Settled(end),
         }
     }
 
@@ -1179,9 +1177,7 @@ pub fn signal(
 #[must_use = "a wait does nothing unless it is polled"]
 pub struct SendWait<'a> {
     queue: Option<&'a QueueHandle>,
-    /// Room for this many bytes, or with `None` the acceptance of each byte up to `end`.
-    room: Option<usize>,
-    end: u64,
+    want: Want,
 }
 
 impl Future for SendWait<'_> {
@@ -1189,7 +1185,7 @@ impl Future for SendWait<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<Self::Output> {
         match self.queue {
-            Some(queue) => queue.poll(self.room, self.end, cx),
+            Some(queue) => queue.poll(self.want, cx),
             None => Poll::Ready(Err(io::ErrorKind::Unsupported.into())),
         }
     }
@@ -1281,8 +1277,7 @@ impl WriteHalf<'_> {
     pub fn room(&mut self, len: usize) -> SendWait<'_> {
         SendWait {
             queue: self.queue,
-            room: Some(len),
-            end: 0,
+            want: Want::Room(len),
         }
     }
 
@@ -1290,8 +1285,7 @@ impl WriteHalf<'_> {
     pub fn settled(&mut self, end: u64) -> SendWait<'_> {
         SendWait {
             queue: self.queue,
-            room: None,
-            end,
+            want: Want::Settled(end),
         }
     }
 

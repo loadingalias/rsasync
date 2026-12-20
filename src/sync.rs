@@ -161,6 +161,7 @@ mod native {
 /// waker, no drop of a permit, and no other foreign code under it. A poisoned lock is used as is:
 /// the users change their state in steps that cannot panic.
 #[cfg(any(all(test, loom), feature = "std"))]
+#[derive(Debug)]
 pub(crate) struct Mutex<T>(Lock<T>);
 
 #[cfg(all(test, loom))]
