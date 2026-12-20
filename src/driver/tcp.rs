@@ -2521,7 +2521,14 @@ impl Driver {
     /// A refusal that gives [`Reason::Unsupported`] for a resource that is not a stream,
     /// [`Reason::Busy`] for a stream that has a queue, [`Reason::Budget`] when `budget` refuses the
     /// memory of the queue, [`Reason::Allocation`] when the allocator refuses it, or
-    /// [`Reason::Resource`] for a stream of another driver. A refusal changes nothing.
+    /// [`Reason::Resource`] for a stream of another driver. A refusal changes nothing on the
+    /// stream.
+    ///
+    /// On Linux, a refusal of the budget is budget pressure. The driver then resets the streams
+    /// that closed with pending zero-copy releases, oldest first, until the payloads of their
+    /// releases hold the bytes of the refused charge. Each release then comes with no wait for
+    /// the peer, and a payload that holds a charge of `budget` gives it back. Call again after
+    /// those releases.
     pub fn set_send_limits<W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &mut W,
@@ -2529,10 +2536,14 @@ impl Driver {
         budget: &Budget,
     ) -> Result<(), Refused<()>> {
         let size = u64::try_from(SendQueue::size(limits)).unwrap_or(u64::MAX);
-        let charge = budget.reserve(size).map_err(|_| Refused {
-            reason: Reason::Budget,
-            value: (),
-        })?;
+        let Ok(charge) = budget.reserve(size) else {
+            #[cfg(linux_kernel)]
+            self.relieve(size);
+            return Err(Refused {
+                reason: Reason::Budget,
+                value: (),
+            });
+        };
         self.set_send_queue(writer, limits, charge)
     }
 

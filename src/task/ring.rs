@@ -500,6 +500,20 @@ impl Local {
         }
     }
 
+    /// Budget pressure at an admission of the driver of this owner (`Driver::relieve`). A driver
+    /// that did not start has no detached stream, and a call in a use of the driver resets none.
+    #[cfg(all(feature = "local", linux_kernel))]
+    pub(super) fn relieve(&self, amount: u64) {
+        let Ok(mut slot) = self.driver.try_borrow_mut() else {
+            return;
+        };
+        #[cfg(feature = "movable")]
+        let _use = self.use_driver();
+        if let Some(driver) = slot.as_mut() {
+            driver.relieve(amount);
+        }
+    }
+
     /// Makes the driver of the owner of `block_on` in `slot`, at its first use, and gives its home
     /// the ring. A driver that does not start stores its failure, and `slot` stays empty.
     #[cold]

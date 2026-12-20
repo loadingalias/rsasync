@@ -3085,6 +3085,59 @@ fn teardown_resets_each_stream_that_waits_for_a_release_notice() {
     }
 }
 
+/// A budget refusal of a send queue is budget pressure. It resets detached streams, oldest first,
+/// until the payloads of their pending releases hold the bytes of the refused charge. A small
+/// charge resets only the oldest stream, and a charge above each payload resets each stream. The
+/// admission still refuses. No drain limit ends a wait here: the bound of a wait fails the test.
+#[cfg(linux_kernel)]
+#[test]
+fn a_budget_refusal_resets_detached_streams_oldest_first_until_their_payloads_hold_the_charge() {
+    /// A budget with no room refuses the send queue of `regions` regions on `stream`.
+    fn refuse(driver: &mut Driver, stream: &mut TcpStream, regions: NonZeroU16) {
+        let limits = SendLimits {
+            regions,
+            bytes: NonZeroUsize::MIN,
+        };
+        let refused = driver
+            .set_send_limits(stream, limits, &Budget::new(NonZeroU64::MIN))
+            .unwrap_err();
+        assert_eq!(refused.reason(), Reason::Budget);
+    }
+
+    let mut driver = driver(Config::new().drain_limit(NEVER, crate::time::Suspend::Pauses));
+    let logs: [[Log; 2]; 3] = Default::default();
+    // Each stream holds 8192 bytes in two payloads, and the streams close in this order.
+    let [(_first, oldest), (_second, mut next), (_third, newest)] = logs.each_ref().map(|[first, last]| {
+        let (stream, peer, releases) = stream_with_two_pending_notices(&mut driver, [first, last]);
+        let close = driver.close(stream).unwrap();
+        drive(&mut driver, close).unwrap();
+        (peer, releases)
+    });
+    let (mut open, _peer) = connected(&mut driver, "127.0.0.1:0");
+    let released = |driver: &mut Driver, releases: [super::Release; 2], logs: &[Log; 2]| {
+        for (release, log) in releases.into_iter().zip(logs) {
+            drop(drive(driver, release).unwrap());
+            assert_eq!(taken(log), ["released"]);
+        }
+    };
+
+    // The queue of one region needs less memory than the 8192 bytes of the oldest stream.
+    refuse(&mut driver, &mut open, NonZeroU16::MIN);
+    released(&mut driver, oldest, &logs[0]);
+    driver.turn().unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut next[0]).poll(&mut cx).is_pending(),
+        "a small charge reset more than the oldest stream"
+    );
+    // The queue of the most regions needs more memory than both streams hold.
+    refuse(&mut driver, &mut open, NonZeroU16::MAX);
+    released(&mut driver, next, &logs[1]);
+    released(&mut driver, newest, &logs[2]);
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (3, 3));
+}
+
 /// The options of a receiver that reports the metadata of each datagram.
 const METADATA: UdpOptions = UdpOptions {
     only_v6: None,

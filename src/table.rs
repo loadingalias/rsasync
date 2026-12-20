@@ -395,6 +395,28 @@ impl<T> Table<T> {
         self.slots.iter().any(Slot::is_release)
     }
 
+    /// The release slots that wait for their notices, each with its resources.
+    #[cfg(linux_kernel)]
+    pub(crate) fn releases(&self) -> impl Iterator<Item = (OpId, &T)> {
+        self.slots
+            .iter()
+            .zip(0..)
+            .filter_map(|(slot, index)| match &slot.state {
+                State::Live {
+                    shape: Shape::Notice,
+                    resources,
+                    ..
+                } => Some((
+                    OpId {
+                        index,
+                        generation: slot.generation,
+                    },
+                    resources,
+                )),
+                _ => None,
+            })
+    }
+
     /// Controlled delivery can hold the notice after the caller took the send result.
     #[cfg(linux_kernel)]
     pub(crate) fn awaits_notice(&self, send: OpId) -> bool {

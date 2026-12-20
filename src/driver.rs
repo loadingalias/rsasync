@@ -298,7 +298,9 @@ impl Config {
     /// The close returns at once. The first turn at `limit` after it, or later, resets the
     /// connection, so that each release comes with no peer. The driver counts the limit on the
     /// native clock with `suspend`, and [`Turn::deadline`] gives the earliest limit as an instant
-    /// of that clock. The default is 5 s on the clock that pauses with the system.
+    /// of that clock. The default is 5 s on the clock that pauses with the system. A limit after
+    /// the last instant of the clock never comes: only a refused budget
+    /// ([`Driver::set_send_limits`]) and the teardown reset the connection then.
     #[cfg(linux_kernel)]
     #[must_use]
     pub const fn drain_limit(self, limit: core::time::Duration, suspend: crate::time::Suspend) -> Self {

@@ -261,6 +261,16 @@ before the close.
   resets of each worker.
 - The close of a UDP socket waits for its releases, because they need no peer.
 
+A refused budget also resets. When a budget refuses the memory of a send queue or of a movable
+operation with `Reason::Budget`, the driver of that call resets the streams that wait, oldest first.
+It stops when the payloads of their pending releases hold the bytes of the refused charge. The
+call still refuses. Each release then comes with no peer, and a payload that holds a charge of
+the budget gives it back. Call again after those releases.
+
+- Each refused call resets streams for its own charge. Do not call again in a loop with no wait.
+- A drain limit after the last instant of the clock never comes. Only a refused budget and the
+  teardown reset such a stream.
+
 ## Send in order through a queue
 
 Use a queue to admit the next response while the previous send runs.

@@ -354,8 +354,9 @@ pub(super) struct Detached {
     /// The clock of the drain limit, from the first detached close.
     clock: Option<NativeClock>,
     /// The streams that wait for their drain limit, in close order, which is the order of their
-    /// limits. The entry of a stream that ended stays until it is first, or until the list is full.
-    waiting: VecDeque<(Resource, Deadline)>,
+    /// limits. `None` is a limit after the last instant of the clock, which never comes. The
+    /// entry of a stream that ended stays until it is first, or until the list is full.
+    waiting: VecDeque<(Resource, Option<Deadline>)>,
     /// The closes that detached a stream.
     pub(super) drains: u32,
     /// The resets that ended the wait of a detached stream for its peer.
@@ -396,20 +397,50 @@ impl Driver {
         let Some(clock) = detached.clock else {
             return self.reset(resource);
         };
-        // A limit after the last instant of the clock never comes: only teardown resets then.
-        let Ok(limit) = clock.now().checked_add(detached.limit) else {
-            return;
-        };
+        // A limit after the last instant of the clock never comes: only budget pressure and
+        // teardown reset then.
+        let limit = clock.now().checked_add(detached.limit).ok().map(Deadline::at);
         // A full list first drops the streams that ended, so it has at most one entry for each
         // resource slot.
         if detached.waiting.len() == detached.waiting.capacity() {
             detached.waiting.retain(|&(waiting, _)| resources.detached(waiting));
         }
         if detached.waiting.try_reserve(1).is_ok() {
-            detached.waiting.push_back((resource, Deadline::at(limit)));
+            detached.waiting.push_back((resource, limit));
         } else {
             self.reset(resource);
         }
+    }
+
+    /// Budget pressure: an admission of this driver lacked `amount` units of its budget. Resets
+    /// detached streams, oldest first, until the payloads of their pending notices hold `amount`
+    /// bytes. A reset releases no charge, so the admission still refuses. Each notice that
+    /// follows gives its payload back.
+    pub(crate) fn relieve(&mut self, amount: u64) {
+        let mut room = 0_u64;
+        while room < amount
+            && let Some((resource, _)) = self.detached.waiting.pop_front()
+        {
+            if self.resources.detached(resource) {
+                room = room.saturating_add(self.pending_bytes(resource));
+                self.reset(resource);
+            }
+        }
+    }
+
+    /// The bytes of the payloads of `resource` that wait for a release notice. It reads each
+    /// operation slot, on the refusal path only.
+    fn pending_bytes(&self, resource: Resource) -> u64 {
+        let mut bytes = 0_u64;
+        for (loan, tag) in self.table.releases() {
+            if tag.resource == Some(resource) {
+                self.shared.entries[loan.index() as usize].update(loan, |held| {
+                    let len = held.as_ref().map_or(0, |held| held.payload.sent_len());
+                    bytes = bytes.saturating_add(len as u64);
+                });
+            }
+        }
+        bytes
     }
 
     /// The earliest drain limit as the end of a wait of the owner of this driver, which turns the
@@ -417,7 +448,7 @@ impl Driver {
     #[cfg(local_io)]
     pub(crate) fn drain_until(&self) -> Option<crate::clock::Until> {
         let &(_, deadline) = self.detached.waiting.front()?;
-        crate::clock::Until::checked(deadline.instant(), self.detached.clock?)
+        crate::clock::Until::checked(deadline?.instant(), self.detached.clock?)
     }
 
     /// Resets each detached stream whose drain limit passed, and gives the earliest limit that
@@ -430,8 +461,8 @@ impl Driver {
         while let Some(&(resource, deadline)) = self.detached.waiting.front() {
             let waits = self.resources.detached(resource);
             // An instant of the clock of the limit always compares.
-            if waits && !deadline.is_reached(now).unwrap_or(true) {
-                return Some(deadline);
+            if waits && !deadline.is_some_and(|deadline| deadline.is_reached(now).unwrap_or(true)) {
+                return deadline;
             }
             self.detached.waiting.pop_front();
             if waits {

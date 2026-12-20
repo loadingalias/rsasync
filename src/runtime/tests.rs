@@ -1433,6 +1433,38 @@ fn an_operation_that_outlives_its_task_ends_at_the_grace_period_of_the_builder()
     assert_eq!((report.workers()[0].debt(), report.workers()[0].cancelled()), (1, 0));
 }
 
+/// A stream of the worker whose zero-copy send of 4096 bytes waits for its release, with its
+/// peer. The peer has the smallest receive buffer and reads no byte, and a copy send holds the
+/// send queue, so the release waits for the peer.
+#[cfg(linux_kernel)]
+async fn stream_with_a_pending_release() -> (crate::local::TcpStream, crate::local::TcpStream, driver::Release) {
+    use crate::buffer::Lease;
+    use crate::local::{TcpListener, TcpStream};
+
+    const FILL: usize = 128 << 10;
+    let small = driver::TcpOptions {
+        receive_buffer: Some(1),
+        ..driver::TcpOptions::default()
+    };
+    let large = driver::TcpOptions {
+        send_buffer: Some(256 << 10),
+        ..driver::TcpOptions::default()
+    };
+    let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), small)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let connect = TcpStream::connect(listener.local_addr(), large).unwrap();
+    let (peer, _) = listener.accept().unwrap().await.unwrap().unwrap();
+    let mut stream = connect.await.unwrap().unwrap();
+    let fill = stream.send(Lease::from(alloc::vec![0; FILL])).unwrap();
+    assert_eq!(fill.await.unwrap().0.unwrap(), FILL, "the send queue is too small");
+    let (send, release) = stream.send_zero_copy(Lease::from(alloc::vec![1; 4096])).unwrap();
+    assert_eq!(send.await.unwrap().unwrap(), 4096);
+    (stream, peer, release)
+}
+
 /// The drain limit of a stream that closes with a pending zero-copy release is the grace period
 /// of the runtime. A worker with no other work wakes for it and resets the connection, so the
 /// release comes while the peer reads no byte. The report of the worker counts the close and the
@@ -1440,11 +1472,9 @@ fn an_operation_that_outlives_its_task_ends_at_the_grace_period_of_the_builder()
 #[cfg(linux_kernel)]
 #[test]
 fn a_sleeping_worker_resets_a_detached_stream_at_the_grace_period() {
-    use crate::buffer::{Buffer as _, Lease};
-    use crate::local::{TcpListener, TcpStream};
+    use crate::buffer::Buffer as _;
 
     const GRACE: Duration = Duration::from_millis(300);
-    const FILL: usize = 128 << 10;
     let runtime = Runtime::builder()
         .driver(Config::new().backend(Backend::IoUring))
         .grace_period(GRACE)
@@ -1454,28 +1484,7 @@ fn a_sleeping_worker_resets_a_detached_stream_at_the_grace_period() {
     let mut handle = runtime.handle().unwrap();
     let task = handle
         .spawn_on(WorkerId::new(0), || async {
-            // The peer has the smallest receive buffer and reads no byte, and a copy send holds
-            // the send queue, so the release of the zero-copy send waits for the peer.
-            let small = driver::TcpOptions {
-                receive_buffer: Some(1),
-                ..driver::TcpOptions::default()
-            };
-            let large = driver::TcpOptions {
-                send_buffer: Some(256 << 10),
-                ..driver::TcpOptions::default()
-            };
-            let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), small)
-                .unwrap()
-                .await
-                .unwrap()
-                .unwrap();
-            let connect = TcpStream::connect(listener.local_addr(), large).unwrap();
-            let (_peer, _) = listener.accept().unwrap().await.unwrap().unwrap();
-            let mut stream = connect.await.unwrap().unwrap();
-            let fill = stream.send(Lease::from(alloc::vec![0; FILL])).unwrap();
-            assert_eq!(fill.await.unwrap().0.unwrap(), FILL, "the send queue is too small");
-            let (send, release) = stream.send_zero_copy(Lease::from(alloc::vec![1; 4096])).unwrap();
-            assert_eq!(send.await.unwrap().unwrap(), 4096);
+            let (stream, _peer, release) = stream_with_a_pending_release().await;
             let start = std::time::Instant::now();
             stream.close().unwrap().await.unwrap();
             // No other event wakes this worker: only the drain limit ends its sleep.
@@ -1490,6 +1499,47 @@ fn a_sleeping_worker_resets_a_detached_stream_at_the_grace_period() {
         elapsed >= GRACE && len == 4096,
         "the release came {elapsed:?} after the close"
     );
+    let report = runtime.shutdown();
+    let [worker] = report.workers() else {
+        panic!("the runtime has one worker");
+    };
+    assert_eq!((worker.detached(), worker.resets()), (1, 1));
+}
+
+/// A send queue that the budget of the runtime refuses is budget pressure for the driver of the
+/// worker. It resets the stream that closed with a pending zero-copy release, so the release
+/// comes while the peer reads no byte. The grace period ends no wait here: without the reset,
+/// the test fails at its time limit.
+#[cfg(linux_kernel)]
+#[test]
+fn a_refused_send_queue_resets_a_detached_stream_before_its_drain_limit() {
+    use core::num::{NonZeroU16, NonZeroUsize};
+
+    let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).unwrap());
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(Backend::IoUring))
+        .budget(budget.clone())
+        .grace_period(Duration::from_secs(600))
+        .local_workers(1)
+        .build()
+        .unwrap();
+    let mut handle = runtime.handle().unwrap();
+    let task = handle
+        .spawn_on(WorkerId::new(0), move || async move {
+            let (stream, mut peer, release) = stream_with_a_pending_release().await;
+            stream.close().unwrap().await.unwrap();
+            let limits = driver::SendLimits {
+                regions: NonZeroU16::MIN,
+                bytes: NonZeroUsize::MIN,
+            };
+            let all = budget.reserve(budget.available()).unwrap();
+            let refused = peer.set_send_limits(limits).unwrap_err();
+            drop(all);
+            release.await.unwrap();
+            refused.reason()
+        })
+        .unwrap();
+    assert_matches!(task.join_blocking(), TaskOutcome::Completed(driver::Reason::Budget));
     let report = runtime.shutdown();
     let [worker] = report.workers() else {
         panic!("the runtime has one worker");
