@@ -120,6 +120,21 @@ Never resend solely because the kernel reported a copy.
 A datagram without control messages uses `SEND_ZC`. A lease inside the [home ring's registered pool](files.md#registered-file-buffers)
 uses the registered index, including a view into a slot. ECN, source selection and segmentation use `SENDMSG_ZC` without that index.
 
+### Measure before you opt in
+
+The [send benchmark](../../benches/udp_send.rs) timed one local send through buffer release on Linux `7.0.0-1021-aws`.
+An isolated dummy device counted 225,792 packets per host without drops or errors. It has no physical network or receiver.
+The table gives the median elapsed time for registered sends relative to ordinary sends across six orders.
+
+| UDP payload | x64 (c8i.xlarge) | ARM64 (c8g.xlarge) |
+| --- | ---: | ---: |
+| 1,200 bytes | 5.8% longer | 6.9% longer |
+| 4 KiB | 1.2% longer | 4.7% shorter |
+| 8 KiB | 15.6% shorter | 21.3% shorter |
+| 60 KiB | 59.8% shorter | 54.4% shorter |
+
+Measure your own route and payload sizes. Check the copy reports and how long each lease stays in use.
+
 ## Batches
 
 `Driver::send_batch` sends the datagrams of `Datagrams`, each with its own metadata, in one kernel
