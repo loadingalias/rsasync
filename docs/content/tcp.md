@@ -208,6 +208,22 @@ Use `send` by default. A zero-copy send lets the network device read the buffer 
 request one on Linux, check [`Feature::ZeroCopySend`](capability-report.md). A socket or a device
 can still copy the data. No size threshold selects this path automatically.
 
+Request a zero-copy send when one send has 65,536 bytes or more. The release of a zero-copy send
+has a fixed cost, and a copy has a cost for each byte. The table gives how many times less CPU the
+sending host used for each byte than with `send`. A value below 1 is a loss. The hosts were ARM64
+and x64 on Linux 7.0, with one TCP flow between two hosts.
+
+| Bytes of one send | Ordinary buffer | Buffer of the registered pool |
+| ---: | --- | --- |
+| 8,192 or less | 0.6 to 0.8: a loss | 0.7 to 0.9: a loss |
+| 16,384 to 24,576 | 0.9 to 1.1: no clear change | 1.0 to 1.4: no certain gain on x64 |
+| 32,768 | 1.2 to 1.3: a gain, certain only on ARM64 | 1.3 to 1.5: a gain, certain only on ARM64 |
+| 65,536 | 1.8 to 1.9 | 2.2 to 2.3 |
+
+The size is that of one kernel send. `send_vectored_zero_copy` with 16 regions of 4,096 bytes
+gained 1.3 to 1.8 times, as one buffer of 65,536 bytes does. The kernel copies on the loopback
+device, so a zero-copy send to a local address only adds cost.
+
 A zero-copy send has two events. The send result gives the count and frees the write direction.
 The release gives the buffer back when the kernel no longer uses it. For TCP, that is after the
 peer acknowledged the bytes.
