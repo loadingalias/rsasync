@@ -103,6 +103,9 @@ operation. You keep the driver driven until that event, also after you drop or f
 the operation. The future can move to another thread; the driver stays on the thread that created
 it.
 
+For a [UDP zero-copy send](udp.md#request-a-zero-copy-send), a send result frees the write direction.
+A promised release notice keeps the lease and its charge with the driver until that notice arrives.
+
 Each resource and each child belongs to the driver that made it, also after it moves to another
 thread. Use it only with that driver. Another driver refuses it and changes nothing: an operation
 and `Driver::close_child` give `Refused` with `Reason::Resource` and the value, before each other

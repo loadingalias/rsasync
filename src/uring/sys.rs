@@ -173,6 +173,8 @@ pub(super) const IORING_CQE_F_MORE: u32 = 1 << 1;
 #[cfg(linux_kernel)]
 pub(super) const IORING_CQE_F_NOTIF: u32 = 1 << 3;
 #[cfg(linux_kernel)]
+pub(super) const IORING_RECVSEND_FIXED_BUF: u16 = 1 << 2;
+#[cfg(linux_kernel)]
 pub(super) const IORING_SEND_ZC_REPORT_USAGE: u16 = 1 << 3;
 #[cfg(linux_kernel)]
 pub(super) const IORING_NOTIF_USAGE_ZC_COPIED: u32 = 1 << 31;

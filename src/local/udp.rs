@@ -98,6 +98,20 @@ impl UdpSocket {
         submit(datagram, |driver, datagram| driver.send_to(socket, datagram)).map(Operation::home)
     }
 
+    /// Send a datagram and get a separate release report. See [`Driver::send_to_zero_copy`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`UdpSocket::send_to`]. This call also needs two operation slots and kernel support.
+    #[cfg(linux_kernel)]
+    pub fn send_to_zero_copy(
+        &mut self,
+        datagram: Datagram,
+    ) -> Result<(Operation<'_, io::Result<usize>>, driver::Release), Refused<Datagram>> {
+        self.send = None;
+        zero_copy(&mut self.inner.resource, datagram)
+    }
+
     /// Sends the datagrams of `datagrams` in one operation, as
     /// [`Driver::send_batch`](crate::driver::Driver::send_batch) does.
     ///
@@ -340,6 +354,15 @@ impl ReadHalf<'_> {
     }
 }
 
+#[cfg(linux_kernel)]
+fn zero_copy(
+    writer: &mut impl AsMut<driver::WriteHalf>,
+    datagram: Datagram,
+) -> Result<(Operation<'_, io::Result<usize>>, driver::Release), Refused<Datagram>> {
+    submit(datagram, |driver, datagram| driver.send_to_zero_copy(writer, datagram))
+        .map(|(send, release)| (Operation::home(send), release))
+}
+
 fn selected(reader: &mut impl AsMut<driver::ReadHalf>) -> Result<Operation<'_, driver::SelectedFrom>, Refused<()>> {
     submit((), |driver, ()| driver.recv_selected_from(reader)).map(Operation::home)
 }
@@ -370,6 +393,19 @@ impl WriteHalf<'_> {
     ) -> Result<Operation<'_, (io::Result<usize>, Datagram)>, Refused<Datagram>> {
         let write = &mut *self.write;
         submit(datagram, |driver, datagram| driver.send_to(write, datagram)).map(Operation::home)
+    }
+
+    /// Send a datagram as [`UdpSocket::send_to_zero_copy`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`UdpSocket::send_to_zero_copy`].
+    #[cfg(linux_kernel)]
+    pub fn send_to_zero_copy(
+        &mut self,
+        datagram: Datagram,
+    ) -> Result<(Operation<'_, io::Result<usize>>, driver::Release), Refused<Datagram>> {
+        zero_copy(self.write, datagram)
     }
 
     /// Sends the datagrams of `datagrams` in one operation, as [`UdpSocket::send_batch`] does.

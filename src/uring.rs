@@ -402,6 +402,24 @@ impl Sqe {
         }
     }
 
+    /// The destination uses addr2 and addr_len in the two SQE unions.
+    #[cfg(linux_kernel)]
+    pub(crate) fn destination(mut self, address: *const u8, len: u32) -> Self {
+        let [a, b] = u16::try_from(len)
+            .expect("an IPv4 or IPv6 address fits in addr_len")
+            .to_ne_bytes();
+        self.off = address.expose_provenance() as u64;
+        self.splice_fd_in = i32::from_ne_bytes([a, b, 0, 0]);
+        self
+    }
+
+    /// The ring registers one iovec, at index zero.
+    #[cfg(linux_kernel)]
+    pub(crate) fn fixed_send(mut self) -> Self {
+        self.ioprio |= sys::IORING_RECVSEND_FIXED_BUF;
+        self
+    }
+
     /// A send of the message `message` on the socket `fd` (`IORING_OP_SENDMSG`): the regions that
     /// its iovec array names, in order. A closed peer gives `EPIPE` and no `SIGPIPE`.
     pub(crate) fn send_message(fd: RawFd, message: *const Message) -> Self {
@@ -412,6 +430,16 @@ impl Sqe {
             len: 1,
             rw_flags: sys::MSG_NOSIGNAL,
             ..Self::default()
+        }
+    }
+
+    /// Retain the message payload until the kernel reports its use.
+    #[cfg(linux_kernel)]
+    pub(crate) fn send_message_zc(fd: RawFd, message: *const Message) -> Self {
+        Self {
+            opcode: sys::IORING_OP_SENDMSG_ZC,
+            ioprio: sys::IORING_SEND_ZC_REPORT_USAGE,
+            ..Self::send_message(fd, message)
         }
     }
 

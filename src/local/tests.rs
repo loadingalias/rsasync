@@ -648,6 +648,44 @@ fn a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend: B
         .unwrap();
 }
 
+/// Close drains both leases before the caller polls either report. The reports can outlive the socket.
+#[cfg(linux_kernel)]
+#[test]
+fn local_zero_copy_udp_reports_survive_close_of_the_socket_and_its_halves() {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(Backend::IoUring))
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            let mut socket = UdpSocket::bind(loopback(), UdpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let peer = socket.local_addr();
+            let (send, first) = socket
+                .send_to_zero_copy(Datagram::new(Lease::from(b"one".to_vec()), peer))
+                .unwrap();
+            assert_eq!(send.await.unwrap().unwrap(), 1);
+            let (mut read, mut write) = socket.split();
+            let (send, second) = write
+                .send_to_zero_copy(Datagram::new(Lease::from(b"two".to_vec()), peer))
+                .unwrap();
+            assert_eq!(send.await.unwrap().unwrap(), 1);
+            for expected in [b"one", b"two"] {
+                let (received, data) = read.recv_from(buffer()).unwrap().await.unwrap();
+                assert_eq!(received.unwrap().source, peer);
+                assert_eq!(data.bytes(), expected);
+            }
+            socket.close().unwrap().await.unwrap();
+            for report in [second, first] {
+                assert_eq!(report.await.unwrap(), crate::driver::SendUsage::Copied);
+            }
+        })
+        .unwrap();
+}
+
 /// The local UDP socket sends and receives whole datagrams with their source, also both at one
 /// time on its halves, and closes.
 fn datagrams_cross_local_udp_sockets_and_their_halves(backend: Backend) {

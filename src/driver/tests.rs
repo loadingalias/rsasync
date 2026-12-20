@@ -2557,6 +2557,164 @@ fn udp(driver: &mut Driver, address: &str, options: UdpOptions) -> UdpSocket {
         .expect("the test host binds loopback")
 }
 
+/// Keep the first notice until after the second send and its release. A failed result with MORE
+/// has the same lifetime as a successful one. A copy on loopback still needs its notice.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_udp_releases_each_lease_at_its_notice_and_close_waits_for_the_last() {
+    let mut driver = driver(Config::new().delivery(Delivery::Controlled).completions_per_turn(1));
+    let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let mut receiver = udp(&mut driver, "127.0.0.1:0", METADATA);
+    let (first, second) = (Log::default(), Log::default());
+    let mut one = Datagram::new(recorded_lease(&first, 0), receiver.local_addr());
+    one.ecn = Some(Ecn::Ect0);
+    let (send, mut release) = driver.send_to_zero_copy(&mut sender, one).unwrap();
+    let id = send.id();
+    driver
+        .control()
+        .unwrap()
+        .fail(id, &io::Error::from_raw_os_error(ECANCELED))
+        .unwrap();
+    drive(&mut driver, send).unwrap().unwrap_err();
+    assert!(taken(&first).is_empty(), "released at the failed send result");
+    driver.control().unwrap().hold(id).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut release).poll(&mut cx).is_pending());
+
+    let two = Datagram::new(recorded_lease(&second, 4096), receiver.local_addr());
+    let (send, other) = driver.send_to_zero_copy(&mut sender, two).unwrap();
+    assert_eq!(
+        driver.queue.unsubmitted(),
+        1,
+        "the first notice blocked the second submission"
+    );
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
+    assert!(taken(&second).is_empty(), "released at the successful send result");
+    assert_eq!(drive(&mut driver, other).unwrap(), super::SendUsage::Copied);
+    assert_eq!(taken(&second), ["released"]);
+    let (received, bytes) = receive(&mut driver, &mut receiver, 4096);
+    assert_eq!(received.metadata.ecn, Some(Ecn::Ect0));
+    assert!(bytes == numbered(0, 4096));
+    assert!(receive(&mut driver, &mut receiver, 4096).1 == numbered(4096, 4096));
+
+    let mut close = driver.close_udp(sender).unwrap();
+    driver.turn().unwrap();
+    assert!(Pin::new(&mut close).poll(&mut cx).is_pending());
+    assert!(taken(&first).is_empty());
+    driver.control().unwrap().deliver(id).unwrap();
+    drive(&mut driver, close).unwrap();
+    assert_eq!(taken(&first), ["released"]);
+    assert_eq!(drive(&mut driver, release).unwrap(), super::SendUsage::Copied);
+    driver.control().unwrap().repeat(id).unwrap();
+    driver.turn().unwrap();
+    driver.teardown().unwrap();
+    assert!(taken(&first).is_empty() && taken(&second).is_empty());
+}
+
+/// A send that waits for a dropped send has no kernel request. Its cancel releases the buffer
+/// immediately. Teardown must still drain the dropped send even if nobody reads its report.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_udp_cancellation_before_submission_needs_no_notice() {
+    let mut driver = driver(Config::new().delivery(Delivery::Controlled));
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let peer = socket.local_addr();
+    let (first, waiting) = (Log::default(), Log::default());
+    let (send, report) = driver
+        .send_to_zero_copy(&mut socket, Datagram::new(recorded_lease(&first, 0), peer))
+        .unwrap();
+    let id = hold(&mut driver, &send);
+    drop((send, report));
+    assert_eq!(held(&mut driver, id).unwrap(), 4096);
+    let (send, report) = driver
+        .send_to_zero_copy(&mut socket, Datagram::new(recorded_lease(&waiting, 1), peer))
+        .unwrap();
+    assert_eq!(driver.queue.unsubmitted(), 0);
+    send.cancel();
+    drive(&mut driver, send).unwrap().unwrap_err();
+    assert_eq!(taken(&waiting), ["released"]);
+    assert_eq!(drive(&mut driver, report).unwrap(), super::SendUsage::NoNotice);
+    assert!(taken(&first).is_empty());
+    driver.teardown().unwrap();
+    assert_eq!(taken(&first), ["released"]);
+    assert!(taken(&waiting).is_empty());
+}
+
+/// A driver with one slot can still send the refused datagram normally. The release reservation
+/// must roll back when there is no room for the send.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_udp_refusal_keeps_the_datagram_and_the_ordinary_send_slot() {
+    for (backend, reason) in [
+        (super::Backend::IoUring, Reason::Operations),
+        (super::Backend::Epoll, Reason::Unsupported),
+    ] {
+        let mut driver = driver(Config::new().backend(backend).operations(1));
+        let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+        let log = Log::default();
+        let datagram = Datagram::new(recorded_lease(&log, 0), socket.local_addr());
+        let refused = driver.send_to_zero_copy(&mut socket, datagram).unwrap_err();
+        assert_eq!(refused.reason(), reason);
+        assert!(taken(&log).is_empty());
+        let send = driver.send_to(&mut socket, refused.into_inner()).unwrap();
+        assert_eq!(drive(&mut driver, send).unwrap().0.unwrap(), 1);
+        assert_eq!(taken(&log), ["released"]);
+        assert!(receive(&mut driver, &mut socket, 4096).1 == numbered(0, 4096));
+    }
+}
+
+/// A view uses the registered iovec at its byte offset. The last slot cannot return to the pool
+/// before its notice. Remove the kernel registration before a second submission to prove that
+/// the send really uses the index. An ordinary send would succeed.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_udp_keeps_a_registered_view_until_its_own_notice() {
+    let mut driver = driver(
+        Config::new()
+            .files(Files::Registered)
+            .delivery(Delivery::Controlled)
+            .completions_per_turn(1),
+    );
+    let mut socket = udp(&mut driver, "[::1]:0", UdpOptions::default());
+    let address = socket.local_addr();
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let pages = super::FilePool::new(&budget, NonZeroU32::MIN, Layout::from_size_align(4096, 4096).unwrap()).unwrap();
+    let mut pool = driver.register_file_pool(pages).unwrap();
+    let datagram = |slot| {
+        let mut loan = WriteLoan::new(slot);
+        loan.fill_from(b"-fixed");
+        Datagram::new(Lease::from(loan.into_inner()).view(1..).unwrap(), address)
+    };
+    let (send, release) = driver
+        .send_to_zero_copy(&mut socket, datagram(pool.acquire().unwrap()))
+        .unwrap();
+    let id = send.id();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
+    driver.control().unwrap().hold(id).unwrap();
+    assert_eq!(receive(&mut driver, &mut socket, 16).1, b"fixed");
+    assert_eq!(
+        driver.unregister_file_pool().unwrap_err().kind(),
+        ErrorKind::ResourceBusy
+    );
+    assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
+    driver.control().unwrap().deliver(id).unwrap();
+    assert_eq!(drive(&mut driver, release).unwrap(), super::SendUsage::Copied);
+
+    let (send, release) = driver
+        .send_to_zero_copy(&mut socket, datagram(pool.acquire().unwrap()))
+        .unwrap();
+    driver.queue.ring().unwrap().unregister_pool().unwrap();
+    const EFAULT: i32 = 14;
+    assert_eq!(
+        drive(&mut driver, send).unwrap().unwrap_err().raw_os_error(),
+        Some(EFAULT)
+    );
+    drive(&mut driver, release).unwrap();
+    drop(pool);
+    assert_eq!(budget.available(), budget.bound());
+    driver.teardown().unwrap();
+}
+
 /// The options of a receiver that reports the metadata of each datagram.
 const METADATA: UdpOptions = UdpOptions {
     only_v6: None,

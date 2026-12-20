@@ -5,8 +5,8 @@ operation, its result, the batch report, the truncation rule, and what happens w
 forget a future. [Drive the I/O driver yourself](driver-only.md) tells how to start, turn, and end
 the driver. For datagram I/O on a socket of another runtime, with no driver, see
 [Datagram I/O on any socket](datagram-io.md): both use the same metadata and the same control
-messages. The same operations run on macOS, on the [kqueue backend](kqueue.md), which has no
-segmentation offload, and on Windows, on the [IOCP backend](iocp.md#udp).
+messages. Ordinary sends also run on [macOS](kqueue.md) and [Windows](iocp.md#udp).
+The [zero-copy send](#request-a-zero-copy-send) requires Linux and io_uring.
 
 ## Operations
 
@@ -16,6 +16,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | --- | --- | --- | --- |
 | `Driver::bind_udp(address, options)` | Nothing | `io::Result<UdpSocket>`. See [Bind and options](#bind-and-options) | `Refused<()>` |
 | `Driver::send_to(&mut socket, datagram)` | The write half | `(io::Result<usize>, Datagram)`: the datagrams that went, all or none | `Refused<Datagram>` |
+| `Driver::send_to_zero_copy(&mut socket, datagram)` | The write half until the send result | Two futures for the [datagram count and buffer release](#request-a-zero-copy-send) | `Refused<Datagram>` |
 | `Driver::send_batch(&mut socket, datagrams)` | The write half | `(io::Result<usize>, Datagrams)`: the datagrams that went, from the first | `Refused<Datagrams>` |
 | `Driver::recv_from(&mut socket, backing)` | The read half | `(io::Result<Received>, Backing)`: the facts of the datagram, and the buffer with its bytes | `Refused<Backing>` |
 | `Driver::recv_selected_from(&mut socket)` | The read half | `io::Result<(Received, Backing)>`: the facts, and the buffer that the kernel selected from the pool of `Driver::provide` | `Refused<()>`, also with `Reason::Buffers` when the driver has no pool |
@@ -90,6 +91,34 @@ whole, so the count is each segment or an error. A path that cannot segment give
 `Driver::send_batch`, and use no segment size on that path again. macOS has no segmentation offload,
 so there each send with a segment size gives `NoSegmentation`, and a batch ends before its first
 datagram with a segment size ([the kqueue backend](kqueue.md#udp-has-no-segmentation-offload)).
+
+## Request a zero-copy send
+
+Use `send_to` by default. To request a zero-copy send on Linux, check [`Feature::ZeroCopySend`](capability-report.md).
+A socket or device can still copy the data. No size threshold selects this path automatically.
+
+1. Call `let (sent, release) = driver.send_to_zero_copy(&mut socket, datagram)?;`.
+   A local task can call `socket.send_to_zero_copy(datagram)` or use the write half.
+2. Drive `sent` to get the datagram count or send error. You can now send again.
+3. Drive `release` for the copy report, or drop it to discard the report.
+   Keep driving the home until it releases each lease, even after an error.
+
+| `driver::SendUsage` | When the driver releases the lease |
+| --- | --- |
+| `Copied` | The kernel sends a notice that it copied some or all of the data. |
+| `ZeroCopy` | The kernel sends a notice without the copy flag. |
+| `NoNotice` | The send ends without a promised notice. The result releases the lease. |
+
+A send reserves two operation slots. A notice keeps the send identity valid after the caller takes the result.
+The driver releases the lease when the notice arrives, even if the caller never polls `release`.
+You can read the report after socket close. Close waits for the notices and does not need a peer response.
+
+A refusal returns the datagram in `error.into_inner()`. Use `send_to` on `Reason::Unsupported`.
+On `Reason::Operations`, collect or drop outstanding reports and turn the driver to reclaim slots.
+Never resend solely because the kernel reported a copy.
+
+A datagram without control messages uses `SEND_ZC`. A lease inside the [home ring's registered pool](files.md#registered-file-buffers)
+uses the registered index, including a view into a slot. ECN, source selection and segmentation use `SENDMSG_ZC` without that index.
 
 ## Batches
 
@@ -208,8 +237,8 @@ polls:
   nothing.
 
 A refusal leaves the supplied buffer or batch with the caller. A different receive form or a local split ends a pending receive.
-The next receive takes any retained datagram first. `send_to`, `send_batch`, and `split` end a
-send that waits, which runs on.
+The next receive takes any retained datagram first.
+`send_to`, `send_to_zero_copy`, `send_batch`, and `split` discard a pending send result. The send can still finish.
 
 <!-- The same text as the doctest of `rsasync::local::UdpSocket::poll_recv_from`. Edit both. -->
 ```rust

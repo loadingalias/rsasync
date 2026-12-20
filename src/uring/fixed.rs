@@ -102,6 +102,10 @@ impl Ring {
         Some(start..start.checked_add(mapping.len as u64)?)
     }
 
+    pub(crate) fn registered(&self, bytes: &[u8]) -> bool {
+        covers(self.file_region(), bytes.as_ptr().addr() as u64, bytes.len() as u64)
+    }
+
     #[expect(unsafe_code, reason = "the ring retains the registered mapping")]
     pub(crate) fn register_pool(&mut self, pool: FilePool) -> Result<Pool, FilePool> {
         let mapping = &pool.pages.mapping;
@@ -137,17 +141,17 @@ impl Ring {
     }
 }
 
+fn covers(region: Option<Range<u64>>, start: u64, len: u64) -> bool {
+    len != 0
+        && region.is_some_and(|region| {
+            start >= region.start && region.end.checked_sub(start).is_some_and(|left| len <= left)
+        })
+}
+
 impl Sqe {
     /// The single registered iovec has index zero. Keep the flags, file and offset of the entry.
     pub(crate) fn file_buffer(mut self, region: Option<Range<u64>>) -> Self {
-        if let Some(region) = region
-            && self.len != 0
-            && self.addr >= region.start
-            && region
-                .end
-                .checked_sub(self.addr)
-                .is_some_and(|n| u64::from(self.len) <= n)
-        {
+        if covers(region, self.addr, u64::from(self.len)) {
             self.opcode = match self.opcode {
                 sys::IORING_OP_READ => sys::IORING_OP_READ_FIXED,
                 sys::IORING_OP_WRITE => sys::IORING_OP_WRITE_FIXED,

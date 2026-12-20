@@ -1,14 +1,21 @@
 //! UDP on the driver: bind with options, whole datagrams with their metadata, segmented sends (GSO)
 //! and coalesced receives (GRO), batches of datagrams, truncation, and close.
 //!
-//! Each datagram goes to the kernel as one message (`IORING_OP_SENDMSG` and `IORING_OP_RECVMSG`),
-//! whose control messages `rssocket::Control` writes and reads, so the driver and the
-//! driver-free calls of `rssocket` give the same metadata. A socket has the directions of a
+//! The driver and the driver-free calls of `rssocket` use `rssocket::Control` for the same metadata.
+//! A zero-copy send without control messages can send its bytes directly. A socket has the directions of a
 //! stream ([`ReadHalf`] and [`WriteHalf`]) and the rules for a dropped or forgotten receive, in their
 //! datagram form.
 
 #[cfg(linux_kernel)]
 pub(super) mod multishot;
+#[cfg(linux_kernel)]
+mod zero_copy;
+#[cfg(linux_kernel)]
+pub(crate) use zero_copy::Form;
+#[cfg(linux_kernel)]
+pub use zero_copy::{Release, SendUsage};
+#[cfg(linux_kernel)]
+pub(super) use zero_copy::{notified, sent_zero_copy};
 
 use alloc::vec::Vec;
 #[cfg(target_os = "windows")]

@@ -10,7 +10,7 @@ Two directories contain four TLA+ modules. Each profile checks one module at spe
 | [TaskLifecycle](../../models/task-lifecycle/README.md) | 35 | Admission, wake delivery, reuse, polling, cancellation, parking and shutdown |
 
 A pass covers the model at its stated bounds. The [worker exit regression](../../models/task-lifecycle/README.md#worker-exit-in-the-runtime) checks the runtime separately.
-Some transitions describe planned features, including zero-copy send notifications.
+[UDP notices](udp.md#request-a-zero-copy-send) run on io_uring. Detached TCP close remains a design property.
 Use [Loom](concurrency-exploration.md) for shared state and native tests for kernel behavior.
 
 ## Install the checkers

@@ -278,15 +278,23 @@ impl Control<'_> {
         self.state.slot(id.op).ok_or(ControlError::OtherDriver)
     }
 
+    fn delivery(&mut self, id: OperationId) -> Result<&mut Slot, ControlError> {
+        #[cfg(linux_kernel)]
+        if id.driver == self.resources.driver && self.table.awaits_notice(id.op) {
+            return self.state.slot(id.op).ok_or(ControlError::OtherDriver);
+        }
+        self.slot(id)
+    }
+
     /// Keeps each completion of `id` that the driver takes from the backend, and each one that it
     /// keeps already, until [`Control::deliver`]. The operation runs on, and its future stays
-    /// pending. A teardown ends each hold.
+    /// pending. A teardown ends each hold. On Linux, hold a send after its result to keep its release notice.
     ///
     /// # Errors
     ///
     /// [`ControlError::OtherDriver`] or [`ControlError::Ended`].
     pub fn hold(&mut self, id: OperationId) -> Result<(), ControlError> {
-        self.slot(id)?.hold = true;
+        self.delivery(id)?.hold = true;
         Ok(())
     }
 
@@ -297,7 +305,7 @@ impl Control<'_> {
     ///
     /// [`ControlError::OtherDriver`] or [`ControlError::Ended`].
     pub fn deliver(&mut self, id: OperationId) -> Result<(), ControlError> {
-        self.slot(id)?.hold = false;
+        self.delivery(id)?.hold = false;
         Ok(())
     }
 
@@ -383,7 +391,7 @@ impl Control<'_> {
     }
 
     /// The results of the completions of `id` that the driver took from the backend and did not
-    /// give yet, in order: a count, or the error of the system.
+    /// give yet, in order. Each result gives a count or a system error. This excludes release notices.
     ///
     /// # Errors
     ///
@@ -398,6 +406,12 @@ impl Control<'_> {
             .taken
             .iter()
             .filter(move |cqe| cqe.user_data == data)
+            .filter(|_cqe| {
+                cfg_select! {
+                    linux_kernel => _cqe.copied().is_none(),
+                    _ => true,
+                }
+            })
             .map(|cqe| u32::try_from(cqe.res).map_err(|_| io::Error::from_raw_os_error(cqe.res.saturating_neg()))))
     }
 }

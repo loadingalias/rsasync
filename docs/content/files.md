@@ -193,7 +193,8 @@ You can use either setting of the [file table](driver-only.md#registered-files).
 | `Unsupported` | The driver uses epoll. |
 | `NoDriver` | The local call has no driver on this thread. |
 
-Only single-buffer file reads and writes on the home ring use the registration.
+Single-buffer file reads and writes on the home ring use the registration.
+A [UDP zero-copy send](udp.md#request-a-zero-copy-send) without control messages can use the same pool.
 This includes a read after an initialized prefix and a write from a lease view.
 Other rings, movable files and vectored operations use ordinary I/O.
 A dropped future keeps its slot until the [terminal event](#dropped-forgotten-and-cancelled-operations).

@@ -34,7 +34,7 @@ use super::{
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::sync::Arc;
-use crate::table::{Cause, OpId, Shape};
+use crate::table::{Cause, OpId};
 use crate::uring::Sqe;
 
 /// `ENOBUFS` (`include/uapi/asm-generic/errno.h`, and `sys/errno.h` of macOS), on Windows
@@ -1363,6 +1363,8 @@ impl Directions {
             | Kind::Shutdown
             | Kind::SendTo
             | Kind::SendBatch => Some(&mut self.write),
+            #[cfg(linux_kernel)]
+            Kind::SendToZeroCopy(..) => Some(&mut self.write),
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind => None,
             Kind::File(_) => None,
             Kind::Spawn(_) | Kind::Exit(_) => None,
@@ -1893,7 +1895,9 @@ impl Directions {
                     self.keep_connection(fd, peer, peer_len);
                 }
             }
-            // A dropped datagram send fails no direction: its result is lost, as a datagram can be.
+            // A dropped datagram send fails no direction. A datagram can be lost.
+            #[cfg(linux_kernel)]
+            Kind::SendToZeroCopy(..) => {}
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind | Kind::SendTo | Kind::SendBatch => {}
             Kind::File(_) => {}
             Kind::Spawn(_) | Kind::Exit(_) => {}
@@ -2050,6 +2054,8 @@ impl Directions {
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind | Kind::SendTo | Kind::SendBatch | Kind::Queued => {
                 false
             }
+            #[cfg(linux_kernel)]
+            Kind::SendToZeroCopy(..) => false,
             Kind::File(_) => false,
             Kind::Spawn(_) | Kind::Exit(_) => false,
         }
@@ -3286,7 +3292,7 @@ impl Driver {
         let tag = Tag::socket(resource, kind, owned.medium, &self.report);
         #[cfg(local_io)]
         let tag = Tag { consumer, ..tag };
-        let Ok(id) = table.begin(tag, Shape::Single) else {
+        let Ok(id) = table.begin(tag, kind.shape()) else {
             return Err((value, held));
         };
         let Some(slot) = shared.entries.get(id.index() as usize) else {
@@ -4458,6 +4464,8 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
             Sqe::recv_message_selected(fd, message.receive(ptr::null_mut(), slot_len), 0, group)
         }
         (Kind::SendTo, Payload::SendTo { message, datagram }, _) => Sqe::send_message(fd, message.send(datagram)),
+        #[cfg(linux_kernel)]
+        (Kind::SendToZeroCopy(_, form), Payload::SendTo { message, datagram }, _) => form.entry(fd, message, datagram),
         (Kind::Accept, Payload::Socket { peer, peer_len, .. }, _) => {
             Sqe::accept(fd, (&raw mut *peer).cast(), &raw mut *peer_len)
         }
@@ -4567,7 +4575,7 @@ fn record_send(
     Ok(())
 }
 
-/// Whether operations of the file of `owned` run, which its close waits for.
+/// Whether close must wait for file operations or datagram release notices.
 const fn running(owned: &super::Owned) -> bool {
     owned.running > 0
 }

@@ -152,6 +152,8 @@ pub use tcp::{
     WriteFailed, WriteHalf,
 };
 pub use udp::{Arrivals, Datagram, Datagrams, UdpOptions, UdpSocket};
+#[cfg(linux_kernel)]
+pub use udp::{Release, SendUsage};
 // The outputs of the operations that make a resource, which the local I/O types wrap.
 #[cfg(local_io)]
 pub(crate) use process::spawned_child;
@@ -347,7 +349,8 @@ impl Config {
         Self { submissions, ..self }
     }
 
-    /// The operations that can run at one time. A submission beyond them is refused.
+    /// The number of operation slots. A zero-copy datagram reserves two until the kernel releases it.
+    /// The driver refuses a submission that needs more slots than are free.
     #[must_use]
     pub const fn operations(self, operations: u32) -> Self {
         Self { operations, ..self }
@@ -680,6 +683,12 @@ pub(crate) enum Payload {
     },
     /// The datagram of a send, and its message, which the kernel reads.
     SendTo { message: udp::Message, datagram: Datagram },
+    /// The send result no longer owns the datagram.
+    #[cfg(linux_kernel)]
+    SentTo(io::Result<usize>),
+    /// The kernel released the send buffer.
+    #[cfg(linux_kernel)]
+    Usage(SendUsage),
     /// The datagrams of a batch, and its progress while its completions come.
     Batch { batch: udp::Batch, progress: udp::Progress },
     /// The paths of a rename or an unlink, which the kernel reads: C strings, and UTF-16 strings on
@@ -774,6 +783,9 @@ pub(crate) enum Kind {
     RecvBatch,
     /// A send of one datagram, or of a batch of segments.
     SendTo,
+    /// A datagram send with a separate slot for its release notice.
+    #[cfg(linux_kernel)]
+    SendToZeroCopy(OpId, udp::Form),
     /// A send of several datagrams, one linked send for each.
     SendBatch,
     /// A close, which ends after each operation of its resource ends.
@@ -792,6 +804,10 @@ impl Kind {
     /// Whether the operation uses the write direction of a stream. A drop of its future does not
     /// cancel it.
     pub(crate) const fn writes(self) -> bool {
+        #[cfg(linux_kernel)]
+        if matches!(self, Self::SendToZeroCopy(..)) {
+            return true;
+        }
         matches!(
             self,
             Self::Send
@@ -802,6 +818,14 @@ impl Kind {
                 | Self::SendTo
                 | Self::SendBatch
         )
+    }
+
+    fn shape(self) -> Shape {
+        #[cfg(linux_kernel)]
+        if matches!(self, Self::SendToZeroCopy(..)) {
+            return Shape::ZeroCopy;
+        }
+        if self.batch() { Shape::Multishot } else { Shape::Single }
     }
 
     /// A datagram receive returns the source and control messages as well as the payload.
@@ -819,10 +843,12 @@ impl Kind {
         matches!(self, Self::SendBatch | Self::RecvBatch)
     }
 
-    /// Whether the harvest can read a completion of this kind before the table does: an entry of a
-    /// batch, a send of a queue, a selected receive, a send of each byte, or an exit. The harvest
-    /// tests this once, so each other kind goes to the table with no more work.
+    /// The harvest must process part of this result before it reaches the table.
     const fn before_table(self) -> bool {
+        #[cfg(linux_kernel)]
+        if matches!(self, Self::SendToZeroCopy(..)) {
+            return true;
+        }
         matches!(
             self,
             Self::RecvBatch
@@ -1213,7 +1239,7 @@ struct Owned {
     directions: tcp::Directions,
     /// The next free slot after this free slot, or `NO_SLOT`.
     next_free: u32,
-    /// The operations of a file that run, which its close waits for.
+    /// Close waits for file operations or outstanding datagram release notices.
     running: u32,
     /// The last operation of the file that runs alone on it (`file::Op::Alone`), on macOS and
     /// Windows, while the table says that it runs.
@@ -3112,6 +3138,14 @@ impl Driver {
         self.open_with(tag, entries, value, |value| Ok(held(value)))
     }
 
+    fn reserve_operation(&mut self, tag: Tag, shape: Shape) -> Option<OpId> {
+        self.table.begin(tag, shape).ok().or_else(|| {
+            // Futures that ended give their slots back at the next take.
+            self.take_requests();
+            self.table.begin(tag, shape).ok()
+        })
+    }
+
     /// [`Driver::open`] with resources that `held` can refuse to make, for example when a job of
     /// the operation does not start. The refusal changes nothing.
     pub(crate) fn open_with<P>(
@@ -3121,22 +3155,8 @@ impl Driver {
         value: P,
         held: impl FnOnce(P) -> Result<Held, (Reason, P)>,
     ) -> Result<OpId, (Reason, P)> {
-        // The table counts the completions of a batch until its last one.
-        let shape = if tag.kind.batch() {
-            Shape::Multishot
-        } else {
-            Shape::Single
-        };
-        let id = match self.table.begin(tag, shape) {
-            Ok(id) => id,
-            Err(_) => {
-                // Futures that ended give their slots back at the next take.
-                self.take_requests();
-                match self.table.begin(tag, shape) {
-                    Ok(id) => id,
-                    Err(_) => return Err((Reason::Operations, value)),
-                }
-            }
+        let Some(id) = self.reserve_operation(tag, tag.kind.shape()) else {
+            return Err((Reason::Operations, value));
         };
         // The check of room comes after the take of requests, because their cancels and the
         // operations that they let start push entries.
@@ -3335,6 +3355,17 @@ impl Driver {
                 // A cancel between submissions has no kernel event to finish the drain.
                 Kind::Queued if tag.resource.is_none() => self.hold(id, |held| assert!(!plain::drained(held, result))),
                 _ => {}
+            }
+            #[cfg(linux_kernel)]
+            if let Kind::SendToZeroCopy(loan, _) = tag.kind {
+                udp::sent_zero_copy(
+                    &self.shared,
+                    &mut self.table,
+                    &mut self.resources,
+                    id,
+                    loan,
+                    Event { result, more: false },
+                );
             }
             file::ended(&mut self.resources, &mut self.pending, tag);
         }
@@ -3675,6 +3706,13 @@ impl Driver {
             && let Some((cqe, hidden)) = source.next()
         {
             completed += 1;
+            #[cfg(linux_kernel)]
+            if let Some(copied) = cqe.copied() {
+                if let Some(loan) = OpId::from_user_data(cqe.user_data).and_then(|send| table.take_notice(send)) {
+                    udp::notified(shared, table, resources, pending, loan, copied);
+                }
+                continue;
+            }
             let mut event = cqe.event();
             if cqe.res == -tcp::ENOBUFS
                 && let Some(selected) = selected.as_mut()
@@ -3797,6 +3835,8 @@ impl Driver {
                 && let Some(slot) = shared.entries.get(id.index() as usize)
             {
                 match tag.kind {
+                    #[cfg(linux_kernel)]
+                    Kind::SendToZeroCopy(loan, _) => udp::sent_zero_copy(shared, table, resources, id, loan, event),
                     // The completion of an exit operation ends it when the home has the status of
                     // its child.
                     Kind::Exit(child) => {
@@ -4099,6 +4139,8 @@ fn finish(
         | Kind::SendTo
         | Kind::SendBatch
         | Kind::RecvBatch => {}
+        #[cfg(linux_kernel)]
+        Kind::SendToZeroCopy(..) => {}
         Kind::Spawn(_) | Kind::Exit(_) => {}
         Kind::RecvFrom => {
             if let (Ok(count), Some(loan)) = (count, held.loan.as_mut()) {
@@ -4313,8 +4355,9 @@ impl Drop for Driver {
         let busy = self.busy();
         #[cfg(linux_kernel)]
         if let Some(ring) = self.queue.ring() {
-            // Linux 6.1 can wait for a fixed read or write during removal.
-            if self.resources.file_operations == 0 {
+            // Linux can wait for a fixed operation during removal. A release slot stays live
+            // from admission through the last kernel reference, including after a failed send.
+            if ring.fixed.is_some() && self.resources.file_operations == 0 && !self.table.has_releases() {
                 drop(ring.unregister_pool());
             }
             #[cfg(local_io)]

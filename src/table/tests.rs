@@ -252,6 +252,40 @@ fn each_shape_releases_its_resources_once_at_its_terminal_event() {
     assert_eq!(log.take(), ["unclassified", "ready", "released"]);
 }
 
+/// The release notice can race the consumer of a send. A late duplicate after slot reuse must
+/// never retire the lease of the next generation.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_notice_matches_only_its_send_generation_in_either_order() {
+    let mut table = Table::new(2).unwrap();
+    let mut previous = None;
+    for claim_first in [true, false, true] {
+        let loan = table.begin((), Shape::Notice).unwrap();
+        let send = table.begin((), Shape::ZeroCopy).unwrap();
+        if let Some(old) = previous {
+            assert_eq!(table.take_notice(old), None);
+        }
+        assert_eq!(table.take_notice(send), None);
+        table.arm_notice(send, loan);
+        assert_eq!(table.complete(send.user_data(), more(3)), Outcome::Ready);
+        assert!(table.busy());
+        assert_eq!(table.running().count(), 0);
+        if claim_first {
+            assert_eq!(table.claim(send).unwrap().result, 3);
+            table.begin((), Shape::Single).unwrap_err();
+        }
+        assert_eq!(table.take_notice(send), Some(loan));
+        assert_eq!(table.take_notice(send), None);
+        if !claim_first {
+            assert_eq!(table.claim(send).unwrap().result, 3);
+        }
+        assert_eq!(table.complete(loan.user_data(), done(0)), Outcome::Ready);
+        table.claim(loan).unwrap();
+        assert!(!table.busy());
+        previous = Some(send);
+    }
+}
+
 /// A table that drops keeps each resource that the kernel can still use: those of a running
 /// operation leak, and the others drop.
 #[test]

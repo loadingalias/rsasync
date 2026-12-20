@@ -106,6 +106,6 @@ a host reactor watches it as on io_uring.
 
 ## Limits
 
-- No zero-copy send yet, on either backend.
+- On epoll, [`send_to_zero_copy`](udp.md#request-a-zero-copy-send) returns `Reason::Unsupported` and the datagram. Use `send_to`.
 - The kernel probes of the capability report run only on io_uring, so `report().probed()` is empty on
   epoll.

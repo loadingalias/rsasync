@@ -125,6 +125,12 @@ pub(crate) enum Shape {
     Single,
     /// Items while each completion has `more`; the completion without it is terminal.
     Multishot,
+    /// A send result is final for its direction, even when it promises a release notice.
+    #[cfg(linux_kernel)]
+    ZeroCopy,
+    /// The reserved slot for a buffer release has no kernel cancellation target.
+    #[cfg(linux_kernel)]
+    Notice,
 }
 
 /// A completion, in the terms of every backend.
@@ -210,6 +216,9 @@ pub(crate) enum Taken<T> {
 
 enum State<T> {
     Free,
+    /// The caller took the result. Keep the kernel identity until its notice arrives.
+    #[cfg(linux_kernel)]
+    Reserved,
     Live {
         shape: Shape,
         resources: T,
@@ -224,8 +233,30 @@ enum State<T> {
 
 struct Slot<T> {
     generation: u32,
+    /// The next free slot, or the release slot while a send waits for its notice.
     next_free: u32,
     state: State<T>,
+}
+
+impl<T> Slot<T> {
+    fn runs(&self) -> bool {
+        #[cfg(linux_kernel)]
+        if self.is_release() {
+            return false;
+        }
+        matches!(self.state, State::Live { .. })
+    }
+
+    #[cfg(linux_kernel)]
+    fn is_release(&self) -> bool {
+        matches!(
+            self.state,
+            State::Live {
+                shape: Shape::Notice,
+                ..
+            }
+        )
+    }
 }
 
 /// The operation table of one home driver. It stays on that thread.
@@ -268,6 +299,10 @@ impl<T> Table<T> {
             return Err(Full(resources));
         };
         self.free = slot.next_free;
+        #[cfg(linux_kernel)]
+        {
+            slot.next_free = NIL;
+        }
         slot.state = State::Live {
             shape,
             resources,
@@ -295,6 +330,20 @@ impl<T> Table<T> {
         }
     }
 
+    /// Link the result to its reserved release slot only when the kernel promised a notice.
+    #[cfg(linux_kernel)]
+    pub(crate) fn arm_notice(&mut self, send: OpId, loan: OpId) {
+        let slot = self.live(send).expect("a send owns its slot before completion");
+        assert!(matches!(
+            slot.state,
+            State::Live {
+                shape: Shape::ZeroCopy,
+                ..
+            }
+        ));
+        slot.next_free = loan.index;
+    }
+
     /// Applies one completion of the backend, by the user data of its submission.
     pub(crate) fn complete(&mut self, user_data: u64, event: Event) -> Outcome<T> {
         match user_data & CONTROL {
@@ -306,39 +355,73 @@ impl<T> Table<T> {
         let Some(slot) = self.live(id) else {
             return Outcome::Stale;
         };
-        let (state, outcome) = match (mem::replace(&mut slot.state, State::Free), event) {
-            (
+        let result = event.result;
+        if event.more {
+            match slot.state {
                 State::Live {
                     shape: Shape::Multishot,
-                    resources,
-                    interest,
-                },
-                Event { result, more: true },
-            ) => (
+                    ..
+                } => return Outcome::Item(result),
+                #[cfg(linux_kernel)]
                 State::Live {
-                    shape: Shape::Multishot,
-                    resources,
-                    interest,
-                },
-                Outcome::Item(result),
-            ),
-            (
-                State::Live {
-                    resources, interest, ..
-                },
-                Event { result, more: false },
-            ) if interest => (State::Done { resources, result }, Outcome::Ready),
-            (State::Live { resources, .. }, Event { result, more: false }) => {
-                (State::Free, Outcome::Abandoned(Ended { result, resources }))
+                    shape: Shape::ZeroCopy, ..
+                } if slot.next_free != NIL => {}
+                _ => return Outcome::Unclassified,
             }
-            (state, _) => (state, Outcome::Unclassified),
-        };
-        let free = matches!(state, State::Free);
-        slot.state = state;
-        if free {
-            self.free_slot(id.index);
         }
-        outcome
+        match mem::replace(&mut slot.state, State::Free) {
+            State::Live {
+                resources,
+                interest: true,
+                ..
+            } => {
+                slot.state = State::Done { resources, result };
+                Outcome::Ready
+            }
+            State::Live { resources, .. } => {
+                self.free_slot(id.index);
+                Outcome::Abandoned(Ended { result, resources })
+            }
+            state => {
+                slot.state = state;
+                Outcome::Unclassified
+            }
+        }
+    }
+
+    /// A driver that drops with a live release slot must leave the registered pages with the ring.
+    #[cfg(linux_kernel)]
+    pub(crate) fn has_releases(&self) -> bool {
+        self.slots.iter().any(Slot::is_release)
+    }
+
+    /// Controlled delivery can hold the notice after the caller took the send result.
+    #[cfg(linux_kernel)]
+    pub(crate) fn awaits_notice(&self, send: OpId) -> bool {
+        self.slots.get(send.index as usize).is_some_and(|slot| {
+            slot.generation == send.generation
+                && slot.next_free != NIL
+                && matches!(slot.state, State::Done { .. } | State::Reserved)
+        })
+    }
+
+    /// A notice can precede or follow the claim of its send result. Retire the identity
+    /// only after both events. A stale or duplicate notice has no release slot.
+    #[cfg(linux_kernel)]
+    pub(crate) fn take_notice(&mut self, send: OpId) -> Option<OpId> {
+        if !self.awaits_notice(send) {
+            return None;
+        }
+        let slot = self.live(send)?;
+        let index = mem::replace(&mut slot.next_free, NIL);
+        if matches!(slot.state, State::Reserved) {
+            slot.state = State::Free;
+            self.free_slot(send.index);
+        }
+        Some(OpId {
+            index,
+            generation: self.slots.get(index as usize)?.generation,
+        })
     }
 
     /// Gives the result of an ended operation to its consumer, one time. `None` while the
@@ -383,13 +466,7 @@ impl<T> Table<T> {
                 }
             }
             Request::Cancel(cause) => {
-                if matches!(
-                    self.live(id),
-                    Some(Slot {
-                        state: State::Live { .. },
-                        ..
-                    })
-                ) {
+                if self.runs(id) {
                     on(Taken::Cancel(id, cause));
                 }
             }
@@ -405,6 +482,8 @@ impl<T> Table<T> {
             .filter(|slot| slot.generation == id.generation)?;
         match &slot.state {
             State::Live { resources, .. } | State::Done { resources, .. } => Some(resources),
+            #[cfg(linux_kernel)]
+            State::Reserved => None,
             State::Free => None,
         }
     }
@@ -414,15 +493,17 @@ impl<T> Table<T> {
     pub(crate) fn resources_mut(&mut self, id: OpId) -> Option<&mut T> {
         match &mut self.live(id)?.state {
             State::Live { resources, .. } | State::Done { resources, .. } => Some(resources),
+            #[cfg(linux_kernel)]
+            State::Reserved => None,
             State::Free => None,
         }
     }
 
-    /// Whether the operation `id` runs: its terminal event can still come.
+    /// Whether the operation can still give a result. A release notice has no cancel target.
     pub(crate) fn runs(&self, id: OpId) -> bool {
         self.slots
             .get(id.index as usize)
-            .is_some_and(|slot| slot.generation == id.generation && matches!(slot.state, State::Live { .. }))
+            .is_some_and(|slot| slot.generation == id.generation && slot.runs())
     }
 
     /// Whether the consumer of the running operation `id` has interest in its result.
@@ -432,10 +513,10 @@ impl<T> Table<T> {
         })
     }
 
-    /// The running operations: each one whose terminal event can still come.
+    /// Operations still waiting for a result, excluding buffer releases.
     pub(crate) fn running(&self) -> impl Iterator<Item = OpId> {
         self.slots.iter().zip(0..).filter_map(|(slot, index)| {
-            matches!(slot.state, State::Live { .. }).then_some(OpId {
+            slot.runs().then_some(OpId {
                 index,
                 generation: slot.generation,
             })
@@ -457,6 +538,11 @@ impl<T> Table<T> {
     /// Frees a slot that `live` gave and that holds `State::Free`.
     fn free_slot(&mut self, index: u32) {
         if let Some(slot) = self.slots.get_mut(index as usize) {
+            #[cfg(linux_kernel)]
+            if slot.next_free != NIL {
+                slot.state = State::Reserved;
+                return;
+            }
             slot.generation = slot.generation.wrapping_add(1);
             slot.next_free = self.free;
             self.free = index;
