@@ -299,14 +299,15 @@ impl Config {
         }
     }
 
-    /// The fewest bytes of a region that a send queue ([`Driver::admit`]) sends with a zero-copy
+    /// The fewest bytes of one kernel send that a send queue ([`Driver::admit`]) sends with a zero-copy
     /// send, or `None` for copy sends only, which is the default. Use 65,536 bytes: from that
     /// size, a zero-copy send used 1.8 to 2.3 times less CPU for each byte than a copy send
     /// between two hosts, on ARM64 and on x64. At 8,192 bytes and below it used more. The queue
     /// selects the send only on a kernel with [`Feature::ZeroCopySend`], and only for a TCP
     /// stream whose peer has no loopback address: the kernel copies on the loopback device. Each
     /// such send holds two operation slots until its release, so the queue selects it only while
-    /// more than half of the slots are free ([`Config::operations`]).
+    /// more than half of the slots are free ([`Config::operations`]). A gather of small regions
+    /// uses one charged array of leases until its notice. A refusal selects a copy send.
     ///
     /// The setting is off by default because it changes what a close gives. The kernel sends the
     /// bytes of a copy send after the close, also after the end of the process. The driver owns
@@ -332,6 +333,8 @@ impl Config {
     /// bytes gets each byte. The default is 5 s on the clock that pauses with the system. A limit after
     /// the last instant of the clock never comes: only a refused budget
     /// ([`Driver::set_send_limits`]) and the teardown reset the connection then.
+    /// UDP close waits for release notices up to this limit, then reports the pending count.
+    /// The driver retains the buffers until their notices.
     #[cfg(linux_kernel)]
     #[must_use]
     pub const fn drain_limit(self, limit: core::time::Duration, suspend: crate::time::Suspend) -> Self {
@@ -561,9 +564,8 @@ impl Turn {
         self.more
     }
 
-    /// The earliest drain limit of a closed stream that still waits for a release
-    /// ([`Config::drain_limit`]), or `None` when no stream waits. Turn the driver again at that
-    /// instant, or after it: that turn resets the connection.
+    /// The earliest drain limit of a socket that waits for a release, or `None` if none is due.
+    /// Turn the driver again at that instant to apply [`Config::drain_limit`].
     #[cfg(linux_kernel)]
     #[must_use]
     pub const fn deadline(self) -> Option<crate::time::Deadline> {
@@ -669,7 +671,8 @@ pub(crate) struct Held {
     pub(crate) error: Option<io::ErrorKind>,
     /// The bytes that a receive copied from the data that an abandoned receive left, the bytes
     /// that the earlier sends of the kernel of a send of each byte sent ([`Kind::SendAll`]), or the
-    /// bytes that a movable stream took in the call of a send, which then ends with that count.
+    /// bytes that a movable stream took in the call of a send, or the accepted prefix that a
+    /// zero-copy send queue already moved to its release slot.
     pub(crate) copied: usize,
     /// A send on a failed direction gives this error, with no submission.
     pub(crate) failed: Option<WriteFailed>,
@@ -738,6 +741,12 @@ pub(crate) enum Payload {
     Lease(Lease),
     /// The regions of a vectored send or write, and the message header that names them.
     Regions(Regions),
+    /// The accepted leases of a gathered queue send, until its release notice.
+    #[cfg(linux_kernel)]
+    Gather {
+        leases: Vec<Lease>,
+        _charge: crate::capacity::Permit,
+    },
     /// The regions of the drain of the send queue of a movable stream, and that queue, which the
     /// end of each send of the drain updates ([`plain::drained`]).
     #[cfg(movable_io)]
@@ -810,6 +819,8 @@ impl Payload {
             Self::Regions(regions) => regions.total(),
             #[cfg(linux_kernel)]
             Self::Sent(len) => *len,
+            #[cfg(linux_kernel)]
+            Self::Gather { leases, .. } => leases.iter().map(Lease::initialized).sum(),
             _ => 0,
         }
     }
@@ -980,12 +991,6 @@ impl Tag {
             release: release.index(),
             ..self
         }
-    }
-
-    /// The form of the entry of a zero-copy send, and the index of its release slot.
-    #[cfg(linux_kernel)]
-    fn released(&self) -> Option<(zero_copy::Form, u32)> {
-        self.form.map(|form| (form, self.release))
     }
 
     /// Remember the group through resubmission and completion, even after cancellation.
@@ -1777,10 +1782,10 @@ impl Resources {
         Some((owned, &mut self.shelf))
     }
 
-    /// Whether `resource` is a stream whose close returned and that waits for a release notice.
+    /// Whether a drain limit still applies to this generation of the socket.
     #[cfg(linux_kernel)]
-    fn detached(&mut self, resource: Resource) -> bool {
-        self.get(resource).is_some_and(|owned| owned.directions.detached())
+    fn draining(&self, resource: Resource) -> bool {
+        self.slot(resource).is_some_and(|owned| owned.directions.draining())
     }
 
     /// The slot of `resource`, when this driver made it and the slot has its generation.
@@ -2859,10 +2864,6 @@ impl Driver {
             return Err(error);
         }
         self.take_requests();
-        // A detached stream at its drain limit is reset before the submit, so that its release
-        // notices can come in this turn.
-        #[cfg(linux_kernel)]
-        let deadline = self.drain_detached();
         if let Some(selected) = &mut self.selected {
             selected.refill(&mut self.resources.shelf);
             #[cfg(linux_kernel)]
@@ -2932,6 +2933,9 @@ impl Driver {
         }
         #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         self.start_waiting();
+        // A completion can start a close or give the last release in this turn.
+        #[cfg(linux_kernel)]
+        let deadline = self.drain_detached();
         // At `Enter::AtWait`, the pushed entries and the deferred work of the kernel wait for the
         // entry of the wait, which comes next.
         more |= self.queue.ready()
@@ -3516,9 +3520,9 @@ impl Driver {
                 _ => {}
             }
             #[cfg(linux_kernel)]
-            if let Some((_, release)) = tag.released() {
+            if tag.form.is_some() {
                 let event = Event { result, more: false };
-                zero_copy::completed(&self.shared, &mut self.table, &mut self.resources, id, release, event);
+                zero_copy::completed(&self.shared, &mut self.table, &mut self.resources, id, tag, event);
             }
             file::ended(&mut self.resources, &mut self.pending, tag);
         }
@@ -3994,8 +3998,8 @@ impl Driver {
                 && let Some(slot) = shared.entries.get(id.index() as usize)
             {
                 #[cfg(linux_kernel)]
-                if let Some((_, release)) = tag.released() {
-                    zero_copy::completed(shared, table, resources, id, release, event);
+                if tag.form.is_some() {
+                    zero_copy::completed(shared, table, resources, id, tag, event);
                 }
                 match tag.kind {
                     // The completion of an exit operation ends it when the home has the status of

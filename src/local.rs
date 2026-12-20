@@ -625,13 +625,8 @@ fn admit(write: &mut driver::WriteHalf, lease: Lease) -> Result<u64, Refused<Lea
 
 /// Gives `write` a send queue of `limits`, charged to the budget of the owner of this thread.
 fn set_send_limits(write: &mut driver::WriteHalf, limits: driver::SendLimits) -> Result<(), Refused<()>> {
-    let size = u64::try_from(limits.size()).unwrap_or(u64::MAX);
-    let charge = match crate::task::reserve(size) {
-        Some(Ok(charge)) => charge,
-        Some(Err(_)) => return Err(Refused::new(Reason::Budget, ())),
-        None => return Err(Refused::new(Reason::NoDriver, ())),
-    };
-    submit((), |driver, ()| driver.set_send_queue(write, limits, charge))
+    crate::task::with_driver_budget(|driver, budget| driver.set_send_limits(write, limits, budget))
+        .unwrap_or_else(|| Err(Refused::new(Reason::NoDriver, ())))
 }
 
 /// The future of a wait of the send queue of a stream: [`TcpStream::room`] or

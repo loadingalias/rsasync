@@ -584,14 +584,20 @@ pub(crate) fn with_driver<V, R>(value: V, f: impl FnOnce(&mut crate::driver::Dri
     with_owner(value, |local, value| local.with_driver(value, f)).unwrap_or_else(Err)
 }
 
+/// Run a driver admission that needs the owner's budget, for example a send queue.
+#[cfg(local_io)]
+pub(crate) fn with_driver_budget<R>(f: impl FnOnce(&mut crate::driver::Driver, &Budget) -> R) -> Option<R> {
+    with_owner((), |local, ()| {
+        local.with_driver((), |driver, ()| f(driver, &local.budget))
+    })
+    .ok()?
+    .ok()
+}
+
 /// Reserves `amount` units of the budget of the owner of this thread, which is the budget of its
 /// runtime: `None` when the thread has no owner. Each caller is an admission of the driver of the
 /// owner, so on Linux a refusal is budget pressure for that driver (`Driver::relieve`).
-#[cfg(all(
-    feature = "local",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 pub(crate) fn reserve(amount: u64) -> Option<Result<crate::capacity::Permit, Exhausted>> {
     with_owner((), |local, ()| {
         let reserved = local.budget.reserve(amount);

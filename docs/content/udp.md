@@ -115,7 +115,7 @@ A socket or device can still copy the data. No size threshold selects this path 
 
 A send reserves two operation slots. A notice keeps the send identity valid after the caller takes the result.
 A lease stays with `release` until the caller takes it or drops `release`. Its pool slot and its charge stay in use until then.
-You can take the release after socket close. Close waits for the notices and does not need a peer response.
+You can take the release after [socket close](#close). You can also await it before you take the send result.
 
 A refusal returns the datagram in `error.into_inner()`. Use `send_to` on `Reason::Unsupported`.
 On `Reason::Operations`, collect or drop outstanding reports and turn the driver to reclaim slots.
@@ -221,8 +221,14 @@ came before the cancel took effect, with no copy, or `ECANCELED`.
 
 ## Close
 
-`Driver::close_udp` cancels each operation that runs on the socket, waits until each one ends,
-releases the datagrams that no receive took, and closes the socket.
+`Driver::close_udp` cancels outstanding operations and waits for their results. It discards unread datagrams.
+On Linux, it then waits up to one `Config::drain_limit` for pending zero-copy releases.
+The default is five seconds. A runtime uses its grace period.
+
+Check `Closed::pending_releases()` on Linux. A positive count means that the driver still owns those buffers and the socket.
+This can also happen if the driver cannot schedule the deadline.
+Keep driving until the releases arrive. Use `Turn::deadline()` to limit the wait between turns.
+Each notice releases its own buffer. The last notice closes the socket. Teardown still waits for the notices.
 
 A UDP socket has no half-close. `Driver::shutdown_write` on it refuses with `Reason::Unsupported`
 before any submission, and the socket does not change.

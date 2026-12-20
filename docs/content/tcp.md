@@ -269,7 +269,8 @@ limits after the last release.
 | Setting or result | Use |
 | --- | --- |
 | `Config::drain_limit(limit, suspend)` | The drain limit, and the suspend rule of the native clock that counts it. The default is 5 s on the clock that pauses with the system. A runtime sets it to its grace period |
-| `Turn::deadline()` | The earliest drain limit of a stream that still waits, or `None`. Turn the driver at that instant: that turn resets the connection |
+| `Turn::deadline()` | The earliest drain limit of a socket that still waits, or `None`. Turn the driver at that instant |
+| `Closed::pending_releases()` | On Linux, the number of releases still pending when close returned |
 | `Teardown::detached()`, `Teardown::resets()` | The closes that returned with a pending release, and the resets that ended such a wait |
 
 - A reset is not a release. Each payload stays with the driver until the notice of the kernel.
@@ -278,7 +279,7 @@ limits after the last release.
 - In a runtime, the drain limit is the [grace period](runtime.md#start-a-runtime). A worker wakes
   for it. `WorkerShutdown::detached()` and `WorkerShutdown::resets()` count the closes and the
   resets of each worker.
-- The close of a UDP socket waits for its releases, because they need no peer.
+- [UDP close](udp.md#close) waits up to one drain limit for its releases.
 
 A refused budget also resets. When a budget refuses the memory of a send queue or of a movable
 operation with `Reason::Budget`, the driver of that call resets the streams that wait, oldest first.
@@ -309,7 +310,7 @@ A close cancels any send that still runs.
 1. Call `Driver::set_send_limits(&mut stream, limits, &budget)` one time. `SendLimits` holds the
    most regions and the most bytes that the queue holds: the regions that did not go in full, and
    the bytes that the kernel did not take. The queue charges its memory to `budget`, also its
-   arrays for the regions, so an admission and a send allocate nothing.
+   arrays for the regions. Only a gathered zero-copy send needs an extra array.
 2. Call `Driver::admit(&mut stream, lease)` for each region. It returns at once with the offset
    after the last byte of the region, counted from the first byte that the queue admitted. An offset confirms admission. A send can still fail, even during admission.
 3. Read the progress with `Driver::accepted(&stream)`: `Accepted::bytes` counts the bytes that
@@ -319,11 +320,12 @@ A close cancels any send that still runs.
    or `Driver::poll_settled(&mut stream, end, cx)` until `bytes` reaches `end`. A wait submits
    nothing, and a drop of it changes nothing: the queue sends on.
 
-On Linux, the queue can send a large region alone, with a
-[zero-copy send](#request-a-zero-copy-send). Set `Config::zero_copy_bytes_min` to 65,536 bytes, and
-admit regions of that size: the sends need no other code. The driver keeps such a region until its
-release notice, and then drops it. `accepted` still counts the region at its send result, and
-the next send does not wait for the notice.
+On Linux, set `Config::zero_copy_bytes_min(NonZeroUsize::new(65_536))` to select [zero-copy sends](#request-a-zero-copy-send) on eligible TCP streams.
+The queue counts bytes in one kernel send. A single large region goes alone and can use a registered buffer.
+Small regions already waiting can reach the threshold together. An idle queue sends immediately without waiting for more regions.
+
+The send result advances `accepted` and permits the next send. The driver keeps each accepted region until its release notice.
+After a partial send, the unsent suffix goes first.
 
 Between two hosts on Linux 7.0, a sender that admitted regions of 65,536 bytes used 1.8 times
 less CPU for each byte on ARM64, and 3.5 times less from the registered pool. On x64 the estimate
@@ -340,9 +342,9 @@ half-close the stream and wait for the end of the stream of the peer before the 
 | --- | --- |
 | Setting | `Config::zero_copy_bytes_min(bytes)`. The default is `None`: copy sends only. Use `NonZeroUsize::new(65_536)`, the smallest size that used less CPU on each measured host |
 | Where it applies | An io_uring driver on a kernel with `Feature::ZeroCopySend`, and a TCP stream whose peer has no loopback address. The kernel copies on the loopback device, and a Unix-domain stream has no such send |
-| Smaller regions | They gather in a copy send, which uses less CPU below 16,384 bytes. A gather stops before a region of the limit |
-| Operation slots | A zero-copy send holds two operation slots until its release. The queue selects it only while more than half of the slots are free, and a region goes with a copy send then. Give `Config::operations` two slots for each region in flight, and as many again for your operations |
-| Memory | A region of the limit keeps its pool slot and its charge until the peer acknowledges its bytes. The send buffer of the socket bounds those bytes for each stream |
+| Smaller regions | A gather stops before the next large region. Below the threshold, it uses a copy send |
+| Operation slots | Each zero-copy send holds two slots until release. The queue uses copy sends when half or more of the slots are in use |
+| Memory | A gathered zero-copy send charges one array of leases to the queue budget until release. A budget or allocation refusal selects a copy send |
 | Close | A close with a region that waits for its release follows [Close with a pending release](#close-with-a-pending-release) |
 
 The driver keeps one send of the kernel in flight for each stream. It gathers the regions that

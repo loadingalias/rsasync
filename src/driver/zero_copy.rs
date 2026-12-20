@@ -52,7 +52,8 @@ impl Form {
     pub(in crate::driver) fn entry(self, fd: i32, payload: &mut Payload) -> Sqe {
         let scalar = |bytes: &[u8]| Sqe::send_zc(fd, bytes.as_ptr(), u32::try_from(bytes.len()).unwrap_or(u32::MAX));
         let entry = match payload {
-            Payload::Regions(regions) => return Sqe::send_message_zc(fd, regions.message()),
+            Payload::Regions(regions) if self == Self::Message => return Sqe::send_message_zc(fd, regions.message()),
+            Payload::Regions(regions) => scalar(regions.leases()[0].bytes()),
             Payload::SendTo { message, datagram } if self == Self::Message => {
                 return Sqe::send_message_zc(fd, message.send(datagram));
             }
@@ -155,7 +156,8 @@ impl Future for Release<Regions> {
 impl Driver {
     /// Request a zero-copy send of `datagram`. The first future gives the datagram count or a send error.
     /// Start the next send after that result. The second future gives the copy report and the lease
-    /// when the buffer is free, also after a failed or cancelled send. Close waits for each release.
+    /// when the buffer is free, also after a failed or cancelled send. [`Driver::close_udp`] waits
+    /// up to one drain limit for the notices.
     ///
     /// # Errors
     ///
@@ -281,32 +283,32 @@ pub(in crate::driver) fn completed(
     table: &mut Table<Tag>,
     resources: &mut Resources,
     send: OpId,
-    release: u32,
+    tag: Tag,
     event: Event,
 ) {
-    let loan = table.release(release).expect("the send reserved the release slot");
-    let queued = table.resources(send).is_some_and(|tag| tag.kind == Kind::Queued);
+    let loan = table.release(tag.release).expect("the send reserved the release slot");
     shared.entries[send.index() as usize].update(send, |held| {
         let held = held.as_mut().expect("a send owns its payload until the send result");
-        let payload = if matches!(held.payload, Payload::SendTo { .. }) {
-            let (result, datagram) = sent_datagram(event.result, held).expect("a datagram send has a message");
-            held.payload = Payload::SentTo(result);
-            Payload::Lease(datagram.contents)
-        } else {
-            // The abandoned rule of a stream still needs the length of the payload. A region of
-            // a send queue that went in part leaves a view of its rest, which the queue sends next.
-            let len = held.payload.sent_len();
-            let rest = match &held.payload {
-                Payload::Lease(lease) if queued => usize::try_from(event.result)
-                    .ok()
-                    .filter(|&sent| sent < len)
-                    .and_then(|sent| lease.view(sent..)),
-                _ => None,
-            };
-            core::mem::replace(&mut held.payload, rest.map_or(Payload::Sent(len), Payload::Lease))
-        };
         shared.entries[loan.index() as usize].update(loan, |slot| {
-            slot.as_mut().expect("the send reserved the release slot").payload = payload;
+            let release = &mut slot.as_mut().expect("the send reserved the release slot").payload;
+            if let Payload::Regions(regions) = &mut held.payload
+                && tag.kind == Kind::Queued
+            {
+                // Keep the two queue arrays in rotation. A failed result with MORE still needs
+                // its backing. A partial result leaves the unsent suffix first in the queue.
+                held.copied = usize::try_from(event.result).unwrap_or_else(|_| regions.total());
+                regions.take_prefix(held.copied, |lease| match release {
+                    Payload::Gather { leases, .. } => leases.push(lease),
+                    _ => *release = Payload::Lease(lease),
+                });
+            } else if matches!(held.payload, Payload::SendTo { .. }) {
+                let (result, datagram) = sent_datagram(event.result, held).expect("a datagram send has a message");
+                held.payload = Payload::SentTo(result);
+                *release = Payload::Lease(datagram.contents);
+            } else {
+                let len = held.payload.sent_len();
+                *release = core::mem::replace(&mut held.payload, Payload::Sent(len));
+            }
         });
     });
     if event.more {
@@ -365,9 +367,8 @@ pub(super) struct Detached {
     suspend: Suspend,
     /// The clock of the drain limit, from the first detached close.
     clock: Option<NativeClock>,
-    /// The streams that wait for their drain limit, in close order, which is the order of their
-    /// limits. `None` is a limit after the last instant of the clock, which never comes. The
-    /// entry of a stream that ended stays until it is first, or until the list is full.
+    /// The sockets that wait for their drain limit, in deadline order. A stream can renew its
+    /// limit. `None` is a limit after the last instant of the clock, which never comes.
     waiting: VecDeque<(Resource, Option<Deadline>)>,
     /// The closes that detached a stream.
     pub(super) drains: u32,
@@ -399,15 +400,22 @@ impl Driver {
     /// drain limit. With no clock or no memory for its entry, reset it now.
     pub(super) fn detach(&mut self, resource: Resource, fd: i32) {
         half_close(fd);
+        self.detached.count();
+        if !self.schedule_drain(resource) {
+            self.reset(resource);
+        }
+    }
+
+    /// A single deadline per socket. Failure applies the limit immediately.
+    pub(super) fn schedule_drain(&mut self, resource: Resource) -> bool {
         let Self {
             detached, resources, ..
         } = self;
-        detached.count();
         if detached.clock.is_none() {
             detached.clock = NativeClock::new(detached.suspend).ok();
         }
         let Some(clock) = detached.clock else {
-            return self.reset(resource);
+            return false;
         };
         // A limit after the last instant of the clock never comes: only budget pressure and
         // teardown reset then.
@@ -415,13 +423,13 @@ impl Driver {
         // A full list first drops the streams that ended, so it has at most one entry for each
         // resource slot.
         if detached.waiting.len() == detached.waiting.capacity() {
-            detached.waiting.retain(|&(waiting, _)| resources.detached(waiting));
+            detached.waiting.retain(|&(waiting, _)| resources.draining(waiting));
         }
-        if detached.waiting.try_reserve(1).is_ok() {
-            detached.waiting.push_back((resource, limit));
-        } else {
-            self.reset(resource);
+        if detached.waiting.try_reserve(1).is_err() {
+            return false;
         }
+        detached.waiting.push_back((resource, limit));
+        true
     }
 
     /// Budget pressure: an admission of this driver lacked `amount` units of its budget. Resets
@@ -430,14 +438,23 @@ impl Driver {
     /// follows gives its payload back.
     pub(crate) fn relieve(&mut self, amount: u64) {
         let mut room = 0_u64;
-        while room < amount
-            && let Some((resource, _)) = self.detached.waiting.pop_front()
-        {
-            if self.resources.detached(resource) {
+        let mut waiting = core::mem::take(&mut self.detached.waiting);
+        waiting.retain(|&(resource, _)| {
+            if room >= amount
+                || self
+                    .resources
+                    .slot(resource)
+                    .is_some_and(|owned| owned.medium == Medium::Udp)
+            {
+                return true;
+            }
+            if self.resources.draining(resource) {
                 room = room.saturating_add(self.pending_bytes(resource));
                 self.reset(resource);
             }
-        }
+            false
+        });
+        self.detached.waiting = waiting;
     }
 
     /// The bytes of the payloads of `resource` that wait for a release notice. It reads each
@@ -473,13 +490,21 @@ impl Driver {
         }
         let now = self.detached.clock?.now();
         while let Some(&(resource, deadline)) = self.detached.waiting.front() {
-            let waits = self.resources.detached(resource);
+            let waits = self.resources.draining(resource);
             // An instant of the clock of the limit always compares.
             if waits && !deadline.is_some_and(|deadline| deadline.is_reached(now).unwrap_or(true)) {
                 return deadline;
             }
             self.detached.waiting.pop_front();
             if !waits {
+                continue;
+            }
+            if self
+                .resources
+                .slot(resource)
+                .is_some_and(|owned| owned.medium == Medium::Udp)
+            {
+                self.end_udp_wait(resource);
                 continue;
             }
             let released = self

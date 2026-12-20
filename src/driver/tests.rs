@@ -2589,8 +2589,9 @@ fn zero_copy_udp_releases_each_lease_at_its_notice_and_close_waits_for_the_last(
         1,
         "the first notice blocked the second submission"
     );
-    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
+    // The kernel posts the send result first. The caller can take its release first.
     let (usage, lease) = drive(&mut driver, other).unwrap();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
     assert_eq!(usage, super::SendUsage::Copied);
     assert!(
         taken(&second).is_empty(),
@@ -2608,7 +2609,7 @@ fn zero_copy_udp_releases_each_lease_at_its_notice_and_close_waits_for_the_last(
     assert!(Pin::new(&mut close).poll(&mut cx).is_pending());
     assert!(taken(&first).is_empty());
     driver.control().unwrap().deliver(id).unwrap();
-    drive(&mut driver, close).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().pending_releases(), 0);
     let (usage, lease) = drive(&mut driver, release).unwrap();
     assert_eq!(usage, super::SendUsage::Copied);
     assert!(taken(&first).is_empty());
@@ -2618,6 +2619,63 @@ fn zero_copy_udp_releases_each_lease_at_its_notice_and_close_waits_for_the_last(
     driver.turn().unwrap();
     driver.teardown().unwrap();
     assert!(taken(&first).is_empty() && taken(&second).is_empty());
+}
+
+/// A UDP close ends at its deadline even when a notice is late. Neither a budget refusal nor
+/// that deadline frees the lease. The notice still returns it once, with no TCP reset.
+#[cfg(linux_kernel)]
+#[test]
+fn a_udp_close_reports_a_late_release_without_reusing_its_buffer() {
+    let config = Config::new()
+        .delivery(Delivery::Controlled)
+        .completions_per_turn(1)
+        .drain_limit(core::time::Duration::from_millis(100), crate::time::Suspend::Pauses);
+    let mut driver = driver(config);
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let log = Log::default();
+    let datagram = Datagram::new(recorded_lease(&log, 0), socket.local_addr());
+    let (send, release) = driver.send_to_zero_copy(&mut socket, datagram).unwrap();
+    let id = send.id();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
+    driver.control().unwrap().hold(id).unwrap();
+    drop(release);
+    let close = driver.close_udp(socket).unwrap();
+    driver.relieve(1);
+    let deadline = driver.turn().unwrap().deadline().expect("the close has its limit");
+    let clock = deadline_clock();
+    while !deadline.is_reached(clock.now()).unwrap() {
+        driver.wait_until(deadline, clock).unwrap();
+    }
+    assert_eq!(drive(&mut driver, close).unwrap().pending_releases(), 1);
+    assert!(taken(&log).is_empty());
+    driver.control().unwrap().deliver(id).unwrap();
+    let report = driver.teardown().unwrap();
+    assert_eq!((report.detached(), report.resets()), (0, 0));
+    assert_eq!(taken(&log), ["released"]);
+}
+
+/// A send that the kernel refuses with ENOBUFS cannot consume extra receive pool slots.
+#[cfg(linux_kernel)]
+#[test]
+fn a_refused_send_leaves_the_provided_ring_at_its_original_depth() {
+    let mut driver = driver(Config::new().delivery(Delivery::Controlled));
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let pool = LocalPool::new(&budget, NonZeroU32::new(512).unwrap(), Layout::new::<[u8; 64]>()).unwrap();
+    driver.provide(pool).unwrap();
+    let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
+    let before = driver.selected.as_ref().unwrap().depth;
+    assert!(before < 512, "the ring needs room to grow");
+    let send = driver.send(&mut stream, Lease::from(b"data".to_vec())).unwrap();
+    driver
+        .control()
+        .unwrap()
+        .fail(send.id(), &io::Error::from_raw_os_error(super::tcp::ENOBUFS))
+        .unwrap();
+    assert_eq!(
+        drive(&mut driver, send).unwrap().0.unwrap_err().raw_os_error(),
+        Some(super::tcp::ENOBUFS)
+    );
+    assert_eq!(driver.selected.as_ref().unwrap().depth, before);
 }
 
 /// A send that waits for a dropped send has no kernel request. Its cancel gives the buffer back
@@ -2935,6 +2993,64 @@ fn zero_copy_stream_keeps_a_registered_view_until_its_own_notice() {
     drop(pool);
     assert_eq!(budget.available(), budget.bound());
     driver.teardown().unwrap();
+}
+
+/// A reset cannot retire registered pages. Each late notice returns just its own slot, even
+/// when the second notice comes first and both release futures have dropped.
+#[cfg(linux_kernel)]
+#[test]
+fn a_reset_keeps_each_registered_slot_until_its_own_late_notice() {
+    let config = Config::new()
+        .files(Files::Registered)
+        .delivery(Delivery::Controlled)
+        .completions_per_turn(1)
+        .drain_limit(core::time::Duration::ZERO, crate::time::Suspend::Pauses);
+    let mut driver = driver(config);
+    let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let pages = super::FilePool::new(
+        &budget,
+        NonZeroU32::new(2).unwrap(),
+        Layout::from_size_align(4096, 4096).unwrap(),
+    )
+    .unwrap();
+    let mut pool = driver.register_file_pool(pages).unwrap();
+    let [(first, _), (second, address)] = [1, 2].map(|marker| {
+        let mut page = WriteLoan::new(pool.acquire().unwrap());
+        let address = page.as_mut_ptr();
+        page.fill_from(&[marker; 4096]);
+        let (send, release) = driver
+            .send_zero_copy(&mut stream, Lease::from(page.into_inner()))
+            .unwrap();
+        let id = send.id();
+        drop(release);
+        assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 4096);
+        driver.control().unwrap().hold(id).unwrap();
+        (id, address)
+    });
+    let close = driver.close(stream).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().pending_releases(), 2);
+    driver.turn().unwrap();
+    assert_eq!(driver.detached.resets, 1);
+    assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
+    driver.control().unwrap().deliver(second).unwrap();
+    turn_until(&mut driver, "the second registered page", |driver| {
+        !driver.table.awaits_notice(second.op)
+    });
+    let returned = pool.acquire().unwrap();
+    assert_eq!(returned.as_ptr(), address.cast_const());
+    assert_eq!(
+        driver.unregister_file_pool().unwrap_err().kind(),
+        ErrorKind::ResourceBusy
+    );
+    assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
+    driver.control().unwrap().deliver(first).unwrap();
+    turn_until(&mut driver, "the first registered page", |driver| {
+        !driver.table.awaits_notice(first.op)
+    });
+    drop((returned, pool));
+    driver.teardown().unwrap();
+    assert_eq!(budget.available(), budget.bound());
 }
 
 /// A stream to `address` of this host and its peer on one driver. The stream asks for a send
@@ -3313,6 +3429,61 @@ fn the_send_queue_sends_a_large_region_with_a_zero_copy_send_and_drops_it_at_its
     drive(&mut driver, close).unwrap();
     let teardown = driver.teardown().unwrap();
     assert_eq!((teardown.detached(), teardown.resets()), (0, 0));
+}
+
+/// Sixteen small regions reach the threshold together. A send holds each lease until the
+/// notice unless its charge was refused. Both paths must deliver the same bytes in order.
+#[cfg(linux_kernel)]
+#[test]
+fn a_gathered_send_keeps_each_lease_until_release_and_copies_on_budget_refusal() {
+    const FILL: usize = 1;
+    const GATHER: usize = 65536;
+    for room in [true, false] {
+        // The first byte waits for its result as the other regions enter the queue. The
+        // gathered send and its notice then end on separate turns, even on a fast peer.
+        let mut driver = driver(
+            Config::new()
+                .delivery(Delivery::Controlled)
+                .completions_per_turn(1)
+                .zero_copy_bytes_min(NonZeroUsize::new(GATHER)),
+        );
+        let (mut stream, mut peer) = stream_to_a_receiver(&mut driver, host(), None);
+        let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+        let limits = SendLimits {
+            regions: NonZeroU16::new(17).unwrap(),
+            bytes: NonZeroUsize::new(FILL + GATHER).unwrap(),
+        };
+        driver.set_send_limits(&mut stream, limits, &budget).unwrap();
+        let _full = (!room).then(|| budget.reserve(budget.available()).unwrap());
+        let before = budget.available();
+        driver.admit(&mut stream, Lease::from(numbered(0, FILL))).unwrap();
+        let log = Log::default();
+        for offset in (FILL..FILL + GATHER).step_by(4096) {
+            driver.admit(&mut stream, recorded_lease(&log, offset)).unwrap();
+        }
+        turn_until(&mut driver, "the gathered send result", |driver| {
+            let progress = driver.accepted(&stream).unwrap();
+            assert!(progress.error.is_none(), "{progress:?}");
+            progress.bytes == (FILL + GATHER) as u64
+        });
+        assert_eq!(taken(&log).len(), if room { 0 } else { 16 });
+        assert_eq!(budget.available() < before, room);
+        assert_eq!(driver.table.has_releases(), room);
+        let mut received = Vec::new();
+        while received.len() < FILL + GATHER {
+            let read = driver
+                .recv(&mut peer, Backing::from(Vec::with_capacity(GATHER)))
+                .unwrap();
+            let (count, bytes) = drive(&mut driver, read).unwrap();
+            assert!(count.unwrap() > 0);
+            received.extend_from_slice(bytes.bytes());
+        }
+        assert!(received == numbered(0, FILL + GATHER));
+        turn_until(&mut driver, "the last release", |driver| !driver.table.has_releases());
+        assert_eq!(taken(&log).len(), if room { 16 } else { 0 });
+        assert_eq!(budget.available(), before);
+        assert_eq!(driver.teardown().unwrap().resets(), 0);
+    }
 }
 
 /// A large region that the buffers of both sockets do not hold goes in several zero-copy sends:

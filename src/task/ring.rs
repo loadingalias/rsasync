@@ -502,7 +502,7 @@ impl Local {
 
     /// Budget pressure at an admission of the driver of this owner (`Driver::relieve`). A driver
     /// that did not start has no detached stream, and a call in a use of the driver resets none.
-    #[cfg(all(feature = "local", linux_kernel))]
+    #[cfg(all(movable_io, linux_kernel))]
     pub(super) fn relieve(&self, amount: u64) {
         let Ok(mut slot) = self.driver.try_borrow_mut() else {
             return;

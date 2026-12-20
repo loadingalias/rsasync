@@ -860,6 +860,8 @@ impl Driver {
 
     /// Closes `socket`, as [`Driver::close`] closes a stream: it cancels each operation, waits
     /// until each one ends, and releases the datagrams that no receive took.
+    /// On Linux, close waits up to one drain limit for zero-copy notices. Check
+    /// `Closed::pending_releases` and keep driving until the kernel releases each buffer.
     ///
     /// # Errors
     ///
