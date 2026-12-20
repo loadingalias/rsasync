@@ -68,10 +68,12 @@ pub enum Feature {
     /// deadline, also after a suspend for a clock that advances in it. With none, the wait counts
     /// the time that is left on `CLOCK_MONOTONIC`, which pauses in a suspend.
     AbsoluteTimer,
+    /// Both zero-copy send opcodes and a notification that reports kernel copies.
+    ZeroCopySend,
 }
 
 /// Each feature, in the order of the bits of [`Features`].
-const ALL: [Feature; 10] = [
+const ALL: [Feature; 11] = [
     Feature::ChildWait,
     Feature::Truncate,
     Feature::Bundles,
@@ -82,6 +84,7 @@ const ALL: [Feature; 10] = [
     Feature::ZeroCopyReceive,
     Feature::PipeNowait,
     Feature::AbsoluteTimer,
+    Feature::ZeroCopySend,
 ];
 
 impl Feature {
@@ -149,6 +152,7 @@ impl Features {
             probed.zero_copy_receive,
             probed.pipe_nowait,
             probed.absolute_timer,
+            probed.zero_copy_send,
         ];
         ALL.into_iter()
             .zip(found)

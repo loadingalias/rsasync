@@ -122,6 +122,8 @@ pub(crate) struct Features {
     pub(crate) ringless_messages: bool,
     /// `IORING_OP_RECV_ZC`: zero-copy receive (Linux 6.15).
     pub(crate) zero_copy_receive: bool,
+    /// Both send opcodes and the flag that asks for a copy report.
+    pub(crate) zero_copy_send: bool,
     /// A pipe that ends a read at once with no data (`FMODE_NOWAIT`), so the ring waits on a pipe
     /// with a poll of its own, and no kernel worker thread reads it.
     pub(crate) pipe_nowait: bool,
@@ -387,6 +389,16 @@ impl Sqe {
             len,
             rw_flags: sys::MSG_NOSIGNAL,
             ..Self::default()
+        }
+    }
+
+    /// Ask for the copy report on the release notice.
+    #[cfg(linux_kernel)]
+    pub(crate) fn send_zc(fd: RawFd, buffer: *const u8, len: u32) -> Self {
+        Self {
+            opcode: sys::IORING_OP_SEND_ZC,
+            ioprio: sys::IORING_SEND_ZC_REPORT_USAGE,
+            ..Self::send(fd, buffer, len)
         }
     }
 
@@ -1038,7 +1050,7 @@ impl Ring {
     /// Probes each later feature. Call it once, on a new ring with no entry, completion, or buffer
     /// group: a probe registers a buffer group and posts a completion, and it removes both before
     /// it returns.
-    pub(crate) fn probe(&mut self) -> io::Result<Features> {
+    pub(crate) fn probe(&mut self, wake: &std::fs::File) -> io::Result<Features> {
         let opcodes = self.opcodes()?;
         Ok(Features {
             child_wait: opcodes.supports(sys::IORING_OP_WAITID),
@@ -1049,9 +1061,35 @@ impl Ring {
             incremental_buffer_rings: self.probe_incremental_buffer_ring(),
             ringless_messages: self.probe_ringless_message()?,
             zero_copy_receive: opcodes.supports(sys::IORING_OP_RECV_ZC),
+            zero_copy_send: opcodes.supports(sys::IORING_OP_SEND_ZC)
+                && opcodes.supports(sys::IORING_OP_SENDMSG_ZC)
+                && self.probe_send_zc(wake)?,
             pipe_nowait: probe_pipe_nowait(),
             absolute_timer: self.register_clock(crate::time::Suspend::Pauses),
         })
+    }
+
+    /// Linux 6.1 lists both opcodes but refuses REPORT_USAGE before it arms a notice.
+    /// With the flag, a send on the wake descriptor fails after preparation.
+    #[expect(
+        unsafe_code,
+        reason = "the empty send names no memory and the wake descriptor stays open"
+    )]
+    fn probe_send_zc(&mut self, wake: &std::fs::File) -> io::Result<bool> {
+        const ENOTSOCK: i32 = 88;
+        let entry = Sqe::send_zc(wake.as_raw_fd(), ptr::null(), 0);
+        // SAFETY: the ring is empty and this send has no payload.
+        unsafe { self.push(&entry) }.map_err(|_| io::ErrorKind::WouldBlock)?;
+        self.submit_all(1)?;
+        let result = self.completions().next().ok_or(io::ErrorKind::UnexpectedEof)?;
+        if !result.event().more {
+            return Ok(false);
+        }
+        if !self.ready() {
+            self.submit_all(1)?;
+        }
+        let notice = self.completions().next().ok_or(io::ErrorKind::UnexpectedEof)?;
+        Ok(result.res == -ENOTSOCK && notice.copied().is_some())
     }
 
     /// A non-socket reaches ENOTSOCK only after the kernel accepts both flags.
@@ -1197,6 +1235,13 @@ impl Cqe {
     /// (`IORING_CQE_F_BUFFER`).
     pub(crate) fn buffer(&self) -> Option<u16> {
         (self.flags & sys::IORING_CQE_F_BUFFER != 0).then_some((self.flags >> sys::IORING_CQE_BUFFER_SHIFT) as u16)
+    }
+
+    /// A notification uses the sign bit as a copy flag. A send result uses it for errors.
+    #[cfg(linux_kernel)]
+    pub(crate) fn copied(&self) -> Option<bool> {
+        (self.flags & sys::IORING_CQE_F_NOTIF != 0)
+            .then_some(self.res.cast_unsigned() & sys::IORING_NOTIF_USAGE_ZC_COPIED != 0)
     }
 
     /// The completion in the terms of the operation table.

@@ -93,11 +93,48 @@ fn the_probe_reads_the_opcode_table_and_leaves_the_ring_empty() {
     assert!(opcodes.supports(sys::IORING_OP_MSG_RING));
     assert!(!opcodes.supports(u8::MAX));
 
-    let features = ring.probe().unwrap();
+    let wake = std::fs::File::open("/dev/null").unwrap();
+    let features = ring.probe(&wake).unwrap();
     std::println!("{features:?}");
-    assert_eq!(ring.probe().unwrap(), features);
+    assert_eq!(ring.probe(&wake).unwrap(), features);
     ring.submit(0).unwrap();
     assert_eq!(ring.completions().count(), 0);
+}
+
+/// An opcode probe alone accepts Linux 6.1, which refuses the flag for copy reports.
+#[test]
+#[expect(unsafe_code, reason = "the sender and the static bytes outlive both completions")]
+fn zero_copy_send_requires_a_copy_report_on_the_release_notice() {
+    use std::net::UdpSocket;
+    use std::os::fd::AsRawFd as _;
+
+    use crate::driver::{Backend, Config, Driver, Error, Feature};
+
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.connect(rx.local_addr().unwrap()).unwrap();
+    let mut ring = ring();
+    let entry = Sqe::send_zc(tx.as_raw_fd(), b"test".as_ptr(), 4);
+    // SAFETY: the kernel can read the static bytes until release. Both sockets stay open.
+    unsafe { ring.push(&entry) }.unwrap();
+    ring.submit_all(1).unwrap();
+    let result = ring.completions().next().unwrap();
+    let feature = Feature::ZeroCopySend;
+    let required = Driver::new(Config::new().backend(Backend::IoUring).require(feature));
+    if result.res == -EINVAL {
+        assert!(!result.event().more);
+        assert_matches!(required, Err(Error::Unsupported(missing)) if missing.contains(feature));
+        return;
+    }
+    assert_eq!(result.res, 4);
+    assert!(result.event().more);
+    assert!(required.unwrap().report().probed().contains(feature));
+    let mut bytes = [0; 5];
+    assert_eq!(rx.recv(&mut bytes).unwrap(), 4);
+    assert_eq!(&bytes[..4], b"test");
+    ring.submit_all(1).unwrap();
+    let notice = ring.completions().next().unwrap();
+    assert_eq!(notice.copied(), Some(true), "loopback copied the datagram");
 }
 
 /// A failure that is not a refusal stays a failure, so that it does not select epoll: the kernel

@@ -34,12 +34,18 @@ println!("{report:#?}");
 | Applied | `helper_threads()` | The threads that the driver starts: 0. A call on `Route::BlockingService` runs on a thread of your service |
 | Applied | `rearms_wake()` | Whether the driver registers its wake descriptor again in each turn that takes a wake. It does so on a kernel whose registered event descriptor signals deferred work one time, such as Ubuntu 26.04 `7.0.0-1016-aws`. It also does so when a deferred signal came late during the probe of the kernel. A driver registers its wake descriptor only at its first use (`AsFd`), so this gives `false` before that use. It always gives `false` for a driver whose caller waits only in `Driver::wait` or `Driver::wait_until`, such as the driver of a runtime worker |
 
-The features are `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bundles` (6.10), `Bind` and `Listen`
+The kernel features include `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bundles` (6.10), `Bind` and `Listen`
 (6.11), `IncrementalBufferRings` and `AbsoluteTimer` (6.12), `RinglessMessages` (6.13), and
 `ZeroCopyReceive` (6.15). With `AbsoluteTimer`, a timed wait ends at its deadline on the clock of
 the deadline (see [Wait until a deadline](driver-only.md#wait-until-a-deadline)).
 `PipeNowait` is no operation of the ring: a read of an empty pipe with `RWF_NOWAIT` ends with
 `EAGAIN`, so the ring waits on a pipe with a poll of its own. Linux 6.1 refuses the flag.
+
+Check `report.probed().contains(Feature::ZeroCopySend)` for both io_uring send opcodes and the kernel copy report.
+The driver checks the flag on a descriptor that cannot send data. It consumes the failure and any promised notification.
+[Linux 6.1](https://github.com/torvalds/linux/blob/v6.1/io_uring/net.c#L882-L884) lists both opcodes but rejects the flag.
+Use `Config::require(Feature::ZeroCopySend)` to refuse startup without this support.
+The probe leaves send defaults unchanged. It cannot tell whether a particular socket or device will copy a payload.
 
 ## Routes
 
@@ -131,7 +137,7 @@ Report {
 That run came before the calls `PunchHole` and `SyncFile`, which this revision also lists. Each one
 takes `Route::Ring` on io_uring, as the calls that they came from do.
 
-On Ubuntu 26.04, `7.0.0-1016-aws`, the probes find each feature:
+On Ubuntu 26.04, `7.0.0-1016-aws`, the earlier probes found these features.
 
 ```text
 probed: {ChildWait, Truncate, Bundles, Bind, Listen, IncrementalBufferRings, RinglessMessages, ZeroCopyReceive}

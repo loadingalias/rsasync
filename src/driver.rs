@@ -2370,7 +2370,7 @@ impl Driver {
         let (mut queue, probed) = match ring {
             Some(mut ring) => {
                 // The probe needs a new ring, with no entry, completion, or buffer group.
-                let probed = Features::probed(ring.probe().map_err(Error::System)?);
+                let probed = Features::probed(ring.probe(&wake).map_err(Error::System)?);
                 // A strict requirement refuses before the driver exists.
                 let missing = config.required.without(probed);
                 if !missing.is_empty() {

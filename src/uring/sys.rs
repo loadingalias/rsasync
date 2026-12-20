@@ -127,6 +127,10 @@ pub(crate) const IORING_OP_SHUTDOWN: u8 = 34;
 pub(crate) const IORING_OP_SEND: u8 = 26;
 pub(crate) const IORING_OP_RECV: u8 = 27;
 pub(crate) const IORING_OP_MSG_RING: u8 = 40;
+#[cfg(linux_kernel)]
+pub(super) const IORING_OP_SEND_ZC: u8 = 47;
+#[cfg(linux_kernel)]
+pub(super) const IORING_OP_SENDMSG_ZC: u8 = 48;
 /// Linux 6.7.
 pub(super) const IORING_OP_WAITID: u8 = 50;
 /// Linux 6.9.
@@ -166,6 +170,12 @@ pub(crate) const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
 pub(crate) const IORING_CQE_F_BUFFER: u32 = 1 << 0;
 pub(crate) const IORING_CQE_BUFFER_SHIFT: u32 = 16;
 pub(super) const IORING_CQE_F_MORE: u32 = 1 << 1;
+#[cfg(linux_kernel)]
+pub(super) const IORING_CQE_F_NOTIF: u32 = 1 << 3;
+#[cfg(linux_kernel)]
+pub(super) const IORING_SEND_ZC_REPORT_USAGE: u16 = 1 << 3;
+#[cfg(linux_kernel)]
+pub(super) const IORING_NOTIF_USAGE_ZC_COPIED: u32 = 1 << 31;
 
 /// `POLLIN` (`include/uapi/asm-generic/poll.h`): the descriptor is readable.
 pub(super) const POLLIN: u32 = 0x1;
