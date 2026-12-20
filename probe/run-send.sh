@@ -18,6 +18,12 @@
 # window of 5 s after 1 s of warm-up, and prints one JSON line: the record of the sender, the
 # bytes that the sink counted for a stream, and the packets that the device of the sender sent.
 # Before the trials, a preflight runs each setting one time for 1 s. Its lines are no evidence.
+# A gathered setting sends some regions of 4,096 bytes in one kernel send, as a send queue does.
+#
+# The copy flag of a TCP release proves no copy, because the kernel links notifications. So a
+# proof runs each zero-copy TCP setting one time for 1 s with a kernel probe at `skb_copy_ubufs`,
+# the one function that copies the pages of a zero-copy send. A send to the loopback address of
+# the sender is its positive control: the receive path of the loopback device forces that copy.
 set -euo pipefail
 
 target="${PROBE_TARGET:-aws-pair-arm64}"
@@ -26,10 +32,13 @@ cpu=2
 trials=12
 warmup=1
 window=5
-tcp_bytes="${PROBE_TCP_BYTES:-4096 8192 16384 32768 65536}"
-udp_bytes="${PROBE_UDP_BYTES:-1200 4096 8192}"
+tcp_bytes="${PROBE_TCP_BYTES-4096 8192 16384 24576 32768 65536}"
+# The regions of 4,096 bytes of one kernel send.
+gather="${PROBE_GATHER-4 8 16}"
+proof_bytes="${PROBE_PROOF_BYTES-4096 8192 16384 24576 32768 65536}"
+udp_bytes="${PROBE_UDP_BYTES-1200 4096 8192}"
 # One send of 51 segments of 1,200 bytes.
-gso_bytes="${PROBE_GSO_BYTES:-61200}"
+gso_bytes="${PROBE_GSO_BYTES-61200}"
 orders=("copy plain registered" "registered plain copy" "plain registered copy" "copy registered plain" "registered copy plain" "plain copy registered")
 
 hosts="$(~/dev-machines/dev-machine nodes rsasync "$target" --live | sed -n 's/^[0-9][0-9]*=//p')"
@@ -55,25 +64,30 @@ address="$(on "$sink" "ip -4 -o addr show scope global | awk '!/tailscale/ { spl
 device="$(on "$sender" "ip -4 -o route get $address | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p'")"
 mtu="$(on "$sender" "cat /sys/class/net/$device/mtu")"
 echo "sink address: $address, sender device: $device, mtu: $mtu, memlock KiB: $(on "$sender" 'ulimit -l')"
+echo "offloads: $(on "$sender" "ethtool -k $device | grep -E '^(scatter-gather|tx-checksumming|tcp-segmentation-offload|generic-segmentation-offload):' | tr -s ' \n' ' '")"
 [ "$(on "$sender" nproc)" -gt "$cpu" ] || { echo "the sender has no CPU $cpu" >&2; exit 1; }
 
 echo "== build"
 for host in "$sender" "$sink"; do on "$host" 'cd ~/rsasync && cargo build --quiet --release --locked -p probe'; done
-on "$sink" "setsid nohup ~/rsasync/target/release/probe sink --port $port > ~/sink.log 2>&1 < /dev/null & sleep 1; pgrep -x probe > /dev/null"
+for host in "$sink" "$sender"; do
+    # The sink of the sender takes only the positive control of the proof.
+    on "$host" "setsid nohup ~/rsasync/target/release/probe sink --port $port > ~/sink.log 2>&1 < /dev/null & sleep 1; pgrep -x probe > /dev/null"
+done
 shaped() { on "$sender" "ethtool -S $device 2>/dev/null | grep -E 'allowance_exceeded' | tr -s ' \n' ' '"; }
 echo "== shaping before: $(shaped)"
 
 counters() { on "$sender" "cd /sys/class/net/$device/statistics && cat tx_packets tx_errors tx_dropped | tr '\n' ' '"; }
 
 # Runs one send of `$1` (protocol) in mode `$2` with `$3` bytes and segments of `$4` bytes, as
-# position `$6` of trial `$5`, and prints its line.
+# position `$6` of trial `$5`, with `$7` regions in each kernel send, and prints its line.
 measure() {
-    local protocol="$1" mode="$2" bytes="$3" segment="$4" trial="$5" position="$6"
+    local protocol="$1" mode="$2" bytes="$3" segment="$4" trial="$5" position="$6" regions="$7"
     local lines before after record received=0
     lines="$(on "$sink" 'wc -l < ~/sink.log')"
     read -r -a before <<<"$(counters)"
     record="$(on "$sender" "taskset -c $cpu ~/rsasync/target/release/probe send --target $address:$port \
-        --protocol $protocol --mode $mode --bytes $bytes --segment $segment --warmup $warmup --window $window")"
+        --protocol $protocol --mode $mode --bytes $bytes --segment $segment --regions $regions \
+        --warmup $warmup --window $window")"
     read -r -a after <<<"$(counters)"
     if [ "$protocol" = tcp ]; then
         # The sink prints the count of a connection at its end.
@@ -84,17 +98,17 @@ measure() {
 \"tx_errors\":$((after[1] - before[1])),\"tx_dropped\":$((after[2] - before[2])),\"record\":$record}"
 }
 
-# Runs the trials of one setting: `$1` (protocol), `$2` bytes, segments of `$3` bytes, and the
-# modes `$4` that it compares with the copy send.
+# Runs the trials of one setting: `$1` (protocol), `$2` bytes, segments of `$3` bytes, the modes
+# `$4` that it compares with the copy send, and `$5` regions in each kernel send (1 with no `$5`).
 setting() {
-    local protocol="$1" bytes="$2" segment="$3" modes="$4" trial order position mode
-    echo "== setting $protocol $bytes $segment"
+    local protocol="$1" bytes="$2" segment="$3" modes="$4" regions="${5:-1}" trial order position mode
+    echo "== setting $protocol $bytes $segment $regions"
     for trial in $(seq 0 $((trials - 1))); do
         order="${orders[$((trial % 6))]}"
         position=0
         for mode in $order; do
             case " copy $modes " in *" $mode "*) ;; *) continue ;; esac
-            measure "$protocol" "$mode" "$bytes" "$segment" "$trial" "$position"
+            measure "$protocol" "$mode" "$bytes" "$segment" "$trial" "$position" "$regions"
             position=$((position + 1))
         done
     done
@@ -102,8 +116,10 @@ setting() {
 
 # Runs each setting.
 campaign() {
-    local bytes
+    local bytes regions
     for bytes in $tcp_bytes; do setting tcp "$bytes" 0 "plain registered"; done
+    # The message form of a gathered send takes no registered buffer.
+    for regions in $gather; do setting tcp 4096 0 "plain" "$regions"; done
     for bytes in $udp_bytes; do
         # A datagram above the MTU goes in fragments, which this comparison does not cover.
         if [ "$((bytes + 28))" -gt "$mtu" ]; then echo "== skipped udp $bytes: above the MTU"; continue; fi
@@ -125,8 +141,30 @@ before="$(refused)"
 [ "$(refused)" -gt "$before" ] ||
     { echo "no datagram reached UDP port $port of node 2: check the security group" >&2; exit 1; }
 
+# Runs one zero-copy TCP send to `$1` in mode `$2` with `$3` bytes and `$4` regions for 1 s, with
+# the probe, and prints its line with the calls of `skb_copy_ubufs`.
+trace=/sys/kernel/tracing
+proof() {
+    local record copies
+    on "$sender" "echo 'p:zc skb_copy_ubufs' | sudo tee -a $trace/kprobe_events > /dev/null && echo 1 | sudo tee $trace/events/kprobes/zc/enable > /dev/null"
+    record="$(on "$sender" "taskset -c $cpu ~/rsasync/target/release/probe send --target $1 --protocol tcp \
+        --mode $2 --bytes $3 --segment 0 --regions $4 --warmup 0 --window 1")"
+    copies="$(on "$sender" "sudo awk '\$1 == \"zc\" { print \$2 }' $trace/kprobe_profile")"
+    on "$sender" "echo 0 | sudo tee $trace/events/kprobes/zc/enable > /dev/null && echo '-:zc' | sudo tee -a $trace/kprobe_events > /dev/null"
+    [ -n "$copies" ] || { echo "the probe at skb_copy_ubufs gave no count" >&2; exit 1; }
+    echo "proof {\"target\":\"$1\",\"copies\":$copies,\"record\":$record}"
+}
+echo "== proof"
+positive="$(proof "127.0.0.1:$port" plain 65536 1)"
+echo "$positive"
+case "$positive" in *'"copies":0,'*) echo "the positive control of the proof counted no copy" >&2; exit 1 ;; esac
+for bytes in $proof_bytes; do
+    for mode in plain registered; do proof "$address:$port" "$mode" "$bytes" 1; done
+done
+for regions in $gather; do proof "$address:$port" plain 4096 "$regions"; done
+
 campaign
 
 echo "== shaping after: $(shaped)"
 # The pattern of `pkill -f` also matches the shell of this call, and ends it.
-on "$sink" "pkill -x probe || true"
+for host in "$sink" "$sender"; do on "$host" "pkill -x probe || true"; done

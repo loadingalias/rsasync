@@ -5,6 +5,9 @@
 //!
 //! The sender keeps a fixed set of pages. A page goes again only after each release of its earlier
 //! sends, so the pending releases bound the sends in flight, as a pool does for an application.
+//!
+//! With `--regions`, one kernel send gathers that many regions of the payload size from one page,
+//! as a send queue gathers the regions that wait.
 
 use core::net::{Ipv4Addr, SocketAddr};
 use core::time::Duration;
@@ -51,6 +54,8 @@ struct Plan {
     stream: bool,
     mode: Mode,
     bytes: usize,
+    /// The regions of one kernel send on a stream.
+    regions: usize,
     segment: Option<u16>,
     warmup: Duration,
     window: Duration,
@@ -76,11 +81,21 @@ impl Plan {
             return Err(format!("--bytes is from 1 to {PAGE}").into());
         }
         let segment = value::<u16>(arguments, "segment").ok().filter(|&segment| segment > 0);
+        let regions = value::<usize>(arguments, "regions").unwrap_or(1);
+        if regions == 0 || bytes.saturating_mul(regions) > PAGE {
+            return Err(format!("--regions times --bytes is from 1 to {PAGE}").into());
+        }
+        // The message form of a zero-copy send takes no registered buffer.
+        let gathers = stream && cfg!(target_os = "linux") && mode.name() != "registered";
+        if regions > 1 && !gathers {
+            return Err("use --regions with --protocol tcp and --mode copy or plain, on Linux".into());
+        }
         Ok(Self {
             target: value(arguments, "target")?,
             stream,
             mode,
             bytes,
+            regions,
             segment,
             warmup: Duration::from_secs(value(arguments, "warmup")?),
             window: Duration::from_secs(value(arguments, "window")?),
@@ -289,6 +304,88 @@ async fn stream(plan: &Plan, pages: &[Lease], meter: &mut Meter) -> Result<()> {
     Ok(())
 }
 
+/// Sends payloads of `plan.regions` regions on a stream until the end of the window, each payload
+/// in one kernel send. A send that goes in part sends its rest next.
+#[cfg(target_os = "linux")]
+async fn gathered(plan: &Plan, pages: &[Lease], meter: &mut Meter) -> Result<()> {
+    use std::collections::VecDeque;
+
+    use rsasync::driver::{Regions, Release, SendUsage};
+
+    /// Takes the oldest release, in send order, and keeps its regions for the next send.
+    async fn settle(
+        pending: &mut VecDeque<(usize, Release<Regions>)>,
+        held: &mut [u32],
+        spare: &mut Vec<Regions>,
+        record: &mut Record,
+    ) -> Result<()> {
+        let (index, release) = pending
+            .pop_front()
+            .ok_or("a page waits for a release that no send owes")?;
+        let (usage, mut regions) = release.await?;
+        match usage {
+            SendUsage::ZeroCopy => {}
+            SendUsage::Copied => record.copied = record.copied.saturating_add(1),
+            SendUsage::NoNotice => record.unreported = record.unreported.saturating_add(1),
+        }
+        if let Some(held) = held.get_mut(index) {
+            *held = held.saturating_sub(1);
+        }
+        regions.clear();
+        spare.push(regions);
+        Ok(())
+    }
+
+    let total = plan.bytes.saturating_mul(plan.regions);
+    let mut stream = TcpStream::connect(plan.target, TcpOptions::default())?.await??;
+    let mut held = vec![0_u32; pages.len()];
+    let mut pending = VecDeque::with_capacity(PAGES);
+    let mut spare: Vec<Regions> = Vec::new();
+    'run: for index in (0..pages.len()).cycle() {
+        while held.get(index).is_some_and(|&held| held > 0) {
+            settle(&mut pending, &mut held, &mut spare, &mut meter.record).await?;
+        }
+        let page = pages.get(index).ok_or("no page")?;
+        let mut at = 0;
+        while at < total {
+            // The regions of the payload from its byte `at`.
+            let mut regions = spare.pop().unwrap_or_else(|| Regions::with_capacity(plan.regions));
+            for start in (0..total).step_by(plan.bytes) {
+                let end = start.saturating_add(plan.bytes);
+                if end > at {
+                    regions.push(page.view(start.max(at)..end).ok_or("the payload exceeds the page")?);
+                }
+            }
+            let sent = if plan.mode == Mode::Copy {
+                let (sent, mut regions) = stream.send_vectored(regions)?.await?;
+                regions.clear();
+                spare.push(regions);
+                sent?
+            } else {
+                let (sent, release) = stream.send_vectored_zero_copy(regions)?;
+                if let Some(held) = held.get_mut(index) {
+                    *held = held.saturating_add(1);
+                }
+                pending.push_back((index, release));
+                sent.await??
+            };
+            if sent == 0 {
+                return Err("the stream took no byte".into());
+            }
+            at = at.saturating_add(sent);
+        }
+        if meter.count(total) {
+            break 'run;
+        }
+    }
+    while !pending.is_empty() {
+        settle(&mut pending, &mut held, &mut spare, &mut meter.record).await?;
+    }
+    stream.shutdown_write()?.await??;
+    stream.close()?.await?;
+    Ok(())
+}
+
 /// Sends datagrams until the end of the window: one for each payload, or its segments.
 async fn datagrams(plan: &Plan, pages: &[Lease], meter: &mut Meter) -> Result<()> {
     let local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
@@ -344,7 +441,14 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         let pages: Vec<Lease> = (0..PAGES).map(|_| Lease::from(vec![0x5a; PAGE])).collect();
         let mut meter = Meter::new(&plan).ok_or("the warm-up is too long")?;
-        if plan.stream {
+        #[cfg(target_os = "linux")]
+        let gathers = plan.regions > 1;
+        #[cfg(not(target_os = "linux"))]
+        let gathers = false;
+        if gathers {
+            #[cfg(target_os = "linux")]
+            gathered(&plan, &pages, &mut meter).await?;
+        } else if plan.stream {
             stream(&plan, &pages, &mut meter).await?;
         } else {
             datagrams(&plan, &pages, &mut meter).await?;
@@ -357,11 +461,12 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
         Ok::<_, Box<dyn core::error::Error>>((plan, meter.record))
     })??;
     println!(
-        "{{\"protocol\":\"{}\",\"mode\":\"{}\",\"bytes\":{},\"segment\":{},\"sends\":{},\"sent\":{},\"total\":{},\
+        "{{\"protocol\":\"{}\",\"mode\":\"{}\",\"bytes\":{},\"regions\":{},\"segment\":{},\"sends\":{},\"sent\":{},\"total\":{},\
          \"elapsed_ns\":{},\"busy_ticks\":{},\"all_ticks\":{},\"copied\":{},\"unreported\":{}}}",
         if plan.stream { "tcp" } else { "udp" },
         plan.mode.name(),
         plan.bytes,
+        plan.regions,
         plan.segment.unwrap_or(0),
         record.sends,
         record.sent,

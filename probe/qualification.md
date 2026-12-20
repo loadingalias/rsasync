@@ -593,7 +593,7 @@ python3 -I probe/send.py send.jsonl
 ```
 
 1. Compare a copy send with a zero-copy send from ordinary pages (`plain`) and from the registered pool (`registered`).
-   Use TCP payloads of 4,096, 8,192, 16,384, 32,768 and 65,536 bytes, and UDP datagrams of 1,200, 4,096 and 8,192 bytes.
+   Use TCP payloads of 4,096, 8,192, 16,384, 24,576, 32,768 and 65,536 bytes, and UDP datagrams of 1,200, 4,096 and 8,192 bytes.
    Use one segmented UDP send of 61,200 bytes in segments of 1,200 bytes. It has the `plain` mode only.
 2. Use 12 trials for each setting. Run each mode one time in each trial, in each of the six orders two times.
    Use 1 s of warm-up and a window of 5 s. Divide the busy time of all sender CPUs by the bytes of the window.
@@ -603,6 +603,11 @@ python3 -I probe/send.py send.jsonl
    The default threshold is the smallest measured size from which each larger measured size is a win.
 5. The runner first runs each setting one time for 1 s. A closed port or a mode that fails stops it before the first trial.
    The `preflight` lines are no evidence.
+6. The copy flag of a TCP release proves no copy, because the kernel links notifications. The runner counts the calls of
+   `skb_copy_ubufs` with a kernel probe in one run of 1 s of each zero-copy TCP setting. Those `proof` lines decide the
+   verdict `copied` for TCP. One send to the loopback address is the positive control, and it must count calls.
+7. A gathered setting (`--regions`) sends 4, 8 or 16 regions of 4,096 bytes in one kernel send, as a send queue does.
+   Use `PROBE_TARGET=aws-pair-x64` for the x64 pair. An empty `PROBE_TCP_BYTES`, `PROBE_UDP_BYTES`, `PROBE_GSO_BYTES` or `PROBE_GATHER` omits those settings.
 
 Check the report with twelve synthetic trials before a campaign. `probe sink` and `probe send --mode copy` also run on macOS.
 
