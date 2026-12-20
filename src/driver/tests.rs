@@ -2731,7 +2731,7 @@ fn zero_copy_udp_keeps_a_registered_view_until_its_own_notice() {
 /// The second send of a stream starts after the first send result, before the first notice. A
 /// failed result with MORE keeps its lease until its notice. Each release gives the lease of its
 /// own send. The peer reads the numbered bytes in order. A stream with a pending notice keeps its
-/// slot: the release of the stream refuses, and the close waits.
+/// slot: the release of the stream refuses, and the close returns while the notice is pending.
 #[cfg(linux_kernel)]
 #[test]
 fn zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_lease_at_its_notice() {
@@ -2776,14 +2776,13 @@ fn zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_lease_at_i
         .release_stream(stream)
         .expect_err("the stream waits for a release notice");
     assert_eq!(refused.reason(), Reason::Busy);
-    let mut close = driver.close(refused.into_inner()).unwrap();
-    driver.turn().unwrap();
+    let close = driver.close(refused.into_inner()).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().sent(), SendCount::Settled);
     assert!(
-        Pin::new(&mut close).poll(&mut cx).is_pending(),
-        "the close did not wait for the notice"
+        Pin::new(&mut release).poll(&mut cx).is_pending(),
+        "the close released the lease before its notice"
     );
     driver.control().unwrap().deliver(id).unwrap();
-    drive(&mut driver, close).unwrap();
     let (usage, lease) = drive(&mut driver, release).unwrap();
     assert_eq!(usage, super::SendUsage::Copied);
     assert!(lease.bytes() == numbered(0, 4096) && taken(&first).is_empty());
