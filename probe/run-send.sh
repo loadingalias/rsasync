@@ -138,7 +138,8 @@ on "$sender" "timeout 5 bash -c 'exec 3<>/dev/tcp/$address/$port'" ||
 refused() { on "$sink" "awk '/^Udp: [0-9]/ { print \$6 }' /proc/net/snmp"; }
 before="$(refused)"
 (trials=1 warmup=0 window=1 campaign) | sed 's/^/preflight /'
-[ "$(refused)" -gt "$before" ] ||
+# A schedule with no UDP setting sends no datagram.
+[ -z "${udp_bytes}${gso_bytes}" ] || [ "$(refused)" -gt "$before" ] ||
     { echo "no datagram reached UDP port $port of node 2: check the security group" >&2; exit 1; }
 
 # Runs one zero-copy TCP send to `$1` in mode `$2` with `$3` bytes and `$4` regions for 1 s, with
