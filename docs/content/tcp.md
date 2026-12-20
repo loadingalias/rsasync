@@ -329,7 +329,7 @@ the region at its send result, and the next send does not wait for the notice.
 | Setting | `Config::zero_copy_bytes_min(bytes)`. The default is `NonZeroUsize::new(65_536)`. `None` gives copy sends only |
 | Where it applies | An io_uring driver on a kernel with `Feature::ZeroCopySend`, and a TCP stream whose peer has no loopback address. The kernel copies on the loopback device, and a Unix-domain stream has no such send |
 | Smaller regions | They gather in a copy send, which uses less CPU below 16,384 bytes. A gather stops before a region of the limit |
-| No free operation slot | The region goes with a copy send. A zero-copy send holds two operation slots until its release |
+| Operation slots | A zero-copy send holds two operation slots until its release. The queue selects it only while more than half of the slots are free, and a region goes with a copy send then. Give `Config::operations` two slots for each region in flight, and as many again for your operations |
 | Memory | A region of the limit keeps its pool slot and its charge until the peer acknowledges its bytes. The send buffer of the socket bounds those bytes for each stream |
 | Close | A close with a region that waits for its release follows [Close with a pending release](#close-with-a-pending-release) |
 

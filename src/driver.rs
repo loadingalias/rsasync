@@ -304,7 +304,9 @@ impl Config {
     /// zero-copy send used 1.8 to 2.3 times less CPU for each byte than a copy send between two
     /// hosts, on ARM64 and on x64. At 8,192 bytes and below it used more. The queue selects the
     /// send only on a kernel with [`Feature::ZeroCopySend`], and only for a TCP stream whose peer
-    /// has no loopback address: the kernel copies on the loopback device.
+    /// has no loopback address: the kernel copies on the loopback device. Each such send holds
+    /// two operation slots until its release, so the queue selects it only while more than half
+    /// of the slots are free ([`Config::operations`]).
     #[cfg(linux_kernel)]
     #[must_use]
     pub const fn zero_copy_bytes_min(self, bytes: Option<core::num::NonZeroUsize>) -> Self {
@@ -394,7 +396,7 @@ impl Config {
         Self { submissions, ..self }
     }
 
-    /// The number of operation slots. A zero-copy datagram reserves two until the kernel releases it.
+    /// The number of operation slots. A zero-copy send reserves two until the kernel releases it.
     /// The driver refuses a submission that needs more slots than are free.
     #[must_use]
     pub const fn operations(self, operations: u32) -> Self {
@@ -3858,13 +3860,24 @@ impl Driver {
                 continue;
             }
             let mut event = cqe.event();
+            // A completion of the multishot receive of a stream goes to the record of the stream,
+            // with no operation slot: its buffer goes to the shelf, and the local receive that
+            // waits wakes. The operation that waits takes it after the harvest, and a full shelf
+            // ends the multishot receive there.
+            let record = resources.of_record(cqe.user_data);
+            // Only a receive that selects a buffer finds the kernel ring empty. A send or an
+            // accept that the kernel refuses with `ENOBUFS` must not grow the ring.
+            let tag = OpId::from_user_data(cqe.user_data).and_then(|id| table.resources(id));
+            #[cfg(linux_kernel)]
+            let receives = matches!(record, Some((resource, Half::Read)) if !resources.accepts.owns(resource));
+            #[cfg(not(linux_kernel))]
+            let receives = matches!(record, Some((_, Half::Read)));
             if cqe.res == -tcp::ENOBUFS
+                && (receives || tag.is_some_and(|tag| matches!(tag.kind, Kind::Selected | Kind::RecvSelectedFrom)))
                 && let Some(selected) = selected.as_mut()
             {
                 #[cfg(linux_kernel)]
-                let selected = if OpId::from_user_data(cqe.user_data)
-                    .and_then(|id| table.resources(id))
-                    .is_some_and(|tag| tag.group == crate::uring::REGIONS)
+                let selected = if tag.is_some_and(|tag| tag.group == crate::uring::REGIONS)
                     && let Some(regions) = &mut resources.regions
                 {
                     &mut regions.buffers
@@ -3873,11 +3886,6 @@ impl Driver {
                 };
                 selected.grow();
             }
-            // A completion of the multishot receive of a stream goes to the record of the stream,
-            // with no operation slot: its buffer goes to the shelf, and the local receive that
-            // waits wakes. The operation that waits takes it after the harvest, and a full shelf
-            // ends the multishot receive there.
-            let record = resources.of_record(cqe.user_data);
             // The ring already loaded the first records together.
             #[cfg(linux_kernel)]
             let ahead = completed <= RECORDS_AHEAD;

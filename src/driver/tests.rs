@@ -3315,6 +3315,56 @@ fn the_send_queue_sends_a_large_region_with_a_zero_copy_send_and_drops_it_at_its
     assert_eq!((teardown.detached(), teardown.resets()), (0, 0));
 }
 
+/// Each zero-copy send of a send queue holds two operation slots until its release. So the queue
+/// selects it only while more than half of the slots are free, and a large region then goes with
+/// a copy send: it drops at its send result, while the peer reads no byte.
+#[cfg(linux_kernel)]
+#[test]
+fn the_send_queue_uses_no_zero_copy_send_while_half_of_the_operation_slots_are_in_use() {
+    let config = Config::new()
+        .operations(8)
+        .zero_copy_bytes_min(NonZeroUsize::new(LARGE_REGION));
+    let mut driver = driver(config);
+    // Four accepts with no connection hold half of the slots.
+    let mut listeners: [TcpListener; 4] = core::array::from_fn(|_| listen(&mut driver, "127.0.0.1:0"));
+    let _accepts = listeners.each_mut().map(|listener| driver.accept(listener).unwrap());
+    let log = Log::default();
+    let (_stream, _peer) = queue_with_a_large_region(&mut driver, host(), &log);
+    assert_eq!(taken(&log), ["released"]);
+}
+
+/// A send of a send queue that finds no free operation slot waits for one. The turn returns, and
+/// the queue sends its region when an operation ends.
+#[test]
+fn a_send_queue_with_no_free_operation_slot_sends_when_an_operation_ends() {
+    let mut driver = driver(Config::new().operations(4));
+    let limits = SendLimits {
+        regions: NonZeroU16::new(4).unwrap(),
+        bytes: NonZeroUsize::new(64 << 10).unwrap(),
+    };
+    let (mut stream, mut peer) = queued(&mut driver, limits);
+    let (mut other, _connected) = connected(&mut driver, "127.0.0.1:0");
+    // Four accepts with no connection hold each operation slot.
+    let mut listeners: [TcpListener; 4] = core::array::from_fn(|_| listen(&mut driver, "127.0.0.1:0"));
+    let [first, _second, _third, _fourth] = listeners.each_mut().map(|listener| driver.accept(listener).unwrap());
+    assert_eq!(
+        driver.shutdown_write(&mut other).unwrap_err().reason(),
+        Reason::Operations,
+        "the accepts do not hold each operation slot"
+    );
+    let end = driver.admit(&mut stream, Lease::from(numbered(0, 4096))).unwrap();
+    // With no free slot, each turn returns, and the region waits or went with no operation.
+    turn_a_while(&mut driver);
+    first.cancel();
+    drop(drive(&mut driver, first));
+    turn_until(&mut driver, "the admitted region", |driver| {
+        accepted(driver, &stream) == end
+    });
+    let mut received = [0; 4096];
+    peer.read_exact(&mut received).unwrap();
+    assert!(received[..] == numbered(0, 4096)[..], "the peer read other bytes");
+}
+
 /// The kernel copies a zero-copy send to a peer on a loopback address. So the send queue of such
 /// a stream uses copy sends, and a large region drops at its send result, while the peer reads
 /// no byte.

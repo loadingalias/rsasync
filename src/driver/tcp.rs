@@ -2883,8 +2883,9 @@ impl Driver {
     /// Starts a zero-copy send of the region that waits first in the send queue of `resource`,
     /// alone, when it has the bytes of `QueueHead::large` and no send of the queue runs. The
     /// release slot has no future: the region drops at its release notice. Gives `false`, and
-    /// changes nothing, for a smaller region and when no operation slot is free. The region then
-    /// goes with a copy send.
+    /// changes nothing, for a smaller region and while half of the operation slots are in use:
+    /// each such send holds two slots until its release, and the operations of the caller need
+    /// the rest. The region then goes with a copy send.
     #[cfg(linux_kernel)]
     fn drain_large(&mut self, resource: Resource) -> bool {
         let large = |driver: &mut Self| {
@@ -2902,7 +2903,7 @@ impl Driver {
                     })
             })
         };
-        if !large(self) {
+        if !large(self) || !self.table.mostly_free() {
             return false;
         }
         let Some(loan) = self.reserve_operation(Tag::new(Some(resource), Kind::Other), Shape::Notice) else {
@@ -4360,7 +4361,14 @@ impl Driver {
     /// The work of [`attend`](Self::attend) for a list with a resource.
     #[inline(never)]
     fn attend_pending(&mut self) {
-        while let Some(resource) = self.pending.pop() {
+        // The turn attends each resource that the list holds at its start, from the last one. A
+        // resource that a step puts in the list again takes a place after `at`, and waits for the
+        // next turn: a send queue that found no operation slot cannot start before an operation
+        // ends, so a loop until the list is empty would never end.
+        let mut at = self.pending.len();
+        while at > 0 {
+            at -= 1;
+            let resource = self.pending.swap_remove(at);
             let Some(owned) = self.resources.get(resource) else {
                 continue;
             };

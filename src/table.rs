@@ -263,6 +263,8 @@ impl<T> Slot<T> {
 pub(crate) struct Table<T> {
     slots: Box<[Slot<T>]>,
     free: u32,
+    /// The slots that are not free.
+    used: u32,
     requests: Requests,
 }
 
@@ -282,6 +284,7 @@ impl<T> Table<T> {
                 state: State::Free,
             })?,
             free: if slots > 0 { 0 } else { NIL },
+            used: 0,
             requests: Requests::new(slots)?,
         })
     }
@@ -299,6 +302,7 @@ impl<T> Table<T> {
             return Err(Full(resources));
         };
         self.free = slot.next_free;
+        self.used += 1;
         #[cfg(linux_kernel)]
         {
             slot.next_free = NIL;
@@ -580,7 +584,15 @@ impl<T> Table<T> {
             slot.generation = slot.generation.wrapping_add(1);
             slot.next_free = self.free;
             self.free = index;
+            self.used -= 1;
         }
+    }
+
+    /// Whether more than half of the slots are free. A send that the driver selects on its own
+    /// starts only then, so that it leaves slots for the operations of the caller.
+    #[cfg(linux_kernel)]
+    pub(crate) fn mostly_free(&self) -> bool {
+        (self.used as usize) < self.slots.len() / 2
     }
 }
 

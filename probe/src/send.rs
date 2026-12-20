@@ -465,6 +465,9 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
     #[cfg(target_os = "linux")]
     let config =
         config.zero_copy_bytes_min(core::num::NonZeroUsize::new(plan.bytes).filter(|_| plan.mode != Mode::Copy));
+    // Each zero-copy send of the queue holds two operation slots until its release, and the queue
+    // selects it only while more than half of the slots are free.
+    let config = if plan.queue { config.operations(1024) } else { config };
     let runtime = Runtime::builder().driver(config).build()?;
     let (plan, record) = runtime.block_on(async move {
         #[cfg(target_os = "linux")]
