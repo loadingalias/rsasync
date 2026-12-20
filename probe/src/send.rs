@@ -7,7 +7,9 @@
 //! sends, so the pending releases bound the sends in flight, as a pool does for an application.
 //!
 //! With `--regions`, one kernel send gathers that many regions of the payload size from one page,
-//! as a send queue gathers the regions that wait.
+//! as a send queue gathers the regions that wait. With `--queue 1`, the sender admits each payload
+//! to the send queue of the stream, and the queue selects the send: a zero-copy send in the modes
+//! `plain` and `registered`, and a copy send in the mode `copy`.
 
 use core::net::{Ipv4Addr, SocketAddr};
 use core::time::Duration;
@@ -56,6 +58,8 @@ struct Plan {
     bytes: usize,
     /// The regions of one kernel send on a stream.
     regions: usize,
+    /// The payloads go through the send queue of the stream.
+    queue: bool,
     segment: Option<u16>,
     warmup: Duration,
     window: Duration,
@@ -96,6 +100,7 @@ impl Plan {
             mode,
             bytes,
             regions,
+            queue: value::<u8>(arguments, "queue").is_ok_and(|queue| queue > 0),
             segment,
             warmup: Duration::from_secs(value(arguments, "warmup")?),
             window: Duration::from_secs(value(arguments, "window")?),
@@ -386,6 +391,30 @@ async fn gathered(plan: &Plan, pages: &[Lease], meter: &mut Meter) -> Result<()>
     Ok(())
 }
 
+/// Admits payloads to the send queue of a stream until the end of the window. The queue selects
+/// the send of each one. A page goes again before its release, and each page holds the same bytes.
+async fn queued(plan: &Plan, pages: &[Lease], meter: &mut Meter) -> Result<()> {
+    use core::num::{NonZeroU16, NonZeroUsize};
+
+    let mut stream = TcpStream::connect(plan.target, TcpOptions::default())?.await??;
+    stream.set_send_limits(rsasync::driver::SendLimits {
+        regions: NonZeroU16::new(16).ok_or("no region")?,
+        bytes: NonZeroUsize::new(16 * PAGE).ok_or("no byte")?,
+    })?;
+    let mut end = 0;
+    for page in pages.iter().cycle() {
+        stream.room(plan.bytes).await?;
+        end = stream.admit(page.view(..plan.bytes).ok_or("the payload exceeds the page")?)?;
+        if meter.count(plan.bytes) {
+            break;
+        }
+    }
+    stream.settled(end).await?;
+    stream.shutdown_write()?.await??;
+    stream.close()?.await?;
+    Ok(())
+}
+
 /// Sends datagrams until the end of the window: one for each payload, or its segments.
 async fn datagrams(plan: &Plan, pages: &[Lease], meter: &mut Meter) -> Result<()> {
     let local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
@@ -432,6 +461,10 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
             .backend(rsasync::driver::Backend::IoUring)
             .require(rsasync::driver::Feature::ZeroCopySend)
     };
+    // The send queue sends a payload with a zero-copy send in each mode but the copy mode.
+    #[cfg(target_os = "linux")]
+    let config =
+        config.zero_copy_bytes_min(core::num::NonZeroUsize::new(plan.bytes).filter(|_| plan.mode != Mode::Copy));
     let runtime = Runtime::builder().driver(config).build()?;
     let (plan, record) = runtime.block_on(async move {
         #[cfg(target_os = "linux")]
@@ -448,6 +481,8 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
         if gathers {
             #[cfg(target_os = "linux")]
             gathered(&plan, &pages, &mut meter).await?;
+        } else if plan.queue {
+            queued(&plan, &pages, &mut meter).await?;
         } else if plan.stream {
             stream(&plan, &pages, &mut meter).await?;
         } else {
@@ -461,12 +496,13 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
         Ok::<_, Box<dyn core::error::Error>>((plan, meter.record))
     })??;
     println!(
-        "{{\"protocol\":\"{}\",\"mode\":\"{}\",\"bytes\":{},\"regions\":{},\"segment\":{},\"sends\":{},\"sent\":{},\"total\":{},\
+        "{{\"protocol\":\"{}\",\"mode\":\"{}\",\"bytes\":{},\"regions\":{},\"queue\":{},\"segment\":{},\"sends\":{},\"sent\":{},\"total\":{},\
          \"elapsed_ns\":{},\"busy_ticks\":{},\"all_ticks\":{},\"copied\":{},\"unreported\":{}}}",
         if plan.stream { "tcp" } else { "udp" },
         plan.mode.name(),
         plan.bytes,
         plan.regions,
+        u8::from(plan.queue),
         plan.segment.unwrap_or(0),
         record.sends,
         record.sent,
