@@ -3041,13 +3041,16 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the stream, that gives [`Reason::Busy`] while the stream has a state, or
-    /// [`Reason::Resource`] for a stream of another driver. On Windows, the driver ends the
+    /// [`Reason::Resource`] for a stream of another driver. It gives [`Reason::NotTcp`] when a swap
+    /// put the read half of a UDP socket or a pipe in the stream. On Windows, the driver ends the
     /// association of the socket with its port first, so that another port can take it, and
     /// [`Reason::Register`] says that the system refused that.
     pub fn release_stream(&mut self, stream: TcpStream) -> Result<Handle, Refused<TcpStream>> {
         let resource = stream.read.resource;
         let table = &self.table;
         let reason = match self.resources.get(resource) {
+            // A swap of halves can name a UDP socket, whose release notices need its slot, or a pipe.
+            Some(owned) if owned.medium != Medium::Stream => Some(Reason::NotTcp),
             Some(owned) if owned.directions.idle(|id| table.runs(id)) => {
                 #[cfg(target_os = "windows")]
                 if let Some(fd) = owned.fd.as_ref()

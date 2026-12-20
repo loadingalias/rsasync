@@ -418,9 +418,12 @@ impl<T> Table<T> {
             slot.state = State::Free;
             self.free_slot(send.index);
         }
+        let loan = self.slots.get(index as usize)?;
+        // Another slot here would give its payload to the release of this send.
+        assert!(loan.is_release(), "a notice names its live release slot");
         Some(OpId {
             index,
-            generation: self.slots.get(index as usize)?.generation,
+            generation: loan.generation,
         })
     }
 
@@ -535,7 +538,8 @@ impl<T> Table<T> {
             .filter(|slot| slot.generation == id.generation && !matches!(slot.state, State::Free))
     }
 
-    /// Frees a slot that `live` gave and that holds `State::Free`.
+    /// Frees a slot that `live` gave and that holds `State::Free`. On Linux, a send that waits for
+    /// its notice stays reserved instead: `begin` clears `next_free`, and only `arm_notice` sets it.
     fn free_slot(&mut self, index: u32) {
         if let Some(slot) = self.slots.get_mut(index as usize) {
             #[cfg(linux_kernel)]
