@@ -1,15 +1,13 @@
 # rsasync guides
 
-Start with the [mixed-mode example](../../README.md#run-both-kinds-of-task) or [run the driver in your own loop](driver-only.md#run-the-example).
-These guides cover this checkout. Check [platform support](platform-support.md) and [nightly Rust requirements](unstable-features.md).
+Run [local and movable tasks together](../../README.md#run-both-kinds-of-task) or [drive I/O in your own loop](driver-only.md#run-the-example).
+Check [platform support](platform-support.md) and [nightly Rust requirements](unstable-features.md).
 
 ## Run work
 
-| Goal | Guides |
-| --- | --- |
-| Start workers and shut down | [Runtime](runtime.md), [tasks](tasks.md), [mixed mode](mixed-mode.md) |
-| Place work | [Scheduling](scheduling.md), [blocking calls and compute jobs](blocking-service.md) |
-| Check a host | [Capability report](capability-report.md), [refusals and errors](errors.md) |
+- [Start and stop a runtime](runtime.md), [spawn tasks](tasks.md) and [pass work between modes](mixed-mode.md)
+- [Schedule workers](scheduling.md) and [run blocking calls and compute jobs](blocking-service.md)
+- [Check driver capabilities](capability-report.md) and [handle refusals and errors](errors.md)
 
 ## Share data and time
 
@@ -21,7 +19,7 @@ These guides cover this checkout. Check [platform support](platform-support.md) 
 
 | Resource | Guides |
 | --- | --- |
-| Network | [TCP](tcp.md), [UDP](udp.md), [driver operations](driver-only.md) |
+| Network | [TCP](tcp.md), [UDP](udp.md), [UDP receive buffers](udp.md#select-a-buffer-on-arrival) |
 | Files and local communication | [Files and durability](files.md), [IPC streams](ipc-streams.md), [pipes](pipes.md) |
 | Processes | [Child processes](processes.md), [signals](signals.md) |
 | Sockets you own | [Datagrams](datagram-io.md), [packet steering](packet-steering.md), [kernel TLS](kernel-tls.md) |

@@ -1,15 +1,12 @@
-# Drive the I/O driver yourself
+# Run I/O in your own event loop
 
-Use `rsasync::driver::Driver` to run completion I/O from your own event loop.
-You own the loop and decide when to submit, wait and stop.
+Use `rsasync::driver::Driver` to submit operations and wait for completions.
+The `driver` feature enables `std` without requiring `local` or `movable`. The driver starts no helper threads.
 
 See [TCP](tcp.md), [UDP](udp.md), [IPC streams](ipc-streams.md), [pipes](pipes.md), [files](files.md),
 [child processes](processes.md) and [signals](signals.md) for the operations on each resource.
 
-The `driver` feature enables `std` and works without `local` or `movable`.
-The driver starts no helper threads. Check [platform support](platform-support.md#native-operations) before choosing a backend.
-
-Read the [capability report](capability-report.md) before the first operation.
+Check [platform support](platform-support.md#native-operations) and read the [capability report](capability-report.md) before the first operation.
 Supply a [blocking service](blocking-service.md) for any call that uses `Route::BlockingService`.
 Examples include file operations on epoll and kqueue, and [length changes](files.md#length-and-space) on Linux before 6.9.
 See [Windows file routes](iocp.md#files) for IOCP and IoRing.
@@ -22,12 +19,8 @@ On Linux or macOS, run the [example](../../examples/driver_only/src/journey.rs) 
 cargo run --locked -p driver_only
 ```
 
-The example checks file, TCP and UDP operations with owned buffers.
-It covers partial reads, truncation, cancellation, the latest waker and reuse after a dropped receive.
-On Linux with [zero-copy support](tcp.md#close-with-a-pending-release), it also checks a pending release at close.
-Look for zero driver helper threads and no operations left to cancel at teardown.
-
-The following output uses io_uring on Linux 7.0 with zero-copy support.
+Check for zero helper threads and zero cancelled operations at teardown.
+This run used io_uring on Linux 7.0 with a [pending zero-copy release at close](tcp.md#close-with-a-pending-release).
 
 <!-- Keep this output and the test in examples/driver_only/src/main.rs together. -->
 ```text
@@ -56,7 +49,7 @@ driver: teardown counted 1 close with a pending release and 1 reset
 blocking service: teardown found 0 running jobs and dropped 0 jobs
 ```
 
-The [capability report](capability-report.md) determines which lines change.
+Use the driver's [probed features](capability-report.md#read-the-report) to interpret the output. Linux can report zero-copy support on io_uring or epoll.
 
 - When the blocking service changes the file length, the first line ends with `set_file_len route: BlockingService`.
 - On Linux without `ZeroCopySend`, `tcp: this kernel has no zero-copy send` replaces both drain limit lines.
@@ -65,7 +58,7 @@ The [capability report](capability-report.md) determines which lines change.
 
 The [manifest](../../examples/driver_only/Cargo.toml) disables default features and enables only `driver`.
 Build this package separately because a workspace build combines features across packages.
-Check with `cargo tree --locked -p driver_only -e features`. Expect `driver` and `std`, with `local` absent.
+Check with `cargo tree --locked -p driver_only -e features`. Expect `driver` and `std` without `local` or `movable`.
 
 ## The contract
 
@@ -76,11 +69,11 @@ Only that event releases the buffer and its charge.
 For a zero-copy send on [UDP](udp.md#request-a-zero-copy-send) or [TCP](tcp.md#request-a-zero-copy-send), a send result frees the write direction.
 A promised release notice keeps the payload and its charge with the driver until that notice arrives.
 
-Each resource and each child belongs to the driver that made it, also after it moves to another
-thread. Use it only with that driver. Another driver refuses it and changes nothing: an operation
-and `Driver::close_child` give `Refused` with `Reason::Resource` and the value, before each other
-refusal, a call that gives an `io::Result` gives an error of the kind `NotFound`, and a signal of a
-child gives `SignalChildError::OtherDriver`.
+Use each resource or child with the driver that created it, even after a move to another thread.
+Another driver checks ownership first and leaves the resource unchanged.
+
+- Operations and `Driver::close_child` return `Reason::Resource`. Recover the original value with `Refused::into_inner`.
+- Calls that return `io::Result` give `NotFound`. A child signal gives `SignalChildError::OtherDriver`.
 
 | Call | What it does |
 | --- | --- |

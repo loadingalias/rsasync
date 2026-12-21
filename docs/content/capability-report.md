@@ -6,33 +6,34 @@ Read the report again after you register incremental buffers or first use the wa
 ## Read the report
 
 ```rust
-use rsasync::driver::{Call, Config, Driver, Feature, Route};
+use rsasync::driver::{Call, Config, Driver, Feature};
 
 let driver = Driver::new(Config::new())?;
 let report = driver.report();
-if report.route(Call::SetFileLen) == Route::BlockingService {
-    // This kernel has no `IORING_OP_FTRUNCATE`: give the driver a blocking service.
-}
-println!("truncate on the ring: {}", report.probed().contains(Feature::Truncate));
-println!("{report:#?}");
+println!("file length route: {:?}", report.route(Call::SetFileLen));
+println!("zero-copy send: {}", report.probed().contains(Feature::ZeroCopySend));
+println!("UDP receives: {:?}", report.datagram_receives());
 ```
 
 | Part | Method | What it gives |
 | --- | --- | --- |
 | Requested | `requested()` | The backend of `Config::backend`, or `None` for the permissive selection |
-| Resolved | `backend()` | The backend that runs: `Backend::IoUring` or `Backend::Epoll` ([the epoll backend](epoll.md)) on Linux, `Backend::Kqueue` ([the kqueue backend](kqueue.md)) on macOS, and `Backend::IoRing` or `Backend::Iocp` ([the IOCP and IoRing backends](iocp.md)) on Windows. The report states no segmentation offload: check each path with `udp::Probe` ([validate segmentation offload](datagram-io.md#validate-segmentation-offload)). On `Backend::Kqueue`, the send of the probe gives `Refused::NoSegmentation` |
-| Resolved | `fallback()` | The error number of the ring creation (`EPERM` or `ENOSYS`) when the permissive selection runs epoll for that reason, else `None`. On Windows, the `HRESULT` of the step of the IoRing probe that refused the ring when the permissive selection runs IOCP for that reason, for example `0x80460003` (`IORING_E_VERSION_NOT_SUPPORTED`) for a ring before version 3 (see [IoRing files](iocp.md#ioring-files)) |
-| Requested | `required()` | The features of `Config::require`. The driver has each of them |
-| Resolved | `probed()` | The features that the driver found on its backend. A probe runs the feature or reads it from the kernel. On epoll, the driver probes only `ZeroCopySend`. On kqueue, IOCP, and IoRing, the set is empty. |
-| Resolved | `route(call)` | How `call` runs on this kernel: `Route::Ring` (an entry of io_uring, or of the I/O ring on `Backend::IoRing`), `Route::SystemCall`, `Route::BlockingService`, `Route::Poll`, or on Windows `Route::Port` and `Route::Registered` |
-| Resolved | `durability()` | The calls that make writes durable: `Durability::Fsync` on io_uring and epoll (`fdatasync`, `fsync`, and `RWF_DSYNC`), `Durability::FullFsync` on kqueue (`F_FULLFSYNC`, and `F_BARRIERFSYNC` for the ordered level, never a plain `fsync`), and `Durability::FlushFileBuffers` on IOCP and IoRing. See [Durability](files.md#durability) and [File systems](files.md#file-systems) |
+| Resolved | `backend()` | Linux uses io_uring or [epoll](epoll.md). macOS uses [kqueue](kqueue.md). Windows uses [IOCP or IoRing](iocp.md). |
+| Resolved | `fallback()` | Why [permissive selection](#strict-and-permissive-selection) changed the backend. Otherwise, `None`. |
+| Requested | `required()` | Features you specified with `Config::require`. A running driver has all of them. |
+| Resolved | `probed()` | Features that the driver found. On epoll, it probes only `ZeroCopySend`. On kqueue, IOCP and IoRing, the set is empty. |
+| Resolved | `route(call)` | How the driver runs [each operation](#routes). |
+| Resolved | `durability()` | `Fsync` on Linux, `FullFsync` on macOS or `FlushFileBuffers` on Windows. Check the [durability level](files.md#durability) and [file system](files.md#file-systems). |
 | Resolved | `receives()` | [Selected stream receives](driver-only.md#one-multishot-receive-for-each-stream). The io_uring default is `Shot::Multi`. Other backends use `Shot::Single`. |
 | Resolved | `accepts()` | [Local TCP accepts](tcp.md#accept-a-burst-of-connections) use `Shot::Single` by default. With `Shot::Multi`, a backlog can trigger a nonwaiting burst on io_uring. |
 | Resolved | `incremental_streams()` | Whether the driver registered a separate [incremental stream pool](driver-only.md#use-incremental-stream-buffers). These receives use `Shot::Single`. |
 | Resolved | `datagram_receives()` | [Selected UDP receives](udp.md#select-a-buffer-on-arrival) on driver and local sockets. The default is `Shot::Single`. Only io_uring supports `Shot::Multi`. Movable sockets always use single receives. |
 | Applied | `files()` | `Files::Registered` if the driver registered its [file table](driver-only.md#registered-files). Otherwise, `Files::Plain`. |
-| Applied | `helper_threads()` | The threads that the driver starts: 0. A call on `Route::BlockingService` runs on a thread of your service |
-| Applied | `rearms_wake()` | Whether the driver registers its wake descriptor again in each turn that takes a wake. It does so on a kernel whose registered event descriptor signals deferred work one time, such as Ubuntu 26.04 `7.0.0-1016-aws`. It also does so when a deferred signal came late during the probe of the kernel. A driver registers its wake descriptor only at its first use (`AsFd`), so this gives `false` before that use. It always gives `false` for a driver whose caller waits only in `Driver::wait` or `Driver::wait_until`, such as the driver of a runtime worker |
+| Applied | `helper_threads()` | Zero. A call on `Route::BlockingService` uses a thread from your service. |
+| Applied | `rearms_wake()` | Whether the driver registers its [wake descriptor](driver-only.md#drive-it-from-another-reactor) again after a wake. False before the first `as_fd()` call. |
+
+Check [UDP segmentation](datagram-io.md#validate-segmentation-offload) separately with `udp::Probe` on each path.
+On kqueue, the probe returns `Refused::NoSegmentation`.
 
 The kernel features include `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bundles` (6.10), `Bind` and `Listen`
 (6.11), `IncrementalBufferRings` and `AbsoluteTimer` (6.12), `RinglessMessages` (6.13), and
@@ -85,17 +86,14 @@ change.
 
 ## Strict and permissive selection
 
-With no requirement, selection is permissive: the driver starts on each supported kernel, and the
-report gives the backend and the route that each call takes. Where the kernel refuses io_uring, the
-driver runs epoll, and `fallback()` gives the error number. `Config::new().backend(Backend::IoUring)`
-makes `Driver::new` refuse there with `Error::Refused` instead, before a driver exists. On Windows,
-the permissive selection runs IoRing where its probe passes, and IOCP else, with the `HRESULT` of
-the refusal in `fallback()`. `Config::new().backend(Backend::IoRing)` refuses there with
-`Error::Refused`, and `Config::new().backend(Backend::Iocp)` runs the files on the port also where
-the ring exists. A requirement is strict:
-`Config::new().require(Feature::Truncate)` makes `Driver::new` refuse on a kernel with no such
-feature. It gives `Error::Unsupported(missing)`, with each missing feature, and no driver exists.
-Use it when a fallback route is not acceptable to you.
+By default, the driver can select another backend. Read `fallback()` to find out why.
+
+- On Linux, `EPERM` or `ENOSYS` from ring creation selects epoll.
+- On Windows, a failed [IoRing probe](iocp.md#ioring-files) selects IOCP for files. The report gives the failing step's `HRESULT`.
+  For example, a ring before version 3 gives `0x80460003` (`IORING_E_VERSION_NOT_SUPPORTED`).
+
+Use `Config::backend` to require a backend. If the system refuses the requested ring, startup returns `Error::Refused`.
+Use `Config::require` to require specific features. Startup returns `Error::Unsupported(missing)` if any are absent.
 
 ```rust
 use rsasync::driver::{Config, Driver, Error, Feature};

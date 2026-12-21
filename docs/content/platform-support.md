@@ -29,11 +29,14 @@ Each result applies to the listed revision and target. The counts exclude [tests
 
 | Host | Revision and run | Passed |
 | --- | --- | --- |
-| Linux x86_64 | [`0e7979b`, CI](https://github.com/loadingalias/rsasync/actions/runs/50723362555/job/156520482538) | 1,116 tests each on glibc and musl, 67 doctests on glibc |
-| Linux ARM64, `7.0.0-1021-aws` | `0e7979b`, `20261221T031637Z-95966` | 1,116 tests on glibc, 67 doctests and 88 [Loom tests](concurrency-exploration.md) |
-| macOS ARM64 | `0e7979b`, local run | 584 tests and 67 doctests |
-| Windows 11 ARM64 | [`0e7979b`, CI](https://github.com/loadingalias/rsasync/actions/runs/50723362555/job/156520482802) | 578 tests and 67 doctests |
+| Linux x86_64 | [`fad87e8`, CI](https://github.com/loadingalias/rsasync/actions/runs/50732365944/job/156548980924) | 1,116 tests each on glibc and musl, 67 doctests on glibc |
+| Linux ARM64, `7.0.0-1021-aws` | `87e7074`, `20261221T053813Z-32828` | 1,116 tests on glibc and six UDP receive paths |
+| macOS ARM64 | `87e7074`, local run | 584 tests and 67 doctests |
+| Windows 11 ARM64 | [`fad87e8`, CI](https://github.com/loadingalias/rsasync/actions/runs/50732365944/job/156548980622) | 578 tests and 67 doctests |
 | Windows Server 2025 x86_64 | `a54b659` (same code as `171961c`), `20261221T003414Z-86928` | 576 tests and 67 doctests |
+
+On Linux ARM64, the [driver example](driver-only.md#run-the-example) matched the documented output with and without zero-copy support.
+An earlier ARM64 run (`0e7979b`, `20261221T031637Z-95966`) also passed 67 doctests and 88 [Loom tests](concurrency-exploration.md).
 
 The [TCP close tests](tcp.md#close) at `0e7979b` checked the count against the bytes that the peer read.
 They covered both completion orders on io_uring, epoll, kqueue, IOCP and the Windows IoRing backend.
@@ -202,6 +205,6 @@ cargo build --locked -p rstypes -p rsasync --lib --target wasm32-unknown-unknown
 cargo xtask test -p rstypes -p rsasync --target wasm32-wasip1 --no-default-features
 ```
 
-CI runs the second command on x86_64 Linux. Wasmtime 50.0.1 passed 121 tests at `0e7979b`.
+CI runs the second command on x86_64 Linux. Wasmtime 50.0.1 passed 121 tests at `fad87e8`.
 The test harness uses the WASI standard library. Both libraries build without `std`.
 The `wasm32-unknown-unknown` target has build evidence only.
