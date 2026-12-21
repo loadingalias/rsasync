@@ -207,6 +207,12 @@ The driver serves completed datagrams in order. An empty datagram has length zer
 The socket remains open. Keep polling for the next datagram.
 A batch takes queued datagrams first. A new batch submission still uses linked receives.
 
+With GRO, start with single receives.
+In a [loopback comparison](../../probe/qualification.md#r615--udp-receive-modes) on Linux 7.0, one receive delivered 32 datagrams of 1,200 bytes each.
+One local worker used io_uring at 90% of the lower calibrated rate. Each slot had 64 KiB of payload space.
+Multishot used 3.2% less CPU time per datagram on x64 and 1.8% less on ARM64 than single receives.
+Both architectures passed the p99 and p99.9 latency checks. The socket memory results were inconclusive.
+
 ## Dropped, forgotten, and cancelled operations
 
 | Operation | Its future drops or is forgotten |
