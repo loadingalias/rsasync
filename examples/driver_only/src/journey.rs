@@ -29,14 +29,18 @@ const ECANCELED: i32 = 89;
 #[cfg(target_os = "linux")]
 const DRAIN_LIMIT: core::time::Duration = core::time::Duration::from_millis(200);
 
-/// Runs each step on one driver, then ends the driver and the blocking service.
-pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
+/// Selects the backend and sets a short drain limit on Linux.
+pub(crate) fn driver() -> Result<Driver, rsasync::driver::Error> {
     let config = Config::new();
     #[cfg(target_vendor = "apple")]
     let config = config.backend(rsasync::driver::Backend::Kqueue);
     #[cfg(target_os = "linux")]
     let config = config.drain_limit(DRAIN_LIMIT, rsasync::time::Suspend::Pauses);
-    let mut driver = Driver::new(config)?;
+    Driver::new(config)
+}
+
+/// Runs each step on one driver, then ends the driver and the blocking service.
+pub(crate) fn run(mut driver: Driver, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let report = driver.report();
     writeln!(
         out,

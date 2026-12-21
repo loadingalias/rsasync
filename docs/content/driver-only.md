@@ -29,7 +29,7 @@ Look for zero driver helper threads and no operations left to cancel at teardown
 
 The following output uses io_uring on Linux 7.0 with zero-copy support.
 
-<!-- The same text as `EXPECTED` in examples/driver_only/src/main.rs. Edit both. -->
+<!-- Keep this output and the test in examples/driver_only/src/main.rs together. -->
 ```text
 report: 0 helper threads; set_file_len route: Ring
 file: wrote 11 bytes and made them durable
@@ -59,7 +59,8 @@ blocking service: teardown found 0 running jobs and dropped 0 jobs
 The [capability report](capability-report.md) determines which lines change.
 
 - When the blocking service changes the file length, the first line ends with `set_file_len route: BlockingService`.
-- On Linux without `ZeroCopySend`, expect `tcp: this kernel has no zero-copy send` and zero pending closes and resets.
+- On Linux without `ZeroCopySend`, `tcp: this kernel has no zero-copy send` replaces both drain limit lines.
+  Expect `driver: teardown counted 0 close with a pending release and 0 reset`.
 - On macOS, the example omits the two zero-copy lines and the pending release count.
 
 The [manifest](../../examples/driver_only/Cargo.toml) disables default features and enables only `driver`.
