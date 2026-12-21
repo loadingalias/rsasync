@@ -62,7 +62,7 @@ pub(in crate::driver) fn prepare(buffer: &mut Backing) {
     reason = "the initialized prefix holds integers and byte arrays at any alignment"
 )]
 pub(in crate::driver) fn take(buffer: Backing) -> Option<(Backing, Received)> {
-    let (header, payload) = buffer.freeze_prefix(PREFIX).ok()?;
+    let (header, payload) = buffer.split_prefix(PREFIX).ok()?;
     // SAFETY: the prefix has exactly the size of Output. The kernel wrote the header and
     // prepare initialized each byte that the kernel skipped. All bit patterns are valid.
     let out = unsafe { header.as_ptr().cast::<Output>().read_unaligned() };

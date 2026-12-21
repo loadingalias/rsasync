@@ -3122,15 +3122,7 @@ impl Driver {
         &mut self,
         reader: &'a mut R,
     ) -> Result<Operation<'a, io::Result<Backing>>, Refused<()>> {
-        let resource = reader.as_mut().resource;
-        self.own(resource, ())?;
-        if self.selected.is_none() {
-            return Err(Refused {
-                reason: Reason::Buffers,
-                value: (),
-            });
-        }
-        let completion = self.begin(resource, Kind::Selected, (), |()| Held::default())?;
+        let completion = self.begin(reader.as_mut().resource, Kind::Selected, (), |()| Held::default())?;
         Ok(Operation::new(completion, received_selected))
     }
 
@@ -3311,28 +3303,24 @@ impl Driver {
         held: H,
     ) -> Result<Completion, Refused<P>> {
         let (Some(resource), kind) = (tag.resource, tag.kind) else {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value,
-            });
+            return Err(Refused::new(Reason::Resource, value));
         };
-        if entries > self.queue.entries() {
-            return Err(Refused {
-                reason: Reason::Queue,
-                value,
-            });
-        }
-        // Both socket types implement AsMut<ReadHalf>. Never interpret a stream buffer as a UDP header.
-        if kind.reads_socket()
-            && self
-                .resources
-                .get(resource)
-                .is_some_and(|owned| kind.reads_datagram() != (owned.medium == Medium::Udp))
-        {
-            return Err(Refused {
-                reason: Reason::Unsupported,
-                value,
-            });
+        // Only the owner can refuse a missing pool or an oversized batch.
+        let oversized = entries > self.queue.entries();
+        if kind.reads_socket() || oversized {
+            let Some(owned) = self.resources.get(resource) else {
+                return Err(Refused::new(Reason::Resource, value));
+            };
+            if kind.needs_pool() && self.selected.is_none() {
+                return Err(Refused::new(Reason::Buffers, value));
+            }
+            if oversized {
+                return Err(Refused::new(Reason::Queue, value));
+            }
+            // Both socket types implement AsMut<ReadHalf>. Never read stream bytes as a UDP header.
+            if kind.reads_datagram() != (owned.medium == Medium::Udp) {
+                return Err(Refused::new(Reason::Unsupported, value));
+            }
         }
         // macOS has no segmentation offload, so a send with a segment size ends at its start.
         let (value, held) = if entries == 1 && !kind.batch() && !(cfg!(target_vendor = "apple") && kind == Kind::SendTo)
@@ -3352,19 +3340,13 @@ impl Driver {
                 .get(resource)
                 .is_some_and(|owned| owned.directions.sent == Sent::Queued)
         {
-            return Err(Refused {
-                reason: Reason::Busy,
-                value,
-            });
+            return Err(Refused::new(Reason::Busy, value));
         }
         let Some((current, first)) = self
             .direction(resource, kind)
             .map(|direction| (direction.current, direction.first))
         else {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value,
-            });
+            return Err(Refused::new(Reason::Resource, value));
         };
         if let Some(current) = current {
             self.forgo(current);
@@ -3377,10 +3359,7 @@ impl Driver {
         }
         let (table, resources) = (&self.table, &mut self.resources);
         let Some(owned) = resources.get(resource) else {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value,
-            });
+            return Err(Refused::new(Reason::Resource, value));
         };
         owned.directions.operated = true;
         // A send of the record whose future was forgotten ends its interest, as `forgo` does.
@@ -3392,10 +3371,7 @@ impl Driver {
         // An operation of the write direction waits for the send of the record that runs.
         let record = kind.writes() && owned.directions.record_sends();
         let Some(direction) = owned.directions.direction(kind) else {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value,
-            });
+            return Err(Refused::new(Reason::Resource, value));
         };
         direction.current = direction.current.filter(|&id| table.runs(id));
         let now = direction.current.is_none() && direction.first.is_none() && !record;

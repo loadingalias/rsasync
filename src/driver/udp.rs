@@ -26,7 +26,7 @@ use rssocket::udp::{Ecn, Received, ScopedIp, Transmit};
 use rssocket::{Control, SockAddrInet, SockAddrStorage};
 
 use super::tcp::{ReadHalf, TcpOptions, WriteHalf};
-use super::{Borrowed, Completion, Driver, Held, Kind, Operation, Payload, Reason, Refused, Resource};
+use super::{Borrowed, Completion, Driver, Held, Kind, Operation, Payload, Refused, Resource};
 use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 
 /// A UDP socket that a driver owns: its read half and its write half.
@@ -742,18 +742,15 @@ impl Driver {
         Ok(Operation::new(completion, sent_datagram))
     }
 
-    /// Sends the datagrams of `datagrams`, each with its own metadata, in one kernel entry: one
-    /// linked submission for each, in order. A datagram that fails ends the batch, and the datagrams
-    /// after it do not go. The future gives the number of datagrams that went, from the first, and
-    /// the batch: [`Datagrams::advance`] then keeps the rest, which never joins another datagram.
+    /// Sends the datagrams in order, each with its own metadata. The first error stops the batch.
+    /// The future returns the count sent and the batch. Use [`Datagrams::advance`] to keep the rest.
     /// On macOS, a batch ends before its first datagram with a segment size, and a batch that
     /// starts with one gives `udp::Refused::NoSegmentation`.
     ///
     /// # Errors
     ///
-    /// A refusal, with the batch, when the driver has no room for the operation or its queue has
-    /// no room for each datagram. A batch of more datagrams than the queue has entries always
-    /// refuses with [`Reason::Queue`].
+    /// A refusal returns the batch unchanged. Another driver gives [`Reason::Resource`](super::Reason::Resource).
+    /// The owner needs one operation slot and one queue entry per send.
     pub fn send_batch<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
@@ -797,41 +794,24 @@ impl Driver {
         &mut self,
         reader: &'a mut R,
     ) -> Result<Operation<'a, io::Result<(Received, Backing)>>, Refused<()>> {
-        let resource = reader.as_mut().resource;
-        self.own(resource, ())?;
-        if self.selected.is_none() {
-            return Err(Refused {
-                reason: Reason::Buffers,
-                value: (),
-            });
-        }
-        let completion = self.begin(resource, Kind::RecvSelectedFrom, (), selected_held)?;
+        let completion = self.begin(reader.as_mut().resource, Kind::RecvSelectedFrom, (), selected_held)?;
         Ok(Operation::new(completion, selected_datagram))
     }
 
-    /// Receives up to `arrivals.capacity()` datagrams in one kernel entry, each into a buffer that
-    /// the kernel selects from the buffers of [`Driver::provide`], with its metadata: the first
-    /// receive waits for a datagram, and the next ones take the datagrams that wait, with no wait.
-    /// So the wait holds no buffer. The future gives the number of datagrams, and `arrivals` with
-    /// them.
+    /// Receives up to `arrivals.capacity()` datagrams with their metadata. Only the first receive waits.
+    /// Each datagram takes a buffer from [`Driver::provide`] on arrival.
+    /// The future returns the count and `arrivals`.
     ///
     /// # Errors
     ///
-    /// A refusal, with `arrivals`, when the driver has no provided buffers, no room for the
-    /// operation, or no room in its queue for each receive. An `arrivals` with a capacity above the
-    /// entries of the queue always refuses with [`Reason::Queue`].
+    /// A refusal returns `arrivals` unchanged. The driver checks ownership and the buffer pool first.
+    /// A batch larger than the submission queue then gives [`Reason::Queue`](super::Reason::Queue).
+    /// The driver also needs one free operation slot.
     pub fn recv_batch<'a, R: AsMut<ReadHalf> + ?Sized>(
         &mut self,
         reader: &'a mut R,
         arrivals: Arrivals,
     ) -> Result<Operation<'a, (io::Result<usize>, Arrivals)>, Refused<Arrivals>> {
-        let arrivals = self.own(reader.as_mut().resource, arrivals)?;
-        if self.selected.is_none() {
-            return Err(Refused {
-                reason: Reason::Buffers,
-                value: arrivals,
-            });
-        }
         let entries = u32::try_from(arrivals.capacity()).unwrap_or(u32::MAX);
         // The admission runs this last, so a refusal gives back the datagrams of the earlier batch.
         let held = |mut arrivals: Arrivals| {

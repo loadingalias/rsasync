@@ -1087,12 +1087,6 @@ impl Direction {
     /// buffers of `driver`, its home. Refuses with [`Reason::Buffers`] when that driver has none.
     /// The caller first asks [`Direction::resume_kept`].
     pub(crate) fn recv_selected(&mut self, driver: &mut Driver, fd: &PlainFd) -> Result<(), Refused<()>> {
-        if driver.selected.is_none() {
-            return Err(Refused {
-                reason: Reason::Buffers,
-                value: (),
-            });
-        }
         self.begin(driver, fd, (Kind::Selected, 1), (), |()| Held::default())
     }
 
@@ -1116,9 +1110,6 @@ impl Direction {
 
     /// Starts a selected UDP receive on this worker. Its buffer returns to this worker's pool.
     pub(crate) fn recv_selected_from(&mut self, driver: &mut Driver, fd: &PlainFd) -> Result<(), Refused<()>> {
-        if driver.selected.is_none() {
-            return Err(Refused::new(Reason::Buffers, ()));
-        }
         self.begin(driver, fd, (Kind::RecvSelectedFrom, 1), (), super::udp::selected_held)
     }
 
@@ -1157,6 +1148,9 @@ impl Direction {
         value: P,
         held: impl FnOnce(P) -> Held,
     ) -> Result<(), Refused<P>> {
+        if kind.needs_pool() && driver.selected.is_none() {
+            return Err(Refused::new(Reason::Buffers, value));
+        }
         // The memory comes before the slot, so the home makes the resources with no refusal.
         let fresh = if self.tail.is_some() && self.chain.is_none() {
             match chain() {

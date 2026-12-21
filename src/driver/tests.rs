@@ -4559,14 +4559,11 @@ pub(in crate::driver) fn a_refused_datagram_ends_its_batch_and_the_report_counts
     );
 }
 
-/// Each driver makes its first listener in slot 0 with generation 0. On the other driver, an accept
-/// of that listener refuses with `Reason::Resource`, and an option read gives an error, so no call
-/// reaches the listener in the same slot there. Each listener then accepts on its own driver. The
-/// other driver has no pool, and each selected receive of a stream or a socket of the first driver
-/// still refuses with `Reason::Resource`, before `Reason::Buffers`.
+/// Matching slot numbers do not let one driver use another driver's socket.
+/// Only the owner can report a missing buffer pool.
 pub(in crate::driver) fn a_resource_of_another_driver_refuses_and_each_driver_keeps_its_own() {
-    let mut first = driver(Config::new());
-    let mut second = driver(Config::new());
+    let mut first = driver(Config::new().submissions(8));
+    let mut second = driver(Config::new().submissions(8));
     let mut theirs = listen(&mut first, "127.0.0.1:0");
     let mut ours = listen(&mut second, "127.0.0.1:0");
 
@@ -4577,16 +4574,12 @@ pub(in crate::driver) fn a_resource_of_another_driver_refuses_and_each_driver_ke
     let accept = first.accept(&mut theirs).unwrap();
     let (mut stream, _) = drive(&mut first, accept).unwrap().unwrap();
     let mut socket = udp(&mut first, "127.0.0.1:0", UdpOptions::default());
-    assert_eq!(
-        second.recv_selected(&mut stream).unwrap_err().reason(),
-        Reason::Resource
-    );
-    assert_eq!(
-        second.recv_selected_from(&mut socket).unwrap_err().reason(),
-        Reason::Resource
-    );
-    let refused = second.recv_batch(&mut socket, Arrivals::with_capacity(1)).unwrap_err();
-    assert_eq!(refused.reason(), Reason::Resource);
+    for (driver, reason) in [(&mut second, Reason::Resource), (&mut first, Reason::Buffers)] {
+        assert_eq!(driver.recv_selected(&mut stream).unwrap_err().reason(), reason);
+        assert_eq!(driver.recv_selected_from(&mut socket).unwrap_err().reason(), reason);
+        let refused = driver.recv_batch(&mut socket, Arrivals::with_capacity(9)).unwrap_err();
+        assert_eq!(refused.reason(), reason);
+    }
 
     for (driver, listener) in [(&mut first, &mut theirs), (&mut second, &mut ours)] {
         let _peer = std::net::TcpStream::connect(listener.local_addr()).unwrap();
@@ -4595,9 +4588,10 @@ pub(in crate::driver) fn a_resource_of_another_driver_refuses_and_each_driver_ke
     }
 }
 
-/// A batch with more datagrams than the submission queue has entries can never start, so it
-/// refuses with `Reason::Queue` and gives its datagrams back. The socket then sends a datagram.
+/// Only the owner can refuse an oversized batch for lack of queue space.
+/// Both refusals return the batch and leave the socket ready to send.
 pub(in crate::driver) fn a_batch_larger_than_the_submission_queue_refuses_and_gives_its_datagrams_back() {
+    let mut other = driver(Config::new().submissions(8));
     let mut driver = driver(Config::new().submissions(8));
     let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let mut receiver = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
@@ -4608,9 +4602,12 @@ pub(in crate::driver) fn a_batch_larger_than_the_submission_queue_refuses_and_gi
             receiver.local_addr(),
         ));
     }
-    let refused = driver.send_batch(&mut sender, batch).unwrap_err();
-    assert_eq!(refused.reason(), Reason::Queue);
-    assert_eq!(refused.into_inner().len(), 9);
+    for (home, reason) in [(&mut other, Reason::Resource), (&mut driver, Reason::Queue)] {
+        let refused = home.send_batch(&mut sender, batch).unwrap_err();
+        assert_eq!(refused.reason(), reason);
+        batch = refused.into_inner();
+    }
+    assert_eq!(batch.len(), 9);
     let send = driver
         .send_to(
             &mut sender,

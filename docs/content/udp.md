@@ -143,25 +143,18 @@ Measure your own route and payload sizes. Check the copy reports and how long ea
 
 ## Batches
 
-`Driver::send_batch` sends the datagrams of `Datagrams`, each with its own metadata, in one kernel
-entry: one linked send for each, in order. A datagram that the kernel refuses ends the batch. The
-report is the count of the datagrams that went, from the first; the datagrams after the refused one
-did not go. `Datagrams::advance` then keeps the rest, and the next batch sends them. A rest never
-joins another datagram.
+Reuse `Datagrams` and `Arrivals` to avoid allocating storage for each batch.
+`Driver::send_batch` sends datagrams in order, each with its own metadata. The first error stops the batch.
+Pass the reported count to `Datagrams::advance` to keep only the unsent datagrams.
 
-`Driver::recv_batch` receives up to `Arrivals::capacity` datagrams in one kernel entry, each into a
-buffer that the kernel selects: the first receive waits for a datagram, and the next ones take only
-the datagrams that wait. So the wait holds no buffer. The report is the count of the datagrams,
-and `Arrivals::drain` gives each one with its facts.
+`Driver::recv_batch` takes up to `arrivals.capacity()` datagrams. Only the first receive waits.
+Each datagram takes a [pool buffer](#select-a-buffer-on-arrival) on arrival.
+Use `Arrivals::drain` to take the buffers and metadata in order. The next accepted receive batch drops any you leave.
 
-Make `Datagrams` and `Arrivals` one time and use them again, so that each batch allocates nothing.
-
-A batch needs one entry of the submission queue for each datagram, at one time. A batch that does
-not fit in the free entries refuses with `Reason::Queue` and gives its value back, with each
-datagram that it held from an earlier batch. An accepted batch drops those datagrams before it
-receives. A batch of more
-datagrams than the queue has entries (`Config::submissions`, which the kernel rounds up to a power
-of two) never fits, so it always refuses: use smaller batches.
+A refusal returns the original batch through `Refused::into_inner`, including any earlier arrivals.
+Another driver gives `Reason::Resource` first. A receive without a pool gives `Reason::Buffers`.
+Allow one submission queue entry per send or receive. If you get `Reason::Queue`, drive pending work to free entries.
+Reduce the batch size if it exceeds the queue capacity set with `Config::submissions`.
 
 ## Receive and truncation
 
@@ -207,11 +200,15 @@ The driver serves completed datagrams in order. An empty datagram has length zer
 The socket remains open. Keep polling for the next datagram.
 A batch takes queued datagrams first. A new batch submission still uses linked receives.
 
-With GRO, start with single receives.
-In a [loopback comparison](../../probe/qualification.md#r615--udp-receive-modes) on Linux 7.0, one receive delivered 32 datagrams of 1,200 bytes each.
+Start with single receives.
+In a [loopback comparison](../../probe/qualification.md#r615--udp-receive-modes) on Linux 7.0, GRO delivered 32 datagrams of 1,200 bytes per receive.
 One local worker used io_uring at 90% of the lower calibrated rate. Each slot had 64 KiB of payload space.
 Multishot used 3.2% less CPU time per datagram on x64 and 1.8% less on ARM64 than single receives.
 Both architectures passed the p99 and p99.9 latency checks. The socket memory results were inconclusive.
+
+Without GRO, both modes verified 241,376 datagrams per second on one ARM64 worker with 128 slots of 4,288 bytes.
+In a separate count, multishot used one receive submission for 8,448,160 datagrams. Single receives used one per datagram.
+The CPU, tail latency and resident memory comparisons were inconclusive.
 
 ## Dropped, forgotten, and cancelled operations
 

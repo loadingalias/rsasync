@@ -935,6 +935,11 @@ impl Kind {
         matches!(self, Self::Recv | Self::Selected) || self.reads_datagram()
     }
 
+    /// These receives select a buffer from the driver's pool on arrival.
+    const fn needs_pool(self) -> bool {
+        matches!(self, Self::Selected | Self::RecvSelectedFrom | Self::RecvBatch)
+    }
+
     /// Whether the operation is a batch of linked entries, one completion for each, in order.
     pub(crate) const fn batch(self) -> bool {
         matches!(self, Self::SendBatch | Self::RecvBatch)
@@ -1138,7 +1143,6 @@ pub struct Refused<T> {
 
 impl<T> Refused<T> {
     /// A refusal with `reason` that gives `value` back.
-    #[cfg(local_io)]
     pub(crate) const fn new(reason: Reason, value: T) -> Self {
         Self { reason, value }
     }
