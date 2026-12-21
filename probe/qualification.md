@@ -444,7 +444,7 @@ python3 -u -I probe/udp.py "$revision" target/udp.json
    Verify that rate for a full window on each path. This calibration gives no saturation claim.
 4. Schedule 90% of the lower verified rate. Check both paths at 125% of that offer, rounded up.
    Count RECVMSG submissions at the scheduled offer in separate runs. Keep tracing off for the 12 timing pairs.
-   The same runs sample user and kernel instructions by function on the receiver CPU. A failed profile invalidates nothing.
+   One more run per path samples user and kernel instructions by function on the receiver CPU. It counts nothing else.
 5. Use five seconds of warmup and 30 seconds of scheduled work for each process.
    Use seed 615 before the pairs. Use seeds 616 through 627 for the pairs. Reverse the order each time.
    Count latency from the scheduled burst to verification of the received payload and metadata.

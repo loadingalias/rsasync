@@ -386,6 +386,12 @@ def observe(row, probe=PROBE, cpus=None):
             if SUBMIT in events:
                 row["task"] += ["-e", SUBMIT, "--filter", "opcode == 10"]
             row["cpu"] = perf + ["-C", ",".join(map(str, cpus[0])), "-e", ",".join(HARDWARE)]
+            profiled = row["stage"] == "profile"
+            if profiled:
+                # The VM has too few counters to sample and count in one observation.
+                sampled = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "perf.data"
+                row["cpu"] = ["sudo", "-n", "perf", "record", "-C", str(cpus[0][0]), "-c", "1000003", "-o",
+                              str(sampled), *(arg for event in HARDWARE for arg in ("-e", event))]
             if row.get("recorder") == "receiver":
                 events += (COMPLETE,)
                 filters = receiver_filters(row, server, cpus[0][0])
@@ -393,13 +399,6 @@ def observe(row, probe=PROBE, cpus=None):
             for key in ("task", "cpu"):
                 monitors[key] = stack.enter_context(process(*row[key], "--", "sleep", str(duration + 4),
                                                             stderr=subprocess.PIPE, text=True))
-            if row["stage"] == "diagnostic":
-                # Where do the instructions go? A failed profile does not invalidate the counts.
-                sampled = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "perf.data"
-                profile = stack.enter_context(process(
-                    "sudo", "-n", "perf", "record", "-C", str(cpus[0][0]), "-c", "1000003", "-o", str(sampled),
-                    *(arg for event in HARDWARE for arg in ("-e", event)), "--", "sleep", str(duration + 4),
-                    stderr=subprocess.PIPE, text=True))
             time.sleep(0.5)
             require(all(m.poll() is None for m in monitors.values()), "perf exited before UDP startup")
         server.stdin.write(b"!")
@@ -430,14 +429,11 @@ def observe(row, probe=PROBE, cpus=None):
             for name, m in monitors.items():
                 row[name + "_log"] = raw = m.communicate(timeout=10)[1]
                 require(m.returncode == 0, raw)
-                if name != "kernel":
+                if name == "task" or name == "cpu" and not profiled:
                     row["counts"].update(rec["counters"](raw, events if name == "task" else HARDWARE))
-            if row["stage"] == "diagnostic":
-                row["profile_log"] = profile.communicate(timeout=10)[1]
-                report = subprocess.run(["sudo", "-n", "perf", "report", "-f", "--stdio", "--no-children", "--sort",
-                                         "symbol", "--percent-limit", "0.2", "-i", str(sampled)],
-                                        capture_output=True, text=True, timeout=60)
-                row["profile"] = report.stdout or report.stderr
+            if profiled:
+                row["profile"] = rec["output"]("sudo", "-n", "perf", "report", "-f", "--stdio", "--no-children",
+                                               "--sort", "symbol", "--percent-limit", "0.2", "-i", str(sampled))
         server.stdin.write(b".")
         row["exit"] = server.wait(timeout=5)
         require(row["exit"] == 0, "UDP shutdown failed")
@@ -701,6 +697,10 @@ def series(data, args):
         run("headroom", side, (5 * offer + 3) // 4)
         diag = run("diagnostic", side, offer)
         diag["submissions_per_segment"] = diag["counts"][SUBMIT] / diag["result"]["verified"]
+        try:
+            print(run("profile", side, offer)["profile"], flush=True)
+        except (ValueError, subprocess.SubprocessError) as error:
+            print("no profile:", error, flush=True)
     print("checked headroom and counters at", offer, "bursts/s per worker", flush=True)
     pairs = []
     for pair in range(12):
