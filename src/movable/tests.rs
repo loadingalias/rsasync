@@ -27,12 +27,13 @@ use super::{
     Child, Directory, File, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket,
 };
 use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
+use crate::driver::tests::{assert_waiting, held};
 use crate::driver::{
     Backend, Close, Config, Datagram, Datagrams, ECANCELED, Reason, SendCount, SendLimits, TcpOptions, UdpOptions,
 };
-use crate::driver::{Cache, Length, OpenOptions, SyncMode, WriteMode};
+use crate::driver::{Cache, Delivery, Length, OpenOptions, SyncMode, WriteMode};
 use crate::driver::{ChildOptions, End, Escalation, Regions, Signal, SignalChildError, Stale, Tree};
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, WorkerId};
 use crate::sync::Arc;
 use crate::task::tests::{next_wake, wake_after};
 use crate::task::{self, JoinHandle, Outcome};
@@ -83,10 +84,6 @@ fn client(addressed: &mpsc::Receiver<SocketAddr>) -> net::TcpStream {
 /// The worker that polled the task before [`leave`] stays blocked until this value drops.
 pub(crate) struct Blocked(#[expect(dead_code, reason = "the drop of the sender ends the block")] mpsc::Sender<()>);
 
-/// Moves the task that awaits it to the other worker of the pool, and keeps the worker that it
-/// left blocked until the result drops. A worker that is blocked turns no driver, so an operation
-/// that it homes makes no progress.
-///
 /// Blocks the thread of the local task that calls it until the drop of the sender of `blocked`,
 /// in a use of the driver of its worker: no other worker harvests that driver meanwhile (R537), so
 /// each operation there waits for its home.
@@ -96,6 +93,9 @@ fn hold_home(blocked: &mpsc::Receiver<()>) {
     assert_matches!(waited, Ok(true), "the blocker holds the driver of its worker");
 }
 
+/// Move to the other worker. The driver can turn before the local task holds it, so a previous
+/// operation can already have ended when the task moves.
+///
 /// The task spawns a local task, which stays on the worker of this poll. That worker polls it
 /// after its movable tasks: it starts a thread and then blocks the worker, in a use of its driver
 /// ([`hold_home`]). The thread wakes the movable task. The wake comes from no worker, so it queues
@@ -121,15 +121,6 @@ pub(crate) async fn leave() -> Blocked {
         Poll::Pending
     })
     .await;
-    Blocked(release)
-}
-
-/// Blocks the worker of this thread with a local task, after the poll that calls it, until the
-/// drop of the result, in a use of its driver ([`hold_home`]).
-fn block() -> Blocked {
-    let (release, blocked) = mpsc::channel::<()>();
-    let blocker = task::spawn_local(async move { hold_home(&blocked) });
-    drop(blocker.unwrap());
     Blocked(release)
 }
 
@@ -844,39 +835,64 @@ fn the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_o
     assert_matches!(task.join_blocking(), Outcome::Completed(bytes) if bytes == b"abc");
 }
 
-/// A dropped send runs on at its home. A send that starts on the other worker waits for it, so
-/// the bytes of the stream keep their order when the two sends have different homes. Both workers
-/// are blocked, so no parked worker harvests the home of the first send, and that send is not in
-/// the kernel when the second one starts. The first send is vectored: a send that the stream takes
-/// whole ends in its call, at no home.
-fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backend: Backend) {
-    let runtime = runtime(backend);
+/// Stop the local worker in the poll that drops the first send. No other worker drives its
+/// operations. With native delivery the send still waits for submission. With controlled delivery
+/// the backend sent the bytes, and the next turn will publish the completion. Await `resume`
+/// to let the worker take that turn.
+fn dropped_send(
+    backend: Backend,
+    delivery: Delivery,
+) -> (Runtime, net::TcpStream, TcpStream, impl Future<Output = ()>) {
+    const LIMIT: Duration = Duration::from_secs(10);
+    let config = Config::new().backend(backend).delivery(delivery);
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .movable_workers(1)
+        .driver(config)
+        .build()
+        .unwrap();
     let (address, addressed) = mpsc::channel();
-    let (blocks, blocking) = mpsc::channel();
+    let (give, take) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let first = runtime
+        .handle()
+        .unwrap()
+        .spawn_on(WorkerId::new(0), move || async move {
+            let (_listener, mut stream) = accepted(address).await;
+            let send = stream.send_vectored(regions(b"first")).unwrap();
+            let id = send.id().unwrap();
+            drop(send);
+            if delivery == Delivery::Controlled {
+                assert_eq!(task::with_driver(id, held).unwrap().unwrap(), 5);
+            }
+            give.send(stream).unwrap();
+            wait.recv_timeout(LIMIT).unwrap();
+            task::with_driver((), |driver, ()| driver.turn()).unwrap().unwrap();
+        })
+        .unwrap();
+    let peer = client(&addressed);
+    let stream = take.recv_timeout(LIMIT).unwrap();
+    let resume = async move {
+        release.send(()).unwrap();
+        assert_matches!(first.join().await, Outcome::Completed(()));
+    };
+    (runtime, peer, stream, resume)
+}
+
+/// The second worker waits for the completion of the dropped send before it sends its bytes.
+fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backend: Backend) {
+    let (runtime, mut client, mut stream, resume) = dropped_send(backend, Delivery::Native);
     let task = runtime
         .handle()
         .unwrap()
         .spawn_movable(async move {
-            let (_listener, mut stream) = accepted(address).await;
-            drop(stream.send_vectored(regions(b"first")).unwrap());
-            let blocked = leave().await;
             let second = stream.send(Lease::from(b"second".to_vec())).unwrap();
-            // The test ends both blocks after it saw that no byte came.
-            blocks.send((blocked, block())).unwrap();
+            task::with_driver(second.id().unwrap(), assert_waiting).unwrap();
+            resume.await;
             let (sent, _lease) = second.await.unwrap();
             sent.unwrap()
         })
         .unwrap();
-    let mut client = client(&addressed);
-    let blocked = blocking.recv().unwrap();
-    client.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-    let early = client.read(&mut [0; 16]);
-    assert!(
-        early.is_err(),
-        "a send ran before the first send of its direction: {early:?}"
-    );
-    client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    drop(blocked);
     let mut bytes = [0; 11];
     client.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"firstsecond");
@@ -1201,31 +1217,53 @@ fn regions(bytes: &[u8]) -> crate::driver::Regions {
     regions
 }
 
-/// A close takes the dropped sends of both workers. The second send waits for the first one, so
-/// the close ends it before its start. The first send ran, and the close cancelled it, so the
-/// close reports its bytes: the caller cannot know its framing. The peer reads only those bytes.
-/// The first send is vectored: a send that the stream takes whole ends in its call, at no home.
+/// The close cancels the waiting send before the first worker publishes its completion.
 fn a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers(backend: Backend) {
-    let runtime = runtime(backend);
-    let (address, addressed) = mpsc::channel();
+    let (runtime, mut client, mut stream, resume) = dropped_send(backend, Delivery::Controlled);
     let task = runtime
         .handle()
         .unwrap()
         .spawn_movable(async move {
-            let (_listener, mut stream) = accepted(address).await;
-            drop(stream.send_vectored(regions(b"first")).unwrap());
-            let blocked = leave().await;
-            drop(stream.send(Lease::from(b"second".to_vec())).unwrap());
-            let close = stream.close().unwrap();
-            drop(blocked);
+            let second = stream.send(Lease::from(b"second".to_vec())).unwrap();
+            task::with_driver(second.id().unwrap(), assert_waiting).unwrap();
+            drop(second);
+            let mut close = stream.close().unwrap();
+            task::with_driver((), |driver, ()| driver.turn()).unwrap().unwrap();
+            assert!(poll_once(&mut close).await.is_pending());
+            resume.await;
             close.await.unwrap().sent()
         })
         .unwrap();
-    let mut client = client(&addressed);
-    assert_matches!(task.join_blocking(), Outcome::Completed(SendCount::Sent(5)));
     let mut bytes = Vec::new();
     client.read_to_end(&mut bytes).unwrap();
-    assert_eq!(bytes, b"first");
+    assert_matches!(
+        (task.join_blocking(), bytes.as_slice()),
+        (Outcome::Completed(SendCount::Sent(5)), b"first")
+    );
+}
+
+/// The first completion lets the second send start. Close after the backend sends all six bytes
+/// and before the driver publishes that result. The count includes both sends.
+fn a_close_on_another_worker_counts_both_dropped_sends_after_both_ran(backend: Backend) {
+    let (runtime, mut client, mut stream, resume) = dropped_send(backend, Delivery::Controlled);
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            resume.await;
+            let second = stream.send(Lease::from(b"second".to_vec())).unwrap();
+            let id = second.id().unwrap();
+            drop(second);
+            assert_eq!(task::with_driver(id, held).unwrap().unwrap(), 6);
+            stream.close().unwrap().await.unwrap().sent()
+        })
+        .unwrap();
+    let mut bytes = Vec::new();
+    client.read_to_end(&mut bytes).unwrap();
+    assert_matches!(
+        (task.join_blocking(), bytes.as_slice()),
+        (Outcome::Completed(SendCount::Sent(11)), b"firstsecond")
+    );
 }
 
 /// The completions of one turn of a driver make several tasks ready at one worker. That worker
@@ -2531,6 +2569,7 @@ backends! {
     a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread,
     a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_one,
     a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers,
+    a_close_on_another_worker_counts_both_dropped_sends_after_both_ran,
     the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_ready,
     a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket,
     the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_peer_stream,

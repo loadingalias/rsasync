@@ -286,9 +286,20 @@ impl Bound {
     }
 }
 
+/// Check that the operation still waits for submission after a turn at its home.
+#[cfg(movable_io)]
+pub(crate) fn assert_waiting(driver: &mut Driver, id: OperationId) {
+    assert_eq!(driver.resources.driver, id.driver);
+    driver.turn().unwrap();
+    assert!(
+        driver.following.contains(&id.op),
+        "{id:?} did not wait for the earlier send"
+    );
+}
+
 /// Turns `driver` until its control keeps a completion of `id`, and gives the result of the first
 /// one. The hold stays.
-pub(super) fn held(driver: &mut Driver, id: OperationId) -> io::Result<u32> {
+pub(crate) fn held(driver: &mut Driver, id: OperationId) -> io::Result<u32> {
     let bound = Bound::new();
     loop {
         // The turn takes the completion into the control, so the look comes before each wait.
