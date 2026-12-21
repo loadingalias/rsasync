@@ -447,6 +447,7 @@ impl Backing {
     ///
     /// Returns the original backing if `len` exceeds its initialized length.
     #[expect(unsafe_code, reason = "the new start stays inside the backing or at its end")]
+    #[inline]
     pub fn discard_prefix(self, len: usize) -> Result<Self, Self> {
         let Some(rest) = self.initialized.checked_sub(len) else {
             return Err(self);

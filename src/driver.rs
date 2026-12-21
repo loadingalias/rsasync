@@ -3904,17 +3904,17 @@ impl Driver {
             let record = resources.of_record(cqe.user_data);
             // Only a receive that selects a buffer finds the kernel ring empty. A send or an
             // accept that the kernel refuses with `ENOBUFS` must not grow the ring.
-            let tag = OpId::from_user_data(cqe.user_data).and_then(|id| table.resources(id));
+            let tag = || OpId::from_user_data(cqe.user_data).and_then(|id| table.resources(id));
             #[cfg(linux_kernel)]
             let receives = matches!(record, Some((resource, Half::Read)) if !resources.accepts.owns(resource));
             #[cfg(not(linux_kernel))]
             let receives = matches!(record, Some((_, Half::Read)));
             if cqe.res == -tcp::ENOBUFS
-                && (receives || tag.is_some_and(|tag| matches!(tag.kind, Kind::Selected | Kind::RecvSelectedFrom)))
+                && (receives || tag().is_some_and(|tag| matches!(tag.kind, Kind::Selected | Kind::RecvSelectedFrom)))
                 && let Some(selected) = selected.as_mut()
             {
                 #[cfg(linux_kernel)]
-                let selected = if tag.is_some_and(|tag| tag.group == crate::uring::REGIONS)
+                let selected = if tag().is_some_and(|tag| tag.group == crate::uring::REGIONS)
                     && let Some(regions) = &mut resources.regions
                 {
                     &mut regions.buffers
