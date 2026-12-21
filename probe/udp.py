@@ -393,6 +393,13 @@ def observe(row, probe=PROBE, cpus=None):
             for key in ("task", "cpu"):
                 monitors[key] = stack.enter_context(process(*row[key], "--", "sleep", str(duration + 4),
                                                             stderr=subprocess.PIPE, text=True))
+            if row["stage"] == "diagnostic":
+                # Where do the instructions go? A failed profile does not invalidate the counts.
+                sampled = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "perf.data"
+                profile = stack.enter_context(process(
+                    "sudo", "-n", "perf", "record", "-C", str(cpus[0][0]), "-c", "1000003", "-o", str(sampled),
+                    *(arg for event in HARDWARE for arg in ("-e", event)), "--", "sleep", str(duration + 4),
+                    stderr=subprocess.PIPE, text=True))
             time.sleep(0.5)
             require(all(m.poll() is None for m in monitors.values()), "perf exited before UDP startup")
         server.stdin.write(b"!")
@@ -425,6 +432,12 @@ def observe(row, probe=PROBE, cpus=None):
                 require(m.returncode == 0, raw)
                 if name != "kernel":
                     row["counts"].update(rec["counters"](raw, events if name == "task" else HARDWARE))
+            if row["stage"] == "diagnostic":
+                row["profile_log"] = profile.communicate(timeout=10)[1]
+                report = subprocess.run(["sudo", "-n", "perf", "report", "-f", "--stdio", "--no-children", "--sort",
+                                         "symbol", "--percent-limit", "0.2", "-i", str(sampled)],
+                                        capture_output=True, text=True, timeout=60)
+                row["profile"] = report.stdout or report.stderr
         server.stdin.write(b".")
         row["exit"] = server.wait(timeout=5)
         require(row["exit"] == 0, "UDP shutdown failed")
