@@ -199,13 +199,17 @@ A batch takes queued datagrams first. A new batch submission still uses linked r
 ### When to use multishot
 
 Keep single receives unless multishot improves your workload. A lower submission count alone does not establish a CPU saving.
-The [loopback comparisons](../../probe/qualification.md#r615--udp-receive-modes) used one local io_uring worker on Linux 7.0 at 90% of the lower calibrated rate.
-Each burst contained 32 datagrams of 1,200 bytes.
+The [loopback comparisons](../../probe/qualification.md#r615--udp-receive-modes) used one local io_uring worker on Linux 7.0.
+Each burst contained 32 datagrams of 1,200 bytes. The load is a share of the lower calibrated rate.
 
 | Setting | Multishot compared with single receives |
 | --- | --- |
-| GRO, 64 KiB of payload space per slot (`cfc149f`) | One receive delivered all 32 datagrams. CPU time per datagram fell 3.2% on x64 and 1.8% on ARM64. Both passed p99 and p99.9 checks. Socket memory was inconclusive. |
-| No GRO, ARM64, 128 slots of 4,288 bytes each (`ea001f1`) | Both verified 241,376 datagrams/s. In a separate count, multishot used one submission for 8,448,160 datagrams. Single receives used one per datagram. CPU, tail latency, resident memory and socket memory were inconclusive. |
+| GRO, 90% load, 64 KiB of payload space per slot (`cfc149f`) | One receive delivered all 32 datagrams. CPU time per datagram fell 3.2% on x64 and 1.8% on ARM64. Both passed p99 and p99.9 checks. Socket memory was inconclusive. |
+| No GRO, 90% load, ARM64, 128 slots of 4,288 bytes each (`ea001f1`) | Both verified 241,376 datagrams/s. In a separate count, multishot used one submission for 8,448,160 datagrams. Single receives used one per datagram. CPU, tail latency, resident memory and socket memory were inconclusive. |
+| No GRO, 50% load, x64, the same slots (`cdac7ee`) | Both verified 189,376 datagrams/s. CPU time per datagram fell 5.0%. p99 rose from 71.6 to 80.5 µs and p99.9 from 82.7 to 90.6 µs. Both tail checks failed. |
+| No GRO, 50% load, ARM64, the same slots (`cdac7ee`) | Both verified 123,008 datagrams/s. CPU, tail latency and resident memory were inconclusive. |
+
+Without GRO, 90% load left the one sender core no reserve, so the later runs used 50%.
 
 ## Dropped, forgotten, and cancelled operations
 
