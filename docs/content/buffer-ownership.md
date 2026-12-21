@@ -246,8 +246,11 @@ Each extra pool costs one more shared state and can have idle slots while anothe
 - `Pool::acquire` gives a free slot, or refuses with `PoolEmpty`. It allocates nothing. The backing
   has the capacity of the slot size and the allocation size of the rounded slot size, and none of
   its bytes are initialized.
-- The slot is exclusive: only its backing writes it. A `Lease` of the backing counts its views in
-  the slot, so the lease and its views allocate nothing.
+- Only the backing can write its part of a slot. A lease and its views share a count in the slot and allocate nothing.
+- `pool.owns_exclusively(&mut lease)` checks that only this lease owns a slot of this pool.
+  A clone, a second view or a writable part prevents exclusive use.
+  Move the lease into the operation before you make another view.
+  [Windows Registered I/O](iocp.md#registered-io) checks this for each send.
 - The last backing, lease, or view returns the slot on any thread without an allocation or a lock.
   A slot never waits for an epoch or a reclaimer. The last return can also drop the arena
   on that thread. Include the cost of a wake and the arena's destructor where they apply.

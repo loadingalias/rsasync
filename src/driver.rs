@@ -1058,7 +1058,8 @@ pub enum Reason {
     /// this refusal.
     #[cfg(local_io)]
     NoDriver,
-    /// The driver has no provided buffers ([`Driver::provide`]).
+    /// The driver has no provided buffers ([`Driver::provide`]). A Windows registered
+    /// send needs a nonempty lease that owns its pool slot alone. A receive needs space.
     Buffers,
     /// Each resource slot of the driver is in use.
     Resources,

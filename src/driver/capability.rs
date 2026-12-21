@@ -201,7 +201,7 @@ pub enum Call {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Route {
-    /// A Winsock Registered I/O request. Its entry arrives through a port notification.
+    /// Winsock Registered I/O. The driver polls the queue and arms a port notification before a wait.
     #[cfg(target_os = "windows")]
     Registered,
     /// An entry of the ring: io_uring on Linux, and the I/O ring on Windows ([`Backend::IoRing`]).

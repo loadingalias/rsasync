@@ -592,6 +592,23 @@ impl Pool {
         unsafe { Backing::from_raw_parts(ptr, capacity, 0, stride, release) }
     }
 
+    /// Whether `lease` is the only owner of a slot of this pool. A view can own the
+    /// slot alone after all other views and writable parts drop. Move the lease straight
+    /// into an operation that needs the whole slot. A new clone ends exclusivity.
+    #[must_use]
+    pub fn owns_exclusively(&self, lease: &mut super::Lease) -> bool {
+        let super::Owner::Shared(super::Shared::Slot(slot)) = &lease.owner else {
+            return false;
+        };
+        // The exclusive borrow rules out a first clone in progress. The exchange observes
+        // the latest count and acquires the last release of any other owner.
+        slot.pool == self.shared
+            && (slot.alone.load(Ordering::Relaxed)
+                || self.shared().counts[slot.index as usize]
+                    .compare_exchange(1, 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok())
+    }
+
     /// Asks the next return of a slot, on any thread, to wake `waker` one time, when the home
     /// finds no free slot. Gives [`Arm::Returned`] when a slot is free: then the next acquire
     /// gives it. A later arm replaces the waker, and [`disarm`](Self::disarm) or a drop of the

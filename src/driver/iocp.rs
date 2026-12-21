@@ -1224,8 +1224,8 @@ impl Port {
     /// whether a wake came.
     #[expect(unsafe_code, reason = "the kernel writes the event array")]
     fn poll(&mut self, timeout: u32) -> io::Result<bool> {
-        if let Some(state) = &mut self.rio {
-            state.arm()?;
+        if self.rio.is_some() {
+            self.poll_rio(timeout)?;
         }
         let capacity = u32::try_from(self.events.len()).unwrap_or(u32::MAX);
         let mut removed = 0;
@@ -1312,23 +1312,29 @@ impl Port {
             self.file_ended(index, result);
             return;
         }
-        // A send that failed after it transferred bytes gives their count, so the driver reports
-        // the exact progress: a dropped send fails its direction. The cancel of a close aborts the
-        // connection of a send that runs (the cancel of a consumer reaches no such send), and its
-        // packet gives no count, also when bytes went, so the send gives the abort and no count.
-        let sends = matches!(opcode, ring::IORING_OP_SEND | ring::IORING_OP_WRITEV);
         if sys::nt_warning(status) {
             self.truncated(index);
         }
-        let result = if !sys::nt_error(status) || (sends && bytes > 0) {
-            Ok(bytes)
+        let result = if sys::nt_error(status) {
+            Self::socket_error(opcode, bytes, failure(fd, overlapped))
         } else {
-            match failure(fd, overlapped) {
-                super::ECANCELED if sends => Err(sys::WSAECONNABORTED),
-                error => Err(error),
-            }
+            Ok(bytes)
         };
         self.ended(index, result);
+    }
+
+    /// A failed TCP send can report a transferred prefix. A close can also abort the
+    /// call with no count even when bytes went. Report that progress as unknown.
+    fn socket_error(opcode: u8, bytes: u32, error: i32) -> Result<u32, i32> {
+        if matches!(opcode, ring::IORING_OP_SEND | ring::IORING_OP_WRITEV) {
+            if bytes > 0 {
+                return Ok(bytes);
+            }
+            if error == super::ECANCELED {
+                return Err(sys::WSAECONNABORTED);
+            }
+        }
+        Err(error)
     }
 
     /// The slot whose `OVERLAPPED` is at `overlapped`.

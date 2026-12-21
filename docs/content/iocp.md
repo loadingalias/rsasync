@@ -54,14 +54,17 @@ They keep the existing IOCP path. The file backend does not change.
 4. Take a buffer with `driver.socket_buffer()`. If it returns `None`, wait for a slot to return.
    Use `socket.recv(&mut driver, buffer)` or `socket.recv_from(&mut driver, buffer)`.
    For a send, use `socket.send(&mut driver, lease)` or `socket.send_to(&mut driver, datagram)`.
-   A datagram needs a destination. Use a lease from this pool. One request reserves the whole slot, even for a view.
+   Give each datagram a destination. A receive needs free space. A send needs a nonempty lease from this pool.
+   Drop all other views and writable parts of the slot before a send.
+   If you make a view from a temporary lease, finish that statement before the send.
+   `Reason::Buffers` returns your input so you can correct it.
 5. Use `let (mut reader, mut writer) = socket.split()` to run a receive and a send together.
    Post the receive and turn the driver before you send. UDP can lose a reply if no receive waits.
 6. Call `socket.close(&mut driver)` and drive its result. Call `driver.teardown()` to end the driver.
 
 Each socket gets one request queue on first use. A refusal gives `Reason::Register` and returns your input.
 The first use can fail when the driver has more active registered sockets than pool slots.
-A notification on the completion port tells the driver to read the completion queue.
+A driver turn reads ready entries directly. Before it waits, the driver asks the completion port to wake it.
 Only the entry for that request ends the use of its buffer.
 Winsock cannot cancel one RIO request. A receive can still take bytes after you drop its future.
 Close ends the socket and waits for each outstanding entry. A forgotten future cannot release the slot early.
@@ -69,8 +72,9 @@ Close ends the socket and waits for each outstanding entry. A forgotten future c
 Run `cargo run --locked --release -p probe -- rio` on Windows to compare both paths on loopback.
 It checks each numbered echo and reports the mean send and receive times in nanoseconds per batch.
 Receive time includes submission and the wait after the send completes.
-On Windows Server 2025 x64, registered TCP sends took longer at this depth.
-The median exchange time fell for both protocols. Measure your workload before you select RIO.
+On Windows Server 2025 x64 loopback, RIO reduced median exchange time by 6.6% for TCP and 12.8% for UDP.
+The TCP send alone took 4.7% longer. This test had one exchange in flight.
+Measure your workload before you select RIO.
 
 ## How each operation runs
 

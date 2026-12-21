@@ -13,7 +13,7 @@ use std::os::windows::io::{AsRawSocket as _, RawSocket};
 use rssocket::{AF_INET, SockAddrInet};
 
 use super::{Overlapped, Port, idle, last_error, pointer, ring, sys, u32_len};
-use crate::buffer::{Backing, Buffer as _, Pool, PoolRefused};
+use crate::buffer::{Backing, Buffer as _, Lease, Pool, PoolRefused};
 use crate::capacity::{Budget, Permit};
 use crate::driver::out_of_memory;
 use crate::memory::items;
@@ -258,7 +258,7 @@ impl State {
         let relative = address.checked_sub(self.base)?;
         let index = relative / self.stride;
         let offset = u32::try_from(relative % self.stride).ok()?;
-        if offset.checked_add(len)? > self.bytes {
+        if len == 0 || offset.checked_add(len)? > self.bytes {
             return None;
         }
         let frame = self.frames.get(index)?;
@@ -333,7 +333,7 @@ impl State {
         self.pending -= 1;
         let truncated = sqe.opcode == ring::IORING_OP_RECVMSG && entry.status == sys::WSAEMSGSIZE;
         if entry.status != 0 && !truncated {
-            return Err(entry.status);
+            return Port::socket_error(sqe.opcode, entry.bytes, entry.status);
         }
         if sqe.opcode == ring::IORING_OP_RECVMSG {
             // SAFETY: the kernel returned the remote address. The message has room for
@@ -348,19 +348,6 @@ impl State {
             }
         }
         Ok(entry.bytes.min(frame.data.get().len))
-    }
-
-    #[expect(unsafe_code, reason = "only the home calls RIONotify and the queue is live")]
-    pub(super) fn arm(&mut self) -> io::Result<()> {
-        if self.pending > 0 && !self.armed {
-            // SAFETY: one notification at a time, with the same fixed OVERLAPPED.
-            let result = unsafe { self.functions.notify.expect("probed")(self.queue) };
-            if result != 0 {
-                return Err(io::Error::from_raw_os_error(result));
-            }
-            self.armed = true;
-        }
-        Ok(())
     }
 }
 
@@ -396,6 +383,12 @@ impl Port {
         Ok(())
     }
 
+    pub(in crate::driver) fn exclusive(&self, lease: &mut Lease) -> bool {
+        self.rio
+            .as_ref()
+            .is_some_and(|state| state.pool.owns_exclusively(lease))
+    }
+
     pub(in crate::driver) fn acquire(&mut self) -> Option<Backing> {
         self.rio.as_mut()?.pool.acquire().ok()
     }
@@ -427,6 +420,25 @@ impl Port {
             Ok(()) => slot.queued = true,
             Err(error) => self.ended(index, Err(error)),
         }
+    }
+
+    /// Poll ready entries directly. Once armed, only the packet may end the notification.
+    #[expect(unsafe_code, reason = "only the home arms the live completion queue")]
+    pub(super) fn poll_rio(&mut self, timeout: u32) -> io::Result<()> {
+        let state = self.rio.as_mut().expect("the port has a registered pool");
+        if state.pending == 0 || state.armed {
+            return Ok(());
+        }
+        if timeout == 0 {
+            return self.drain_rio();
+        }
+        // SAFETY: one notification at a time, with the same fixed OVERLAPPED.
+        let result = unsafe { state.functions.notify.expect("probed")(state.queue) };
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+        state.armed = true;
+        Ok(())
     }
 
     #[expect(unsafe_code, reason = "only the port dequeues from its own completion queue")]

@@ -14,10 +14,12 @@ use super::{
     Closed, Datagram, Driver, Error, Operation, ReadHalf, Reason, Refused, Resource, TcpOptions, TcpStream, UdpOptions,
     UdpSocket, WriteHalf, iocp, tcp, udp,
 };
-use crate::buffer::{Backing, Lease};
+use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use crate::capacity::Budget;
 
 /// A Windows socket for Registered I/O. Use buffers from [`Driver::socket_buffer`].
+/// A send requires a nonempty lease and sole ownership of its slot. Drop other views first.
+/// A receive requires spare capacity. Violating either rule gives [`Reason::Buffers`].
 /// Winsock has no individual cancel. A dropped receive can still take bytes for the next
 /// receive. Close the socket to end an outstanding request. Drive through the close result.
 #[derive(Debug)]
@@ -119,6 +121,33 @@ impl Driver {
         }
     }
 
+    fn prepare_read(&mut self, resource: Resource, buffer: Backing) -> Result<Backing, Refused<Backing>> {
+        if buffer.initialized() == buffer.capacity() {
+            return Err(Refused {
+                reason: Reason::Buffers,
+                value: buffer,
+            });
+        }
+        self.prepare_registered(resource, buffer)
+    }
+
+    // Winsock reserves the entire registration, including every sibling of a view.
+    fn prepare_send<T>(
+        &mut self,
+        resource: Resource,
+        mut value: T,
+        contents: impl FnOnce(&mut T) -> &mut Lease,
+    ) -> Result<T, Refused<T>> {
+        let lease = contents(&mut value);
+        if lease.initialized() == 0 || !self.queue.port().exclusive(lease) {
+            return Err(Refused {
+                reason: Reason::Buffers,
+                value,
+            });
+        }
+        self.prepare_registered(resource, value)
+    }
+
     fn prepare_registered<T>(&mut self, resource: Resource, value: T) -> Result<T, Refused<T>> {
         let Some(owned) = self.resources.get(resource) else {
             return Err(Refused {
@@ -181,7 +210,7 @@ impl<D: AsMut<ReadHalf>> Registered<TcpStream, D> {
         buffer: Backing,
     ) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
         let reader = self.0.as_mut();
-        let buffer = driver.prepare_registered(reader.resource, buffer)?;
+        let buffer = driver.prepare_read(reader.resource, buffer)?;
         driver.recv(reader, buffer)
     }
 }
@@ -198,7 +227,7 @@ impl<D: AsMut<WriteHalf>> Registered<TcpStream, D> {
         lease: Lease,
     ) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
         let writer = self.0.as_mut();
-        let lease = driver.prepare_registered(writer.resource, lease)?;
+        let lease = driver.prepare_send(writer.resource, lease, |lease| lease)?;
         driver.send(writer, lease)
     }
 }
@@ -233,7 +262,7 @@ impl<D: AsMut<ReadHalf>> Registered<UdpSocket, D> {
         buffer: Backing,
     ) -> Result<Operation<'_, (io::Result<Received>, Backing)>, Refused<Backing>> {
         let reader = self.0.as_mut();
-        let buffer = driver.prepare_registered(reader.resource, buffer)?;
+        let buffer = driver.prepare_read(reader.resource, buffer)?;
         driver.recv_from(reader, buffer)
     }
 }
@@ -261,7 +290,7 @@ impl<D: AsMut<WriteHalf>> Registered<UdpSocket, D> {
             });
         }
         let writer = self.0.as_mut();
-        let datagram = driver.prepare_registered(writer.resource, datagram)?;
+        let datagram = driver.prepare_send(writer.resource, datagram, |d| &mut d.contents)?;
         driver.send_to(writer, datagram)
     }
 }

@@ -379,6 +379,11 @@ files, IPC streams, [pipe ends, children and console events](iocp.md#pipe-ends-c
 The runtime supports `block_on`, [local workers](iocp.md#local-workers) and
 [movable workers](iocp.md#movable-workers). Windows has no reuse-port groups.
 
+[Registered I/O](iocp.md#registered-io) needs a driver that you turn yourself.
+Windows Server 2025 x86_64 passed the TCP and UDP tests for this path.
+For native ARM64 results, open the Windows ARM64 job for your commit in [CI](https://github.com/loadingalias/rsasync/actions/workflows/ci.yml).
+Look for `driver::suite::law::rio`. These tests require a registered socket and check that close waits for its last entry.
+
 On NTFS, the IoRing backend reads, writes, and syncs files on a version 3 ring.
 The route for each other file operation depends on the call.
 [IoRing files](iocp.md#ioring-files) and [IOCP files](iocp.md#files).
