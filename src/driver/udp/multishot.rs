@@ -56,16 +56,18 @@ pub(in crate::driver) fn prepare(buffer: &mut Backing) {
     unsafe { buffer.as_mut_ptr().write_bytes(0, PREFIX) };
 }
 
-/// Split a pool slot without moving its payload. A truncated packet has only the bytes in the completion.
+/// Read the header, then discard it without moving the payload. The slot keeps one owner.
+/// A truncated packet has only the bytes in the completion.
 #[expect(
     unsafe_code,
     reason = "the initialized prefix holds integers and byte arrays at any alignment"
 )]
 pub(in crate::driver) fn take(buffer: Backing) -> Option<(Backing, Received)> {
-    let (header, payload) = buffer.split_prefix(PREFIX).ok()?;
+    let header = buffer.bytes().get(..PREFIX)?;
     // SAFETY: the prefix has exactly the size of Output. The kernel wrote the header and
     // prepare initialized each byte that the kernel skipped. All bit patterns are valid.
     let out = unsafe { header.as_ptr().cast::<Output>().read_unaligned() };
+    let payload = buffer.discard_prefix(PREFIX).ok()?;
     let len = payload.initialized();
     if out.name_len > SockAddrInet::LEN || out.control_len as usize > Control::LEN || (out.payload_len as usize) < len {
         return None;

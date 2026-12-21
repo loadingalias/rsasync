@@ -183,6 +183,9 @@ Use `Backing::split_prefix(len)` if you must still write the prefix, for example
 It gives two independent writable regions. The first has exactly `len` bytes of capacity.
 [Incremental stream receives](driver-only.md#use-incremental-stream-buffers) use this split to keep the kernel's remaining bytes private.
 
+Use `Backing::discard_prefix(len)` when nothing reads the prefix again, for example a header that you already parsed.
+It returns the rest as one writable `Backing`. A pool slot keeps its one owner.
+
 - The lease and its views own the prefix after you freeze it. The rest owns the bytes after it: its initialized bytes
   first, and then the capacity after them.
 - A receive fills the rest. A later `freeze_prefix` or `Lease::from` freezes the next part. Each
@@ -190,8 +193,8 @@ It gives two independent writable regions. The first has exactly `len` bytes of 
 - The allocation is released one time, when the last view and the last rest drop, on any thread.
   Each part reports the allocation size of the whole.
 - A pool slot splits with no allocation. Another backing allocates one reference count at its
-  first split, and each later split of its rest shares it.
-- Both calls return the original backing if `len` exceeds the initialized length.
+  first split or discard, and each later split of its rest shares it.
+- Each call returns the original backing if `len` exceeds the initialized length.
 
 ```rust
 use rsasync::buffer::{Backing, Buffer, Lease, WriteLoan};

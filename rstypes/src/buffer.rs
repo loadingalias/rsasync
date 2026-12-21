@@ -15,6 +15,7 @@
 //!   owner, for example a `bytes::Bytes`. Its views share the backing with no copy, and the last
 //!   lease or view that drops releases the backing. [`Backing::freeze_prefix`] freezes only the
 //!   first bytes of a backing. [`Backing::split_prefix`] keeps both regions writable.
+//!   [`Backing::discard_prefix`] keeps only the rest.
 //! - A [`Pool`] gives slots of one size as backings, with no allocation, and charges all of them
 //!   to a budget. The last backing, lease, or view of a slot returns it to the pool, on any thread.
 //!
@@ -435,6 +436,31 @@ impl Backing {
             release: Release(Hook::Shared(owner)),
         };
         Ok((head, tail))
+    }
+
+    /// Discards the first `len` initialized bytes with no copy. The backing keeps the remaining
+    /// initialized bytes and spare capacity of the same allocation.
+    /// The only owner of a [`Pool`] slot stays its only owner, with no count.
+    /// A backing from a different source allocates its reference count as in [`Self::freeze_prefix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the original backing if `len` exceeds its initialized length.
+    #[expect(unsafe_code, reason = "the new start stays inside the backing or at its end")]
+    pub fn discard_prefix(self, len: usize) -> Result<Self, Self> {
+        let Some(rest) = self.initialized.checked_sub(len) else {
+            return Err(self);
+        };
+        let (ptr, capacity, allocation_size) = (self.ptr, self.capacity, self.allocation_size);
+        let owner = Shared::from(self);
+        Ok(Self {
+            // SAFETY: len <= initialized <= capacity.
+            ptr: unsafe { ptr.add(len) },
+            capacity: capacity - len,
+            initialized: rest,
+            allocation_size,
+            release: Release(Hook::Shared(owner)),
+        })
     }
 }
 

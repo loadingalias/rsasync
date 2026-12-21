@@ -447,3 +447,22 @@ fn a_prefix_longer_than_the_initialized_bytes_gives_the_backing_back_unchanged()
     let back = backing.freeze_prefix(4).unwrap_err();
     assert_eq!(facts(&back), before);
 }
+
+#[test]
+fn a_discarded_prefix_leaves_the_rest_in_place_and_releases_the_region_once() {
+    let releases = Arc::new(Releases::default());
+    let mut loan = WriteLoan::new(page(&releases));
+    backend_fill(&mut loan, b"HEADBODY");
+    let backing = loan.into_inner();
+    let (address, capacity) = (backing.as_ptr(), backing.capacity());
+    // A prefix longer than the initialized bytes changes nothing.
+    let backing = backing.discard_prefix(9).unwrap_err();
+    assert_eq!(facts(&backing), (address, 8, capacity));
+
+    let rest = backing.discard_prefix(4).unwrap();
+    assert_eq!(facts(&rest), (address.wrapping_add(4), 4, capacity - 4));
+    assert_eq!((rest.bytes(), rest.allocation_size()), (&b"BODY"[..], PAGE.size()));
+    assert_eq!(releases.count.load(Ordering::Relaxed), 0);
+    drop(rest);
+    assert_eq!(releases.count.load(Ordering::Relaxed), 1);
+}

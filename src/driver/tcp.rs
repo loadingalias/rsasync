@@ -3322,9 +3322,13 @@ impl Driver {
                 return Err(Refused::new(Reason::Unsupported, value));
             }
         }
-        // macOS has no segmentation offload, so a send with a segment size ends at its start.
-        let (value, held) = if entries == 1 && !kind.batch() && !(cfg!(target_vendor = "apple") && kind == Kind::SendTo)
-        {
+        // A multishot receive pushes no entry of its own. macOS has no segmentation offload, so a
+        // send with a segment size ends at its start.
+        let usual = entries == 1
+            && !kind.batch()
+            && !self.multishot(kind)
+            && !(cfg!(target_vendor = "apple") && kind == Kind::SendTo);
+        let (value, held) = if usual {
             match self.start_usual(resource, tag, value, held) {
                 Ok(completion) => return Ok(completion),
                 Err(general) => general,
@@ -3402,6 +3406,7 @@ impl Driver {
     /// nothing, and has no failed send, and the table and the queue have room. The operation then
     /// submits now, with one look at its resource, and its record and its entry are written in one
     /// step. Gives `value` and `held` back for the general start otherwise, with no change.
+    /// The caller keeps a multishot receive away: that receive pushes no entry.
     fn start_usual<P, H: FnOnce(P) -> Held>(
         &mut self,
         resource: Resource,
@@ -3412,7 +3417,6 @@ impl Driver {
         let kind = tag.kind;
         #[cfg(local_io)]
         let consumer = self.consumer();
-        let multi = self.multishot(kind);
         #[cfg(linux_kernel)]
         if kind == Kind::Accept && self.resources.accepts.pending(resource) {
             return Err((value, held));
@@ -3452,7 +3456,7 @@ impl Driver {
         let clear = directions.kept.is_none()
             && directions.sent == Sent::Ok
             && !(kind.writes() && directions.record_holds())
-            && !(kind.reads_socket() && (directions.receives_here() || multi));
+            && !(kind.reads_socket() && directions.receives_here());
         // The state of the operations of the resource can hold this one from now on.
         directions.operated = true;
         let Some(direction) = directions

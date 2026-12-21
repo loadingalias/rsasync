@@ -273,6 +273,26 @@ fn a_split_slot_allocates_nothing_and_returns_after_its_last_part() {
 }
 
 #[test]
+fn a_slot_with_a_discarded_prefix_allocates_nothing_and_returns_at_its_drop() {
+    let budget = budget();
+    let mut pool = pool(&budget, 1);
+    let mut loan = WriteLoan::new(pool.acquire().unwrap());
+    loan.fill_from(b"HEADBODY");
+    let backing = loan.into_inner();
+    let (address, capacity) = (backing.as_ptr().addr(), backing.capacity());
+    let (rest, made) = allocations(|| backing.discard_prefix(4).unwrap());
+    assert_eq!(made, 0);
+    assert_eq!(
+        (rest.as_ptr().addr(), rest.bytes(), rest.capacity()),
+        (address + 4, &b"BODY"[..], capacity - 4)
+    );
+    assert_eq!(pool.acquire().unwrap_err(), PoolEmpty);
+    drop(rest);
+    // The whole slot returns, at its first address.
+    assert_eq!(pool.acquire().unwrap().as_ptr().addr(), address);
+}
+
+#[test]
 fn a_later_split_of_a_heap_backing_allocates_nothing() {
     let backing = Backing::from(b"ABCDEF".to_vec());
     let ((first, rest), one) = allocations(|| backing.freeze_prefix(2).unwrap());
