@@ -1,13 +1,11 @@
 # UDP on the driver
 
-This page is the reference for UDP on the io_uring driver, `rsasync::driver::Driver`: each
-operation, its result, the batch report, the truncation rule, and what happens when you drop or
-forget a future. [Drive the I/O driver yourself](driver-only.md) tells how to start, turn, and end
-the driver. For datagram I/O on a socket of another runtime, with no driver, see
-[Datagram I/O on any socket](datagram-io.md): both use the same metadata and the same control
-messages. Ordinary sends also run on [macOS](kqueue.md) and [Windows](iocp.md#udp).
-On Windows, [Registered I/O](iocp.md#registered-io) can send and receive one datagram with its peer address.
-The [zero-copy send](#request-a-zero-copy-send) requires Linux and io_uring.
+Use the [driver](driver-only.md), a [local task](#use-udp-from-a-task) or a [movable task](#use-udp-from-a-movable-task).
+For sockets you own, use [datagram I/O](datagram-io.md). Both interfaces share metadata and control messages.
+
+Linux supports [zero-copy sends](#request-a-zero-copy-send) on io_uring and experimentally on [epoll](epoll.md#zero-copy-sends).
+See [kqueue](kqueue.md) for macOS and [IOCP](iocp.md#udp) for Windows.
+Windows [Registered I/O](iocp.md#registered-io) supports one peer address per datagram.
 
 ## Operations
 
@@ -95,12 +93,13 @@ datagram with a segment size ([the kqueue backend](kqueue.md#udp-has-no-segmenta
 
 ## Request a zero-copy send
 
-Use `send_to` by default. To request a zero-copy send on Linux, check [`Feature::ZeroCopySend`](capability-report.md).
-On [epoll](epoll.md#zero-copy-sends), this path is experimental. The size measurements below used io_uring.
-No measured size showed a clear gain on both architectures. Between two hosts on Linux 7.0, a datagram of
-1,200 bytes used 1.1 to 1.2 times more CPU than with `send_to`. From the registered pool, a datagram of 4,096 to
-8,192 bytes used 1.1 to 1.2 times less CPU, on ARM64 or on x64, not on both at one size.
-A socket or device can still copy the data. No size threshold selects this path automatically.
+Use `send_to` by default. On Linux, check [`Feature::ZeroCopySend`](capability-report.md) before requesting zero-copy.
+The socket or device can still copy data. The driver never switches to zero-copy based on datagram size.
+
+On io_uring, no size showed a clear gain on both ARM64 and x86_64.
+Between two Linux 7.0 hosts, 1,200-byte datagrams cost 10% to 20% more CPU than `send_to`.
+Registered buffers reduced CPU use at some sizes from 4,096 to 8,192 bytes. The winning sizes differed by architecture.
+These measurements apply only to io_uring.
 
 1. Call `let (sent, release) = driver.send_to_zero_copy(&mut socket, datagram)?;`.
    A local task can call `socket.send_to_zero_copy(datagram)` or use the write half.

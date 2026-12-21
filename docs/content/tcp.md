@@ -1,10 +1,8 @@
 # TCP on the driver
 
-This page is the reference for TCP on the io_uring driver, `rsasync::driver::Driver`: each
-operation, its result, and what happens when you drop, forget, or cancel its future.
-[Drive the I/O driver yourself](driver-only.md) tells how to start, turn, and end the driver. The
-same operations run on macOS, on the [kqueue backend](kqueue.md), and on Windows, on the
-[IOCP backend](iocp.md). Windows also has [Registered I/O](iocp.md#registered-io) for connections that you open.
+Use the [driver](driver-only.md), a [local task](#use-tcp-from-a-task) or a [movable task](#use-tcp-from-a-movable-task).
+Linux uses io_uring or [epoll](epoll.md). macOS uses [kqueue](kqueue.md). Windows uses [IOCP](iocp.md).
+On Windows, the driver also supports [Registered I/O](iocp.md#registered-io) for outbound connections.
 
 ## Operations
 
@@ -204,15 +202,13 @@ for a dropped send apply to it.
 
 ## Request a zero-copy send
 
-Use `send` by default. A zero-copy send lets the network device read the buffer in place. To
-request one on Linux, check [`Feature::ZeroCopySend`](capability-report.md). A socket or a device
-can still copy the data. No size threshold selects this path automatically.
+Use `send` by default. On Linux, check [`Feature::ZeroCopySend`](capability-report.md) before requesting zero-copy.
+The kernel or device can still copy data. [epoll](epoll.md#zero-copy-sends) support is experimental and has no measured threshold.
 
-On [epoll](epoll.md#zero-copy-sends), zero-copy sends are experimental. There is no measured threshold for epoll.
-On io_uring, request a zero-copy send for 65,536 bytes or more. The release of a zero-copy send
-has a fixed cost, and a copy has a cost for each byte. The table gives how many times less CPU the
-sending host used for each byte than with `send`. A value below 1 is a loss. The hosts were ARM64
-and x64 on Linux 7.0, with one TCP flow between two hosts.
+On io_uring, consider zero-copy for a kernel send of at least 65,536 bytes.
+The table compares host CPU time per byte for one TCP flow between two hosts on Linux 7.0.
+Each ratio divides the cost of `send` by the cost of zero-copy. Values above 1 favor zero-copy.
+The ranges cover ARM64 and x86_64.
 
 | Bytes of one send | Ordinary buffer | Buffer of the registered pool |
 | ---: | --- | --- |
@@ -221,13 +217,12 @@ and x64 on Linux 7.0, with one TCP flow between two hosts.
 | 32,768 | 1.2 to 1.3: a gain, certain only on ARM64 | 1.3 to 1.5: a gain, certain only on ARM64 |
 | 65,536 | 1.8 to 1.9 | 2.2 to 2.3 |
 
-The size is that of one kernel send. `send_vectored_zero_copy` with 16 regions of 4,096 bytes
-gained 1.3 to 1.8 times, as one buffer of 65,536 bytes does. The kernel copies on the loopback
-device, so a zero-copy send to a local address only adds cost.
+Count the bytes of one kernel send across all regions.
+With 16 regions of 4,096 bytes, the ratio for `send_vectored_zero_copy` was 1.3 to 1.8.
+Use copy sends on loopback. The kernel copies those bytes anyway.
 
 A zero-copy send has two events. The send result gives the count and frees the write direction.
-The release gives the buffer back when the kernel no longer uses it. For TCP, that is after the
-peer acknowledged the bytes.
+The release returns the buffer when the kernel stops using it. This can require an acknowledgment from the peer.
 
 1. Call `let (sent, release) = driver.send_zero_copy(&mut stream, lease)?;`.
    For several regions, call `send_vectored_zero_copy`. A local task calls the same methods on the
@@ -384,18 +379,12 @@ after a message that was cut.
 
 ## One operation for each direction
 
-The future of an operation borrows its direction exclusively: the read half, the write half, or
-the listener. A half has no `Clone`. So when you start an operation, no future of an earlier
-operation in that direction exists: you dropped it, or you forgot it with `mem::forget`.
+An operation borrows its direction exclusively. A stream can send and receive at the same time.
+If you drop or forget the future, the next operation in that direction waits for the previous one to end.
 
-A dropped or forgotten future ends your interest, not the operation. The direction stays busy until
-the kernel ends the operation. An operation that you start before then waits, and the driver
-starts it after that end, so the bytes stay in order. A receive or an accept that waited and whose
-future dropped never ran, so it ends with no effect, and the next one takes its place. A send is
-not cancelled: a send that waits and whose future dropped still runs. A send that you start after
-it waits behind it, and the sends run in the order that you started them. Each waiting operation
-holds its own operation slot, so the operation table (`Config::operations`) bounds the waiting
-operations. A full table gives `Reason::Operations`, and no other refusal comes from this rule.
+- A waiting receive or accept that loses its future ends without starting.
+- A dropped send keeps its place, even when the task moves to another worker.
+- Each waiting operation uses a slot. A full table returns `Reason::Operations`. Set the limit with `Config::operations`.
 
 Local stream sockets can share a pool slot across several receives with
 [incremental stream buffers](driver-only.md#use-incremental-stream-buffers).
@@ -458,19 +447,21 @@ match result {
 
 ## Close
 
-`Driver::close` takes the stream, so no future of its operations exists. The close then:
+`Driver::close` takes the stream. It ends waiting operations immediately and requests cancellation of each running operation, including dropped sends.
+It waits for their terminal events, releases unread data and closes the socket.
+[Zero-copy releases](#close-with-a-pending-release) can still be pending.
 
-1. Asks the kernel to cancel each operation that runs on the stream, a dropped send too, with one
-   cancel request for each operation, by the operation's own identity. An operation that waits
-   behind it never ran, so the close ends it at once.
-2. Waits until the kernel ends each operation. It does not wait for the peer, so the close returns
-   while the peer neither reads nor sends.
-3. Releases the bytes that no receive took, and closes the socket.
+Dropping a send future does not cancel its send. Moving the task to another worker does not stop the first driver.
+If the first completion still waits when close cancels a second send, only the first send can contribute bytes.
+If the first driver published the result earlier, the second send can also transfer bytes before cancellation.
 
-Its future gives `Closed`. `Closed::sent()` gives the `SendCount` of the dropped sends:
-`SendCount::Sent(n)` when a send that the close cancelled, or a failed send, owes that count, and
-`SendCount::Unknown` when the close aborted a send on IOCP. It gives `SendCount::Settled` when no
-send owes a count, also when a send already gave the count with `WriteFailed`.
+Check `Closed::sent()` for progress. This count cannot confirm that the peer processed a message.
+
+| Result | Meaning |
+| --- | --- |
+| `SendCount::Sent(n)` | A failed or cancelled send left a count. Dropped sends transferred `n` bytes in total since the last report. |
+| `SendCount::Settled` | No count remains due. A previous `WriteFailed` can already have reported the bytes. |
+| `SendCount::Unknown` | [IOCP](iocp.md#differences-from-linux) aborted a running send without an exact count. |
 
 `Driver::close_listener` cancels the accept that runs, waits until it ends, closes each connection
 that no accept took, and closes the socket.

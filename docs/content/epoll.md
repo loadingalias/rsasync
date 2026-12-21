@@ -1,11 +1,8 @@
 # The epoll backend
 
-The driver runs on epoll where the kernel refuses io_uring, for example under the default seccomp
-profile of a container or with `kernel.io_uring_disabled`. Each operation of the driver
-has the same API and the same ownership rules on both backends: the terminal event of an operation
-releases its buffer and its charge, and a dropped or forgotten future ends only the interest. This
-page tells when the driver selects epoll, how each operation runs on it, and what you give it.
-rsasync is in development, and the epoll backend is not in a published release yet.
+On Linux, the driver can use epoll when the kernel refuses io_uring.
+Both backends use the same [operation and buffer ownership rules](driver-only.md#the-contract).
+Check the [capability report](capability-report.md) before requesting optional features.
 
 ## Select the backend
 
@@ -105,21 +102,19 @@ a host reactor watches it as on io_uring.
 ## Zero-copy sends
 
 Keep copy sends as the default. This experimental path has no measured size threshold.
-The io_uring measurements apply only to io_uring.
-
-The TCP and UDP tests passed with the driver alone and with local workers on Linux `7.0.0-1021-aws`, glibc, ARM64 and x86_64.
-One ARM64 trace showed two 4,096-byte TCP sends before a single notice for IDs 0 through 1.
-The peer read every byte in order. Each buffer returned once.
+The [native tests](platform-support.md#the-io_uring-driver-on-linux) cover TCP and UDP on the driver and local workers.
 
 1. Check `driver.report().probed().contains(Feature::ZeroCopySend)`.
    The driver tests `SO_ZEROCOPY` on new IPv4 TCP and UDP sockets. It also enables the option on each socket before use.
 2. Request a [TCP](tcp.md#request-a-zero-copy-send) or [UDP](udp.md#request-a-zero-copy-send) send through the driver or a local task.
-   A socket that refuses the option returns `Reason::Unsupported`. An adopted TCP descriptor also has no known send counter.
-   In either case, take the payload with `into_inner()` and use `send`, `send_vectored`, or `send_to`.
+   For TCP, use a stream the driver connected or accepted. An adopted stream can have a send history the driver cannot count.
+   A zero-copy request returns `Reason::Unsupported` for an adopted stream or a socket that refuses the option.
+   Recover the payload with `into_inner()` and use `send`, `send_vectored` or `send_to`.
 3. Start the next send after the send result. Keep driving the home driver until each release returns its payload.
    A failed call or a call that sends no data gives `SendUsage::NoNotice`.
 
 Linux can report several [`MSG_ZEROCOPY` sends](https://docs.kernel.org/networking/msg_zerocopy.html) in one error queue notice.
 The driver matches both ends of each range, including ranges that cross zero. Notices can arrive out of order.
+In one ARM64 test, a single notice released two 4,096-byte TCP sends. The peer read all 8,192 bytes in order.
 The driver keeps the socket open until its last notice. A [TCP reset](tcp.md#close-with-a-pending-release) can end the wait for the peer.
 Only a notice releases a buffer that the kernel still holds. See also [UDP close](udp.md#close).

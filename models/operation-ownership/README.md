@@ -828,5 +828,3 @@ The record of 2026-11-17 checked
 counts are the "Recorded" column above. The record of 2026-11-11 checked
 `sha256:9519fd9c04854f42cb016adb867e3671e135a2ab8bb6333b3073855b31ca6beb` (56 files) with TLC
 rev d8fb231. Durations from different hosts are not a speed comparison.
-
-[FP Design Models]: ../../docs/specs/family-policy.md#design-models

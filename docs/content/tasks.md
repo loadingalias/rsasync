@@ -1,21 +1,16 @@
 # Tasks
 
-`rsasync::task` runs local tasks: futures that one thread polls, and drops, only on itself. A task
-can hold `!Send` state, such as an `Rc`. rsasync is in development, and the tasks on this page are
-not in a published release yet. They need the `local` feature, which is on by default and turns on
-the `driver` and `std` features. Movable tasks also need the `movable` feature, which is on by default too.
+Choose where the task runs when you spawn it. A local task can keep an `Rc` across a wait.
+A movable task can resume on an idle worker. Its pending I/O stays with the driver that started it.
 
-A `LocalOwner` runs tasks with no driver and no other thread. On Linux, macOS, and Windows, the
-[runtime](runtime.md) gives each of its workers, and each call of its `block_on`, an owner with a
-driver, timers, and a generator. `task::generator` gives a task a generator of its own, and
-`Handle::spawn_on` spawns on a worker from any thread. A runtime with movable workers also runs
-movable tasks: `spawn_movable` gives a `Send` future to a pool of workers, and an idle worker of the
-pool can steal it.
+The default features include `local` and `movable`. Enabling `local` also enables `driver` and `std`.
+A [local owner](#run-tasks-on-a-local-owner) can run tasks on one thread without a driver.
+The [runtime](runtime.md) gives each worker and each `block_on` call a driver, timers and a generator.
+Use `task::generator` for a task's own generator.
 
 ## Where a task runs
 
-Where a task runs and whether its future is `Send` are two separate facts. A local task stays on
-its worker, also when its future is `Send`. Only a movable task moves between workers.
+A local task stays on its worker even if its future implements `Send`.
 
 | Spawn | Where the task runs | The future | The output |
 | --- | --- | --- | --- |
@@ -24,9 +19,9 @@ its worker, also when its future is `Send`. Only a movable task moves between wo
 | `spawn_movable(future)`, `handle.spawn_movable(future)` | Each movable worker can poll it, one at a time. An idle worker can steal it | `Send` | `Send` |
 | `spawn_movable_spread(future)` | As `spawn_movable`. On a movable worker, a parked worker makes the first poll ([where a spawned task starts](scheduling.md#where-a-spawned-task-starts)) | `Send` | `Send` |
 
-Each spawn gives a `JoinHandle` with the same [outcomes](#join-and-cancel), and each refusal gives
-the future back. [Spawn movable work](runtime.md#spawn-movable-work) gives the movable spawn, its
-refusals, and how the pool runs its tasks.
+A successful spawn returns a [`JoinHandle`](#join-and-cancel).
+A [refusal](#a-spawn-that-has-no-capacity) returns the future or factory.
+See [movable work](runtime.md#spawn-movable-work) for pool admission and scheduling.
 
 ## Run tasks on a local owner
 

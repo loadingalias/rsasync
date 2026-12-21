@@ -10,7 +10,8 @@ Two directories contain four TLA+ modules. Each profile checks one module at spe
 | [TaskLifecycle](../../models/task-lifecycle/README.md) | 35 | Admission, wake delivery, reuse, polling, cancellation, parking and shutdown |
 
 A pass covers the model at its stated bounds. The [worker exit regression](../../models/task-lifecycle/README.md#worker-exit-in-the-runtime) checks the runtime separately.
-[UDP](udp.md#request-a-zero-copy-send) and [TCP](tcp.md#request-a-zero-copy-send) notices run on io_uring. The driver tests also check [detached TCP close](tcp.md#close-with-a-pending-release) and late releases after reset.
+Native driver tests check [UDP](udp.md#request-a-zero-copy-send) and [TCP](tcp.md#request-a-zero-copy-send) release notices on io_uring and [epoll](epoll.md#zero-copy-sends).
+They also cover [TCP close with a pending release](tcp.md#close-with-a-pending-release) and late notices after reset.
 Use [Loom](concurrency-exploration.md) for shared state and native tests for kernel behavior.
 
 ## Install the checkers

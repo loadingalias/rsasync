@@ -6,62 +6,28 @@ You own the loop and decide when to submit, wait and stop.
 See [TCP](tcp.md), [UDP](udp.md), [IPC streams](ipc-streams.md), [pipes](pipes.md), [files](files.md),
 [child processes](processes.md) and [signals](signals.md) for the operations on each resource.
 
-The `driver` feature is on by default and enables `std`. The driver runs on Linux and Windows on
-x86_64 and aarch64, and on macOS on aarch64. Linux uses io_uring or [epoll](epoll.md) if the
-kernel refuses io_uring. macOS uses [kqueue](kqueue.md). Windows uses an
-[I/O completion port](iocp.md) for sockets, named pipes, child processes and console events.
-For TCP and UDP with a dedicated pool, see [Registered I/O](iocp.md#registered-io).
-Where available, an [I/O ring](iocp.md#ioring-files) handles file reads, writes and syncs.
-The [Intel macOS](platform-support.md#macos) and [iOS](platform-support.md#ios) builds link the kqueue driver.
-Neither target has run evidence.
+The `driver` feature enables `std` and works without `local` or `movable`.
+The driver starts no helper threads. Check [platform support](platform-support.md#native-operations) before choosing a backend.
 
-The driver needs no `local` feature and starts no helper thread.
-Before Linux 6.9, a change of the length of a file runs on your
-[blocking service](blocking-service.md), on epoll and kqueue each file call does, on IOCP each
-file call with no overlapped form does, and on IoRing each file call that the ring does not have
-does. `Driver::report` gives the features of the kernel and the
-route of each such call before the first operation: see the [capability report](capability-report.md)
-and [Length and space](files.md#length-and-space).
+Read the [capability report](capability-report.md) before the first operation.
+Supply a [blocking service](blocking-service.md) for any call that uses `Route::BlockingService`.
+Examples include file operations on epoll and kqueue, and [length changes](files.md#length-and-space) on Linux before 6.9.
+See [Windows file routes](iocp.md#files) for IOCP and IoRing.
 
 ## Run the example
 
-The program in `examples/driver_only` of the repository uses only the public API of the driver. Its
-loop polls a future again only after the future woke its waker. It prints one line for each of
-these outcomes:
-
-- The capability report: 0 helper threads, and the route of `set_file_len`. The program gives the
-  driver a [blocking service](blocking-service.md). The driver uses it only for a call whose route is
-  `Route::BlockingService`.
-- File, TCP, and UDP I/O on owned buffers. Each operation takes its buffer, and its future gives the
-  buffer back, also after a failure.
-- A receive gives its completion to the waker of its latest poll, not to an earlier waker.
-- Partial progress: an exact read that ends at the end of the file, a TCP receive into a buffer that
-  is smaller than the data, and a datagram that a small buffer truncates. The same buffer then takes
-  the next bytes.
-- `Operation::cancel` on a waiting receive: the future gives `ECANCELED` and the buffer, and the next
-  receive uses that buffer.
-- A dropped receive and a dropped accept. A drop ends the interest, and the driver keeps the buffer
-  until the kernel ends the operation. The next receive gets the bytes.
-- On Linux, a close while a [zero-copy send waits for its release](tcp.md#close-with-a-pending-release).
-  The close returns, the loop waits at most until `Turn::deadline()`, and the turn after the drain
-  limit resets the connection. The release then gives the payload back.
-- Close of each resource. Then teardown cancels 0 operations, because no operation of the driver
-  still runs.
-
-The manifest enables the driver without the scheduler.
-
-```toml
-[target.'cfg(all(any(target_os = "linux", target_os = "macos", target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-rsasync = { path = "../..", default-features = false, features = ["driver"] }
-```
-
-On Linux or macOS, run the example from the root of the repository.
+On Linux or macOS, run the [example](../../examples/driver_only/src/journey.rs) from the repository root.
 
 ```sh
 cargo run --locked -p driver_only
 ```
 
-On Linux 7.0, it prints this text:
+The example checks file, TCP and UDP operations with owned buffers.
+It covers partial reads, truncation, cancellation, the latest waker and reuse after a dropped receive.
+On Linux with [zero-copy support](tcp.md#close-with-a-pending-release), it also checks a pending release at close.
+Look for zero driver helper threads and no operations left to cancel at teardown.
+
+The following output uses io_uring on Linux 7.0 with zero-copy support.
 
 <!-- The same text as `EXPECTED` in examples/driver_only/src/main.rs. Edit both. -->
 ```text
@@ -90,26 +56,21 @@ driver: teardown counted 1 close with a pending release and 1 reset
 blocking service: teardown found 0 running jobs and dropped 0 jobs
 ```
 
-On macOS and before Linux 6.9, the first line ends with `set_file_len route: BlockingService`.
-The blocking service changes the length of the file. macOS does not print the two lines of the
-zero-copy send and the line of the count of teardown. The other lines stay the same.
-On Linux and macOS, `cargo xtask test` runs the steps and checks the output.
+The [capability report](capability-report.md) determines which lines change.
 
-On Linux and macOS, `cargo tree --locked -p driver_only -e features` shows `rsasync feature "driver"` and
-`rsasync feature "std"`, and no `local` feature. On Linux, macOS, and
-Windows, `cargo tree -p rsasync --no-default-features --features driver -e normal` shows only `rstypes` and
-`rssocket`.
-A build of the whole workspace unifies the features of its packages, so the build with no scheduler
-is the build of the package alone: `cargo build --locked -p driver_only` or `cargo run --locked -p driver_only`.
-`cargo xtask check` lints that build alone, for the host or for its `--target`.
+- When the blocking service changes the file length, the first line ends with `set_file_len route: BlockingService`.
+- On Linux without `ZeroCopySend`, expect `tcp: this kernel has no zero-copy send` and zero pending closes and resets.
+- On macOS, the example omits the two zero-copy lines and the pending release count.
+
+The [manifest](../../examples/driver_only/Cargo.toml) disables default features and enables only `driver`.
+Build this package separately because a workspace build combines features across packages.
+Check with `cargo tree --locked -p driver_only -e features`. Expect `driver` and `std`, with `local` absent.
 
 ## The contract
 
-The driver is the home of each operation that it accepts, from the submission to the terminal
-event of the operation. Only the terminal event releases the buffer and the charge of the
-operation. You keep the driver driven until that event, also after you drop or forget the future of
-the operation. The future can move to another thread; the driver stays on the thread that created
-it.
+Keep the driver on the thread that created it. The future can move to another thread.
+Keep driving each accepted operation until its terminal event, even if you drop or forget its future.
+Only that event releases the buffer and its charge.
 
 For a zero-copy send on [UDP](udp.md#request-a-zero-copy-send) or [TCP](tcp.md#request-a-zero-copy-send), a send result frees the write direction.
 A promised release notice keeps the payload and its charge with the driver until that notice arrives.

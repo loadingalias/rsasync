@@ -56,9 +56,9 @@ assert!(matches!(server.join_blocking(), Outcome::Completed(())));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The channel bounds the requests that wait: a full channel makes `send` wait, and `try_send` gives
-the value back. A resource stays with its mode. A local stream stays on its worker, and a movable
-stream moves with its task (see [TCP](tcp.md#use-tcp-from-a-movable-task)).
+When the channel fills, `send` waits and `try_send` returns the value.
+A local stream stays on its worker.
+A [movable stream](tcp.md#use-tcp-from-a-movable-task) can move while its pending operation stays on the original driver.
 
 ## Stop both modes
 
@@ -81,22 +81,14 @@ too, because each movable worker, as each `block_on`, is a local owner that runs
 
 ## Run the examples
 
-Run these commands from the repository root with the pinned toolchain.
-Allow two CPUs for `movable_only` and four for `mixed_mode`. Both examples use loopback TCP.
+Run from the repository root with the [pinned toolchain](../../rust-toolchain.toml). Both examples use loopback TCP.
 
-- `cargo run --locked -p movable_only` runs a runtime with two movable workers and no local worker. 64 echo
-  tasks and 8 tasks that use the CPU run in the pool at one time, and an accept loop gives each
-  connection to a task of its own. The accept loop joins each of these tasks before it ends: a
-  shutdown cancels each task that still runs, and a join handle that drops does not wait for its
-  task. Then one task shows partial progress, the reuse of a buffer after a success and of a lease
-  after a failed send, and a dropped receive. The shutdown cancels a task whose receive waits.
-- `cargo run --locked -p mixed_mode` runs one local worker, two movable workers, and a compute service. The
-  local task keeps its state in an `Rc`, and it hands typed requests to a movable task, which sums
-  on the compute service and replies. It shows the reuse of a value that a full channel gave back,
-  a wait that drops before its reply, TCP from a movable stream to a local stream with partial
-  progress, and a cancel of a movable task from the local task. The shutdown joins both modes.
+| Command | CPUs | What to check |
+| --- | ---: | --- |
+| `cargo run --locked -p movable_only` | 2 | 64 echo tasks, 8 CPU tasks, buffer reuse and cancellation of a waiting receive |
+| `cargo run --locked -p mixed_mode` | 4 | One local worker, two movable workers and one compute thread. Check the three sums and the shutdown report. |
 
-The expected output of `movable_only`:
+### Expected output of `movable_only`
 
 <!-- The same text as `EXPECTED` of `examples/movable_only/src/main.rs`. Edit both. -->
 ```text
@@ -110,7 +102,7 @@ tcp: closed each stream and the listener
 shutdown: 1 movable task cancelled, 0 operations of debt, grace period expired: false
 ```
 
-The expected output of `mixed_mode`:
+### Expected output of `mixed_mode`
 
 <!-- The same text as `EXPECTED` of `examples/mixed_mode/src/main.rs`. Edit both. -->
 ```text
