@@ -17,8 +17,8 @@
 //! `recvmmsg` on Linux, and one `sendmsg` or `recvmsg` for each datagram on macOS, through
 //! `rssocket`.
 //!
-//! The terminal event of each readiness operation is the return of its nonblocking call. After
-//! that return, the kernel keeps no reference to the buffer. Files have no readiness, so their
+//! A nonblocking call releases its buffer on return, except for a positive Linux zero-copy send.
+//! Its notice on the socket error queue releases the buffer. Files have no readiness, so their
 //! entries run as jobs of the blocking service ([`run_file`]), and each job posts its completion
 //! here when it returns.
 
@@ -26,6 +26,8 @@
 mod epoll;
 #[cfg(target_vendor = "apple")]
 mod kqueue;
+#[cfg(linux_kernel)]
+mod notices;
 #[cfg(target_vendor = "apple")]
 mod pieces;
 pub(super) mod sys;
@@ -187,6 +189,9 @@ struct Slot {
     link: Option<u32>,
     /// The next entry that waits in the same direction.
     next: Option<u32>,
+    /// The socket's send ID while the slot waits for a zero-copy notice.
+    #[cfg(linux_kernel)]
+    counter: u32,
     /// The kernel took the connect of the entry, and its result comes with the next write edge.
     connecting: bool,
 }
@@ -200,6 +205,8 @@ struct Readiness {
     /// The first and the last entry that wait in each direction.
     head: [Option<u32>; 2],
     tail: [Option<u32>; 2],
+    #[cfg(linux_kernel)]
+    notices: notices::Notices,
     /// How a send of the resource runs, from the probe at its first send.
     #[cfg(target_vendor = "apple")]
     sends: pieces::Sends,
@@ -445,8 +452,8 @@ impl Poller {
                 .iter()
                 .position(|(sqe, _)| sqe.flags & ring::IOSQE_IO_LINK == 0)
                 .map_or(0, |last| last + 1);
-            // Each entry in flight posts at most one completion, so the completion queue keeps its
-            // bound. A chain whose last entry is not pushed yet waits.
+            // A zero-copy send keeps its slot for the notice. Its extra completion and the
+            // file jobs together use at most one extra entry per operation slot.
             if chain == 0 || self.free.len() < chain + self.completions.len() {
                 return taken;
             }
@@ -461,6 +468,8 @@ impl Poller {
                     token,
                     link: None,
                     next: None,
+                    #[cfg(linux_kernel)]
+                    counter: 0,
                     connecting: false,
                 });
                 match previous {
@@ -711,6 +720,10 @@ impl Poller {
                 .into_iter()
                 .flatten()
             {
+                #[cfg(linux_kernel)]
+                if events & POLLERR != 0 && data & ONE_SHOT == 0 {
+                    self.receive_notices(Token::of(data))?;
+                }
                 woke |= self.happened(data, events);
             }
         }
@@ -744,7 +757,14 @@ impl Poller {
             self.fired(u32::try_from(data & !ONE_SHOT).unwrap_or(u32::MAX), events);
             return false;
         }
-        if let Some(readiness) = self.readiness_of(Token::of(data)) {
+        // Only submission starts a new generation. An old edge cannot erase its pending notices.
+        let token = Token::of(data);
+        let readiness = token.index as usize;
+        if self
+            .readiness
+            .get(readiness)
+            .is_some_and(|state| state.generation == token.generation)
+        {
             for (direction, mask) in [(READ, READABLE), (WRITE, WRITABLE)] {
                 if events & mask != 0 {
                     self.readiness[readiness].ready[direction] = true;
@@ -822,6 +842,10 @@ impl Poller {
         }
         if slot.sqe.opcode == ring::IORING_OP_CONNECT {
             return self.connect(index, slot);
+        }
+        #[cfg(linux_kernel)]
+        if matches!(slot.sqe.opcode, ring::IORING_OP_SEND_ZC | ring::IORING_OP_SENDMSG_ZC) {
+            return self.send_zero_copy(index, slot);
         }
         #[cfg(target_vendor = "apple")]
         if matches!(slot.sqe.opcode, ring::IORING_OP_SEND | ring::IORING_OP_SENDMSG)
@@ -1150,6 +1174,8 @@ const fn direction(opcode: u8) -> Option<usize> {
         | ring::IORING_OP_SEND
         | ring::IORING_OP_SENDMSG
         | ring::IORING_OP_CONNECT => Some(WRITE),
+        #[cfg(linux_kernel)]
+        ring::IORING_OP_SEND_ZC | ring::IORING_OP_SENDMSG_ZC => Some(WRITE),
         _ => None,
     }
 }

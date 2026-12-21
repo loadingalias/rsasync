@@ -64,6 +64,11 @@ impl Selector {
         self.control(EPOLL_CTL_ADD, fd, RESOURCE_EVENTS, data)
     }
 
+    /// Ask for a new edge when a bounded read left the error queue nonempty.
+    pub(super) fn refresh(&self, fd: RawFd, data: u64) -> io::Result<()> {
+        self.control(EPOLL_CTL_MOD, fd, RESOURCE_EVENTS, data)
+    }
+
     /// Ends the registration of `fd`. The poller then reports no event of it, also when another
     /// descriptor still refers to its file. A descriptor with no registration, such as a file,
     /// gives `ENOENT`, and nothing changes.

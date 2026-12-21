@@ -37,7 +37,7 @@ pub enum Backend {
     Kqueue,
 }
 
-/// A feature of the kernel that the driver probes on its ring when it starts. A probe runs the
+/// A feature of the kernel that the driver probes when it starts. A probe runs the
 /// feature, or reads it from the kernel: the version of the kernel proves nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -68,7 +68,8 @@ pub enum Feature {
     /// deadline, also after a suspend for a clock that advances in it. With none, the wait counts
     /// the time that is left on `CLOCK_MONOTONIC`, which pauses in a suspend.
     AbsoluteTimer,
-    /// Both zero-copy send opcodes and a notification that reports kernel copies.
+    /// Both zero-copy send opcodes with copy reports on io_uring, or TCP and UDP
+    /// `SO_ZEROCOPY` on epoll. A particular socket can still refuse the option.
     ZeroCopySend,
 }
 
@@ -445,8 +446,7 @@ impl Report {
         self.probed
     }
 
-    /// The route of `call` on this kernel and backend. A feature probe runs only on io_uring, so on
-    /// epoll no feature is probed.
+    /// The route of `call` on this kernel and backend.
     #[must_use]
     pub const fn route(&self, call: Call) -> Route {
         let uring = matches!(self.backend, Backend::IoUring);

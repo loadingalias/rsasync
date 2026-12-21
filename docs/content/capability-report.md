@@ -23,7 +23,7 @@ println!("{report:#?}");
 | Resolved | `backend()` | The backend that runs: `Backend::IoUring` or `Backend::Epoll` ([the epoll backend](epoll.md)) on Linux, `Backend::Kqueue` ([the kqueue backend](kqueue.md)) on macOS, and `Backend::IoRing` or `Backend::Iocp` ([the IOCP and IoRing backends](iocp.md)) on Windows. The report states no segmentation offload: check each path with `udp::Probe` ([validate segmentation offload](datagram-io.md#validate-segmentation-offload)). On `Backend::Kqueue`, the send of the probe gives `Refused::NoSegmentation` |
 | Resolved | `fallback()` | The error number of the ring creation (`EPERM` or `ENOSYS`) when the permissive selection runs epoll for that reason, else `None`. On Windows, the `HRESULT` of the step of the IoRing probe that refused the ring when the permissive selection runs IOCP for that reason, for example `0x80460003` (`IORING_E_VERSION_NOT_SUPPORTED`) for a ring before version 3 (see [IoRing files](iocp.md#ioring-files)) |
 | Requested | `required()` | The features of `Config::require`. The driver has each of them |
-| Resolved | `probed()` | The features that the probes found on the ring of the driver. A probe runs the feature or reads it from the kernel. The version of the kernel proves nothing. On epoll, kqueue, IOCP, and IoRing, no feature probe runs, and the set is empty |
+| Resolved | `probed()` | The features that the driver found on its backend. A probe runs the feature or reads it from the kernel. On epoll, the driver probes only `ZeroCopySend`. On kqueue, IOCP, and IoRing, the set is empty. |
 | Resolved | `route(call)` | How `call` runs on this kernel: `Route::Ring` (an entry of io_uring, or of the I/O ring on `Backend::IoRing`), `Route::SystemCall`, `Route::BlockingService`, `Route::Poll`, or on Windows `Route::Port` and `Route::Registered` |
 | Resolved | `durability()` | The calls that make writes durable: `Durability::Fsync` on io_uring and epoll (`fdatasync`, `fsync`, and `RWF_DSYNC`), `Durability::FullFsync` on kqueue (`F_FULLFSYNC`, and `F_BARRIERFSYNC` for the ordered level, never a plain `fsync`), and `Durability::FlushFileBuffers` on IOCP and IoRing. See [Durability](files.md#durability) and [File systems](files.md#file-systems) |
 | Resolved | `receives()` | [Selected stream receives](driver-only.md#one-multishot-receive-for-each-stream). The io_uring default is `Shot::Multi`. Other backends use `Shot::Single`. |
@@ -41,7 +41,9 @@ the deadline (see [Wait until a deadline](driver-only.md#wait-until-a-deadline))
 `PipeNowait` is no operation of the ring: a read of an empty pipe with `RWF_NOWAIT` ends with
 `EAGAIN`, so the ring waits on a pipe with a poll of its own. Linux 6.1 refuses the flag.
 
-Check `report.probed().contains(Feature::ZeroCopySend)` for both io_uring send opcodes and the kernel copy report.
+Check `report.probed().contains(Feature::ZeroCopySend)` before you request a zero-copy send.
+On [epoll](epoll.md#zero-copy-sends), the experimental probe checks the socket option for TCP and UDP.
+On io_uring, the probe checks both send opcodes and the kernel copy report.
 The driver checks the flag on a descriptor that cannot send data. It consumes the failure and any promised notification.
 [Upstream Linux v6.1](https://github.com/torvalds/linux/blob/v6.1/io_uring/net.c#L882-L884) lists both opcodes but rejects the flag.
 Debian 12 on x64 (`6.1.0-59-cloud-amd64`) accepted the flag and reported a copy on loopback.
@@ -68,8 +70,8 @@ Ordinary socket operations, including control messages and batches, stay on `Rou
 | `Call::SyncDirectory` (`Driver::sync_directory`) | The io_uring backend | `Route::BlockingService` on epoll, kqueue, IOCP, and IoRing. On macOS, the job syncs only on APFS and HFS+, and on Windows only on NTFS. On each other file system there, the call gives `Unsupported` with no sync (see [Durability](files.md#durability)) |
 | `Call::File` (each other file and directory operation: open, length, preallocation, rename, and unlink, and on Windows the NVMe report) | The io_uring backend | `Route::BlockingService`, on epoll, kqueue, IOCP, and IoRing |
 
-On epoll, kqueue, IOCP, and IoRing, no feature is probed. So `Call::Bind`, `Call::BindUdp`,
-`Call::SetFileLen`, `Call::WaitChild`, and `Call::PipeData` take the route of the last column there.
+On epoll, kqueue, IOCP, and IoRing, `Call::Bind`, `Call::BindUdp`, `Call::SetFileLen`,
+`Call::WaitChild`, and `Call::PipeData` use the route in the last column.
 
 The identity of the peer of an IPC stream (`Driver::ipc_peer`) has one rule that only Windows
 has: Windows gives the user of a named pipe client only after its security context exists. A

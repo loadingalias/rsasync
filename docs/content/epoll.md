@@ -33,8 +33,8 @@ if report.backend() == Backend::Epoll {
 }
 ```
 
-A feature of `Config::require` is a feature of io_uring, so an epoll driver with a required feature
-refuses with `Error::Unsupported`.
+On epoll, only [zero-copy sends](#zero-copy-sends) have a feature probe.
+If a required feature is missing, `Driver::new` returns `Error::Unsupported`.
 
 The movable I/O types (`rsasync::movable`) run on epoll too. A movable socket has no
 registration of its own. An operation that must wait waits at its home, the driver of the worker
@@ -56,11 +56,9 @@ See [TCP from a movable task](tcp.md#use-tcp-from-a-movable-task).
 | Spawn of a child | A job of your blocking service, as on io_uring |
 | [Signals](signals.md) | The same streams as on io_uring. The handler writes the wake descriptor that epoll watches |
 
-The terminal event of each readiness operation is the return of its nonblocking call, and the
-terminal event of a file operation is the return of its job. After that return, the kernel keeps no
-reference to the buffer. A cancel finds no readiness operation running: the operation waits for its
-descriptor, and it ends at once with `ECANCELED`, or it already ended. A file job cannot be
-cancelled, so its operation ends when the job returns.
+An ordinary nonblocking call releases its buffer on return. A zero-copy send that transfers data waits for a release notice.
+Cancellation ends a call that still waits for readiness with `ECANCELED`.
+A file job runs to completion and releases its buffer on return.
 
 ## Helper threads
 
@@ -104,9 +102,20 @@ takes the events of epoll with no wait. The wake descriptor (`AsFd` of the drive
 descriptor: it is readable when an event of a resource waits or another thread wakes the driver, so
 a host reactor watches it as on io_uring.
 
-## Limits
+## Zero-copy sends
 
-- On epoll, [`send_to_zero_copy`](udp.md#request-a-zero-copy-send) returns `Reason::Unsupported` and the datagram. Use `send_to`.
-  [`send_zero_copy` and `send_vectored_zero_copy`](tcp.md#request-a-zero-copy-send) return it with the payload. Use `send` and `send_vectored`.
-- The kernel probes of the capability report run only on io_uring, so `report().probed()` is empty on
-  epoll.
+This path is experimental. Linux execution and the size comparison are still pending.
+Keep copy sends as the default. The io_uring measurements apply only to io_uring.
+
+1. Check `driver.report().probed().contains(Feature::ZeroCopySend)`.
+   The driver tests `SO_ZEROCOPY` on new IPv4 TCP and UDP sockets. It also enables the option on each socket before use.
+2. Request a [TCP](tcp.md#request-a-zero-copy-send) or [UDP](udp.md#request-a-zero-copy-send) send through the driver or a local task.
+   A socket that refuses the option returns `Reason::Unsupported`. An adopted TCP descriptor also has no known send counter.
+   In either case, take the payload with `into_inner()` and use `send`, `send_vectored`, or `send_to`.
+3. Start the next send after the send result. Keep driving the home driver until each release returns its payload.
+   A failed call or a call that sends no data gives `SendUsage::NoNotice`.
+
+Linux can report several [`MSG_ZEROCOPY` sends](https://docs.kernel.org/networking/msg_zerocopy.html) in one error queue notice.
+The driver matches both ends of each range, including ranges that cross zero. Notices can arrive out of order.
+The driver keeps the socket open until its last notice. A [TCP reset](tcp.md#close-with-a-pending-release) can end the wait for the peer.
+Only a notice releases a buffer that the kernel still holds. See also [UDP close](udp.md#close).

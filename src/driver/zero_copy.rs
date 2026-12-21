@@ -1,4 +1,4 @@
-//! Zero-copy sends on io_uring, for a stream and for a UDP socket. The send result frees the
+//! Zero-copy sends on io_uring and epoll for streams and UDP sockets. The send result frees the
 //! direction. The release gives the payload back, after a promised notice. A stream that closes
 //! with pending notices detaches: its close returns, and a reset ends its wait at the drain limit.
 
@@ -23,12 +23,48 @@ use crate::table::{Event, OpId, Outcome, Shape, Table};
 use crate::time::{Deadline, Suspend};
 use crate::uring::{Ring, Sqe};
 
+/// Linux 6.1, include/uapi/asm-generic/socket.h.
+const SO_ZEROCOPY: i32 = 60;
+
+/// Only a socket with a known counter can use the error queue for buffer release.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Socket {
+    #[default]
+    Fresh,
+    Enabled,
+    Unavailable,
+}
+
+impl Socket {
+    pub(super) fn enable(&mut self, fd: super::Borrowed<'_>) -> bool {
+        if *self == Self::Fresh {
+            *self = if tcp::set_int(fd, rssocket::sys::SOL_SOCKET, SO_ZEROCOPY, 1).is_ok() {
+                Self::Enabled
+            } else {
+                Self::Unavailable
+            };
+        }
+        *self == Self::Enabled
+    }
+}
+
+/// Probe both transports. Each real socket must also accept the option before its first send.
+pub(super) fn epoll_features() -> super::Features {
+    for kind in [rssocket::sys::SOCK_STREAM, rssocket::sys::SOCK_DGRAM] {
+        if !tcp::new_socket(rssocket::AF_INET, kind).is_ok_and(|fd| Socket::Fresh.enable(super::borrow(&fd))) {
+            return super::Features::NONE;
+        }
+    }
+    super::Features::NONE.with(Feature::ZeroCopySend)
+}
+
 /// Only the scalar opcode accepts a fixed buffer on all supported kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Form {
     Plain,
     Registered,
     Message,
+    EmptyDatagram,
 }
 
 impl Form {
@@ -41,7 +77,14 @@ impl Form {
     }
 
     fn datagram(datagram: &Datagram, ring: Option<&Ring>) -> Self {
-        if datagram.ecn.is_some() || datagram.segment_size.is_some() || datagram.source.is_some() {
+        if ring.is_none() && datagram.contents.bytes().is_empty() {
+            // Send the UDP header without MSG_ZEROCOPY. An empty payload owes no notice.
+            Self::EmptyDatagram
+        } else if ring.is_none()
+            || datagram.ecn.is_some()
+            || datagram.segment_size.is_some()
+            || datagram.source.is_some()
+        {
             Self::Message
         } else {
             Self::scalar(datagram.contents.bytes(), ring)
@@ -54,6 +97,9 @@ impl Form {
         let entry = match payload {
             Payload::Regions(regions) if self == Self::Message => return Sqe::send_message_zc(fd, regions.message()),
             Payload::Regions(regions) => scalar(regions.leases()[0].bytes()),
+            Payload::SendTo { message, datagram } if self == Self::EmptyDatagram => {
+                return Sqe::send_message(fd, message.send(datagram));
+            }
             Payload::SendTo { message, datagram } if self == Self::Message => {
                 return Sqe::send_message_zc(fd, message.send(datagram));
             }
@@ -190,7 +236,8 @@ impl Driver {
     /// # Errors
     ///
     /// Returns the lease on refusal. This call needs two free operation slots and one submission.
-    /// On [`Reason::Unsupported`], use [`Driver::send`].
+    /// On [`Reason::Unsupported`], use [`Driver::send`]. On epoll, this includes an adopted
+    /// descriptor or a socket that refuses `SO_ZEROCOPY`.
     pub fn send_zero_copy<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
@@ -242,7 +289,18 @@ impl Driver {
             None => Some(Reason::Resource),
             Some(owned) if owned.medium != medium => Some(Reason::Unsupported),
             Some(_) if !self.report.probed().contains(Feature::ZeroCopySend) => Some(Reason::Unsupported),
-            Some(_) => None,
+            Some(owned) => {
+                if self.queue.as_ring().is_none()
+                    && !owned
+                        .fd
+                        .as_ref()
+                        .is_some_and(|fd| owned.zero_copy.enable(super::borrow(fd)))
+                {
+                    Some(Reason::Unsupported)
+                } else {
+                    None
+                }
+            }
         };
         if let Some(reason) = reason {
             return Err(Refused { reason, value });
@@ -366,9 +424,10 @@ pub(super) struct Detached {
     suspend: Suspend,
     /// The clock starts at the first close with a pending notice.
     clock: Option<NativeClock>,
-    /// The sockets that wait for their drain limit, in deadline order. A stream can renew its
-    /// limit. `None` is a limit after the last instant of the clock, which never comes.
-    waiting: VecDeque<(Resource, Option<Deadline>)>,
+    /// Each entry keeps its close order across renewals. Only the deadline moves.
+    /// A deadline beyond the last instant of the clock is None.
+    waiting: VecDeque<(Resource, Option<Deadline>, u64)>,
+    order: u64,
     /// The closes that detached a stream.
     pub(super) drains: u32,
     /// The resets that ended the wait of a detached stream for its peer.
@@ -382,6 +441,7 @@ impl Detached {
             suspend,
             clock: None,
             waiting: VecDeque::new(),
+            order: 0,
             drains: 0,
             resets: 0,
         }
@@ -422,12 +482,16 @@ impl Driver {
         // A full list first drops the streams that ended, so it has at most one entry for each
         // resource slot.
         if detached.waiting.len() == detached.waiting.capacity() {
-            detached.waiting.retain(|&(waiting, _)| resources.draining(waiting));
+            detached.waiting.retain(|&(waiting, ..)| resources.draining(waiting));
         }
         if detached.waiting.try_reserve(1).is_err() {
             return false;
         }
-        detached.waiting.push_back((resource, limit));
+        let Some(order) = detached.order.checked_add(1) else {
+            return false;
+        };
+        detached.order = order;
+        detached.waiting.push_back((resource, limit, order));
         true
     }
 
@@ -437,23 +501,27 @@ impl Driver {
     /// follows gives its payload back.
     pub(crate) fn relieve(&mut self, amount: u64) {
         let mut room = 0_u64;
-        let mut waiting = core::mem::take(&mut self.detached.waiting);
-        waiting.retain(|&(resource, _)| {
-            if room >= amount
-                || self
-                    .resources
-                    .slot(resource)
-                    .is_some_and(|owned| owned.medium == Medium::Udp)
-            {
-                return true;
+        for _ in 0..self.detached.waiting.len() {
+            if room >= amount {
+                break;
             }
-            if self.resources.draining(resource) {
-                room = room.saturating_add(self.pending_bytes(resource));
-                self.reset(resource);
-            }
-            false
-        });
-        self.detached.waiting = waiting;
+            // Drain deadlines can renew. Only a budget refusal needs the original close order.
+            let oldest = self
+                .detached
+                .waiting
+                .iter()
+                .filter(|&&(resource, ..)| {
+                    self.resources
+                        .slot(resource)
+                        .is_some_and(|owned| owned.medium == Medium::Stream && owned.directions.draining())
+                })
+                .min_by_key(|&&(_, _, order)| order);
+            let Some(&(resource, ..)) = oldest else {
+                break;
+            };
+            room = room.saturating_add(self.pending_bytes(resource));
+            self.reset(resource);
+        }
     }
 
     /// The bytes of the payloads of `resource` that wait for a release notice. It reads each
@@ -474,7 +542,7 @@ impl Driver {
     /// Wake the owner at the next TCP or UDP drain deadline.
     #[cfg(local_io)]
     pub(crate) fn drain_until(&self) -> Option<crate::clock::Until> {
-        let &(_, deadline) = self.detached.waiting.front()?;
+        let &(_, deadline, _) = self.detached.waiting.front()?;
         crate::clock::Until::checked(deadline?.instant(), self.detached.clock?)
     }
 
@@ -485,7 +553,7 @@ impl Driver {
             return None;
         }
         let now = self.detached.clock?.now();
-        while let Some(&(resource, deadline)) = self.detached.waiting.front() {
+        while let Some(&(resource, deadline, order)) = self.detached.waiting.front() {
             let waits = self.resources.draining(resource);
             // An instant of the clock of the limit always compares.
             if waits && !deadline.is_some_and(|deadline| deadline.is_reached(now).unwrap_or(true)) {
@@ -510,7 +578,7 @@ impl Driver {
             if released {
                 // The new limit is the latest one, and the place of the old entry holds it.
                 let limit = now.checked_add(self.detached.limit).ok().map(Deadline::at);
-                self.detached.waiting.push_back((resource, limit));
+                self.detached.waiting.push_back((resource, limit, order));
             } else {
                 self.reset(resource);
             }

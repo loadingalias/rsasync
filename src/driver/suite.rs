@@ -69,7 +69,7 @@
 //! | io_uring, single-completion request | `a_forgotten_future_releases_its_buffer_only_after_the_terminal_completion` |
 //! | io_uring, multishot request | `uring::table_tests::a_multishot_operation_releases_at_its_last_completion` checks release. `driver::tests` checks accept and TCP and UDP receives. |
 //! | io_uring, zero-copy send | `driver::tests`: `zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_lease_at_its_notice` and `zero_copy_udp_releases_each_lease_at_its_notice_and_close_waits_for_the_last`. For the close of a stream with pending notices, `a_close_with_pending_notices_returns_and_the_peer_reads_each_byte_then_the_end` and `the_drain_limit_resets_a_detached_stream_and_its_notices_release_the_leases` |
-//! | epoll, `MSG_ZEROCOPY` send | R604 adds error-queue notifications. |
+//! | epoll, `MSG_ZEROCOPY` send | `law::zero_copy::epoll` checks send results, release notices, close, pressure and reset. `poller::notices` checks wrapping ranges. |
 //! | IOCP, initiating call returns `STATUS_PENDING` | `law::iocp` and `law::controlled` run `a_dropped_accept_leaves_its_connection_to_the_next_accept`, `a_cancelled_receive_keeps_its_buffer_until_its_packet` and `a_dropped_write_that_returns_pending_keeps_its_lease_until_its_packet` |
 //! | IOCP, immediate return with an error status | On Windows, `a_refused_datagram_ends_its_batch_and_the_report_counts_the_datagrams_before_it`: the stack refuses a datagram above 65507 bytes at once |
 //! | IOCP, immediate return with any other status | `a_dropped_receive_leaves_its_bytes_to_the_next_receives_in_order` covers success. `an_immediate_warning_obeys_the_socket_packet_mode` checks the warning decision with fixed inputs. `a_datagram_warning_ends_at_the_event_windows_delivers` records the native return and packet in both modes. `an_oversized_datagram_gives_the_truncation_outcome` checks the bytes and the single release |
@@ -327,6 +327,10 @@ macro_rules! cases {
             [$($(#[$meta])* $($module)::+ => $case,)*]
         }
     };
+    (@linux $($cases:tt)*) => {
+        cases!(@backend io_uring, linux_kernel, Kernel; $($cases)*);
+        cases!(@backend epoll, linux_kernel, Epoll; $($cases)*);
+    };
     (@all [$($files:tt)*] [$($others:tt)*]) => {
         cases!(@backend kernel, linux_kernel, Kernel; $($files)* $($others)*);
         cases!(@backend controlled, all(), Controlled; $($files)* $($others)*);
@@ -370,6 +374,30 @@ macro_rules! once {
 mod law {
     #[cfg(target_os = "windows")]
     mod rio;
+
+    mod zero_copy {
+        cases! {
+            @linux
+            tests => zero_copy_udp_releases_each_lease_at_its_notice_and_close_waits_for_the_last,
+            tests => a_udp_close_reports_a_late_release_without_reusing_its_buffer,
+            tests => zero_copy_udp_cancellation_before_submission_needs_no_notice,
+            tests => zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_lease_at_its_notice,
+            tests => zero_copy_stream_cancellation_before_submission_gives_the_lease_back,
+            tests => a_dropped_partial_zero_copy_send_fails_the_write_direction_with_its_count,
+            tests => a_vectored_zero_copy_send_goes_in_order_and_its_release_gives_the_regions,
+            tests => a_close_with_pending_notices_returns_and_the_peer_reads_each_byte_then_the_end,
+            tests => the_drain_limit_resets_a_detached_stream_and_its_notices_release_the_leases,
+            tests => teardown_resets_each_stream_that_waits_for_a_release_notice,
+            tests => a_budget_refusal_resets_detached_streams_oldest_first_until_their_payloads_hold_the_charge,
+            tests => a_release_before_the_drain_limit_gives_a_detached_stream_a_new_limit,
+            tests => pressure_resets_the_oldest_stream_after_its_deadline_renews,
+            tests => the_send_queue_sends_a_large_region_with_a_zero_copy_send_and_drops_it_at_its_release,
+            tests => a_gathered_send_keeps_each_lease_until_release_and_copies_on_budget_refusal,
+            tests => the_send_queue_sends_the_rest_of_a_large_region_that_went_in_part,
+            tests => the_send_queue_uses_no_zero_copy_send_while_half_of_the_operation_slots_are_in_use,
+            tests => the_send_queue_of_a_stream_to_a_loopback_address_uses_no_zero_copy_send,
+        }
+    }
 
     cases! {
         files {

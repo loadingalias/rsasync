@@ -296,7 +296,7 @@ const EMPTY_HEADER: Header = Header {
 
 /// A message header with no address, no region, and no control message.
 #[cfg(unix)]
-const EMPTY_HEADER: Header = Header {
+pub(super) const EMPTY_HEADER: Header = Header {
     msg_name: ptr::null_mut(),
     msg_namelen: 0,
     msg_iov: ptr::null_mut(),

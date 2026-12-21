@@ -651,10 +651,9 @@ fn a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend: B
 /// Close waits for both notices before the caller polls either release. Each release outlives
 /// the socket and gives the lease of its own send.
 #[cfg(linux_kernel)]
-#[test]
-fn local_zero_copy_udp_reports_survive_close_of_the_socket_and_its_halves() {
+fn local_zero_copy_udp_reports_survive_close_of_the_socket_and_its_halves(backend: Backend) {
     let runtime = Runtime::builder()
-        .driver(Config::new().backend(Backend::IoUring))
+        .driver(Config::new().backend(backend))
         .build()
         .unwrap();
     runtime
@@ -691,10 +690,9 @@ fn local_zero_copy_udp_reports_survive_close_of_the_socket_and_its_halves() {
 /// A local stream and its write half send in order with a zero-copy request. Each release outlives
 /// the stream and gives the payload of its own send.
 #[cfg(linux_kernel)]
-#[test]
-fn local_zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_payload() {
+fn local_zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_payload(backend: Backend) {
     let runtime = Runtime::builder()
-        .driver(Config::new().backend(Backend::IoUring))
+        .driver(Config::new().backend(backend))
         .build()
         .unwrap();
     runtime
@@ -1645,7 +1643,7 @@ fn a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job
 /// pipes, children, and signals use the shell and Unix signals. The Windows cases of pipes,
 /// children, and console events are in `driver::process::windows_tests`.
 macro_rules! backends {
-    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)?) => {
+    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)? ; linux: $($linux:ident),* $(,)?) => {
         #[cfg(linux_kernel)]
         mod io_uring {
             $(
@@ -1658,6 +1656,12 @@ macro_rules! backends {
                 #[test]
                 fn $unix() {
                     super::$unix(super::Backend::IoUring);
+                }
+            )*
+            $(
+                #[test]
+                fn $linux() {
+                    super::$linux(super::Backend::IoUring);
                 }
             )*
         }
@@ -1673,6 +1677,12 @@ macro_rules! backends {
                 #[test]
                 fn $unix() {
                     super::$unix(super::Backend::Epoll);
+                }
+            )*
+            $(
+                #[test]
+                fn $linux() {
+                    super::$linux(super::Backend::Epoll);
                 }
             )*
         }
@@ -1747,4 +1757,8 @@ backends! {
     a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at_its_close,
     a_signal_stream_of_a_task_reports_a_raised_signal,
     a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job,
+    ;
+    linux:
+    local_zero_copy_udp_reports_survive_close_of_the_socket_and_its_halves,
+    local_zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_payload,
 }

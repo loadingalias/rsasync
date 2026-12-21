@@ -214,6 +214,5 @@ Use the same deadline to wait again. A different deadline or clock replaces the 
 - A hole inside a file stays a hole after a preallocation, and another process can write a file
   during an allocation with `Length::Extend` (see [Preallocation](#preallocation)).
 - No zero-copy send yet.
-- The kernel probes of the capability report run only on io_uring, so `report().probed()` is empty on
-  kqueue.
+- The driver runs no feature probe on kqueue. The set in `report().probed()` is empty.
 - The [Intel macOS build](platform-support.md#macos) links the driver. No test ran on an Intel Mac.

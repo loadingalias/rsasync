@@ -96,7 +96,8 @@ datagram with a segment size ([the kqueue backend](kqueue.md#udp-has-no-segmenta
 ## Request a zero-copy send
 
 Use `send_to` by default. To request a zero-copy send on Linux, check [`Feature::ZeroCopySend`](capability-report.md).
-A datagram has no size from which a zero-copy send is a clear gain. Between two hosts on Linux 7.0, a datagram of
+On [epoll](epoll.md#zero-copy-sends), this path is experimental. The size measurements below used io_uring.
+No measured size showed a clear gain on both architectures. Between two hosts on Linux 7.0, a datagram of
 1,200 bytes used 1.1 to 1.2 times more CPU than with `send_to`. From the registered pool, a datagram of 4,096 to
 8,192 bytes used 1.1 to 1.2 times less CPU, on ARM64 or on x64, not on both at one size.
 A socket or device can still copy the data. No size threshold selects this path automatically.
@@ -122,7 +123,8 @@ A refusal returns the datagram in `error.into_inner()`. Use `send_to` on `Reason
 On `Reason::Operations`, collect or drop outstanding reports and turn the driver to reclaim slots.
 Never resend solely because the kernel reported a copy.
 
-A datagram without control messages uses `SEND_ZC`. A lease inside the [home ring's registered pool](files.md#registered-file-buffers)
+On epoll, the driver uses `sendmsg`. An empty datagram still goes to the peer and gives `NoNotice`.
+On io_uring, a datagram without control messages uses `SEND_ZC`. A lease inside the [home ring's registered pool](files.md#registered-file-buffers)
 uses the registered index, including a view into a slot. ECN, source selection and segmentation use `SENDMSG_ZC` without that index.
 
 ### Measure before you opt in

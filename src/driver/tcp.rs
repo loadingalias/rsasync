@@ -26,6 +26,8 @@ use rssocket::{AF_INET6, SaFamily, SockAddrStorage};
 
 #[cfg(target_os = "windows")]
 use super::iocp::sys::{self, WsaBuf as Region};
+#[cfg(unix)]
+use super::udp::EMPTY_HEADER;
 use super::udp::{self, Arrivals, Batch};
 use super::{
     Borrowed, Call, Completion, Driver, ECANCELED, Handle, Held, Kind, Medium, Operation, Payload, Reason, Refused,
@@ -537,18 +539,6 @@ pub struct Regions {
     #[cfg(unix)]
     header: MsgHdr,
 }
-
-/// A message header with no address, no region, and no control message.
-#[cfg(unix)]
-const EMPTY_HEADER: MsgHdr = MsgHdr {
-    msg_name: ptr::null_mut(),
-    msg_namelen: 0,
-    msg_iov: ptr::null_mut(),
-    msg_iovlen: 0,
-    msg_control: ptr::null_mut(),
-    msg_controllen: 0,
-    msg_flags: 0,
-};
 
 #[expect(
     unsafe_code,
@@ -2628,8 +2618,10 @@ impl Driver {
         // The kernel copies a zero-copy send to a peer on a loopback address, and a Unix-domain
         // stream has no such send. Both keep the copy send.
         #[cfg(linux_kernel)]
-        if let Some(fd) = &owned.fd
+        if self.zero_copy_bytes_min.is_some()
+            && let Some(fd) = &owned.fd
             && socket_addr(peer_address(borrow(fd))).is_ok_and(|peer| !peer.ip().to_canonical().is_loopback())
+            && (self.queue.as_ring().is_some() || owned.zero_copy.enable(borrow(fd)))
         {
             owned.directions.head.large = self.zero_copy_bytes_min;
         }
@@ -3184,7 +3176,8 @@ impl Driver {
     /// that another driver accepted and gave with [`Driver::release_stream`]. On Linux and macOS,
     /// the driver sets `O_NONBLOCK` of its open file description, as it does for each socket that it
     /// makes. On Windows, it associates the socket with its port, which refuses a socket that
-    /// another port holds.
+    /// another port holds. On epoll, an adopted descriptor has no known zero-copy send counter.
+    /// Its queue uses copy sends. A zero-copy request returns [`Reason::Unsupported`].
     ///
     /// # Errors
     ///
@@ -3202,6 +3195,11 @@ impl Driver {
             _ => self.resources.adopt_given(fd, Medium::Stream),
         }
         .map_err(|(reason, value)| Refused { reason, value })?;
+        // A raw descriptor carries no history of MSG_ZEROCOPY calls on its socket.
+        #[cfg(linux_kernel)]
+        if let Some(socket) = self.resources.get(resource) {
+            socket.zero_copy = super::zero_copy::Socket::Unavailable;
+        }
         Ok(TcpStream::new(resource))
     }
 
@@ -4911,7 +4909,7 @@ pub(super) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<Handle> {
 /// Sets the option `name` of `level` of `socket` to the `int` `value`.
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "the call reads one `int` that lives during the call")]
-fn set_int(socket: Borrowed<'_>, level: c_int, name: c_int, value: c_int) -> io::Result<()> {
+pub(super) fn set_int(socket: Borrowed<'_>, level: c_int, name: c_int, value: c_int) -> io::Result<()> {
     // SAFETY: `value` is an `int` that lives during the call, and `INT_LEN` is its size.
     let result = unsafe { sys::setsockopt(socket.as_raw_fd(), level, name, (&raw const value).cast(), INT_LEN) };
     if result < 0 {

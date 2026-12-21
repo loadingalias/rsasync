@@ -1470,13 +1470,12 @@ async fn stream_with_a_pending_release() -> (crate::local::TcpStream, crate::loc
 /// release comes while the peer reads no byte. The report of the worker counts the close and the
 /// reset.
 #[cfg(linux_kernel)]
-#[test]
-fn a_sleeping_worker_resets_a_detached_stream_at_the_grace_period() {
+fn a_sleeping_worker_resets_a_detached_stream_at_the_grace_period(backend: Backend) {
     use crate::buffer::Buffer as _;
 
     const GRACE: Duration = Duration::from_millis(300);
     let runtime = Runtime::builder()
-        .driver(Config::new().backend(Backend::IoUring))
+        .driver(Config::new().backend(backend))
         .grace_period(GRACE)
         .local_workers(1)
         .build()
@@ -1506,18 +1505,29 @@ fn a_sleeping_worker_resets_a_detached_stream_at_the_grace_period() {
     assert_eq!((worker.detached(), worker.resets()), (1, 1));
 }
 
+#[cfg(linux_kernel)]
+#[test]
+fn a_sleeping_worker_resets_a_detached_stream_at_the_grace_period_on_io_uring() {
+    a_sleeping_worker_resets_a_detached_stream_at_the_grace_period(Backend::IoUring);
+}
+
+#[cfg(linux_kernel)]
+#[test]
+fn a_sleeping_worker_resets_a_detached_stream_at_the_grace_period_on_epoll() {
+    a_sleeping_worker_resets_a_detached_stream_at_the_grace_period(Backend::Epoll);
+}
+
 /// A send queue that the budget of the runtime refuses is budget pressure for the driver of the
 /// worker. It resets the stream that closed with a pending zero-copy release, so the release
 /// comes while the peer reads no byte. The grace period ends no wait here: without the reset,
 /// the test fails at its time limit.
 #[cfg(linux_kernel)]
-#[test]
-fn a_refused_send_queue_resets_a_detached_stream_before_its_drain_limit() {
+fn a_refused_send_queue_resets_a_detached_stream_before_its_drain_limit(backend: Backend) {
     use core::num::{NonZeroU16, NonZeroUsize};
 
     let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).unwrap());
     let runtime = Runtime::builder()
-        .driver(Config::new().backend(Backend::IoUring))
+        .driver(Config::new().backend(backend))
         .budget(budget.clone())
         .grace_period(Duration::from_secs(600))
         .local_workers(1)
@@ -1545,6 +1555,18 @@ fn a_refused_send_queue_resets_a_detached_stream_before_its_drain_limit() {
         panic!("the runtime has one worker");
     };
     assert_eq!((worker.detached(), worker.resets()), (1, 1));
+}
+
+#[cfg(linux_kernel)]
+#[test]
+fn a_refused_send_queue_resets_a_detached_stream_before_its_drain_limit_on_io_uring() {
+    a_refused_send_queue_resets_a_detached_stream_before_its_drain_limit(Backend::IoUring);
+}
+
+#[cfg(linux_kernel)]
+#[test]
+fn a_refused_send_queue_resets_a_detached_stream_before_its_drain_limit_on_epoll() {
+    a_refused_send_queue_resets_a_detached_stream_before_its_drain_limit(Backend::Epoll);
 }
 
 /// With no grace period of the builder, the operation that outlives its task ends 5 s after the

@@ -118,7 +118,7 @@ fn main() -> Result<(), String> {
                   probe file --path FILE --op read|write --block BYTES --size BYTES \
                   --count N --seed N --drive turn|spin [--depth N] [--host-idle] [--fixed | --pool plain|registered] \
                   [--files plain|registered] | probe time publish|read|check | probe udp send|receive | \
-                  probe send --target ADDRESS --protocol tcp|udp --mode copy|plain|registered --bytes N \
+                  probe send --target ADDRESS [--backend io_uring|epoll] --protocol tcp|udp --mode copy|plain|registered --bytes N \
                   [--segment BYTES] --warmup SECONDS --window SECONDS | probe sink --port P | probe close | probe rio"
                 .to_owned(),
         ),
@@ -132,6 +132,24 @@ fn main() -> Result<(), String> {
 )))]
 fn main() -> Result<(), String> {
     Err("the probe needs Linux, macOS or Windows on x86_64 or aarch64".to_owned())
+}
+
+/// The requested Linux backend. Each probe chooses its own default.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn linux_backend(arguments: &[String]) -> Result<Option<rsasync::driver::Backend>, String> {
+    use rsasync::driver::Backend;
+
+    if !arguments.iter().any(|arg| arg == "--backend") {
+        return Ok(None);
+    }
+    match value::<String>(arguments, "backend")?.as_str() {
+        "io_uring" => Ok(Some(Backend::IoUring)),
+        "epoll" => Ok(Some(Backend::Epoll)),
+        other => Err(format!("--backend: {other:?} is not io_uring or epoll")),
+    }
 }
 
 /// The value after `--name` in `arguments`, parsed.

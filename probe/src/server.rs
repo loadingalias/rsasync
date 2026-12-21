@@ -214,15 +214,7 @@ impl Plan {
         if stall.is_some() && echo != Echo::Movable {
             return Err("--stall: the stalls need --echo movable".to_owned());
         }
-        let backend = if given("--backend") {
-            match value::<String>(arguments, "backend")?.as_str() {
-                "io_uring" => Some(Backend::IoUring),
-                "epoll" => Some(Backend::Epoll),
-                other => return Err(format!("--backend: {other:?} is not io_uring or epoll")),
-            }
-        } else {
-            None
-        };
+        let backend = crate::linux_backend(arguments)?;
         let workers = value(arguments, "workers")?;
         if given("--stream-slots") && (!cfg!(unix) || !given("--record") || receive == Receive::Pool) {
             return Err("--stream-slots needs --record and selected receives on Unix".into());

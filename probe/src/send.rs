@@ -17,7 +17,7 @@ use std::io::Read as _;
 use std::time::Instant;
 
 use rsasync::buffer::Lease;
-use rsasync::driver::{Config, Datagram, TcpOptions, UdpOptions};
+use rsasync::driver::{Backend, Config, Datagram, TcpOptions, UdpOptions};
 use rsasync::local::{TcpStream, UdpSocket};
 use rsasync::runtime::Runtime;
 
@@ -460,14 +460,23 @@ async fn datagrams(plan: &Plan, pages: &[Lease], meter: &mut Meter) -> Result<()
 #[expect(clippy::print_stdout, reason = "the probe reports its record on its standard output")]
 pub(crate) fn run(arguments: &[String]) -> Result<()> {
     let plan = Plan::parse(arguments)?;
-    let config = Config::new();
+    let default = if cfg!(target_os = "linux") {
+        Backend::IoUring
+    } else {
+        Backend::Kqueue
+    };
+    let backend = crate::linux_backend(arguments)?.unwrap_or(default);
+    #[cfg(target_os = "linux")]
+    if backend == Backend::Epoll && plan.mode == Mode::Registered {
+        return Err("epoll has no registered pool. Use --mode plain or copy".into());
+    }
+    // The caller owns the driver in block_on. Require this backend so it cannot fall back.
+    let config = Config::new().backend(backend);
     #[cfg(target_os = "linux")]
     let config = if plan.mode == Mode::Copy {
-        config.backend(rsasync::driver::Backend::IoUring)
-    } else {
         config
-            .backend(rsasync::driver::Backend::IoUring)
-            .require(rsasync::driver::Feature::ZeroCopySend)
+    } else {
+        config.require(rsasync::driver::Feature::ZeroCopySend)
     };
     // The send queue sends a payload with a zero-copy send in each mode but the copy mode.
     #[cfg(target_os = "linux")]
@@ -518,7 +527,7 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     drop(report);
     println!(
-        "{{\"protocol\":\"{}\",\"mode\":\"{}\",\"bytes\":{},\"regions\":{},\"queue\":{},\"segment\":{},\"sends\":{},\"sent\":{},\"total\":{},\
+        "{{\"backend\":\"{backend:?}\",\"protocol\":\"{}\",\"mode\":\"{}\",\"bytes\":{},\"regions\":{},\"queue\":{},\"segment\":{},\"sends\":{},\"sent\":{},\"total\":{},\
          \"elapsed_ns\":{},\"busy_ticks\":{},\"all_ticks\":{},\"copied\":{},\"unreported\":{}}}",
         if plan.stream { "tcp" } else { "udp" },
         plan.mode.name(),

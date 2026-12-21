@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The zero-copy send comparison on a pair of hosts (R603). Node 1 sends from one local worker on
+# The zero-copy send comparison on a pair of hosts (R603 and R604). Node 1 sends from one local worker on
 # one CPU (`probe send`): a copy send, a zero-copy send, and a zero-copy send from the registered
 # pool. Node 2 runs the sink (`probe sink`). The traffic uses the private addresses of the pair,
 # and SSH over the tailnet only controls the hosts. The security group of the pair must let node 1
@@ -14,7 +14,7 @@
 #   python3 -I probe/send.py send.jsonl
 #
 # Each setting is a protocol, a payload size and a segment size. Each of its 12 trials runs the
-# three modes once, with fresh processes, in each of the six orders two times. Each run has a
+# modes once with fresh processes. On epoll, omit the registered mode and run each order six times. Each run has a
 # window of 5 s after 1 s of warm-up, and prints one JSON line: the record of the sender, the
 # bytes that the sink counted for a stream, and the packets that the device of the sender sent.
 # Before the trials, a preflight runs each setting one time for 1 s. Its lines are no evidence.
@@ -28,6 +28,12 @@
 set -euo pipefail
 
 target="${PROBE_TARGET:-aws-pair-arm64}"
+backend="${PROBE_BACKEND:-io_uring}"
+case "$backend" in
+    io_uring) candidates="plain registered" ;;
+    epoll) candidates="plain" ;;
+    *) echo "PROBE_BACKEND must be io_uring or epoll" >&2; exit 1 ;;
+esac
 port=7603
 cpu=2
 trials=12
@@ -91,7 +97,7 @@ measure() {
     read -r -a before <<<"$(counters)"
     # A sender that does not end stops the campaign: the time limit is its window and 30 s.
     record="$(on "$sender" "timeout $((warmup + window + 30)) taskset -c $cpu ~/rsasync/target/release/probe send --target $address:$port \
-        --protocol $protocol --mode $mode --bytes $bytes --segment $segment --regions $regions \
+        --backend $backend --protocol $protocol --mode $mode --bytes $bytes --segment $segment --regions $regions \
         --queue $queue --warmup $warmup --window $window")"
     read -r -a after <<<"$(counters)"
     if [ "$protocol" = tcp ]; then
@@ -123,14 +129,14 @@ setting() {
 # Runs each setting.
 campaign() {
     local bytes regions
-    for bytes in $tcp_bytes; do setting tcp "$bytes" 0 "plain registered"; done
+    for bytes in $tcp_bytes; do setting tcp "$bytes" 0 "$candidates"; done
     # The message form of a gathered send takes no registered buffer.
     for regions in $gather; do setting tcp 4096 0 "plain" "$regions"; done
-    for bytes in $queue_bytes; do setting tcp "$bytes" 0 "plain registered" 1 1; done
+    for bytes in $queue_bytes; do setting tcp "$bytes" 0 "$candidates" 1 1; done
     for bytes in $udp_bytes; do
         # A datagram above the MTU goes in fragments, which this comparison does not cover.
         if [ "$((bytes + 28))" -gt "$mtu" ]; then echo "== skipped udp $bytes: above the MTU"; continue; fi
-        setting udp "$bytes" 0 "plain registered"
+        setting udp "$bytes" 0 "$candidates"
     done
     # A segmented send has a message form only, so the registered pool does not apply.
     for bytes in $gso_bytes; do setting udp "$bytes" 1200 "plain"; done
@@ -157,7 +163,7 @@ proof() {
     local record copies
     on "$sender" "echo 'p:zc skb_copy_ubufs' | sudo tee -a $trace/kprobe_events > /dev/null && echo 1 | sudo tee $trace/events/kprobes/zc/enable > /dev/null"
     record="$(on "$sender" "timeout 31 taskset -c $cpu ~/rsasync/target/release/probe send --target $1 --protocol tcp \
-        --mode $2 --bytes $3 --segment 0 --regions $4 --queue ${5:-0} --warmup 0 --window 1")"
+        --backend $backend --mode $2 --bytes $3 --segment 0 --regions $4 --queue ${5:-0} --warmup 0 --window 1")"
     copies="$(on "$sender" "sudo awk '\$1 == \"zc\" { print \$2 }' $trace/kprobe_profile")"
     on "$sender" "echo 0 | sudo tee $trace/events/kprobes/zc/enable > /dev/null && echo '-:zc' | sudo tee -a $trace/kprobe_events > /dev/null"
     [ -n "$copies" ] || { echo "the probe at skb_copy_ubufs gave no count" >&2; exit 1; }
@@ -168,11 +174,11 @@ positive="$(proof "127.0.0.1:$port" plain 65536 1)"
 echo "$positive"
 case "$positive" in *'"copies":0,'*) echo "the positive control of the proof counted no copy" >&2; exit 1 ;; esac
 for bytes in $proof_bytes; do
-    for mode in plain registered; do proof "$address:$port" "$mode" "$bytes" 1; done
+    for mode in $candidates; do proof "$address:$port" "$mode" "$bytes" 1; done
 done
 for regions in $gather; do proof "$address:$port" plain 4096 "$regions"; done
 for bytes in $queue_bytes; do
-    for mode in plain registered; do proof "$address:$port" "$mode" "$bytes" 1 1; done
+    for mode in $candidates; do proof "$address:$port" "$mode" "$bytes" 1 1; done
 done
 
 campaign

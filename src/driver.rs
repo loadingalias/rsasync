@@ -304,8 +304,8 @@ impl Config {
     }
 
     /// The fewest bytes of one kernel send that a send queue ([`Driver::admit`]) sends with a zero-copy
-    /// send, or `None` for copy sends only, which is the default. Use 65,536 bytes: from that
-    /// size, a zero-copy send used 1.8 to 2.3 times less CPU for each byte than a copy send
+    /// send, or `None` for copy sends only, which is the default. On io_uring, from 65,536
+    /// bytes, a zero-copy send used 1.8 to 2.3 times less CPU for each byte than a copy send
     /// between two hosts, on ARM64 and on x64. At 8,192 bytes and below it used more. The queue
     /// selects the send only on a kernel with [`Feature::ZeroCopySend`], and only for a TCP
     /// stream whose peer has no loopback address: the kernel copies on the loopback device. Each
@@ -1369,6 +1369,9 @@ struct Owned {
     /// The descriptor is in the place of this slot in the file table of the ring.
     #[cfg(linux_kernel)]
     registered: bool,
+    /// State of SO_ZEROCOPY on the current epoll socket.
+    #[cfg(linux_kernel)]
+    zero_copy: zero_copy::Socket,
     /// What the descriptor is, which selects the calls of its operations.
     medium: Medium,
     /// The directions of a stream or a listener, and what they keep.
@@ -1822,7 +1825,10 @@ impl Resources {
             .get_mut(resource.index as usize)
             .filter(|slot| resource.driver == self.driver && slot.generation == resource.generation && slot.used())?;
         #[cfg(linux_kernel)]
-        self.accepts.release(resource);
+        {
+            self.accepts.release(resource);
+            slot.zero_copy = zero_copy::Socket::Fresh;
+        }
         slot.generation = slot.generation.wrapping_add(1);
         // The buffers that the stream keeps go back to their pool.
         slot.directions.unshelve(&mut self.shelf);
@@ -2358,7 +2364,7 @@ impl Driver {
     #[cfg(target_os = "windows")]
     fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
         let refused = |error| Error::System(out_of_memory(error));
-        // IOCP and IoRing are the backends of Windows, and a feature is a feature of io_uring.
+        // Neither Windows backend has the Linux features.
         if config
             .backend
             .is_some_and(|backend| !matches!(backend, Backend::Iocp | Backend::IoRing))
@@ -2441,7 +2447,7 @@ impl Driver {
     #[cfg(target_vendor = "apple")]
     fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
         let refused = |error| Error::System(out_of_memory(error));
-        // kqueue is the one backend of macOS, and a feature is a feature of io_uring.
+        // The kqueue backend has no Linux features.
         if config.backend.is_some_and(|backend| backend != Backend::Kqueue) {
             return Err(Error::Refused(io::ErrorKind::Unsupported.into()));
         }
@@ -2564,9 +2570,10 @@ impl Driver {
             }
             None => {
                 selection.backend = Backend::Epoll;
-                // A feature is a feature of io_uring, so epoll has none.
-                if !config.required.is_empty() {
-                    return Err(Error::Unsupported(config.required));
+                let probed = zero_copy::epoll_features();
+                let missing = config.required.without(probed);
+                if !missing.is_empty() {
+                    return Err(Error::Unsupported(missing));
                 }
                 let poller = poller::Poller::new(
                     config.submissions,
@@ -2579,7 +2586,7 @@ impl Driver {
                     io::ErrorKind::InvalidInput => Error::Config,
                     _ => Error::System(error),
                 })?;
-                (Queue::Poller(poller), Features::NONE)
+                (Queue::Poller(poller), probed)
             }
         };
         let registrar = match &queue {

@@ -8,7 +8,7 @@ of the mean of the natural logs. An invalid run stops the report of its setting.
 
 The copy flag of a TCP release proves no copy, because the kernel links notifications. A `proof`
 line gives the calls of the copy function of the kernel in one run of a TCP setting, and those
-calls decide the verdict `copied` there. With no proof line, the flags decide it.
+calls decide the verdict `copied` there. Only earlier io_uring campaigns can omit the proof.
 """
 
 import json
@@ -27,8 +27,8 @@ WIN = 1.10
 def invalid(run):
     """The reason that `run` does not count, or None."""
     record = run["record"]
-    if record["sends"] == 0 or record["busy_ticks"] == 0:
-        return "no send or no busy time in the window"
+    if min(record["sends"], record["sent"], record["busy_ticks"], record["elapsed_ns"]) <= 0:
+        return "no data or no time in the window"
     if run["tx_errors"] or run["tx_dropped"]:
         return "the device reported errors or drops"
     if record["protocol"] == "tcp":
@@ -71,28 +71,52 @@ def rate(record):
 def report(lines):
     settings = defaultdict(lambda: defaultdict(dict))
     proofs = {}
+    control = False
+    backend = None
     for line in lines:
-        if line.startswith("proof "):
-            run = json.loads(line.removeprefix("proof "))
-            record = run["record"]
-            # The run to the loopback address is the positive control.
-            if not run["target"].startswith("127."):
-                proofs[(record["bytes"], record["regions"], record.get("queue", 0), record["mode"])] = run["copies"]
-        if not line.startswith("{"):
+        if not line.startswith(("proof ", "{")):
             continue
-        run = json.loads(line)
+        run = json.loads(line.removeprefix("proof "))
         record = run["record"]
+        # Older records came only from io_uring.
+        current = record.get("backend", "IoUring")
+        if backend is not None and current != backend:
+            raise ValueError("compare only one backend per campaign")
+        backend = current
+        if line.startswith("proof "):
+            # The run to the loopback address is the positive control.
+            if run["target"].startswith("127."):
+                control = run["copies"] > 0
+            else:
+                key = (record["bytes"], record["regions"], record.get("queue", 0), record["mode"])
+                if key in proofs:
+                    raise ValueError("duplicate copy proof")
+                proofs[key] = run["copies"]
+            continue
         # A run of an earlier revision has no count of regions and no queue: each of its sends
         # had one region and its own call.
         setting = (record["protocol"], record["bytes"], record["segment"], record.get("regions", 1), record.get("queue", 0))
-        settings[setting][run["trial"]][record["mode"]] = run
+        trial = settings[setting][run["trial"]]
+        if record["mode"] in trial:
+            raise ValueError("duplicate run in one trial")
+        trial[record["mode"]] = run
+    if not settings:
+        raise ValueError("no measured runs")
+    print(f"Sender backend: {backend}\n")
     print("| Protocol | Bytes | Segment | Regions | Queue | Mode | Copy flags | Kernel copies | CPU for each byte | Throughput | Verdict |")
     print("| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- | --- | --- |")
     for (protocol, size, segment, regions, queue), trials in sorted(settings.items()):
         runs = [run for modes in trials.values() for run in modes.values()]
         reasons = sorted({reason for reason in map(invalid, runs) if reason})
         modes = sorted({mode for trial in trials.values() for mode in trial} - {"copy"})
-        complete = len(trials) == TRIALS and all(set(trial) == {"copy", *modes} for trial in trials.values())
+        complete = modes and set(trials) == set(range(TRIALS)) and all(
+            set(trial) == {"copy", *modes} for trial in trials.values()
+        )
+        if backend == "Epoll":
+            if modes != ["plain"]:
+                reasons.append("epoll requires a plain send against a copy send")
+            if protocol == "tcp" and (not control or (size, regions, queue, "plain") not in proofs):
+                reasons.append("missing TCP copy proof or failed loopback control")
         if reasons or not complete:
             print(f"| {protocol} | {size} | {segment} | {regions} | {queue} | all | | | | | invalid: {'; '.join(reasons) or 'missing runs'} |")
             continue

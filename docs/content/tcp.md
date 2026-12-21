@@ -208,7 +208,8 @@ Use `send` by default. A zero-copy send lets the network device read the buffer 
 request one on Linux, check [`Feature::ZeroCopySend`](capability-report.md). A socket or a device
 can still copy the data. No size threshold selects this path automatically.
 
-Request a zero-copy send when one send has 65,536 bytes or more. The release of a zero-copy send
+On [epoll](epoll.md#zero-copy-sends), zero-copy sends are experimental. There is no measured threshold for epoll.
+On io_uring, request a zero-copy send for 65,536 bytes or more. The release of a zero-copy send
 has a fixed cost, and a copy has a cost for each byte. The table gives how many times less CPU the
 sending host used for each byte than with `send`. A value below 1 is a loss. The hosts were ARM64
 and x64 on Linux 7.0, with one TCP flow between two hosts.
@@ -250,8 +251,8 @@ whose slots all wait for a release gives no slot, and the next send waits for a 
   ([A failed write direction](#a-failed-write-direction)). Its release still gives the payload.
 - `Driver::release_stream` refuses with `Reason::Busy` while a release is pending.
 - Close does not wait for a release. See [Close with a pending release](#close-with-a-pending-release).
-- A Unix-domain stream has no zero-copy send: the send result gives the error of the kernel.
-- On another backend or platform, the call refuses with `Reason::Unsupported`. Use `send`.
+- Use ordinary sends for Unix-domain streams. On epoll, also use them for adopted TCP descriptors.
+- On `Reason::Unsupported`, take the payload with `into_inner()`. Use `send` or `send_vectored`.
 
 ### Close with a pending release
 
@@ -320,14 +321,15 @@ A close cancels any send that still runs.
    or `Driver::poll_settled(&mut stream, end, cx)` until `bytes` reaches `end`. A wait submits
    nothing, and a drop of it changes nothing: the queue sends on.
 
-On Linux, set `Config::zero_copy_bytes_min(NonZeroUsize::new(65_536))` to select [zero-copy sends](#request-a-zero-copy-send) on eligible TCP streams.
+On io_uring, set `Config::zero_copy_bytes_min(NonZeroUsize::new(65_536))` to select [zero-copy sends](#request-a-zero-copy-send) on eligible TCP streams.
+The setting also applies if the driver falls back to [epoll](epoll.md#zero-copy-sends). Measure your workload before you enable it there.
 The queue counts bytes in one kernel send. A single large region goes alone and can use a registered buffer.
 Small regions already waiting can reach the threshold together. An idle queue sends immediately without waiting for more regions.
 
 The send result advances `accepted` and permits the next send. The driver keeps each accepted region until its release notice.
 After a partial send, the unsent suffix goes first.
 
-Between two hosts on Linux 7.0, a sender that admitted regions of 65,536 bytes used 1.8 times
+Between two hosts on Linux 7.0, an io_uring sender that admitted regions of 65,536 bytes used 1.8 times
 less CPU for each byte on ARM64, and 3.5 times less from the registered pool. On x64 the estimate
 was 1.5 to 1.6 times, and the measurement proved only that the setting is no loss there.
 
@@ -340,8 +342,8 @@ half-close the stream and wait for the end of the stream of the peer before the 
 
 | Fact | Detail |
 | --- | --- |
-| Setting | `Config::zero_copy_bytes_min(bytes)`. The default is `None`: copy sends only. Use `NonZeroUsize::new(65_536)`, the smallest size that used less CPU on each measured host |
-| Where it applies | An io_uring driver on a kernel with `Feature::ZeroCopySend`, and a TCP stream whose peer has no loopback address. The kernel copies on the loopback device, and a Unix-domain stream has no such send |
+| Setting | `Config::zero_copy_bytes_min(bytes)`. The default is `None` for copy sends only. |
+| Where it applies | The driver reports `Feature::ZeroCopySend` and the TCP peer has no loopback address. On epoll, the driver must also know the send counter and enable `SO_ZEROCOPY`. |
 | Smaller regions | A gather stops before the next large region. Below the threshold, it uses a copy send |
 | Operation slots | Each zero-copy send holds two slots until release. The queue uses copy sends when half or more of the slots are in use |
 | Memory | A gathered zero-copy send charges one array of leases to the queue budget until release. A budget or allocation refusal selects a copy send |
@@ -708,6 +710,8 @@ worker, for example in the factory of [`handle.spawn_on`](runtime.md#spawn-on-a-
   and macOS, it sets `O_NONBLOCK` of the open file description.
 - On epoll and kqueue, the release removes the registration of the descriptor, and the adopt
   registers it with the poller of the new home.
+- On epoll, an adopted descriptor has no known zero-copy send counter. The queue uses copy sends.
+  An explicit zero-copy request returns `Reason::Unsupported` with its payload.
 - On IOCP, the release ends the association of the socket with the port of its home
   (`FileReplaceCompletionInformation`, Windows 8.1 and later), and the adopt associates it with the
   port of the new home. A release that the system refuses gives `Reason::Register` and the stream.
