@@ -104,8 +104,12 @@ a host reactor watches it as on io_uring.
 
 ## Zero-copy sends
 
-This path is experimental. Linux execution and the size comparison are still pending.
-Keep copy sends as the default. The io_uring measurements apply only to io_uring.
+Keep copy sends as the default. This experimental path has no measured size threshold.
+The io_uring measurements apply only to io_uring.
+
+The TCP and UDP tests passed with the driver alone and with local workers on Linux `7.0.0-1021-aws`, glibc, ARM64 and x86_64.
+One ARM64 trace showed two 4,096-byte TCP sends before a single notice for IDs 0 through 1.
+The peer read every byte in order. Each buffer returned once.
 
 1. Check `driver.report().probed().contains(Feature::ZeroCopySend)`.
    The driver tests `SO_ZEROCOPY` on new IPv4 TCP and UDP sockets. It also enables the option on each socket before use.
