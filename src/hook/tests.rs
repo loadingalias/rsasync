@@ -1,13 +1,10 @@
 //! The events of a mixed-mode run, with their identities, as a consumer sees them.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::assert_matches;
 use core::future::pending;
-use core::sync::atomic::{AtomicBool, Ordering as Order};
 use core::time::Duration;
 use std::sync::Mutex;
-use std::time::Instant as Now;
 
 use super::*;
 use crate::clock::NativeClock;
@@ -39,8 +36,7 @@ async fn sleep(millis: u64) {
     timer(Deadline::at(later)).unwrap().await.unwrap();
 }
 
-/// A movable parent spawns a child on its worker, and then holds that worker until the child ran,
-/// so the other movable worker takes the child. The child waits for a timer and connects a TCP
+/// A movable child changes worker, waits for a timer and connects a TCP
 /// stream. A local task, a cancelled task, and a task that panics run beside them. The consumer
 /// sees each event with the identities of these tasks, of the operation, and of the workers.
 #[test]
@@ -52,26 +48,19 @@ fn a_consumer_sees_the_events_of_each_task_operation_timer_and_runtime_with_thei
     let mut handle = runtime.handle().unwrap();
     let parent = handle
         .spawn_movable(async move {
-            let ran = Arc::new(AtomicBool::new(false));
-            let child = {
-                let ran = Arc::clone(&ran);
-                spawn_movable(async move {
-                    ran.store(true, Order::Release);
-                    sleep(1).await;
-                    let stream = crate::movable::TcpStream::connect(address, TcpOptions::default())
-                        .unwrap()
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    drop(stream);
-                    (me(), worker().unwrap())
-                })
-                .unwrap()
-            };
-            let end = Now::now() + Duration::from_secs(5);
-            while !ran.load(Order::Acquire) && Now::now() < end {
-                core::hint::spin_loop();
-            }
+            let child = spawn_movable(async move {
+                drop(crate::movable::tests::leave().await);
+                let moved = worker().unwrap();
+                sleep(1).await;
+                let stream = crate::movable::TcpStream::connect(address, TcpOptions::default())
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(stream);
+                (me(), moved)
+            })
+            .unwrap();
             let Outcome::Completed(child) = child.join().await else {
                 panic!("the child did not complete");
             };

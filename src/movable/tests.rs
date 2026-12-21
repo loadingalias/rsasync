@@ -81,7 +81,7 @@ fn client(addressed: &mpsc::Receiver<SocketAddr>) -> net::TcpStream {
 }
 
 /// The worker that polled the task before [`leave`] stays blocked until this value drops.
-struct Blocked(#[expect(dead_code, reason = "the drop of the sender ends the block")] mpsc::Sender<()>);
+pub(crate) struct Blocked(#[expect(dead_code, reason = "the drop of the sender ends the block")] mpsc::Sender<()>);
 
 /// Moves the task that awaits it to the other worker of the pool, and keeps the worker that it
 /// left blocked until the result drops. A worker that is blocked turns no driver, so an operation
@@ -102,7 +102,7 @@ fn hold_home(blocked: &mpsc::Receiver<()>) {
 /// the task at its last worker, which is blocked, and it wakes one parked worker. The blocked
 /// worker does not wait in its home, so it is not parked (R411), and the other worker takes the
 /// task.
-async fn leave() -> Blocked {
+pub(crate) async fn leave() -> Blocked {
     let from = thread::current().id();
     let (release, blocked) = mpsc::channel::<()>();
     let mut blocked = Some(blocked);

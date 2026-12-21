@@ -1603,4 +1603,4 @@ impl<T> fmt::Debug for Operation<'_, T> {
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).
 #[cfg(test)]
 #[cfg(not(loom))]
-mod tests;
+pub(crate) mod tests;
