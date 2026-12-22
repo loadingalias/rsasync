@@ -11,7 +11,7 @@ use core::time::Duration;
 use std::io;
 
 use super::tcp::{self, Regions};
-use super::udp::{Datagram, send_held, sent_datagram};
+use super::udp::{Datagram, fill_send, sent_datagram};
 use super::{
     Completion, Driver, Ended, Feature, Held, Kind, Medium, Operation, Payload, Reason, Refused, Resource, Resources,
     Shared, Tag, WriteHalf, sys,
@@ -216,12 +216,17 @@ impl Driver {
     ) -> Result<ZeroCopy<'a>, Refused<Datagram>> {
         let form = Form::datagram(&datagram, self.queue.as_ring());
         let tag = Tag::new(Some(writer.as_mut().resource), Kind::SendTo);
-        let (send, release) = self.zero_copy(tag, Medium::Udp, form, datagram, send_held)?;
-        let sent = Operation::new(send, |_, held| match core::mem::take(&mut held.payload) {
-            Payload::SentTo(result) => Some(result),
-            _ => None,
-        });
-        Ok((sent, release))
+        self.zero_copy(
+            tag,
+            Medium::Udp,
+            form,
+            datagram,
+            fill_send,
+            |_, held| match core::mem::take(&mut held.payload) {
+                Payload::SentTo(result) => Some(result),
+                _ => None,
+            },
+        )
     }
 
     /// Request a zero-copy send of the bytes of `lease` on a stream, as [`Driver::send`] sends them.
@@ -245,12 +250,8 @@ impl Driver {
     ) -> Result<ZeroCopy<'a>, Refused<Lease>> {
         let form = Form::scalar(lease.bytes(), self.queue.as_ring());
         let tag = Tag::new(Some(writer.as_mut().resource), Kind::Send);
-        let held = |lease| Held::with_payload(Payload::Lease(lease));
-        let (send, release) = self.zero_copy(tag, Medium::Stream, form, lease, held)?;
-        Ok((
-            Operation::new(send, |result, held| Some(progress(result, held))),
-            release,
-        ))
+        let fill = |lease, held: &mut Held| held.payload = Payload::Lease(lease);
+        self.zero_copy(tag, Medium::Stream, form, lease, fill, progress)
     }
 
     /// Request a zero-copy send of the bytes of `regions` in order, in one operation, as
@@ -267,24 +268,21 @@ impl Driver {
         regions: Regions,
     ) -> Result<ZeroCopy<'a, Regions>, Refused<Regions>> {
         let tag = Tag::new(Some(writer.as_mut().resource), Kind::Vectored);
-        let held = |regions| Held::with_payload(Payload::Regions(regions));
-        let (send, release) = self.zero_copy(tag, Medium::Stream, Form::Message, regions, held)?;
-        Ok((
-            Operation::new(send, |result, held| Some(progress(result, held))),
-            release,
-        ))
+        let fill = |regions, held: &mut Held| held.payload = Payload::Regions(regions);
+        self.zero_copy(tag, Medium::Stream, Form::Message, regions, fill, progress)
     }
 
     /// Reserves the release slot, then starts the send of `tag` on a resource of `medium`. A refusal
     /// changes nothing.
-    fn zero_copy<P, T>(
+    fn zero_copy<'a, P, T, U>(
         &mut self,
         tag: Tag,
         medium: Medium,
         form: Form,
         value: P,
-        held: impl FnOnce(P) -> Held,
-    ) -> Result<(Completion, Release<T>), Refused<P>> {
+        fill: impl FnOnce(P, &mut Held),
+        output: fn(i32, &mut Held) -> Option<U>,
+    ) -> Result<(Operation<'a, U>, Release<T>), Refused<P>> {
         let reason = match tag.resource.and_then(|resource| self.resources.get(resource)) {
             None => Some(Reason::Resource),
             Some(owned) if owned.medium != medium => Some(Reason::Unsupported),
@@ -312,8 +310,8 @@ impl Driver {
                 value,
             });
         };
-        self.shared.entries[loan.index() as usize].start(loan, Held::default(), |_| ());
-        match self.begin_tagged(tag.zero_copy(loan, form), 1, value, held) {
+        self.shared.entries[loan.index() as usize].start(loan).fill();
+        match self.begin_tagged(tag.zero_copy(loan, form), 1, value, fill, output) {
             Ok(send) => {
                 let release = Completion::new(Arc::clone(&self.shared), loan, false);
                 Ok((send, Release(release, PhantomData)))
@@ -329,9 +327,11 @@ impl Driver {
 
 /// The count of the bytes that a zero-copy send on a stream sent, or the failure of the write
 /// direction.
-fn progress(result: i32, held: &Held) -> io::Result<usize> {
-    held.failed
-        .map_or_else(|| tcp::count(result), |failed| Err(io::Error::other(failed)))
+fn progress(result: i32, held: &mut Held) -> Option<io::Result<usize>> {
+    Some(match held.failed {
+        None => tcp::count(result),
+        Some(failed) => Err(io::Error::other(failed)),
+    })
 }
 
 /// Move the payload to the release slot before publishing the send result. Only the MORE bit says
@@ -548,10 +548,17 @@ impl Driver {
 
     /// End the UDP close wait at its deadline. Reset a detached stream only after a full
     /// period without a release. Return the earliest remaining deadline.
+    #[inline(always)]
     pub(super) fn drain_detached(&mut self) -> Option<Deadline> {
         if self.detached.waiting.is_empty() {
             return None;
         }
+        self.drain_each_detached()
+    }
+
+    /// The work of [`drain_detached`](Self::drain_detached) for a list with a stream.
+    #[inline(never)]
+    fn drain_each_detached(&mut self) -> Option<Deadline> {
         let now = self.detached.clock?.now();
         while let Some(&(resource, deadline, order)) = self.detached.waiting.front() {
             let waits = self.resources.draining(resource);

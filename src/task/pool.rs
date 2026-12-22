@@ -85,11 +85,9 @@ use core::alloc::AllocError;
 use core::cell::Cell;
 use core::future::Future;
 use core::mem::MaybeUninit;
-use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
 use core::ptr;
 use core::task::{Poll, Waker};
-use std::panic::catch_unwind;
 
 use super::deque::{self, Deque};
 use super::gate::Gate;
@@ -102,7 +100,7 @@ use crate::channel::oneshot::{self, Staged};
 use crate::memory::init;
 use crate::memory::{items, room};
 use crate::sync::atomic::{self, AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use crate::sync::{Arc, arc_size, thread, thread_local, try_arc};
+use crate::sync::{Arc, arc_size, thread, try_arc};
 
 /// The link that ends a list of slots.
 const END: u32 = u32::MAX;
@@ -140,43 +138,23 @@ const PARKED: u8 = 1;
 /// next turn of the worker, or its failure.
 const GIVEN: u8 = 2;
 
-thread_local! {
+crate::sync::const_local! {
     /// The pool and the lane of this thread, if it is a worker of a pool. A wake reads only this
     /// value, which needs no destructor, so a wake from a new thread never allocates for it.
-    #[cfg_attr(
-        not(all(test, loom)),
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "the loom form of the macro takes no `const` block, and both forms take this one"
-        )
-    )]
     static LANE: Cell<(*const Shared, u32)> = Cell::new((ptr::null(), 0));
 
     /// The worker of this thread runs a turn of its pool, so a push to its queue needs no wake of
     /// its root future.
-    #[cfg_attr(
-        not(all(test, loom)),
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "the loom form of the macro takes no `const` block, and both forms take this one"
-        )
-    )]
     static TURNING: Cell<bool> = Cell::new(false);
 
     /// The owner of the driver that this thread harvests, or null: a completion of a local task
     /// of that owner wakes it through its remote word.
-    #[cfg_attr(
-        not(all(test, loom)),
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "the loom form of the macro takes no `const` block, and both forms take this one"
-        )
-    )]
     static HARVESTED: Cell<*const Home> = Cell::new(ptr::null());
 }
 
 /// Wakes `task` through the remote word of its owner, when this thread harvests the driver of that
 /// owner. Gives `false` when it harvests no driver: the task is then a task of this thread.
+#[inline]
 pub(super) fn wake_harvested(task: crate::driver::LocalTask) -> bool {
     let home = HARVESTED.with(Cell::get);
     #[expect(unsafe_code, reason = "the harvest keeps the owner alive while it sets the pointer")]
@@ -1421,9 +1399,7 @@ impl Pool {
             return self.finish(slot, movable, outcome);
         }
         hook!(let outer = poll(id));
-        let polled = catch_unwind(AssertUnwindSafe(|| {
-            crate::coop::with_budget(self.poll_budget, || movable.as_mut().poll())
-        }));
+        let polled = crate::coop::with_budget(self.poll_budget, || movable.as_mut().poll());
         hook!(polled(id, outer));
         match polled {
             Ok(Poll::Pending) => {

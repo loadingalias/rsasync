@@ -16,22 +16,11 @@ use core::task::{Context, Poll};
 
 #[cfg(feature = "local")]
 use core::cell::Cell;
-#[cfg(feature = "local")]
-use core::mem::DropGuard;
 
 #[cfg(feature = "local")]
-use crate::sync::thread_local;
-
-#[cfg(all(feature = "local", not(all(test, loom))))]
-thread_local! {
+crate::sync::const_local! {
     /// The units that the poll of the task on this thread has left, or `None` outside a poll of
     /// an owner.
-    static LEFT: Cell<Option<u32>> = const { Cell::new(None) };
-}
-
-// The loom form of the macro takes no `const` block.
-#[cfg(all(feature = "local", test, loom))]
-thread_local! {
     static LEFT: Cell<Option<u32>> = Cell::new(None);
 }
 
@@ -52,13 +41,13 @@ pub(crate) fn poll<T>(cx: &mut Context<'_>, poll: impl FnOnce(&mut Context<'_>) 
     polled
 }
 
-/// Calls `f` with a budget of `units` for the leaves that it polls, and then restores the budget
-/// before it, also when `f` panics.
+/// Calls `f`, which polls a task, with a budget of `units` for the leaves that it polls. Then it
+/// restores the budget before it. Gives the output of `f`, or the payload of its panic.
 #[cfg(feature = "local")]
-pub(crate) fn with_budget<R>(units: u32, f: impl FnOnce() -> R) -> R {
-    // One access to the thread-local value sets the budget and restores it.
-    LEFT.with(|left| {
-        let _restore = DropGuard::new(left.replace(Some(units)), |before| left.set(before));
-        f()
-    })
+#[inline(always)]
+pub(crate) fn with_budget<R>(units: u32, f: impl FnOnce() -> R) -> std::thread::Result<R> {
+    let before = LEFT.with(|left| left.replace(Some(units)));
+    let output = std::panic::catch_unwind(core::panic::AssertUnwindSafe(f));
+    LEFT.with(|left| left.set(before));
+    output
 }

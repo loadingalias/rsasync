@@ -270,6 +270,7 @@ pub(super) type Homes = alloc::vec::Vec<Arc<Home>>;
 
 /// Wakes each stream of `homes` whose signal arrived since the last turn, and forgets each stream
 /// that closed.
+#[inline]
 pub(super) fn wake(homes: &mut Homes) {
     if homes.is_empty() {
         return;

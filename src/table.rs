@@ -219,16 +219,31 @@ enum State<T> {
     /// The caller took the result. Keep the kernel identity until its notice arrives.
     #[cfg(linux_kernel)]
     Reserved,
+    /// An operation, whose resources keep their place until the claim of its result.
+    Held {
+        resources: T,
+        phase: Phase,
+    },
+}
+
+impl<T> State<T> {
+    fn into_resources(self) -> Option<T> {
+        match self {
+            Self::Held { resources, .. } => Some(resources),
+            _ => None,
+        }
+    }
+}
+
+/// How far the operation of a slot is.
+#[derive(Clone, Copy)]
+enum Phase {
     Live {
         shape: Shape,
-        resources: T,
         interest: bool,
     },
     /// The operation ended, and its result waits for the consumer.
-    Done {
-        resources: T,
-        result: i32,
-    },
+    Done(i32),
 }
 
 struct Slot<T> {
@@ -244,18 +259,31 @@ impl<T> Slot<T> {
         if self.is_release() {
             return false;
         }
-        matches!(self.state, State::Live { .. })
+        self.shape().is_some()
+    }
+
+    /// The shape of the operation while it is live.
+    fn shape(&self) -> Option<Shape> {
+        match self.state {
+            State::Held {
+                phase: Phase::Live { shape, .. },
+                ..
+            } => Some(shape),
+            _ => None,
+        }
     }
 
     #[cfg(linux_kernel)]
     fn is_release(&self) -> bool {
-        matches!(
-            self.state,
-            State::Live {
-                shape: Shape::Notice,
-                ..
-            }
-        )
+        self.shape() == Some(Shape::Notice)
+    }
+
+    /// The resources of the operation of the slot.
+    fn resources(&self) -> Option<&T> {
+        match &self.state {
+            State::Held { resources, .. } => Some(resources),
+            _ => None,
+        }
     }
 }
 
@@ -296,6 +324,7 @@ impl<T> Table<T> {
 
     /// Records an operation before its submission: its resources and its shape. Its consumer has
     /// interest. Refuses with the resources when no slot is free.
+    #[inline(always)]
     pub(crate) fn begin(&mut self, resources: T, shape: Shape) -> Result<OpId, Full<T>> {
         let index = self.free;
         let Some(slot) = self.slots.get_mut(index as usize) else {
@@ -307,10 +336,9 @@ impl<T> Table<T> {
         {
             slot.next_free = NIL;
         }
-        slot.state = State::Live {
-            shape,
+        slot.state = State::Held {
             resources,
-            interest: true,
+            phase: Phase::Live { shape, interest: true },
         };
         Ok(OpId {
             index,
@@ -321,34 +349,20 @@ impl<T> Table<T> {
     /// Takes back the resources of an operation that the backend refused to submit, so that no
     /// completion of it can come.
     pub(crate) fn withdraw(&mut self, id: OpId) -> Option<T> {
-        let slot = self.live(id)?;
-        match mem::replace(&mut slot.state, State::Free) {
-            State::Live { resources, .. } => {
-                self.free_slot(id.index);
-                Some(resources)
-            }
-            state => {
-                slot.state = state;
-                None
-            }
-        }
+        self.live(id)?.shape()?;
+        self.free_slot(id.index)
     }
 
     /// Link the result to its reserved release slot only when the kernel promised a notice.
     #[cfg(linux_kernel)]
     pub(crate) fn arm_notice(&mut self, send: OpId, loan: OpId) {
         let slot = self.live(send).expect("a send owns its slot before completion");
-        assert!(matches!(
-            slot.state,
-            State::Live {
-                shape: Shape::ZeroCopy,
-                ..
-            }
-        ));
+        assert_eq!(slot.shape(), Some(Shape::ZeroCopy));
         slot.next_free = loan.index;
     }
 
     /// Applies one completion of the backend, by the user data of its submission.
+    #[inline]
     pub(crate) fn complete(&mut self, user_data: u64, event: Event) -> Outcome<T> {
         match user_data & CONTROL {
             0 => {}
@@ -360,37 +374,29 @@ impl<T> Table<T> {
             return Outcome::Stale;
         };
         let result = event.result;
+        #[cfg(linux_kernel)]
+        let armed = slot.next_free != NIL;
+        let State::Held { phase, .. } = &mut slot.state else {
+            return Outcome::Unclassified;
+        };
+        let Phase::Live { shape, interest } = *phase else {
+            return Outcome::Unclassified;
+        };
         if event.more {
-            match slot.state {
-                State::Live {
-                    shape: Shape::Multishot,
-                    ..
-                } => return Outcome::Item(result),
+            match shape {
+                Shape::Multishot => return Outcome::Item(result),
                 #[cfg(linux_kernel)]
-                State::Live {
-                    shape: Shape::ZeroCopy, ..
-                } if slot.next_free != NIL => {}
+                Shape::ZeroCopy if armed => {}
                 _ => return Outcome::Unclassified,
             }
         }
-        match mem::replace(&mut slot.state, State::Free) {
-            State::Live {
-                resources,
-                interest: true,
-                ..
-            } => {
-                slot.state = State::Done { resources, result };
-                Outcome::Ready
-            }
-            State::Live { resources, .. } => {
-                self.free_slot(id.index);
-                Outcome::Abandoned(Ended { result, resources })
-            }
-            state => {
-                slot.state = state;
-                Outcome::Unclassified
-            }
+        if interest {
+            *phase = Phase::Done(result);
+            return Outcome::Ready;
         }
+        self.free_slot(id.index).map_or(Outcome::Unclassified, |resources| {
+            Outcome::Abandoned(Ended { result, resources })
+        })
     }
 
     /// A driver that drops with a live release slot must leave the registered pages with the ring.
@@ -405,19 +411,10 @@ impl<T> Table<T> {
         self.slots
             .iter()
             .zip(0..)
-            .filter_map(|(slot, index)| match &slot.state {
-                State::Live {
-                    shape: Shape::Notice,
-                    resources,
-                    ..
-                } => Some((
-                    OpId {
-                        index,
-                        generation: slot.generation,
-                    },
-                    resources,
-                )),
-                _ => None,
+            .filter(|(slot, _)| slot.is_release())
+            .filter_map(|(slot, index)| {
+                let generation = slot.generation;
+                Some((OpId { index, generation }, slot.resources()?))
             })
     }
 
@@ -427,7 +424,14 @@ impl<T> Table<T> {
         self.slots.get(send.index as usize).is_some_and(|slot| {
             slot.generation == send.generation
                 && slot.next_free != NIL
-                && matches!(slot.state, State::Done { .. } | State::Reserved)
+                && matches!(
+                    slot.state,
+                    State::Reserved
+                        | State::Held {
+                            phase: Phase::Done(_),
+                            ..
+                        }
+                )
         })
     }
 
@@ -441,7 +445,6 @@ impl<T> Table<T> {
         let slot = self.live(send)?;
         let index = mem::replace(&mut slot.next_free, NIL);
         if matches!(slot.state, State::Reserved) {
-            slot.state = State::Free;
             self.free_slot(send.index);
         }
         let loan = self.release(index);
@@ -464,24 +467,25 @@ impl<T> Table<T> {
     /// Gives the result of an ended operation to its consumer, one time. `None` while the
     /// operation runs.
     pub(crate) fn claim(&mut self, id: OpId) -> Option<Ended<T>> {
-        let slot = self.live(id)?;
-        match mem::replace(&mut slot.state, State::Free) {
-            State::Done { resources, result } => {
-                self.free_slot(id.index);
-                Some(Ended { result, resources })
-            }
-            state => {
-                slot.state = state;
-                None
-            }
-        }
+        let State::Held {
+            phase: Phase::Done(result),
+            ..
+        } = self.live(id)?.state
+        else {
+            return None;
+        };
+        let resources = self.free_slot(id.index)?;
+        Some(Ended { result, resources })
     }
 
     /// Ends the interest of the consumer. A running operation keeps its resources until its
     /// terminal event. Gives the result of an ended operation, for the abandoned rule.
     pub(crate) fn end_interest(&mut self, id: OpId) -> Option<Ended<T>> {
         if let Some(Slot {
-            state: State::Live { interest, .. },
+            state: State::Held {
+                phase: Phase::Live { interest, .. },
+                ..
+            },
             ..
         }) = self.live(id)
         {
@@ -513,26 +517,18 @@ impl<T> Table<T> {
     /// The resources of the operation `id` while its slot holds them, or `None` for a stale
     /// identity.
     pub(crate) fn resources(&self, id: OpId) -> Option<&T> {
-        let slot = self
-            .slots
+        self.slots
             .get(id.index as usize)
-            .filter(|slot| slot.generation == id.generation)?;
-        match &slot.state {
-            State::Live { resources, .. } | State::Done { resources, .. } => Some(resources),
-            #[cfg(linux_kernel)]
-            State::Reserved => None,
-            State::Free => None,
-        }
+            .filter(|slot| slot.generation == id.generation)?
+            .resources()
     }
 
     /// The resources of the operation `id`, to change, while its slot holds them.
     #[cfg(all(feature = "local", any(linux_kernel, target_os = "macos", target_os = "windows")))]
     pub(crate) fn resources_mut(&mut self, id: OpId) -> Option<&mut T> {
         match &mut self.live(id)?.state {
-            State::Live { resources, .. } | State::Done { resources, .. } => Some(resources),
-            #[cfg(linux_kernel)]
-            State::Reserved => None,
-            State::Free => None,
+            State::Held { resources, .. } => Some(resources),
+            _ => None,
         }
     }
 
@@ -546,7 +542,14 @@ impl<T> Table<T> {
     /// Whether the consumer of the running operation `id` has interest in its result.
     pub(crate) fn interest(&self, id: OpId) -> bool {
         self.slots.get(id.index as usize).is_some_and(|slot| {
-            slot.generation == id.generation && matches!(slot.state, State::Live { interest: true, .. })
+            slot.generation == id.generation
+                && matches!(
+                    slot.state,
+                    State::Held {
+                        phase: Phase::Live { interest: true, .. },
+                        ..
+                    }
+                )
         })
     }
 
@@ -562,7 +565,7 @@ impl<T> Table<T> {
 
     /// Whether an event can still come: an operation runs.
     pub(crate) fn busy(&self) -> bool {
-        self.slots.iter().any(|slot| matches!(slot.state, State::Live { .. }))
+        self.slots.iter().any(|slot| slot.shape().is_some())
     }
 
     /// The slot of a live operation, or `None` for a stale identity.
@@ -572,20 +575,19 @@ impl<T> Table<T> {
             .filter(|slot| slot.generation == id.generation && !matches!(slot.state, State::Free))
     }
 
-    /// Frees a slot that `live` gave and that holds `State::Free`. On Linux, a send that waits for
-    /// its notice stays reserved instead: `begin` clears `next_free`, and only `arm_notice` sets it.
-    fn free_slot(&mut self, index: u32) {
-        if let Some(slot) = self.slots.get_mut(index as usize) {
-            #[cfg(linux_kernel)]
-            if slot.next_free != NIL {
-                slot.state = State::Reserved;
-                return;
-            }
-            slot.generation = slot.generation.wrapping_add(1);
-            slot.next_free = self.free;
-            self.free = index;
-            self.used -= 1;
+    /// Frees a slot that `live` gave, and gives its resources. On Linux, a send that waits for its
+    /// notice stays reserved instead: `begin` clears `next_free`, and only `arm_notice` sets it.
+    fn free_slot(&mut self, index: u32) -> Option<T> {
+        let slot = self.slots.get_mut(index as usize)?;
+        #[cfg(linux_kernel)]
+        if slot.next_free != NIL {
+            return mem::replace(&mut slot.state, State::Reserved).into_resources();
         }
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.next_free = self.free;
+        self.free = index;
+        self.used -= 1;
+        mem::replace(&mut slot.state, State::Free).into_resources()
     }
 
     /// Whether more than half of the slots are free. A send that the driver selects on its own
@@ -601,7 +603,7 @@ impl<T> Drop for Table<T> {
     /// resources drop.
     fn drop(&mut self) {
         for slot in &mut self.slots {
-            if let State::Live { .. } = slot.state {
+            if slot.shape().is_some() {
                 let _leaked = ManuallyDrop::new(mem::replace(&mut slot.state, State::Free));
             }
         }

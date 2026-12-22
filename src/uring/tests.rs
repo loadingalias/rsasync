@@ -47,7 +47,7 @@ fn a_message_from_another_ring_reaches_a_deferred_ring() {
                 let mut sender = ring();
                 // SAFETY: the message names no memory, and the target ring stays open until the
                 // scope ends.
-                unsafe { sender.push(&Sqe::message(fd, DATA, RESULT, SENT)) }.unwrap();
+                unsafe { sender.push(Sqe::message(fd, DATA, RESULT, SENT)) }.unwrap();
                 assert_eq!(sender.submit(1).unwrap(), 1);
                 sender.completions().collect()
             })
@@ -116,7 +116,7 @@ fn zero_copy_send_requires_a_copy_report_on_the_release_notice() {
     let mut ring = ring();
     let entry = Sqe::send_zc(tx.as_raw_fd(), b"test".as_ptr(), 4);
     // SAFETY: the kernel can read the static bytes until release. Both sockets stay open.
-    unsafe { ring.push(&entry) }.unwrap();
+    unsafe { ring.push(entry) }.unwrap();
     ring.submit_all(1).unwrap();
     let result = ring.completions().next().unwrap();
     let feature = Feature::ZeroCopySend;

@@ -860,7 +860,8 @@ impl Ring {
     /// last completion of the entry. Until then, nothing else uses memory that the kernel writes
     /// for it. If the ring drops first, the kernel can still use that memory after the drop.
     #[expect(unsafe_code, reason = "the kernel uses the memory that the entry names")]
-    pub(crate) unsafe fn push(&mut self, entry: &Sqe) -> Result<(), Full> {
+    #[inline(always)]
+    pub(crate) unsafe fn push(&mut self, entry: Sqe) -> Result<(), Full> {
         let head = self.word(self.sq_head).load(Ordering::Acquire);
         if self.sq_pushed.wrapping_sub(head) == self.sq_entries {
             return Err(Full);
@@ -869,7 +870,7 @@ impl Ring {
         // SAFETY: `index` is less than the number of entries in `sqes`. The entry is free: the
         // kernel copied each entry before `head` before it released `head`, and it reads no entry
         // after the published tail.
-        unsafe { self.sqes.base.cast::<Sqe>().add(index).write(*entry) };
+        unsafe { self.sqes.base.cast::<Sqe>().add(index).write(entry) };
         self.sq_pushed = self.sq_pushed.wrapping_add(1);
         Ok(())
     }
@@ -893,6 +894,7 @@ impl Ring {
     /// the deadline, which the ring registers when it changes. Else the wait counts the time that
     /// is left on `CLOCK_MONOTONIC`. The end of the time is no error.
     #[cfg(feature = "driver")]
+    #[inline]
     pub(crate) fn submit_until(&mut self, wait: u32, until: crate::clock::Until) -> io::Result<u32> {
         let suspend = until.instant.domain().suspend();
         if self.clock.is_some_and(|clock| clock != suspend) {
@@ -969,9 +971,11 @@ impl Ring {
             .wrapping_sub(self.word(self.sq_head).load(Ordering::Acquire))
     }
 
-    /// Whether a completion is ready.
-    pub(crate) fn ready(&self) -> bool {
-        self.word(self.cq_tail).load(Ordering::Acquire) != self.word(self.cq_head).load(Ordering::Relaxed)
+    /// The number of ready completions.
+    pub(crate) fn ready_len(&self) -> u32 {
+        self.word(self.cq_tail)
+            .load(Ordering::Acquire)
+            .wrapping_sub(self.word(self.cq_head).load(Ordering::Relaxed))
     }
 
     /// Makes the kernel signal the event descriptor `fd` when it posts a completion or queues
@@ -1020,7 +1024,7 @@ impl Ring {
             .with_user_data(PROBE_FILES);
         // SAFETY: the poll names no memory, and place 0 holds the file of `peer` until the poll
         // ends below.
-        unsafe { self.push(&poll) }.map_err(|Full| io::Error::from(io::ErrorKind::Other))?;
+        unsafe { self.push(poll) }.map_err(|Full| io::Error::from(io::ErrorKind::Other))?;
         self.submit_all(0)?;
         let emptied = update_file(self.fd(), 1, -1);
         drop(removed);
@@ -1107,13 +1111,13 @@ impl Ring {
         const ENOTSOCK: i32 = 88;
         let entry = Sqe::send_zc(wake.as_raw_fd(), ptr::null(), 0);
         // SAFETY: the ring is empty and this send has no payload.
-        unsafe { self.push(&entry) }.map_err(|_| io::ErrorKind::WouldBlock)?;
+        unsafe { self.push(entry) }.map_err(|_| io::ErrorKind::WouldBlock)?;
         self.submit_all(1)?;
         let result = self.completions().next().ok_or(io::ErrorKind::UnexpectedEof)?;
         if !result.event().more {
             return Ok(false);
         }
-        if !self.ready() {
+        if self.ready_len() == 0 {
             self.submit_all(1)?;
         }
         let notice = self.completions().next().ok_or(io::ErrorKind::UnexpectedEof)?;
@@ -1128,7 +1132,7 @@ impl Ring {
         const ENOTSOCK: i32 = 88;
         let entry = Sqe::accept_pending(wake.as_raw_fd());
         // SAFETY: the new ring is empty. The entry names no memory and the eventfd cannot accept.
-        unsafe { self.push(&entry) }.map_err(|_| io::ErrorKind::WouldBlock)?;
+        unsafe { self.push(entry) }.map_err(|_| io::ErrorKind::WouldBlock)?;
         self.submit_all(1)?;
         let supported = self.completions().next().is_some_and(|cqe| cqe.res == -ENOTSOCK);
         Ok(if supported { self.cq_mask as usize + 2 } else { 0 })

@@ -24,7 +24,7 @@ use core::pin::{Pin, pin};
 use std::io;
 
 use super::Refused;
-use super::owner::{Enter, Local, Next, Park};
+use super::owner::{Awaited, Enter, Local, Park, Thread};
 use super::slot::Home;
 use crate::capacity::Budget;
 use crate::clock::{NativeClock, Until};
@@ -152,11 +152,7 @@ impl RingOwner {
                 // A detached stream at its drain limit needs a turn, which resets it.
                 #[cfg(linux_kernel)]
                 let until = earliest(until, driver.drain_until());
-                match until {
-                    Some(until) => driver.wait_to(until),
-                    None => driver.wait(),
-                }
-                .map_err(Failure::Driver)?;
+                driver.wait_in(until).map_err(Failure::Driver)?;
             }
         }
         let teardown = driver.teardown().map_err(Failure::Driver)?;
@@ -238,6 +234,7 @@ pub(crate) struct Ended {
 
 /// The earlier end of two waits.
 #[cfg(linux_kernel)]
+#[inline(always)]
 fn earliest(first: Option<Until>, second: Option<Until>) -> Option<Until> {
     match (first, second) {
         (Some(first), Some(second)) if second.remaining() < first.remaining() => Some(second),
@@ -274,102 +271,98 @@ struct Drive<'a> {
     _pool: core::marker::PhantomData<&'a ()>,
 }
 
-impl Drive<'_> {
-    /// Waits in the driver of the owner, or parks its thread.
-    fn wait(local: &Local, until: Option<Until>) -> Result<(), Failure> {
-        // The home got its ring in this turn. A wake that did not see the ring unparked the thread,
-        // so the next turn takes the list and the root flag before a wait in the ring.
-        if local.switched.take() {
-            return Ok(());
-        }
-        let mut driver = local.driver.borrow_mut();
-        let Some(driver) = driver.as_mut() else {
-            let Ok(()) = super::owner::Thread.park(local, until);
-            return Ok(());
-        };
-        #[cfg(feature = "movable")]
-        let _use = local.use_driver();
-        // The turn of `drive` can wake a task of another home after its own flush.
-        flush(local, driver);
-        // A detached stream at its drain limit needs a turn, which resets it.
-        #[cfg(linux_kernel)]
-        let until = earliest(until, driver.drain_until());
-        match until {
-            Some(until) => driver.wait_to(until),
-            None => driver.wait(),
-        }
-        .map_err(Failure::Driver)
-    }
-}
-
 impl Park for Drive<'_> {
     type Error = Failure;
 
-    fn drive(&mut self, local: &Local, next: Next) -> Result<bool, Failure> {
-        self.check(local)?;
+    fn drive(&mut self, local: &Local) -> Result<(), Failure> {
         let mut driver = local.driver.borrow_mut();
         let Some(driver) = driver.as_mut() else {
-            return Ok(false);
+            return self.check(local);
         };
         #[cfg(feature = "movable")]
         let _use = local.use_driver();
-        // The driver of a busy worker that the monitor gave this worker. A failure of that turn
-        // comes again at the next turn of its owner.
-        #[cfg(feature = "movable")]
-        if let Some((pool, lane)) = self.worker {
-            pool.harvest(lane, Driver::turn);
-        }
+        self.harvest_given();
         flush(local, driver);
-        let turn = match next {
-            Next::Work => driver.turn(),
-            Next::Wait => driver.turn_before_wait(),
-        };
-        let more = turn.map_err(Failure::Driver)?.more();
-        // The wakes that the turn posted go at once, before the tasks of the turn run, so another
-        // worker can take a part of them.
-        if !local.outbox.borrow().is_empty() && send_outbox(local, driver) {
-            driver.submit_now().map_err(Failure::Driver)?;
-        }
-        // A completion of the turn woke its task into the local queue, so the owner turns again.
-        Ok(more || local.has_ready())
+        driver.turn().map_err(Failure::Driver)?;
+        send_wakes(local, driver)
     }
 
     fn check(&mut self, local: &Local) -> Result<(), Failure> {
         local.failure.take().map_or(Ok(()), |error| Err(Failure::Start(error)))
     }
 
-    fn park(&mut self, local: &Local, until: Option<Until>) -> Result<(), Failure> {
+    fn park(&mut self, local: &Local, until: Option<Until>, awaited: Awaited) -> Result<(), Failure> {
+        let mut driver = local.driver.borrow_mut();
+        let Some(driver) = driver.as_mut() else {
+            drop(driver);
+            self.check(local)?;
+            let Ok(()) = Thread.park(local, until, awaited);
+            return Ok(());
+        };
         #[cfg(feature = "movable")]
-        if let Some((pool, lane)) = self.worker {
-            return Self::park_worker(pool, lane, local, until);
-        }
-        Self::wait(local, until)
+        let _use = local.use_driver();
+        self.harvest_given();
+        let turned = driver.turn_around(|driver| {
+            // The work before the wait can wake a task. The home can have got its ring in this turn:
+            // a wake that did not see the ring unparked the thread, so the next turn takes the list
+            // and the root flag before a wait in the ring.
+            if local.woken(awaited) || local.switched.take() {
+                return Ok(());
+            }
+            #[cfg(feature = "movable")]
+            if let Some((pool, lane)) = self.worker {
+                return Self::park_worker(pool, lane, local, driver, until);
+            }
+            Self::wait(local, driver, until)
+        });
+        turned.map_err(Failure::Driver)?;
+        send_wakes(local, driver)
     }
 }
 
-#[cfg(feature = "movable")]
 impl Drive<'_> {
-    /// The park of worker `lane` of `pool`. A worker of a pool counts itself parked only for this
-    /// wait, so a balance wake of the pool goes to a worker that waits, not to one that runs a
-    /// local task. A queue of the pool that holds a task ends the park before the wait, and the
-    /// root future turns again. It is out of line, so the park of a local worker stays short.
-    #[inline(never)]
-    fn park_worker(pool: &super::Pool, lane: u32, local: &Local, until: Option<Until>) -> Result<(), Failure> {
-        match pool.park(lane) {
-            super::pool::Wait::No => {
-                local.shared().wake_root();
-                Ok(())
-            }
-            super::pool::Wait::Signal => {
-                let waited = Self::wait(local, until);
-                pool.unpark(lane);
-                // The driver of a busy worker that the monitor gave this worker, as in `drive`.
-                if let Ok(_mine) = local.driver.try_borrow_mut() {
-                    pool.harvest(lane, Driver::turn);
-                }
-                waited
-            }
+    /// Turns the driver of a busy worker that the monitor gave this worker. A failure of that turn
+    /// comes again at the next turn of its owner.
+    #[inline(always)]
+    fn harvest_given(&self) {
+        #[cfg(feature = "movable")]
+        if let Some((pool, lane)) = self.worker {
+            pool.harvest(lane, Driver::turn);
         }
+    }
+
+    /// Waits in `driver`, at most until `until`.
+    #[inline(always)]
+    fn wait(local: &Local, driver: &mut Driver, until: Option<Until>) -> io::Result<()> {
+        flush(local, driver);
+        // A detached stream at its drain limit needs a turn, which resets it.
+        #[cfg(linux_kernel)]
+        let until = earliest(until, driver.drain_until());
+        driver.wait_in(until)
+    }
+
+    /// The park of worker `lane` of `pool`. A worker of a pool counts itself parked only for this
+    /// wait, so a balance wake of the pool goes to a worker that waits, not to one that harvests or
+    /// runs a local task. A queue of the pool that holds a task ends the park before the wait, and
+    /// the root future turns again. It is out of line, so the park of a local worker stays short.
+    #[cfg(feature = "movable")]
+    #[inline(never)]
+    fn park_worker(
+        pool: &super::Pool,
+        lane: u32,
+        local: &Local,
+        driver: &mut Driver,
+        until: Option<Until>,
+    ) -> io::Result<()> {
+        if matches!(pool.park(lane), super::pool::Wait::No) {
+            local.shared().wake_root();
+            return Ok(());
+        }
+        let waited = Self::wait(local, driver, until);
+        pool.unpark(lane);
+        // The driver of a busy worker that the monitor gave this worker, as in `drive`.
+        pool.harvest(lane, Driver::turn);
+        waited
     }
 }
 
@@ -420,6 +413,16 @@ fn flush(local: &Local, driver: &mut Driver) {
     if !local.outbox.borrow().is_empty() {
         let _pushed = send_outbox(local, driver);
     }
+}
+
+/// Sends the wakes that a turn of `driver` posted at once, before the tasks of the turn run, so
+/// another worker can take a part of them.
+#[inline(always)]
+fn send_wakes(local: &Local, driver: &mut Driver) -> Result<(), Failure> {
+    if !local.outbox.borrow().is_empty() && send_outbox(local, driver) {
+        driver.submit_now().map_err(Failure::Driver)?;
+    }
+    Ok(())
 }
 
 /// The work of [`flush`] for an outbox with a home. Gives `true` when it pushed a message.

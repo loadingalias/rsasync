@@ -15,17 +15,17 @@ work, and then the next turn starts:
    task that a poll wakes again waits for the next turn.
 4. If the owner has a timer storage (see [Timers](timers.md#timers-of-a-task)), it fires at most 64
    due timers. When more are due, they fire in the turns that follow, and the owner does not wait.
-5. On a home with an io_uring driver, it turns the driver: one bounded turn, as `Driver::turn`
-   does. When a task is ready or a timer is due, the turn submits the pushed entries, and it enters
-   the kernel when the kernel holds deferred work for the ring (the task-run flag). Thus a receive
-   whose data came completes while other tasks keep the owner busy. When nothing is ready, the turn
-   enters no kernel: the wait of step 6 submits the pushed entries and takes the deferred work in
-   its one entry. So an owner that waits after each turn enters the kernel once for each turn.
-6. When no task is ready, no timer is due, and the driver has no work, the owner waits: it parks
-   its thread, or it waits in its ring. A wake, a completion, or a request of another thread ends
-   the wait. With a waiting timer, the wait ends at the latest at the start of the tick of that
-   timer, and the wake delay of the operating system comes on top of it. After the wait, the owner
-   turns the driver again, so the next turn polls the tasks of the completions that ended the wait.
+5. When a task is ready or more timers are due, it turns its driver with no wait: one bounded turn,
+   as `Driver::turn` does. On io_uring, the turn submits the pushed entries, and it enters the
+   kernel when the kernel holds deferred work for the ring (the task-run flag). Thus a receive
+   whose data came completes while other tasks keep the owner busy.
+6. When nothing is ready, the owner waits in one call of its driver. The call first does the work
+   that the polls left, such as a close, and it does not wait if that work makes a task ready. The
+   wait submits the pushed entries in its one entry of the kernel, so an owner that waits after each
+   turn enters the kernel once for each turn. A wake, a completion, or a request of another thread
+   ends the wait. With a waiting timer, the wait ends at the latest at the start of the tick of that
+   timer, and the wake delay of the operating system comes on top of it. The call then takes the
+   completions, and the next turn polls their tasks. An owner with no driver parks its thread.
 
 A turn does not wait for more work to fill a batch. A short burst of data, or a close of the peer,
 completes its operation in the turn that takes its completion.

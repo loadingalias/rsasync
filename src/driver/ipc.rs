@@ -347,8 +347,7 @@ impl Driver {
         &mut self,
         listener: &'a mut IpcListener,
     ) -> Result<Operation<'a, io::Result<IpcStream>>, Refused<()>> {
-        let completion = self.begin_accept(listener.resource)?;
-        Ok(Operation::new(completion, ipc_connected))
+        self.begin_accept(listener.resource, ipc_connected)
     }
 
     /// The OS identity of the peer of `stream`. For an accepted stream, it is the process that
@@ -443,7 +442,7 @@ impl Driver {
     /// Records an operation of `kind` that ends at once, with no submission.
     fn begin_now(&mut self, kind: Kind) -> Result<OpId, Refused<()>> {
         let tag = Tag::new(None, kind);
-        self.open(tag, 0, (), |()| Held::default())
+        self.open(tag, 0, (), |(), _| ())
             .map_err(|(reason, value)| Refused { reason, value })
     }
 

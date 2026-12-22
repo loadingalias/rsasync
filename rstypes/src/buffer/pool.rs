@@ -544,16 +544,16 @@ impl Pool {
     #[inline]
     pub fn acquire(&mut self) -> Result<Backing, PoolEmpty> {
         if self.free() == NONE {
-            return self.acquire_returned();
+            self.take_returned()?;
         }
         Ok(self.pop())
     }
 
-    /// Takes the return stack as the free list of the home, and gives its first slot, or refuses
-    /// when the stack is empty. It is out of line, and `acquire` ends with its call, so `acquire`
-    /// keeps no stack frame.
+    /// Takes the return stack as the free list of the home, or refuses when the stack is empty. It
+    /// makes no backing: with a second place that makes one, each acquire wrote its backing to
+    /// memory first.
     #[inline(never)]
-    fn acquire_returned(&mut self) -> Result<Backing, PoolEmpty> {
+    fn take_returned(&mut self) -> Result<(), PoolEmpty> {
         let head = &self.shared().head;
         // Ordering: `Relaxed`: an empty stack gives nothing to read.
         if first(head.load(Ordering::Relaxed)) == NONE {
@@ -563,7 +563,7 @@ impl Pool {
         // head is a read-modify-write, so the returns form one release sequence.
         let taken = first(head.fetch_or(FIRST, Ordering::Acquire));
         self.set_free(taken);
-        Ok(self.pop())
+        Ok(())
     }
 
     /// Gives the first free slot of the home as an exclusive backing. The home has a free slot.

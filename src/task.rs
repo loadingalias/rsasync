@@ -134,7 +134,6 @@ use crate::channel::{Closed, oneshot};
 use crate::clock::NativeClock;
 #[cfg(local_io)]
 use crate::driver::{Control, ControlError};
-use crate::sync::thread_local;
 use crate::time::{Deadline, TimeError};
 use crate::timer::{self, Timer, Timers};
 
@@ -210,26 +209,12 @@ use owner::{Enter, Local};
 use slot::TaskRef;
 use waiting::Node;
 
-thread_local! {
+crate::sync::const_local! {
     /// The owner of this thread while its `block_on` runs.
-    #[cfg_attr(
-        not(all(test, loom)),
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "the loom form of the macro takes no `const` block, and both forms take this one"
-        )
-    )]
     static CURRENT: RefCell<Option<Rc<Local>>> = RefCell::new(None);
 
     /// The shared state of the owner in `CURRENT`, or null. A wake reads only this value, which
     /// needs no destructor, so a wake from a new thread never allocates for `CURRENT`.
-    #[cfg_attr(
-        not(all(test, loom)),
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "the loom form of the macro takes no `const` block, and both forms take this one"
-        )
-    )]
     static HOME: Cell<*const slot::Shared> = Cell::new(ptr::null());
 }
 
@@ -476,13 +461,17 @@ pub fn timer(deadline: Deadline) -> Result<Timer, TimerRefused> {
     // gets the refusal of an owner with no storage.
     let mut timers = local.timers.try_borrow_mut().map_err(|_| TimerRefused::NoTimers)?;
     let (timers, clock) = timers.as_mut().ok_or(TimerRefused::NoTimers)?;
-    // The owner does not turn a storage with no waiting timer (`Local::fire_timers`), so its tick
-    // can be old. A turn brings it to the clock first, so the range of the deadline counts from now.
+    // The owner turns a storage only when a timer is due (`Local::fire_timers`), so its tick can be
+    // old. A turn brings it to the clock, so the range of the deadline counts from now.
     // No mismatch: `use_timers` checked that the clock is on the domain of the storage.
-    if timers.next_turn().is_none() {
-        timers.turn(clock.now(), 1).unwrap_or(false);
-    }
-    timers.insert(deadline).map_err(TimerRefused::Storage)
+    let made = match timers.insert(deadline) {
+        Err(crate::timer::Refused::Range) => {
+            timers.turn(clock.now(), 1).unwrap_or(false);
+            timers.insert(deadline)
+        }
+        made => made,
+    };
+    made.map_err(TimerRefused::Storage)
 }
 
 /// Why [`timer()`] made no timer.
@@ -641,6 +630,7 @@ fn with_owner<V, R>(value: V, f: impl FnOnce(&Local, V) -> R) -> Result<R, V> {
     any(linux_kernel, target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[inline]
 pub(crate) fn wake_local(task: crate::driver::LocalTask) {
     // A harvest of the driver of a busy worker runs on another worker: the task is of that owner.
     #[cfg(feature = "movable")]

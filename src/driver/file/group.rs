@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 use core::alloc::AllocError;
 
-use super::{Held, Op, Target};
+use super::{Op, Target};
 use crate::driver::{Completion, Driver, ECANCELED, Kind, OpId, Refused, Tag};
 use crate::memory::room;
 
@@ -75,7 +75,7 @@ impl Driver {
         }
         let tag = Tag::new(file.resource(), Kind::File(Op::Sync));
         let id = self
-            .open(tag, 0, (), |()| file.hold(Held::default()))
+            .open(tag, 0, (), |(), held| file.hold(held))
             .map_err(|(reason, value)| Refused { reason, value })?;
         self.count_start(&file);
         self.group.riders.push((file, id, flags, Ride::Next));

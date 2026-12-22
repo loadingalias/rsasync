@@ -45,7 +45,10 @@ fn a_movable_send_releases_outside_the_lock_and_wakes_a_racing_wait() {
         regions.push(Lease::from_owner(Owner(Arc::clone(&queue)), 1).unwrap());
         let home = Arc::clone(&queue.0);
         let done = loom::thread::spawn(move || {
-            let mut held = Held::with_payload(Payload::Queued { regions, queue: home });
+            let mut held = Held {
+                payload: Payload::Queued { regions, queue: home },
+                ..Held::default()
+            };
             assert!(!drained(&mut held, 1));
         });
         let (count, waker) = counter();

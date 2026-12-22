@@ -610,11 +610,16 @@ struct Record {
 impl super::owner::Park for Record {
     type Error = !;
 
-    fn drive(&mut self, _local: &super::owner::Local, _next: super::owner::Next) -> Result<bool, Self::Error> {
-        Ok(false)
+    fn drive(&mut self, _local: &super::owner::Local) -> Result<(), Self::Error> {
+        Ok(())
     }
 
-    fn park(&mut self, _local: &super::owner::Local, until: Option<crate::clock::Until>) -> Result<(), Self::Error> {
+    fn park(
+        &mut self,
+        _local: &super::owner::Local,
+        until: Option<crate::clock::Until>,
+        _awaited: super::owner::Awaited,
+    ) -> Result<(), Self::Error> {
         let until = until.expect("an owner whose task waits for a timer parks with a limit");
         let deadline = self.waiting.get().expect("the task names the deadline before it waits");
         self.parks.push((until.instant, deadline));

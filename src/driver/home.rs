@@ -96,6 +96,7 @@ impl Waiter {
 
     /// Wakes the waiter now: a task goes to the ready queue of the owner of this thread, with no
     /// atomic change, also during a turn of its driver.
+    #[inline]
     pub(crate) fn wake(self) {
         match self {
             Self::Task(task) => crate::task::wake_local(task),
@@ -123,6 +124,7 @@ impl Consumers {
     }
 
     /// Records the waiter of the home operation `id` ([`Waiter::set`]).
+    #[inline]
     pub(super) fn wait(&mut self, id: OpId, task: Option<LocalTask>, waker: &core::task::Waker) {
         if let Some(waiter) = self.waiters.get_mut(id.index() as usize) {
             waiter.set(task, waker);
@@ -130,6 +132,7 @@ impl Consumers {
     }
 
     /// Wakes the waiter of the home operation `id`, which ended.
+    #[inline]
     pub(super) fn wake(&mut self, id: OpId) {
         if let Some(waiter) = self.waiters.get_mut(id.index() as usize).map(core::mem::take) {
             waiter.wake();
@@ -393,7 +396,7 @@ impl Driver {
         let entry = Sqe::message(home.ring.as_raw_fd(), ARRIVED, 0, user_data);
         // SAFETY: a message names no memory. The entry of `index` keeps the descriptor of the
         // target open until the completion of the message.
-        if unsafe { self.queue.push(&entry, None) }.is_err() {
+        if unsafe { self.queue.push(entry, None) }.is_err() {
             return Err(home);
         }
         self.wakes.sent[index] = Some(home);

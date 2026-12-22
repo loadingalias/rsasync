@@ -121,7 +121,7 @@ fn a_call_on_a_socket_of_no_port_ends_at_its_event_and_a_cancel_ends_it() {
     let mut port = Port::new(8, 8, 0).unwrap();
     let mut buffer = [0_u8; 16];
 
-    port.push(&Sqe::recv(fd, buffer.as_mut_ptr(), 16).with_user_data(1), None)
+    port.push(Sqe::recv(fd, buffer.as_mut_ptr(), 16).with_user_data(1), None)
         .unwrap();
     port.submit(0).unwrap();
     peer.send_to(b"ping", address).unwrap();
@@ -130,15 +130,15 @@ fn a_call_on_a_socket_of_no_port_ends_at_its_event_and_a_cancel_ends_it() {
 
     peer.send_to(b"pong", address).unwrap();
     queued(&socket, b"pong");
-    port.push(&Sqe::recv(fd, buffer.as_mut_ptr(), 16).with_user_data(2), None)
+    port.push(Sqe::recv(fd, buffer.as_mut_ptr(), 16).with_user_data(2), None)
         .unwrap();
     assert_eq!(completion(&mut port, 2).res, 4);
     assert_eq!(&buffer[..4], b"pong");
 
-    port.push(&Sqe::recv(fd, buffer.as_mut_ptr(), 16).with_user_data(3), None)
+    port.push(Sqe::recv(fd, buffer.as_mut_ptr(), 16).with_user_data(3), None)
         .unwrap();
     port.submit(0).unwrap();
-    port.push(&Sqe::cancel(3, 4), None).unwrap();
+    port.push(Sqe::cancel(3, 4), None).unwrap();
     assert_eq!(completion(&mut port, 3).res, -ECANCELED);
 
     // Another port can take the socket: no port holds it.

@@ -19,8 +19,6 @@
 
 #[cfg(all(test, loom, feature = "std"))]
 pub(crate) use loom::thread;
-#[cfg(all(test, loom, feature = "local"))]
-pub(crate) use loom::thread_local;
 #[cfg(all(test, loom))]
 pub(crate) use loom::{
     cell::UnsafeCell,
@@ -31,10 +29,27 @@ pub(crate) use loom::{
 pub(crate) use native::Mutex;
 #[cfg(all(not(all(test, loom)), feature = "std"))]
 pub(crate) use std::thread;
-#[cfg(all(not(all(test, loom)), feature = "local"))]
-pub(crate) use std::thread_local;
 #[cfg(not(all(test, loom)))]
 pub(crate) use {alloc::sync::Arc, core::hint, core::sync::atomic, native::UnsafeCell};
+
+#[cfg(all(test, loom, feature = "driver"))]
+pub(crate) use loom::cell::MutPtr;
+#[cfg(all(not(all(test, loom)), feature = "driver"))]
+pub(crate) use native::MutPtr;
+
+/// `thread_local!` for values with a constant start. The native form reads each value with no check
+/// of its state. The loom form of `thread_local!` takes no `const` block.
+#[cfg(feature = "local")]
+macro_rules! const_local {
+    ($($(#[$attribute:meta])* static $name:ident: $type:ty = $start:expr;)+) => {
+        #[cfg(not(all(test, loom)))]
+        std::thread_local! { $($(#[$attribute])* static $name: $type = const { $start };)+ }
+        #[cfg(all(test, loom))]
+        loom::thread_local! { $($(#[$attribute])* static $name: $type = $start;)+ }
+    };
+}
+#[cfg(feature = "local")]
+pub(crate) use const_local;
 
 /// `Arc::try_new` in each form: a refusal of the allocator gives `AllocError`. The loom `Arc` has no
 /// fallible form, so its allocation never fails.
@@ -61,8 +76,8 @@ pub(crate) const fn arc_size<T>() -> usize {
 
 #[cfg(not(all(test, loom)))]
 mod native {
-    /// `core::cell::UnsafeCell` with the access API of the loom form. Each access is a closure,
-    /// so the loom form knows when the access starts and ends.
+    /// `core::cell::UnsafeCell` with the access API of the loom form. Each access is a closure or a
+    /// guard, so the loom form knows when the access starts and ends.
     pub(crate) struct UnsafeCell<T: ?Sized>(core::cell::UnsafeCell<T>);
 
     impl<T: ?Sized> UnsafeCell<T> {
@@ -81,6 +96,35 @@ mod native {
         /// Calls `f` with a pointer to the value, for exclusive access while `f` runs.
         pub(crate) fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
             f(self.0.get())
+        }
+
+        /// A pointer to the value, for exclusive access until the pointer drops.
+        #[cfg(feature = "driver")]
+        #[expect(clippy::missing_const_for_fn, reason = "the loom form is not `const`")]
+        pub(crate) fn get_mut(&self) -> MutPtr<T> {
+            MutPtr(self.0.get())
+        }
+    }
+
+    /// The pointer of [`UnsafeCell::get_mut`].
+    #[cfg(feature = "driver")]
+    pub(crate) struct MutPtr<T: ?Sized>(*mut T);
+
+    #[cfg(feature = "driver")]
+    impl<T: ?Sized> MutPtr<T> {
+        /// The value.
+        ///
+        /// # Safety
+        ///
+        /// No other access to the value runs while the reference lives, and the cell outlives it.
+        #[expect(
+            unsafe_code,
+            clippy::mut_from_ref,
+            reason = "the form of loom, which stands for a raw pointer"
+        )]
+        pub(crate) const unsafe fn deref(&self) -> &mut T {
+            // SAFETY: the caller's contract.
+            unsafe { &mut *self.0 }
         }
     }
 

@@ -1,8 +1,10 @@
 """The user-mode cost of the probe server for each request, from the two runs of
 `probe/run-callgrind.sh`.
 
-The batching of a run changes the turns of the driver for each request, and each turn costs
-instructions, so two runs of one tree can differ by more than a change does. To compare two trees,
+The batching of a run changes the turns of the loop for each request, and each turn costs
+instructions, so two runs of one tree can differ by more than a change does. A turn that waits enters
+the kernel one time, so the calls of `syscall` count the turns. Callgrind on ARM64 also counts some
+jumps and returns of a large function as calls, so its other counts can be too high. To compare two trees,
 run each at three rates, for example 1,000, 2,500, and 5,000 requests each second, and give the three
 result directories of one tree to `--fit`: it fits the instructions of a request to its turns, and
 gives the instructions of a request at the turns that you name. It fits each function the same way,
@@ -53,18 +55,19 @@ def requests(out, window):
 
 
 def calls(out, window):
-    """The number of calls of each function: the sum of the counts of its callers."""
-    counts, pending = {}, 0
+    """The number of calls of each function: the sum of the counts of its callers. A jump inside a
+    function shows the function as its own caller, and it does not count."""
+    counts, callers = {}, []
     for line in (out / f'callers.{window}.txt').read_text().splitlines():
-        caller = re.search(r' < .*\(([\d,]+)x\) \[', line)
+        caller = re.search(r" < \S*?:(.*?)(?:'\d+)? \(([\d,]+)x\)", line)
         if caller:
-            pending += int(caller.group(1).replace(',', ''))
+            callers.append((caller.group(1), int(caller.group(2).replace(',', ''))))
             continue
-        callee = re.search(r'\*\s+\S*?:(.*?) \[[^\]]*\]$', line)
+        callee = re.search(r"\*\s+\S*?:(.*?)(?:'\d+)?(?: \[[^\]]*\])?$", line)
         if callee:
-            name = re.sub(r"'\d+$", '', callee.group(1))
-            counts[name] = counts.get(name, 0) + pending
-        pending = 0
+            name = callee.group(1)
+            counts[name] = counts.get(name, 0) + sum(count for caller, count in callers if caller != name)
+        callers = []
     return counts
 
 
@@ -126,7 +129,7 @@ def report(out, rows, kind):
             each = (long_calls[name] - short_calls.get(name, 0)) / delta
             if name.startswith('__aarch64_'):
                 atomics += each
-            if name.endswith('Driver>::turn_with'):
+            if name == 'syscall':
                 turns = each
             if rows and any(part in name for part in wanted) and each >= 0.05:
                 print(f'{each:9.2f}  ' + re.sub(r'::<.*', '', name)[:90])

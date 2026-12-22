@@ -8,13 +8,15 @@
 
 use core::mem;
 use core::net::SocketAddr;
-use core::pin::Pin;
-use core::task::{Context, Poll, ready};
+use core::task::{Context, Poll};
 use std::io;
 
-use super::{Home, Homed, Operation, rewrap, submit};
+use super::{Home, Homed, Operation, rewrap, submit, with_driver_task};
 use crate::buffer::Backing;
-use crate::driver::{self, Arrivals, Closed, Completion, Datagram, Datagrams, Driver, Reason, Refused, UdpOptions};
+use crate::driver::{
+    self, Arrivals, Closed, Completion, Datagram, Datagrams, Driver, Held, Reason, Refused, UdpOptions,
+};
+use crate::memory::put;
 use crate::udp::Received;
 
 /// A UDP socket whose home is the driver of the owner of this thread.
@@ -22,18 +24,15 @@ use crate::udp::Received;
 /// A drop of the socket closes it, as [`UdpSocket::close`] does, with no future.
 #[derive(Debug)]
 pub struct UdpSocket {
-    /// A poll borrows the socket only for the call. Its operation ends before the socket closes.
-    receive: Option<Receive>,
+    /// The receive of [`UdpSocket::poll_recv_from`] that waits. A poll borrows the socket only for
+    /// the call. Its operation ends before the socket closes.
+    caller: Option<Completion>,
+    /// The receive of [`UdpSocket::poll_recv_selected_from`] that waits. At most one of the two
+    /// receives waits: only another poll of the same form can take over the operation.
+    selected: Option<Completion>,
     /// The send of [`UdpSocket::poll_send_batch`] that waits. It ends before the socket closes.
-    send: Option<driver::Operation<'static, (io::Result<usize>, Datagrams)>>,
+    send: Option<Completion>,
     inner: Homed<driver::UdpSocket>,
-}
-
-/// Only another poll of the same form can take over the operation.
-#[derive(Debug)]
-enum Receive {
-    Caller(driver::Operation<'static, driver::ReceivedFrom>),
-    Selected(driver::Operation<'static, driver::SelectedFrom>),
 }
 
 impl UdpSocket {
@@ -41,10 +40,16 @@ impl UdpSocket {
     fn new(socket: driver::UdpSocket, operation: &Completion) -> Self {
         let cleanup = operation.cleanup(socket.resource());
         Self {
-            receive: None,
+            caller: None,
+            selected: None,
             send: None,
             inner: Homed::new(socket, cleanup),
         }
+    }
+
+    /// Ends the receive that a poll keeps, as a drop of its future does.
+    fn end_receive(&mut self) {
+        (self.caller, self.selected) = (None, None);
     }
 
     /// Binds a UDP socket to `address` with `options`, as
@@ -69,7 +74,8 @@ impl UdpSocket {
 
     /// The read half and the write half, so that a receive and a send run at one time.
     pub fn split(&mut self) -> (ReadHalf<'_>, WriteHalf<'_>) {
-        (self.receive, self.send) = (None, None);
+        self.end_receive();
+        self.send = None;
         let (read, write) = self.inner.resource.split();
         (
             ReadHalf {
@@ -135,7 +141,7 @@ impl UdpSocket {
         &mut self,
         buffer: Backing,
     ) -> Result<Operation<'_, (io::Result<Received>, Backing)>, Refused<Backing>> {
-        self.receive = None;
+        self.end_receive();
         let socket = &mut self.inner.resource;
         submit(buffer, |driver, buffer| driver.recv_from(socket, buffer)).map(Operation::home)
     }
@@ -146,7 +152,7 @@ impl UdpSocket {
     ///
     /// A refusal when the worker has no receive buffers or no room for the operation.
     pub fn recv_selected_from(&mut self) -> Result<Operation<'_, driver::SelectedFrom>, Refused<()>> {
-        self.receive = None;
+        self.end_receive();
         selected(&mut self.inner.resource)
     }
 
@@ -159,7 +165,7 @@ impl UdpSocket {
         &mut self,
         arrivals: Arrivals,
     ) -> Result<Operation<'_, (io::Result<usize>, Arrivals)>, Refused<Arrivals>> {
-        self.receive = None;
+        self.end_receive();
         batch(&mut self.inner.resource, arrivals)
     }
 
@@ -209,17 +215,13 @@ impl UdpSocket {
         cx: &mut Context<'_>,
         buffer: &mut Option<Backing>,
     ) -> Poll<Result<driver::ReceivedFrom, Refused<()>>> {
-        let mut kept = match self.receive.take() {
-            Some(Receive::Caller(operation)) => Some(operation),
-            _ => None,
-        };
-        let result = poll_kept(&mut kept, cx, || {
+        self.selected = None;
+        let Self { caller, inner, .. } = self;
+        poll_kept(caller, cx, driver::received_datagram, |driver| {
             let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
-            submit(taken, |driver, taken| driver.recv_from(&mut self.inner.resource, taken))
-                .map_err(|refused| rewrap(refused, |taken| *buffer = Some(taken)))
-        });
-        self.receive = kept.map(Receive::Caller);
-        result
+            let receive = driver.recv_from(&mut inner.resource, taken);
+            receive.map_err(|refused| rewrap(refused, |taken| *buffer = Some(taken)))
+        })
     }
 
     /// Polls [`Self::recv_selected_from`] without borrowing the socket between polls.
@@ -229,15 +231,11 @@ impl UdpSocket {
     ///
     /// As for [`Self::recv_selected_from`]. A stopped driver gives [`Reason::Resource`].
     pub fn poll_recv_selected_from(&mut self, cx: &mut Context<'_>) -> Poll<Result<driver::SelectedFrom, Refused<()>>> {
-        let mut kept = match self.receive.take() {
-            Some(Receive::Selected(operation)) => Some(operation),
-            _ => None,
-        };
-        let result = poll_kept(&mut kept, cx, || {
-            submit((), |driver, ()| driver.recv_selected_from(&mut self.inner.resource))
-        });
-        self.receive = kept.map(Receive::Selected);
-        result
+        self.caller = None;
+        let Self { selected, inner, .. } = self;
+        poll_kept(selected, cx, driver::selected_datagram, |driver| {
+            driver.recv_selected_from(&mut inner.resource)
+        })
     }
 
     /// Polls a send of the datagrams of `datagrams` in one operation, as
@@ -260,11 +258,9 @@ impl UdpSocket {
         datagrams: &mut Datagrams,
     ) -> Poll<Result<io::Result<usize>, Refused<()>>> {
         let Self { send, inner, .. } = self;
-        let polled = poll_kept(send, cx, || {
-            submit(mem::take(datagrams), |driver, batch| {
-                driver.send_batch(&mut inner.resource, batch)
-            })
-            .map_err(|refused| rewrap(refused, |batch| *datagrams = batch))
+        let polled = poll_kept(send, cx, driver::sent_batch, |driver| {
+            let sent = driver.send_batch(&mut inner.resource, mem::take(datagrams));
+            sent.map_err(|refused| rewrap(refused, |batch| *datagrams = batch))
         });
         polled.map_ok(|(sent, batch)| {
             *datagrams = batch;
@@ -280,12 +276,18 @@ impl UdpSocket {
     /// runs on this thread.
     #[expect(clippy::result_large_err, reason = "a refusal gives the caller its socket back")]
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self { receive, send, inner } = self;
+        let Self {
+            caller,
+            selected,
+            send,
+            inner,
+        } = self;
         // The kept operations end before the close.
-        drop((receive, send));
+        drop((caller, selected, send));
         inner.close(Driver::close_udp).map_err(|refused| {
             rewrap(refused, |inner| Self {
-                receive: None,
+                caller: None,
+                selected: None,
                 send: None,
                 inner,
             })
@@ -294,19 +296,49 @@ impl UdpSocket {
 }
 
 /// Polls the operation that `kept` holds, after `start` starts it when `kept` holds none. The
-/// operation stays in `kept` until it gives its result.
+/// operation stays in `kept` until it has its result, from which `make` makes the output.
 fn poll_kept<'a, T>(
-    kept: &mut Option<driver::Operation<'static, T>>,
+    kept: &mut Option<Completion>,
     cx: &mut Context<'_>,
-    start: impl FnOnce() -> Result<driver::Operation<'a, T>, Refused<()>>,
+    make: impl FnOnce(i32, &mut Held) -> Option<T>,
+    start: impl FnOnce(&mut Driver) -> Result<driver::Operation<'a, T>, Refused<()>>,
 ) -> Poll<Result<T, Refused<()>>> {
-    let operation = match kept {
-        Some(operation) => operation,
-        None => kept.insert(start()?.detached()),
-    };
-    let output = ready!(Pin::new(operation).poll(cx));
-    *kept = None;
-    Poll::Ready(output.map_err(|driver::Ended| Refused::new(Reason::Resource, ())))
+    // The output has its place here, and each layer below gives only a state.
+    let mut output = Poll::Pending;
+    let polled = crate::coop::poll(cx, |cx| {
+        with_driver_task(cx.waker(), (), |driver, polled, ()| {
+            let operation = match kept {
+                Some(operation) => operation,
+                None => match driver.home_call(start) {
+                    Ok(started) => kept.insert(started.into_completion()),
+                    Err(refused) => {
+                        put(&mut output, Poll::Ready(Err(refused)));
+                        return Poll::Ready(());
+                    }
+                },
+            };
+            let polled = operation.poll_home(driver, polled, |result, held, _| {
+                if let Some(made) = make(result, held) {
+                    put(&mut output, Poll::Ready(Ok(made)));
+                }
+            });
+            polled.map(|_| ())
+        })
+        // The driver ended or is in a turn, or the thread has none.
+        .unwrap_or(Poll::Ready(()))
+    });
+    if polled.is_ready() {
+        let reason = if kept.is_some() {
+            Reason::Resource
+        } else {
+            Reason::NoDriver
+        };
+        *kept = None;
+        if output.is_pending() {
+            put(&mut output, Poll::Ready(Err(Refused::new(reason, ()))));
+        }
+    }
+    output
 }
 
 /// The read half of a [`UdpSocket`]: its receives borrow it.

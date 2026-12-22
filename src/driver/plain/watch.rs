@@ -236,9 +236,6 @@ impl Driver {
 
     /// Applies the removals that other threads asked for.
     pub(in crate::driver) fn take_removals(&mut self) {
-        if self.shared.watches.is_empty() {
-            return;
-        }
         let removals = self.shared.watches.clone();
         removals.take(|id, request| {
             if matches!(request, Request::Cancel(_)) {

@@ -33,6 +33,8 @@
 use core::{cmp::Ordering, error, fmt, time::Duration};
 
 /// Whether system suspend advances a clock domain.
+// The size of the identifier of a domain, so an instant has no padding and its copy is two loads.
+#[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Suspend {
     /// The clock counts the time while the system is suspended.

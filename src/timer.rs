@@ -398,6 +398,13 @@ impl Timers {
             .map(|tick| Instant::new(self.domain, tick * self.resolution))
     }
 
+    /// Whether a turn at `now` has work, when [`Timers::next_turn`] gives `next`: a timer is due, or
+    /// a dropped timer waits for the turn that frees its place.
+    #[cfg(feature = "local")]
+    pub(crate) fn has_work(&self, next: Instant, now: Instant) -> bool {
+        now.as_nanos() >= next.as_nanos() || self.shared.released.load(Ordering::Relaxed) != NIL
+    }
+
     /// Closes the storage: each waiting timer gives [`Closed`] and wakes its consumer, and each
     /// later insert refuses with [`Refused::Closed`].
     pub fn close(&mut self) {

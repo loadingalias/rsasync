@@ -70,7 +70,8 @@ impl Queue {
     ///
     /// The contract of [`Ring::push`].
     #[expect(unsafe_code, reason = "the backend uses the memory that the entry names")]
-    pub(crate) unsafe fn push(&mut self, entry: &Sqe, token: Option<Token>) -> Result<(), ()> {
+    #[inline(always)]
+    pub(crate) unsafe fn push(&mut self, entry: Sqe, token: Option<Token>) -> Result<(), ()> {
         match self {
             // SAFETY: the caller's contract.
             #[cfg(linux_kernel)]
@@ -98,6 +99,7 @@ impl Queue {
     /// Submits as [`Queue::submit`] does, and waits at most until `until`. The end of the time is
     /// no error. Each backend reads the time that is left at each entry of its wait, so a wait that
     /// ends early and starts again does not start the time again.
+    #[inline]
     pub(crate) fn submit_until(&mut self, wait: u32, until: crate::clock::Until) -> io::Result<u32> {
         match self {
             #[cfg(linux_kernel)]
@@ -169,13 +171,19 @@ impl Queue {
     }
 
     pub(crate) fn ready(&self) -> bool {
+        self.ready_len() > 0
+    }
+
+    /// The number of ready completions.
+    #[inline]
+    pub(crate) fn ready_len(&self) -> u32 {
         match self {
             #[cfg(linux_kernel)]
-            Self::Ring(ring) => ring.ready(),
+            Self::Ring(ring) => ring.ready_len(),
             #[cfg(unix)]
-            Self::Poller(poller) => poller.ready(),
+            Self::Poller(poller) => poller.ready_len(),
             #[cfg(target_os = "windows")]
-            Self::Port(port) => port.ready(),
+            Self::Port(port) => port.ready_len(),
         }
     }
 

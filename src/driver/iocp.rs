@@ -787,11 +787,11 @@ impl Port {
     }
 
     /// Copies `entry` of the socket of `token` to the submission queue. The next submit takes it.
-    pub(crate) fn push(&mut self, entry: &Sqe, token: Option<Token>) -> Result<(), Full> {
+    pub(crate) fn push(&mut self, entry: Sqe, token: Option<Token>) -> Result<(), Full> {
         if self.queue.len() >= self.entries as usize {
             return Err(Full);
         }
-        self.queue.push_back((*entry, token));
+        self.queue.push_back((entry, token));
         Ok(())
     }
 
@@ -811,9 +811,9 @@ impl Port {
         u32::try_from(self.queue.len()).unwrap_or(u32::MAX)
     }
 
-    /// Whether a completion is ready.
-    pub(crate) fn ready(&self) -> bool {
-        !self.completions.is_empty()
+    /// The number of ready completions.
+    pub(crate) fn ready_len(&self) -> u32 {
+        u32::try_from(self.completions.len()).unwrap_or(u32::MAX)
     }
 
     /// Whether packets can remain after the last wait, because it filled its array.

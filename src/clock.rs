@@ -147,12 +147,12 @@ impl fmt::Debug for InjectedClock {
     }
 }
 
-/// A deadline and the clock that reads it: the end of a timed wait of an owner or a driver.
+/// A deadline on the domain of a native clock: the end of a timed wait of an owner or a driver. It
+/// has the size of its instant, so each layer down to the kernel entry passes it in registers.
 #[cfg(any(feature = "local", io_driver))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Until {
     pub(crate) instant: Instant,
-    clock: NativeClock,
 }
 
 #[cfg(any(feature = "local", io_driver))]
@@ -165,12 +165,12 @@ impl Until {
 
     /// The deadline `instant`, which `clock` reads, or `None` for an instant of another domain.
     pub(crate) fn checked(instant: Instant, clock: NativeClock) -> Option<Self> {
-        (instant.domain() == clock.domain()).then_some(Self { instant, clock })
+        (instant.domain() == clock.domain()).then_some(Self { instant })
     }
 
     /// The time from now until the deadline, or zero when it passed.
     pub(crate) fn remaining(self) -> Duration {
-        self.instant.duration_since(self.clock.now()).unwrap_or(Duration::ZERO)
+        native::until(self.instant)
     }
 }
 

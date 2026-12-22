@@ -1,5 +1,7 @@
 //! The future of one driver operation.
 
+#[cfg(local_io)]
+use core::task::ready;
 use core::task::{Context, Poll};
 
 use crate::completion::{Entry, Gone};
@@ -104,57 +106,60 @@ impl Completion {
     }
 
     /// The poll of the future of the operation: [`take_with`](Self::take_with), with the poll
-    /// budget of the task.
-    #[expect(
-        clippy::panic,
-        reason = "a poll after `Ready` breaks the contract of `Future`, and the caller has no recovery path"
-    )]
+    /// budget of the task. A home operation polls through its driver. With no driver of the home on
+    /// this thread, outside a turn, it gives [`Gone`]: the context is refused, and the drop of the
+    /// future ends the interest.
+    #[inline(always)]
     pub(super) fn poll_with<T>(
         &mut self,
         cx: &mut Context<'_>,
         take: impl FnOnce(i32, &mut Held, &Self) -> T,
     ) -> Poll<Result<T, Gone>> {
-        if self.done {
-            panic!("an `Operation` was polled after it gave `Ready`");
-        }
-        #[cfg(local_io)]
-        if self.consumer == Consumer::Home {
-            return crate::coop::poll(cx, |cx| self.poll_home(cx, take));
-        }
-        crate::coop::poll(cx, |cx| self.take_with(cx, take))
+        assert!(!self.done, "an `Operation` was polled after it gave `Ready`");
+        crate::coop::poll(cx, |cx| {
+            #[cfg(local_io)]
+            if self.consumer == Consumer::Home {
+                return crate::task::with_driver_task(cx.waker(), take, |driver, polled, take| {
+                    self.poll_home(driver, polled, take)
+                })
+                .unwrap_or(Poll::Ready(Err(Gone)));
+            }
+            self.take_with(cx, take)
+        })
     }
 
-    /// The poll of a home operation: its driver takes the result in place, or keeps the waiter.
-    /// With no driver of the home on this thread, outside a turn, it gives [`Gone`]: the context
-    /// is refused, and the drop of the future ends the interest.
+    /// The poll of a home operation with the driver of this thread: `take` makes the output from
+    /// the result and the resources in their slot, or the driver keeps the waiter of `polled`.
     #[cfg(local_io)]
-    fn poll_home<T>(
+    #[inline(always)]
+    pub(crate) fn poll_home<T>(
         &mut self,
-        cx: &Context<'_>,
+        driver: &mut super::Driver,
+        polled: crate::task::Polled<'_, '_>,
         take: impl FnOnce(i32, &mut Held, &Self) -> T,
     ) -> Poll<Result<T, Gone>> {
-        let this = &*self;
-        let polled = crate::task::with_driver_task(cx.waker(), take, |driver, polled, take| {
-            driver.poll_home(&this.shared, this.id, polled.task(), polled.waker(), |result, held| {
-                take(result, held, this)
-            })
-        });
-        match polled {
-            Ok(Some(Poll::Ready(Ok(output)))) => {
-                self.done = true;
-                Poll::Ready(Ok(output))
-            }
-            Ok(Some(poll)) => poll,
-            Ok(None) | Err(_) => Poll::Ready(Err(Gone)),
-        }
+        let mut taken = ready!(driver.poll_home(&self.shared, self.id, polled))?;
+        let result = taken.result;
+        let held = taken.place.held().as_mut();
+        let output = held.map(|held| take(result, held, self)).ok_or(Gone);
+        driver.release(self.id, taken);
+        self.done = true;
+        Poll::Ready(output)
     }
 }
 
 impl Drop for Completion {
+    #[inline]
     fn drop(&mut self) {
-        if self.done {
-            return;
+        if !self.done {
+            self.forgo();
         }
+    }
+}
+
+impl Completion {
+    /// The consumer ends its interest before it took the result.
+    fn forgo(&self) {
         // The waiter of a home operation is at its driver, which the end of interest clears.
         #[cfg(local_io)]
         let home = self.consumer == Consumer::Home;

@@ -668,7 +668,7 @@ No competing admission or close can observe the interval between the call and it
 | `Submit` | `record_send` takes one region or `Driver::drain` starts a queued operation. A movable stream starts one drain under its lock. |
 | `Complete(s)` | `Directions::record_sent`, `Directions::queued` or `plain::drained` adds the accepted prefix. A short send leaves the first unsent byte at the head. |
 | `Fail(s)` | The write direction fails and keeps the prefix. The model can retain the failed region until close even when a terminal error releases the real lease earlier. |
-| `Close`, `Cancelled(s)`, `CloseDone` | `start_close` requests cancellation. `close_if_idle` releases the local queue. For a movable drain between sends, `Driver::ended` calls `plain::drained` without a kernel event. |
+| `Close`, `Cancelled(s)`, `CloseDone` | `start_close` requests cancellation. `close_if_idle` releases the local queue. For a movable drain between sends, `Driver::complete_now` calls `plain::drained` without a kernel event. |
 
 Here `peer` records the byte order accepted by the kernel. It cannot establish delivery to a remote application.
 Both queues use [`SendProgress::room`](../../src/driver/tcp.rs) to check both limits and the end offset.

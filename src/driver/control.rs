@@ -112,6 +112,9 @@ pub(super) struct Controlled {
     /// The most completions in `taken`: the completion room of the driver.
     capacity: usize,
     slots: Box<[Slot]>,
+    /// The result that the failure of the last given completion hides. A hidden success can own a
+    /// descriptor, which the driver must still take at terminal delivery.
+    pub(super) hidden: Option<i32>,
 }
 
 impl Controlled {
@@ -124,6 +127,7 @@ impl Controlled {
             taken,
             capacity,
             slots: items(operations, |_| Slot::default())?,
+            hidden: None,
         })
     }
 
@@ -164,9 +168,8 @@ impl Controlled {
 
     /// Gives the first kept completion that no hold keeps, with its failure or its cancel result,
     /// and records it as the last completion of its slot.
-    /// A hidden success can own a descriptor. The driver must still take it at terminal delivery.
-    pub(super) fn give(&mut self) -> Option<(Cqe, Option<i32>)> {
-        let mut hidden = None;
+    pub(super) fn give(&mut self) -> Option<Cqe> {
+        self.hidden = None;
         let index = self.taken.iter().position(|cqe| !self.held(cqe))?;
         let mut cqe = self.taken.remove(index)?;
         // A stale completion leaves the controls of the operation that now holds its slot.
@@ -176,7 +179,7 @@ impl Controlled {
             if slot.generation == op.generation()
                 && let Some(code) = slot.fail.take()
             {
-                hidden = (cqe.res >= 0).then_some(cqe.res);
+                self.hidden = (cqe.res >= 0).then_some(cqe.res);
                 cqe.res = code.saturating_neg();
             }
             slot.last = Some(cqe);
@@ -187,7 +190,7 @@ impl Controlled {
         {
             cqe.res = -EALREADY;
         }
-        Some((cqe, hidden))
+        Some(cqe)
     }
 
     /// Ends each hold, so a teardown gets each terminal event.

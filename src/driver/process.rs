@@ -1450,14 +1450,14 @@ impl Driver {
             tree: options.tree,
         };
         #[expect(clippy::result_large_err, reason = "the refusal of the service gives the job back")]
-        let held = move |job| match submitter.submit_spawn(job) {
-            Ok(waiter) => Ok(Held {
-                payload: Payload::Spawn { waiter, child: None },
-                ..Held::default()
-            }),
+        let fill = move |job, held: &mut Held| match submitter.submit_spawn(job) {
+            Ok(waiter) => {
+                held.payload = Payload::Spawn { waiter, child: None };
+                Ok(())
+            }
             Err(refused) => Err((super::file::blocking_reason(refused.reason), refused.job)),
         };
-        match self.open_with(tag, 0, job, held) {
+        match self.open_with(tag, 0, job, fill) {
             Ok(id) => {
                 self.children.claim(index, exit, options, owner);
                 // At most one entry for each operation, so the capacity of the list holds it.
@@ -1665,11 +1665,10 @@ impl Driver {
     /// Begins the exit operation of the child slot `index`, with room for `entries` entries.
     fn open_exit(&mut self, index: u32, entries: u32) -> Result<OpId, Reason> {
         let tag = Tag::new(None, Kind::Exit(index));
-        let held = |()| Held {
-            payload: Payload::Exit(sys::SigInfo::default()),
-            ..Held::default()
-        };
-        self.open(tag, entries, (), held).map_err(|(reason, ())| reason)
+        self.open(tag, entries, (), |(), held| {
+            held.payload = Payload::Exit(sys::SigInfo::default());
+        })
+        .map_err(|(reason, ())| reason)
     }
 
     /// Ends the exit operation `exit`, which never had its entry, with no consumer.
@@ -1859,7 +1858,7 @@ impl Driver {
     /// On Linux, a child waits until its due time, and the timer of the children is armed for the
     /// earliest one. One that finds no room in the queue stays for the next turn.
     pub(super) fn poll_again(&mut self) {
-        // Each harvest looks, and a list with an entry is rare: its work is a call of its own.
+        // Each turn looks, and a list with an entry is rare: its work is a call of its own.
         if !self.children.again.is_empty() {
             self.poll_each_again();
         }

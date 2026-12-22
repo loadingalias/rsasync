@@ -17,7 +17,7 @@ use core::mem::MaybeUninit;
 use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::panic::catch_unwind;
+use std::panic::{catch_unwind, resume_unwind};
 
 use super::slot::{GENERATION_SHIFT, Home, RootRef, Shared, TaskRef};
 use super::waiting::List;
@@ -291,14 +291,21 @@ const fn prefetch_none(_start: *const u8) {}
 /// A live task in its slot: its cell, which holds its waker.
 type Entry = Pin<Box<dyn Task>>;
 
+/// What ends the wait of a loop of an owner, besides a task that is ready and a signal of its home.
+#[derive(Clone, Copy)]
+pub(super) enum Awaited {
+    /// A wake of the root future.
+    Root,
+    /// The end of each live task.
+    Tasks,
+}
+
 /// How the home of an owner does its other work, and how it waits for a wake.
 pub(super) trait Park {
     type Error;
 
-    /// Does the other work of the home with no wait. Gives `true` if work remains for the next
-    /// turn. With [`Next::Wait`], a home that waits in its driver leaves the pushed work to the
-    /// wait, which submits it.
-    fn drive(&mut self, local: &Local, next: Next) -> Result<bool, Self::Error>;
+    /// Does the other work of the home with no wait.
+    fn drive(&mut self, local: &Local) -> Result<(), Self::Error>;
 
     /// Gives the failure of the home that a poll or a destructor stored, such as a driver that did
     /// not start at its first use. A home that cannot fail stores none.
@@ -306,17 +313,11 @@ pub(super) trait Park {
         Ok(())
     }
 
-    /// Waits until a signal of the home comes, or until the instant of `until` at the latest.
-    fn park(&mut self, local: &Local, until: Option<Until>) -> Result<(), Self::Error>;
-}
-
-/// What the owner does after a drive of its home.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Next {
-    /// It polls a ready task, fires a timer, or polls the root, so the drive submits now.
-    Work,
-    /// It has nothing ready, so it parks when the drive finds no work either.
-    Wait,
+    /// One turn of a home whose owner has nothing ready. It does the other work of the home, such
+    /// as a close that a drop in a poll recorded. When that leaves none and [`Local::woken`] gives
+    /// `false`, it waits until a signal of the home comes, or until `until` at the latest. Then it
+    /// takes what came.
+    fn park(&mut self, local: &Local, until: Option<Until>, awaited: Awaited) -> Result<(), Self::Error>;
 }
 
 /// A home with no ring: it has no other work, and it parks its thread.
@@ -325,16 +326,18 @@ pub(super) struct Thread;
 impl Park for Thread {
     type Error = !;
 
-    fn drive(&mut self, _local: &Local, _next: Next) -> Result<bool, Self::Error> {
-        Ok(false)
+    fn drive(&mut self, _local: &Local) -> Result<(), Self::Error> {
+        Ok(())
     }
 
-    fn park(&mut self, _local: &Local, until: Option<Until>) -> Result<(), Self::Error> {
-        match until {
-            // The verification form has no timed park, and its models make no timer.
-            #[cfg(not(all(test, loom)))]
-            Some(until) => thread::park_timeout(until.remaining()),
-            _ => thread::park(),
+    fn park(&mut self, local: &Local, until: Option<Until>, awaited: Awaited) -> Result<(), Self::Error> {
+        if !local.woken(awaited) {
+            match until {
+                // The verification form has no timed park, and its models make no timer.
+                #[cfg(not(all(test, loom)))]
+                Some(until) => thread::park_timeout(until.remaining()),
+                _ => thread::park(),
+            }
         }
         Ok(())
     }
@@ -793,9 +796,10 @@ impl Local {
             state.set(current | NOTIFIED | cancel);
         } else if current & QUEUED == 0 {
             state.set(current | QUEUED | cancel);
-            // The next turn polls the task: its entry and its memory load meanwhile.
-            self.prefetch(slot);
             self.ready.push(slot);
+            // The next turn polls the task: its entry and its memory load meanwhile. The prefetch
+            // comes last, so the wake needs no stack frame.
+            self.prefetch(slot);
         } else {
             state.set(current | cancel);
         }
@@ -819,9 +823,16 @@ impl Local {
         }
     }
 
-    /// Whether a task waits in the local ready queue.
-    pub(super) fn has_ready(&self) -> bool {
+    /// Whether a task waits in the local ready queue or in the remote-ready list, or what the loop
+    /// awaits came.
+    #[inline]
+    pub(super) fn woken(&self, awaited: Awaited) -> bool {
         !self.ready.is_empty()
+            || self.shared.has_remote()
+            || match awaited {
+                Awaited::Root => self.shared.root_woken(),
+                Awaited::Tasks => self.live.get() == 0,
+            }
     }
 
     /// The scheduling choice: the next ready task that came before the count `end`, first in,
@@ -858,9 +869,7 @@ impl Local {
         ))]
         self.polling.set(Some(slot));
         hook!(let outer = poll(id));
-        let polled = catch_unwind(AssertUnwindSafe(|| {
-            coop::with_budget(self.poll_budget.get(), || task.as_mut().poll())
-        }));
+        let polled = coop::with_budget(self.poll_budget.get(), || task.as_mut().poll());
         hook!(polled(id, outer));
         #[cfg(all(
             any(linux_kernel, target_os = "macos", target_os = "windows"),
@@ -917,52 +926,39 @@ impl Local {
     }
 
     /// One turn: takes the remote-ready list, and polls each task that was ready when the turn
-    /// started. Gives `false` if no task was ready. A task that a poll wakes waits for the next
-    /// turn. Each loop iteration turns, mostly with no task, so the look at the queue and the list
-    /// is inline.
+    /// started. A task that a poll wakes waits for the next turn. The look at the queue and the
+    /// list is inline.
     #[inline(always)]
-    fn turn(&self) -> bool {
-        if self.ready.is_empty() && !self.shared.has_remote() {
-            return false;
+    fn turn(&self) {
+        if !self.ready.is_empty() || self.shared.has_remote() {
+            self.turn_tasks();
         }
-        self.turn_tasks()
     }
 
     /// The work of [`Local::turn`] for a queue or a list with a slot.
     #[inline(never)]
-    fn turn_tasks(&self) -> bool {
+    fn turn_tasks(&self) {
         self.shared.harvest(|slot, cancel| {
             if let Some(state) = self.state.get(slot as usize) {
                 self.schedule(state, slot, if cancel { CANCELLED } else { 0 });
             }
         });
         let end = self.ready.tail.get();
-        let mut polled = false;
         while let Some(slot) = self.next_ready(end) {
             self.poll_slot(slot);
-            polled = true;
         }
-        polled
     }
 
-    /// The end of a loop iteration: drives `home` when work is `owed` or ready, and else parks it
-    /// and drives it after the wait, so the next turn polls the tasks of its completions. Work is
-    /// ready when a timer is `due`, a task is in the local queue, or `woken` (the remote-ready list
-    /// or the root flag of the loop). With nothing ready, the drive enters no kernel, and the wait
-    /// submits the pushed work in its one entry. Gives whether a drive is owed for the next
-    /// iteration.
-    fn settle<P: Park>(&self, home: &mut P, due: bool, owed: bool, woken: impl Fn() -> bool) -> Result<bool, P::Error> {
-        let ready = due || self.has_ready() || woken();
-        let next = if ready { Next::Work } else { Next::Wait };
-        let more = if owed || ready { home.drive(self, next)? } else { false };
-        // The drive clears the wake descriptor. A push or a root wake that came before the clear is
-        // in the list or the flag, so this look after the drive sees it, and a later one signals
-        // the descriptor again.
-        if ready || more || woken() {
-            return Ok(more);
+    /// The end of a loop iteration: fires the due timers, and makes one call of `home`. Work is
+    /// ready when more timers are due, or at [`Local::woken`]. The home then drives with no wait.
+    /// With nothing ready, the home parks, and its wait submits the pushed work in its one entry.
+    /// The next turn polls the tasks of the completions.
+    fn settle<P: Park>(&self, home: &mut P, awaited: Awaited) -> Result<(), P::Error> {
+        let (due, until) = self.fire_timers();
+        if due || self.woken(awaited) {
+            return home.drive(self);
         }
-        home.park(self, self.until())?;
-        home.drive(self, Next::Wait)
+        home.park(self, until, awaited)
     }
 
     /// Gives the owner `timers`, driven on `clock`, in place of its storage before.
@@ -976,41 +972,28 @@ impl Local {
         Ok(())
     }
 
-    /// Fires the due timers, at most `TIMERS_PER_TURN`. Gives `true` if more timers are due.
-    fn fire_timers(&self) -> bool {
+    /// Fires the due timers, at most `TIMERS_PER_TURN`. Gives whether more timers are due, and the
+    /// next turn of the timers that has work, or `None` with no waiting timer. It is at most the
+    /// deadline of the next timer and the coarsening of the storage after it.
+    fn fire_timers(&self) -> (bool, Option<Until>) {
         // The turn wakes the tasks of the timers, and the storage stays borrowed in its place
         // meanwhile: a waker that makes a timer gets a refusal (`timer()`). No other borrow is
         // active here: each one ends in its call, and `use_timers` cannot run during `block_on`.
         let mut timers = self.timers.borrow_mut();
         let Some((timers, clock)) = timers.as_mut() else {
-            return false;
+            return (false, None);
         };
-        // A storage with no waiting timer needs no read of the clock: `timer()` brings it to the
-        // clock before its next insert.
-        if timers.next_turn().is_none() {
-            return false;
+        // A storage with no waiting timer needs no read of the clock.
+        let Some(next) = timers.next_turn() else {
+            return (false, None);
+        };
+        let (now, clock) = (clock.now(), *clock);
+        if !timers.has_work(next, now) {
+            return (false, Some(Until::new(next, clock)));
         }
         // No mismatch: `use_timers` checked that the clock is on the domain of the storage.
-        timers.turn(clock.now(), TIMERS_PER_TURN).unwrap_or(false)
-    }
-
-    /// The next turn of the timers that has work, or `None` with no waiting timer. It is at most
-    /// the deadline of the next timer and the coarsening of the storage after it.
-    #[cfg_attr(
-        not(any(
-            target_os = "macos",
-            target_os = "ios",
-            all(any(linux_kernel, windows), any(target_arch = "x86_64", target_arch = "aarch64"))
-        )),
-        expect(
-            clippy::uninhabited_references,
-            reason = "with no native clock, `NativeClock` has no value, so no owner holds timers and the read never runs"
-        )
-    )]
-    fn until(&self) -> Option<Until> {
-        let timers = self.timers.borrow();
-        let (timers, clock) = timers.as_ref()?;
-        Some(Until::new(timers.next_turn()?, *clock))
+        let due = timers.turn(now, TIMERS_PER_TURN).unwrap_or(false);
+        (due, timers.next_turn().map(|next| Until::new(next, clock)))
     }
 
     /// Close once, even if the movable pool still needs more turns.
@@ -1068,14 +1051,11 @@ impl Local {
         self.cancelled.set(0);
         let mut cx = Context::from_waker(&self.root);
         let mut poll_root = true;
-        // A poll or a drive since the last drive can leave work for the home, such as a close that
-        // a drop recorded, so the home turns before the owner parks.
-        let mut owed = true;
         let output = loop {
             if poll_root || self.shared.take_root() {
                 poll_root = false;
-                owed = true;
-                let polled = coop::with_budget(self.poll_budget.get(), || root.as_mut().poll(&mut cx));
+                let polled = coop::with_budget(self.poll_budget.get(), || root.as_mut().poll(&mut cx))
+                    .unwrap_or_else(|payload| resume_unwind(payload));
                 // A failure of the home in the poll ends the loop before a task polls or the
                 // cancel of the end, so each live task ends with `OwnerFailed`.
                 home.check(self)?;
@@ -1088,17 +1068,14 @@ impl Local {
                     self.cancel_all();
                 }
             }
-            owed |= self.turn();
-            let due = self.fire_timers();
-            owed = self.settle(home, due, owed, || self.shared.has_remote() || self.shared.root_woken())?;
+            self.turn();
+            self.settle(home, Awaited::Root)?;
         };
         self.cancel_all();
-        owed = true;
         while self.live.get() > 0 {
-            owed |= self.turn();
-            let due = self.fire_timers();
+            self.turn();
             // The turn can end the last task, and then nothing would end the park.
-            owed = self.settle(home, due, owed, || self.shared.has_remote() || self.live.get() == 0)?;
+            self.settle(home, Awaited::Tasks)?;
         }
         self.closed.set(false);
         // The destructor of a cancelled task can fail the home, also after the last turn.

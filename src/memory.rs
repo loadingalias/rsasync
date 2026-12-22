@@ -20,6 +20,16 @@ pub(crate) fn items<T>(count: u32, make: impl FnMut(u32) -> T) -> Result<Box<[T]
     Ok(items.into_boxed_slice())
 }
 
+/// Puts `value` in `place`, whose value has nothing to drop, for example `None`. An assignment
+/// calls the destructor of each type that can have one, and that call costs more than the write on
+/// the path of each operation. A value with something to drop leaks.
+#[cfg(io_driver)]
+#[expect(clippy::mem_forget, reason = "the old value has nothing to drop")]
+#[inline(always)]
+pub(crate) fn put<T>(place: &mut T, value: T) {
+    core::mem::forget(core::mem::replace(place, value));
+}
+
 /// Adds `item` to the end of `items`, which grows if it has no room.
 #[cfg_attr(
     not(all(
