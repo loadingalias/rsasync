@@ -29,14 +29,18 @@ Each result applies to the listed revision and target. The counts exclude [tests
 
 | Host | Revision and run | Passed |
 | --- | --- | --- |
-| Linux x86_64 | [`fad87e8`, CI](https://github.com/loadingalias/rsasync/actions/runs/50732365944/job/156548980924) | 1,116 tests each on glibc and musl, 67 doctests on glibc |
-| Linux ARM64, `7.0.0-1021-aws` | `87e7074`, `20261221T053813Z-32828` | 1,116 tests on glibc and six UDP receive paths |
-| macOS ARM64 | `87e7074`, local run | 584 tests and 67 doctests |
+| Linux x86_64, `7.0.0-1021-aws` | `29f436c`, `20261222T045622Z-39153` | 1,118 tests and 67 doctests on glibc |
+| Linux x86_64 | [`fad87e8`, CI](https://github.com/loadingalias/rsasync/actions/runs/50732365944/job/156548980924) | 1,116 tests on musl |
+| Linux ARM64, `7.0.0-1021-aws` | `29f436c`, `20261222T045622Z-39143` | 1,118 tests and 67 doctests on glibc |
+| macOS ARM64 | `29f436c`, local run | 586 tests and 67 doctests |
 | Windows 11 ARM64 | [`fad87e8`, CI](https://github.com/loadingalias/rsasync/actions/runs/50732365944/job/156548980622) | 578 tests and 67 doctests |
-| Windows Server 2025 x86_64 | `a54b659` (same code as `171961c`), `20261221T003414Z-86928` | 576 tests and 67 doctests |
+| Windows Server 2025 x86_64 | `29f436c`, `20261222T044539Z-9166` | 580 tests and 67 doctests |
+
+The runs of `29f436c` tested its code before the commit.
+The Windows run came before the last change, which moved the second poll of a child process. Windows never needs that poll.
 
 On Linux ARM64, the [driver example](driver-only.md#run-the-example) matched the documented output with and without zero-copy support.
-An earlier ARM64 run (`0e7979b`, `20261221T031637Z-95966`) also passed 67 doctests and 88 [Loom tests](concurrency-exploration.md).
+An earlier ARM64 run (`0e7979b`, `20261221T031637Z-95966`) passed 88 [Loom tests](concurrency-exploration.md).
 
 The [TCP close tests](tcp.md#close) at `0e7979b` checked the count against the bytes that the peer read.
 They covered both completion orders on io_uring, epoll, kqueue, IOCP and the Windows IoRing backend.
