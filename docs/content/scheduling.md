@@ -86,9 +86,9 @@ turn then runs the tasks, or the monitor moves them within its bound.
 
 ## CPU time of a movable request
 
-Both the local and movable TCP echoes used less CPU time per request than Tokio 1.54.1 on these two Linux hosts.
+Over loopback, both the local and movable TCP echoes used less CPU time per request than Tokio 1.54.1 on these two Linux hosts.
 Each used four workers and one task per connection. Tokio used one multithreaded runtime.
-The client sent 100,000 requests per second over loopback. Each server returned every reply.
+The client sent 100,000 requests per second. Each server returned every reply.
 
 The table gives the mean of four ten-second windows per server, after connection setup and warmup.
 The instruction counts and server CPU time cover the middle eight seconds of each window.
@@ -115,6 +115,11 @@ Each host measured CPU time in the server process, including kernel time.
 Compare rows on the same host. Rounding can change a total by one instruction.
 
 Both hosts ran Linux 7.0.0-1021-aws. These results apply to the io_uring echo without worker stalls.
+
+The lead of the movable echo does not hold over a network. With the client on another host, it used 1.00 to 1.38 times
+the CPU of Tokio on all 16 CPUs of a c8g.4xlarge and a c8i.4xlarge VM, with an equal or lower p99.
+The local echo with eight workers used 0.98 and 0.99 times the CPU of eight single-threaded Tokio runtimes.
+These counts include the interrupts of the whole host.
 
 ## Where a spawned task starts
 

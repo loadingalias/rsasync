@@ -29,15 +29,14 @@ Each result applies to the listed revision and target. The counts exclude [tests
 
 | Host | Revision and run | Passed |
 | --- | --- | --- |
-| Linux x86_64, `7.0.0-1021-aws` | `29f436c`, `20261222T045622Z-39153` | 1,118 tests and 67 doctests on glibc |
-| Linux x86_64 | [`fad87e8`, CI](https://github.com/loadingalias/rsasync/actions/runs/50732365944/job/156548980924) | 1,116 tests on musl |
-| Linux ARM64, `7.0.0-1021-aws` | `29f436c`, `20261222T045622Z-39143` | 1,118 tests and 67 doctests on glibc |
-| macOS ARM64 | `29f436c`, local run | 586 tests and 67 doctests |
-| Windows 11 ARM64 | [`fad87e8`, CI](https://github.com/loadingalias/rsasync/actions/runs/50732365944/job/156548980622) | 578 tests and 67 doctests |
-| Windows Server 2025 x86_64 | `29f436c`, `20261222T044539Z-9166` | 580 tests and 67 doctests |
+| Linux x86_64, `7.0.0-1021-aws` | `a201d13`, `20261223T024622Z-10154` | 1,121 tests and 67 doctests on glibc |
+| Linux x86_64 | [`a5e4f4a`, CI](https://github.com/loadingalias/rsasync/actions/runs/51155025889/job/157985217853) | 1,118 tests on musl |
+| Linux ARM64, `7.0.0-1021-aws` | `a201d13`, `20261223T025454Z-23497` | 1,121 tests and 67 doctests on glibc |
+| macOS ARM64 | `a201d13`, local run | 586 tests and 67 doctests |
+| Windows 11 ARM64 | [`a5e4f4a`, CI](https://github.com/loadingalias/rsasync/actions/runs/51155025889/job/157985218408) | 580 tests and 67 doctests |
+| Windows Server 2025 x86_64 | `a201d13`, `20261222T230307Z-81919` | 580 tests and 67 doctests |
 
-The runs of `29f436c` tested its code before the commit.
-The Windows run came before the last change, which moved the second poll of a child process. Windows never needs that poll.
+The runs of `a201d13` tested its code before the commit. After the Windows run, no Windows code changed.
 
 On Linux ARM64, the [driver example](driver-only.md#run-the-example) matched the documented output with and without zero-copy support.
 An earlier ARM64 run (`0e7979b`, `20261221T031637Z-95966`) passed 88 [Loom tests](concurrency-exploration.md).
