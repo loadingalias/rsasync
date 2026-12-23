@@ -108,27 +108,21 @@ impl Plan {
     }
 }
 
-/// The busy clock ticks and all clock ticks of the CPUs of the host, from `/proc/stat`. Other
-/// systems give zeros: the comparison runs on Linux.
-fn ticks() -> (u64, u64) {
+/// The CPUs of the host and their idle and iowait clock ticks, from `/proc/stat`. The kernel times
+/// the idle time, but it samples the busy kinds at its tick. Other systems give zeros: the
+/// comparison runs on Linux.
+fn idle() -> (u64, u64) {
     #[cfg(target_os = "linux")]
-    if let Ok(stat) = std::fs::read_to_string("/proc/stat")
-        && let Some(line) = stat.lines().next()
-    {
-        // user, nice, system, idle, iowait, irq, softirq, steal.
-        let fields: Vec<u64> = line
-            .split_whitespace()
-            .skip(1)
-            .take(8)
-            .filter_map(|field| field.parse().ok())
-            .collect();
-        let all = fields.iter().fold(0_u64, |sum, &field| sum.saturating_add(field));
+    if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
+        let mut lines = stat.lines().take_while(|line| line.starts_with("cpu"));
+        // The first line holds all CPUs: `cpu`, user, nice, system, idle, iowait.
+        let fields = lines.next().unwrap_or_default().split_whitespace();
         let idle = fields
-            .iter()
-            .skip(3)
+            .skip(4)
             .take(2)
-            .fold(0_u64, |sum, &field| sum.saturating_add(field));
-        return (all.saturating_sub(idle), all);
+            .filter_map(|field| field.parse::<u64>().ok())
+            .sum();
+        return (lines.count() as u64, idle);
     }
     (0, 0)
 }
@@ -145,14 +139,15 @@ struct Record {
     copied: u64,
     unreported: u64,
     elapsed_ns: u128,
-    busy_ticks: u64,
-    all_ticks: u64,
+    /// The clock ticks of the window on all CPUs minus their idle ticks.
+    busy_ticks: u128,
 }
 
 struct Meter {
     warm: Instant,
     window: Duration,
-    start: Option<(Instant, (u64, u64))>,
+    /// The start of the window, and the idle ticks of the host at that time.
+    start: Option<(Instant, u64)>,
     record: Record,
 }
 
@@ -171,9 +166,9 @@ impl Meter {
         let bytes = bytes as u64;
         self.record.total = self.record.total.saturating_add(bytes);
         let now = Instant::now();
-        let Some((start, (busy, all))) = self.start else {
+        let Some((start, idle_before)) = self.start else {
             if now >= self.warm {
-                self.start = Some((now, ticks()));
+                self.start = Some((now, idle().1));
             }
             return false;
         };
@@ -183,10 +178,11 @@ impl Meter {
         if elapsed < self.window {
             return false;
         }
-        let (busy_end, all_end) = ticks();
+        let (cpus, idle_after) = idle();
         self.record.elapsed_ns = elapsed.as_nanos();
-        self.record.busy_ticks = busy_end.saturating_sub(busy);
-        self.record.all_ticks = all_end.saturating_sub(all);
+        // `/proc/stat` counts 100 ticks for each second.
+        let ticks = elapsed.as_millis().saturating_mul(cpus.into()) / 10;
+        self.record.busy_ticks = ticks.saturating_sub(idle_after.saturating_sub(idle_before).into());
         true
     }
 }
@@ -528,7 +524,7 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
     drop(report);
     println!(
         "{{\"backend\":\"{backend:?}\",\"protocol\":\"{}\",\"mode\":\"{}\",\"bytes\":{},\"regions\":{},\"queue\":{},\"segment\":{},\"sends\":{},\"sent\":{},\"total\":{},\
-         \"elapsed_ns\":{},\"busy_ticks\":{},\"all_ticks\":{},\"copied\":{},\"unreported\":{}}}",
+         \"elapsed_ns\":{},\"busy_ticks\":{},\"copied\":{},\"unreported\":{}}}",
         if plan.stream { "tcp" } else { "udp" },
         plan.mode.name(),
         plan.bytes,
@@ -540,7 +536,6 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
         record.total,
         record.elapsed_ns,
         record.busy_ticks,
-        record.all_ticks,
         record.copied,
         record.unreported,
     );

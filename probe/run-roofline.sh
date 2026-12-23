@@ -26,9 +26,9 @@
 #   probe gives it for its process from the first read to the last one, and for `t/io_uring` it is
 #   the time of the process. The scheduler measures it, so it is exact.
 # - `cpu_process_s`: the user and system time of the process and its threads, with its start.
-# - `cpu_all_s`: the busy time of each CPU of the host in the run, from `/proc/stat` (user, nice,
-#   system, irq, softirq, and steal), so it holds each kernel thread. The kernel samples it at its
-#   tick, and the summary subtracts the busy time of the idle host.
+# - `cpu_all_s`: the window minus the idle and iowait time of all CPUs of the host, from `/proc/stat`,
+#   so it holds each kernel thread and interrupt. The kernel times the idle time, but it samples the
+#   busy kinds at its tick. The summary subtracts the busy time of the idle host.
 #
 # The script waits for a quiet host, and it measures the idle host before each depth. The order of
 # the cases rotates from round to round. After the summary, one short run of each case at each
@@ -104,18 +104,11 @@ cat > ~/measure.py <<'PY'
 import json, os, re, resource, subprocess, sys, time
 from pathlib import Path
 
-def cpus():
-    rows = {}
+def idled():
+    # The idle and iowait seconds of each CPU, and of all of them as `cpu`.
     with open("/proc/stat") as stat:
-        for line in stat:
-            if line.startswith("cpu"):
-                name, *values = line.split()
-                rows[name] = [int(value) for value in values]
-    return rows
-
-def busy(row):
-    # user, nice, system, irq, softirq, steal
-    return row[0] + row[1] + row[2] + row[5] + row[6] + row[7]
+        rows = [line.split() for line in stat if line.startswith("cpu")]
+    return {name: (int(row[3]) + int(row[4])) / os.sysconf("SC_CLK_TCK") for name, *row in rows}
 
 def spent(usage):
     return usage.ru_utime + usage.ru_stime
@@ -126,21 +119,17 @@ def idle():
     return {s.name: (int((s/"usage").read_text()), int((s/"time").read_text())) for s in states}
 
 initial = idle()
-tick = os.sysconf("SC_CLK_TCK")
-before, used, start = cpus(), spent(resource.getrusage(resource.RUSAGE_CHILDREN)), time.monotonic()
+before, used, start = idled(), spent(resource.getrusage(resource.RUSAGE_CHILDREN)), time.monotonic()
 output = subprocess.run(sys.argv[5:], stdout=subprocess.PIPE, check=True).stdout.decode()
 elapsed = time.monotonic() - start
 used = spent(resource.getrusage(resource.RUSAGE_CHILDREN)) - used
-after = cpus()
+after = idled()
+busy = {name: elapsed * (os.cpu_count() if name == "cpu" else 1) - after[name] + before[name] for name in after}
 # The CPU that was most busy other than the CPU of the run: a host that is not quiet shows here.
-others = {name: (busy(after[name]) - busy(before[name])) / tick for name in after if name not in ("cpu", "cpu" + cpu)}
-other = max(others, key=others.get)
+other = max(busy.keys() - {"cpu", "cpu" + cpu}, key=busy.get)
 line = {"case": case, "depth": depth, "round": round_, "elapsed_s": round(elapsed, 3),
-        "cpu_process_s": round(used, 3),
-        "cpu_all_s": (busy(after["cpu"]) - busy(before["cpu"])) / tick,
-        "cpu_irq_s": (after["cpu"][5] + after["cpu"][6] - before["cpu"][5] - before["cpu"][6]) / tick,
-        "cpu_pinned_s": (busy(after["cpu" + cpu]) - busy(before["cpu" + cpu])) / tick,
-        "cpu_other": [other, others[other]]}
+        "cpu_process_s": round(used, 3), "cpu_all_s": round(busy["cpu"], 3),
+        "cpu_pinned_s": round(busy["cpu" + cpu], 3), "cpu_other": [other, round(busy[other], 3)]}
 line["idle_usage_time_us"] = {k: [v[0] - initial[k][0], v[1] - initial[k][1]] for k, v in idle().items()}
 if case.startswith("fio"):
     job = json.loads(output)["jobs"][0]
