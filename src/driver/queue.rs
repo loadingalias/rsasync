@@ -225,6 +225,16 @@ impl Queue {
         poller.fd()
     }
 
+    /// The number of the descriptor of the backend, which is readable while it holds an event or a
+    /// completion of the kernel: the ring, or the epoll descriptor.
+    #[cfg(all(movable_io, linux_kernel))]
+    pub(crate) fn number(&self) -> std::os::fd::RawFd {
+        match self {
+            Self::Ring(ring) => ring.fd(),
+            Self::Poller(poller) => std::os::fd::AsRawFd::as_raw_fd(&poller.fd()),
+        }
+    }
+
     /// Whether the backend is an io_uring ring.
     #[cfg(local_io)]
     pub(crate) const fn is_ring(&self) -> bool {

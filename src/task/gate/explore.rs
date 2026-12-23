@@ -29,12 +29,12 @@ fn a_harvest_never_uses_the_value_while_its_owner_uses_it_or_after_its_withdrawa
                 drop(cell);
             })
         };
-        let word = gate.enter();
+        gate.enter();
         bump(&cell);
-        gate.leave(word);
+        gate.leave();
         gate.publish(core::ptr::null_mut());
-        let word = gate.enter();
-        gate.leave(word);
+        gate.enter();
+        gate.leave();
         bump(&cell);
         harvester.join().unwrap();
     });

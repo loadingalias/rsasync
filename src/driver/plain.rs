@@ -72,25 +72,6 @@ use crate::wait::Waiter;
 mod explore;
 #[cfg(any(target_vendor = "apple", target_os = "windows"))]
 mod gate;
-#[cfg(linux_kernel)]
-mod watch;
-#[cfg(linux_kernel)]
-pub(crate) use watch::Watched;
-#[cfg(linux_kernel)]
-pub(super) use watch::Watches;
-
-/// The readiness registration of the reads of a movable stream: only Linux registers one (R429).
-/// It has the form of the registration of Linux, so each target makes it with `default`.
-#[cfg(not(linux_kernel))]
-#[derive(Debug, Default)]
-pub(crate) struct Watched(());
-
-#[cfg(not(linux_kernel))]
-impl Watched {
-    /// Ends the registration: there is none.
-    #[expect(clippy::unused_self, reason = "the registration of Linux has the same call")]
-    fn end(&mut self, _driver: &mut Driver) {}
-}
 
 /// The handle of a movable resource: its descriptor.
 #[cfg(unix)]
@@ -153,11 +134,13 @@ pub(crate) struct Descriptor {
     /// The last receive did not fill its buffer, so the socket is likely empty: the next receive
     /// waits for data before its first try (`IORING_RECVSEND_POLL_FIRST`).
     empty: AtomicBool,
-    /// Data of a stream can wait: an event of its readiness registration came after the last
-    /// receive took the mark, or that receive filled its buffer. Its waiter is the receive that
-    /// waits for the next event (R429).
+    /// The place of a stream in the readiness queue of a movable pool, from its first receive on a
+    /// worker of the pool (R432).
     #[cfg(linux_kernel)]
-    readable: crate::wait::Mark,
+    registration: std::sync::OnceLock<super::ready::Registration>,
+    /// The socket came from the user, who can hold another descriptor of it.
+    #[cfg(linux_kernel)]
+    adopted: bool,
     /// The driver whose port the socket joined at its first operation, [`UNJOINED`] before it, and
     /// [`NO_PORT`] when that port refused it. The socket stays on that port for its life.
     #[cfg(target_os = "windows")]
@@ -288,27 +271,45 @@ impl Descriptor {
             .poll_wait(cx, || (self.operations.load(Ordering::Acquire) == 0).then_some(()))
     }
 
-    /// An event of the readiness registration of the stream: data came, the peer ended its write
-    /// side, or the socket failed. The receive that waits polls again, and each later receive
-    /// calls the socket after an end of its reads.
+    /// Whether the receives of the stream wait in the readiness queue of a pool: it has a place
+    /// there, or it gets one in the queue of the pool of `driver`.
     #[cfg(linux_kernel)]
-    fn mark_readable(&self, ended: bool) {
-        self.readable.publish(ended);
+    fn waits_ready(&self, driver: &Driver) -> bool {
+        match self.registration.get() {
+            Some(registration) => registration.lives(),
+            None => driver
+                .add_stream(self.as_raw_fd())
+                .is_some_and(|registration| self.registration.set(registration).is_ok()),
+        }
     }
 
     /// Takes the mark of readable data before a receive calls the socket. Else the waker of `cx`
-    /// waits for the next event of the readiness registration. An event between the take and
-    /// the call marks again, so no data waits with no mark.
+    /// waits for the next event of the readiness queue. An event between the take and the call
+    /// marks again, so no data waits with no mark. Gives [`Gone`] when the queue ended.
     #[cfg(linux_kernel)]
     #[inline]
-    pub(crate) fn poll_readable(&self, cx: &Context<'_>) -> Poll<()> {
-        self.readable.poll_take(cx)
+    pub(crate) fn poll_readable(&self, cx: &Context<'_>) -> Poll<Result<(), Gone>> {
+        self.registration
+            .get()
+            .map_or(Poll::Ready(Err(Gone)), |registration| registration.poll_readable(cx))
     }
 
     /// Wakes the receive that waits for readiness, for example for its cancel.
     #[cfg(linux_kernel)]
     pub(crate) fn wake_reader(&self) {
-        self.readable.wake();
+        if let Some(registration) = self.registration.get() {
+            registration.wake();
+        }
+    }
+}
+
+#[cfg(linux_kernel)]
+impl Drop for Descriptor {
+    /// The stream leaves the readiness queue, and then its descriptor closes.
+    fn drop(&mut self) {
+        if let Some(registration) = self.registration.take() {
+            registration.remove(self.adopted.then(|| self.fd.as_raw_fd()));
+        }
     }
 }
 
@@ -353,7 +354,9 @@ impl Room {
             _lock: lock,
             empty: AtomicBool::new(false),
             #[cfg(linux_kernel)]
-            readable: crate::wait::Mark::new(true),
+            registration: std::sync::OnceLock::new(),
+            #[cfg(linux_kernel)]
+            adopted: false,
             #[cfg(target_os = "windows")]
             port: core::sync::atomic::AtomicU64::new(UNJOINED),
             #[cfg(target_os = "windows")]
@@ -409,7 +412,16 @@ pub(crate) fn adopt_stream(fd: Handle) -> Result<PlainFd, Refused<Handle>> {
             value: fd,
         });
     }
-    Ok(room.fill(fd, Medium::Stream, None))
+    #[cfg_attr(
+        not(linux_kernel),
+        expect(unused_mut, reason = "only a readiness queue needs the mark")
+    )]
+    let mut stream = room.fill(fd, Medium::Stream, None);
+    #[cfg(linux_kernel)]
+    if let Some(stream) = PlainFd::get_mut(&mut stream) {
+        stream.adopted = true;
+    }
+    Ok(stream)
 }
 
 /// Reads each TCP option of `socket`.
@@ -968,7 +980,7 @@ impl From<Completion> for Single {
 
 /// The parts of a movable stream that its close takes: its socket, its two directions, and its send
 /// queue. A refused close gives them back.
-pub(crate) type CloseParts = (PlainFd, Direction, Direction, Option<QueueHandle>, Watched);
+pub(crate) type CloseParts = (PlainFd, Direction, Direction, Option<QueueHandle>);
 
 /// One direction of a movable resource: the read direction or the write direction of a stream, or
 /// the accepts of a listener. It is also the place of an operation that has no resource yet, such
@@ -994,29 +1006,18 @@ impl Direction {
 
     /// Starts a receive of the stream `fd` as [`Direction::recv`] does, or gives `buffer` back for
     /// a receive that calls the socket with no wait and waits for its readiness, with no operation:
-    /// an idle read direction on a ring, under native delivery (R429). The first such receive
-    /// registers the readiness of the socket at this home, in `watch`.
+    /// an idle read direction of a stream in the readiness queue of a pool (R432).
     #[inline]
     pub(crate) fn recv_stream(
         &mut self,
-        watch: &mut Watched,
         driver: &mut Driver,
         fd: &PlainFd,
         buffer: Backing,
     ) -> Result<Option<Backing>, Refused<Backing>> {
         #[cfg(linux_kernel)]
-        if self.tail.is_none() && self.chain.is_none() && driver.queue.is_ring() && driver.control.is_none() {
-            if !watch.is_some()
-                && let Some(watched) = driver.watch(fd)
-            {
-                *watch = watched;
-            }
-            if watch.is_some() {
-                return Ok(Some(buffer));
-            }
+        if self.tail.is_none() && self.chain.is_none() && fd.waits_ready(driver) {
+            return Ok(Some(buffer));
         }
-        #[cfg(not(linux_kernel))]
-        let _unused = watch;
         self.recv(driver, fd, buffer).map(|()| None)
     }
 
@@ -1177,15 +1178,11 @@ impl Direction {
 
     /// Starts the close of the resource of `socket`, with `driver` as its home: `read` and `write`
     /// are its directions, and a listener gives an empty second one. The close cancels each of
-    /// their operations, and the readiness registration `watch` of a stream, and ends after each
-    /// one ended. Gives the place of the close. A refusal gives each part back, and changes nothing.
-    #[cfg_attr(
-        linux_kernel,
-        expect(clippy::result_large_err, reason = "a refusal gives each part of the resource back")
-    )]
+    /// their operations and ends after each one ended. Gives the place of the close. A refusal gives
+    /// each part back, and changes nothing.
     pub(crate) fn close(
         driver: &mut Driver,
-        (fd, read, write, queue, mut watch): CloseParts,
+        (fd, read, write, queue): CloseParts,
     ) -> Result<Self, Refused<CloseParts>> {
         let tails = read.tail.is_some() || write.tail.is_some() || queue.is_some();
         let fresh = if tails && read.chain.is_none() && write.chain.is_none() {
@@ -1194,7 +1191,7 @@ impl Direction {
                 Err(reason) => {
                     return Err(Refused {
                         reason,
-                        value: (fd, read, write, queue, watch),
+                        value: (fd, read, write, queue),
                     });
                 }
             }
@@ -1202,7 +1199,7 @@ impl Direction {
             None
         };
         let parts = (fd, read, write, queue);
-        let begun = driver.begin_plain(Kind::Close, 0, parts, |(fd, mut read, mut write, queue), held| {
+        let completion = driver.begin_plain(Kind::Close, 0, parts, |(fd, mut read, mut write, queue), held| {
             let mut chain = match (read.chain.take(), write.chain.take()) {
                 (Some(mut chain), Some(mut other)) => {
                     chain.flow.inherit(&mut other.flow, Kind::Send);
@@ -1222,22 +1219,7 @@ impl Direction {
                 chain.queue = queue;
             }
             held.plain = Some(Plain::new(fd, chain));
-        });
-        let completion = match begun {
-            Ok(completion) => completion,
-            Err(Refused {
-                reason,
-                value: (fd, read, write, queue),
-            }) => {
-                return Err(Refused {
-                    reason,
-                    value: (fd, read, write, queue, watch),
-                });
-            }
-        };
-        // The home of the registration of the reads ends it, and the close waits until that home
-        // drops its hold of the descriptor (`step`).
-        watch.end(driver);
+        })?;
         Ok(Self::of(completion, Kind::Close))
     }
 
@@ -1443,8 +1425,7 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
     if kind == Kind::Send && held.copied > 0 {
         return Step::End(i32::try_from(held.copied).unwrap_or(i32::MAX));
     }
-    // A movable file closes when each of its operations ended, at each home, and a stream when
-    // the home of its readiness registration dropped its hold (R429).
+    // A movable file closes when each of its operations ended, at each home.
     if kind == Kind::Close && plain.fd.poll_idle(cx).is_pending() {
         return Step::Wait;
     }
@@ -1474,8 +1455,7 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
 }
 
 /// Receives into `loan` from the stream `fd` with no wait, on this thread (R429). Gives the result
-/// of the call, or its negated `errno`, and `None` when no data waits (`EAGAIN`). A full loan marks
-/// the stream readable again, because more data can wait.
+/// of the call, or its negated `errno`, and `None` when no data waits (`EAGAIN`).
 #[cfg(linux_kernel)]
 #[expect(
     unsafe_code,
@@ -1487,15 +1467,18 @@ pub(crate) fn recv_now(fd: &PlainFd, loan: &mut WriteLoan<Backing>) -> Option<i3
     let len = i32::try_from(loan.capacity()).unwrap_or(i32::MAX).cast_unsigned();
     let result =
         super::poller::call(&Sqe::recv(fd.as_raw_fd(), loan.as_mut_ptr(), len), None).unwrap_or_else(|errno| -errno);
+    if result == -tcp::EAGAIN {
+        return None;
+    }
     if let Ok(count) = usize::try_from(result) {
         // SAFETY: the call named the capacity of the loan, and the kernel wrote `count` bytes at
         // its start, at most that capacity.
         unsafe { loan.set_filled(count) };
-        if u32::try_from(count).is_ok_and(|count| count == len) {
-            fd.readable.keep();
-        }
     }
-    (result != -tcp::EAGAIN).then_some(result)
+    if let Some(registration) = fd.registration.get() {
+        registration.received(result.cast_unsigned() == len);
+    }
+    Some(result)
 }
 
 /// The descriptor of the operation of `held` on a pipe end that no driver owns, for the next step

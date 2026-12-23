@@ -17,7 +17,7 @@ use std::io;
 use super::{Operation, rewrap, submit_any};
 use crate::buffer::Backing;
 use crate::driver::{
-    self, Closed, Datagram, Datagrams, Direction, Ended, Held, Kind, PlainFd, Reason, Refused, UdpOptions, Watched,
+    self, Closed, Datagram, Datagrams, Direction, Ended, Held, Kind, PlainFd, Reason, Refused, UdpOptions,
 };
 use crate::udp::Received;
 
@@ -195,9 +195,9 @@ impl UdpSocket {
             read,
             write,
         } = self;
-        match submit_any((socket, read, write, None, Watched::default()), Direction::close) {
+        match submit_any((socket, read, write, None), Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, read, write, _, _)| Self {
+            Err(refused) => Err(rewrap(refused, |(socket, read, write, _)| Self {
                 socket,
                 local,
                 read,

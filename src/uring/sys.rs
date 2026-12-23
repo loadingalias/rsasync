@@ -185,20 +185,6 @@ pub(crate) const IORING_NOTIF_USAGE_ZC_COPIED: u32 = 1 << 31;
 pub(super) const POLLIN: u32 = 0x1;
 /// `POLLOUT` (`include/uapi/asm-generic/poll.h`): the descriptor is writable.
 pub(super) const POLLOUT: u32 = 0x4;
-/// `POLLRDHUP` (`include/uapi/asm-generic/poll.h`): the peer closed its write side.
-#[cfg(all(feature = "movable", linux_kernel))]
-pub(super) const POLLRDHUP: u32 = 0x2000;
-/// `POLLERR` (`include/uapi/asm-generic/poll.h`): the descriptor has an error.
-#[cfg(all(feature = "movable", linux_kernel))]
-pub(super) const POLLERR: u32 = 0x8;
-/// `POLLHUP` (`include/uapi/asm-generic/poll.h`): the descriptor hung up.
-#[cfg(all(feature = "movable", linux_kernel))]
-pub(super) const POLLHUP: u32 = 0x10;
-/// `IORING_POLL_ADD_MULTI` (`include/uapi/linux/io_uring.h`, Linux 5.13), in the `len` of a poll:
-/// the poll stays armed and posts one completion with `IORING_CQE_F_MORE` for each wake of the
-/// file with its events.
-#[cfg(all(feature = "movable", linux_kernel))]
-pub(super) const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
 /// The system call number of `preadv2` (Linux 4.6), which Bionic gives only from API 33.
 pub(super) const SYS_PREADV2: c_long = if cfg!(target_arch = "aarch64") { 286 } else { 327 };
 
@@ -391,9 +377,18 @@ pub(super) struct BufReg {
 /// `struct __kernel_timespec`.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
-pub(super) struct KernelTimespec {
+pub(crate) struct KernelTimespec {
     pub(super) tv_sec: i64,
     pub(super) tv_nsec: i64,
+}
+
+impl From<core::time::Duration> for KernelTimespec {
+    fn from(time: core::time::Duration) -> Self {
+        Self {
+            tv_sec: i64::try_from(time.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(time.subsec_nanos()),
+        }
+    }
 }
 
 /// `struct io_uring_getevents_arg`. Linux 6.12 renamed `pad` to `min_wait_usec`. An earlier kernel

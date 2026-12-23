@@ -73,53 +73,45 @@ a wake, a spawn, or another worker ends the wait. Only a worker that waits is id
 runs a local task is not idle, so a wake of the pool goes to a worker that waits, and that worker
 can steal the movable tasks of the busy one.
 
-A turn of the driver of the worker can make several movable tasks ready at one time, for example
-when the data of several streams came. The worker puts them in its queue and polls them in order.
-When more than two tasks wait in its queue, it wakes an idle worker, which takes a part of them. A
-wake costs about 8 µs of CPU, more than the poll of a short task, so a queue of one or two tasks
-wakes no worker. With a movable echo server at 100,000 requests each second on 4 workers, this rule
-used 11% less CPU for each request than a wake at the second task with 1,000 connections, and 8%
-less with 10,000 connections, on c7i.metal-48xl. On a c8g.4xlarge VM, it used 5% and 3% less. In
-each case, p99 and p999 were not higher. A worker that parks at the same time can miss that wake: a
-park writes only the park word of its worker, and it looks at no other worker. The worker of the
-turn then runs the tasks, or the monitor moves them within its bound.
+On Linux, the movable workers share one queue of the readiness events of their TCP streams. One worker
+reads it at a time. A worker that runs tasks looks there when it turns its driver. A worker with no
+task reads it before it steals. A worker that goes idle waits there when no other one does. So an event
+wakes one worker, and each worker can take it.
+
+One look takes the events of at most 200 µs of work, by the mean time of the polls of its worker, and
+at most 64 events. The other events stay in the queue for the next worker that looks. After three full
+looks in a row, the worker that looks wakes an idle one.
+
+A turn can make several movable tasks ready at one time, for example when the data of several streams
+came. The worker puts them in its queue and polls them in order. A wake of another worker costs CPU
+time. So the worker wakes an idle one only when its queue holds more than 20 µs of work for each worker
+that runs, by the same mean time. A worker that parks at the same time can miss that wake: a park
+writes only the park word of its worker, and it looks at no other worker. The worker of the turn then
+runs the tasks, or the monitor moves them within its bound.
 
 ## CPU time of a movable request
 
-Over loopback, both the local and movable TCP echoes used less CPU time per request than Tokio 1.54.1 on these two Linux hosts.
-Each used four workers and one task per connection. Tokio used one multithreaded runtime.
-The client sent 100,000 requests per second. Each server returned every reply.
+Over a network, the movable TCP echo uses less CPU for each request than the multi-thread runtime of Tokio 1.54.1.
+Each cell gives the movable echo, then Tokio, as the median of 12 windows of 4 s:
 
-The table gives the mean of four ten-second windows per server, after connection setup and warmup.
-The instruction counts and server CPU time cover the middle eight seconds of each window.
-The client measured the 99th percentile (p99) of response time over the full window.
+| Host | Connections | Requests/s | CPU (µs) | p99 (µs) | p99.9 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| c8g.4xlarge (ARM64) | 1,000 | 100,000 | 9.24, 12.23 | 346, 349 | 434, 438 |
+| c8g.4xlarge (ARM64) | 10,000 | 450,000 | 9.04, 10.68 | 254, 265 | 411, 5,374 |
+| c8i.4xlarge (x64), first | 1,000 | 100,000 | 14.03, 17.84 | 402, 411 | 528, 547 |
+| c8i.4xlarge (x64), first | 10,000 | 450,000 | 10.01, 11.59 | 293, 366 | 1,479, 4,538 |
+| c8i.4xlarge (x64), second | 1,000 | 100,000 | 14.07, 17.95 | 415, 420 | 537, 565 |
+| c8i.4xlarge (x64), second | 10,000 | 450,000 | 11.08, 11.96 | 302, 426 | 2,548, 5,915 |
 
-| Host | Connections | Echo | User instructions | Kernel instructions | Total | CPU (µs) | p99 (µs) |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Graviton4 VM | 1,000 | Local | 1,995 | 41,483 | 43,479 | 6.45 | 32.70 |
-| Graviton4 VM | 1,000 | Movable | 2,845 | 41,530 | 44,375 | 7.28 | 34.69 |
-| Graviton4 VM | 1,000 | Tokio | 3,220 | 42,971 | 46,191 | 8.95 | 34.37 |
-| Graviton4 VM | 10,000 | Local | 1,996 | 51,732 | 53,728 | 8.33 | 49.60 |
-| Graviton4 VM | 10,000 | Movable | 2,783 | 51,393 | 54,175 | 9.35 | 58.17 |
-| Graviton4 VM | 10,000 | Tokio | 3,461 | 53,427 | 56,889 | 11.05 | 61.50 |
-| Xeon bare metal | 1,000 | Local | 2,108 | 24,655 | 26,762 | 7.22 | 25.86 |
-| Xeon bare metal | 1,000 | Movable | 2,760 | 24,783 | 27,543 | 8.10 | 27.93 |
-| Xeon bare metal | 1,000 | Tokio | 2,701 | 25,026 | 27,727 | 9.17 | 34.05 |
-| Xeon bare metal | 10,000 | Local | 2,100 | 31,465 | 33,566 | 8.86 | 38.46 |
-| Xeon bare metal | 10,000 | Movable | 2,735 | 31,810 | 34,546 | 10.15 | 46.27 |
-| Xeon bare metal | 10,000 | Tokio | 2,789 | 32,599 | 35,389 | 10.61 | 45.70 |
+Each server had 16 workers, one for each CPU of its host, and one task for each connection.
+A client on another host sent requests of 64 bytes at a fixed rate and got each reply.
+The CPU time is that of the whole host with its interrupts. Each host ran io_uring on Linux 7.0.0-1021-aws.
+The two x64 hosts are of one type and ran the same code. They differ by up to 11%, so measure on more than one host.
 
-The Graviton4 VM (c8g.4xlarge) counted instructions on all four server CPUs.
-The Xeon host (c7i.metal-48xl) counted instructions in the server process.
-Each host measured CPU time in the server process, including kernel time.
-Compare rows on the same host. Rounding can change a total by one instruction.
+The gain comes from fewer wakes, so a longer handler makes it smaller. With a handler of 50 µs, the pool used 2% to 3% less
+CPU than Tokio, and with one of 200 µs, 2% to 3% more.
 
-Both hosts ran Linux 7.0.0-1021-aws. These results apply to the io_uring echo without worker stalls.
-
-The lead of the movable echo does not hold over a network. With the client on another host, it used 1.00 to 1.38 times
-the CPU of Tokio on all 16 CPUs of a c8g.4xlarge and a c8i.4xlarge VM, with an equal or lower p99.
-The local echo with eight workers used 0.98 and 0.99 times the CPU of eight single-threaded Tokio runtimes.
-These counts include the interrupts of the whole host.
+The local echo with eight workers used 0.98 and 0.99 times the CPU of eight single-threaded Tokio runtimes on these hosts.
 
 ## Where a spawned task starts
 
@@ -167,11 +159,11 @@ it. The first worker that comes back wakes it. A pool of one movable worker has 
 no other worker can take its tasks.
 
 A completion of an operation of the pool does not wait for its whole home poll either. The monitor
-also looks at the driver of each worker. When a worker that is not parked did not use its driver for
+also looks at the driver of each worker. When a worker that is not parked did not turn its driver for
 a whole millisecond, the monitor wants that driver harvested, and it wakes a parked worker for it.
 The first other worker that turns its own driver or parks takes the completions of the busy driver,
-and each completion then wakes its task on that worker. While the driver stays held, the monitor
-wants it again each millisecond.
+and each completion then wakes its task on that worker. Until the busy worker turns its driver, the
+monitor wants it again each millisecond.
 
 On an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0, a movable echo server with 4 workers at
 100,000 requests each second held its worker for 10 ms before 1% of its responses. Its latency at

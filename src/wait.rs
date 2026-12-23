@@ -243,21 +243,20 @@ unsafe impl Send for Waiter {}
 // SAFETY: as for `Send`: a shared `Waiter` gives access to the cell only through the state word.
 unsafe impl Sync for Waiter {}
 
-/// A readiness mark and the waiter of its one consumer, as the reads of a movable stream use it
-/// (R429). A publisher counts each publication, then wakes. The consumer takes a mark when the
-/// count changed since its last take, or when it kept one, before each attempt, and registers only
-/// after an attempt found nothing. So a publication between its take and its registration changes
-/// the count, and its recheck sees it. An end gives a mark to each later attempt: a read gives the
-/// end of a stream, or its error, after the data that waits, and no later event comes for it. Only
-/// the consumer writes its own words, and nothing clears the end, so no word that one thread
-/// clears races the write of another.
+/// A readiness mark and the waiter of its consumer: a slot of the readiness queue of a movable pool,
+/// which one stream after the other owns (R432). One word holds the generation of the owner, the bit
+/// of an end, and the count of the publications. A publisher changes it with one compare-exchange
+/// that checks the generation, so an event of an earlier owner changes nothing and wakes nobody.
+///
+/// The consumer takes a mark when the count changed since its last take, or when it kept one, before
+/// each attempt, and registers only after an attempt found nothing. So a publication between its take
+/// and its registration changes the count, and its recheck sees it. Only the consumer writes its own
+/// words, so no word that one thread clears races the write of another.
 #[cfg(any(all(test, loom), all(feature = "movable", linux_kernel)))]
 pub(crate) struct Mark {
-    /// The publications so far.
-    published: crate::sync::atomic::AtomicU64,
-    /// A publication of an end came. Only publishers write it.
-    ended: crate::sync::atomic::AtomicBool,
-    /// The count of publications at the last take of the consumer. Only the consumer writes it.
+    /// The generation in the high half, then [`Mark::ENDED`] and the count of the publications.
+    word: crate::sync::atomic::AtomicU64,
+    /// The count at the last take of the consumer. Only the consumer writes it.
     seen: crate::sync::atomic::AtomicU64,
     /// The consumer keeps a mark for its next attempt. Only the consumer writes it.
     kept: crate::sync::atomic::AtomicBool,
@@ -266,25 +265,50 @@ pub(crate) struct Mark {
 
 #[cfg(any(all(test, loom), all(feature = "movable", linux_kernel)))]
 impl Mark {
-    /// A mark that the consumer `kept` or not, with no publication and no waker.
-    pub(crate) fn new(kept: bool) -> Self {
+    /// The first bit of the generation.
+    const GENERATION: u32 = 32;
+    /// A publication of an end came: no later event comes for the reads.
+    const ENDED: u64 = 1 << 31;
+    /// The bits of the count, which wraps.
+    const COUNT: u64 = Self::ENDED - 1;
+
+    /// A mark of generation 0, which its consumer keeps for its first attempt.
+    pub(crate) fn new() -> Self {
         Self {
-            published: crate::sync::atomic::AtomicU64::new(0),
-            ended: crate::sync::atomic::AtomicBool::new(false),
+            word: crate::sync::atomic::AtomicU64::new(0),
             seen: crate::sync::atomic::AtomicU64::new(0),
-            kept: crate::sync::atomic::AtomicBool::new(kept),
+            kept: crate::sync::atomic::AtomicBool::new(true),
             waiter: Waiter::new(),
         }
     }
 
-    /// Counts a publication, which is an end when `ended`, then wakes the consumer.
-    pub(crate) fn publish(&self, ended: bool) {
-        // Ordering: `Release` for both, so a take that reads this count then reads the end too.
-        // The state word of the waiter orders the count before a recheck.
-        if ended {
-            self.ended.store(true, Ordering::Release);
+    /// The generation of the owner.
+    pub(crate) fn generation(&self) -> u64 {
+        // Ordering: `Relaxed`: the owner reads the change of the owner before it, which the free
+        // list ordered.
+        self.word.load(Ordering::Relaxed) >> Self::GENERATION
+    }
+
+    /// Counts a publication for the owner of `generation`, which is an end when `ended`, then wakes
+    /// it. It changes nothing for another generation.
+    pub(crate) fn publish(&self, generation: u64, ended: bool) {
+        // Ordering: `Relaxed`: the compare-exchange below reads the latest word.
+        let mut word = self.word.load(Ordering::Relaxed);
+        loop {
+            if word >> Self::GENERATION != generation {
+                return;
+            }
+            let end = if ended { Self::ENDED } else { 0 };
+            let next = word & !Self::COUNT | end | word.wrapping_add(1) & Self::COUNT;
+            // Ordering: `Release` publishes the data that the event tells of to the take of the count.
+            match self
+                .word
+                .compare_exchange_weak(word, next, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => word = actual,
+            }
         }
-        self.published.fetch_add(1, Ordering::Release);
         self.waiter.wake();
     }
 
@@ -296,21 +320,31 @@ impl Mark {
         self.kept.store(true, Ordering::Relaxed);
     }
 
-    /// Takes a mark for one attempt. Else the waker of `cx` waits for the next publication.
+    /// Whether a publication of an end came.
+    #[cfg(all(feature = "movable", linux_kernel))]
+    pub(crate) fn ended(&self) -> bool {
+        // Ordering: `Relaxed`: an end that this load misses changes the count, so the next take
+        // sees it.
+        self.word.load(Ordering::Relaxed) & Self::ENDED != 0
+    }
+
+    /// Takes a mark for one attempt, and gives `true`. Else the waker of `cx` waits for the next
+    /// publication, or gives `false` when `gone` says that none comes.
     #[inline]
-    pub(crate) fn poll_take(&self, cx: &Context<'_>) -> Poll<()> {
+    pub(crate) fn poll_take(&self, cx: &Context<'_>, gone: impl Fn() -> bool) -> Poll<bool> {
         self.waiter.poll_wait(cx, || {
             // Ordering: `Relaxed` for the words of the consumer, as in `keep`. `Acquire` reads the
-            // end and the count of a publication.
+            // release of the publications that it counts, so the attempt finds their data.
             if self.kept.load(Ordering::Relaxed) {
                 self.kept.store(false, Ordering::Relaxed);
-                return Some(());
+                return Some(true);
             }
-            if self.ended.load(Ordering::Acquire) {
-                return Some(());
+            let count = self.word.load(Ordering::Acquire) & Self::COUNT;
+            if count != self.seen.load(Ordering::Relaxed) {
+                self.seen.store(count, Ordering::Relaxed);
+                return Some(true);
             }
-            let published = self.published.load(Ordering::Acquire);
-            (published != self.seen.load(Ordering::Relaxed)).then(|| self.seen.store(published, Ordering::Relaxed))
+            gone().then_some(false)
         })
     }
 
@@ -318,6 +352,18 @@ impl Mark {
     #[cfg(all(feature = "movable", linux_kernel))]
     pub(crate) fn wake(&self) {
         self.waiter.wake();
+    }
+
+    /// The owner leaves the mark to the next one, which starts as [`Mark::new`] gives it, with the
+    /// next generation and no waker. A publisher that counted for this owner before can wake the
+    /// next one, which finds no mark and waits again.
+    pub(crate) fn renew(&self) {
+        self.waiter.cancel();
+        let next = (self.word.load(Ordering::Relaxed) >> Self::GENERATION).wrapping_add(1) << Self::GENERATION;
+        // Ordering: `Relaxed`: the free list orders the owners, and a publisher only compares.
+        self.word.swap(next, Ordering::Relaxed);
+        self.seen.store(0, Ordering::Relaxed);
+        self.kept.store(true, Ordering::Relaxed);
     }
 }
 

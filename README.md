@@ -10,7 +10,7 @@ rsasync is a Rust async runtime. Local and movable tasks share one resource budg
 | [Movable tasks](docs/content/runtime.md#spawn-movable-work) | Let idle workers take ready `Send` tasks |
 | [Driver only](docs/content/driver-only.md#run-the-example) | Run completion I/O in your own event loop |
 
-Even when a task moves, pending I/O stays with its driver. The driver keeps each buffer until the kernel releases it.
+Even when a task moves, its pending operations stay with their driver. The driver keeps each buffer until the kernel releases it.
 A refused spawn returns the future or factory.
 
 ## Run both kinds of task

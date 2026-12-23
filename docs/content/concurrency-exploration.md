@@ -28,7 +28,7 @@ An empty selection fails. Check the count of tests that ran. Nextest excludes or
 | Lost cancellation, stale wakes, concurrent steals or access after withdrawal | [Local tasks](../../src/task/explore.rs), [deque](../../src/task/deque/explore.rs), [driver access](../../src/task/gate/explore.rs), [owner lifetime](../../src/task/late/explore.rs) |
 | Wrong operation or duplicate release | [Operation table](../../src/table/explore.rs), [completion](../../src/completion/explore.rs), [file access](../../src/driver/plain/gate/explore.rs) |
 | A movable send blocks in a lease destructor or misses a wake | [Send queue](../../src/driver/plain/explore.rs) |
-| Lost wake or stale time | [Waiters](../../src/wait/explore.rs), [channels](../../src/channel), [events](../../src/event/explore.rs), [permits](../../src/acquire/explore.rs), [timers](../../src/timer/explore.rs), [clock readers](../../src/clock/measured/sequence/explore.rs) |
+| Lost wake or stale time | [Waiters](../../src/wait/explore.rs), [movable pool](../../src/task/pool/explore.rs), [channels](../../src/channel), [events](../../src/event/explore.rs), [permits](../../src/acquire/explore.rs), [timers](../../src/timer/explore.rs), [clock readers](../../src/clock/measured/sequence/explore.rs) |
 | A charge or buffer returns twice | [Capacity](../../rstypes/src/capacity/explore.rs), [leases](../../rstypes/src/buffer/explore.rs), [pools](../../rstypes/src/buffer/pool/explore.rs) |
 
 ## Write an exploration test

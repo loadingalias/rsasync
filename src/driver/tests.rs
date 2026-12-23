@@ -4128,7 +4128,7 @@ const QUEUE: SendLimits = SendLimits {
 #[cfg(movable_io)]
 #[test]
 fn close_between_two_sends_of_a_movable_send_queue_finishes_without_another_kernel_event() {
-    use super::{Direction, QueueHandle, Watched, adopt_plain_stream};
+    use super::{Direction, QueueHandle, adopt_plain_stream};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -4150,7 +4150,7 @@ fn close_between_two_sends_of_a_movable_send_queue_finishes_without_another_kern
             driver.harvest(u32::MAX);
         }
         assert_eq!(queue.accepted().bytes, 1);
-        let parts = (fd, Direction::default(), write, Some(queue), Watched::default());
+        let parts = (fd, Direction::default(), write, Some(queue));
         let mut close = Direction::close(&mut driver, parts).unwrap();
         driver.turn().unwrap();
         let mut cx = Context::from_waker(Waker::noop());

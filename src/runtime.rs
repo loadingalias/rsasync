@@ -96,6 +96,8 @@ use crate::buffer::PoolRefused;
 use crate::capacity::Budget;
 use crate::channel::{self, TrySendError, mpsc};
 use crate::clock::{self, NativeClock, Until};
+#[cfg(all(feature = "movable", linux_kernel))]
+use crate::driver::ReadyQueue;
 use crate::driver::{self, Config, WakeHandle};
 use crate::memory::room;
 use crate::sync::atomic::{AtomicU32, Ordering};
@@ -465,6 +467,20 @@ impl Builder {
                 let slots = self.task_slots.saturating_mul(movable);
                 let pool = Pool::new(&budget, slots, &domains, task::DEFAULT_POLL_BUDGET.get())
                     .map_err(|refused| fail(Cause::Pool(refused.into())))?;
+                #[cfg(linux_kernel)]
+                let pool = {
+                    let streams = ReadyQueue::streams(&drivers, movable);
+                    let charge = budget
+                        .reserve(ReadyQueue::size(streams))
+                        .map_err(|exhausted| fail(Cause::Pool(task::Refused::Budget(exhausted))))?;
+                    let queue = ReadyQueue::new(streams, movable, charge).map_err(|error| {
+                        fail(Cause::Worker {
+                            index: self.local_workers,
+                            error: WorkerError::Driver(driver::Error::System(error)),
+                        })
+                    })?;
+                    pool.with_ready(queue).map_err(|_| fail(Cause::Allocation))?
+                };
                 Some(try_arc(pool).map_err(|_| fail(Cause::Allocation))?)
             }
         };

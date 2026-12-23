@@ -89,12 +89,22 @@ impl RingOwner {
 
     /// Makes this owner worker `lane` of `pool`: a push to the list of the worker wakes the root
     /// future of this owner, each park of this owner counts the worker parked, and a parked worker
-    /// can harvest its driver while it does not use it.
+    /// can harvest its driver while it does not use it. On Linux, its driver joins the readiness
+    /// queue of the pool.
+    ///
+    /// # Errors
+    ///
+    /// The kernel refused the registration of the driver in the readiness queue.
     #[cfg(feature = "movable")]
-    pub(crate) fn attach(&mut self, pool: &Arc<super::Pool>, lane: u32) {
+    pub(crate) fn attach(&mut self, pool: &Arc<super::Pool>, lane: u32) -> io::Result<()> {
+        #[cfg(linux_kernel)]
+        if let (Some(queue), Some(driver)) = (pool.ready(), self.local.driver.borrow_mut().as_mut()) {
+            driver.join(Arc::clone(queue), lane)?;
+        }
         pool.attach(lane, Arc::clone(self.local.shared()));
         pool.gate(lane).publish(self.local.driver.as_ptr());
         let _set = self.local.worker.set((Arc::clone(pool), lane));
+        Ok(())
     }
 
     /// The side of this owner that another thread uses to spawn on it.
@@ -121,6 +131,8 @@ impl RingOwner {
         let mut drive = Drive {
             #[cfg(feature = "movable")]
             worker: self.local.worker.get().map(|(pool, lane)| (&**pool, *lane)),
+            #[cfg(all(feature = "movable", linux_kernel))]
+            events: driver::Events::new(),
             _pool: core::marker::PhantomData,
         };
         let output = self.local.block_on(pin!(root), &mut drive);
@@ -184,6 +196,8 @@ impl RingOwner {
             &mut Drive {
                 #[cfg(feature = "movable")]
                 worker: None,
+                #[cfg(all(feature = "movable", linux_kernel))]
+                events: driver::Events::new(),
                 _pool: core::marker::PhantomData,
             },
         );
@@ -267,6 +281,9 @@ struct Drive<'a> {
     /// The pool and the lane of a movable worker.
     #[cfg(feature = "movable")]
     worker: Option<(&'a super::Pool, u32)>,
+    /// The events that this worker took from the readiness queue of its pool.
+    #[cfg(all(feature = "movable", linux_kernel))]
+    events: driver::Events,
     /// The lifetime of the pool, which a build with no pool has too.
     _pool: core::marker::PhantomData<&'a ()>,
 }
@@ -282,9 +299,11 @@ impl Park for Drive<'_> {
         #[cfg(feature = "movable")]
         let _use = local.use_driver();
         self.harvest_given();
+        #[cfg(all(feature = "movable", linux_kernel))]
+        self.look(driver)?;
         flush(local, driver);
         driver.turn().map_err(Failure::Driver)?;
-        send_wakes(local, driver)
+        self.end(local, driver)
     }
 
     fn check(&mut self, local: &Local) -> Result<(), Failure> {
@@ -302,7 +321,13 @@ impl Park for Drive<'_> {
         #[cfg(feature = "movable")]
         let _use = local.use_driver();
         self.harvest_given();
+        #[cfg(all(feature = "movable", linux_kernel))]
+        let mut waited = false;
         let turned = driver.turn_around(|driver| {
+            #[cfg(all(feature = "movable", linux_kernel))]
+            {
+                waited = true;
+            }
             // The work before the wait can wake a task. The home can have got its ring in this turn:
             // a wake that did not see the ring unparked the thread, so the next turn takes the list
             // and the root flag before a wait in the ring.
@@ -310,13 +335,18 @@ impl Park for Drive<'_> {
                 return Ok(());
             }
             #[cfg(feature = "movable")]
-            if let Some((pool, lane)) = self.worker {
-                return Self::park_worker(pool, lane, local, driver, until);
+            if self.worker.is_some() {
+                return self.park_worker(local, driver, until);
             }
             Self::wait(local, driver, until)
         });
         turned.map_err(Failure::Driver)?;
-        send_wakes(local, driver)
+        // A driver with more work does not wait, and its worker reads the readiness queue here.
+        #[cfg(all(feature = "movable", linux_kernel))]
+        if !waited {
+            self.look(driver)?;
+        }
+        self.end(local, driver)
     }
 }
 
@@ -331,6 +361,17 @@ impl Drive<'_> {
         }
     }
 
+    /// Ends a drive or a park: a worker of a pool shares the tasks that it made ready, and the wakes
+    /// go at once, before the tasks run.
+    #[inline(always)]
+    fn end(&self, local: &Local, driver: &mut Driver) -> Result<(), Failure> {
+        #[cfg(feature = "movable")]
+        if let Some((pool, lane)) = self.worker {
+            pool.drove(lane);
+        }
+        send_wakes(local, driver)
+    }
+
     /// Waits in `driver`, at most until `until`.
     #[inline(always)]
     fn wait(local: &Local, driver: &mut Driver, until: Option<Until>) -> io::Result<()> {
@@ -341,42 +382,70 @@ impl Drive<'_> {
         driver.wait_in(until)
     }
 
-    /// The park of worker `lane` of `pool`. A worker of a pool counts itself parked only for this
-    /// wait, so a balance wake of the pool goes to a worker that waits, not to one that harvests or
-    /// runs a local task. A queue of the pool that holds a task ends the park before the wait, and
-    /// the root future turns again. It is out of line, so the park of a local worker stays short.
+    /// The park of a worker of a pool. The worker counts itself parked only for this wait, so a
+    /// balance wake of the pool goes to a worker that waits, not to one that harvests or runs a
+    /// local task. A queue of the pool that holds a task ends the park before the wait, and the root
+    /// future turns again. It is out of line, so the park of a local worker stays short.
     #[cfg(feature = "movable")]
     #[inline(never)]
-    fn park_worker(
-        pool: &super::Pool,
-        lane: u32,
-        local: &Local,
-        driver: &mut Driver,
-        until: Option<Until>,
-    ) -> io::Result<()> {
+    fn park_worker(&mut self, local: &Local, driver: &mut Driver, until: Option<Until>) -> io::Result<()> {
+        let Some((pool, lane)) = self.worker else {
+            return Ok(());
+        };
         if matches!(pool.park(lane), super::pool::Wait::No) {
             local.shared().wake_root();
             return Ok(());
         }
+        #[cfg(linux_kernel)]
+        let waited = if driver.reads_queue()
+            && let Some(limit) = pool.sit(lane, driver::Events::MOST)
+        {
+            flush(local, driver);
+            let waited = driver.lead(earliest(until, driver.drain_until()), &mut self.events, limit);
+            pool.rise(lane, self.events.count(), limit);
+            waited
+        } else {
+            driver.disarm().and_then(|()| Self::wait(local, driver, until))
+        };
+        #[cfg(not(linux_kernel))]
         let waited = Self::wait(local, driver, until);
         pool.unpark(lane);
+        #[cfg(linux_kernel)]
+        driver.publish(&mut self.events);
         // The driver of a busy worker that the monitor gave this worker, as in `drive`.
         pool.harvest(lane, Driver::turn);
         waited
+    }
+
+    /// A worker with work reads the readiness queue of its pool with no wait, when no other worker
+    /// holds the seat.
+    #[cfg(all(feature = "movable", linux_kernel))]
+    #[inline(always)]
+    fn look(&mut self, driver: &mut Driver) -> Result<(), Failure> {
+        if let Some((pool, lane)) = self.worker
+            && driver.reads_queue()
+            && let Some(limit) = pool.sit(lane, driver::Events::MOST)
+        {
+            let looked = driver.look(&mut self.events, limit);
+            pool.rise(lane, self.events.count(), limit);
+            driver.publish(&mut self.events);
+            looked.map_err(Failure::Driver)?;
+        }
+        Ok(())
     }
 }
 
 /// One use of the driver of a movable worker: no harvest holds the driver until its drop
 /// ([`Gate`](super::gate::Gate)).
 #[cfg(feature = "movable")]
-struct Use<'a>(Option<(&'a super::gate::Gate<Option<Driver>>, u64)>);
+struct Use<'a>(Option<&'a super::gate::Gate<Option<Driver>>>);
 
 #[cfg(feature = "movable")]
 impl Drop for Use<'_> {
     #[inline(always)]
     fn drop(&mut self) {
-        if let Some((gate, word)) = self.0 {
-            gate.leave(word);
+        if let Some(gate) = self.0 {
+            gate.leave();
         }
     }
 }
@@ -389,7 +458,8 @@ impl Local {
     fn use_driver(&self) -> Use<'_> {
         Use(self.worker.get().map(|(pool, lane)| {
             let gate = pool.gate(*lane);
-            (gate, gate.enter())
+            gate.enter();
+            gate
         }))
     }
 
@@ -399,8 +469,8 @@ impl Local {
         if let Some((pool, lane)) = self.worker.get() {
             let gate = pool.gate(*lane);
             gate.publish(core::ptr::null_mut());
-            let word = gate.enter();
-            gate.leave(word);
+            gate.enter();
+            gate.leave();
         }
     }
 }
@@ -415,8 +485,7 @@ fn flush(local: &Local, driver: &mut Driver) {
     }
 }
 
-/// Sends the wakes that a turn of `driver` posted at once, before the tasks of the turn run, so
-/// another worker can take a part of them.
+/// Sends the wakes that a turn of `driver` posted at once.
 #[inline(always)]
 fn send_wakes(local: &Local, driver: &mut Driver) -> Result<(), Failure> {
     if !local.outbox.borrow().is_empty() && send_outbox(local, driver) {

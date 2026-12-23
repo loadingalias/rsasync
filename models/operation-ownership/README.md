@@ -291,13 +291,11 @@ with the multishot receive is outside the model (Limits). A send of each byte (`
 before its last are no terminal events: a completion that sent part of the bytes goes again with
 the rest (`tcp::sent_part`, `Driver::resend`), as the items of a multishot accept do. Its terminal
 event gives each byte, or part of them with a failure or a cancel, which are the `full` and `part`
-progress of the model, so its rules are those of a send. The readiness registration of a movable
-stream (R429) is no operation: its home keeps it in a table of its own (`plain::Watches`), and its
-poll names no memory. A final completion that no cancel caused, which a full completion queue
-gives, arms the poll again. The descriptor counts the registration until the terminal completion
-after the cancel of the close or of the drop of the stream, so the close waits for it, as the close
-of a movable file waits for its operations. A receive that waits for that readiness has no
-operation, so it is outside the model (Limits).
+progress of the model, so its rules are those of a send. The place of a movable stream in the
+readiness queue of its pool (R432, `driver::ready`) is no operation and names no memory. The last
+holder of the descriptor frees it (`Registration::remove`), so a close waits for no home, and an
+event of the earlier generation changes nothing (`wait::Mark`). A receive that waits for that
+readiness has no operation, so it is outside the model (Limits).
 
 A local operation (`local::Operation`, R325) has its consumer on its home thread. Its poll takes
 a ready result in its slot with plain loads and stores and frees the slot (`Entry::take_home`), or
@@ -517,7 +515,8 @@ The model does not cover these items. Each one is outside the task, or a later t
 
 - Datagrams: the receive metadata and the truncation rule. Multishot receive, provided buffer
   rings, and bundles. Positional file operations. A movable receive that waits for readiness
-  (R429): its mark has the loom model of `src/wait/explore.rs`.
+  (R429, R432): its mark has the loom model of `src/wait/explore.rs`, and the seat of the readiness
+  queue has that of `src/task/pool/explore.rs`.
 - The Windows IoRing, Registered I/O, and blocking-service rows of the terminal-event table have
   no profile of their own, and epoll and kqueue run under the io_uring profiles (the backend
   table of [Correspondence](#correspondence)). Their shapes are modeled shapes: a return

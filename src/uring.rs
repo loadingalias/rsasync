@@ -575,21 +575,6 @@ impl Sqe {
         }
     }
 
-    /// A multishot poll of the socket `fd` for its reads (`IORING_POLL_ADD_MULTI`), with
-    /// `user_data`: one completion with `IORING_CQE_F_MORE`, with the `poll` bits in its result,
-    /// for each wake of the socket by data or by the end of the peer's write side, until a cancel
-    /// or an error posts the terminal completion. A completion that finds the completion queue full
-    /// also ends it, with its bits as the result. It names no memory.
-    #[cfg(all(feature = "movable", linux_kernel))]
-    pub(crate) fn poll_reads(fd: RawFd, user_data: u64) -> Self {
-        Self {
-            rw_flags: sys::POLLIN | sys::POLLRDHUP,
-            len: sys::IORING_POLL_ADD_MULTI,
-            user_data,
-            ..Self::poll_readable(fd)
-        }
-    }
-
     /// A one-shot poll until `fd` is writable (`IORING_OP_POLL_ADD` with `POLLOUT`). It names no
     /// memory.
     #[cfg(linux_kernel)]
@@ -640,14 +625,6 @@ impl Sqe {
             ..Self::default()
         }
     }
-}
-
-/// Whether the `result` of a completion of [`Sqe::poll_reads`] reports an end of the reads: the
-/// peer ended its write side, the socket hung up, or it has an error. A read gives that end or
-/// error after the data that waits, and no later event of the poll comes for it.
-#[cfg(all(feature = "movable", linux_kernel))]
-pub(crate) const fn reads_ended(result: i32) -> bool {
-    result > 0 && result.cast_unsigned() & (sys::POLLRDHUP | sys::POLLHUP | sys::POLLERR) != 0
 }
 
 /// A shared mapping of a ring descriptor. It unmaps on drop. On macOS and Windows, it is only the
@@ -963,10 +940,7 @@ impl Ring {
     /// `flags` for the meaning of `timeout`, and a minimum time of `min_wait_usec`.
     fn enter_until(&mut self, wait: u32, timeout: Duration, flags: u32, min_wait_usec: u32) -> io::Result<u32> {
         self.word(self.sq_tail).store(self.sq_pushed, Ordering::Release);
-        let ts = sys::KernelTimespec {
-            tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
-            tv_nsec: i64::from(timeout.subsec_nanos()),
-        };
+        let ts = timeout.into();
         match enter_timeout(self.fd(), self.unsubmitted(), wait, &ts, flags, min_wait_usec) {
             Err(error) if error.raw_os_error() == Some(sys::ETIME) => Ok(0),
             entered => entered,

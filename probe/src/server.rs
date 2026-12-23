@@ -792,12 +792,16 @@ async fn serve_movable(
             .await
             .map_err(|error| format!("accept: {error:?}"))?
             .map_err(|error| format!("accept: {error}"))?;
-        let Ok(pool) = Pool::new(&budget, NonZeroU32::MIN, layout) else {
-            continue;
-        };
-        // The offset spreads the stalls of the connections over their responses. A parked worker
-        // makes the first poll, so the operations of the connection start at its driver.
-        drop(task::spawn_movable_spread(echo_movable(stream, pool, stall, accepted)));
+        // The offset spreads the stalls of the connections over their responses.
+        let offset = accepted;
+        let budget = budget.clone();
+        // A parked worker makes the first poll. So the operations of the connection start at its
+        // driver, and its buffer comes from its thread, as in the Tokio echo of `run-pair.sh`.
+        drop(task::spawn_movable_spread(async move {
+            if let Ok(pool) = Pool::new(&budget, NonZeroU32::MIN, layout) {
+                echo_movable(stream, pool, stall, offset).await;
+            }
+        }));
         accepted = accepted.wrapping_add(1);
     }
 }

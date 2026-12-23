@@ -3,28 +3,27 @@
 //! a long poll (R537).
 //!
 //! The owner pays no read-modify-write and no fence of the CPU for a use on Linux. Only the owner
-//! writes the use word: it stores an odd word, makes a light barrier, and loads the claim. A
-//! harvester takes the claim, makes a heavy barrier, and loads the word. The heavy barrier is
+//! writes the use flag: it sets the flag, makes a light barrier, and loads the claim. A harvester
+//! takes the claim, makes a heavy barrier, and loads the flag. The heavy barrier is
 //! `membarrier` with `MEMBARRIER_CMD_PRIVATE_EXPEDITED`: each thread of the process that runs
 //! makes a full barrier of its CPU, and a thread that does not run made one at its last switch.
 //! So the two barriers order the two stores before the two loads, as two full barriers do: the
-//! harvester sees the odd word, or the owner sees the claim. An owner that sees the claim waits
+//! harvester sees the flag, or the owner sees the claim. An owner that sees the claim waits
 //! until the harvest ends. On macOS, which has no such call, each side makes a `SeqCst` fence.
 //!
-//! The release of the claim and the store of the even word at the end of a use publish the
-//! changes of the value to the next holder, which loads them with `Acquire`.
+//! The release of the claim and the clear of the flag at the end of a use publish the changes of
+//! the value to the next holder, which loads them with `Acquire`.
 
 use core::mem::DropGuard;
 use core::sync::atomic::Ordering;
 
-use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64};
+use crate::sync::atomic::{AtomicBool, AtomicPtr};
 use crate::sync::hint;
 
 /// A value of one owner thread, which another thread can harvest.
 pub(super) struct Gate<T> {
-    /// Odd while the owner uses the value. The count of its uses, two for each one. Only the
-    /// owner writes it.
-    word: AtomicU64,
+    /// The owner uses the value. Only the owner writes it.
+    used: AtomicBool,
     /// A harvester holds the value.
     claim: AtomicBool,
     /// The value, or null when the owner did not publish it or ended it.
@@ -34,7 +33,7 @@ pub(super) struct Gate<T> {
 impl<T> Gate<T> {
     pub(super) fn new() -> Self {
         Self {
-            word: AtomicU64::new(0),
+            used: AtomicBool::new(false),
             claim: AtomicBool::new(false),
             value: AtomicPtr::new(core::ptr::null_mut()),
         }
@@ -48,41 +47,37 @@ impl<T> Gate<T> {
         self.value.store(value, Ordering::Release);
     }
 
-    /// The owner starts a use: no harvest holds the value until [`Gate::leave`]. Gives the word
-    /// of the use.
+    /// The owner starts a use: no harvest holds the value until [`Gate::leave`].
     #[inline(always)]
-    pub(super) fn enter(&self) -> u64 {
-        // Ordering: `Relaxed`: only this thread writes the word, and the barrier orders the store.
-        let word = self.word.load(Ordering::Relaxed) | 1;
-        self.word.store(word, Ordering::Relaxed);
+    pub(super) fn enter(&self) {
+        // Ordering: `Relaxed`: the barrier orders the store.
+        self.used.store(true, Ordering::Relaxed);
         light_barrier();
         // Ordering: `Acquire` reads the changes of the harvest that released the claim. A harvest
         // turns the value once, so this wait is that bounded turn.
         while self.claim.load(Ordering::Acquire) {
             hint::spin_loop();
         }
-        word
     }
 
-    /// The owner ends the use of `word`.
+    /// The owner ends its use.
     #[inline(always)]
-    pub(super) fn leave(&self, word: u64) {
+    pub(super) fn leave(&self) {
         // Ordering: `Release` publishes the changes of the use to the next harvest.
-        self.word.store(word.wrapping_add(1), Ordering::Release);
+        self.used.store(false, Ordering::Release);
     }
 
-    /// The word of the uses, for a look that tells whether the owner used the value since the
-    /// last look: odd while it uses the value.
-    pub(super) fn word(&self) -> u64 {
-        // Ordering: `Relaxed`: a hint. The harvest checks the word again after its barrier.
-        self.word.load(Ordering::Relaxed)
+    /// Whether the owner uses the value now.
+    pub(super) fn used(&self) -> bool {
+        // Ordering: `Relaxed`: a hint. The harvest reads the flag again after its barrier.
+        self.used.load(Ordering::Relaxed)
     }
 
     /// Another thread runs `f` on the value, if the owner published it, does not use it, and no
     /// other harvest holds it. Gives `None` and changes nothing otherwise.
     pub(super) fn harvest<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         // Ordering: `Acquire` reads the changes of the last harvest. The barrier below orders the
-        // claim before the load of the word.
+        // claim before the load of the flag.
         if self.claim.swap(true, Ordering::Acquire) {
             return None;
         }
@@ -91,10 +86,10 @@ impl<T> Gate<T> {
         let _release = DropGuard::new(&self.claim, |claim| claim.store(false, Ordering::Release));
         // A barrier that does not run orders nothing, so no harvest runs then.
         let ordered = heavy_barrier();
-        // Ordering: `Acquire` reads the changes of the last use, which the even word released.
-        let word = self.word.load(Ordering::Acquire);
+        // Ordering: `Acquire` reads the changes of the last use, whose end released them.
+        let used = self.used.load(Ordering::Acquire);
         let value = self.value.load(Ordering::Acquire);
-        (ordered && word & 1 == 0 && !value.is_null()).then(|| {
+        (ordered && !used && !value.is_null()).then(|| {
             #[expect(unsafe_code, reason = "the claim excludes each use of the owner")]
             // SAFETY: the owner published the value, and it stays valid until the owner publishes
             // null and makes a use, which waits for this claim. The owner saw no claim and used

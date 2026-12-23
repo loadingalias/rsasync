@@ -1,7 +1,8 @@
 //! The selector of the poller on Linux: one epoll descriptor. Each resource has one
 //! edge-triggered registration for reads and writes, a descriptor that is no resource has a
 //! one-shot registration for the entries that wait on it ([`OneShots`]), and the wake descriptor
-//! has a level-triggered one.
+//! has a level-triggered one. The readiness queue of a movable pool (`driver::ready`) is an epoll
+//! descriptor too, and it uses the calls of this module.
 //!
 //! The declarations agree with `sys/epoll.h` of glibc and musl and with
 //! `include/uapi/linux/eventpoll.h` of Linux 6.1 and 7.0. The structure `epoll_event` is packed on
@@ -41,15 +42,8 @@ impl Selector {
     /// # Errors
     ///
     /// The error of `epoll_create1` or of the registration of `wake`.
-    #[expect(unsafe_code, reason = "the C library returns a new descriptor")]
     pub(super) fn new(wake: BorrowedFd<'_>) -> io::Result<Self> {
-        // SAFETY: the call takes no pointer.
-        let fd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the C library returned a new descriptor that nothing else owns.
-        let selector = Self(Rc::try_new(unsafe { OwnedFd::from_raw_fd(fd) }).map_err(out_of_memory)?);
+        let selector = Self(Rc::try_new(create()?).map_err(out_of_memory)?);
         selector.control(EPOLL_CTL_ADD, wake.as_raw_fd(), POLLIN, WAKE)?;
         Ok(selector)
     }
@@ -107,15 +101,46 @@ impl Selector {
     }
 
     /// One `epoll_ctl`.
-    #[expect(unsafe_code, reason = "the call reads one event that lives during the call")]
     fn control(&self, op: c_int, fd: RawFd, events: u32, data: u64) -> io::Result<()> {
-        let mut event = Event { events, data };
-        // SAFETY: `event` is valid for reads during the call.
-        if unsafe { epoll_ctl(self.0.as_raw_fd(), op, fd, &raw mut event) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        control(self.fd(), op, fd, events, data)
     }
+}
+
+/// A new epoll descriptor.
+///
+/// # Errors
+///
+/// The error of `epoll_create1`.
+#[expect(unsafe_code, reason = "the C library returns a new descriptor")]
+pub(in crate::driver) fn create() -> io::Result<OwnedFd> {
+    // SAFETY: the call takes no pointer.
+    let fd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the C library returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// One `epoll_ctl` of `epoll`.
+///
+/// # Errors
+///
+/// The error of the call.
+#[expect(unsafe_code, reason = "the call reads one event that lives during the call")]
+pub(in crate::driver) fn control(
+    epoll: BorrowedFd<'_>,
+    op: c_int,
+    fd: RawFd,
+    events: u32,
+    data: u64,
+) -> io::Result<()> {
+    let mut event = Event { events, data };
+    // SAFETY: `event` is valid for reads during the call.
+    if unsafe { epoll_ctl(epoll.as_raw_fd(), op, fd, &raw mut event) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// The timer, its clock and its absolute deadline in nanoseconds. The timer uses `CLOCK_BOOTTIME`
@@ -340,9 +365,9 @@ unsafe extern "C" {
 #[cfg_attr(target_arch = "x86_64", repr(C, packed))]
 #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Event {
-    events: u32,
-    data: u64,
+pub(in crate::driver) struct Event {
+    pub(in crate::driver) events: u32,
+    pub(in crate::driver) data: u64,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -358,8 +383,8 @@ const _: () = {
 
 /// `EPOLL_CLOEXEC` is `O_CLOEXEC`.
 const EPOLL_CLOEXEC: c_int = 0o2_000_000;
-const EPOLL_CTL_ADD: c_int = 1;
-const EPOLL_CTL_DEL: c_int = 2;
-const EPOLL_CTL_MOD: c_int = 3;
-const EPOLLONESHOT: u32 = 1 << 30;
-const EPOLLET: u32 = 1 << 31;
+pub(in crate::driver) const EPOLL_CTL_ADD: c_int = 1;
+pub(in crate::driver) const EPOLL_CTL_DEL: c_int = 2;
+pub(in crate::driver) const EPOLL_CTL_MOD: c_int = 3;
+pub(in crate::driver) const EPOLLONESHOT: u32 = 1 << 30;
+pub(in crate::driver) const EPOLLET: u32 = 1 << 31;

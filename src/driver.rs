@@ -82,6 +82,8 @@ mod poller;
 mod probe;
 mod process;
 mod queue;
+#[cfg(all(movable_io, linux_kernel))]
+mod ready;
 mod signal;
 // Two attributes each, so that Clippy sees the test modules (`allow-unwrap-in-tests`).
 #[cfg(test)]
@@ -193,7 +195,7 @@ pub(crate) use pipe::End as PipeEnd;
 pub(crate) use plain::recv_now;
 #[cfg(movable_io)]
 pub(crate) use plain::{
-    Direction, PlainFd, QueueHandle, Watched, adopt_stream as adopt_plain_stream, local_addr as plain_local_addr,
+    Direction, PlainFd, QueueHandle, adopt_stream as adopt_plain_stream, local_addr as plain_local_addr,
     options as plain_options, peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
     udp_socket as plain_udp_socket,
 };
@@ -205,6 +207,8 @@ pub(crate) use plain::{Single, opened_file as plain_opened_file};
 pub(crate) use plain::{connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made};
 #[cfg(movable_io)]
 pub(crate) use process::{MovableChild, MovableExit, spawned_movable};
+#[cfg(all(movable_io, linux_kernel))]
+pub(crate) use ready::{Events, ReadyQueue};
 #[cfg(all(movable_io, linux_kernel))]
 pub(crate) use tcp::received_loan;
 #[cfg(movable_io)]
@@ -469,7 +473,8 @@ impl Config {
     }
 
     /// The resources, such as descriptors, that the driver can own at one time: at most 2^28. On
-    /// io_uring, it also bounds the movable streams whose reads the driver watches for readiness.
+    /// Linux, each movable worker also adds this number of streams to the readiness queue that the
+    /// movable workers share. A receive of a stream above that number is an operation of the driver.
     #[must_use]
     pub const fn resources(self, resources: u32) -> Self {
         Self { resources, ..self }
@@ -2132,10 +2137,6 @@ struct Shared {
     driver: DriverId,
     entries: Box<[Entry<Held>]>,
     requests: Requests,
-    /// The removals of the readiness registrations of movable streams that other threads ask for
-    /// ([`plain::Watched`], R429).
-    #[cfg(all(movable_io, linux_kernel))]
-    watches: Requests,
     /// The closes that the drops of local resources record ([`home::Cleanup`]).
     #[cfg(local_io)]
     closes: home::Closes,
@@ -2305,9 +2306,9 @@ pub struct Driver {
     /// operation.
     #[cfg(movable_io)]
     following: Vec<OpId>,
-    /// The readiness registrations of movable streams at this home (R429).
+    /// The readiness queue of the pool of this worker, and its lane (R432).
     #[cfg(all(movable_io, linux_kernel))]
-    watches: plain::Watches,
+    ready: Option<(Arc<ReadyQueue>, u32)>,
     /// The pipe operations whose next entry the home pushes after the harvest, on a ring that waits
     /// for the readiness of a pipe first ([`tcp::Path::PipeAfterPoll`]). At most one entry for each
     /// operation.
@@ -2642,8 +2643,6 @@ impl Driver {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
             requests: table.requests(),
-            #[cfg(movable_io)]
-            watches: Requests::new(config.resources).map_err(refused)?,
             #[cfg(local_io)]
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
@@ -2695,7 +2694,7 @@ impl Driver {
             #[cfg(movable_io)]
             following: room(config.operations as usize).map_err(refused)?,
             #[cfg(movable_io)]
-            watches: plain::Watches::new(config.resources).map_err(refused)?,
+            ready: None,
             stepping: room(config.operations as usize).map_err(refused)?,
             #[cfg(local_io)]
             consumers: home::Consumers::new(config.operations).map_err(refused)?,
@@ -2720,13 +2719,10 @@ impl Driver {
         self.copied
     }
 
-    /// Whether an operation of the driver, the multishot receive of a stream, or the removal of a
-    /// readiness registration runs, so that a completion can still come.
+    /// Whether an operation of the driver, or the multishot receive of a stream, runs, so that a
+    /// completion can still come.
     pub(crate) fn busy(&self) -> bool {
-        let busy = self.table.busy() || self.resources.in_flight > 0;
-        #[cfg(all(movable_io, linux_kernel))]
-        let busy = busy || self.watches.busy();
-        busy
+        self.table.busy() || self.resources.in_flight > 0
     }
 
     /// The [`Control`] of a driver under [`Delivery::Controlled`], or `None` under native
@@ -2996,11 +2992,6 @@ impl Driver {
         more |= self.queue.ready()
             || !self.shared.requests.is_empty()
             || self.control.as_ref().is_some_and(control::Controlled::due);
-        // A removal of a readiness registration that found the queue full waits for the next turn.
-        #[cfg(all(movable_io, linux_kernel))]
-        {
-            more |= !self.shared.watches.is_empty();
-        }
         // A drop that this turn ran, for example of a buffer, can record a close. The owner turns
         // again before it waits, so the close needs no wake.
         #[cfg(local_io)]
@@ -3029,10 +3020,6 @@ impl Driver {
         #[cfg(movable_io)]
         if !self.following.is_empty() {
             self.follow();
-        }
-        #[cfg(all(movable_io, linux_kernel))]
-        if self.watches.needs_arm() {
-            self.arm_again();
         }
         #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         self.start_waiting();
@@ -3120,24 +3107,8 @@ impl Driver {
     /// The wait of [`wait`](Self::wait), with no limit or until `until`. On IOCP, a request or a
     /// wake of another thread posts a packet to the port, which ends the wait.
     pub(crate) fn wait_in(&mut self, until: Option<crate::clock::Until>) -> io::Result<()> {
-        // A completion that the control keeps for the next turn is ready.
-        if self.control.as_ref().is_some_and(control::Controlled::due) {
+        if !self.starts_wait()? {
             return Ok(());
-        }
-        // A wait in the ring ends only at a completion, so a request or a wake from another
-        // thread, which only writes the wake descriptor, would not end it. The ring polls that
-        // descriptor, and the poll then completes. While no host uses the descriptor, the kernel
-        // does not signal it, so no completion ends the poll. After the first use by a host, each
-        // completion signals it: such a wait can end one time more for a completion. The poller
-        // watches the descriptor itself.
-        #[cfg(linux_kernel)]
-        if self.queue.as_ring().is_some() && !self.waking {
-            match self.watch_wake() {
-                Ok(()) => self.waking = true,
-                // A full queue leaves work for the next turn.
-                Err(error) if retryable(&error) => return Ok(()),
-                Err(error) => return Err(error),
-            }
         }
         #[cfg(linux_kernel)]
         let entered = if self.resources.file_operations > 0 && self.file_wait == FileWait::Bounded {
@@ -3154,6 +3125,31 @@ impl Driver {
             Err(error) if !retryable(&error) => Err(error),
             _ => Ok(()),
         }
+    }
+
+    /// The start of a wait. Gives `false` when the next turn has work, so the caller does not wait.
+    #[inline(always)]
+    fn starts_wait(&mut self) -> io::Result<bool> {
+        // A completion that the control keeps for the next turn is ready.
+        if self.control.as_ref().is_some_and(control::Controlled::due) {
+            return Ok(false);
+        }
+        // A wait in the ring ends only at a completion, so a request or a wake from another
+        // thread, which only writes the wake descriptor, would not end it. The ring polls that
+        // descriptor, and the poll then completes. While no host uses the descriptor, the kernel
+        // does not signal it, so no completion ends the poll. After the first use by a host, each
+        // completion signals it: such a wait can end one time more for a completion. The poller
+        // watches the descriptor itself.
+        #[cfg(linux_kernel)]
+        if self.queue.as_ring().is_some() && !self.waking {
+            match self.watch_wake() {
+                Ok(()) => self.waking = true,
+                // A full queue leaves work for the next turn.
+                Err(error) if retryable(&error) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
     }
 
     /// Asks the ring to poll the wake descriptor, for its next wait.
@@ -3232,8 +3228,6 @@ impl Driver {
         // and no cancel reaches an operation with no entry in the kernel.
         #[cfg(movable_io)]
         self.end_following();
-        #[cfg(all(movable_io, linux_kernel))]
-        self.end_watches()?;
         // A sync that waits for a flush that has not started ends now: no flush starts later.
         self.end_waiting_syncs();
         // An operation that waits for the one before it never ran, so it ends now.
@@ -3634,10 +3628,6 @@ impl Driver {
         if self.resources.recancel {
             self.resources.recancel = false;
             self.recancel();
-        }
-        #[cfg(all(movable_io, linux_kernel))]
-        if !self.shared.watches.is_empty() {
-            self.take_removals();
         }
         self.attend();
     }
@@ -4271,13 +4261,7 @@ impl Driver {
 
     /// Applies a completion that the driver asked for itself.
     fn complete_own(&mut self, cqe: &Cqe) {
-        let event = cqe.event();
-        // The readiness registration of a movable stream (R429).
-        #[cfg(all(movable_io, linux_kernel))]
-        if self.watches.complete(cqe.user_data, cqe.res, event.more) {
-            return;
-        }
-        match self.table.complete(cqe.user_data, event) {
+        match self.table.complete(cqe.user_data, cqe.event()) {
             // The poll of the wake descriptor ended: the next wait polls it again. When something
             // watches the descriptor, the turn clears it, and registers it again on a kernel with
             // the defect of `probe`.

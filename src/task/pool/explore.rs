@@ -3,7 +3,8 @@
 //! the pool does not end; a cancel from another thread that races the turns of two workers is lost;
 //! the monitor waits with no deadline while a worker runs, and no worker wakes it (R427); a balance
 //! that races the return of a worker from its park leaves its mark with no worker on its way, so no
-//! later balance wakes a parked worker (R428).
+//! later balance wakes a parked worker (R428); each worker waits, and none of them reads the
+//! readiness queue (R432).
 
 use core::cell::Cell;
 use core::future::{Future as _, pending, poll_fn};
@@ -43,7 +44,7 @@ fn worker(pool: &Arc<Pool>, lane: u32) -> loom::thread::JoinHandle<Turn> {
     let pool = Arc::clone(pool);
     loom::thread::spawn(move || {
         WORKER.with(|worker| worker.set(lane));
-        pool.turn(lane, &mut || 0)
+        pool.turn(lane, &mut || 0, &|| 0)
     })
 }
 
@@ -79,7 +80,7 @@ fn a_task_is_polled_by_one_worker_at_a_time_and_its_location_is_that_worker() {
         // Each poll that the two turns left runs here, as lane 0.
         WORKER.with(|worker| worker.set(0));
         for _ in 0..2 {
-            pool.turn(0, &mut || 0);
+            pool.turn(0, &mut || 0, &|| 0);
         }
         assert!(matches!(handle.join_blocking(), Outcome::Completed(())));
         assert_eq!(polls.load(Ordering::Relaxed), 2);
@@ -128,7 +129,7 @@ fn a_close_that_races_a_spawn_cancels_its_task_and_the_pool_ends() {
         pool.close();
         let spawn = spawner.join().unwrap();
         worker.join().unwrap();
-        assert!((0..3).any(|_| pool.turn(1, &mut || 0) == Turn::Ended));
+        assert!((0..3).any(|_| pool.turn(1, &mut || 0, &|| 0) == Turn::Ended));
         check_shutdown(spawn);
     });
 }
@@ -163,7 +164,7 @@ fn a_cancel_from_another_thread_that_races_a_steal_ends_the_task_once_and_the_po
         // The turns after the cancel drop the future. A lost cancel leaves the task waiting, and
         // its join pending.
         for _ in 0..3 {
-            pool.turn(0, &mut || 0);
+            pool.turn(0, &mut || 0, &|| 0);
         }
         let mut join = core::pin::pin!(handle.join());
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
@@ -235,5 +236,27 @@ fn a_balance_that_races_the_return_of_a_worker_from_its_park_leaves_no_waking_ma
             !pool.shared.waking.load(Ordering::Relaxed),
             "the waking mark stayed with no worker on its way"
         );
+    });
+}
+
+/// Two workers each read the readiness queue in a look and then park. When both wait, exactly one of
+/// them holds the seat. With no holder, no event would wake a worker again.
+#[test]
+fn when_each_worker_waits_one_of_them_holds_the_seat() {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(3);
+    model.check(|| {
+        let pool = pool(1);
+        let wait = |lane: u32| {
+            let pool = Arc::clone(&pool);
+            loom::thread::spawn(move || {
+                if pool.sit(lane, 1).is_some() {
+                    pool.rise(lane, 0, 1);
+                }
+                pool.sit(lane, 1).is_some()
+            })
+        };
+        let (first, second) = (wait(0), wait(1));
+        assert_ne!(first.join().unwrap(), second.join().unwrap());
     });
 }

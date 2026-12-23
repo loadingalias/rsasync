@@ -73,7 +73,17 @@ pub(super) fn run(
     let budget = start.budget.clone();
     #[cfg(feature = "movable")]
     let mut steal = start.generator.child(b"steal\0\0\0", 0);
-    let (owner, report, wake) = match prepare(start, &role) {
+    let prepared = prepare(start, &role);
+    #[cfg(feature = "movable")]
+    let prepared = prepared.and_then(|(mut owner, report, wake)| {
+        if let (Role::Movable(lane), Some(pool)) = (&role, &lifecycle.pool) {
+            owner
+                .attach(pool, *lane)
+                .map_err(|error| WorkerError::Driver(crate::driver::Error::System(error)))?;
+        }
+        Ok((owner, report, wake))
+    });
+    let (owner, report, wake) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             let _unreported = ready.send(Err(error));
@@ -81,14 +91,7 @@ pub(super) fn run(
         }
     };
     #[cfg(feature = "movable")]
-    let mut owner = owner;
-    #[cfg(feature = "movable")]
-    {
-        if let (Role::Movable(lane), Some(pool)) = (&role, &lifecycle.pool) {
-            owner.attach(pool, *lane);
-        }
-        let _none = task::use_pool(lifecycle.pool.clone());
-    }
+    let _none = task::use_pool(lifecycle.pool.clone());
     let active = Active::new(&lifecycle);
     if ready.send(Ok((report, owner.placer(&budget), wake))).is_err() {
         return Ok(Ended::default());

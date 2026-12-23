@@ -82,13 +82,6 @@ impl OpId {
         self.generation
     }
 
-    /// The identity of slot `index` at `generation` in another table of a home that posts its
-    /// requests in a [`Requests`]: the readiness registrations of a driver (R429).
-    #[cfg(all(feature = "movable", linux_kernel))]
-    pub(crate) const fn new(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-
     /// The operation that `user_data` names, or `None` for the user data of a cancel result or of
     /// another completion of the driver.
     pub(crate) fn from_user_data(user_data: u64) -> Option<Self> {

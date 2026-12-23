@@ -23,7 +23,7 @@
 //! here when it returns.
 
 #[cfg(linux_kernel)]
-mod epoll;
+pub(super) mod epoll;
 #[cfg(target_vendor = "apple")]
 mod kqueue;
 #[cfg(linux_kernel)]
@@ -92,12 +92,12 @@ const RETRY_US_MAX: u64 = 10_000;
 /// The `poll` bits of the events that a selector reports (`include/uapi/asm-generic/poll.h` of
 /// Linux, and `sys/poll.h` of the macOS SDK, which has no `POLLRDHUP`). They are the event bits of
 /// epoll, and the kqueue selector reports its filters with them.
-const POLLIN: u32 = 0x1;
+pub(super) const POLLIN: u32 = 0x1;
 const POLLPRI: u32 = 0x2;
 const POLLOUT: u32 = 0x4;
-const POLLERR: u32 = 0x8;
-const POLLHUP: u32 = 0x10;
-const POLLRDHUP: u32 = 0x2000;
+pub(super) const POLLERR: u32 = 0x8;
+pub(super) const POLLHUP: u32 = 0x10;
+pub(super) const POLLRDHUP: u32 = 0x2000;
 
 /// The bit of a poll of the exit of the process whose ID is the descriptor of the entry, which is
 /// no `poll` bit of either system. The kqueue selector waits for the exit event of the process

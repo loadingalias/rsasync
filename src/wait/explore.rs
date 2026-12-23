@@ -149,20 +149,20 @@ fn data_that_races_a_take_and_a_failed_call_is_not_lost() {
     }
 
     model(|| {
-        let shared = Arc::new((super::Mark::new(true), AtomicBool::new(false)));
+        let shared = Arc::new((super::Mark::new(), AtomicBool::new(false)));
         let woken = std::sync::Arc::new(Woken(std::sync::atomic::AtomicUsize::new(0)));
         let waker = core::task::Waker::from(std::sync::Arc::clone(&woken));
         let publisher = {
             let shared = Arc::clone(&shared);
             loom::thread::spawn(move || {
                 shared.1.store(true, Ordering::Release);
-                shared.0.publish(false);
+                shared.0.publish(0, false);
             })
         };
         let cx = Context::from_waker(&waker);
         // The consumer takes the mark and calls until the call finds data or it waits registered.
         let received = loop {
-            if shared.0.poll_take(&cx).is_pending() {
+            if shared.0.poll_take(&cx, || false).is_pending() {
                 break false;
             }
             if shared.1.load(Ordering::Acquire) {
@@ -176,5 +176,28 @@ fn data_that_races_a_take_and_a_failed_call_is_not_lost() {
             received || wakes > 0,
             "the consumer waits with data, and no wake reached it"
         );
+    });
+}
+
+/// The named risk of a slot of the readiness queue (R432): a worker publishes an event of a closed
+/// stream while the slot goes to the next stream, and that stream takes the event for its own.
+#[test]
+fn a_publication_for_the_last_owner_of_a_mark_changes_nothing_for_the_next_owner() {
+    model(|| {
+        let mark = Arc::new(super::Mark::new());
+        let last = mark.generation();
+        let publisher = {
+            let mark = Arc::clone(&mark);
+            loom::thread::spawn(move || mark.publish(last, true))
+        };
+        mark.renew();
+        let (_, waker) = counter();
+        let cx = Context::from_waker(&waker);
+        assert!(
+            mark.poll_take(&cx, || false).is_ready(),
+            "the first attempt needs no event"
+        );
+        publisher.join().unwrap();
+        assert!(mark.poll_take(&cx, || false).is_pending());
     });
 }

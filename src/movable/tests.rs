@@ -35,7 +35,7 @@ use crate::driver::{Cache, Delivery, Length, OpenOptions, SyncMode, WriteMode};
 use crate::driver::{ChildOptions, End, Escalation, Regions, Signal, SignalChildError, Stale, Tree};
 use crate::runtime::{Runtime, WorkerId};
 use crate::sync::Arc;
-use crate::task::tests::{next_wake, wake_after};
+use crate::task::tests::{next_wake, wake_after, yield_once};
 use crate::task::{self, JoinHandle, Outcome};
 
 /// The prefix of the name of a pipe.
@@ -936,99 +936,111 @@ fn a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread(backend: 
     );
 }
 
-/// R429 on io_uring: a completion that finds the completion queue full ends the multishot poll of
-/// the readiness of a stream, with no cancel. The home arms the poll again, so the next receive of
-/// each stream still ends with its bytes. The one worker holds its thread while the peers write in
-/// rounds, so the polls post more completions than its queue of 32 entries holds.
-#[cfg(linux_kernel)]
-#[test]
-fn a_receive_ends_with_its_bytes_after_a_full_completion_queue_ended_its_readiness_poll() {
-    const STREAMS: usize = 8;
-    /// The writes to each stream while its home holds its thread. Each one posts a completion of
-    /// the poll of the stream, so 128 completions come in all.
-    const ROUNDS: usize = 16;
-    let driver = Config::new().backend(Backend::IoUring).operations(16).submissions(8);
-    let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
-    let handle = runtime.handle().unwrap();
-    let listener = net::TcpListener::bind(loopback()).unwrap();
-    let (counts, counted) = mpsc::channel::<(usize, usize)>();
-    let (waits, waiting) = mpsc::channel::<()>();
-    let mut peers = Vec::new();
-    for index in 0..STREAMS {
-        peers.push(connect(listener.local_addr().unwrap()));
-        let socket = OwnedFd::from(listener.accept().unwrap().0);
-        let (counts, waits) = (counts.clone(), waits.clone());
-        let task = handle.spawn_movable(async move {
-            let mut stream = TcpStream::adopt(socket).unwrap();
-            let mut first = Some(waits);
-            loop {
-                let mut receive = stream.recv(buffer(64)).unwrap();
-                // The first receive registers the readiness of the stream, and it waits.
-                if let Some(waits) = first.take() {
-                    assert!(poll_once(&mut receive).await.is_pending());
-                    waits.send(()).unwrap();
+/// A task runs 200 polls of 500 us in one turn of its worker, and it uses the driver in each poll. The
+/// other worker is parked, and it gets the bytes of another stream within 20 ms after they come. The
+/// first receive of that stream ran at the busy worker. On Linux, the event that started the busy
+/// task woke the one worker that read the readiness queue (R432).
+fn a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_worker(backend: Backend) {
+    /// The exchanges before the long turn. Both workers wait before each one, and its short polls
+    /// bring the mean time of a poll far below the limit of the wake rule. So the reader runs the
+    /// long turn, and no wake makes the other worker the next reader.
+    const SHORT: usize = 50;
+    let runtime = runtime(backend);
+    let (address, addressed) = mpsc::channel();
+    let (holding, held) = mpsc::channel();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let (mut listener, mut control) = accepted(address).await;
+            let (mut measured, _peer) = listener.accept().unwrap().await.unwrap().unwrap();
+            for _ in 0..SHORT {
+                for _ in 0..64 {
+                    yield_once().await;
                 }
-                let (received, _bytes) = receive.await.unwrap();
-                match received.unwrap() {
-                    0 => break,
-                    count => counts.send((index, count)).unwrap(),
-                }
+                let (received, _byte) = control.recv(buffer(1)).unwrap().await.unwrap();
+                assert_eq!(received.unwrap(), 1);
+                let (sent, _lease) = control.send(Lease::from(b"x".to_vec())).unwrap().await.unwrap();
+                assert_eq!(sent.unwrap(), 1);
             }
-        });
-        drop(task.unwrap());
+            let receiver = task::spawn_movable(async move {
+                let (received, _bytes) = measured.recv(buffer(64)).unwrap().await.unwrap();
+                (received.unwrap(), Instant::now())
+            });
+            for index in 0..200 {
+                // The receiver has its first poll before the second poll of this task.
+                yield_once().await;
+                if index == 1 {
+                    holding.send(()).unwrap();
+                }
+                let end = Instant::now() + Duration::from_micros(500);
+                while Instant::now() < end {
+                    core::hint::spin_loop();
+                }
+                task::with_driver((), |_driver, ()| ()).unwrap();
+            }
+            receiver.unwrap().join().await
+        })
+        .unwrap();
+    let address = addressed.recv().unwrap();
+    let (mut control, mut measured) = (connect(address), connect(address));
+    for _ in 0..SHORT {
+        thread::sleep(Duration::from_millis(1));
+        control.write_all(b"x").unwrap();
+        control.read_exact(&mut [0; 1]).unwrap();
     }
-    let write = |peers: &mut [net::TcpStream]| {
-        for peer in peers {
-            peer.write_all(b"x").unwrap();
-        }
+    held.recv().unwrap();
+    let sent = Instant::now();
+    measured.write_all(b"abc").unwrap();
+    let Outcome::Completed(Outcome::Completed((received, at))) = task.join_blocking() else {
+        panic!("a task did not complete");
     };
-    let mut received = [0; STREAMS];
-    // Waits until each stream received `total` bytes, at most 10 s for each receive.
-    let mut take = |total: usize| {
-        while received.iter().any(|&count| count < total) {
-            let Ok((index, count)) = counted.recv_timeout(Duration::from_secs(10)) else {
-                panic!("a stream waits with its bytes: {received:?} of {total} each");
-            };
-            received[index] += count;
-        }
-    };
-    for _ in 0..STREAMS {
-        waiting.recv().unwrap();
-    }
-    // A receive that ends after its first wait shows that the poll of its stream runs.
-    write(&mut peers);
-    take(1);
-    let (release, blocked) = mpsc::channel::<()>();
-    let (holds, holding) = mpsc::channel::<()>();
-    let holder = handle.spawn_movable(async move {
-        let local = task::spawn_local(async move {
-            holds.send(()).unwrap();
-            hold_home(&blocked);
-        });
-        drop(local.unwrap());
-    });
-    drop(holder.unwrap());
-    holding.recv().unwrap();
-    // The blocked worker runs the task work of the kernel, which posts a completion of each poll
-    // for each round.
-    for _ in 0..ROUNDS {
-        write(&mut peers);
-        thread::sleep(Duration::from_millis(5));
-    }
-    drop(release);
-    take(1 + ROUNDS);
-    write(&mut peers);
-    take(2 + ROUNDS);
+    assert_eq!(received, 3);
+    let waited = at - sent;
+    assert!(
+        waited < Duration::from_millis(20),
+        "on {backend:?}, the receive waited {waited:?} for the turn of a busy worker"
+    );
 }
 
-/// R429 on io_uring: the peer sends its last bytes and ends its write side while the one worker
-/// holds its thread, so one take of the readiness mark covers both events. The receive gives the
-/// bytes, and the next receive gives the end of the stream: a read gives the end after the data
-/// that waits, and no later event of the poll comes for it.
+/// A stream goes from one runtime to another one while its receive waits in the readiness queue of
+/// the first. The end of the first runtime ends that receive with `Ended`, and the next receive gets
+/// the bytes in the second runtime.
 #[cfg(linux_kernel)]
-#[test]
-fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them() {
-    let driver = Config::new().backend(Backend::IoUring);
+fn a_stream_goes_on_in_another_runtime_after_the_end_of_its_readiness_queue(backend: Backend) {
+    let (first, second) = (runtime(backend), runtime(backend));
+    let (address, addressed) = mpsc::channel();
+    let (streams, stream) = mpsc::channel();
+    let start = first.handle().unwrap().spawn_movable(async move {
+        let (_listener, mut stream) = accepted(address).await;
+        assert!(poll_once(&mut stream.recv(buffer(64)).unwrap()).await.is_pending());
+        streams.send(stream).unwrap();
+    });
+    let mut client = client(&addressed);
+    let mut stream = stream.recv().unwrap();
+    assert_matches!(start.unwrap().join_blocking(), Outcome::Completed(()));
+    let (waits, waiting) = mpsc::channel();
+    let task = second.handle().unwrap().spawn_movable(async move {
+        let mut receive = stream.recv(buffer(64)).unwrap();
+        assert!(poll_once(&mut receive).await.is_pending());
+        waits.send(()).unwrap();
+        let ended = receive.await.is_err();
+        waits.send(()).unwrap();
+        let (received, _bytes) = stream.recv(buffer(64)).unwrap().await.unwrap();
+        (ended, received.unwrap())
+    });
+    waiting.recv().unwrap();
+    drop(first.shutdown());
+    waiting.recv().unwrap();
+    client.write_all(b"abc").unwrap();
+    assert_matches!(task.unwrap().join_blocking(), Outcome::Completed((true, 3)));
+}
+
+/// The peer sends its last bytes and ends its write side while the one worker holds its thread. The
+/// receive gives the bytes, and the next receive gives the end of the stream. On Linux, one
+/// readiness event covers both, and no later event comes for the end.
+fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them(backend: Backend) {
+    let driver = Config::new().backend(backend);
     let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
     let listener = net::TcpListener::bind(loopback()).unwrap();
     let mut peer = connect(listener.local_addr().unwrap());
@@ -1054,8 +1066,6 @@ fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them() {
     holding.recv().unwrap();
     peer.write_all(b"last").unwrap();
     peer.shutdown(net::Shutdown::Write).unwrap();
-    // The blocked worker runs the task work of the kernel, which posts the events of the poll.
-    thread::sleep(Duration::from_millis(50));
     drop(release);
     let Ok((last, end)) = result.recv_timeout(Duration::from_secs(10)) else {
         panic!("a receive waits with the end of its stream");
@@ -1064,16 +1074,14 @@ fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them() {
     assert_eq!(end, 0);
 }
 
-/// R429 on io_uring: a stream whose reads have a readiness registration, and no other operation,
-/// closes while the budget of the runtime is held, because its close needs no memory. The peer
-/// then reads the end of the stream.
+/// A stream in the readiness queue, with no operation, closes while the budget of the runtime is
+/// held, because its close needs no memory. The peer then reads the end of the stream.
 #[cfg(linux_kernel)]
-#[test]
-fn an_idle_stream_with_a_readiness_registration_closes_with_the_budget_held() {
+fn an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held(backend: Backend) {
     let budget = crate::capacity::Budget::new(core::num::NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
     let runtime = Runtime::builder()
         .movable_workers(1)
-        .driver(Config::new().backend(Backend::IoUring))
+        .driver(Config::new().backend(backend))
         .budget(budget.clone())
         .build()
         .unwrap();
@@ -1087,7 +1095,7 @@ fn an_idle_stream_with_a_readiness_registration_closes_with_the_budget_held() {
         .unwrap()
         .spawn_movable(async move {
             let mut stream = TcpStream::adopt(socket).unwrap();
-            // The first receive registers the readiness of the reads, and its drop leaves nothing.
+            // The first receive adds the stream to the queue, and its drop leaves nothing.
             let mut receive = stream.recv(buffer(8)).unwrap();
             assert!(poll_once(&mut receive).await.is_pending());
             drop(receive);
@@ -1108,12 +1116,11 @@ fn an_idle_stream_with_a_readiness_registration_closes_with_the_budget_held() {
     assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
 }
 
-/// R429 on io_uring: with room for one readiness registration at its home, a second stream
-/// receives through an operation, and each stream gets its bytes.
+/// The readiness queue has room for one stream. A second stream receives through an operation, and
+/// each stream gets its bytes.
 #[cfg(linux_kernel)]
-#[test]
-fn a_stream_with_no_room_for_a_registration_receives_through_an_operation() {
-    let driver = Config::new().backend(Backend::IoUring).resources(1);
+fn a_stream_with_no_room_in_the_readiness_queue_receives_through_an_operation(backend: Backend) {
+    let driver = Config::new().backend(backend).resources(1);
     let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
     let listener = net::TcpListener::bind(loopback()).unwrap();
     let mut peers = [(); 2].map(|()| connect(listener.local_addr().unwrap()));
@@ -2462,10 +2469,12 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
 
 /// Each case runs on each backend of a movable worker: `io_uring::<case>` and `epoll::<case>` on
 /// Linux, `kqueue::<case>` on macOS, and `iocp::<case>` and `io_ring::<case>` on Windows. The cases
-/// after `unix:` run on Linux and macOS only, and the cases after `alone:` on macOS and Windows
-/// only, where a preallocation runs alone on its file.
+/// after `unix:` run on Linux and macOS only, the cases after `alone:` on macOS and Windows only,
+/// where a preallocation runs alone on its file, and the cases after `linux:` on Linux only, where
+/// the movable workers share a readiness queue.
 macro_rules! backends {
-    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)? $(; alone: $($alone:ident),* $(,)?)?) => {
+    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)?
+        $(; alone: $($alone:ident),* $(,)? ; linux: $($linux:ident),* $(,)?)?) => {
         #[cfg(linux_kernel)]
         mod io_uring {
             $(
@@ -2480,6 +2489,12 @@ macro_rules! backends {
                     super::$unix(super::Backend::IoUring);
                 }
             )*
+            $($(
+                #[test]
+                fn $linux() {
+                    super::$linux(super::Backend::IoUring);
+                }
+            )*)?
         }
         #[cfg(linux_kernel)]
         mod epoll {
@@ -2495,6 +2510,12 @@ macro_rules! backends {
                     super::$unix(super::Backend::Epoll);
                 }
             )*
+            $($(
+                #[test]
+                fn $linux() {
+                    super::$linux(super::Backend::Epoll);
+                }
+            )*)?
         }
         #[cfg(target_os = "macos")]
         mod kqueue {
@@ -2567,6 +2588,8 @@ backends! {
     the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_order,
     a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction,
     a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread,
+    a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_worker,
+    the_receive_after_the_last_bytes_gives_the_end_that_came_with_them,
     a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_one,
     a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers,
     a_close_on_another_worker_counts_both_dropped_sends_after_both_ran,
@@ -2593,6 +2616,11 @@ backends! {
     ;
     alone:
     a_preallocation_waits_for_a_write_of_another_home_and_holds_back_the_next_write,
+    ;
+    linux:
+    an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held,
+    a_stream_with_no_room_in_the_readiness_queue_receives_through_an_operation,
+    a_stream_goes_on_in_another_runtime_after_the_end_of_its_readiness_queue,
 }
 
 mod surfaces;
