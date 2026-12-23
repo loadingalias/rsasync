@@ -104,14 +104,18 @@ Each cell gives the movable echo, then Tokio, as the median of 12 windows of 4 s
 | c8i.4xlarge (x64), second | 10,000 | 450,000 | 11.08, 11.96 | 302, 426 | 2,548, 5,915 |
 
 Each server had 16 workers, one for each CPU of its host, and one task for each connection.
-A client on another host sent requests of 64 bytes at a fixed rate and got each reply.
+A client on another host sent requests of 1,024 bytes at a fixed rate and got each reply.
 The CPU time is that of the whole host with its interrupts. Each host ran io_uring on Linux 7.0.0-1021-aws.
 The two x64 hosts are of one type and ran the same code. They differ by up to 11%, so measure on more than one host.
 
 The gain comes from fewer wakes, so a longer handler makes it smaller. With a handler of 50 µs, the pool used 2% to 3% less
 CPU than Tokio, and with one of 200 µs, 2% to 3% more.
 
-The local echo with eight workers used 0.98 and 0.99 times the CPU of eight single-threaded Tokio runtimes on these hosts.
+The local echo has no such lead over single-threaded Tokio runtimes, one for each CPU. With eight workers at
+450,000 requests/s of 1,024 bytes, it used 0.98 times their CPU on ARM64 and 0.99 times on x64. With two workers at
+250,000 requests/s of 64 bytes, it used 1.02 to 1.12 times. At saturation, the two workers served 1.00 to 1.04 times
+as many requests for each CPU second. These servers received with `recv`. With `recv_selected`, a request
+[used 6.6% less CPU](driver-only.md#one-multishot-receive-for-each-stream) than with one submission for each receive.
 
 ## Where a spawned task starts
 

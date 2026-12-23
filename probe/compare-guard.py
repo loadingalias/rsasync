@@ -26,7 +26,8 @@ with no verdict.
 Usage: python3 -I probe/compare-guard.py <evidence directory>...
 
 For R428 run python3 -I probe/compare-guard.py --r428 <one host directory>.
-Use the trees movable and tokio. Compare task time and p99 independently on each host.
+Use the trees movable and tokio. The task time of each host has a limit. The p99 of the movable echo has none
+here, because `probe/run-pair.sh` judges it over a network (R432).
 For R429 use --r429 and the order local movable tokio tokio movable local twice.
 Each comparison then has eight windows in the same order and shares the four Tokio windows.
 """
@@ -131,10 +132,10 @@ for cell, windows in cells.items():
                 ours, rival = (statistics.fmean(p['total'] for p in trees[tree][0]) for tree in (mode, 'tokio'))
                 print(f'{mode} / Tokio instructions total {ours:.1f} / {rival:.1f}, {"pass" if ours <= rival else "loss"}')
                 verdict &= ours <= rival
-            for metric, floor in (('task-clock', 0.97), ('p99', 0.95)):
+            for metric, floor in (('task-clock', 0.97), ('p99', 0.95 if mode == 'local' else 0)):
                 pairs = [tuple([p[metric] for p in trees[tree][0]] for tree in (mode, 'tokio'))]
                 low, high = interval(pairs)
-                result = 'pass' if low >= floor else 'loss' if high < floor else 'inconclusive'
+                result = 'no limit' if not floor else 'pass' if low >= floor else 'loss' if high < floor else 'inconclusive'
                 print(f'Tokio / {mode} {metric} {ratio(pairs):.4f}, 95% interval {low:.4f} to {high:.4f}, {result}')
                 verdict &= low >= floor
         continue
