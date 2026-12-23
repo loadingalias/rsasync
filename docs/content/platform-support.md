@@ -29,17 +29,20 @@ Each result applies to the listed revision and target. The counts exclude [tests
 
 | Host | Revision and run | Passed |
 | --- | --- | --- |
-| Linux x86_64, `7.0.0-1021-aws` | `a201d13`, `20261223T024622Z-10154` | 1,121 tests and 67 doctests on glibc |
-| Linux x86_64 | [`a5e4f4a`, CI](https://github.com/loadingalias/rsasync/actions/runs/51155025889/job/157985217853) | 1,118 tests on musl |
-| Linux ARM64, `7.0.0-1021-aws` | `a201d13`, `20261223T025454Z-23497` | 1,121 tests and 67 doctests on glibc |
-| macOS ARM64 | `a201d13`, local run | 586 tests and 67 doctests |
-| Windows 11 ARM64 | [`a5e4f4a`, CI](https://github.com/loadingalias/rsasync/actions/runs/51155025889/job/157985218408) | 580 tests and 67 doctests |
-| Windows Server 2025 x86_64 | `a201d13`, `20261222T230307Z-81919` | 580 tests and 67 doctests |
+| Linux x86_64, `7.0.0-1021-aws` | `eec32bd`, `20261223T095241Z-1507` | 1,128 tests and 67 doctests on glibc |
+| Linux x86_64, `6.1.0-59` (Debian 12) | `eec32bd`, `20261223T094435Z-78481` | 1,128 tests on glibc |
+| Linux x86_64 | [`0ef4032`, CI](https://github.com/loadingalias/rsasync/actions/runs/51257428505/job/158331139665) | 1,121 tests on musl |
+| Linux ARM64, `7.0.0-1021-aws` | `eec32bd`, `20261223T095241Z-1513` | 1,128 tests and 67 doctests on glibc |
+| Linux ARM64, `6.1.0-59` (Debian 12) | `eec32bd`, `20261223T094435Z-78501` | 1,128 tests on glibc |
+| macOS ARM64 | `eec32bd`, local run | 588 tests and 67 doctests |
+| Windows 11 ARM64 | [`0ef4032`, CI](https://github.com/loadingalias/rsasync/actions/runs/51257428505/job/158331139115) | 580 tests and 67 doctests |
+| Windows Server 2025 x86_64 | `eec32bd`, `20261223T095239Z-1520` | 584 tests and 67 doctests |
 
-The runs of `a201d13` tested its code before the commit. After the Windows run, no Windows code changed.
+The Linux x86_64, Linux ARM64 and Windows Server runs of `eec32bd` tested its code before the commit.
 
 On Linux ARM64, the [driver example](driver-only.md#run-the-example) matched the documented output with and without zero-copy support.
 An earlier ARM64 run (`0e7979b`, `20261221T031637Z-95966`) passed 88 [Loom tests](concurrency-exploration.md).
+The 77 Loom tests of `rsasync` passed again at `eec32bd` on macOS ARM64.
 
 The [TCP close tests](tcp.md#close) at `0e7979b` checked the count against the bytes that the peer read.
 They covered both completion orders on io_uring, epoll, kqueue, IOCP and the Windows IoRing backend.
