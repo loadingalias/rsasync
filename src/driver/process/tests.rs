@@ -550,7 +550,9 @@ pub(in crate::driver) fn a_tree_kill_ends_a_grandchild_and_a_tree_signal_after_t
 pub(in crate::driver) fn the_caller_writes_the_input_while_both_outputs_drain(backend: Backend) {
     let (driver, _service) = with_service(Config::new(), 4, backend);
     let driver = RefCell::new(driver);
-    let mut command = sh("tee /dev/stderr");
+    // Not `tee /dev/stderr`: the `tee` of uutils 0.10.0 aborts when its user holds so many pipes that
+    // Linux makes the next ones smaller than 64 KiB.
+    let mut command = sh("head -c 1048576 /dev/zero >&2 & cat; wait");
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -598,7 +600,8 @@ pub(in crate::driver) fn the_caller_writes_the_input_while_both_outputs_drain(ba
         }
     }
     assert!(output.as_ref() == Some(&input), "the output is the input");
-    assert!(error.as_ref() == Some(&input), "the error stream is the input");
+    let whole = error.is_some_and(|error| error.len() == 1 << 20 && error.iter().all(|byte| *byte == 0));
+    assert!(whole, "the error stream has each zero of the child");
     let status = drive(&mut driver.borrow_mut(), child.wait()).expect("the driver runs");
     assert!(status.expect("the wait works").success());
 }
