@@ -12,9 +12,15 @@ mod tests;
 
 use core::hint;
 use core::time::Duration;
-use std::io;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::os::unix::ffi::OsStrExt as _;
+use std::sync::OnceLock;
 use std::time::Instant;
 
+use super::queue::Queue;
+use super::{FILE_WAIT, FileWait};
 use crate::clock::{ThreadClock, Until};
 use crate::uring::Ring;
 
@@ -231,4 +237,71 @@ fn look(ring: &mut Ring, time: Duration) -> io::Result<bool> {
         }
         hint::spin_loop();
     }
+}
+
+/// A wait of at most this time did not sleep.
+const SLEEP_MIN: Duration = Duration::from_micros(5);
+/// Sleeps of at most this time have a standard deviation of at most 20 µs.
+const SLEEP_EVEN: Duration = Duration::from_micros(40);
+
+/// Whether a wait for a file operation needs [`FILE_WAIT`]. The timer of that limit costs CPU time, so
+/// it runs only where the next sleep can reach a deep idle state.
+///
+/// The `menu` governor of Linux predicts a sleep from the 8 sleeps before it. It takes their mean if
+/// their standard deviation, without outliers, is at most 20 µs. Otherwise, it takes the time to
+/// the next timer.
+#[derive(Debug)]
+pub(super) struct FileLimit {
+    /// The host has such a state, and the caller did not select [`FileWait::Host`].
+    possible: bool,
+    /// The last 8 sleeps, one bit for each: 1 for a sleep above [`SLEEP_EVEN`].
+    long: u8,
+}
+
+impl FileLimit {
+    pub(super) fn new(queue: &Queue, wait: FileWait) -> Self {
+        Self {
+            possible: matches!(queue, Queue::Ring(_)) && wait == FileWait::Bounded && sleeps_deep(),
+            long: u8::MAX,
+        }
+    }
+
+    /// Whether the driver measures a wait while `operations` file operations run.
+    pub(super) fn watches(&self, operations: u32) -> bool {
+        self.possible && operations > 0
+    }
+
+    pub(super) fn applies(&self) -> bool {
+        self.long.count_ones() > 1
+    }
+
+    /// Records a wait of `time`.
+    pub(super) fn record(&mut self, time: Duration) {
+        if time > SLEEP_MIN {
+            self.long = self.long << 1 | u8::from(time > SLEEP_EVEN);
+        }
+    }
+}
+
+/// Whether the first CPU has an idle state with a target residency above [`FILE_WAIT`]: the kernel
+/// enters no such state while the timer of the limit runs.
+fn sleeps_deep() -> bool {
+    static DEEP: OnceLock<bool> = OnceLock::new();
+    *DEEP.get_or_init(|| {
+        let mut path = *b"/sys/devices/system/cpu/cpu0/cpuidle/state0/residency";
+        // The kernel has at most 10 states (`CPUIDLE_STATE_MAX`).
+        (b'0'..=b'9').any(|state| {
+            path[path.len() - 11] = state;
+            let mut text = [0; 20];
+            match File::open(OsStr::from_bytes(&path)).and_then(|mut file| file.read(&mut text)) {
+                Ok(len) => str::from_utf8(&text[..len]).is_ok_and(|text| {
+                    text.trim_ascii()
+                        .parse()
+                        .is_ok_and(|us| Duration::from_micros(us) > FILE_WAIT)
+                }),
+                // The process cannot read a state that the host has, so it can be a deep one.
+                Err(error) => error.kind() != io::ErrorKind::NotFound,
+            }
+        })
+    })
 }

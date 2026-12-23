@@ -2,7 +2,9 @@
 //! look, and the gather, and the completions that a gather takes. The measurements of R334 on two
 //! hosts gave the first six of them.
 
-use super::{Choice, EPOCH, PAUSE_MAX, Wait};
+use core::time::Duration;
+
+use super::{Choice, EPOCH, FileLimit, PAUSE_MAX, Wait};
 
 type Load = ([(u64, u64); 3], u64);
 
@@ -64,4 +66,24 @@ fn the_owner_uses_the_wait_whose_work_costs_the_least() {
             );
         }
     }
+}
+
+/// The limit of a file wait follows the prediction of the `menu` governor of Linux. The sleeps are the
+/// means of R804 on an i7ie.2xlarge. At a depth of 32, each timer only costs CPU time. At a depth of
+/// 1, a wait with no timer reached C6 and gave a p99 of 340 µs, not 95 µs.
+#[test]
+fn the_file_limit_applies_only_while_the_sleeps_are_long() {
+    let mut limit = FileLimit {
+        possible: true,
+        long: u8::MAX,
+    };
+    let mut after = |sleeps: usize, micros: u64| {
+        (0..sleeps).for_each(|_| limit.record(Duration::from_micros(micros)));
+        limit.applies()
+    };
+    assert!(after(0, 0), "the first waits have no history");
+    assert!(!after(8, 11), "the reads of a depth of 32");
+    assert!(!after(1, 90), "one long sleep is an outlier");
+    assert!(after(1, 90), "the reads of a depth of 1");
+    assert!(after(100, 2), "a wait that did not sleep changes nothing");
 }

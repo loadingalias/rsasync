@@ -265,10 +265,12 @@ pub struct Config {
 #[cfg(linux_kernel)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileWait {
-    /// Limit each kernel wait to 250 µs. A longer operation enters the kernel again.
+    /// Limit each kernel wait to 250 µs while the CPU can enter an idle state that delays the
+    /// completion. A longer operation enters the kernel again. The driver sets no timer while its
+    /// sleeps are short, or when the host reports no such state.
     Bounded,
     /// Let the host control wake latency. The driver sets no timer for a file operation.
-    /// Use this on CPUs with a host latency limit or no deep idle states.
+    /// Use this on CPUs with a host latency limit.
     Host,
 }
 
@@ -1501,8 +1503,8 @@ struct Resources {
     first_free: u32,
     /// The number of free slots.
     free: u32,
-    /// The operations of files that run, the sum of `Owned::running`. A wait of the ring bounds
-    /// each entry of the kernel while one runs (`FILE_WAIT`).
+    /// The file operations that run, also those of a path or a movable file. A wait of the ring can
+    /// bound each entry of the kernel while one runs (`FILE_WAIT`).
     file_operations: u32,
     /// The descriptor of the ring whose file table has a place for each slot ([`Files::Registered`]).
     #[cfg(linux_kernel)]
@@ -1960,7 +1962,7 @@ enum Half {
     Write,
 }
 
-/// The longest entry of the kernel in a wait while a file operation runs on the ring. The kernel
+/// The longest entry of the kernel in a wait that [`idle::FileLimit`] limits. The kernel
 /// selects the idle state of the CPU from the time to its next timer, so the CPU then enters no
 /// state whose target residency is longer, such as C6 of an Intel Xeon server: a residency of
 /// 600 µs and an exit of 190 µs. The device wakes the CPU at once when the operation ends, and
@@ -2276,7 +2278,7 @@ pub struct Driver {
     #[cfg(linux_kernel)]
     waking: bool,
     #[cfg(linux_kernel)]
-    file_wait: FileWait,
+    file_limit: idle::FileLimit,
     /// The wait of a ring that only its owner enters. The owner of another ring always sleeps: the
     /// kernel interrupts its look, and each completion ends its gather.
     #[cfg(linux_kernel)]
@@ -2681,6 +2683,7 @@ impl Driver {
             }
             _ => None,
         };
+        let file_limit = idle::FileLimit::new(&queue, config.file_wait);
         Ok(Self {
             queue,
             table,
@@ -2697,7 +2700,7 @@ impl Driver {
                 .with_sockets(receives, datagram_receives, accepts),
             completions_per_turn: config.completions_per_turn,
             waking: false,
-            file_wait: config.file_wait,
+            file_limit,
             idle,
             detached: zero_copy::Detached::new(config.drain),
             zero_copy_bytes_min: config
@@ -3133,7 +3136,7 @@ impl Driver {
             return Ok(());
         }
         #[cfg(linux_kernel)]
-        let entered = if self.resources.file_operations > 0 && self.file_wait == FileWait::Bounded {
+        let entered = if self.file_limit.watches(self.resources.file_operations) {
             self.wait_for_files(until)
         } else {
             self.enter_wait(until)
@@ -3197,22 +3200,25 @@ impl Driver {
         }
     }
 
-    /// [`enter_wait`](Self::enter_wait) while a file operation runs on a bounded ring: it enters
-    /// again after each `FILE_WAIT`.
+    /// [`enter_wait`](Self::enter_wait) while a file operation runs on a ring. With the limit of
+    /// [`idle::FileLimit`], it enters again after each `FILE_WAIT`.
     #[cfg(linux_kernel)]
     #[inline(never)]
     fn wait_for_files(&mut self, until: Option<crate::clock::Until>) -> io::Result<u32> {
-        let Some(ring) = self.queue.ring() else {
-            return self.enter_wait(until);
+        let start = std::time::Instant::now();
+        let entered = match self.queue.ring() {
+            Some(ring) if self.file_limit.applies() => loop {
+                let left = until.map_or(FILE_WAIT, |until| until.remaining().min(FILE_WAIT));
+                let taken = ring.submit_timeout(1, left);
+                // A shorter entry ended at the deadline.
+                if taken.is_err() || ring.ready_len() > 0 || ring.needs_enter() || left < FILE_WAIT {
+                    break taken;
+                }
+            },
+            _ => self.enter_wait(until),
         };
-        loop {
-            let left = until.map_or(FILE_WAIT, |until| until.remaining().min(FILE_WAIT));
-            let taken = ring.submit_timeout(1, left)?;
-            // A shorter entry ended at the deadline.
-            if ring.ready_len() > 0 || ring.needs_enter() || left < FILE_WAIT {
-                return Ok(taken);
-            }
-        }
+        self.file_limit.record(start.elapsed());
+        entered
     }
 
     /// Cancels each running operation, drives until each terminal event, and closes each

@@ -46,8 +46,8 @@ wait that costs the least. There is no setting:
 - A gather delays a completion or a wake by at most 5 µs. The owner gathers only when this saves at
   least a ninth of its CPU time for a gather of three or more completions, and else a quarter.
 - An idle owner uses no CPU time. A timer that is due in 5 µs or less gives a plain sleep.
-- A movable worker, an owner on another backend, and, by default, an owner with a pending file
-  operation (see [Wake latency of a wait](driver-only.md#wake-latency-of-a-wait)) always sleep.
+- A movable worker and an owner on another backend always sleep. An owner also sleeps while
+  [the limit of a file wait](driver-only.md#wake-latency-of-a-wait) applies.
 
 The best wait depends on the load and on the host. The table compares the same code with only the
 sleep (first) and with this rule (second), for one owner on two EC2 hosts with Linux 7.0 and the

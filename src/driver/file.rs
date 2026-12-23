@@ -949,18 +949,18 @@ pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, reso
     }
 }
 
-/// An operation of `tag` reached its terminal event: a file counts one running operation less,
-/// and its close goes on when no other runs.
+/// An operation of `tag` reached its terminal event: the driver and a file of the driver count one
+/// running operation less, and the close of the file goes on when no other runs.
 pub(super) fn ended(resources: &mut Resources, pending: &mut Vec<Resource>, tag: Tag) {
     if !matches!(tag.kind, Kind::File(_)) {
         return;
     }
+    // Each start of an operation counted it, and this is its one terminal event.
+    resources.file_operations -= 1;
     let Some(owned) = tag.resource.and_then(|resource| resources.get(resource)) else {
         return;
     };
-    // Each start of an operation of the file counted it, and this is its one terminal event.
     owned.running -= 1;
-    resources.file_operations -= 1;
     super::tcp::after(resources, pending, tag);
 }
 
@@ -2093,6 +2093,7 @@ impl Driver {
         let id = self
             .open(tag, 0, (), |(), _| ())
             .map_err(|(reason, value)| Refused { reason, value })?;
+        self.count_start(&Target::Path);
         self.complete_now(id, -errno);
         Ok(self.completion(id, false))
     }
@@ -2538,12 +2539,12 @@ impl Driver {
 
     /// Counts a started operation of `file`, which its terminal event uncounts.
     fn count_start(&mut self, file: &Target) {
+        self.resources.file_operations += 1;
         match file {
             Target::Path => {}
             Target::Resource(resource, _) => {
                 if let Some(owned) = self.resources.get(*resource) {
                     owned.running += 1;
-                    self.resources.file_operations += 1;
                 }
             }
             #[cfg(movable_io)]

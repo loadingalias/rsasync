@@ -1246,11 +1246,20 @@ fn an_nvme_report_that_the_allocator_refuses_keeps_no_memory() {
     );
 }
 
+/// The default limits each sleep of a wait while a file operation runs, on a host with an idle state
+/// whose target residency is above that limit. An open counts too: as an operation of a movable
+/// file, it runs on no file of the driver.
 #[cfg(linux_kernel)]
 #[test]
 fn only_the_default_file_wait_wakes_periodically_during_a_read() {
     use crate::driver::FileWait;
 
+    let deep = (0..10).any(|state| {
+        fs::read_to_string(alloc::format!(
+            "/sys/devices/system/cpu/cpu0/cpuidle/state{state}/residency"
+        ))
+        .is_ok_and(|residency| residency.trim().parse::<u64>().unwrap() > 250)
+    });
     for mode in [FileWait::Bounded, FileWait::Host] {
         let scratch = Scratch::new("bounded-wait");
         let path = scratch.join("data");
@@ -1260,7 +1269,29 @@ fn only_the_default_file_wait_wakes_periodically_during_a_read() {
             FileWait::Bounded => config,
             FileWait::Host => config.file_wait(mode),
         });
-        let file = open(&mut driver, &path, OpenOptions::new());
+        let wait_during = |driver: &mut Driver, operation: &str| {
+            if deep && mode == FileWait::Bounded {
+                let slept = sleeps_of_a_wait(driver, 4, Duration::from_secs(5));
+                assert!(slept >= 4, "the wait slept {slept} times while {operation} ran");
+            } else {
+                // 50 ms is 200 entries of 250 µs.
+                let slept = sleeps_of_a_wait(driver, u64::MAX, Duration::from_millis(50));
+                assert!(
+                    slept <= 3,
+                    "{mode:?}: the wait slept {slept} times while {operation} ran"
+                );
+            }
+        };
+        let opening = driver
+            .open_file(&path, OpenOptions::new())
+            .expect("the test driver has room");
+        let id = hold(&mut driver, &opening);
+        held(&mut driver, id).expect("the open works");
+        wait_during(&mut driver, "an open");
+        posted(&mut driver, id).expect("the open works");
+        let file = drive(&mut driver, opening)
+            .expect("the driver runs")
+            .expect("the test file opens");
         let read = driver
             .read_at(&file, Backing::from(Vec::with_capacity(4)), 0)
             .expect("the test driver has room");
@@ -1271,21 +1302,10 @@ fn only_the_default_file_wait_wakes_periodically_during_a_read() {
         let end = clock.now().checked_add(Duration::from_millis(2)).unwrap();
         driver.wait_until(crate::time::Deadline::at(end), clock).unwrap();
         assert!(clock.now().as_nanos() >= end.as_nanos());
-        match mode {
-            FileWait::Bounded => {
-                let slept = sleeps_of_a_wait(&mut driver, 4, Duration::from_secs(5));
-                assert!(slept >= 4, "the wait slept {slept} times while a read ran");
-            }
-            FileWait::Host => {
-                let slept = sleeps_of_a_wait(&mut driver, u64::MAX, Duration::from_millis(50));
-                assert!(slept <= 3, "the host wait slept {slept} times while a read ran");
-            }
-        }
-
+        wait_during(&mut driver, "a read");
         assert_eq!(posted(&mut driver, id).expect("the read works"), 4);
         let (read, _) = drive(&mut driver, read).expect("the driver runs");
         assert_eq!(read.expect("the read works"), 4);
-        // 50 ms is 200 entries of 250 µs.
         let slept = sleeps_of_a_wait(&mut driver, u64::MAX, Duration::from_millis(50));
         assert!(slept <= 3, "the wait slept {slept} times with no file operation");
     }

@@ -33,12 +33,13 @@ use core::task::{Context, Poll, ready};
 use core::time::Duration;
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
+use std::time::Instant;
 
 use super::poller::epoll::{self, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET, EPOLLONESHOT, Event};
 use super::poller::{POLLERR, POLLHUP, POLLIN, POLLRDHUP};
 use super::queue::Queue;
 use super::sys::syscall;
-use super::{Config, Driver, FILE_WAIT, FileWait, out_of_memory, retryable};
+use super::{Config, Driver, FILE_WAIT, out_of_memory, retryable};
 use crate::capacity::Permit;
 use crate::clock::Until;
 use crate::completion::Gone;
@@ -376,7 +377,8 @@ impl Driver {
                 Err(error) => return Err(error),
             };
         }
-        let bounded = ring && self.resources.file_operations > 0 && self.file_wait == FileWait::Bounded;
+        let files = waits && self.file_limit.watches(self.resources.file_operations);
+        let bounded = files && self.file_limit.applies();
         let Some((queue, lane)) = &self.ready else {
             return Ok(());
         };
@@ -395,7 +397,12 @@ impl Driver {
                 queue.set_ring(self.queue.number(), *lane, ARMED)?;
                 armed.store(true, Ordering::Relaxed);
             }
-            match queue.take(*lane, timeout, events, limit) {
+            let start = files.then(Instant::now);
+            let taken = queue.take(*lane, timeout, events, limit);
+            if let Some(start) = start {
+                self.file_limit.record(start.elapsed());
+            }
+            match taken {
                 // The events of a poller are in the poller.
                 Ok(true) if !ring => return self.queue.submit(0).map(drop),
                 Ok(_) => {}

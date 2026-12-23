@@ -83,7 +83,7 @@ Another driver checks ownership first and leaves the resource unchanged.
 | `Driver::turn_before_wait()` | Takes ready completions and leaves submissions for the next wait. If work remains, call `turn()` to submit before you run it |
 | `Turn::more()` | Work remains. Turn again before you wait |
 | `Turn::deadline()` | On Linux, the earliest drain limit for [TCP](tcp.md#close-with-a-pending-release) or [UDP](udp.md#close), or `None`. Wait at most until that instant, then turn again |
-| `Driver::wait()` | Blocks in the kernel until a completion is ready, or a request or a wake from another thread comes. A handled signal also ends the wait, with no completion. The kernel runs its deferred work during the wait. On io_uring, the driver uses [the wait that costs the least CPU time](scheduling.md#the-wait-of-a-local-owner-on-io_uring), which can give a completion or a wake at most 5 µs later. By default, a pending file operation on io_uring limits each kernel entry to 250 µs. See [Wake latency of a wait](#wake-latency-of-a-wait) |
+| `Driver::wait()` | Blocks in the kernel until a completion is ready, or a request or a wake from another thread comes. A handled signal also ends the wait, with no completion. The kernel runs its deferred work during the wait. On io_uring, the driver uses [the wait that costs the least CPU time](scheduling.md#the-wait-of-a-local-owner-on-io_uring), which can give a completion or a wake at most 5 µs later. By default, a pending file operation on io_uring can limit each kernel entry to 250 µs. See [Wake latency of a wait](#wake-latency-of-a-wait) |
 | `Driver::wait_until(deadline, clock)` | Blocks as `wait()` does, but at most until `deadline`, an instant of the `NativeClock` `clock`. See [Wait until a deadline](#wait-until-a-deadline) |
 | The wake descriptor (`AsFd` of the driver) | Becomes readable when work comes: a completion, deferred work of the kernel, or a request or a wake from another thread. On io_uring, the first `as_fd()` registers it. Some kernels signal deferred work only one time; see [Drive it from another reactor](#drive-it-from-another-reactor) |
 | `Driver::wake_handle()` | A `WakeHandle` that any thread can use to make the wake descriptor readable and to end a wait. A turn takes a wake that came before it |
@@ -183,15 +183,20 @@ to wake: C6 of an Intel Xeon server takes 190 µs. The kernel selects the state 
 of the sleep, and the next timer of the CPU limits that estimate. So a wait that ends at a device
 completion can end later than the device.
 
-On io_uring, `FileWait::Bounded` is the default. While a file operation runs, the driver sets a
+On io_uring, `FileWait::Bounded` is the default. While a file operation runs, the driver can set a
 250 µs limit on each kernel wait. The timer limits the idle states that the kernel selects.
 If the timer expires first, the driver waits again. It keeps the original deadline.
-An idle driver or a driver with only socket operations sets no file timer.
+
+The timer costs CPU time, so the driver sets it only while two of its last eight sleeps took more
+than 40 µs. The kernel predicts shorter sleeps correctly. The driver sets no file timer when it is
+idle, when it has only socket operations, or when the host reports no idle state with a target
+residency above 250 µs.
 
 On Linux, use `Config::new().file_wait(FileWait::Host)` if the host limits wake latency on every
-CPU that runs the driver. This also works on CPUs without deep idle states.
-The driver omits the file timer and keeps the caller's deadline.
+CPU that runs the driver. The driver omits the file timer and keeps the caller's deadline.
 It never changes the power settings. Without a host limit, a deep idle state can delay a completion.
+On an i7ie.2xlarge VM with no host limit, random 4 KiB direct reads at a depth of 2 had a p99 of
+97 µs with the default and 416 µs with `FileWait::Host`. The default did 1.8 times the reads.
 
 A host administrator can limit wake latency for both file and network operations.
 Record the current limit before you change it. These commands exclude idle states with a wake latency above 1 µs on CPU 1.
