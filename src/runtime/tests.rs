@@ -1441,7 +1441,7 @@ async fn stream_with_a_pending_release() -> (crate::local::TcpStream, crate::loc
     use crate::buffer::Lease;
     use crate::local::{TcpListener, TcpStream};
 
-    const FILL: usize = 128 << 10;
+    const FILL: usize = 64 << 10;
     let small = driver::TcpOptions {
         receive_buffer: Some(1),
         ..driver::TcpOptions::default()

@@ -3180,7 +3180,8 @@ fn a_reset_keeps_each_registered_slot_until_its_own_late_notice() {
 
 /// A stream to `address` of this host and its peer on one driver. The stream asks for a send
 /// buffer of 256 KiB. With `receive_buffer`, the peer has that receive buffer: the smallest one
-/// takes few bytes while the peer reads none, and the kernel then moves its bytes slowly.
+/// takes few bytes while the peer reads none, and the kernel then moves its bytes slowly. With the
+/// default limits of Debian 12, the send buffer holds about 120 KiB for such a peer.
 #[cfg(linux_kernel)]
 fn stream_to_a_receiver(driver: &mut Driver, address: IpAddr, receive_buffer: Option<u32>) -> (TcpStream, TcpStream) {
     let options = TcpOptions {
@@ -3204,13 +3205,13 @@ fn stream_to_a_receiver(driver: &mut Driver, address: IpAddr, receive_buffer: Op
 
 /// A stream and its peer on one driver, with two zero-copy sends of 4096 bytes whose release
 /// notices wait for the peer: the peer has the smallest receive buffer and reads no byte, and a
-/// copy send of 128 KiB before them holds the send queue. The peer gets a numbered stream.
+/// copy send of 64 KiB before them holds the send queue. The peer gets a numbered stream.
 #[cfg(linux_kernel)]
 fn stream_with_two_pending_notices(
     driver: &mut Driver,
     logs: [&Log; 2],
 ) -> (TcpStream, TcpStream, [super::Release; 2]) {
-    const FILL: usize = 128 << 10;
+    const FILL: usize = 64 << 10;
     let (mut stream, peer) = stream_to_a_receiver(driver, IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), Some(1));
     let fill = driver.send(&mut stream, Lease::from(numbered(0, FILL))).unwrap();
     assert_eq!(
@@ -3241,7 +3242,7 @@ fn stream_with_two_pending_notices(
 pub(in crate::driver) fn a_close_with_pending_notices_returns_and_the_peer_reads_each_byte_then_the_end(
     backend: Backend,
 ) {
-    const SENT: usize = (128 << 10) + 8192;
+    const SENT: usize = (64 << 10) + 8192;
     let mut driver = suite::driver(Config::new(), backend);
     let (first, second) = (Log::default(), Log::default());
     let (stream, mut peer, [mut one, two]) = stream_with_two_pending_notices(&mut driver, [&first, &second]);
@@ -3399,9 +3400,9 @@ pub(in crate::driver) fn a_budget_refusal_resets_detached_streams_oldest_first_u
 #[cfg(linux_kernel)]
 fn partly_released_stream(driver: &mut Driver, logs: &[Log; 2]) -> (TcpStream, super::Release, crate::time::Deadline) {
     // The kernel links the notices of two zero-copy sends in one packet buffer of 64 KiB, and
-    // they then come together. So the stream holds 80 KiB, the first zero-copy send, 64 KiB, and
+    // they then come together. So the stream holds 16 KiB, the first zero-copy send, 64 KiB, and
     // the second one: two packet buffers have them.
-    const HEAD: usize = 80 << 10;
+    const HEAD: usize = 16 << 10;
     const GAP: usize = 64 << 10;
     let (mut stream, mut peer) = stream_to_a_receiver(driver, IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), Some(1));
     let copy = |driver: &mut Driver, stream: &mut TcpStream, start: usize, len: usize| {
@@ -3430,9 +3431,9 @@ fn partly_released_stream(driver: &mut Driver, logs: &[Log; 2]) -> (TcpStream, s
         .deadline()
         .expect("the detached stream has a drain limit");
 
-    // The peer reads 128 KiB: each byte of the packet buffer of the first zero-copy send, and
+    // The peer reads 64 KiB: each byte of the packet buffer of the first zero-copy send, and
     // no byte of the second one, which is the last 4096 bytes of the stream.
-    let mut left = 128 << 10;
+    let mut left = 64 << 10;
     while left > 0 {
         let receive = driver
             .recv(&mut peer, Backing::from(Vec::with_capacity(left.min(65536))))
@@ -3541,13 +3542,13 @@ fn host() -> IpAddr {
 }
 
 /// A stream to `address` of this host with a send queue, and its peer, which has the smallest
-/// receive buffer and reads no byte. The queue gets 128 KiB in small regions, then a region of
+/// receive buffer and reads no byte. The queue gets 64 KiB in small regions, then a region of
 /// 8192 bytes with the release hook of `log`, then one small region. The kernel takes each
 /// byte into the send buffer, so each send of the queue ended. The regions hold a numbered stream.
 #[cfg(linux_kernel)]
 fn queue_with_a_large_region(driver: &mut Driver, address: IpAddr, log: &Log) -> (TcpStream, TcpStream) {
     const SMALL: usize = 4096;
-    const FILL: usize = 128 << 10;
+    const FILL: usize = 64 << 10;
     let (mut stream, peer) = stream_to_a_receiver(driver, address, Some(1));
     let limits = SendLimits {
         regions: NonZeroU16::new(64).unwrap(),
@@ -3576,7 +3577,7 @@ fn queue_with_a_large_region(driver: &mut Driver, address: IpAddr, log: &Log) ->
 #[cfg(linux_kernel)]
 const LARGE_REGION: usize = 8192;
 #[cfg(linux_kernel)]
-const QUEUED_WITH_A_LARGE_REGION: usize = (128 << 10) + LARGE_REGION + 4096;
+const QUEUED_WITH_A_LARGE_REGION: usize = (64 << 10) + LARGE_REGION + 4096;
 
 /// The send queue sends a region of at least `Config::zero_copy_bytes_min` alone with a zero-copy
 /// send, and the region drops at its release notice, not at its send result. The next send of the

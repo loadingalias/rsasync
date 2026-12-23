@@ -258,7 +258,7 @@ fn zero_copy_close(driver: &mut Driver, out: &mut impl Write) -> Result<(), Box<
     let mut stream = drive(driver, &waiter, connect)???;
     let accept = driver.accept(&mut listener)?;
     let (peer, _address) = drive(driver, &waiter, accept)???;
-    let fill = driver.send(&mut stream, Lease::from(vec![0; 128 << 10]))?;
+    let fill = driver.send(&mut stream, Lease::from(vec![0; 64 << 10]))?;
     drive(driver, &waiter, fill)??.0?;
     let (send, release) = driver.send_zero_copy(&mut stream, Lease::from(vec![1; 4096]))?;
     let sent = drive(driver, &waiter, send)???;
