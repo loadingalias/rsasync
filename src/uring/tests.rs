@@ -1,4 +1,5 @@
 use core::assert_matches;
+use core::sync::atomic::Ordering;
 use std::thread;
 use std::vec::Vec;
 
@@ -12,6 +13,14 @@ const EINVAL: i32 = 22;
 
 fn ring() -> Ring {
     Ring::new(ENTRIES, 2 * ENTRIES, crate::driver::Issuers::Owner).unwrap()
+}
+
+/// Sets the flag of deferred work, as the kernel does after it added work. The owner of the ring can
+/// have run that work before.
+#[cfg(feature = "driver")]
+pub(crate) fn flag_deferred_work(ring: &Ring) {
+    ring.word(ring.sq_flags)
+        .fetch_or(sys::IORING_SQ_TASKRUN, Ordering::Relaxed);
 }
 
 /// Single issuer and deferred task running are in effect: the kernel refuses a wait from another

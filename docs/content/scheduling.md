@@ -27,8 +27,38 @@ work, and then the next turn starts:
    timer, and the wake delay of the operating system comes on top of it. The call then takes the
    completions, and the next turn polls their tasks. An owner with no driver parks its thread.
 
-A turn does not wait for more work to fill a batch. A short burst of data, or a close of the peer,
-completes its operation in the turn that takes its completion.
+A turn never waits until a batch is full. A burst of data, or a close of the peer, completes its
+operation in the turn that takes its completion. Only the wait of a local owner on io_uring can
+delay a completion, by at most 5 µs, as the next section says.
+
+## The wait of a local owner on io_uring
+
+A sleep and its wake cost CPU time, on the thread of the owner and on the thread that wakes it. So
+an owner with nothing ready measures the CPU time of its thread for each completion, and it uses the
+wait that costs the least. There is no setting:
+
+| Wait | What the owner does | Where it can cost the least |
+| --- | --- | --- |
+| Sleep, the default | Sleeps until the next completion | Most loads |
+| Look | Looks at the completion queue for at most 2 µs, and then sleeps | One or two connections whose next request comes at once |
+| Gather, on Linux 6.12 or later | Sleeps for 5 µs, even when completions come, and takes them together. When none came, sleeps until the next one | A burst of datagrams |
+
+- A gather delays a completion or a wake by at most 5 µs. The owner gathers only when this saves at
+  least a ninth of its CPU time for a gather of three or more completions, and else a quarter.
+- An idle owner uses no CPU time. A timer that is due in 5 µs or less gives a plain sleep.
+- A movable worker, an owner on another backend, and, by default, an owner with a pending file
+  operation (see [Wake latency of a wait](driver-only.md#wake-latency-of-a-wait)) always sleep.
+
+The best wait depends on the load and on the host. The table compares the same code with only the
+sleep (first) and with this rule (second), for one owner on two EC2 hosts with Linux 7.0 and the
+client on the same host. Each number is the mean of 4 to 9 runs:
+
+| Load | Measure | c8i.4xlarge, x86_64 | c8g.4xlarge, ARM64 |
+| --- | --- | --- | --- |
+| UDP, bursts of 32 datagrams at half of the capacity | CPU time for each datagram | 1,557 → 1,536 ns | 1,902 → 1,480 ns |
+| The same bursts | p99 of the latency | 81 → 80 µs | 124 → 93 µs |
+| TCP, two connections with one request of 64 bytes at a time | Round trips each second | 181,000 → 224,000 | 231,000 → 229,000 |
+| TCP, 1,000 connections, 100,000 requests each second | CPU time for each request | 6.44 → 6.42 µs | 6.05 → 5.92 µs |
 
 ## The turn of a movable worker
 

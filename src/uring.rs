@@ -28,7 +28,7 @@ pub(crate) use fixed::Pages as FilePages;
 mod table_tests;
 #[cfg(test)]
 #[cfg(linux_kernel)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(linux_kernel)]
 use core::ffi::{c_int, c_long, c_void};
@@ -886,7 +886,7 @@ impl Ring {
     /// Submits as [`submit`](Self::submit) does, and waits for `wait` completions at most for
     /// `timeout` (`IORING_ENTER_EXT_ARG`). The end of the time is no error.
     pub(crate) fn submit_timeout(&mut self, wait: u32, timeout: Duration) -> io::Result<u32> {
-        self.enter_until(wait, timeout, 0)
+        self.enter_until(wait, timeout, 0, 0)
     }
 
     /// Submits as [`submit`](Self::submit) does, and waits at most until `until`. On a ring with
@@ -896,15 +896,43 @@ impl Ring {
     #[cfg(feature = "driver")]
     #[inline]
     pub(crate) fn submit_until(&mut self, wait: u32, until: crate::clock::Until) -> io::Result<u32> {
+        let (timeout, flags) = self.timeout(until);
+        self.enter_until(wait, timeout, flags, 0)
+    }
+
+    /// The timeout of a wait until `until`, and the `IORING_ENTER_*` flags that give its meaning.
+    #[cfg(feature = "driver")]
+    #[inline]
+    fn timeout(&mut self, until: crate::clock::Until) -> (Duration, u32) {
         let suspend = until.instant.domain().suspend();
         if self.clock.is_some_and(|clock| clock != suspend) {
             self.register_clock(suspend);
         }
         if self.clock == Some(suspend) {
             let at = Duration::from_nanos(until.instant.as_nanos());
-            return self.enter_until(wait, at, sys::IORING_ENTER_ABS_TIMER);
+            return (at, sys::IORING_ENTER_ABS_TIMER);
         }
-        self.submit_timeout(wait, until.remaining())
+        (until.remaining(), 0)
+    }
+
+    /// Whether the kernel can [`gather`](Self::gather).
+    #[cfg(feature = "driver")]
+    pub(crate) const fn gathers(&self) -> bool {
+        self.features & sys::IORING_FEAT_MIN_TIMEOUT != 0
+    }
+
+    /// Submits as [`submit`](Self::submit) does, and waits for `time`, also when completions come.
+    /// When none came, the wait goes on until the next completion, or until `until`. On a ring of
+    /// [`Issuers::Owner`], a completion in the first part wakes no thread: its deferred work waits
+    /// for the end of that part.
+    #[cfg(feature = "driver")]
+    pub(crate) fn gather(&mut self, time: Duration, until: Option<crate::clock::Until>) -> io::Result<u32> {
+        // With no other timeout, the kernel ends the wait after the first part.
+        const FOREVER: Duration = Duration::from_secs(1 << 30);
+        let (timeout, flags) = until.map_or((FOREVER, 0), |until| self.timeout(until));
+        let min_wait_usec = u32::try_from(time.as_micros()).unwrap_or(u32::MAX);
+        // Fewer completions than a full queue would end the first part early.
+        self.enter_until(self.cq_mask.wrapping_add(1), timeout, flags, min_wait_usec)
     }
 
     /// Makes the absolute timeouts of the waits count on the clock of `suspend`
@@ -932,22 +960,23 @@ impl Ring {
     }
 
     /// The wait of [`submit_timeout`](Self::submit_timeout), with the `IORING_ENTER_*` flags
-    /// `flags` for the meaning of `timeout`.
-    fn enter_until(&mut self, wait: u32, timeout: Duration, flags: u32) -> io::Result<u32> {
+    /// `flags` for the meaning of `timeout`, and a minimum time of `min_wait_usec`.
+    fn enter_until(&mut self, wait: u32, timeout: Duration, flags: u32, min_wait_usec: u32) -> io::Result<u32> {
         self.word(self.sq_tail).store(self.sq_pushed, Ordering::Release);
         let ts = sys::KernelTimespec {
             tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
             tv_nsec: i64::from(timeout.subsec_nanos()),
         };
-        match enter_timeout(self.fd(), self.unsubmitted(), wait, &ts, flags) {
+        match enter_timeout(self.fd(), self.unsubmitted(), wait, &ts, flags, min_wait_usec) {
             Err(error) if error.raw_os_error() == Some(sys::ETIME) => Ok(0),
             entered => entered,
         }
     }
 
-    /// Whether a [`submit`](Self::submit) has work with no entry to submit: deferred task work,
-    /// or completions that the kernel holds because the completion queue was full
-    /// (`IORING_SQ_CQ_OVERFLOW`).
+    /// Whether a [`submit`](Self::submit) can have work with no entry to submit: deferred task
+    /// work, or completions that the kernel holds because the completion queue was full
+    /// (`IORING_SQ_CQ_OVERFLOW`). The kernel sets the flag of deferred work after it adds the work,
+    /// so the flag can stay after the work ran.
     pub(crate) fn needs_enter(&self) -> bool {
         self.word(self.sq_flags).load(Ordering::Relaxed) & (sys::IORING_SQ_TASKRUN | sys::IORING_SQ_CQ_OVERFLOW) != 0
     }
@@ -1346,8 +1375,8 @@ fn enter(fd: RawFd, to_submit: u32, min_complete: u32, flags: u32) -> io::Result
 }
 
 /// `io_uring_enter(fd, to_submit, min_complete, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG |
-/// flags, &arg, sizeof(arg))`, with no signal mask and the timeout `ts`: relative, or an instant
-/// with `IORING_ENTER_ABS_TIMER`.
+/// flags, &arg, sizeof(arg))`, with no signal mask, the timeout `ts`: relative, or an instant
+/// with `IORING_ENTER_ABS_TIMER`, and the minimum time `min_wait_usec` of the wait.
 #[cfg(linux_kernel)]
 #[expect(
     unsafe_code,
@@ -1359,8 +1388,10 @@ fn enter_timeout(
     min_complete: u32,
     ts: &sys::KernelTimespec,
     flags: u32,
+    min_wait_usec: u32,
 ) -> io::Result<u32> {
     let arg = sys::GeteventsArg {
+        min_wait_usec,
         ts: ptr::from_ref(ts).expose_provenance() as u64,
         ..sys::GeteventsArg::default()
     };

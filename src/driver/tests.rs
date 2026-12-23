@@ -492,6 +492,19 @@ fn a_turn_enters_the_kernel_for_deferred_work_with_nothing_to_submit() {
     assert_matches!(block_on(future), Ok((Ok(1), _)));
 }
 
+/// R334: the kernel adds deferred work before it sets the flag of that work. When a driver runs the
+/// work between the two, the flag stays with no work. The loop "turn again while work remains" then
+/// still comes to its wait. It used a whole CPU until the next work.
+#[test]
+#[cfg(linux_kernel)]
+fn a_flag_of_deferred_work_that_ran_leaves_no_work_for_another_turn() {
+    let mut driver = driver(Config::new());
+    if let Some(ring) = driver.queue.ring() {
+        crate::uring::tests::flag_deferred_work(ring);
+    }
+    assert!(!driver.turn().unwrap().more());
+}
+
 /// A wake from another thread ends a wait of the home that has no completion to wait for, also
 /// when the wake comes before the wait.
 #[test]
@@ -971,6 +984,51 @@ fn the_waits_of_a_ring_whose_host_uses_the_wake_descriptor_do_not_spin() {
         waits += 1;
     }
     assert!(waits <= 8, "the wait returned {waits} times in 100 ms");
+}
+
+/// R334: the owner of a ring changes how it waits with the cost of its work. After each amount of
+/// work, a wake of another thread ends its wait, and a wait with no work uses no CPU time: the
+/// owner of an idle server leaves its CPU to other work.
+#[test]
+#[cfg(linux_kernel)]
+fn an_owner_wakes_at_each_wake_and_uses_no_cpu_time_without_one() {
+    const IDLE: core::time::Duration = core::time::Duration::from_millis(2);
+    let mut driver = suite::driver(Config::new(), Backend::Kernel);
+    let clock = deadline_clock();
+    let cpu = crate::clock::ThreadClock::new().unwrap();
+    let wake = driver.wake_handle();
+    let (ask, asked) = std::sync::mpsc::channel();
+    let waker = thread::spawn(move || {
+        for () in asked {
+            wake.wake();
+        }
+    });
+    // A host can take the CPU in one round, and the clock counts that time. A wait stays in use for
+    // 256 completions, which cover three rounds.
+    let mut busy = 0;
+    for round in 0..150 {
+        for _ in 0..64 {
+            ask.send(()).unwrap();
+            let limit = deadline_after(clock, core::time::Duration::from_secs(5));
+            driver.wait_until(limit, clock).unwrap();
+            assert!(
+                !limit.is_reached(clock.now()).unwrap(),
+                "a wake of round {round} is lost"
+            );
+            while driver.turn().unwrap().more() {}
+        }
+        let deadline = deadline_after(clock, IDLE);
+        let start = cpu.now();
+        while !deadline.is_reached(clock.now()).unwrap() {
+            driver.wait_until(deadline, clock).unwrap();
+            while driver.turn().unwrap().more() {}
+        }
+        let used = core::time::Duration::from_nanos(cpu.now() - start);
+        busy = if used < IDLE / 2 { 0 } else { busy + 1 };
+        assert!(busy < 3, "round {round}: an idle wait of {IDLE:?} used {used:?}");
+    }
+    drop(ask);
+    waker.join().unwrap();
 }
 
 /// The bytes of a numbered stream from `start`: each byte is its position modulo 251, so a lost

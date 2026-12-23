@@ -64,6 +64,8 @@ mod file;
 mod home;
 #[cfg(local_io)]
 pub(crate) use home::LocalTask;
+#[cfg(linux_kernel)]
+mod idle;
 #[cfg(target_os = "windows")]
 mod iocp;
 #[cfg(target_os = "windows")]
@@ -2252,6 +2254,10 @@ pub struct Driver {
     waking: bool,
     #[cfg(linux_kernel)]
     file_wait: FileWait,
+    /// The wait of a ring that only its owner enters. The owner of another ring always sleeps: the
+    /// kernel interrupts its look, and each completion ends its gather.
+    #[cfg(linux_kernel)]
+    idle: Option<idle::Idle>,
     /// Sockets that wait for zero-copy releases at close.
     #[cfg(linux_kernel)]
     detached: zero_copy::Detached,
@@ -2648,6 +2654,12 @@ impl Driver {
         let waker = file::driver_waker(&shared).map_err(refused)?;
         #[cfg(local_io)]
         let wakes = home::Wakes::new(&queue, &shared).map_err(Error::System)?;
+        let idle = match &queue {
+            Queue::Ring(ring) if config.issuers == Issuers::Owner && config.delivery == Delivery::Native => {
+                idle::Idle::new(ring)
+            }
+            _ => None,
+        };
         Ok(Self {
             queue,
             table,
@@ -2665,6 +2677,7 @@ impl Driver {
             completions_per_turn: config.completions_per_turn,
             waking: false,
             file_wait: config.file_wait,
+            idle,
             detached: zero_copy::Detached::new(config.drain),
             zero_copy_bytes_min: config
                 .zero_copy_bytes_min
@@ -2895,10 +2908,13 @@ impl Driver {
             }
         }
         let completed = self.harvest(self.completions_per_turn);
-        let (left, _deadline) = self.settle(now)?;
+        let (left, _deadline) = self.settle()?;
+        // At `Enter::AtWait`, the pushed entries and the deferred work of the kernel wait for the
+        // entry of the wait, which comes next.
+        more |= left || now && (self.queue.unsubmitted() > 0 || self.queue.more(completed));
         Ok(Turn {
             completed,
-            more: more || left,
+            more,
             #[cfg(linux_kernel)]
             deadline: _deadline,
         })
@@ -2915,7 +2931,7 @@ impl Driver {
     #[inline(always)]
     pub(crate) fn turn_around(&mut self, wait: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
         self.begin_turn();
-        if !self.settle(false)?.0 {
+        if !self.settle()?.0 {
             wait(self)?;
         }
         self.harvest(self.completions_per_turn);
@@ -2939,9 +2955,9 @@ impl Driver {
     }
 
     /// The work of a turn besides its harvest. Gives whether work remains for the next turn, and
-    /// the drain deadline of the detached streams. `now` tells whether the turn entered the kernel.
+    /// the drain deadline of the detached streams.
     #[inline(always)]
-    fn settle(&mut self, now: bool) -> io::Result<(bool, Option<crate::time::Deadline>)> {
+    fn settle(&mut self) -> io::Result<(bool, Option<crate::time::Deadline>)> {
         // Clear the wake descriptor, then look: each look below sees the work that came before the
         // clear, and later work wakes the descriptor again. A look before the clear lost the wake
         // of a signal (R220) and of a buffer that came back between the two.
@@ -2977,10 +2993,7 @@ impl Driver {
             linux_kernel => self.drain_detached(),
             _ => None,
         };
-        // At `Enter::AtWait`, the pushed entries and the deferred work of the kernel wait for the
-        // entry of the wait, which comes next.
         more |= self.queue.ready()
-            || now && (self.queue.more() || self.queue.unsubmitted() > 0)
             || !self.shared.requests.is_empty()
             || self.control.as_ref().is_some_and(control::Controlled::due);
         // A removal of a readiness registration that found the queue full waits for the next turn.
@@ -3029,6 +3042,11 @@ impl Driver {
     /// Blocks in the kernel until a completion is ready, or a request or wake from another thread
     /// came. The kernel runs its deferred work during the wait, so the wait does not depend on a
     /// signal of the wake descriptor for that work. A handled signal also ends the wait.
+    ///
+    /// On io_uring, the driver measures the CPU time of its thread for each completion, and it uses
+    /// the wait that costs the least. It blocks at once, or it first looks at the queue for at most
+    /// 2 µs, or it blocks for 5 µs and takes the completions of that time together. So a completion
+    /// or a wake can end the wait at most 5 µs later.
     ///
     /// # Errors
     ///
@@ -3151,6 +3169,10 @@ impl Driver {
     /// Enters the kernel for a wait until a completion is ready, or until `until`.
     #[inline(always)]
     fn enter_wait(&mut self, until: Option<crate::clock::Until>) -> io::Result<u32> {
+        #[cfg(linux_kernel)]
+        if let (Some(idle), Queue::Ring(ring)) = (&mut self.idle, &mut self.queue) {
+            return idle.wait(ring, until);
+        }
         match until {
             None => self.queue.submit(1),
             Some(until) => self.queue.submit_until(1, until),
@@ -3890,10 +3912,16 @@ impl Driver {
             });
         }
         let mut completed = 0;
+        #[cfg(linux_kernel)]
+        let mut bytes = 0;
         while completed < limit
             && let Some(cqe) = self.next_completion()
         {
             completed += 1;
+            #[cfg(linux_kernel)]
+            {
+                bytes += u64::from(cqe.res.max(0).cast_unsigned());
+            }
             // The user data names an operation, a record, or what the driver asked for itself.
             if let Some(id) = OpId::from_user_data(cqe.user_data) {
                 self.complete_operation(id, &cqe);
@@ -3927,6 +3955,10 @@ impl Driver {
             }
             #[cfg(not(linux_kernel))]
             control.take(self.queue.completions());
+        }
+        #[cfg(linux_kernel)]
+        if let Some(idle) = &mut self.idle {
+            idle.count(completed, bytes);
         }
         completed
     }

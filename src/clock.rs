@@ -53,6 +53,8 @@ pub use measured::{
     Check, Confirmation, Elapsed, Mark, MeasuredClock, OpenError, Publisher, PublisherSettings, PublisherState,
     ReplyError, SampleError,
 };
+#[cfg(all(io_driver, linux_kernel))]
+pub(crate) use native::ThreadClock;
 #[cfg(feature = "std")]
 pub use native::{NativeClock, RawClock, RawElapsed, RawMark};
 #[cfg(feature = "std")]

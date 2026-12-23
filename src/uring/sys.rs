@@ -59,6 +59,8 @@ pub(super) const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 pub(super) const IORING_FEAT_NODROP: u32 = 1 << 1;
 /// Send and receive bundles, Linux 6.10.
 pub(super) const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
+/// The minimum time of a wait, Linux 6.12.
+pub(super) const IORING_FEAT_MIN_TIMEOUT: u32 = 1 << 15;
 
 pub(super) const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 pub(super) const IORING_SQ_TASKRUN: u32 = 1 << 2;
@@ -394,7 +396,8 @@ pub(super) struct KernelTimespec {
     pub(super) tv_nsec: i64,
 }
 
-/// `struct io_uring_getevents_arg`. Linux 6.12 renamed `pad` to `min_wait_usec`, which stays 0.
+/// `struct io_uring_getevents_arg`. Linux 6.12 renamed `pad` to `min_wait_usec`. An earlier kernel
+/// refuses a value other than 0.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct GeteventsArg {

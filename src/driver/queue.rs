@@ -125,11 +125,21 @@ impl Queue {
     }
 
     /// Whether work remains for the next turn with no entry to submit: deferred work of the
-    /// kernel, or events that the last wait of the poller or the port did not take.
-    pub(crate) fn more(&self) -> bool {
+    /// kernel, or events that the last wait of the poller or the port did not take. The turn took
+    /// `_completed` completions and cleared the wake descriptor.
+    pub(crate) fn more(&mut self, _completed: u32) -> bool {
         match self {
+            // The kernel adds deferred work before it sets the flag. When the owner runs the work
+            // between the two, the flag stays with no work, and no entry clears it. So after a turn
+            // with no completion, the kernel must answer: a wait with no time runs all the work, or
+            // gives a completion. Work that comes later signals the wake descriptor.
             #[cfg(linux_kernel)]
-            Self::Ring(ring) => ring.needs_enter(),
+            Self::Ring(ring) => {
+                ring.needs_enter()
+                    && (_completed > 0
+                        || ring.submit_timeout(1, core::time::Duration::ZERO).is_err()
+                        || ring.ready_len() > 0)
+            }
             #[cfg(unix)]
             Self::Poller(poller) => poller.more(),
             #[cfg(target_os = "windows")]

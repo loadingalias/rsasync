@@ -84,6 +84,24 @@ pub(super) fn until(instant: Instant) -> Duration {
     Duration::from_nanos(instant.as_nanos().saturating_sub(now))
 }
 
+/// The CPU time of the thread that reads it. Each read is a system call.
+#[cfg(all(io_driver, linux_kernel))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ThreadClock(sys::Source);
+
+#[cfg(all(io_driver, linux_kernel))]
+impl ThreadClock {
+    /// `None` when the system does not know the clock.
+    pub(crate) fn new() -> Option<Self> {
+        sys::Source::thread().map(|(source, _)| Self(source))
+    }
+
+    /// The CPU time that the calling thread used, in nanoseconds.
+    pub(crate) fn now(self) -> u64 {
+        self.0.now()
+    }
+}
+
 /// The raw monotonic clock of the system: its oscillator, which no time daemon slews or steps.
 /// Each read is one read of the clock of the operating system, with no system call where the system
 /// maps its clock into the process.
@@ -291,6 +309,8 @@ cfg_select! {
             const CLOCKS: [c_int; 2] = [CLOCK_BOOTTIME, CLOCK_MONOTONIC];
             #[cfg(linux_kernel)]
             const CLOCK_MONOTONIC: c_int = 1;
+            #[cfg(all(io_driver, linux_kernel))]
+            const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
             #[cfg(linux_kernel)]
             const CLOCK_BOOTTIME: c_int = 7;
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -348,6 +368,12 @@ cfg_select! {
                         linux_kernel => Self::checked(CLOCK_MONOTONIC_RAW),
                         _ => None,
                     }
+                }
+
+                /// `CLOCK_THREAD_CPUTIME_ID`, and its resolution.
+                #[cfg(all(io_driver, linux_kernel))]
+                pub(super) fn thread() -> Option<(Self, Duration)> {
+                    Self::checked(CLOCK_THREAD_CPUTIME_ID)
                 }
 
                 /// `clock` and its resolution, when the system knows the clock.
