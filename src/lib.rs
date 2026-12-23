@@ -53,29 +53,17 @@ extern crate std;
 /// `hook` on the targets of the runtime.
 macro_rules! hook {
     ({ $($block:tt)* }) => {
-        #[cfg(all(
-            feature = "hook",
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(all(feature = "hook", local_io))]
         {
             $($block)*
         }
     };
     (let $name:ident = $($call:tt)*) => {
-        #[cfg(all(
-            feature = "hook",
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(all(feature = "hook", local_io))]
         let $name = crate::hook::$($call)*;
     };
     ($($call:tt)*) => {
-        #[cfg(all(
-            feature = "hook",
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(all(feature = "hook", local_io))]
         crate::hook::$($call)*
     };
 }
@@ -119,11 +107,7 @@ mod wait;
 
 pub mod clock;
 /// The instrumentation hook: the events of the runtime for one consumer of the process.
-#[cfg(all(
-    feature = "hook",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "hook", local_io))]
 pub mod hook;
 /// The I/O types of a local owner, on Linux, macOS, and Windows, where the runtime has its workers.
 #[cfg(local_io)]

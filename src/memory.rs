@@ -32,11 +32,7 @@ pub(crate) fn put<T>(place: &mut T, value: T) {
 
 /// Adds `item` to the end of `items`, which grows if it has no room.
 #[cfg_attr(
-    not(all(
-        feature = "local",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )),
+    not(local_io),
     expect(
         dead_code,
         reason = "the start of the runtime uses it, and the runtime is on Linux and macOS only"

@@ -38,11 +38,7 @@ pub(crate) async fn yield_once() {
 }
 
 /// Waits for the next wake of the task.
-#[cfg(all(
-    not(loom),
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(loom), local_io))]
 pub(crate) async fn next_wake() {
     let mut waited = false;
     poll_fn(|_| {
@@ -59,11 +55,7 @@ pub(crate) async fn next_wake() {
 /// Yields to the owner for about `time`, so it turns its driver, and the task polls again later.
 /// A wake of its own can poll the task again before the driver turns: a worker of the movable pool
 /// polls up to a full queue of tasks in one turn.
-#[cfg(all(
-    not(loom),
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(loom), local_io))]
 pub(crate) async fn wake_after(time: core::time::Duration) {
     let waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
     std::thread::spawn(move || {
@@ -640,10 +632,7 @@ fn the_owner_parks_at_most_until_the_deadline_and_the_coarsening_of_the_next_tim
     let thread = crate::sync::thread::current();
     let home = super::slot::Home::new(
         thread,
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(local_io)]
         None,
     );
     let local = Rc::new(super::owner::Local::new(&budget, 1, home, 0).unwrap());

@@ -131,21 +131,13 @@ pub(crate) fn interrupts(driver: &Driver) -> File {
 pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
 
 /// The bytes of one send that fills the socket buffers.
-#[cfg(all(
-    local_io,
-    any(linux_kernel, target_vendor = "apple", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub(crate) const FILL: usize = 64 << 20;
 
 /// Waits until the bytes that wait at `peer` stay the same for 100 ms, while the owner of the task
 /// turns: the receive window of the peer is closed, so no acknowledgment frees room in the send
 /// buffer.
-#[cfg(all(
-    local_io,
-    any(linux_kernel, target_vendor = "apple", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub(crate) async fn until_window_closes(peer: &std::net::TcpStream) {
     let mut probe = alloc::vec![0; FILL];
     let mut before = None;

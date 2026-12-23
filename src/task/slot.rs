@@ -92,15 +92,9 @@ use core::cell::Cell;
 use crate::capacity::Permit;
 use core::ptr;
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 use super::late::{Late, Read};
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 use crate::driver;
 use crate::sync::{
     Arc,
@@ -109,34 +103,13 @@ use crate::sync::{
 };
 
 /// In a slot word of the pool: the task has one entry in a ready queue.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 const SCHEDULED: u64 = 1;
 /// In a slot word of the pool: a worker polls the task.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 const RUNNING: u64 = 1 << 1;
 /// In a slot word of the pool: a wake came during the poll.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 const NOTIFIED: u64 = 1 << 2;
 /// In a slot word of the pool and in a remote word: a cancel of the task was requested.
 const CANCEL: u64 = 1 << 3;
@@ -146,24 +119,10 @@ const LISTED: u64 = 1;
 const WOKEN: u64 = 1 << 1;
 /// In a slot word of the movable pool: a task holds the slot. The close of the pool cancels each
 /// such task, whatever its generation.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 const LIVE: u64 = 1 << 4;
 /// In a slot word of the movable pool: the close of the pool requested the cancel.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 const CLOSING: u64 = 1 << 5;
 /// The generation is above these bits, in a slot word, a remote word, and the state of a local
 /// slot.
@@ -178,29 +137,16 @@ pub(super) struct Home {
     thread: thread::Thread,
     /// The ring of the driver of the owner, which the owner sets one time and detaches when it
     /// ends, so a kept waker holds no descriptor of it.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     ring: Late<driver::Home>,
 }
 
 impl Home {
     /// The home of an owner on `thread`, which waits in `ring` if it has one.
-    pub(super) fn new(
-        thread: thread::Thread,
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        ring: Option<Arc<driver::Home>>,
-    ) -> Self {
+    pub(super) fn new(thread: thread::Thread, #[cfg(local_io)] ring: Option<Arc<driver::Home>>) -> Self {
         Self {
             thread,
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             ring: Late::new(ring),
         }
     }
@@ -220,11 +166,7 @@ pub(super) struct Shared {
     /// The signal of the home, which a push to an empty list sends.
     home: Home,
     /// The number of the owner in the identity of each of its tasks for the hook.
-    #[cfg(all(
-        feature = "hook",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(all(feature = "hook", local_io))]
     pub(super) number: u64,
     /// The charge of this part of the owner, which a waker can keep after the owner drops.
     _charge: Permit,
@@ -240,11 +182,7 @@ impl Shared {
             root: AtomicBool::new(false),
             vacant: AtomicU32::new(slots),
             home,
-            #[cfg(all(
-                feature = "hook",
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(all(feature = "hook", local_io))]
             number: crate::hook::home(),
             _charge: charge,
         }
@@ -279,10 +217,7 @@ impl Shared {
 
     /// Gives the home its ring, the first time the owner needs one. The next turn of the owner then
     /// takes the list and the root flag before it waits in the ring.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) fn set_ring(&self, home: Arc<driver::Home>) {
         self.home.ring.set(home);
         // Ordering: `Release`, with no change of a value. Each later push and wake of the root reads
@@ -295,10 +230,7 @@ impl Shared {
 
     /// Detaches the ring of the home when its owner ends: each later wake does nothing, and the
     /// descriptors of the ring close when the last message to it completes.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) fn detach_ring(&self) {
         self.home.ring.detach();
     }
@@ -366,10 +298,7 @@ impl Shared {
     /// home in its outbox, and its next drive sends the message. Without it, the thread writes the
     /// wake descriptor at once.
     #[cfg_attr(
-        not(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )),
+        not(local_io),
         expect(unused_variables, reason = "a home with no ring unparks its thread at each signal")
     )]
     fn signal_by(&self, post: bool) {
@@ -377,10 +306,7 @@ impl Shared {
         if ptr::eq(current, self) {
             return;
         }
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(local_io)]
         match self.home.ring.with(|home| {
             if current.is_null() || !post || !super::ring::post(home) {
                 home.interrupt();
@@ -390,10 +316,7 @@ impl Shared {
             // A detached home has no owner that waits.
             Read::Value(()) | Read::Detached => {}
         }
-        #[cfg(not(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )))]
+        #[cfg(not(local_io))]
         self.home.thread.unpark();
     }
 
@@ -470,11 +393,7 @@ impl Shared {
 
     /// Wakes the root future as `wake_root` does, and ends a park of the home at once: the waker
     /// does not wait for the next drive of its own owner.
-    #[cfg(all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(movable_io)]
     pub(super) fn wake_root_now(&self) {
         // Ordering: as `wake_root`.
         if !self.root.swap(true, Ordering::AcqRel) {
@@ -497,14 +416,7 @@ impl Shared {
     }
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// The generation of the task of a slot word, or of its next task if the slot is free. Only the
 /// thread that ends the tasks of the slot calls it.
 pub(super) fn generation(word: &AtomicU64) -> u64 {
@@ -512,14 +424,7 @@ pub(super) fn generation(word: &AtomicU64) -> u64 {
     word.load(Ordering::Relaxed) >> GENERATION_SHIFT
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// Starts a new task in a free slot word of the movable pool: it is scheduled and live, and its
 /// spawn pushes its first entry.
 pub(super) fn start_live(word: &AtomicU64) {
@@ -531,14 +436,7 @@ pub(super) fn start_live(word: &AtomicU64) {
     word.fetch_or(SCHEDULED | LIVE, Ordering::Relaxed);
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// Requests the cancel of the live task of a slot word of the movable pool, whatever its
 /// generation, as `wake` does with a cancel. Gives `None` if the slot is free or the cancel was
 /// requested before, and else whether the task was idle: the caller then pushes its entry.
@@ -565,28 +463,14 @@ pub(super) fn cancel_live(word: &AtomicU64) -> Option<bool> {
 
 /// Whether the close of the pool requested the cancel of the task of a slot word. Only the poller
 /// calls it, after its poll start found the cancel.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 pub(super) fn closing(word: &AtomicU64) -> bool {
     // Ordering: `Relaxed`: the poll start read the change that set the bit, which no change clears
     // before the end of the task.
     word.load(Ordering::Relaxed) & CLOSING != 0
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// The word change of a wake of the task of `generation`, with a cancel request if `cancel` is
 /// true. Gives `true` if the task was idle: the caller then pushes its one entry to a queue. A task
 /// of another generation does not change.
@@ -615,14 +499,7 @@ pub(super) fn wake(word: &AtomicU64, generation: u64, cancel: bool) -> bool {
     }
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// Starts a poll of the scheduled task of a slot word. Gives `true` if a cancel was requested: the
 /// poller then drops the future, and does not poll it.
 pub(super) fn poll_start(word: &AtomicU64) -> bool {
@@ -632,14 +509,7 @@ pub(super) fn poll_start(word: &AtomicU64) -> bool {
     old & CANCEL != 0
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// Ends a poll that gave `Pending`. Gives `true` if a wake or a cancel came during the poll: the
 /// task is then scheduled again, and the poller pushes its entry to a queue.
 pub(super) fn poll_end(word: &AtomicU64) -> bool {
@@ -659,14 +529,7 @@ pub(super) fn poll_end(word: &AtomicU64) -> bool {
     }
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// Ends the task of a slot word: the slot is free, with the next generation. Each waker of the
 /// ended task then changes nothing.
 pub(super) fn end(word: &AtomicU64) {

@@ -186,11 +186,7 @@ struct Shared {
     entries: Box<[Entry]>,
     released: AtomicU32,
     /// The number of the storage in the identity of each of its timers for the hook.
-    #[cfg(all(
-        feature = "hook",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(all(feature = "hook", local_io))]
     number: u64,
     /// The memory of the storage. It releases when the last timer and the storage have dropped.
     _charge: Permit,
@@ -239,11 +235,7 @@ impl Timers {
         let shared = try_arc(Shared {
             entries: entries.map_err(refused)?,
             released: AtomicU32::new(NIL),
-            #[cfg(all(
-                feature = "hook",
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(all(feature = "hook", local_io))]
             number: crate::hook::home(),
             _charge: charge,
         })

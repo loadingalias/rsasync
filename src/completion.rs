@@ -111,7 +111,7 @@ impl<T> Entry<T> {
     /// The home publishes the result of the terminal event of `id`, whose consumer polls on the
     /// thread of the home through its driver ([`Entry::take_home`]): no waiter of the entry wakes.
     /// The `Release` keeps the phase a valid order for each later reader, such as the close.
-    #[cfg(all(feature = "local", any(linux_kernel, target_os = "macos", target_os = "windows")))]
+    #[cfg(local_io)]
     pub(crate) fn publish_home(&self, id: OpId, result: i32) {
         self.result.store(result, Ordering::Relaxed);
         self.state.store(word(id, READY), Ordering::Release);
@@ -120,7 +120,7 @@ impl<T> Entry<T> {
     /// The consumer of `id` takes the result on the thread of the home, with exclusive access to
     /// its driver. Gives `Pending` while the operation runs, and [`Gone`] for another generation or
     /// an ended driver.
-    #[cfg(all(feature = "local", any(linux_kernel, target_os = "macos", target_os = "windows")))]
+    #[cfg(local_io)]
     #[inline(always)]
     pub(crate) fn take_home(&self, id: OpId) -> Poll<Result<Taken<'_, T>, Gone>> {
         // `Acquire` reads the release of the publication, which can come from `publish` too.
@@ -247,13 +247,13 @@ impl<T> Place<'_, T> {
 /// The result of a home operation that ended, and its resources in their slot
 /// ([`Entry::take_home`]). The drop of this value drops the resources that the consumer left. The
 /// slot frees only after it, so the next operation finds the slot empty.
-#[cfg(all(feature = "local", any(linux_kernel, target_os = "macos", target_os = "windows")))]
+#[cfg(local_io)]
 pub(crate) struct Taken<'e, T> {
     pub(crate) result: i32,
     pub(crate) place: Place<'e, T>,
 }
 
-#[cfg(all(feature = "local", any(linux_kernel, target_os = "macos", target_os = "windows")))]
+#[cfg(local_io)]
 impl<T> Drop for Taken<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {

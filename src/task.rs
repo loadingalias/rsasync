@@ -137,70 +137,27 @@ use crate::driver::{Control, ControlError};
 use crate::time::{Deadline, TimeError};
 use crate::timer::{self, Timer, Timers};
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 mod deque;
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 mod factory;
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 mod gate;
-#[cfg(any(
-    all(test, loom),
-    all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), local_io))]
 mod late;
 mod owner;
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 mod pool;
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 mod ring;
 mod slot;
 mod waiting;
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub(crate) use factory::{Job, Placer};
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub(crate) use owner::MAX_SLOTS;
-#[cfg(all(
-    feature = "movable",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 pub(crate) use pool::{Place, Pool, serve as serve_pool};
 #[cfg(local_io)]
 pub(crate) use ring::{Drain, Ended, Failure, RingOwner, settle_wakes};
@@ -218,10 +175,7 @@ crate::sync::const_local! {
     static HOME: Cell<*const slot::Shared> = Cell::new(ptr::null());
 }
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 std::thread_local! {
     /// The owner in `CURRENT`, or null. A call of the driver reads it with no count of the `Rc`:
     /// the `Enter` that set it holds an `Rc` of the owner until it restores the pointer before it
@@ -229,11 +183,7 @@ std::thread_local! {
     static OWNER: Cell<*const Local> = const { Cell::new(ptr::null()) };
 }
 
-#[cfg(all(
-    feature = "movable",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 std::thread_local! {
     /// The movable pool of the runtime of this thread, for [`spawn_movable`]: on each worker of a
     /// runtime with movable workers, and on the caller of its `block_on` during the call.
@@ -241,11 +191,7 @@ std::thread_local! {
 }
 
 /// Makes `pool` the pool of this thread, and gives the pool before.
-#[cfg(all(
-    feature = "movable",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 pub(crate) fn use_pool(pool: Option<crate::sync::Arc<pool::Pool>>) -> Option<crate::sync::Arc<pool::Pool>> {
     POOL.try_with(|current| current.replace(pool)).ok().flatten()
 }
@@ -263,11 +209,7 @@ pub(crate) fn use_pool(pool: Option<crate::sync::Arc<pool::Pool>>) -> Option<cra
 /// [`SpawnRefused`] with the future and the [`Reason`]: `NoSlot` (each slot of the pool is in
 /// use), `Budget`, `Allocation`, `Closed` (the runtime stops), or `NoPool` (this thread runs no
 /// runtime with movable workers). A refusal keeps no charge and no reservation.
-#[cfg(all(
-    feature = "movable",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 pub fn spawn_movable<F>(future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F>>
 where
     F: Future + Send + 'static,
@@ -292,11 +234,7 @@ where
 /// # Errors
 ///
 /// [`SpawnRefused`] with the future and the [`Reason`], as [`spawn_movable`] gives.
-#[cfg(all(
-    feature = "movable",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 pub fn spawn_movable_spread<F>(future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F>>
 where
     F: Future + Send + 'static,
@@ -360,10 +298,7 @@ impl LocalOwner {
     pub fn new(budget: &Budget, slots: u32) -> Result<Self, Refused> {
         let home = slot::Home::new(
             crate::sync::thread::current(),
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             None,
         );
         let local = Local::new(budget, slots, home, 0)?;
@@ -564,10 +499,7 @@ pub fn control<T>(f: impl FnOnce(&mut Control<'_>) -> Result<T, ControlError>) -
 /// `value`, when `f` does not run: no owner runs on this thread, its owner has no driver (a
 /// [`LocalOwner`]), its driver did not start, or the driver is in use on this thread, by a turn
 /// that calls a waker or a destructor.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[inline(always)]
 pub(crate) fn with_driver<V, R>(value: V, f: impl FnOnce(&mut crate::driver::Driver, V) -> R) -> Result<R, V> {
     with_owner(value, |local, value| local.with_driver(value, f)).unwrap_or_else(Err)
@@ -601,10 +533,7 @@ pub(crate) fn reserve(amount: u64) -> Option<Result<crate::capacity::Permit, Exh
 
 /// Calls `f` with the owner of this thread and `value`, with no count of its `Rc`, or gives
 /// `value` back when the thread has no owner.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[expect(
     unsafe_code,
     reason = "the `Enter` that set the pointer keeps the owner alive while it is set"
@@ -626,10 +555,7 @@ fn with_owner<V, R>(value: V, f: impl FnOnce(&Local, V) -> R) -> Result<R, V> {
 
 /// Wakes `task` of the owner of this thread, as a completion of a home operation does after a turn.
 /// A task of another generation, or a thread with no owner, changes nothing.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[inline]
 pub(crate) fn wake_local(task: crate::driver::LocalTask) {
     // A harvest of the driver of a busy worker runs on another worker: the task is of that owner.
@@ -643,10 +569,7 @@ pub(crate) fn wake_local(task: crate::driver::LocalTask) {
 /// Wakes the task of `generation` in `slot` of the owner of `shared`: on the home thread through
 /// the cells of the owner, and from another thread through the remote word of the slot.
 fn wake_task(shared: &slot::Shared, slot: u32, generation: u64) {
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     if ptr::eq(HOME.with(Cell::get), shared)
         && with_owner((), |local, ()| {
             ptr::eq(&raw const **local.shared(), shared) && {
@@ -667,10 +590,7 @@ fn wake_task(shared: &slot::Shared, slot: u32, generation: u64) {
 
 /// [`with_driver`] for the poll of a home consumer with `waker`, which also gives `f` the waiter of
 /// the poll. It is inline in each poll, which then makes no call to reach the driver.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[inline(always)]
 pub(crate) fn with_driver_task<'w, V, R>(
     waker: &'w core::task::Waker,
@@ -684,20 +604,14 @@ pub(crate) fn with_driver_task<'w, V, R>(
 }
 
 /// The waker of the poll of a home consumer, and the owner that polls it ([`with_driver_task`]).
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[derive(Clone, Copy)]
 pub(crate) struct Polled<'l, 'w> {
     local: &'l Local,
     waker: &'w core::task::Waker,
 }
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 impl<'w> Polled<'_, 'w> {
     /// The task that the owner polls when the waker is that task's own waker, so a completion can
     /// wake the task with no clone of the waker. A poll that gives a result needs no waiter, so
@@ -724,10 +638,7 @@ impl<'w> Polled<'_, 'w> {
 /// # Errors
 ///
 /// [`GeneratorRefused`] gives the reason.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub fn generator(label: &[u8; 8]) -> Result<rscrypto::ChaCha20Rng, GeneratorRefused> {
     let local = current().ok_or(GeneratorRefused::NoOwner)?;
     let mut generator = local.generator.borrow_mut();
@@ -738,10 +649,7 @@ pub fn generator(label: &[u8; 8]) -> Result<rscrypto::ChaCha20Rng, GeneratorRefu
 }
 
 /// Why [`generator()`] gave no generator.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GeneratorRefused {
@@ -751,10 +659,7 @@ pub enum GeneratorRefused {
     NoGenerator,
 }
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 impl fmt::Display for GeneratorRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -764,10 +669,7 @@ impl fmt::Display for GeneratorRefused {
     }
 }
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 impl core::error::Error for GeneratorRefused {}
 
 /// Why a spawn is refused.
@@ -1050,20 +952,10 @@ enum Target {
     /// A task that a spawn on its owner made.
     Local(alloc::sync::Arc<TaskRef>),
     /// A task that a factory spawn from another thread makes on its owner.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     Remote(alloc::sync::Arc<factory::Remote>),
     /// A task of the movable pool.
-    #[cfg(any(
-        all(test, loom),
-        all(
-            feature = "movable",
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )
-    ))]
+    #[cfg(any(all(test, loom), movable_io))]
     Movable(alloc::sync::Arc<pool::MovableRef>),
 }
 
@@ -1072,19 +964,9 @@ impl CancelHandle {
     pub fn cancel(&self) {
         match &self.0 {
             Target::Local(task) => task.shared.wake(task.slot, task.generation, true),
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             Target::Remote(remote) => remote.cancel(),
-            #[cfg(any(
-                all(test, loom),
-                all(
-                    feature = "movable",
-                    any(linux_kernel, target_os = "macos", target_os = "windows"),
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                )
-            ))]
+            #[cfg(any(all(test, loom), movable_io))]
             Target::Movable(task) => task.cancel(),
         }
     }
