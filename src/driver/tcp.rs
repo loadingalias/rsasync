@@ -3874,7 +3874,7 @@ impl Driver {
         let connection = kind == Kind::Accept && matches!(directions.kept, Some(Kept::Connection { .. }));
         let result = if connection {
             if let Some(Kept::Connection { fd, peer, peer_len }) = directions.kept.take() {
-                match self.resources.adopt(fd, Medium::Stream) {
+                match self.resources.accept(resource, fd) {
                     Ok(stream) => slot.update(id, |held| {
                         if let Some(held) = held {
                             held.accepted = Some(stream);
@@ -4955,7 +4955,7 @@ const LINGER_LEN: u32 = 8;
 /// The `int` option `name` of `level` of `socket`.
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "the kernel writes one `int` that lives during the call")]
-fn int(socket: Borrowed<'_>, level: c_int, name: c_int) -> io::Result<c_int> {
+pub(super) fn int(socket: Borrowed<'_>, level: c_int, name: c_int) -> io::Result<c_int> {
     let (mut value, mut len): (c_int, u32) = (0, INT_LEN);
     // SAFETY: the kernel writes at most `len` bytes into `value`, which is an `int` that lives
     // during the call, and the length into `len`.

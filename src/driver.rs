@@ -85,6 +85,10 @@ mod queue;
 #[cfg(all(movable_io, linux_kernel))]
 mod ready;
 mod signal;
+#[cfg(all(linux_kernel, local_io))]
+mod steer;
+#[cfg(all(linux_kernel, local_io))]
+pub(crate) use steer::Spread;
 // Two attributes each, so that Clippy sees the test modules (`allow-unwrap-in-tests`).
 #[cfg(test)]
 #[cfg(not(loom))]
@@ -1523,6 +1527,9 @@ struct Resources {
     regions: Option<Box<StreamRegions>>,
     #[cfg(linux_kernel)]
     accepts: tcp::Accepts,
+    /// The listeners of the groups that steer their connections.
+    #[cfg(all(linux_kernel, local_io))]
+    steered: Vec<steer::Steered>,
     /// The multishot receives and the sends of the records of the streams that run: a completion
     /// of each one can still come.
     in_flight: u32,
@@ -1565,6 +1572,8 @@ impl Resources {
             regions: None,
             #[cfg(linux_kernel)]
             accepts: tcp::Accepts::default(),
+            #[cfg(all(linux_kernel, local_io))]
+            steered: Vec::new(),
             in_flight: 0,
             recancel: false,
         })
@@ -1604,6 +1613,17 @@ impl Resources {
             return Err((Reason::Resources, fd));
         }
         self.take(fd, medium)
+    }
+
+    /// Takes the connection `fd`, which `listener` accepted, as [`Resources::adopt`] does.
+    #[cfg_attr(
+        not(all(linux_kernel, local_io)),
+        expect(unused_variables, reason = "only a listener of a group steers its connections")
+    )]
+    fn accept(&mut self, listener: Resource, fd: Handle) -> Result<Resource, (Reason, Handle)> {
+        #[cfg(all(linux_kernel, local_io))]
+        self.arrived(listener, borrow(&fd));
+        self.adopt(fd, Medium::Stream)
     }
 
     /// Takes `socket`, which the caller gives, as [`Resources::adopt`] does. The socket can skip its
@@ -1845,6 +1865,8 @@ impl Resources {
         #[cfg(linux_kernel)]
         {
             self.accepts.release(resource);
+            #[cfg(local_io)]
+            self.steered.retain(|steered| steered.listener != resource);
             slot.zero_copy = zero_copy::Socket::Fresh;
         }
         slot.generation = slot.generation.wrapping_add(1);
@@ -4478,20 +4500,19 @@ fn finish(
                 {
                     resources.accepts.hint(listener, peer, *peer_len);
                 }
-                // The connection of a listener that no driver owns stays a plain descriptor.
-                if abandoned || tag.resource.is_none() {
-                    *connection = Some(fd);
-                } else {
-                    match resources.adopt(fd, Medium::Stream) {
+                match tag.resource {
+                    Some(listener) if !abandoned => match resources.accept(listener, fd) {
                         Ok(stream) => held.accepted = Some(stream),
                         // With no free resource slot, or no registration, the listener keeps the
                         // connection for the next accept, and this one gives `OutOfMemory`.
                         Err((_, fd)) => {
-                            if let Some(listener) = tag.resource.and_then(|listener| resources.get(listener)) {
+                            if let Some(listener) = resources.get(listener) {
                                 listener.directions.keep_connection(fd, *peer, *peer_len);
                             }
                         }
-                    }
+                    },
+                    // The connection of a listener that no driver owns stays a plain descriptor.
+                    _ => *connection = Some(fd),
                 }
             }
         }

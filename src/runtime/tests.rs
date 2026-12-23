@@ -478,6 +478,60 @@ fn dedicated_placement_pins_each_worker_to_one_cpu_of_its_own_physical_core() {
     assert_eq!(pinned, cores, "each worker has its own physical core");
 }
 
+/// A group of pinned workers gives each connection to the worker on whose CPU it arrives, while
+/// each of these CPUs gets its share. When each connection arrives on one CPU, the kernel spreads
+/// them again, so the other worker does not starve. A connection of a client on this host arrives
+/// on the CPU of the client.
+#[test]
+#[cfg(linux_kernel)]
+fn a_pinned_tcp_group_steers_the_connections_to_their_cpus_and_starves_no_worker() {
+    use std::io::Read as _;
+
+    let allowed = sys::affinity().unwrap();
+    let mut cpus = allowed.iter();
+    let cpus = [cpus.next().unwrap(), cpus.next().unwrap()];
+    let runtime = Runtime::builder()
+        .local_workers(2)
+        .placement(Placement::Exact(cpus.into()), Selection::Strict)
+        .build()
+        .unwrap();
+    let mut handle = runtime.handle().unwrap();
+    let serve = |worker: WorkerId, mut listener: crate::local::TcpListener| async move {
+        loop {
+            let (mut stream, _peer) = listener.accept().unwrap().await.unwrap().unwrap();
+            let name = alloc::vec![u8::try_from(worker.index()).unwrap()];
+            stream.send(name.into()).unwrap().await.unwrap().0.unwrap();
+        }
+    };
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let group = runtime
+        .block_on(handle.tcp_group(loopback, driver::TcpOptions::default(), serve))
+        .unwrap()
+        .unwrap();
+    // The worker that serves a client on `cpu`.
+    let connect = |cpu: u32| {
+        let mut only = CpuSet::new();
+        only.insert(cpu);
+        sys::bind(&only).unwrap();
+        let mut worker = [u8::MAX];
+        let mut client = std::net::TcpStream::connect(group.local_addr()).unwrap();
+        client.read_exact(&mut worker).unwrap();
+        worker[0]
+    };
+    // The first decision comes after 64 connections. Each listener follows it at its next accept.
+    for _ in 0..64 {
+        let _workers = cpus.map(connect);
+    }
+    for _ in 0..32 {
+        assert_eq!(cpus.map(connect), [0, 1]);
+    }
+    for _ in 0..256 {
+        connect(cpus[0]);
+    }
+    let other = (0..100).filter(|_| connect(cpus[0]) == 1).count();
+    assert!(other >= 20, "worker 1 got {other} of 100 connections");
+}
+
 /// An exact CPU that is not in the CPU set of the process runs its worker unpinned with the
 /// fallback in the report, and a strict selection refuses the plan before a worker starts.
 #[test]

@@ -5,7 +5,7 @@
 //! With `--slice MILLISECONDS`, the client also gives the 99.9th percentile of each slice of the
 //! window, by the scheduled instant of each request, so a short stall of the server shows.
 //!
-//! With `--bytes 64|4096`, each request repeats its worker, stream and scheduled instant.
+//! With `--bytes 16..4096`, each request repeats its worker, stream and scheduled instant.
 //! Verification uses the exact bytes sent, even across split or combined replies.
 //!
 //! With `--rate saturate` and `--bytes`, keep one request per stream outstanding.
@@ -112,9 +112,9 @@ impl Plan {
             return Err("use --rate saturate with --bytes and persistent streams without slices".into());
         }
         if let Some(bytes) = plan.bytes
-            && (!matches!(bytes, 64 | 4096) || plan.connect_burst.is_some())
+            && (!(16..=4096).contains(&bytes) || plan.connect_burst.is_some())
         {
-            return Err("use --bytes 64 or 4096 without --connect-burst".into());
+            return Err("use --bytes 16 to 4096 without --connect-burst".into());
         }
         if let Some(burst) = plan.connect_burst
             && (plan.per_stream != 0

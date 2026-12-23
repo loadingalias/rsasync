@@ -11,12 +11,12 @@
 #     bash probe/run-pair.sh
 #
 # A case of `PROBE_CASES` is `<server>:<connections>:<requests/s>`. `rsasync` has one local worker with
-# `Placement::Dedicated` on each of the first four CPUs (`PROBE_CPUS`), and `tokio` has one
+# `Placement::Dedicated` and multishot receives on each of the first four CPUs (`PROBE_CPUS`), and `tokio` has one
 # `current_thread` runtime on each of these CPUs. `movable` has one movable worker for each CPU of the
 # host, and `tokio-mt` has one work-stealing runtime with as many threads. For these two, a fourth field
 # gives the time in µs that a handler holds its worker for each request: an echo alone does not show the
 # wait behind a long poll (R432). This script builds the Tokio server outside the repository with the
-# same compiler. A request has 1,024 bytes, or 64 or 4096 with `PROBE_BYTES`.
+# same compiler and profile. A request has 1,024 bytes, or 16 to 4096 with `PROBE_BYTES`.
 #
 # With `saturate` in place of the rate, a case has two windows on one server, and it needs `PROBE_BYTES`.
 # In the first, each connection always has one request outstanding, which gives the rate at saturation.
@@ -45,8 +45,8 @@ warmup="${PROBE_WARMUP:-1}"
 window="${PROBE_WINDOW:-4}"
 bytes="${PROBE_BYTES:-}"
 server_cpus="0-$((${PROBE_CPUS:-4} - 1))"
-build_env=""
-[ -z "${PROBE_PROFILE:-}" ] || build_env='CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes"'
+build_env='CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1'
+[ -z "${PROBE_PROFILE:-}" ] || build_env+=' CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes"'
 
 hosts="$(~/dev-machines/dev-machine nodes rsasync "$target" --live | sed -n 's/^[0-9][0-9]*=//p')"
 server="$(sed -n 1p <<<"$hosts")"
@@ -86,9 +86,6 @@ edition = "2024"
 [dependencies]
 libc = "=0.2.191"
 tokio = { version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread"] }
-
-[profile.release]
-codegen-units = 1
 EOF
 on "$server" 'cat > ~/tokio-echo/src/main.rs' <<'EOF'
 //! A Tokio echo server with one task for each connection: one `current_thread` runtime on each of
@@ -230,7 +227,7 @@ done
 start_server() {
     local command probe=rsasync/target/release/probe tokio=tokio-echo/target/release/tokio-echo
     case "$1" in
-        rsasync) command="taskset -c $server_cpus $probe server --workers $((${server_cpus#0-} + 1)) --port $port --completions 64" ;;
+        rsasync) command="taskset -c $server_cpus $probe server --workers $((${server_cpus#0-} + 1)) --port $port --completions 64 --receives multi" ;;
         tokio) command="taskset -c $server_cpus $tokio $((${server_cpus#0-} + 1)) $port" ;;
         movable) command="$probe server --workers 0 --movable $cpus --echo movable --port $port --completions 64${2:+ --stall $2:1}" ;;
         tokio-mt) command="$tokio $cpus $port ${2:-0}" ;;

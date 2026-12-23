@@ -360,6 +360,27 @@ socket into the reuse-port group of a member and receive part of its connections
 [socket(7)](https://man7.org/linux/man-pages/man7/socket.7.html)). Run a group under a user that no
 untrusted process shares.
 
+### Keep each connection on the CPU of its packets
+
+On Linux, a TCP group whose workers are pinned (`Placement::Dedicated` or `Exact`) steers its
+connections: each worker accepts the connections whose packets arrive on its CPU. One CPU then does
+the network work and the tasks of a connection. With one network queue for each worker, an echo
+served [6% and 12% more requests](scheduling.md#cpu-time-of-a-local-request) than Tokio on two hosts.
+
+The group steers only while each worker gets its share of the connections. Else the kernel spreads
+them, so no worker starves. The group follows a change, such as an interrupt that moves.
+
+To use it on a host that the process owns, as root:
+
+1. Give the network one queue for each worker: `ethtool -L <interface> combined <workers>`.
+2. Stop `irqbalance`, which moves the interrupts.
+3. Write the CPU of each worker to `/proc/irq/<interrupt>/smp_affinity_list` of its queue.
+   `/proc/interrupts` gives the interrupts.
+4. Select these CPUs with `Placement::Exact(cpus)`.
+
+Linux 6.2, 6.1.2, and 5.15.86 are the first releases that steer. An earlier kernel spreads the
+connections.
+
 ## Placement
 
 `Placement` selects where the workers run. The physics of the choice: a worker that runs far from

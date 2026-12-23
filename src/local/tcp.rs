@@ -82,6 +82,17 @@ impl TcpListener {
         })))
     }
 
+    /// Steers the listener with the others of its group ([`driver::Spread`]). This thread runs
+    /// `worker`, which is pinned to `cpu`.
+    #[cfg(linux_kernel)]
+    pub(crate) fn steer(&self, worker: u32, cpu: u32, spread: &crate::sync::Arc<driver::Spread>) {
+        // The listener bound on this thread, so its driver is here.
+        drop(call(|driver| {
+            driver.steer(&self.inner.resource, worker, cpu, spread);
+            Ok(())
+        }));
+    }
+
     /// The options of the socket, with the values of the kernel.
     ///
     /// # Errors

@@ -10,7 +10,7 @@ use core::net::SocketAddr;
 use std::io;
 
 use super::{Handle, WorkerId};
-use crate::capacity::Exhausted;
+use crate::capacity::{Budget, Exhausted};
 use crate::channel::{self, oneshot};
 use crate::driver::{self, TcpOptions, UdpOptions};
 use crate::local::{Operation, TcpListener, UdpSocket};
@@ -150,7 +150,9 @@ impl Member for UdpSocket {
 impl Handle {
     /// Binds one TCP listener on each local worker, in one reuse-port group at `address`, and then
     /// runs the future that `serve` makes there with the index of the worker and its listener. The
-    /// kernel spreads the connections between the listeners.
+    /// kernel spreads the connections between the listeners. On Linux 6.2 and later, each worker
+    /// that is pinned to one CPU gets the connections whose packets arrive on that CPU, while each
+    /// worker gets its share of them.
     ///
     /// The bind of worker 0 comes first, so a port 0 gives one port to each member. No member runs
     /// `serve` before each member bound and got its start. A drop of the future before its end
@@ -171,7 +173,33 @@ impl Handle {
         F: Future + 'static,
         F::Output: Send + 'static,
     {
+        #[cfg(linux_kernel)]
+        let serve = {
+            let workers = self.workers();
+            let spread = driver::Spread::new(workers, self.budget()?)
+                .map_err(GroupError::Budget)?
+                .ok_or(GroupError::Allocation)?;
+            move |worker: WorkerId, listener: TcpListener| {
+                // Only a pinned worker stays on the CPU of its connections.
+                if workers > 1
+                    && let Ok(cpus) = super::sys::affinity()
+                    && cpus.len() == 1
+                    && let Some(cpu) = cpus.iter().next()
+                {
+                    listener.steer(worker.index(), cpu, &spread);
+                }
+                serve(worker, listener)
+            }
+        };
         group(self, address, options, serve).await
+    }
+
+    /// The budget that each worker charges.
+    fn budget(&self) -> Result<&Budget, GroupError> {
+        let first = self.lifecycle.routes().first();
+        first
+            .map(|route| route.placer.budget())
+            .ok_or(GroupError::Spawn(WorkerId::new(0), task::Reason::NoWorker))
     }
 
     /// Binds one UDP socket on each local worker, in one reuse-port group at `address`, as
@@ -211,14 +239,7 @@ where
 {
     let options = M::shared(options);
     let workers = handle.workers();
-    let Some(budget) = handle
-        .lifecycle
-        .routes()
-        .first()
-        .map(|route| route.placer.budget().clone())
-    else {
-        return Err(GroupError::Spawn(WorkerId::new(0), task::Reason::NoWorker));
-    };
+    let budget = handle.budget()?.clone();
     // The start signals are state of the runtime, so the budget pays for their list. The list of
     // the tasks goes to the caller, so no charge pays for it, but a refusal of its memory still
     // refuses the group.
