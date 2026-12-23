@@ -257,7 +257,8 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backe
                 })
             };
             let start = std::time::Instant::now();
-            while !done.load(core::sync::atomic::Ordering::Acquire) {
+            // The peer can read the last byte before a turn takes the completion of its send.
+            while !done.load(core::sync::atomic::Ordering::Acquire) || stream.accepted().unwrap().bytes < end {
                 assert!(
                     start.elapsed() < core::time::Duration::from_secs(20),
                     "the peer read no end"
