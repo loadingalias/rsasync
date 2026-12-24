@@ -1,7 +1,11 @@
-//! The submission and completion queues of a driver: the io_uring ring, or the epoll poller, on
-//! Linux, the kqueue poller on macOS, and the completion port on Windows. The pollers and the port
-//! take the entries of a ring and post the completions that a ring posts for them.
+//! The submission and completion queues of a driver: an io_uring ring, or the [`Queues`] of a backend
+//! with no ring of the kernel. That backend is the epoll poller on Linux, the kqueue poller on macOS,
+//! and the completion port on Windows. It takes the entries of a ring and posts the completions that
+//! a ring posts for them.
 
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use core::task::{Context, Poll, Waker};
 use std::io;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
@@ -9,32 +13,159 @@ use std::os::fd::BorrowedFd;
 use std::os::fd::OwnedFd;
 
 #[cfg(target_os = "windows")]
-use super::iocp::{self, Port, Token};
+use super::iocp::{Port as Soft, Token};
 #[cfg(unix)]
-use super::poller::{self, Poller, Token};
+use super::poller::{Poller as Soft, Token};
+use super::{ECANCELED, out_of_memory};
+use crate::blocking::Waiter;
+use crate::memory::room;
 #[cfg(linux_kernel)]
 use crate::uring::Ring;
-use crate::uring::{BufferRing, Cqe, Sqe};
+use crate::uring::{BufferRing, Cqe, Group, Sqe, sys};
 
 /// The queues of the backend of a driver.
 #[derive(Debug)]
 pub(crate) enum Queue {
     #[cfg(linux_kernel)]
     Ring(Ring),
-    #[cfg(unix)]
-    Poller(Poller),
-    #[cfg(target_os = "windows")]
-    Port(Port),
+    /// The poller on Unix, and the port on Windows.
+    Soft(Soft),
+}
+
+/// The queues of a poller or a port.
+pub(super) struct Queues {
+    /// The pushed entries, with their resources, which the next submit takes.
+    pub(super) pushed: VecDeque<(Sqe, Option<Token>)>,
+    pub(super) entries: u32,
+    /// The free slots of the entries in flight: at the start, each one.
+    pub(super) free: Vec<u32>,
+    pub(super) completions: VecDeque<Cqe>,
+    /// The buffers of the selecting receives.
+    pub(super) group: Option<Group>,
+    /// The jobs of the blocking service that run file entries, and the waker of the driver.
+    jobs: Vec<(u64, Waiter<i32>)>,
+    waker: Option<Waker>,
+    /// The last wait filled its array of events, so events can remain.
+    pub(super) full: bool,
+}
+
+impl Queues {
+    /// Queues of `entries` entries, rounded up to a power of two as a ring does, with slots for
+    /// `completions` entries in flight and room for `jobs` file jobs.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for too many entries, or `OutOfMemory`.
+    pub(super) fn new(entries: u32, completions: u32, jobs: u32) -> io::Result<Self> {
+        let entries = entries.checked_next_power_of_two().ok_or(io::ErrorKind::InvalidInput)?;
+        let completions = completions.max(entries);
+        let mut free = room(completions as usize).map_err(out_of_memory)?;
+        free.extend((0..completions).rev());
+        Ok(Self {
+            pushed: VecDeque::from(room(entries as usize).map_err(out_of_memory)?),
+            entries,
+            free,
+            completions: VecDeque::from(room((completions + jobs) as usize).map_err(out_of_memory)?),
+            group: None,
+            jobs: room(jobs as usize).map_err(out_of_memory)?,
+            waker: None,
+            full: false,
+        })
+    }
+
+    /// Copies `entry` of the resource `token` to the submission queue, unless it is full. The next
+    /// submit takes it.
+    pub(super) fn push(&mut self, entry: &Sqe, token: Option<Token>) -> Result<(), ()> {
+        if self.unsubmitted() >= self.entries {
+            return Err(());
+        }
+        self.pushed.push_back((*entry, token));
+        Ok(())
+    }
+
+    fn unsubmitted(&self) -> u32 {
+        u32::try_from(self.pushed.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The number of ready completions.
+    pub(super) fn ready_len(&self) -> u32 {
+        u32::try_from(self.completions.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The length of the next chain, or 0 when its last entry is not pushed yet or when it has no
+    /// room in flight. An entry posts at most one completion, and a zero-copy send keeps its slot for
+    /// its second one, the notice. That one and the file jobs together use at most one more place for
+    /// each operation, so the completion queue keeps its bound.
+    pub(super) fn chain(&self) -> usize {
+        self.pushed
+            .iter()
+            .position(|(sqe, _)| sqe.flags & sys::IOSQE_IO_LINK == 0)
+            .map(|last| last + 1)
+            .filter(|chain| self.free.len() >= chain + self.completions.len())
+            .unwrap_or(0)
+    }
+
+    /// Takes the next pushed entry, its resource and a free slot.
+    pub(super) fn take(&mut self) -> Option<(Sqe, Option<Token>, u32)> {
+        let index = self.free.pop()?;
+        let (sqe, token) = self.pushed.pop_front()?;
+        Some((sqe, token, index))
+    }
+
+    /// Takes the waiter of a job that runs the file entry of `user_data` on the blocking service.
+    /// `waker` wakes the driver when the job returns, and the backend then posts its completion.
+    pub(super) fn add_job(&mut self, user_data: u64, waiter: Waiter<i32>, waker: &Waker) {
+        if self.waker.is_none() {
+            self.waker = Some(waker.clone());
+        }
+        // The list has room for each operation, and each one has at most one job.
+        self.jobs.push((user_data, waiter));
+    }
+
+    /// Polls the job of each file entry, and posts the completion of each one that returned.
+    pub(super) fn poll_jobs(&mut self) {
+        let Some(waker) = self.waker.as_ref() else {
+            return;
+        };
+        let cx = Context::from_waker(waker);
+        let mut index = 0;
+        while let Some((user_data, waiter)) = self.jobs.get_mut(index) {
+            match waiter.poll(&cx) {
+                Poll::Ready(result) => {
+                    let user_data = *user_data;
+                    self.jobs.swap_remove(index);
+                    self.completions.push_back(Cqe {
+                        user_data,
+                        res: result.unwrap_or(-ECANCELED),
+                        flags: 0,
+                    });
+                }
+                Poll::Pending => index += 1,
+            }
+        }
+    }
+}
+
+// Not derived: the queues are arrays of the size of the limits of the driver.
+impl core::fmt::Debug for Queues {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Queues")
+            .field("entries", &self.entries)
+            .field("unsubmitted", &self.pushed.len())
+            .field("free", &self.free.len())
+            .field("completions", &self.completions.len())
+            .field("jobs", &self.jobs.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The ready completions of a backend, in order.
 pub(crate) enum Completions<'a> {
     #[cfg(linux_kernel)]
     Ring(crate::uring::Completions<'a>),
-    #[cfg(unix)]
-    Poller(poller::Completions<'a>),
-    #[cfg(target_os = "windows")]
-    Port(iocp::Completions<'a>),
+    /// Each completion leaves the queue as the iterator gives it, so one that it does not give stays
+    /// for the next take.
+    Soft(&'a mut VecDeque<Cqe>),
 }
 
 #[cfg(linux_kernel)]
@@ -55,10 +186,7 @@ impl Iterator for Completions<'_> {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(completions) => completions.next(),
-            #[cfg(unix)]
-            Self::Poller(completions) => completions.next(),
-            #[cfg(target_os = "windows")]
-            Self::Port(completions) => completions.next(),
+            Self::Soft(completions) => completions.pop_front(),
         }
     }
 }
@@ -78,10 +206,7 @@ impl Queue {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => unsafe { ring.push(entry) }.map_err(drop),
             // The call takes a copy, so the entry for a ring stays in registers.
-            #[cfg(unix)]
-            Self::Poller(poller) => poller.push(&{ entry }, token()).map_err(drop),
-            #[cfg(target_os = "windows")]
-            Self::Port(port) => port.push(entry, token()).map_err(drop),
+            Self::Soft(soft) => soft.queues.push(&{ entry }, token()),
         }
     }
 
@@ -91,10 +216,7 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.submit(wait),
-            #[cfg(unix)]
-            Self::Poller(poller) => poller.submit(wait),
-            #[cfg(target_os = "windows")]
-            Self::Port(port) => port.submit(wait),
+            Self::Soft(soft) => soft.submit(wait),
         }
     }
 
@@ -106,10 +228,7 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.submit_until(wait, until),
-            #[cfg(unix)]
-            Self::Poller(poller) => poller.submit_until(wait, until),
-            #[cfg(target_os = "windows")]
-            Self::Port(port) => port.submit_until(wait, until),
+            Self::Soft(soft) => soft.submit_until(wait, until),
         }
     }
 
@@ -119,10 +238,7 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.needs_enter(),
-            #[cfg(unix)]
-            Self::Poller(_) => true,
-            #[cfg(target_os = "windows")]
-            Self::Port(_) => true,
+            Self::Soft(_) => true,
         }
     }
 
@@ -142,10 +258,7 @@ impl Queue {
                         || ring.submit_timeout(1, core::time::Duration::ZERO).is_err()
                         || ring.ready_len() > 0)
             }
-            #[cfg(unix)]
-            Self::Poller(poller) => poller.more(),
-            #[cfg(target_os = "windows")]
-            Self::Port(port) => port.more(),
+            Self::Soft(soft) => soft.queues.full,
         }
     }
 
@@ -153,10 +266,7 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.entries(),
-            #[cfg(unix)]
-            Self::Poller(poller) => poller.entries(),
-            #[cfg(target_os = "windows")]
-            Self::Port(port) => port.entries(),
+            Self::Soft(soft) => soft.queues.entries,
         }
     }
 
@@ -164,10 +274,7 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.room(),
-            #[cfg(unix)]
-            Self::Poller(poller) => poller.room(),
-            #[cfg(target_os = "windows")]
-            Self::Port(port) => port.room(),
+            Self::Soft(soft) => soft.queues.entries.saturating_sub(soft.queues.unsubmitted()),
         }
     }
 
@@ -175,10 +282,7 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.unsubmitted(),
-            #[cfg(unix)]
-            Self::Poller(poller) => poller.unsubmitted(),
-            #[cfg(target_os = "windows")]
-            Self::Port(port) => port.unsubmitted(),
+            Self::Soft(soft) => soft.queues.unsubmitted(),
         }
     }
 
@@ -192,10 +296,7 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.ready_len(),
-            #[cfg(unix)]
-            Self::Poller(poller) => poller.ready_len(),
-            #[cfg(target_os = "windows")]
-            Self::Port(port) => port.ready_len(),
+            Self::Soft(soft) => soft.queues.ready_len(),
         }
     }
 
@@ -203,10 +304,7 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => Completions::Ring(ring.completions()),
-            #[cfg(unix)]
-            Self::Poller(poller) => Completions::Poller(poller.completions()),
-            #[cfg(target_os = "windows")]
-            Self::Port(port) => Completions::Port(port.completions()),
+            Self::Soft(soft) => Completions::Soft(&mut soft.queues.completions),
         }
     }
 
@@ -216,14 +314,14 @@ impl Queue {
     pub(crate) fn readable<'a>(&'a self, wake: BorrowedFd<'a>) -> BorrowedFd<'a> {
         match self {
             Self::Ring(_) => wake,
-            Self::Poller(poller) => poller.fd(),
+            Self::Soft(poller) => poller.fd(),
         }
     }
 
     /// The descriptor that a host reactor waits for: the kqueue.
     #[cfg(target_vendor = "apple")]
     pub(crate) fn readable(&self) -> BorrowedFd<'_> {
-        let Self::Poller(poller) = self;
+        let Self::Soft(poller) = self;
         poller.fd()
     }
 
@@ -233,7 +331,7 @@ impl Queue {
     pub(crate) fn number(&self) -> std::os::fd::RawFd {
         match self {
             Self::Ring(ring) => ring.fd(),
-            Self::Poller(poller) => std::os::fd::AsRawFd::as_raw_fd(&poller.fd()),
+            Self::Soft(poller) => std::os::fd::AsRawFd::as_raw_fd(&poller.fd()),
         }
     }
 
@@ -253,7 +351,7 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.duplicate(),
-            Self::Poller(poller) => poller.fd().try_clone_to_owned(),
+            Self::Soft(poller) => poller.fd().try_clone_to_owned(),
         }
     }
 
@@ -262,16 +360,9 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => BufferRing::register(ring, entries, group),
-            #[cfg(unix)]
-            Self::Poller(poller) => {
+            Self::Soft(soft) => {
                 let buffers = BufferRing::unregistered(entries, group)?;
-                poller.provide_group(buffers.base(), entries);
-                Ok(buffers)
-            }
-            #[cfg(target_os = "windows")]
-            Self::Port(port) => {
-                let buffers = BufferRing::unregistered(entries, group)?;
-                port.provide_group(buffers.base(), entries);
+                soft.queues.group = Some(Group::new(buffers.base(), entries));
                 Ok(buffers)
             }
         }
@@ -283,15 +374,8 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(ring) => buffers.unregister(ring),
-            #[cfg(unix)]
-            Self::Poller(poller) => {
-                poller.release_group();
-                buffers.free();
-                Ok(())
-            }
-            #[cfg(target_os = "windows")]
-            Self::Port(port) => {
-                port.release_group();
+            Self::Soft(soft) => {
+                soft.queues.group = None;
                 buffers.free();
                 Ok(())
             }
@@ -303,7 +387,7 @@ impl Queue {
     pub(crate) const fn as_ring(&self) -> Option<&Ring> {
         match self {
             Self::Ring(ring) => Some(ring),
-            Self::Poller(_) => None,
+            Self::Soft(_) => None,
         }
     }
 
@@ -313,7 +397,7 @@ impl Queue {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(_) => true,
-            Self::Poller(poller) => poller.take_woken(),
+            Self::Soft(poller) => poller.take_woken(),
         }
     }
 
@@ -322,24 +406,23 @@ impl Queue {
     pub(crate) fn ring(&mut self) -> Option<&mut Ring> {
         match self {
             Self::Ring(ring) => Some(ring),
-            Self::Poller(_) => None,
+            Self::Soft(_) => None,
         }
     }
 
     /// The port.
     #[cfg(target_os = "windows")]
-    pub(crate) fn port(&mut self) -> &mut Port {
-        let Self::Port(port) = self;
+    pub(crate) fn port(&mut self) -> &mut Soft {
+        let Self::Soft(port) = self;
         port
     }
 
-    /// The poller.
-    #[cfg(unix)]
-    pub(crate) fn poller(&mut self) -> Option<&mut Poller> {
+    /// The queues of a poller or a port.
+    pub(super) fn soft(&mut self) -> Option<&mut Queues> {
         match self {
             #[cfg(linux_kernel)]
             Self::Ring(_) => None,
-            Self::Poller(poller) => Some(poller),
+            Self::Soft(soft) => Some(&mut soft.queues),
         }
     }
 }

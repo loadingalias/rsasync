@@ -389,8 +389,7 @@ impl Control<'_> {
     /// event in a later turn, with no abort of the connection and no wait that holds the thread.
     #[cfg(all(movable_io, target_os = "windows"))]
     pub fn fail_next_association(&mut self) {
-        let super::queue::Queue::Port(port) = &mut *self.queue;
-        port.fail_next_association();
+        self.queue.port().fail_next_association();
     }
 
     /// The results of the completions of `id` that the driver took from the backend and did not

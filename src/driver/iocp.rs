@@ -97,15 +97,13 @@ pub(crate) mod sys;
 mod tests;
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
 use core::mem;
-use core::ptr::{self, NonNull};
+use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::task::{Context, Waker};
 use std::io;
 use std::os::windows::io::{
     AsRawHandle as _, AsRawSocket as _, AsSocket, BorrowedSocket, FromRawHandle as _, FromRawSocket as _,
@@ -116,11 +114,11 @@ use std::sync::OnceLock;
 use rssocket::{AF_INET, AF_INET6, SaFamily, SockAddrStorage};
 use sys::{Overlapped, OverlappedEntry};
 
-use crate::blocking::Waiter;
+use super::queue::Queues;
 use crate::driver::{Close, Delivery, filled, out_of_memory};
-use crate::memory::{items, room};
+use crate::memory::room;
 use crate::uring::sys as ring;
-use crate::uring::{Cqe, Group, Sqe};
+use crate::uring::{Cqe, Sqe};
 
 /// The key of the association of each socket and file.
 const SOCKET: usize = 0;
@@ -577,10 +575,6 @@ fn installed(socket: BorrowedSocket<'_>) -> bool {
     asked != sys::SOCKET_ERROR && base == raw
 }
 
-/// The submission queue is full.
-#[derive(Debug)]
-pub(crate) struct Full;
-
 /// An entry that the port took and that has not completed.
 #[derive(Debug)]
 struct Slot {
@@ -661,9 +655,7 @@ pub(crate) struct Port {
     draining: bool,
     /// The slots whose next entry of the ring waits for the end of the drain.
     later: Vec<u32>,
-    /// The entries that the driver pushed, with their sockets, which the next submit takes.
-    queue: VecDeque<(Sqe, Option<Token>)>,
-    entries: u32,
+    pub(super) queues: Queues,
     /// The `OVERLAPPED` of each slot. The kernel writes it until the packet of its call, so the
     /// array never moves, and it leaks when the port drops before each packet came.
     overlapped: Box<[UnsafeCell<Overlapped>]>,
@@ -681,17 +673,9 @@ pub(crate) struct Port {
     #[cfg(feature = "movable")]
     fail_association: bool,
     slots: Vec<Option<Slot>>,
-    free: Vec<u32>,
-    completions: VecDeque<Cqe>,
-    group: Option<Group>,
     events: Vec<OverlappedEntry>,
-    /// The last wait filled the event array, so packets can remain.
-    full: bool,
     /// A submission took a wake since the last turn or wait.
     woken: bool,
-    /// The jobs of the blocking service that run file entries, and the waker of the driver.
-    jobs: Vec<(u64, Waiter<i32>)>,
-    waker: Option<Waker>,
 }
 
 impl Port {
@@ -700,13 +684,11 @@ impl Port {
     ///
     /// # Errors
     ///
-    /// The error of `WSAStartup` or of `CreateIoCompletionPort`, or `InvalidInput` for 0 entries.
+    /// The error of `WSAStartup` or of `CreateIoCompletionPort`, or the error of [`Queues::new`].
     #[expect(unsafe_code, reason = "the call returns a new handle")]
     pub(crate) fn new(entries: u32, completions: u32, jobs: u32) -> io::Result<Self> {
-        let entries = entries
-            .checked_next_power_of_two()
-            .filter(|&entries| entries > 0)
-            .ok_or(io::ErrorKind::InvalidInput)?;
+        let queues = Queues::new(entries, completions, jobs)?;
+        let slots = queues.free.len();
         startup()?;
         // SAFETY: with no file handle, the call makes a new port and names no memory. One thread,
         // the thread of the driver, takes its packets.
@@ -723,9 +705,6 @@ impl Port {
         }
         // SAFETY: the call gave a new handle that nothing else owns.
         let port = unsafe { OwnedHandle::from_raw_handle(port) };
-        let completions = completions.max(entries);
-        let mut free = room(completions as usize).map_err(out_of_memory)?;
-        free.extend((0..completions).rev());
         let shared = Arc::try_new(Shared {
             port,
             posted: AtomicBool::new(false),
@@ -737,19 +716,15 @@ impl Port {
             rio: None,
             draining: false,
             // Each slot waits at most once in a drain of the ring of the files.
-            later: room(completions as usize).map_err(out_of_memory)?,
-            queue: VecDeque::from(room(entries as usize).map_err(out_of_memory)?),
-            entries,
-            overlapped: items(completions, |_| UnsafeCell::new(idle())).map_err(out_of_memory)?,
-            waits: items(completions, |_| None).map_err(out_of_memory)?,
+            later: room(slots).map_err(out_of_memory)?,
+            queues,
+            overlapped: filled(slots, || UnsafeCell::new(idle())).map_err(out_of_memory)?.into(),
+            waits: filled(slots, || None).map_err(out_of_memory)?.into(),
             timers: [None, None],
-            unarmed: room(completions as usize).map_err(out_of_memory)?,
+            unarmed: room(slots).map_err(out_of_memory)?,
             #[cfg(feature = "movable")]
             fail_association: false,
-            slots: filled(completions as usize, || None).map_err(out_of_memory)?,
-            free,
-            completions: VecDeque::from(room((completions + jobs) as usize).map_err(out_of_memory)?),
-            group: None,
+            slots: filled(slots, || None).map_err(out_of_memory)?,
             events: filled(EVENTS, || OverlappedEntry {
                 key: 0,
                 overlapped: ptr::null_mut(),
@@ -757,10 +732,7 @@ impl Port {
                 bytes: 0,
             })
             .map_err(out_of_memory)?,
-            full: false,
             woken: false,
-            jobs: room(jobs as usize).map_err(out_of_memory)?,
-            waker: None,
         })
     }
 
@@ -786,70 +758,9 @@ impl Port {
         }
     }
 
-    /// Copies `entry` of the socket of `token` to the submission queue. The next submit takes it.
-    pub(crate) fn push(&mut self, entry: Sqe, token: Option<Token>) -> Result<(), Full> {
-        if self.queue.len() >= self.entries as usize {
-            return Err(Full);
-        }
-        self.queue.push_back((entry, token));
-        Ok(())
-    }
-
-    /// The entries of the submission queue.
-    pub(crate) const fn entries(&self) -> u32 {
-        self.entries
-    }
-
-    /// The entries that the submission queue has room for.
-    pub(crate) fn room(&self) -> u32 {
-        self.entries
-            .saturating_sub(u32::try_from(self.queue.len()).unwrap_or(u32::MAX))
-    }
-
-    /// The pushed entries that the port has not taken.
-    pub(crate) fn unsubmitted(&self) -> u32 {
-        u32::try_from(self.queue.len()).unwrap_or(u32::MAX)
-    }
-
-    /// The number of ready completions.
-    pub(crate) fn ready_len(&self) -> u32 {
-        u32::try_from(self.completions.len()).unwrap_or(u32::MAX)
-    }
-
-    /// Whether packets can remain after the last wait, because it filled its array.
-    pub(crate) const fn more(&self) -> bool {
-        self.full
-    }
-
     /// The driver now checks the work of each source of a wake.
     pub(crate) fn clear_wake(&mut self) {
         self.woken = false;
-    }
-
-    /// Takes the ready completions, in order.
-    pub(crate) fn completions(&mut self) -> Completions<'_> {
-        Completions(&mut self.completions)
-    }
-
-    /// Takes the buffer ring at `base` with `entries` entries, a power of two, as the buffers of
-    /// the selecting receives. The memory stays until [`Port::release_group`].
-    pub(crate) fn provide_group(&mut self, base: NonNull<u8>, entries: u16) {
-        self.group = Some(Group::new(base, entries));
-    }
-
-    /// Ends the use of the buffer ring of [`Port::provide_group`].
-    pub(crate) fn release_group(&mut self) {
-        self.group = None;
-    }
-
-    /// Takes the waiter of a job that runs the file entry of `user_data` on the blocking service.
-    /// The port posts its completion when it returns. `waker` wakes the driver at that return.
-    pub(crate) fn add_job(&mut self, user_data: u64, waiter: Waiter<i32>, waker: &Waker) {
-        if self.waker.is_none() {
-            self.waker = Some(waker.clone());
-        }
-        // The list has room for each operation, and each one has at most one job.
-        self.jobs.push((user_data, waiter));
     }
 
     /// Takes the entries of the submission queue and starts each one, takes the packets and the
@@ -878,14 +789,14 @@ impl Port {
         self.submit_ring()?;
         let mut woke = self.poll(0)?;
         self.look();
-        self.poll_jobs();
+        self.queues.poll_jobs();
         // A submit to make room can take a wake between the last turn and the wait.
         if wait == 0 {
             self.woken |= woke;
             return Ok(taken);
         }
         woke |= mem::take(&mut self.woken);
-        while !woke && self.completions.len() < wait as usize {
+        while !woke && self.queues.ready_len() < wait {
             if let Some(until) = until {
                 let left = until.remaining();
                 if left.is_zero() {
@@ -911,52 +822,23 @@ impl Port {
             };
             woke = self.poll(timeout)?;
             self.look();
-            self.poll_jobs();
+            self.queues.poll_jobs();
         }
         Ok(taken)
-    }
-
-    /// Polls the job of each file entry, and posts the completion of each one that returned.
-    fn poll_jobs(&mut self) {
-        let Some(waker) = self.waker.as_ref() else {
-            return;
-        };
-        let cx = Context::from_waker(waker);
-        let mut index = 0;
-        while let Some((user_data, waiter)) = self.jobs.get_mut(index) {
-            match waiter.poll(&cx) {
-                core::task::Poll::Ready(result) => {
-                    let user_data = *user_data;
-                    self.jobs.swap_remove(index);
-                    self.completions.push_back(Cqe {
-                        user_data,
-                        res: result.unwrap_or(-super::ECANCELED),
-                        flags: 0,
-                    });
-                }
-                core::task::Poll::Pending => index += 1,
-            }
-        }
     }
 
     /// Takes each entry of the submission queue that has room in flight, and starts it.
     fn take(&mut self) -> u32 {
         let mut taken = 0;
         loop {
-            let chain = self
-                .queue
-                .iter()
-                .position(|(sqe, _)| sqe.flags & ring::IOSQE_IO_LINK == 0)
-                .map_or(0, |last| last + 1);
-            // Each entry in flight posts at most one completion, so the completion queue keeps its
-            // bound. A chain whose last entry is not pushed yet waits.
-            if chain == 0 || self.free.len() < chain + self.completions.len() {
+            let chain = self.queues.chain();
+            if chain == 0 {
                 return taken;
             }
             let mut head = None;
             let mut previous: Option<u32> = None;
             for _ in 0..chain {
-                let (Some((sqe, token)), Some(index)) = (self.queue.pop_front(), self.free.pop()) else {
+                let Some((sqe, token, index)) = self.queues.take() else {
                     return taken;
                 };
                 self.slots[index as usize] = Some(Slot {
@@ -1241,14 +1123,14 @@ impl Port {
             )
         };
         if taken == 0 {
-            self.full = false;
+            self.queues.full = false;
             let error = io::Error::last_os_error();
             return match error.raw_os_error() {
                 Some(sys::WAIT_TIMEOUT) => Ok(false),
                 _ => Err(error),
             };
         }
-        self.full = removed == capacity;
+        self.queues.full = removed == capacity;
         let mut woke = false;
         for event in 0..removed as usize {
             let OverlappedEntry {
@@ -1473,7 +1355,7 @@ impl Port {
         let Some((sqe, follows)) = self.slots[index as usize].as_ref().map(|slot| (slot.sqe, slot.follows)) else {
             return;
         };
-        let Some((address, len, bid)) = self.group.as_ref().and_then(|group| group.peek(0)) else {
+        let Some((address, len, bid)) = self.queues.group.as_ref().and_then(|group| group.peek(0)) else {
             self.post(index, -super::tcp::ENOBUFS, 0);
             return;
         };
@@ -1517,7 +1399,7 @@ impl Port {
             Returned::Pending => None,
         };
         if let Some(bytes) = taken {
-            if let Some(group) = self.group.as_mut() {
+            if let Some(group) = self.queues.group.as_mut() {
                 group.advance();
             }
             let flags = ring::IORING_CQE_F_BUFFER | (u32::from(bid) << ring::IORING_CQE_BUFFER_SHIFT);
@@ -1546,8 +1428,8 @@ impl Port {
         let Some(slot) = self.slots.get_mut(index as usize).and_then(Option::take) else {
             return;
         };
-        self.free.push(index);
-        self.completions.push_back(Cqe {
+        self.queues.free.push(index);
+        self.queues.completions.push_back(Cqe {
             user_data: slot.sqe.user_data,
             res: result,
             flags,
@@ -1745,10 +1627,7 @@ impl Port {
 impl core::fmt::Debug for Port {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Port")
-            .field("entries", &self.entries)
-            .field("unsubmitted", &self.queue.len())
-            .field("in_flight", &(self.slots.len() - self.free.len()))
-            .field("completions", &self.completions.len())
+            .field("queues", &self.queues)
             .field("ring", &self.ring.is_some())
             .finish_non_exhaustive()
     }
@@ -1767,17 +1646,6 @@ impl Drop for Port {
         {
             Box::leak(mem::take(&mut self.overlapped));
         }
-    }
-}
-
-/// The ready completions of a port. Each one leaves the queue when the driver takes it.
-pub(crate) struct Completions<'a>(&'a mut VecDeque<Cqe>);
-
-impl Iterator for Completions<'_> {
-    type Item = Cqe;
-
-    fn next(&mut self) -> Option<Cqe> {
-        self.0.pop_front()
     }
 }
 

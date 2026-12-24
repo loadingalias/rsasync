@@ -399,7 +399,7 @@ impl Port {
 
     /// A close destroys the request queue. Its unsubmitted entries cannot use it later.
     pub(in crate::driver) fn close_rio(&mut self, request: NonZeroUsize) {
-        for (sqe, token) in &mut self.queue {
+        for (sqe, token) in &mut self.queues.pushed {
             if token.is_some_and(|token| token.rio == Some(request)) {
                 sqe.fd = -1;
             }

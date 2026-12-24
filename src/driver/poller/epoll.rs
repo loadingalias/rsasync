@@ -228,8 +228,8 @@ impl OneShots {
     /// # Errors
     ///
     /// `OutOfMemory` when the allocator does not give the memory.
-    pub(super) fn new(entries: u32) -> io::Result<Self> {
-        let places = (entries as usize).saturating_mul(2).next_power_of_two();
+    pub(super) fn new(entries: usize) -> io::Result<Self> {
+        let places = entries.saturating_mul(2).next_power_of_two();
         Ok(Self {
             places: filled(places, || None).map_err(out_of_memory)?.into_boxed_slice(),
         })

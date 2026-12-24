@@ -1592,45 +1592,37 @@ impl Driver {
     }
 
     /// Binds a new TCP socket that no driver owns to `address` with `options`, and listens on it,
-    /// as [`Driver::bind`] does. The system calls end at once, so the operation is ready then.
-    /// [`socket`] gives its output.
+    /// as [`Driver::bind`] does. [`socket`] gives its output.
     pub(crate) fn bind_plain(&mut self, address: SocketAddr, options: TcpOptions) -> Result<Direction, Refused<()>> {
-        let (storage, len) = SockAddrStorage::new(address);
-        let tag = Tag::new(None, Kind::Bind);
-        let id = self.open(tag, 0, (), |(), held| held.payload = Payload::socket(storage, len))?;
-        match tcp::listening((storage, len), options) {
-            Ok((socket, (local, local_len))) => {
-                self.hold(id, |held| {
-                    held.payload = Payload::Socket {
-                        peer: local,
-                        peer_len: local_len,
-                        connection: Some(socket),
-                    };
-                });
-                self.complete_now(id, 0);
-            }
-            Err(error) => self.complete_now(id, tcp::errno(&error)),
-        }
-        Ok(Direction::of(self.completion(id, false), Kind::Bind))
+        self.bind_now(address, |address| tcp::listening(address, options))
     }
 
     /// Binds a new UDP socket that no driver owns to `address` with `options`, as
-    /// [`Driver::bind_udp`] does. The system calls end at once, so the operation is ready then.
-    /// [`udp_socket`] gives its output.
+    /// [`Driver::bind_udp`] does. [`udp_socket`] gives its output.
     pub(crate) fn bind_udp_plain(
         &mut self,
         address: SocketAddr,
         options: super::UdpOptions,
     ) -> Result<Direction, Refused<()>> {
+        self.bind_now(address, |address| super::udp::bound_now(address, options))
+    }
+
+    /// The operation of a `bind` to `address`. Its system calls end at once, so the operation is
+    /// ready then.
+    fn bind_now(
+        &mut self,
+        address: SocketAddr,
+        bind: impl FnOnce((SockAddrStorage, u32)) -> io::Result<(Handle, (SockAddrStorage, u32))>,
+    ) -> Result<Direction, Refused<()>> {
         let (storage, len) = SockAddrStorage::new(address);
         let tag = Tag::new(None, Kind::Bind);
         let id = self.open(tag, 0, (), |(), held| held.payload = Payload::socket(storage, len))?;
-        match super::udp::bound_now((storage, len), options) {
-            Ok((socket, (local, local_len))) => {
+        match bind((storage, len)) {
+            Ok((socket, (peer, peer_len))) => {
                 self.hold(id, |held| {
                     held.payload = Payload::Socket {
-                        peer: local,
-                        peer_len: local_len,
+                        peer,
+                        peer_len,
                         connection: Some(socket),
                     };
                 });

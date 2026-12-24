@@ -647,6 +647,19 @@ pub(crate) fn out_of_memory(_: AllocError) -> io::Error {
     io::ErrorKind::OutOfMemory.into()
 }
 
+/// The error of a driver to which the allocator gave no memory.
+fn refused(error: AllocError) -> Error {
+    Error::System(out_of_memory(error))
+}
+
+/// The error of a backend that did not start: each backend refuses a limit with `InvalidInput`.
+fn start_error(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::InvalidInput => Error::Config,
+        _ => Error::System(error),
+    }
+}
+
 /// Wakes the driver from any thread: its wake descriptor becomes readable.
 #[derive(Debug, Clone)]
 pub struct WakeHandle(Arc<Shared>);
@@ -2412,6 +2425,7 @@ impl Driver {
             || config.operations > MAX_SLOTS
             || config.resources == 0
             || config.resources > MAX_RESOURCES
+            || config.submissions == 0
             || config.completions_per_turn == 0
         {
             return Err(Error::Config);
@@ -2419,10 +2433,7 @@ impl Driver {
         let completions = config.operations.max(config.submissions).saturating_mul(2).min(1 << 16);
         let mut driver = Self::start_backend(config, completions)?;
         if config.delivery == Delivery::Controlled {
-            driver.control = Some(
-                control::Controlled::new(config.operations, completions)
-                    .map_err(|error| Error::System(out_of_memory(error)))?,
-            );
+            driver.control = Some(control::Controlled::new(config.operations, completions).map_err(refused)?);
         }
         Ok(driver)
     }
@@ -2431,24 +2442,13 @@ impl Driver {
     /// the ring of its files where the IoRing probe passes, or where the caller requires it.
     #[cfg(target_os = "windows")]
     fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
-        let refused = |error| Error::System(out_of_memory(error));
-        // Neither Windows backend has the Linux features.
         if config
             .backend
             .is_some_and(|backend| !matches!(backend, Backend::Iocp | Backend::IoRing))
         {
             return Err(Error::Refused(io::ErrorKind::Unsupported.into()));
         }
-        if !config.required.is_empty() {
-            return Err(Error::Unsupported(config.required));
-        }
-        let mut port =
-            iocp::Port::new(config.submissions, completions, config.operations).map_err(|error| {
-                match error.kind() {
-                    io::ErrorKind::InvalidInput => Error::Config,
-                    _ => Error::System(error),
-                }
-            })?;
+        let mut port = iocp::Port::new(config.submissions, completions, config.operations).map_err(start_error)?;
         let mut selection = capability::Selection {
             requested: config.backend,
             backend: Backend::IoRing,
@@ -2464,64 +2464,16 @@ impl Driver {
             selection.backend = Backend::Iocp;
             selection.fallback = Some(error);
         }
-        let (wake, registrar) = (port.wake(), port.registrar(config.delivery));
-        let table = Table::new(config.operations).map_err(refused)?;
-        let driver = DriverId::next()?;
-        let shared = try_arc(Shared {
-            driver,
-            entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
-            requests: table.requests(),
-            #[cfg(local_io)]
-            closes: home::Closes::new(config.resources).map_err(refused)?,
-            wake,
-            #[cfg(local_io)]
-            dropped_sent: AtomicU64::new(0),
-        })
-        .map_err(refused)?;
-        let waker = file::driver_waker(&shared).map_err(refused)?;
-        #[cfg(local_io)]
-        let wakes = home::Wakes::new(&shared).map_err(refused)?;
-        Ok(Self {
-            queue: Queue::Port(port),
-            table,
-            shared,
-            spare: None,
-            resources: Resources::new(driver, config.resources, registrar).map_err(refused)?,
-            taken: room(config.operations as usize * 2).map_err(refused)?,
-            pending: room(config.resources as usize).map_err(refused)?,
-            copied: 0,
-            selected: None,
-            starved: VecDeque::new(),
-            report: Report::new(selection, config.required, Features::NONE, false),
-            completions_per_turn: config.completions_per_turn,
-            signals: room(signal::STREAMS).map_err(refused)?,
-            children: process::Children::new(config.children, driver).map_err(Error::System)?,
-            blocking: None,
-            waker,
-            jobs: room(config.operations as usize).map_err(refused)?,
-            group: file::Group::new(config.operations).map_err(refused)?,
-            waiting: room(config.operations as usize).map_err(refused)?,
-            #[cfg(local_io)]
-            wakes,
-            #[cfg(movable_io)]
-            following: room(config.operations as usize).map_err(refused)?,
-            #[cfg(local_io)]
-            consumers: home::Consumers::new(config.operations).map_err(refused)?,
-            control: None,
-        })
+        let wake = port.wake();
+        Self::assemble(config, selection, Features::NONE, Queue::Soft(port), wake)
     }
 
     /// Starts the kqueue poller of a valid `config` with room for `completions` operations in
     /// flight.
     #[cfg(target_vendor = "apple")]
     fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
-        let refused = |error| Error::System(out_of_memory(error));
-        // The kqueue backend has no Linux features.
         if config.backend.is_some_and(|backend| backend != Backend::Kqueue) {
             return Err(Error::Refused(io::ErrorKind::Unsupported.into()));
-        }
-        if !config.required.is_empty() {
-            return Err(Error::Unsupported(config.required));
         }
         let selection = capability::Selection {
             requested: config.backend,
@@ -2529,71 +2481,14 @@ impl Driver {
             fallback: None,
         };
         let (wake_read, wake) = wake_pipe().map_err(Error::System)?;
-        let poller = poller::Poller::new(
-            config.submissions,
-            completions,
-            config.resources,
-            config.operations,
-            wake_read.as_fd(),
-        )
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::InvalidInput => Error::Config,
-            _ => Error::System(error),
-        })?;
-        let registrar = poller.registrar();
-        let table = Table::new(config.operations).map_err(refused)?;
-        let driver = DriverId::next()?;
-        let shared = try_arc(Shared {
-            driver,
-            entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
-            requests: table.requests(),
-            #[cfg(local_io)]
-            closes: home::Closes::new(config.resources).map_err(refused)?,
-            wake,
-            wake_read,
-            #[cfg(local_io)]
-            dropped_sent: AtomicU64::new(0),
-        })
-        .map_err(refused)?;
-        let waker = file::driver_waker(&shared, poller.registrar()).map_err(refused)?;
-        let queue = Queue::Poller(poller);
-        #[cfg(local_io)]
-        let wakes = home::Wakes::new(&queue, &shared).map_err(Error::System)?;
-        Ok(Self {
-            queue,
-            table,
-            shared,
-            spare: None,
-            resources: Resources::new(driver, config.resources, Some(registrar)).map_err(refused)?,
-            taken: room(config.operations as usize * 2).map_err(refused)?,
-            pending: room(config.resources as usize).map_err(refused)?,
-            copied: 0,
-            selected: None,
-            starved: VecDeque::new(),
-            report: Report::new(selection, config.required, Features::NONE, false),
-            completions_per_turn: config.completions_per_turn,
-            signals: room(signal::STREAMS).map_err(refused)?,
-            children: process::Children::new(config.children, driver).map_err(Error::System)?,
-            blocking: None,
-            waker,
-            jobs: room(config.operations as usize).map_err(refused)?,
-            group: file::Group::new(config.operations).map_err(refused)?,
-            waiting: room(config.operations as usize).map_err(refused)?,
-            #[cfg(local_io)]
-            wakes,
-            #[cfg(movable_io)]
-            following: room(config.operations as usize).map_err(refused)?,
-            #[cfg(local_io)]
-            consumers: home::Consumers::new(config.operations).map_err(refused)?,
-            control: None,
-        })
+        let poller = poller::Poller::new(&config, completions, wake_read.as_fd()).map_err(start_error)?;
+        Self::assemble(config, selection, Features::NONE, Queue::Soft(poller), wake, wake_read)
     }
 
     /// Starts the backend of a valid `config` with room for `completions` completions: io_uring,
     /// or epoll where the kernel refuses io_uring, and epoll on Android.
     #[cfg(linux_kernel)]
     fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
-        let refused = |error| Error::System(out_of_memory(error));
         // io_uring and epoll are the backends of Linux. Android denies io_uring to apps, so the
         // driver starts no ring there.
         let rings = cfg!(not(target_os = "android"));
@@ -2619,83 +2514,70 @@ impl Driver {
                     None
                 }
                 Err(SetupError::Refused(error)) => return Err(Error::Refused(error)),
-                Err(SetupError::Failed(error)) if error.kind() == io::ErrorKind::InvalidInput => {
-                    return Err(Error::Config);
-                }
-                Err(SetupError::Failed(error)) => return Err(Error::System(error)),
+                Err(SetupError::Failed(error)) => return Err(start_error(error)),
             },
         };
-        let (mut queue, probed) = match ring {
-            Some(mut ring) => {
-                // The probe needs a new ring, with no entry, completion, or buffer group.
-                let probed = Features::probed(ring.probe(&wake).map_err(Error::System)?);
-                // A strict requirement refuses before the driver exists.
-                let missing = config.required.without(probed);
-                if !missing.is_empty() {
-                    return Err(Error::Unsupported(missing));
-                }
-                // Nothing reads the wake descriptor yet, so it gets no registration, and the
-                // kernel does not signal it (`Driver::use_wake`).
-                (Queue::Ring(ring), probed)
-            }
-            None => {
-                selection.backend = Backend::Epoll;
-                let probed = zero_copy::epoll_features();
-                let missing = config.required.without(probed);
-                if !missing.is_empty() {
-                    return Err(Error::Unsupported(missing));
-                }
-                let poller = poller::Poller::new(
-                    config.submissions,
-                    completions,
-                    config.resources,
-                    config.operations,
-                    wake.as_fd(),
-                )
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::InvalidInput => Error::Config,
-                    _ => Error::System(error),
-                })?;
-                (Queue::Poller(poller), probed)
-            }
+        let Some(mut ring) = ring else {
+            selection.backend = Backend::Epoll;
+            let poller = poller::Poller::new(&config, completions, wake.as_fd()).map_err(start_error)?;
+            return Self::assemble(
+                config,
+                selection,
+                zero_copy::epoll_features(),
+                Queue::Soft(poller),
+                wake,
+            );
         };
-        let registrar = match &queue {
-            Queue::Poller(poller) => Some(poller.registrar()),
-            Queue::Ring(_) => None,
-        };
-        // The poller waits on the wake descriptor from its start.
-        let watched = Cell::new(matches!(queue, Queue::Poller(_)));
-        let table = Table::new(config.operations).map_err(refused)?;
-        let driver = DriverId::next()?;
-        let mut resources = Resources::new(driver, config.resources, registrar).map_err(refused)?;
+        // Each probe needs a new ring, with no entry, completion, or buffer group. Nothing reads the
+        // wake descriptor yet, so it gets no registration, and the kernel does not signal it
+        // (`Driver::use_wake`).
+        let probed = Features::probed(ring.probe(&wake).map_err(Error::System)?);
         // A ring that cannot register its table, or whose kernel keeps the file of an emptied place
         // open, names the plain descriptors.
-        let mut files = Files::Plain;
-        if config.files == Files::Registered
-            && let Queue::Ring(ring) = &mut queue
-            && ring.register_files(config.resources).is_ok()
-        {
-            resources.files = Some(ring.fd());
-            files = Files::Registered;
-        }
-        resources.pipes_poll = matches!(queue, Queue::Ring(_)) && !probed.contains(Feature::PipeNowait);
-        let mut accepts = Shot::Single;
-        if config.accepts == Shot::Multi
-            && config.issuers == Issuers::Owner
-            && config.delivery == Delivery::Native
-            && let Queue::Ring(ring) = &mut queue
-        {
-            let limit = ring.accept_limit(&wake).map_err(Error::System)?;
-            if limit > 0 {
-                resources.accepts.reserve(limit).map_err(refused)?;
-                accepts = Shot::Multi;
-            }
-        }
-        // Only a ring has a multishot receive.
-        let (receives, datagram_receives) = match &queue {
-            Queue::Ring(_) => (config.receives, config.datagram_receives),
-            Queue::Poller(_) => (Shot::Single, Shot::Single),
+        let registered = config.files == Files::Registered && ring.register_files(config.resources).is_ok();
+        let native = config.issuers == Issuers::Owner && config.delivery == Delivery::Native;
+        let idle = if native { idle::Idle::new(&ring) } else { None };
+        let accepts = if native && config.accepts == Shot::Multi {
+            ring.accept_limit(&wake).map_err(Error::System)?
+        } else {
+            0
         };
+        let fd = ring.fd();
+        let mut driver = Self::assemble(config, selection, probed, Queue::Ring(ring), wake)?;
+        driver.idle = idle;
+        driver.resources.pipes_poll = !probed.contains(Feature::PipeNowait);
+        driver.report.receives = config.receives;
+        driver.report.datagram_receives = config.datagram_receives;
+        if registered {
+            driver.resources.files = Some(fd);
+            driver.report.files = Files::Registered;
+        }
+        if accepts > 0 {
+            driver.resources.accepts.reserve(accepts).map_err(refused)?;
+            driver.report.accepts = Shot::Multi;
+        }
+        Ok(driver)
+    }
+
+    /// Makes the driver of a valid `config` on its started `queue`, whose kernel has the `probed`
+    /// features. `wake` ends a wait of the queue.
+    fn assemble(
+        config: Config,
+        selection: capability::Selection,
+        probed: Features,
+        queue: Queue,
+        #[cfg(unix)] wake: fs::File,
+        #[cfg(target_os = "windows")] wake: iocp::Wake,
+        #[cfg(target_vendor = "apple")] wake_read: fs::File,
+    ) -> Result<Self, Error> {
+        // A strict requirement refuses before the driver exists.
+        let missing = config.required.without(probed);
+        if !missing.is_empty() {
+            return Err(Error::Unsupported(missing));
+        }
+        let operations = config.operations as usize;
+        let table = Table::new(config.operations).map_err(refused)?;
+        let driver = DriverId::next()?;
         let shared = try_arc(Shared {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
@@ -2703,58 +2585,78 @@ impl Driver {
             #[cfg(local_io)]
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
+            #[cfg(target_vendor = "apple")]
+            wake_read,
             #[cfg(local_io)]
             dropped_sent: AtomicU64::new(0),
         })
         .map_err(refused)?;
-        let waker = file::driver_waker(&shared).map_err(refused)?;
-        #[cfg(local_io)]
-        let wakes = home::Wakes::new(&queue, &shared).map_err(Error::System)?;
-        let idle = match &queue {
-            Queue::Ring(ring) if config.issuers == Issuers::Owner && config.delivery == Delivery::Native => {
-                idle::Idle::new(ring)
-            }
-            _ => None,
+        let registrar = match &queue {
+            #[cfg(linux_kernel)]
+            Queue::Ring(_) => None,
+            #[cfg(unix)]
+            Queue::Soft(poller) => Some(poller.registrar()),
+            #[cfg(target_os = "windows")]
+            Queue::Soft(port) => port.registrar(config.delivery),
         };
-        let file_limit = idle::FileLimit::new(&queue, config.file_wait);
         Ok(Self {
+            waker: file::driver_waker(
+                &shared,
+                #[cfg(target_vendor = "apple")]
+                &queue,
+            )
+            .map_err(refused)?,
+            #[cfg(local_io)]
+            wakes: home::Wakes::new(
+                #[cfg(unix)]
+                &queue,
+                &shared,
+            )
+            .map_err(Error::System)?,
+            // The poller waits on the wake descriptor from its start.
+            #[cfg(linux_kernel)]
+            watched: Cell::new(matches!(queue, Queue::Soft(_))),
+            #[cfg(linux_kernel)]
+            file_limit: idle::FileLimit::new(&queue, config.file_wait),
             queue,
             table,
             shared,
             spare: None,
-            resources,
-            children: process::Children::new(config.children, driver).map_err(Error::System)?,
-            taken: room(config.operations as usize * 2).map_err(refused)?,
+            resources: Resources::new(driver, config.resources, registrar).map_err(refused)?,
+            taken: room(operations * 2).map_err(refused)?,
             pending: room(config.resources as usize).map_err(refused)?,
             copied: 0,
             selected: None,
             starved: VecDeque::new(),
-            report: Report::new(selection, config.required, probed, false)
-                .with_files(files)
-                .with_sockets(receives, datagram_receives, accepts),
+            report: Report::new(selection, config.required, probed),
             completions_per_turn: config.completions_per_turn,
+            #[cfg(linux_kernel)]
             waking: false,
-            file_limit,
-            idle,
+            #[cfg(linux_kernel)]
+            idle: None,
+            #[cfg(linux_kernel)]
             detached: zero_copy::Detached::new(config.drain),
+            #[cfg(linux_kernel)]
             zero_copy_bytes_min: config
                 .zero_copy_bytes_min
                 .filter(|_| probed.contains(Feature::ZeroCopySend)),
-            watched,
+            #[cfg(linux_kernel)]
             rearm_wake: Cell::new(false),
+            #[cfg(linux_kernel)]
             wake_failed: Cell::new(None),
             signals: room(signal::STREAMS).map_err(refused)?,
+            children: process::Children::new(config.children, driver).map_err(Error::System)?,
             blocking: None,
-            waker,
-            jobs: room(config.operations as usize).map_err(refused)?,
+            jobs: room(operations).map_err(refused)?,
             group: file::Group::new(config.operations).map_err(refused)?,
-            #[cfg(local_io)]
-            wakes,
+            #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+            waiting: room(operations).map_err(refused)?,
             #[cfg(movable_io)]
-            following: room(config.operations as usize).map_err(refused)?,
-            #[cfg(movable_io)]
+            following: room(operations).map_err(refused)?,
+            #[cfg(all(movable_io, linux_kernel))]
             ready: None,
-            stepping: room(config.operations as usize).map_err(refused)?,
+            #[cfg(linux_kernel)]
+            stepping: room(operations).map_err(refused)?,
             #[cfg(local_io)]
             consumers: home::Consumers::new(config.operations).map_err(refused)?,
             control: None,

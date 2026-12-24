@@ -4,7 +4,6 @@ use alloc::string::String;
 #[cfg(unix)]
 use alloc::task::Wake;
 use core::alloc::Layout;
-#[cfg(unix)]
 use core::assert_matches;
 use core::future::Future;
 use core::mem::{self, ManuallyDrop};
@@ -42,11 +41,11 @@ pub(crate) use super::process::windows_tests::{CREATE_NEW_PROCESS_GROUP, ROLE, c
 pub(crate) use super::process::windows_tests::{ends, role, run_role};
 use super::suite::{self, Backend};
 use super::{
-    Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Operation, OperationId, Reason, Refused,
-    SendCount, SendLimits, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket, WriteFailed,
+    Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Error, Operation, OperationId, Reason,
+    Refused, SendCount, SendLimits, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket, WriteFailed,
 };
 #[cfg(linux_kernel)]
-use super::{Call, Error, Feature, Features, Files, KEPT_BUFFERS, Route, Shot, eventfd, probe, sys};
+use super::{Call, Feature, Features, Files, KEPT_BUFFERS, Route, Shot, eventfd, probe, sys};
 #[cfg(unix)]
 use super::{Ended, PipeReader};
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, LocalPool, Release, WriteLoan};
@@ -208,6 +207,20 @@ pub(super) fn pool_budget() -> Budget {
 
 pub(super) fn driver(config: Config) -> Driver {
     Driver::new(config).expect("the test host allows io_uring")
+}
+
+/// A limit of 0, for example from a settings file, refuses the driver on each backend.
+#[test]
+fn a_limit_of_0_refuses_the_driver() {
+    let config = Config::new();
+    for config in [
+        config.submissions(0),
+        config.operations(0),
+        config.resources(0),
+        config.completions_per_turn(0),
+    ] {
+        assert_matches!(Driver::new(config), Err(Error::Config));
+    }
 }
 
 /// The read end `fd` of a pipe, which the driver then owns.

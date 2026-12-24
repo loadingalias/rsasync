@@ -5,7 +5,6 @@
 use alloc::boxed::Box;
 use core::alloc::AllocError;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
@@ -13,7 +12,6 @@ use std::os::fd::{AsRawFd as _, OwnedFd};
 #[cfg(unix)]
 use super::queue::Queue;
 use super::{Consumer, Driver, Resource, Shared};
-#[cfg(unix)]
 use crate::driver::out_of_memory;
 use crate::memory::items;
 use crate::sync::{Arc, try_arc};
@@ -256,10 +254,11 @@ pub(super) struct Wakes {
 }
 
 impl Wakes {
-    /// The home on `queue`, with a duplicate of its descriptor.
-    #[cfg(unix)]
-    pub(super) fn new(queue: &Queue, shared: &Arc<Shared>) -> io::Result<Self> {
+    /// The home on a queue. A Unix home has a duplicate of its descriptor, and a wake reaches the
+    /// home of a port with the wake packet of the port.
+    pub(super) fn new(#[cfg(unix)] queue: &Queue, shared: &Arc<Shared>) -> io::Result<Self> {
         let home = try_arc(Home {
+            #[cfg(unix)]
             ring: queue.duplicate()?,
             #[cfg(linux_kernel)]
             fixed: crate::sync::Mutex::new(None),
@@ -268,17 +267,6 @@ impl Wakes {
         .map_err(out_of_memory)?;
         Ok(Self {
             home,
-            sent: [const { None }; MESSAGES],
-        })
-    }
-
-    /// The home of a port, which a wake reaches with the wake packet of the port.
-    #[cfg(target_os = "windows")]
-    pub(super) fn new(shared: &Arc<Shared>) -> Result<Self, AllocError> {
-        Ok(Self {
-            home: try_arc(Home {
-                shared: Arc::clone(shared),
-            })?,
             sent: [const { None }; MESSAGES],
         })
     }

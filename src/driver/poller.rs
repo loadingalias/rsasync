@@ -32,11 +32,8 @@ mod notices;
 mod pieces;
 pub(super) mod sys;
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ffi::c_int;
-use core::ptr::NonNull;
-use core::task::{Context, Waker};
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
 
@@ -49,11 +46,11 @@ use kqueue::{Event, OneShots, Selector, Timer};
 use rssocket::sys::MmsgHdr;
 use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr};
 
-use crate::blocking::Waiter;
-use crate::driver::{filled, out_of_memory};
+use super::queue::Queues;
+use crate::driver::{Config, filled, out_of_memory};
 use crate::memory::room;
 use crate::uring::sys as ring;
-use crate::uring::{Cqe, Group, Sqe};
+use crate::uring::{Cqe, Sqe};
 
 /// The data of the registration of the wake descriptor.
 const WAKE: u64 = u64::MAX;
@@ -175,10 +172,6 @@ impl Registrar {
     }
 }
 
-/// The submission queue is full.
-#[derive(Debug)]
-pub(crate) struct Full;
-
 /// An entry that the poller took and that has not completed.
 #[derive(Debug, Clone, Copy)]
 struct Slot {
@@ -243,24 +236,14 @@ pub(crate) struct Poller {
     one_shots: OneShots,
     /// The timer of a timed wait, on the clock of its deadline.
     timer: Timer,
-    /// The entries that the driver pushed, with their resources, which the next submit takes.
-    queue: VecDeque<(Sqe, Option<Token>)>,
-    entries: u32,
+    pub(super) queues: Queues,
     slots: Vec<Option<Slot>>,
-    free: Vec<u32>,
-    completions: VecDeque<Cqe>,
     readiness: Vec<Readiness>,
-    group: Option<Group>,
     /// The headers of one batch, for `sendmmsg` and `recvmmsg`.
     batch: Vec<MmsgHdr>,
     /// The entries of that batch.
     chain: Vec<u32>,
-    /// The jobs of the blocking service that run file entries, and the waker of the driver.
-    jobs: Vec<(u64, Waiter<i32>)>,
-    waker: Option<Waker>,
     events: Vec<Event>,
-    /// The last wait filled the event array, so events can remain.
-    full: bool,
     /// A wait saw the wake since the last [`Poller::take_woken`].
     woken: bool,
     /// The retry of the stream sends that macOS refused for its memory.
@@ -269,53 +252,34 @@ pub(crate) struct Poller {
 }
 
 impl Poller {
-    /// A poller with `entries` submission entries, rounded up to a power of two as a ring does, room
-    /// for `completions` entries in flight, `resources` resource slots, and `jobs` file jobs. The
-    /// wake descriptor `wake` stays registered, level-triggered, so a wake from another thread ends
-    /// a wait: on Linux the `eventfd` of the driver, and on macOS the read end of its wake pipe.
-    /// The driver clears it at each turn.
+    /// A poller with the limits of `config`, and room for `completions` entries in flight. It rounds
+    /// the submission entries up to a power of two, as a ring does. The wake descriptor `wake` stays
+    /// registered, level-triggered, so a wake from another thread ends a wait: on Linux the
+    /// `eventfd` of the driver, and on macOS the read end of its wake pipe. The driver clears it at
+    /// each turn.
     ///
     /// # Errors
     ///
-    /// The error of the creation of the selector or of the registration of the wake, or
-    /// `InvalidInput` for 0 entries.
-    pub(crate) fn new(
-        entries: u32,
-        completions: u32,
-        resources: u32,
-        jobs: u32,
-        wake: BorrowedFd<'_>,
-    ) -> io::Result<Self> {
-        let entries = entries
-            .checked_next_power_of_two()
-            .filter(|&entries| entries > 0)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let selector = Selector::new(wake)?;
-        let completions = completions.max(entries);
-        let mut free = room(completions as usize).map_err(out_of_memory)?;
-        free.extend((0..completions).rev());
+    /// The error of the creation of the selector or of the registration of the wake, or the error of
+    /// [`Queues::new`].
+    pub(crate) fn new(config: &Config, completions: u32, wake: BorrowedFd<'_>) -> io::Result<Self> {
+        let queues = Queues::new(config.submissions, completions, config.operations)?;
+        let (entries, slots) = (queues.entries as usize, queues.free.len());
         Ok(Self {
-            selector,
-            one_shots: OneShots::new(completions)?,
+            selector: Selector::new(wake)?,
+            one_shots: OneShots::new(slots)?,
             timer: Timer::new(),
-            queue: VecDeque::from(room(entries as usize).map_err(out_of_memory)?),
-            entries,
-            slots: filled(completions as usize, || None).map_err(out_of_memory)?,
-            free,
-            completions: VecDeque::from(room((completions + jobs) as usize).map_err(out_of_memory)?),
+            queues,
+            slots: filled(slots, || None).map_err(out_of_memory)?,
             // No generation of a slot is `u32::MAX`, so the first use of each slot starts it ready.
-            readiness: filled(resources as usize, || Readiness {
+            readiness: filled(config.resources as usize, || Readiness {
                 generation: u32::MAX,
                 ..Readiness::default()
             })
             .map_err(out_of_memory)?,
-            group: None,
-            batch: room(entries as usize).map_err(out_of_memory)?,
-            chain: room(entries as usize).map_err(out_of_memory)?,
-            jobs: room(jobs as usize).map_err(out_of_memory)?,
-            waker: None,
+            batch: room(entries).map_err(out_of_memory)?,
+            chain: room(entries).map_err(out_of_memory)?,
             events: filled(EVENTS, Event::default).map_err(out_of_memory)?,
-            full: false,
             woken: false,
             #[cfg(target_vendor = "apple")]
             retry: Retry {
@@ -335,67 +299,6 @@ impl Poller {
     /// The descriptor of the selector, epoll or kqueue: it is readable when an event waits.
     pub(crate) fn fd(&self) -> BorrowedFd<'_> {
         self.selector.fd()
-    }
-
-    /// Copies `entry` of the resource `token` to the submission queue. The next submit takes it.
-    pub(crate) fn push(&mut self, entry: &Sqe, token: Option<Token>) -> Result<(), Full> {
-        if self.queue.len() >= self.entries as usize {
-            return Err(Full);
-        }
-        self.queue.push_back((*entry, token));
-        Ok(())
-    }
-
-    /// The entries of the submission queue.
-    pub(crate) const fn entries(&self) -> u32 {
-        self.entries
-    }
-
-    /// The entries that the submission queue has room for.
-    pub(crate) fn room(&self) -> u32 {
-        self.entries
-            .saturating_sub(u32::try_from(self.queue.len()).unwrap_or(u32::MAX))
-    }
-
-    /// The pushed entries that the poller has not taken.
-    pub(crate) fn unsubmitted(&self) -> u32 {
-        u32::try_from(self.queue.len()).unwrap_or(u32::MAX)
-    }
-
-    /// The number of ready completions.
-    pub(crate) fn ready_len(&self) -> u32 {
-        u32::try_from(self.completions.len()).unwrap_or(u32::MAX)
-    }
-
-    /// Whether events can remain after the last wait, because it filled its array.
-    pub(crate) const fn more(&self) -> bool {
-        self.full
-    }
-
-    /// Takes the ready completions, in order.
-    pub(crate) fn completions(&mut self) -> Completions<'_> {
-        Completions(&mut self.completions)
-    }
-
-    /// Takes the buffer ring at `base` with `entries` entries, a power of two, as the buffers of
-    /// `group`. The memory stays mapped until [`Poller::release_group`].
-    pub(crate) fn provide_group(&mut self, base: NonNull<u8>, entries: u16) {
-        self.group = Some(Group::new(base, entries));
-    }
-
-    /// Ends the use of the buffer ring of [`Poller::provide_group`].
-    pub(crate) fn release_group(&mut self) {
-        self.group = None;
-    }
-
-    /// Takes the waiter of a job that runs the entry of `user_data` on the blocking service. The
-    /// job posts its completion when it returns. `waker` wakes the driver at that return.
-    pub(crate) fn add_job(&mut self, user_data: u64, waiter: Waiter<i32>, waker: &Waker) {
-        if self.waker.is_none() {
-            self.waker = Some(waker.clone());
-        }
-        // The list has room for each operation, and each one has at most one job.
-        self.jobs.push((user_data, waiter));
     }
 
     /// Takes the entries of the submission queue and runs each one that is ready, takes the
@@ -419,20 +322,20 @@ impl Poller {
     /// passed ends the submit.
     fn enter(&mut self, wait: u32, until: Option<crate::clock::Until>) -> io::Result<u32> {
         let taken = self.take();
-        self.poll_jobs();
+        self.queues.poll_jobs();
         // A submit that waits polls once with the time of its wait, which ends at once on an event
         // that is ready, and needs no poll before it.
-        let mut woke = if wait > 0 && self.completions.len() < wait as usize {
+        let mut woke = if wait > 0 && self.queues.ready_len() < wait {
             false
         } else {
             self.poll(Some(core::time::Duration::ZERO), None)?
         };
-        while wait > 0 && !woke && self.completions.len() < wait as usize {
+        while wait > 0 && !woke && self.queues.ready_len() < wait {
             if until.is_some_and(|until| until.remaining().is_zero()) {
                 break;
             }
             woke = self.poll(None, until)?;
-            self.poll_jobs();
+            self.queues.poll_jobs();
         }
         Ok(taken)
     }
@@ -447,20 +350,14 @@ impl Poller {
     fn take(&mut self) -> u32 {
         let mut taken = 0;
         loop {
-            let chain = self
-                .queue
-                .iter()
-                .position(|(sqe, _)| sqe.flags & ring::IOSQE_IO_LINK == 0)
-                .map_or(0, |last| last + 1);
-            // A zero-copy send keeps its slot for the notice. Its extra completion and the
-            // file jobs together use at most one extra entry per operation slot.
-            if chain == 0 || self.free.len() < chain + self.completions.len() {
+            let chain = self.queues.chain();
+            if chain == 0 {
                 return taken;
             }
             let mut head = None;
             let mut previous: Option<u32> = None;
             for _ in 0..chain {
-                let (Some((sqe, token)), Some(index)) = (self.queue.pop_front(), self.free.pop()) else {
+                let Some((sqe, token, index)) = self.queues.take() else {
                     return taken;
                 };
                 self.slots[index as usize] = Some(Slot {
@@ -612,9 +509,9 @@ impl Poller {
         let Some(slot) = self.slots.get_mut(index as usize).and_then(Option::take) else {
             return;
         };
-        self.free.push(index);
+        self.queues.free.push(index);
         if result < 0 || slot.sqe.flags & ring::IOSQE_CQE_SKIP_SUCCESS == 0 {
-            self.completions.push_back(Cqe {
+            self.queues.completions.push_back(Cqe {
                 user_data: slot.sqe.user_data,
                 res: result,
                 flags,
@@ -711,7 +608,7 @@ impl Poller {
             Some(until) => self.timer.wait(&self.selector, &mut self.events, until)?,
             None => self.selector.wait(&mut self.events, timeout)?,
         };
-        self.full = count == self.events.len();
+        self.queues.full = count == self.events.len();
         let mut woke = false;
         for event in 0..count {
             for (data, events) in self
@@ -863,7 +760,7 @@ impl Poller {
         }
         let selected = slot.sqe.flags & ring::IOSQE_BUFFER_SELECT != 0;
         let buffer = if selected {
-            match self.group.as_ref().and_then(|group| group.peek(0)) {
+            match self.queues.group.as_ref().and_then(|group| group.peek(0)) {
                 Some(buffer) => Some(buffer),
                 None => return Step::Done(-sys::ENOBUFS, 0),
             }
@@ -875,7 +772,7 @@ impl Poller {
             Err(errno) => Step::Done(-errno, 0),
             Ok(result) => match buffer {
                 Some((_, _, bid)) => {
-                    if let Some(group) = self.group.as_mut() {
+                    if let Some(group) = self.queues.group.as_mut() {
                         group.advance();
                     }
                     Step::Done(
@@ -1007,7 +904,7 @@ impl Poller {
     fn recv_batch(&mut self, index: u32) -> Step {
         let (chain, fd, flags) = self.chain(index);
         let mut buffers = 0;
-        if let Some(group) = self.group.as_ref() {
+        if let Some(group) = self.queues.group.as_ref() {
             for header in &mut self.batch {
                 let Some((address, len, _)) = group.peek(buffers) else {
                     break;
@@ -1108,7 +1005,7 @@ impl Poller {
                     header.msg_controllen = written.msg_hdr.msg_controllen;
                     header.msg_flags = written.msg_hdr.msg_flags;
                 }
-                if let Some(group) = self.group.as_mut()
+                if let Some(group) = self.queues.group.as_mut()
                     && let Some((_, _, bid)) = group.peek(0)
                 {
                     group.advance();
@@ -1119,40 +1016,13 @@ impl Poller {
         }
         chain.get(count).copied()
     }
-
-    /// Polls the job of each file entry, and posts the completion of each one that returned.
-    fn poll_jobs(&mut self) {
-        let Some(waker) = self.waker.as_ref() else {
-            return;
-        };
-        let cx = Context::from_waker(waker);
-        let mut index = 0;
-        while let Some((user_data, waiter)) = self.jobs.get_mut(index) {
-            match waiter.poll(&cx) {
-                core::task::Poll::Ready(result) => {
-                    let user_data = *user_data;
-                    self.jobs.swap_remove(index);
-                    self.completions.push_back(Cqe {
-                        user_data,
-                        res: result.unwrap_or(-ECANCELED),
-                        flags: 0,
-                    });
-                }
-                core::task::Poll::Pending => index += 1,
-            }
-        }
-    }
 }
 
 // Not derived: the slots and the events are arrays of the size of the limits of the driver.
 impl core::fmt::Debug for Poller {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Poller")
-            .field("entries", &self.entries)
-            .field("unsubmitted", &self.queue.len())
-            .field("in_flight", &(self.slots.len() - self.free.len()))
-            .field("completions", &self.completions.len())
-            .field("jobs", &self.jobs.len())
+            .field("queues", &self.queues)
             .finish_non_exhaustive()
     }
 }
@@ -1686,19 +1556,6 @@ fn allocate(fd: RawFd, offset: u64, len: u64, extend: bool) -> Result<i32, i32> 
         status(unsafe { sys::ftruncate(fd, end) })?;
     }
     Ok(0)
-}
-
-/// The ready completions of a poller, in order. Each one leaves the queue as the iterator gives
-/// it, so a completion that the iterator does not give stays for the next take.
-#[derive(Debug)]
-pub(crate) struct Completions<'a>(&'a mut VecDeque<Cqe>);
-
-impl Iterator for Completions<'_> {
-    type Item = Cqe;
-
-    fn next(&mut self) -> Option<Cqe> {
-        self.0.pop_front()
-    }
 }
 
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).

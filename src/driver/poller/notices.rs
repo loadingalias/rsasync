@@ -95,7 +95,7 @@ impl Poller {
             Ok(count) => count,
         };
         notices.append(&mut self.slots, index);
-        self.completions.push_back(Cqe {
+        self.queues.completions.push_back(Cqe {
             user_data: entry.user_data,
             res: result,
             flags: ring::IORING_CQE_F_MORE,
@@ -136,8 +136,8 @@ impl Poller {
                 0
             };
             notices.release(&mut self.slots, first, last, |index, user_data| {
-                self.free.push(index);
-                self.completions.push_back(Cqe {
+                self.queues.free.push(index);
+                self.queues.completions.push_back(Cqe {
                     user_data,
                     res,
                     flags: ring::IORING_CQE_F_NOTIF,

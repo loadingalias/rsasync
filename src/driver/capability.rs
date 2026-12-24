@@ -318,24 +318,24 @@ pub struct Report {
     required: Features,
     probed: Features,
     rearms_wake: bool,
-    files: Files,
-    receives: Shot,
-    datagram_receives: Shot,
-    accepts: Shot,
+    pub(super) files: Files,
+    pub(super) receives: Shot,
+    pub(super) datagram_receives: Shot,
+    pub(super) accepts: Shot,
     incremental_streams: bool,
     #[cfg(target_os = "windows")]
     pub(super) registered: bool,
 }
 
 impl Report {
-    pub(super) const fn new(selection: Selection, required: Features, probed: Features, rearms_wake: bool) -> Self {
+    pub(super) const fn new(selection: Selection, required: Features, probed: Features) -> Self {
         Self {
             requested: selection.requested,
             backend: selection.backend,
             fallback: selection.fallback,
             required,
             probed,
-            rearms_wake,
+            rearms_wake: false,
             files: Files::Plain,
             receives: Shot::Single,
             datagram_receives: Shot::Single,
@@ -343,23 +343,6 @@ impl Report {
             incremental_streams: false,
             #[cfg(target_os = "windows")]
             registered: false,
-        }
-    }
-
-    /// The same report, with the file table `files` in use.
-    #[cfg(linux_kernel)]
-    pub(super) const fn with_files(self, files: Files) -> Self {
-        Self { files, ..self }
-    }
-
-    /// The socket modes that the backend can use.
-    #[cfg(linux_kernel)]
-    pub(super) const fn with_sockets(self, receives: Shot, datagram_receives: Shot, accepts: Shot) -> Self {
-        Self {
-            receives,
-            datagram_receives,
-            accepts,
-            ..self
         }
     }
 

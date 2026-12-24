@@ -46,6 +46,8 @@ use super::iocp::sys::{self, WsaBuf as Region};
 use super::poller;
 #[cfg(target_vendor = "apple")]
 use super::poller::sys;
+#[cfg(target_vendor = "apple")]
+use super::queue::Queue;
 #[cfg(linux_kernel)]
 use super::sys;
 use super::tcp::{Regions, count};
@@ -1276,12 +1278,12 @@ struct DriverWaker {
 /// state, so [`Driver::use_blocking`] and a wait for a slot of its pool allocate nothing.
 pub(super) fn driver_waker(
     shared: &Arc<super::Shared>,
-    #[cfg(target_vendor = "apple")] registrar: poller::Registrar,
+    #[cfg(target_vendor = "apple")] Queue::Soft(poller): &Queue,
 ) -> Result<core::task::Waker, AllocError> {
     let waker = alloc::sync::Arc::try_new(DriverWaker {
         wake: super::WakeHandle(Arc::clone(shared)),
         #[cfg(target_vendor = "apple")]
-        registrar,
+        registrar: poller.registrar(),
     })?;
     Ok(core::task::Waker::from(waker))
 }
@@ -2308,12 +2310,8 @@ impl Driver {
         }
         #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         self.started(resource, op, id);
-        #[cfg(unix)]
-        let jobs = self.queue.poller();
-        #[cfg(target_os = "windows")]
-        let jobs = Some(self.queue.port());
-        match jobs {
-            Some(jobs) => jobs.add_job(id.user_data(), reservation.send(FileJob { sqe, _fd: fd }), &self.waker),
+        match self.queue.soft() {
+            Some(queues) => queues.add_job(id.user_data(), reservation.send(FileJob { sqe, _fd: fd }), &self.waker),
             None => self.complete_now(id, -EINVAL),
         }
         Ok(id)
@@ -2396,12 +2394,8 @@ impl Driver {
             if job {
                 let waiting = self.waiting.remove(index);
                 self.started(resource, op, id);
-                #[cfg(unix)]
-                let jobs = self.queue.poller();
-                #[cfg(target_os = "windows")]
-                let jobs = Some(self.queue.port());
-                if let (Start::Job(reservation, file_job), Some(jobs)) = (waiting.start, jobs) {
-                    jobs.add_job(id.user_data(), reservation.send(file_job), &self.waker);
+                if let (Start::Job(reservation, file_job), Some(queues)) = (waiting.start, self.queue.soft()) {
+                    queues.add_job(id.user_data(), reservation.send(file_job), &self.waker);
                 }
                 continue;
             }

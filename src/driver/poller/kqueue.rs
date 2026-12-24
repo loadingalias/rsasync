@@ -213,7 +213,7 @@ pub(super) struct OneShots;
 impl OneShots {
     /// The one-shot registrations of a poller, which need no memory of their own.
     #[expect(clippy::unnecessary_wraps, reason = "the epoll form refuses when the allocator does")]
-    pub(super) const fn new(_entries: u32) -> io::Result<Self> {
+    pub(super) const fn new(_entries: usize) -> io::Result<Self> {
         Ok(Self)
     }
 

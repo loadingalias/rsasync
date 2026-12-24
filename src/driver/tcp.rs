@@ -2651,31 +2651,31 @@ impl Driver {
         // A full send on an idle stream needs no entry or completion. After a short send
         // only the suffix enters the queue. Controlled delivery holds the whole send.
         #[cfg(all(linux_kernel, local_io))]
-        let lease = if idle
+        let mut lease = lease;
+        #[cfg(all(linux_kernel, local_io))]
+        if idle
             && self.control.is_none()
             && self.queue.is_ring()
             && owned.medium == Medium::Stream
             && let Some(fd) = owned.number()
         {
             match super::poller::send_now(fd, lease.as_ref()) {
-                Ok(0) | Err(EAGAIN) => lease,
+                Ok(0) | Err(EAGAIN) => {}
                 Ok(sent) => {
                     owned.directions.head.progress.accepted += sent as u64;
                     if sent == len {
                         return Ok(end);
                     }
-                    lease.view(sent..).expect("the send fits the lease")
+                    lease.narrow(sent..).expect("the send fits the lease");
                 }
-                Err(errno) if super::retryable(&io::Error::from_raw_os_error(errno)) => lease,
+                Err(errno) if super::retryable(&io::Error::from_raw_os_error(errno)) => {}
                 Err(errno) => {
                     owned.directions.head.error = NonZeroI32::new(errno);
                     owned.directions.sent = Sent::Reported;
                     return Ok(end);
                 }
             }
-        } else {
-            lease
-        };
+        }
         owned.directions.head.progress.regions += 1;
         owned.directions.sent = Sent::Queued;
         // A queue at rest sends the region at once, in the record of the stream on io_uring.
