@@ -4,7 +4,8 @@
 //! the monitor waits with no deadline while a worker runs, and no worker wakes it (R427); a balance
 //! that races the return of a worker from its park leaves its mark with no worker on its way, so no
 //! later balance wakes a parked worker (R428); each worker waits, and none of them reads the
-//! readiness queue (R432).
+//! readiness queue (R432); a wake of a scheduled task publishes nothing, and the poll that follows misses
+//! its event.
 
 use core::cell::Cell;
 use core::future::{Future as _, pending, poll_fn};
@@ -80,6 +81,45 @@ fn a_task_is_polled_by_one_worker_at_a_time_and_its_location_is_that_worker() {
         other.join().unwrap();
         // A second poll that the two turns left runs here, as lane 0.
         WORKER.with(|worker| worker.set(0));
+        pool.turn(0, &mut || 0, &|| 0);
+        assert!(matches!(handle.join_blocking(), Outcome::Completed(())));
+    });
+}
+
+/// The second wake can find the task scheduled by the first one. The poll that follows still sees what the
+/// thread wrote before the second wake, or another poll comes.
+#[test]
+fn a_wake_of_a_scheduled_task_is_not_lost() {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(3);
+    model.check(|| {
+        let pool = pool(1);
+        let event = Arc::new(AtomicU32::new(0));
+        let (first_poll, started) = loom::sync::mpsc::channel();
+        let task = {
+            let event = Arc::clone(&event);
+            let mut first_poll = Some(first_poll);
+            poll_fn(move |cx| {
+                if let Some(first_poll) = first_poll.take() {
+                    first_poll.send(cx.waker().clone()).unwrap();
+                }
+                if event.load(Ordering::Relaxed) == 1 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+        };
+        let handle = Pool::spawn(Some(&pool), task, Place::Here).unwrap();
+        pool.turn(0, &mut || 0, &|| 0);
+        let waker = started.recv().unwrap();
+        let other = loom::thread::spawn(move || {
+            waker.wake_by_ref();
+            event.store(1, Ordering::Relaxed);
+            waker.wake();
+        });
+        pool.turn(0, &mut || 0, &|| 0);
+        other.join().unwrap();
         pool.turn(0, &mut || 0, &|| 0);
         assert!(matches!(handle.join_blocking(), Outcome::Completed(())));
     });

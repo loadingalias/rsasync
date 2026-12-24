@@ -1,8 +1,8 @@
 //! The named risk: a wake or a cancel from another thread races the start or the end of a poll,
-//! and is lost, or drops the future during its poll; a stale wake schedules a task in a reused
-//! slot; a push to the remote-ready list races the harvest and the park of the owner, and its
-//! unpark is lost. A lost wake or unpark shows as an owner that parks forever, which loom reports
-//! as a deadlock.
+//! and is lost, or drops the future during its poll; a wake of a listed task publishes nothing, and
+//! the poll that follows misses its event; a stale wake schedules a task in a reused slot; a push to
+//! the remote-ready list races the harvest and the park of the owner, and its unpark is lost. A lost
+//! wake or unpark shows as an owner that parks forever, which loom reports as a deadlock.
 //!
 //! In each model, the owner runs in a spawned thread, and the main thread only joins: see the loom
 //! join note in `src/wait/explore.rs`.
@@ -18,6 +18,8 @@ use alloc::rc::Rc;
 use super::{CancelHandle, LocalOwner, Outcome, spawn_local};
 use crate::capacity::Budget;
 use crate::channel::oneshot;
+use crate::sync::Arc;
+use crate::sync::atomic::{AtomicU32, Ordering};
 
 /// Checks `f` in each thread order within `bound` preemptions: 3 for two threads, 2 for three.
 fn model(bound: usize, f: impl Fn() + Sync + Send + 'static) {
@@ -43,6 +45,44 @@ fn a_wake_from_another_thread_reaches_a_local_task() {
             })
         });
         sender.send(5).unwrap();
+        assert!(owner.join().unwrap());
+    });
+}
+
+/// The second wake can find the task in the remote-ready list. The poll that follows still sees what the
+/// thread wrote before the second wake, or another poll comes.
+#[test]
+fn a_second_wake_from_another_thread_is_not_lost() {
+    model(3, || {
+        let budget = budget();
+        let event = Arc::new(AtomicU32::new(0));
+        let (waker_sender, mut waker_receiver) = oneshot::channel::<Waker>(&budget).unwrap();
+        let seen = Arc::clone(&event);
+        let owner = loom::thread::spawn(move || {
+            let mut owner = LocalOwner::new(&budget, 1).unwrap();
+            owner.block_on(async move {
+                let mut sender = Some(waker_sender);
+                let task = spawn_local(poll_fn(move |cx| {
+                    if let Some(sender) = sender.take() {
+                        sender.send(cx.waker().clone()).unwrap();
+                    }
+                    if seen.load(Ordering::Relaxed) == 1 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }))
+                .unwrap();
+                matches!(task.join().await, Outcome::Completed(()))
+            })
+        });
+        let waker = loom::thread::spawn(move || {
+            let waker = waker_receiver.recv_blocking().unwrap();
+            waker.wake_by_ref();
+            event.store(1, Ordering::Relaxed);
+            waker.wake();
+        });
+        waker.join().unwrap();
         assert!(owner.join().unwrap());
     });
 }

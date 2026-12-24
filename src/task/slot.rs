@@ -15,7 +15,9 @@
 //!
 //! - A wake from another thread, and a cancel from any thread, is one compare-exchange, which also
 //!   checks the generation. It sets `WOKEN`, and `CANCEL` for a cancel. If `LISTED` was clear, it
-//!   sets it, and the waker then pushes the slot. A waker of an ended task changes nothing.
+//!   sets it, and the waker then pushes the slot. A waker of an ended task changes nothing. A wake
+//!   that finds its bits set still exchanges the word: a load alone would not publish what the
+//!   thread wrote before the wake, and the poll that the earlier wake started could miss it.
 //! - The harvest of the owner takes the list. For each slot, it reads the link, and then clears
 //!   the three bits and reads them in one read-modify-write. A slot with `WOKEN` gets the wake of
 //!   its home, with its cancel. A wake after the clear lists the slot again, so it can write the
@@ -37,7 +39,8 @@
 //! - A wake or a cancel from any thread is one compare-exchange, which also checks the generation.
 //!   A waker of an ended task, whose slot holds a later generation, changes nothing. A wake of an
 //!   idle task sets `SCHEDULED`, and the waker that set it pushes the one queue entry. A wake during
-//!   a poll sets `NOTIFIED`, and the end of the poll schedules the task again.
+//!   a poll sets `NOTIFIED`, and the end of the poll schedules the task again. A wake that finds its
+//!   bit set exchanges the word too, as in the remote word.
 //! - The start of a poll changes `SCHEDULED` to `RUNNING` in one change, with `Acquire`, so the
 //!   poller sees the state that the last poll left. It reads `CANCEL` in the same change: a
 //!   cancelled task is dropped there, before its poll.
@@ -193,19 +196,9 @@ impl Shared {
     pub(super) fn reserve_slot(&self) -> bool {
         // Ordering: `Relaxed`: the count publishes no data. The free list of the owner has a slot
         // for each reservation, because the owner frees a slot before it gives its unit back.
-        let mut vacant = self.vacant.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = vacant.checked_sub(1) else {
-                return false;
-            };
-            match self
-                .vacant
-                .compare_exchange_weak(vacant, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => return true,
-                Err(actual) => vacant = actual,
-            }
-        }
+        self.vacant
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |vacant| vacant.checked_sub(1))
+            .is_ok()
     }
 
     /// Gives back the reservation of a slot: the owner freed the slot, or a spawn that reserved
@@ -243,25 +236,13 @@ impl Shared {
             return;
         };
         let flag = if cancel { WOKEN | CANCEL } else { WOKEN };
-        // Ordering: `Relaxed` for the first load: the compare-exchange below reads the latest word.
-        let mut current = word.load(Ordering::Relaxed);
-        loop {
-            if current >> GENERATION_SHIFT != generation {
-                return;
-            }
-            let next = current | flag | LISTED;
-            if next == current {
-                return;
-            }
-            // Ordering: `AcqRel`. `Release` orders the event of the wake before the harvest, which
-            // clears the bits with `Acquire`. `Acquire` reads the release of that clear, so the link
-            // that the push below writes comes after the read of the link by the harvest.
-            match word.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-        if current & LISTED == 0 {
+        // Ordering: `AcqRel`. `Release` orders the event of the wake before the harvest, which clears the
+        // bits with `Acquire`. `Acquire` reads the release of that clear, so the link that the push below
+        // writes comes after the read of the link by the harvest.
+        let woken = word.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+            (word >> GENERATION_SHIFT == generation).then_some(word | flag | LISTED)
+        });
+        if woken.is_ok_and(|before| before & LISTED == 0) {
             self.push(slot);
         }
     }
@@ -441,24 +422,19 @@ pub(super) fn start_live(word: &AtomicU64) {
 /// generation, as `wake` does with a cancel. Gives `None` if the slot is free or the cancel was
 /// requested before, and else whether the task was idle: the caller then pushes its entry.
 pub(super) fn cancel_live(word: &AtomicU64) -> Option<bool> {
-    // Ordering: `Relaxed` for the first load, as in `wake`. The close reads the start of each task
-    // that it must see through the admission of the pool, which orders that start before this load.
-    let mut current = word.load(Ordering::Relaxed);
-    loop {
-        if current & LIVE == 0 || current & CANCEL != 0 {
-            return None;
-        }
-        let next = if current & RUNNING != 0 {
-            current | NOTIFIED | CANCEL | CLOSING
-        } else {
-            current | SCHEDULED | CANCEL | CLOSING
-        };
-        // Ordering: `AcqRel`, as in `wake`.
-        match word.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return Some(current & (RUNNING | SCHEDULED) == 0),
-            Err(actual) => current = actual,
-        }
-    }
+    // Ordering: as in `wake`. The close reads the start of each task that it must see through the
+    // admission of the pool, which orders that start before the load of this change.
+    word.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+        (word & (LIVE | CANCEL) == LIVE).then_some(word | signal(word) | CANCEL | CLOSING)
+    })
+    .ok()
+    .map(|before| before & (RUNNING | SCHEDULED) == 0)
+}
+
+/// The bit that a wake sets in a slot word of the pool.
+#[cfg(any(all(test, loom), movable_io))]
+const fn signal(word: u64) -> u64 {
+    if word & RUNNING != 0 { NOTIFIED } else { SCHEDULED }
 }
 
 /// Whether the close of the pool requested the cancel of the task of a slot word. Only the poller
@@ -476,27 +452,12 @@ pub(super) fn closing(word: &AtomicU64) -> bool {
 /// of another generation does not change.
 pub(super) fn wake(word: &AtomicU64, generation: u64, cancel: bool) -> bool {
     let flag = if cancel { CANCEL } else { 0 };
-    // Ordering: `Relaxed` for the first load: the compare-exchange below reads the latest word.
-    let mut current = word.load(Ordering::Relaxed);
-    loop {
-        if current >> GENERATION_SHIFT != generation {
-            return false;
-        }
-        let next = if current & RUNNING != 0 {
-            current | NOTIFIED | flag
-        } else {
-            current | SCHEDULED | flag
-        };
-        if next == current {
-            return false;
-        }
-        // Ordering: `AcqRel`: the change orders the event of the wake before the next poll, which
-        // starts with `Acquire`, and it reads the end of the last poll.
-        match word.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return current & (RUNNING | SCHEDULED) == 0,
-            Err(actual) => current = actual,
-        }
-    }
+    // Ordering: `AcqRel`: the change orders the event of the wake before the next poll, which starts with
+    // `Acquire`, and it reads the end of the last poll.
+    word.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+        (word >> GENERATION_SHIFT == generation).then_some(word | signal(word) | flag)
+    })
+    .is_ok_and(|before| before & (RUNNING | SCHEDULED) == 0)
 }
 
 #[cfg(any(all(test, loom), movable_io))]
