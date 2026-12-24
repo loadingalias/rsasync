@@ -71,7 +71,9 @@
 //!
 //! A release never waits for another thread. A poll that starts a wait and a drop that stops one can
 //! wait for a thread that changes the order of the waiters at that moment. That takes some tens of
-//! nanoseconds, or until the system runs a stopped thread again.
+//! nanoseconds, or until the system runs a stopped thread again. While an acquirer waits, a
+//! reservation and [`Budget::available`] can wait in the same way. They can also wake a waiter, for
+//! which a release gave the units at that moment.
 //!
 //! ## Order
 //!
@@ -114,63 +116,69 @@ mod order;
 pub use order::{AboveBound, Acquirer};
 use order::{Order, Wait};
 
-/// The bit of the word of a budget that says that an acquirer waits.
-const WAITING: u64 = 1 << 63;
-
-/// The bit of the word of a budget that is the lock of the order of its acquirers.
+/// The word of a budget from which a thread has the lock of the order of its acquirers.
 const LOCKED: u64 = 1 << 62;
-
-/// The bits of the word of a budget that count units.
-const UNITS: u64 = LOCKED - 1;
 
 /// The word of a budget with no handle, no held unit, no waiter, and no lock: the state ends.
 const LAST: u64 = 1 << 61;
 
 /// The state of a budget, in one allocation. Its handles and its held units keep it alive.
 ///
-/// # The last use
+/// # The word
 ///
-/// A permit counts no reference: the units that it holds are its share of the state. One word tells
-/// the last use.
+/// The range of one number tells what the budget does:
 ///
-/// - While a handle exists, the units of `word` are the free units.
-/// - The drop of the last handle adds `LAST - bound`. From then on, the units of `word` are `LAST`
-///   minus the held units.
-/// - A release adds its units in both cases, with no look at the handles. The change that gives
-///   exactly [`LAST`] is the last use, and it frees the state. With a handle, no change gives
-///   `LAST`: the units are at most the bound, which is below `LAST`. While an acquirer waits or a
-///   thread has the lock, `word` has a bit that `LAST` does not have.
+/// | `word` | The order | The number |
+/// | --- | --- | --- |
+/// | up to [`LAST`] | No acquirer waits | The free units |
+/// | up to [`LOCKED`] | An acquirer waits | `LOCKED` minus the units that the first acquirer lacks |
+/// | from `LOCKED` | A thread has the lock | `LOCKED` plus the units that came since |
 ///
-/// Another thread can free the state directly after a change of `word`, so the owner of a share uses
-/// nothing of the state after the change that gives its share up. A permit of zero units holds no
-/// share, so it never uses the state.
+/// So a release is one addition, with no look at the word before it. When the addition gives the first
+/// acquirer its last missing unit, the word reaches `LOCKED`. The thread of the release then has the
+/// lock, and it gives the units to the order. A look after the addition cannot replace this: another
+/// thread can free the state directly after a change of `word`. So the owner of a share uses nothing of
+/// the state after the change that gives its share up, unless that change took the lock.
 ///
 /// # The lock of the order
 ///
-/// The setter of `LOCKED` has the order of the acquirers. An acquirer that joins or leaves the order
-/// waits for the lock. A release never waits:
+/// The holder of the lock has the order of the acquirers, and all free units. An acquirer that joins or
+/// leaves the order takes the lock, and it waits while another thread has it. While an acquirer waits,
+/// a reservation does the same, because the free units are what the first acquirer waits for minus what
+/// it lacks. A release never waits: while a thread has the lock, it adds its units and leaves.
 ///
-/// - With no waiter, it adds its units to `word`.
-/// - With a waiter and a free lock, it takes the lock and keeps its units. It gives them to the first
-///   acquirers in the order while they are enough. Then one change of `word` adds the rest and frees
-///   the lock.
-/// - While another thread has the lock, it adds its units to `word` and leaves. The change with which
-///   the holder frees the lock then fails, so the holder looks at the free units again.
+/// The holder gives units to the first acquirers while they are enough. Then it frees the lock with one
+/// addition, which gives the rest back. If units came meanwhile that complete the need of the first
+/// acquirer, the word stays at `LOCKED` or above. Then the holder still has the lock, and it goes on.
 ///
-/// Thus while the lock is free, too few units are free for the first acquirer. The free units grow
-/// only through the holder of the lock, or while no acquirer waits.
+/// Thus while the lock is free, too few units are free for the first acquirer.
+///
+/// # The last use
+///
+/// A permit counts no reference: the units that it holds are its share of the state. A permit of zero
+/// units holds no share, so it never uses the state.
+///
+/// - While a handle exists, the free units are at most the bound, which is below `LAST`.
+/// - The drop of the last handle adds `LAST - bound`. From then on, the free units are `LAST` minus the
+///   held units.
+/// - The change that gives exactly `LAST` is the last use, and it frees the state.
+///
+/// Each acquirer in the order has a handle or borrows one. So the last handle goes while no acquirer
+/// waits, but another thread can have the lock then. The exception is a forgotten future of
+/// [`Budget::acquire`], which borrows its handle. Its word never gives `LAST`, so the state leaks with
+/// the future.
 ///
 /// # Orderings
 ///
 /// Each change of `word` is a read-modify-write, so the changes have one total order, and each one
 /// continues the release sequence of the changes before it. A change that gives units or the lock up
-/// is `Release`, and a change that takes them is `Acquire`. So each use of units before their release
-/// happens before each use after a new reservation of them, and each holder of the lock sees the
-/// order of the holder before it. The `Acquire` fence of the last use reads each change that gave a
-/// share up. Thus each access to the state happens before its end. The handles do the same with their
-/// count.
+/// is `Release`, and a change that takes them is `Acquire`, or an `Acquire` fence follows it. So each use
+/// of units before their release happens before each use after a new reservation of them, and each
+/// holder of the lock sees the order of the holder before it. The `Acquire` fence of the last use reads
+/// each change that gave a share up. Thus each access to the state happens before its end. The handles
+/// do the same with their count.
 struct State {
-    /// The free units, with `WAITING` and `LOCKED` (type docs).
+    /// The free units, the wait of the first acquirer, or the lock (type docs).
     word: AtomicU64,
     /// The handles: each [`Budget`], also those in the credits and the acquirers. A count of 64 bits
     /// cannot overflow: one clone each nanosecond takes 584 years.
@@ -188,34 +196,14 @@ impl State {
     /// The caller holds `amount` units of the state, at least one. This call ends its hold.
     #[inline]
     #[expect(unsafe_code, reason = "the held units keep the state alive")]
-    unsafe fn give(state: NonNull<Self>, mut amount: u64) {
-        // SAFETY: the held units keep the state alive until the exchange below gives them back. The
+    unsafe fn give(state: NonNull<Self>, amount: u64) {
+        // SAFETY: the held units keep the state alive until the addition below gives them back. The
         // reference is only to the word, so nothing borrows the state when another thread frees it.
         let word = unsafe { &(*state.as_ptr()).word };
-        let mut round = 0;
-        let after = loop {
-            let now = load_to_exchange(word);
-            if now & (WAITING | LOCKED) == WAITING {
-                // SAFETY: the contract of this call.
-                amount = unsafe { Self::give_in_order(state, amount) };
-                if amount == 0 {
-                    return;
-                }
-                continue;
-            }
-            let after = now + amount;
-            if word
-                .compare_exchange_weak(now, after, Ordering::Release, Ordering::Relaxed)
-                .is_ok()
-            {
-                break after;
-            }
-            back_off(round);
-            round += 1;
-        };
-        if after == LAST {
-            // SAFETY: this change gave `LAST`.
-            unsafe { Self::end(state) }
+        let after = word.fetch_add(amount, Ordering::Release) + amount;
+        if after >= LAST {
+            // SAFETY: this addition gave `after`.
+            unsafe { Self::given(state, after, amount) }
         }
     }
 
@@ -316,8 +304,9 @@ impl Budget {
 
     /// The number of free units now. Other owners can change it at any time.
     pub fn available(&self) -> u64 {
-        // Ordering: `Relaxed`: a snapshot, which orders no data.
-        self.state().word.load(Ordering::Relaxed) & UNITS
+        // No budget has so many units, and the refusal tells how many are free.
+        self.reserve(u64::MAX)
+            .map_or_else(|refused| refused.available, |all| all.amount)
     }
 
     /// Reserves `amount` units, or refuses if fewer are free.
@@ -396,8 +385,10 @@ impl Budget {
         let word = &self.state().word;
         let mut round = 0;
         loop {
-            let now = load_to_exchange(word);
-            let free = now & UNITS;
+            let free = load_to_exchange(word);
+            if free >= LAST {
+                return self.reserve_in_order(min, max);
+            }
             if free < min {
                 return Err(Exhausted {
                     requested: min,
@@ -408,7 +399,7 @@ impl Budget {
             // Ordering: the compare and exchange is one atomic update, so two owners cannot take the
             // same units. `Acquire` on success pairs with the `Release` of a release ([`State`]).
             if word
-                .compare_exchange_weak(now, now - amount, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange_weak(free, free - amount, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
                 return Ok(self.permit(amount));
@@ -424,7 +415,7 @@ impl Budget {
     fn reserve_first(&self, amount: u64) -> Option<Permit> {
         // Ordering: `Relaxed`: an old value only selects the order, and the holder of its lock looks at
         // the free units again.
-        if amount > 0 && self.state().word.load(Ordering::Relaxed) & WAITING != 0 {
+        if amount > 0 && self.state().word.load(Ordering::Relaxed) >= LAST {
             return None;
         }
         self.reserve(amount).ok()

@@ -1,12 +1,8 @@
 //! The order of the acquirers that wait for units of a budget, first in, first out.
 //!
 //! The node of an acquirer lives in the acquirer, so a wait allocates nothing and has no count to
-//! size: the owners of the acquirers bound the waiters. The bit `LOCKED` of the word of the budget is
-//! the lock of the order ([`State`]). Its holder runs no foreign code: it clones, drops, and wakes no
-//! waker.
-//!
-//! The holder that frees the lock first gives units to each acquirer at the front of the order for
-//! which enough are free. So while the lock is free, too few units are free for the first acquirer.
+//! size: the owners of the acquirers bound the waiters. The word of the budget has the lock of the order
+//! ([`State`]). Its holder runs no foreign code: it clones, drops, and wakes no waker.
 //!
 //! # Soundness
 //!
@@ -27,10 +23,10 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use core::task::{Context, Poll, Waker};
 
-use super::{Budget, LAST, LOCKED, Permit, State, UNITS, WAITING};
+use super::{Budget, Exhausted, LAST, LOCKED, Permit, State};
 use crate::coop;
-use crate::sync::atomic::{AtomicU8, Ordering};
-use crate::sync::{UnsafeCell, pause};
+use crate::sync::atomic::{AtomicU8, Ordering, fence};
+use crate::sync::{UnsafeCell, back_off, pause};
 
 /// The most acquirers that get their units in one hold of the lock. When enough units for one more are
 /// free then, the holder wakes these acquirers, and takes the lock again.
@@ -194,7 +190,7 @@ impl<B: Borrow<Budget>> Wait<B> {
             // No foreign code runs under the lock: this clone comes before it, and the drop of the
             // waker of an earlier poll comes after it.
             waker.get_or_insert_with(|| cx.waker().clone());
-            let now = state.lock();
+            let free = state.lock();
             // SAFETY: this call holds the lock. The node is pinned, and the drop of the wait takes it
             // out of the order.
             let old = unsafe {
@@ -214,7 +210,7 @@ impl<B: Borrow<Budget>> Wait<B> {
                 })
             };
             // SAFETY: this call holds the lock and the units.
-            unsafe { State::unlock(budget.state.0, now, mem::take(&mut held.amount), Some(node)) };
+            unsafe { State::unlock(budget.state.0, free + mem::take(&mut held.amount), Some(node)) };
             // A release that came before the lock gave the amount of an earlier poll. Look at it.
             if old.is_some() && self.node.stage.load(Ordering::Relaxed) != READY {
                 return Poll::Pending;
@@ -245,7 +241,7 @@ impl<B: Borrow<Budget>> Wait<B> {
         // Ordering: `Relaxed`: only the owner starts a wait, and the lock orders the rest.
         if self.node.stage.load(Ordering::Relaxed) == WAITS {
             let state = budget.state();
-            let now = state.lock();
+            let free = state.lock();
             // SAFETY: this call holds the lock, and the node is in the order while its stage is `WAITS`.
             let _waker = unsafe {
                 state.order.with_mut(|order| {
@@ -255,8 +251,8 @@ impl<B: Borrow<Budget>> Wait<B> {
                     })
                 })
             };
-            // SAFETY: this call holds the lock.
-            unsafe { State::unlock(budget.state.0, now, 0, None) };
+            // SAFETY: this call holds the lock and the free units.
+            unsafe { State::unlock(budget.state.0, free, None) };
         }
         drop(self.take());
     }
@@ -268,6 +264,25 @@ impl<B: Borrow<Budget>> Drop for Wait<B> {
         if self.node.stage.load(Ordering::Relaxed) != OUT {
             self.leave();
         }
+    }
+}
+
+impl Budget {
+    /// [`Self::reserve_between`] while an acquirer waits, for at least one unit.
+    #[cold]
+    #[expect(unsafe_code, reason = "this call takes the lock and frees it")]
+    pub(super) fn reserve_in_order(&self, min: u64, max: u64) -> Result<Permit, Exhausted> {
+        let free = self.state().lock();
+        let amount = if free < min { 0 } else { free.min(max) };
+        // SAFETY: this call holds the lock and the free units, and it keeps `amount` of them.
+        unsafe { State::unlock(self.state.0, free - amount, None) };
+        if amount == 0 {
+            return Err(Exhausted {
+                requested: min,
+                available: free,
+            });
+        }
+        Ok(self.permit(amount))
     }
 }
 
@@ -343,11 +358,12 @@ impl Order {
         }
     }
 
-    /// The first node, and the units that its acquirer waits for.
-    fn first(&self) -> Option<(NonNull<Node>, u64)> {
+    /// The units that the first acquirer waits for, or [`LOCKED`] when none waits. So a free lock has the
+    /// word `LOCKED` plus the free units minus this need in both cases.
+    fn need(&self) -> u64 {
         // SAFETY: the node is in the order.
         self.first
-            .map(|node| (node, unsafe { place(node, |place| place.amount) }))
+            .map_or(LOCKED, |node| unsafe { place(node, |place| place.amount) })
     }
 
     /// Adds `node` at the front or at the end.
@@ -392,118 +408,128 @@ impl Order {
         }
     }
 
-    /// Takes `node` out, and tells its acquirer that it has its units. Gives its waker.
-    ///
-    /// # Safety
-    ///
-    /// `node` is in this order.
-    unsafe fn grant(&mut self, node: NonNull<Node>) -> Option<Waker> {
-        // SAFETY: the contract of this call.
+    /// Takes the first node out, and tells its acquirer that it has its units. Gives the node and its
+    /// waker.
+    fn grant(&mut self) -> Option<(NonNull<Node>, Option<Waker>)> {
+        let node = self.first?;
+        // SAFETY: the node is in the order.
         let waker = unsafe { self.remove(node) };
         // SAFETY: the node is valid until this store: its owner can drop it directly after.
         // Ordering: `Release` gives the place and the earlier uses of the units to the owner.
         unsafe { node.as_ref() }.stage.store(READY, Ordering::Release);
-        waker
+        Some((node, waker))
     }
 }
 
 /// The lock of the order.
+#[expect(unsafe_code, reason = "the holder of the lock has the order")]
 impl State {
-    /// Takes the lock, and gives the word with it. Only an acquirer calls it: a release never waits
+    /// [`Order::need`].
+    ///
+    /// # Safety
+    ///
+    /// The caller holds the lock.
+    unsafe fn need(&self) -> u64 {
+        // SAFETY: the contract of this call.
+        self.order.with_mut(|order| unsafe { (*order).need() })
+    }
+
+    /// Takes the lock, and gives all free units with it. A release never calls it, because it can wait
     /// for the lock.
     fn lock(&self) -> u64 {
         let mut round = 0;
+        // Ordering: `Relaxed`: the exchange checks the value.
+        let mut now = self.word.load(Ordering::Relaxed);
         loop {
-            // Ordering: `Relaxed`: the look only spares a change of a word that has the bit. `Acquire` reads
-            // the `Release` of the last holder ([`State`]).
-            if self.word.load(Ordering::Relaxed) & LOCKED == 0 {
-                let before = self.word.fetch_or(LOCKED, Ordering::Acquire);
-                if before & LOCKED == 0 {
-                    return before | LOCKED;
+            if now >= LOCKED {
+                pause(round);
+                now = self.word.load(Ordering::Relaxed);
+            } else {
+                // Ordering: `Acquire` reads the `Release` of the last holder, and of each release ([`State`]).
+                match self
+                    .word
+                    .compare_exchange_weak(now, LOCKED, Ordering::Acquire, Ordering::Relaxed)
+                {
+                    // SAFETY: this call holds the lock.
+                    Ok(_) => return now + unsafe { self.need() } - LOCKED,
+                    // The next exchange starts from this value. A new load would only move the cache line again.
+                    Err(seen) => now = seen,
                 }
+                back_off(round);
             }
-            pause(round);
             round = round.saturating_add(1);
         }
     }
 
-    /// Gives `amount` units to the order for a release, if the lock is free. Gives the units that the caller
-    /// still holds: all of them when another thread has the lock, else the ones of [`State::serve`].
+    /// Ends a release whose addition of `amount` units gave `after`, which is at least `LAST`.
     ///
     /// # Safety
     ///
-    /// As for [`State::give`].
+    /// The caller made this addition of units that it held.
     #[cold]
-    #[expect(unsafe_code, reason = "the held units, and then the lock, keep the state alive")]
-    pub(super) unsafe fn give_in_order(state: NonNull<Self>, amount: u64) -> u64 {
-        // SAFETY: the held units keep the state alive.
-        let word = unsafe { &(*state.as_ptr()).word };
-        // Ordering: `Acquire` reads the `Release` of the last holder of the lock.
-        let before = word.fetch_or(LOCKED, Ordering::Acquire);
-        if before & LOCKED != 0 {
-            return amount;
+    pub(super) unsafe fn given(state: NonNull<Self>, mut after: u64, mut amount: u64) {
+        while after >= LOCKED && after - amount < LOCKED {
+            // Ordering: the addition took the lock, and the fence makes it an `Acquire` too ([`State`]).
+            fence(Ordering::Acquire);
+            let came = after - LOCKED;
+            // SAFETY: this call holds the lock, which keeps the state alive.
+            let need = unsafe { state.as_ref().need() };
+            // SAFETY: this call holds the lock, and with it the units that complete the need.
+            amount = unsafe { Self::serve(state, need + came, came, None) };
+            if amount == 0 {
+                return;
+            }
+            // SAFETY: `serve` kept these units for this call, and they keep the state alive.
+            let word = unsafe { &(*state.as_ptr()).word };
+            after = word.fetch_add(amount, Ordering::Release) + amount;
         }
-        // SAFETY: this call holds the lock and the units.
-        unsafe { Self::serve(state, before | LOCKED, amount, None) }
+        if after == LAST {
+            // SAFETY: the addition of this call gave `LAST`.
+            unsafe { Self::end(state) }
+        }
     }
 
-    /// Serves the order for an acquirer that has the lock, and frees the lock.
+    /// Serves the order for a caller of [`State::lock`] with all `units` that it holds, and frees the
+    /// lock. The acquirer of `own` gets no wake: its poll makes this call.
     ///
     /// # Safety
     ///
-    /// As for [`State::serve`].
-    #[expect(unsafe_code, reason = "the lock, and then the kept units, keep the state alive")]
-    unsafe fn unlock(state: NonNull<Self>, now: u64, units: u64, own: Option<NonNull<Node>>) {
-        // SAFETY: the contract of this call.
-        let kept = unsafe { Self::serve(state, now, units, own) };
+    /// The caller holds the lock and the units. This call ends both holds.
+    unsafe fn unlock(state: NonNull<Self>, units: u64, own: Option<NonNull<Node>>) {
+        // SAFETY: the contract of this call. The word counts no unit of the caller.
+        let kept = unsafe { Self::serve(state, units, 0, own) };
         if kept > 0 {
             // SAFETY: `serve` kept these units for this call.
             unsafe { Self::give(state, kept) }
         }
     }
 
-    /// Gives `units` and the free units to the first acquirers while they are enough, adds the rest to
-    /// the free units, frees the lock, and wakes these acquirers. The acquirer of `own` gets no wake: its
-    /// poll makes this call.
+    /// Gives `units` to the first acquirers while they are enough, frees the lock, and wakes these
+    /// acquirers. `came` of these units came after the lock, so the word counts them too.
     ///
-    /// When enough units for one more acquirer are free after `GRANTS` of them, it keeps at least one
-    /// unit for the caller, and gives the number. The caller gives them with [`State::give`].
+    /// After `GRANTS` acquirers, enough units for one more can be left. The call then keeps some of them, so
+    /// that this acquirer lacks one unit, and gives their number. The caller gives them with
+    /// [`State::give`], which takes the lock again.
     ///
     /// # Safety
     ///
-    /// The caller holds the lock and the units, and `now` is a value of the word under this lock.
-    /// This call ends both holds.
-    #[expect(unsafe_code, reason = "the lock keeps the state alive")]
-    unsafe fn serve(state: NonNull<Self>, mut now: u64, mut units: u64, own: Option<NonNull<Node>>) -> u64 {
-        // SAFETY: the word is not `LAST` while the lock is held, so the state is alive until the change
-        // below that frees the lock.
+    /// As for [`State::unlock`].
+    unsafe fn serve(state: NonNull<Self>, mut units: u64, mut came: u64, own: Option<NonNull<Node>>) -> u64 {
+        // SAFETY: the word is at least `LOCKED` while the lock is held, so the state is alive until the
+        // change below that frees the lock.
         let this = unsafe { state.as_ref() };
         let mut woken = [const { MaybeUninit::<Waker>::uninit() }; GRANTS];
         let mut grants = 0;
         let mut own_waker = None;
         let kept = loop {
-            let free = now & UNITS;
             // SAFETY: this call holds the lock.
-            let first = this.order.with_mut(|order| unsafe { (*order).first() });
-            let fits = first.filter(|&(_, need)| need <= free + units);
-            if let Some((node, need)) = fits
+            let need = unsafe { this.need() };
+            if need <= units
                 && grants < GRANTS
+                // SAFETY: as above.
+                && let Some((node, waker)) = this.order.with_mut(|order| unsafe { (*order).grant() })
             {
-                let missing = need.saturating_sub(units);
-                if missing > 0 {
-                    // Ordering: `Acquire`, as for a reservation.
-                    if let Err(seen) =
-                        this.word
-                            .compare_exchange_weak(now, now - missing, Ordering::Acquire, Ordering::Relaxed)
-                    {
-                        now = seen;
-                        continue;
-                    }
-                    now -= missing;
-                }
-                units = units + missing - need;
-                // SAFETY: this call holds the lock, and the node is in the order.
-                let waker = this.order.with_mut(|order| unsafe { (*order).grant(node) });
+                units -= need;
                 if own == Some(node) {
                     own_waker = waker;
                 } else if let Some(waker) = waker {
@@ -512,23 +538,22 @@ impl State {
                 }
                 continue;
             }
-            let kept = if fits.is_some() { units.max(1) } else { 0 };
-            let next = (free + units - kept) | if first.is_some() { WAITING } else { 0 };
-            // Ordering: `Release` gives the order to the next holder, and the units to their next
-            // owner. When a release added units meanwhile, the exchange fails, and the loop looks again.
-            match this
-                .word
-                .compare_exchange_weak(now, next, Ordering::Release, Ordering::Relaxed)
-            {
-                Ok(_) => {
-                    if next == LAST {
-                        // SAFETY: this change gave `LAST`.
-                        unsafe { Self::end(state) }
-                    }
-                    break kept;
-                }
-                Err(seen) => now = seen,
+            let kept = (units + 1).saturating_sub(need);
+            let change = (units - kept).wrapping_sub(need).wrapping_sub(came);
+            // Ordering: `Release` gives the order to the next holder, and the units to their next owner.
+            let after = this.word.fetch_add(change, Ordering::Release).wrapping_add(change);
+            if after == LAST {
+                // SAFETY: this change gave `LAST`.
+                unsafe { Self::end(state) }
             }
+            if after < LOCKED {
+                break kept;
+            }
+            // The units that came complete the need of the first acquirer, so the lock is still held.
+            // Ordering: `Acquire` reads the `Release` of these units, which this call can give away.
+            fence(Ordering::Acquire);
+            came = after - LOCKED;
+            units = kept + need + came;
         };
         // The lock is free now, so foreign code can run.
         drop(own_waker);

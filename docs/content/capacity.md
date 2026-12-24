@@ -84,6 +84,10 @@ async fn serve(connections: &Budget) -> Result<(), AboveBound> {
 4. A reservation that does not wait, such as `Budget::reserve` or `Credit::charge`, takes free units at once, also when tasks wait.
    A stream of them can delay a large waiter for as long as it continues.
 
+A release never waits for another thread. While a task waits, a reservation and `Budget::available` can wait for a thread
+that changes this order. That takes some tens of nanoseconds, or longer when the system stopped that thread.
+They can also wake a waiter whose units a release gave at that moment.
+
 ### Cancellation
 
 A drop of the future or of the acquirer stops the wait. Units that it already got go to the next waiter.
