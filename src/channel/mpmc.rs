@@ -346,7 +346,7 @@ impl<T> Sender<T> {
     }
 
     /// Closes the channel for each sender, as [`Receiver::close`] does.
-    #[cfg(feature = "local")]
+    #[cfg(local_io)]
     pub(crate) fn close(&self) {
         self.0.close();
     }

@@ -17,9 +17,11 @@ use crate::wait::tests::counter;
 fn construction_refuses_with_a_typed_reason_and_keeps_no_charge() {
     let budget = budget();
     assert_eq!(channel::<u64>(&budget, 0).unwrap_err(), Refused::Zero);
-    // The slots need more than half of the address space, also on a target with 32 bits.
-    let large = channel::<[u8; 1 << (usize::BITS / 2 - 1)]>(&budget, u32::MAX);
-    assert_eq!(large.unwrap_err(), Refused::TooLarge);
+    // These slots need more than half of the address space of a target with 32 bits.
+    #[cfg(target_pointer_width = "32")]
+    for slots in [1 << 28, u32::MAX] {
+        assert_eq!(channel::<u64>(&budget, slots).unwrap_err(), Refused::TooLarge);
+    }
     // 2^17 slots of 8 bytes need all 2^20 units of the budget, and the shared state needs more.
     assert_matches!(channel::<u64>(&budget, 1 << 17).unwrap_err(), Refused::Budget(_));
     assert_eq!(budget.available(), BOUND);
