@@ -1035,16 +1035,15 @@ impl Direction {
         lease: Lease,
     ) -> Result<Option<(usize, Lease)>, Refused<Lease>> {
         #[cfg(unix)]
-        let copied =
-            if self.tail.is_none() && self.chain.is_none() && fd.medium == Medium::Stream && driver.control.is_none() {
-                let sent = super::poller::send_now(fd.as_raw_fd(), lease.as_ref()).unwrap_or(0);
-                if sent > 0 && sent == lease.as_ref().len() {
-                    return Ok(Some((sent, lease)));
-                }
-                sent
-            } else {
-                0
-            };
+        let copied = if self.sends_now(driver) && fd.medium == Medium::Stream {
+            let sent = super::poller::send_now(fd.as_raw_fd(), lease.as_ref()).unwrap_or(0);
+            if sent > 0 && sent == lease.as_ref().len() {
+                return Ok(Some((sent, lease)));
+            }
+            sent
+        } else {
+            0
+        };
         #[cfg(not(unix))]
         let copied = 0;
         self.begin(driver, fd, (Kind::Send, 1), lease, |lease, held| {
@@ -1052,6 +1051,27 @@ impl Direction {
             held.copied = copied;
         })
         .map(|()| None)
+    }
+
+    /// Whether a send of this direction can call its socket at once: no earlier operation left a
+    /// state, and the delivery of `driver` is not controlled.
+    #[cfg(unix)]
+    fn sends_now(&self, driver: &Driver) -> bool {
+        self.tail.is_none() && self.chain.is_none() && driver.control.is_none()
+    }
+
+    /// Sends the bytes of `slices` on the stream `fd` from the memory of the caller, as
+    /// [`Driver::send_now`] does.
+    #[cfg(all(unix, adapter_io))]
+    pub(crate) fn send_slices(
+        &self,
+        driver: &Driver,
+        fd: &PlainFd,
+        slices: &[io::IoSlice<'_>],
+    ) -> Option<io::Result<usize>> {
+        self.sends_now(driver)
+            .then(|| tcp::send_slices(fd.as_raw_fd(), slices))
+            .flatten()
     }
 
     /// Starts a send of the bytes of `regions` in order, in one operation, on `socket`, with

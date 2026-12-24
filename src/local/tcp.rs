@@ -574,6 +574,15 @@ impl TcpStream {
         super::admit(self.inner.resource.as_mut(), lease)
     }
 
+    /// Sends from the memory of the caller with no wait, as [`Driver::send_now`] does.
+    #[cfg(all(unix, adapter_io))]
+    pub(crate) fn send_now(&self, slices: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+        let stream = &self.inner.resource;
+        crate::task::with_driver((), |driver, ()| driver.send_now(stream.as_ref(), slices))
+            .ok()
+            .flatten()
+    }
+
     /// The progress of the send queue, with no system call, as
     /// [`Driver::accepted`](crate::driver::Driver::accepted) gives it: the bytes that the kernel
     /// took, and the error that failed the write direction.

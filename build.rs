@@ -8,7 +8,7 @@ fn main() {
     if matches!(os.as_str(), "linux" | "android") {
         println!("cargo::rustc-cfg=linux_kernel");
     }
-    println!("cargo::rustc-check-cfg=cfg(io_driver, local_io, movable_io)");
+    println!("cargo::rustc-check-cfg=cfg(io_driver, local_io, movable_io, adapter_io)");
     if !cfg!(feature = "driver")
         || !matches!(os.as_str(), "linux" | "android" | "macos" | "ios" | "windows")
         || !matches!(arch.as_str(), "x86_64" | "aarch64")
@@ -20,6 +20,9 @@ fn main() {
         println!("cargo::rustc-cfg=local_io");
         if cfg!(feature = "movable") {
             println!("cargo::rustc-cfg=movable_io");
+        }
+        if cfg!(any(feature = "futures-io", feature = "tokio-io")) {
+            println!("cargo::rustc-cfg=adapter_io");
         }
     }
 }

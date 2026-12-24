@@ -376,6 +376,16 @@ impl TcpStream {
         admit(&self.socket, &self.write, self.queue.as_ref(), lease)
     }
 
+    /// Sends from the memory of the caller with no wait, as
+    /// [`Driver::send_now`](crate::driver::Driver::send_now) does.
+    #[cfg(all(unix, adapter_io))]
+    pub(crate) fn send_now(&self, slices: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+        unqueued(self.queue.as_ref(), ()).ok()?;
+        crate::task::with_driver((), |driver, ()| self.write.send_slices(driver, &self.socket, slices))
+            .ok()
+            .flatten()
+    }
+
     /// The progress of the send queue, as
     /// [`local::TcpStream::accepted`](crate::local::TcpStream::accepted) gives it. It needs no
     /// driver.

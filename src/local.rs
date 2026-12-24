@@ -137,6 +137,13 @@ impl<'a, T> Operation<'a, T> {
     }
 }
 
+impl<T> Operation<'static, T> {
+    /// The home operation of a call of this module, with no borrow of its resource.
+    fn detached(inner: driver::Operation<'_, T>) -> Self {
+        Self::home(inner.detached())
+    }
+}
+
 impl<T> Future for Operation<'_, T> {
     type Output = Result<T, driver::Ended>;
 

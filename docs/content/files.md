@@ -7,6 +7,7 @@ and [epoll](epoll.md) on Linux, on [kqueue](kqueue.md) on macOS, and on an
 [I/O completion port](iocp.md#files) on Windows, with the reads, writes, and syncs on an
 [I/O ring](iocp.md#ioring-files) where the system has one, with the same API.
 [Drive the I/O driver yourself](driver-only.md) tells how to start, turn, and end the driver.
+An [adapter](io-traits.md) gives a file to a crate that needs the traits of `futures-io` or `tokio::io`.
 
 Each file operation is positional, with an explicit offset. So several operations of one file can
 run at one time, and the file has no position that they share.

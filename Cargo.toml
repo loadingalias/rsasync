@@ -30,6 +30,11 @@ movable = ["local"]
 # The instrumentation hook of `rsasync::hook`: the events of the runtime for one consumer of the
 # process. Without it, the runtime has no hook code.
 hook = ["local"]
+# The adapters of `rsasync::adapter`, which give a TCP stream or a file the I/O traits of other
+# crates: `futures-io` for the traits of that crate, and `tokio-io` for the traits of `tokio::io`.
+# They give no reactor, no timer, and no spawn.
+futures-io = ["local", "dep:futures-io"]
+tokio-io = ["local", "dep:tokio"]
 
 [dependencies]
 # The shared types. Users reach them through this crate and never name it.
@@ -47,10 +52,28 @@ rssocket = { path = "rssocket", version = "=0.1.0-alpha.2", optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))'.dependencies]
 rscrypto = { workspace = true, features = ["chacha20-rng"], optional = true }
 
+# The I/O traits of the adapters. Tokio has no feature here, so the build has its traits and no part
+# of its runtime. The version is the oldest one with a correction for each advisory that applies.
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))'.dependencies.futures-io]
+version = "0.3.34"
+default-features = false
+features = ["std"]
+optional = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))'.dependencies.tokio]
+version = "1.51.6"
+default-features = false
+optional = true
+
 # The exploration tests (`cargo xtask explore`) use loom. A build without
 # `--cfg loom` compiles none of it.
 [target.'cfg(loom)'.dev-dependencies]
 loom.workspace = true
+
+# The tests of the adapters: crates that need only the I/O traits. Loom changes their code too.
+[target.'cfg(all(not(loom), any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows")))'.dev-dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["io"] }
+tokio = { version = "1.51.6", default-features = false, features = ["io-util"] }
 
 # The measurement of the poll budget of a local owner, with no other crate.
 [[bench]]

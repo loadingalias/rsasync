@@ -1,6 +1,7 @@
 # TCP on the driver
 
 Use the [driver](driver-only.md), a [local task](#use-tcp-from-a-task) or a [movable task](#use-tcp-from-a-movable-task).
+To give a stream to a crate that needs the traits of `futures-io` or `tokio::io`, use an [adapter](io-traits.md).
 Linux uses io_uring or [epoll](epoll.md). macOS uses [kqueue](kqueue.md). Windows uses [IOCP](iocp.md).
 On Windows, the driver also supports [Registered I/O](iocp.md#registered-io) for outbound connections.
 

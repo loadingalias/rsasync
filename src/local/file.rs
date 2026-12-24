@@ -82,8 +82,19 @@ impl File {
         buffer: Backing,
         offset: u64,
     ) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
+        self.start_read(buffer, offset)
+    }
+
+    /// [`File::read_at`] with no borrow of the file, for an adapter that keeps both. The close of
+    /// the file waits for the operation.
+    #[inline]
+    pub(crate) fn start_read(
+        &self,
+        buffer: Backing,
+        offset: u64,
+    ) -> Result<Operation<'static, (io::Result<usize>, Backing)>, Refused<Backing>> {
         let file = &self.inner.resource;
-        submit(buffer, |driver, buffer| driver.read_at(file, buffer, offset)).map(Operation::home)
+        submit(buffer, |driver, buffer| driver.read_at(file, buffer, offset)).map(Operation::detached)
     }
 
     /// Reads until `buffer` is full, from `offset`, as [`Driver::read_exact_at`] does.
@@ -130,8 +141,19 @@ impl File {
         offset: u64,
         mode: WriteMode,
     ) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        self.start_write(lease, offset, mode)
+    }
+
+    /// [`File::write_at`] with no borrow of the file, as [`File::start_read`] has none.
+    #[inline]
+    pub(crate) fn start_write(
+        &self,
+        lease: Lease,
+        offset: u64,
+        mode: WriteMode,
+    ) -> Result<Operation<'static, (io::Result<usize>, Lease)>, Refused<Lease>> {
         let file = &self.inner.resource;
-        submit(lease, |driver, lease| driver.write_at(file, lease, offset, mode)).map(Operation::home)
+        submit(lease, |driver, lease| driver.write_at(file, lease, offset, mode)).map(Operation::detached)
     }
 
     /// Writes the bytes of `regions` in order at `offset`, as [`Driver::write_vectored_at`] does.

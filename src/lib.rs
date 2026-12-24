@@ -17,6 +17,9 @@
 //! while the others wait, and [`clock`] has the native clocks and the physical-time source. The `driver`
 //! feature gives the I/O driver and its datagram types.
 //!
+//! The features `futures-io` and `tokio-io` add the `adapter` module, which gives a TCP stream or a
+//! file the I/O traits of those crates.
+//!
 //! The features `std`, `local`, and `movable` are on by default. Without `std`, the crate needs
 //! only `core` and `alloc`. With `std` and not `driver`, the crate builds no driver and no datagram
 //! crate, so an application on another runtime takes a clock or the blocking service at that cost.
@@ -119,6 +122,8 @@ mod sync;
 mod table;
 mod wait;
 
+#[cfg(adapter_io)]
+pub mod adapter;
 pub mod clock;
 /// The instrumentation hook: the events of the runtime for one consumer of the process.
 #[cfg(all(feature = "hook", local_io))]

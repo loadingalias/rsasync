@@ -666,15 +666,7 @@ impl Regions {
     #[cfg(unix)]
     pub(super) fn message(&mut self) -> *const MsgHdr {
         self.vectors();
-        self.header = MsgHdr {
-            msg_iov: self.vectors.as_mut_ptr(),
-            #[cfg(linux_kernel)]
-            msg_iovlen: self.vectors.len(),
-            // The kernel refuses a count above `IOV_MAX`, also one above `int`.
-            #[cfg(target_vendor = "apple")]
-            msg_iovlen: c_int::try_from(self.vectors.len()).unwrap_or(c_int::MAX),
-            ..EMPTY_HEADER
-        };
+        self.header = message(self.vectors.as_mut_ptr(), self.vectors.len());
         &raw const self.header
     }
 
@@ -698,6 +690,36 @@ impl Regions {
             self.vectors.as_ptr(),
             u32::try_from(self.vectors.len()).unwrap_or(u32::MAX),
         )
+    }
+}
+
+/// The header of a message of the `count` regions at `vectors`.
+#[cfg(unix)]
+fn message(vectors: *mut IoVec, count: usize) -> MsgHdr {
+    MsgHdr {
+        msg_iov: vectors,
+        #[cfg(linux_kernel)]
+        msg_iovlen: count,
+        // The kernel refuses a count above `IOV_MAX`, also one above `int`.
+        #[cfg(target_vendor = "apple")]
+        msg_iovlen: c_int::try_from(count).unwrap_or(c_int::MAX),
+        ..EMPTY_HEADER
+    }
+}
+
+/// Sends the bytes of `slices` in order from the memory of the caller, as many as the stream socket
+/// `fd` takes with no wait. Gives `None` when it takes none now.
+#[cfg(all(unix, adapter_io))]
+pub(super) fn send_slices(fd: std::os::fd::RawFd, slices: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+    // An `IoSlice` has the layout of an `iovec` (its documentation), and a send writes none.
+    let regions = slices.as_ptr().cast::<IoVec>().cast_mut();
+    let header = message(regions, slices.len().min(GATHER_MAX));
+    match super::poller::call(&Sqe::send_message(fd, &raw const header), None) {
+        Ok(sent) => Some(Ok(sent.cast_unsigned() as usize)),
+        Err(errno) => {
+            let error = io::Error::from_raw_os_error(errno);
+            (!super::retryable(&error)).then_some(Err(error))
+        }
     }
 }
 
@@ -1530,6 +1552,17 @@ impl Directions {
             all(local_io, unix) => self.sending.runs(),
             _ => false,
         }
+    }
+
+    /// Whether the write direction runs and keeps waiting no operation, owes no report, and holds no
+    /// byte in its send queue. Its record can still hold a send ([`Directions::record_holds`]).
+    #[cfg(local_io)]
+    fn writes_free(&self, table: &crate::table::Table<Tag>) -> bool {
+        self.sent == Sent::Ok
+            && (!self.operated
+                || self.closing.is_none()
+                    && self.write.first.is_none()
+                    && self.write.current.is_none_or(|current| !table.runs(current)))
     }
 
     /// Whether the record of the stream holds a send that its send queue did not start: of a future,
@@ -3745,17 +3778,30 @@ impl Driver {
         let directions = &mut owned.directions;
         // Only a forgotten future can have interest here: the borrow of the half ended.
         directions.forgo_send();
-        let free = directions.sent == Sent::Ok
-            && (!directions.operated
-                || directions.closing.is_none()
-                    && directions.write.first.is_none()
-                    && directions.write.current.is_none_or(|current| !table.runs(current)));
-        if !free {
+        if !directions.writes_free(table) {
             return Err(lease);
         }
         record_send(&mut self.queue, owned, resource, lease, kind, Taker::Future)?;
         self.resources.in_flight += 1;
         Ok(())
+    }
+
+    /// Sends the bytes of `slices` in order from the memory of the caller, as many as the stream of
+    /// `writer` takes with no wait. Gives `None`, and sends nothing, when the bytes need an
+    /// operation: the socket is full, the write direction is not free, or the delivery is
+    /// controlled.
+    #[cfg(all(unix, adapter_io))]
+    pub(crate) fn send_now(&mut self, writer: &WriteHalf, slices: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+        let owned = self.resources.get(writer.resource)?;
+        let directions = &owned.directions;
+        if self.control.is_some()
+            || owned.medium != Medium::Stream
+            || directions.record_holds()
+            || !directions.writes_free(&self.table)
+        {
+            return None;
+        }
+        send_slices(owned.number()?, slices)
     }
 
     /// The poll of the send of the record of `resource` ([`Driver::send_record`]): it takes the

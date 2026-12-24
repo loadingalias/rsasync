@@ -63,6 +63,16 @@ impl File {
         buffer: Backing,
         offset: u64,
     ) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
+        self.start_read(buffer, offset)
+    }
+
+    /// [`File::read_at`] with no borrow of the file, for an adapter that keeps both. The close of
+    /// the file waits for the operation.
+    pub(crate) fn start_read(
+        &self,
+        buffer: Backing,
+        offset: u64,
+    ) -> Result<Operation<'static, (io::Result<usize>, Backing)>, Refused<Backing>> {
         let read = submit_any(buffer, |driver, buffer| {
             driver.begin_read(&self.0, buffer, offset).map(Single::from)
         })?;
@@ -116,6 +126,16 @@ impl File {
         offset: u64,
         mode: WriteMode,
     ) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        self.start_write(lease, offset, mode)
+    }
+
+    /// [`File::write_at`] with no borrow of the file, as [`File::start_read`] has none.
+    pub(crate) fn start_write(
+        &self,
+        lease: Lease,
+        offset: u64,
+        mode: WriteMode,
+    ) -> Result<Operation<'static, (io::Result<usize>, Lease)>, Refused<Lease>> {
         let write = submit_any(lease, |driver, lease| {
             driver.begin_write(&self.0, lease, offset, mode).map(Single::from)
         })?;

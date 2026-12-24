@@ -178,6 +178,18 @@ that the kernel ran and that failed gives the `io::Error` of the kernel.
 | `Incomplete` | An exact read ended before the end of its buffer | Continue at the offset of the read plus `Incomplete::read` |
 | `WriteFailed` | A send whose future dropped failed, so the framing of the stream is unknown | Close the stream. `WriteFailed::of` finds it in the `io::Error` of a send, and `WriteFailed::sent` gives the `SendCount` of the dropped sends (see [A failed write direction](tcp.md#a-failed-write-direction)) |
 
+## I/O trait adapters
+
+The traits of [`rsasync::adapter`](io-traits.md) give each error as an `io::Error`. `io::Error::get_ref` gives the inner error, and `downcast_ref` its type.
+
+| Error | When | Recovery |
+| --- | --- | --- |
+| The kind `OutOfMemory` with a `buffer::PoolRefused` | The budget or the allocator refused a buffer of the adapter. No byte is lost | Call again when the budget has room, or give the runtime a larger budget |
+| The kind `Other` with a `driver::Refused<()>` | The driver refused an operation | Read `Refused::reason`, and see [its row](#driver) |
+| The kind `Other` with a `driver::Ended` | The driver ended before a file operation gave its result | Keep the runtime until each adapter drops |
+| The kind `WriteZero` | The file took no byte of a write | Read the offset with `FileAdapter::into_inner` |
+| Another error | The system refused the operation. For a staged write, the error comes from the next write, flush, or close | See [Close a TCP adapter](io-traits.md#close-a-tcp-adapter) and [Read and write a file](io-traits.md#read-and-write-a-file) |
+
 ## Capacity
 
 The errors of `rsasync::capacity` (see [Capacity](capacity.md)).
