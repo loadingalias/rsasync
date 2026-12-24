@@ -338,11 +338,11 @@ impl Poller {
     }
 
     /// Copies `entry` of the resource `token` to the submission queue. The next submit takes it.
-    pub(crate) fn push(&mut self, entry: Sqe, token: Option<Token>) -> Result<(), Full> {
+    pub(crate) fn push(&mut self, entry: &Sqe, token: Option<Token>) -> Result<(), Full> {
         if self.queue.len() >= self.entries as usize {
             return Err(Full);
         }
-        self.queue.push_back((entry, token));
+        self.queue.push_back((*entry, token));
         Ok(())
     }
 

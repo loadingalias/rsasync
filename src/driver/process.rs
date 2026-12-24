@@ -40,7 +40,7 @@ use core::ffi::c_int;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, ready};
 use std::io;
 #[cfg(linux_kernel)]
 use std::os::fd::OwnedFd;
@@ -60,7 +60,7 @@ use super::Signal;
 use super::pipe::End as PipeEnd;
 use super::tcp::{ReadHalf, WriteHalf};
 use super::{
-    Call, Completion, Driver, DriverId, ECANCELED, Ended, Held, Kind, Operation, Owner, Payload, PipeReader,
+    Call, Completion, Consumer, Driver, DriverId, ECANCELED, Ended, Held, Kind, Operation, Owner, Payload, PipeReader,
     PipeWriter, Reason, Refused, Route, Tag,
 };
 use crate::blocking::{Failed, Job};
@@ -401,14 +401,14 @@ impl Future for Wait<'_> {
         let status = match exit {
             Exit::Taken(status) => *status,
             Exit::Waiting(operation) => {
-                let Poll::Ready(taken) = operation.poll_with(cx, |result, held, _| match (result, &held.payload) {
-                    (0, Payload::Exit(info)) => Ok(Ok(status(info))),
-                    // Only teardown cancels an exit operation, and the driver then ends first.
-                    (result, _) if result == -ECANCELED => Err(Ended),
-                    (result, _) => Ok(Err(result.min(-1).saturating_neg())),
-                }) else {
-                    return Poll::Pending;
-                };
+                let taken = ready!(operation.poll_with(Consumer::Any, cx, |result, held, _| {
+                    match (result, &held.payload) {
+                        (0, Payload::Exit(info)) => Ok(Ok(status(info))),
+                        // Only teardown cancels an exit operation, and the driver then ends first.
+                        (result, _) if result == -ECANCELED => Err(Ended),
+                        (result, _) => Ok(Err(result.min(-1).saturating_neg())),
+                    }
+                }));
                 let status = taken.unwrap_or(Err(Ended));
                 *exit = Exit::Taken(status);
                 status
@@ -1429,8 +1429,12 @@ impl Driver {
             }
             self.children.can_open_pidfd = true;
         }
-        let Some(submitter) = self.blocking.clone() else {
+        let Some(submitter) = &self.blocking else {
             return refuse(Reason::Blocking, command);
+        };
+        let reservation = match submitter.reserve() {
+            Ok(reservation) => reservation,
+            Err(reason) => return refuse(super::file::blocking_reason(reason), command),
         };
         let streams = owner.streams(STREAMS);
         if !self.resources.reserve(streams) {
@@ -1444,30 +1448,22 @@ impl Driver {
                 return refuse(reason, command);
             }
         };
-        let tag = Tag::new(None, Kind::Spawn(index));
-        let job = SpawnJob {
-            command,
-            tree: options.tree,
+        let tree = options.tree;
+        let fill = |command, held: &mut Held| {
+            let waiter = reservation.send_spawn(SpawnJob { command, tree });
+            held.payload = Payload::Spawn { waiter, child: None };
         };
-        #[expect(clippy::result_large_err, reason = "the refusal of the service gives the job back")]
-        let fill = move |job, held: &mut Held| match submitter.submit_spawn(job) {
-            Ok(waiter) => {
-                held.payload = Payload::Spawn { waiter, child: None };
-                Ok(())
-            }
-            Err(refused) => Err((super::file::blocking_reason(refused.reason), refused.job)),
-        };
-        match self.open_with(tag, 0, job, fill) {
+        match self.open(self.tag(None, Kind::Spawn(index)), 0, command, fill) {
             Ok(id) => {
                 self.children.claim(index, exit, options, owner);
                 // At most one entry for each operation, so the capacity of the list holds it.
                 self.jobs.push(id);
                 Ok(self.completion(id, false))
             }
-            Err((reason, job)) => {
+            Err(refused) => {
                 self.end_exit(exit);
                 self.resources.unreserve(streams);
-                refuse(reason, job.command)
+                Err(refused)
             }
         }
     }
@@ -1662,13 +1658,14 @@ impl Driver {
         Ok(())
     }
 
-    /// Begins the exit operation of the child slot `index`, with room for `entries` entries.
+    /// Begins the exit operation of the child slot `index`, with room for `entries` entries. A
+    /// [`Wait`] can poll it on any thread, also for a child of a local type.
     fn open_exit(&mut self, index: u32, entries: u32) -> Result<OpId, Reason> {
         let tag = Tag::new(None, Kind::Exit(index));
         self.open(tag, entries, (), |(), held| {
             held.payload = Payload::Exit(sys::SigInfo::default());
         })
-        .map_err(|(reason, ())| reason)
+        .map_err(|refused| refused.reason)
     }
 
     /// Ends the exit operation `exit`, which never had its entry, with no consumer.

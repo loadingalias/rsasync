@@ -14,7 +14,7 @@ use core::task::Waker;
 use super::{Backing, Hook, Release};
 use crate::capacity::{Budget, Exhausted, Permit};
 use crate::sync::UnsafeCell;
-use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// The index of no slot: the end of a list of slots. A pool has at most `u32::MAX` slots, so no
 /// slot has this index.
@@ -582,7 +582,7 @@ impl Pool {
         let count = SlotRef {
             pool: self.shared,
             index,
-            alone: AtomicBool::new(true),
+            alone: AtomicU32::new(1),
         };
         let release = Release(Hook::Shared(super::Shared::Slot(count)));
         // SAFETY: the slot is `capacity` bytes in the arena, which stays allocated while the slot is
@@ -603,7 +603,7 @@ impl Pool {
         // The exclusive borrow rules out a first clone in progress. The exchange observes
         // the latest count and acquires the last release of any other owner.
         slot.pool == self.shared
-            && (slot.alone.load(Ordering::Relaxed)
+            && (slot.alone.load(Ordering::Relaxed) == 1
                 || self.shared().counts[slot.index as usize]
                     .compare_exchange(1, 1, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok())
@@ -901,9 +901,10 @@ pub(super) struct SlotRef {
     /// The shared state of the pool, which the slot keeps while it is in use.
     pool: NonNull<Shared>,
     index: u32,
-    /// This is the first owner of the slot, which `acquire` gave, and no clone of it was made: it is
-    /// the only owner, and the count of the slot does not count it.
-    alone: AtomicBool,
+    /// 1 when this is the first owner of the slot, which `acquire` gave, and no clone of it was made:
+    /// it is the only owner, and the count of the slot does not count it. Else 0.
+    // A full word: a buffer then has no byte of padding, and each load of a copy reads one store.
+    alone: AtomicU32,
 }
 
 impl SlotRef {
@@ -927,7 +928,7 @@ impl Clone for SlotRef {
         // clone that returned thus counted the first owner, so the count does not fall to 0 while
         // an owner lives. The drop of `self` comes after each clone that borrows it.
         let before = count.fetch_add(1, Ordering::Relaxed);
-        if self.alone.swap(false, Ordering::Relaxed) {
+        if self.alone.swap(0, Ordering::Relaxed) == 1 {
             count.fetch_add(1, Ordering::Relaxed);
         }
         // Forgotten clones can raise the count without a drop. As `Arc` does, stop far below the
@@ -937,7 +938,7 @@ impl Clone for SlotRef {
         Self {
             pool: self.pool,
             index: self.index,
-            alone: AtomicBool::new(false),
+            alone: AtomicU32::new(0),
         }
     }
 }
@@ -948,7 +949,7 @@ impl Drop for SlotRef {
     fn drop(&mut self) {
         // A first owner with no clone is the only owner: it returns the slot with no access to the
         // cold line of the count, which is 0. Each clone of it came before this drop.
-        if self.alone.load(Ordering::Relaxed) {
+        if self.alone.load(Ordering::Relaxed) == 1 {
             // SAFETY: this is the last owner of the slot, which is in use, and the slot is not used
             // after its return.
             unsafe { give_back(self.pool, self.index) };

@@ -31,11 +31,12 @@ use super::udp::EMPTY_HEADER;
 use super::udp::{self, Arrivals, Batch};
 use super::{
     Borrowed, Call, Completion, Driver, ECANCELED, Handle, Held, Kind, Medium, Operation, Payload, Reason, Refused,
-    Resource, Resources, Route, Shot, Tag, borrow, number,
+    Resource, Resources, Route, Shot, Tag, borrow, number, share,
 };
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::memory::put;
+#[cfg(local_io)]
 use crate::sync::Arc;
 #[cfg(linux_kernel)]
 use crate::table::Shape;
@@ -1779,7 +1780,7 @@ impl Directions {
     /// Whether the resource now needs the home, because an operation or a close waits, and it is not
     /// in the pending list of the driver yet. A `true` puts it there: the caller pushes it, and the
     /// list holds each resource at most one time, so its capacity holds it.
-    fn needs_home(&mut self) -> bool {
+    pub(super) fn needs_home(&mut self) -> bool {
         // A receive that waited for a multishot receive that ended takes its result, or arms again.
         let waits = self.read.first.is_some()
             || self.write.first.is_some()
@@ -2191,16 +2192,13 @@ pub(super) fn taken(resources: &mut Resources, tag: Tag, id: OpId) {
     }
 }
 
-/// An operation of `tag` ended: its resource needs the home when an operation or a close waits
+/// An operation of `resource` ended: the resource needs the home when an operation or a close waits
 /// there.
-pub(super) fn after(resources: &mut Resources, pending: &mut Vec<Resource>, tag: Tag) {
-    let Some(resource) = tag.resource else {
-        return;
-    };
-    let Some(owned) = resources.get(resource) else {
-        return;
-    };
-    if owned.directions.needs_home() {
+pub(super) fn after(resources: &mut Resources, pending: &mut Vec<Resource>, resource: Option<Resource>) {
+    if let Some(resource) = resource
+        && let Some(owned) = resources.get(resource)
+        && owned.directions.needs_home()
+    {
         pending.push(resource);
     }
 }
@@ -2372,12 +2370,10 @@ impl Driver {
             (true, false) => 1,
             (true, true) => 2,
         };
-        let tag = Tag::new(None, Kind::Bind);
-        let id = self
-            .open(tag, entries, (), |(), held| {
-                held.payload = Payload::socket(storage, len)
-            })
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let tag = self.tag(None, Kind::Bind);
+        let id = self.open(tag, entries, (), |(), held| {
+            held.payload = Payload::socket(storage, len)
+        })?;
         let completion = self.completion(id, true);
         let kind = if listen { sys::SOCK_STREAM } else { sys::SOCK_DGRAM };
         match self.socket(id, make(storage.ss_family, kind), kind, setup) {
@@ -2459,10 +2455,8 @@ impl Driver {
         make: fn(SaFamily, c_int) -> io::Result<Handle>,
         setup: impl FnOnce(Borrowed<'_>) -> io::Result<()>,
     ) -> Result<Completion, Refused<()>> {
-        let tag = Tag::new(None, Kind::Connect);
-        let id = self
-            .open(tag, 1, (), |(), held| held.payload = Payload::socket(storage, len))
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let tag = self.tag(None, Kind::Connect);
+        let id = self.open(tag, 1, (), |(), held| held.payload = Payload::socket(storage, len))?;
         let completion = self.completion(id, true);
         match self.socket(id, make(storage.ss_family, sys::SOCK_STREAM), sys::SOCK_STREAM, setup) {
             Err(error) => self.complete_now(id, errno(&error)),
@@ -2854,10 +2848,7 @@ impl Driver {
                         )
                     }
                 };
-                let loan = self
-                    .table
-                    .begin(Tag::new(Some(resource), Kind::Other), Shape::Notice)
-                    .ok()?;
+                let loan = self.table.begin(Tag::new(Some(resource), Kind::Other), Shape::Notice)?;
                 self.shared.entries[loan.index() as usize].start(loan).fill().payload = payload;
                 let _live = self.table.end_interest(loan);
                 Some((loan, form))
@@ -2869,7 +2860,7 @@ impl Driver {
         });
         let id = match opened {
             Ok(id) => id,
-            Err((_, mut regions)) => {
+            Err(Refused { value: mut regions, .. }) => {
                 #[cfg(linux_kernel)]
                 if let Some((loan, _)) = release {
                     self.table.withdraw(loan);
@@ -3260,7 +3251,7 @@ impl Driver {
         fill: impl FnOnce(P, &mut Held),
         output: fn(i32, &mut Held) -> Option<T>,
     ) -> Result<Operation<'a, T>, Refused<P>> {
-        self.begin_tagged(Tag::new(Some(resource), kind), entries, value, fill, output)
+        self.begin_tagged(self.tag(Some(resource), kind), entries, value, fill, output)
     }
 
     /// [`Driver::begin_entries`] for the operation of `tag`, which names its resource and its kind.
@@ -3294,8 +3285,6 @@ impl Driver {
             {
                 break 'usual;
             }
-            #[cfg(local_io)]
-            let consumer = self.consumer();
             #[cfg(linux_kernel)]
             if kind == Kind::Accept && self.resources.accepts.pending(resource) {
                 break 'usual;
@@ -3305,6 +3294,7 @@ impl Driver {
                 table,
                 queue,
                 shared,
+                spare,
                 selected,
                 ..
             } = self;
@@ -3326,8 +3316,8 @@ impl Driver {
             // The entry waits on the readiness of the resource, or names the facts of its packet.
             #[cfg(unix)]
             let token = super::poller::Token {
-                index: resource.index,
-                generation: resource.generation,
+                index: resource.index(),
+                generation: resource.generation(),
             };
             #[cfg(target_os = "windows")]
             let token = super::iocp::Token {
@@ -3350,9 +3340,7 @@ impl Driver {
                 break 'usual;
             };
             let tag = tag.grouped(owned.medium, &self.report);
-            #[cfg(local_io)]
-            let tag = Tag { consumer, ..tag };
-            let Ok(id) = table.begin(tag, tag.shape()) else {
+            let Some(id) = table.begin(tag, tag.shape()) else {
                 break 'usual;
             };
             let Some(slot) = shared.entries.get(id.index() as usize) else {
@@ -3377,11 +3365,9 @@ impl Driver {
             // event, and the descriptor of `resource`, which stays open until its close, after each of
             // its operations ends. The queue has room.
             #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
-            let pushed = unsafe { queue.push(sqe, Some(token)) }.is_ok();
+            let pushed = unsafe { queue.push(sqe, || Some(token)) }.is_ok();
             assert!(pushed, "the queue has room for the entry");
-            let completion = Completion::new(Arc::clone(shared), id, !kind.writes());
-            #[cfg(local_io)]
-            let completion = completion.with_consumer(consumer);
+            let completion = Completion::new(share(spare, shared), id, !kind.writes());
             return Ok(Operation::new(completion, output));
         }
         self.begin_general(tag, entries, value, fill, output)
@@ -3466,9 +3452,7 @@ impl Driver {
         let has_result = has_result || kind == Kind::Accept && resources.accepts.owns(resource);
         // An operation that waits, or that has its result here, pushes no entry now.
         let pushed = if now && !has_result { entries } else { 0 };
-        let id = self
-            .open(tag, pushed, value, fill)
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let id = self.open(tag, pushed, value, fill)?;
         if now {
             if let Some(direction) = self.direction(resource, kind) {
                 direction.current = Some(id);
@@ -3574,34 +3558,31 @@ impl Driver {
 
     /// The consumer of `id`, an operation of this driver when `shared` is its own, took the result
     /// on the thread of the home: the slot frees, and the direction forgets the operation. Gives
-    /// `false`, and changes nothing, for an operation of another driver.
+    /// `shared` back, and changes nothing, for an operation of another driver.
     #[cfg(local_io)]
-    pub(super) fn end_taken(&mut self, shared: &Arc<super::Shared>, id: OpId) -> bool {
-        let own = Arc::ptr_eq(shared, &self.shared);
-        if own {
-            self.free_taken(id);
+    pub(super) fn end_taken(&mut self, shared: Arc<super::Shared>, id: OpId) -> Result<(), Arc<super::Shared>> {
+        if !Arc::ptr_eq(&shared, &self.shared) {
+            return Err(shared);
         }
-        own
-    }
-
-    /// Frees the slot of the home operation `id` after its consumer made the output from `taken`,
-    /// whose drop comes first.
-    #[cfg(local_io)]
-    #[inline(always)]
-    pub(super) fn release(&mut self, id: OpId, taken: crate::completion::Taken<'_, Held>) {
-        drop(taken);
         self.free_taken(id);
+        self.spare = Some(shared);
+        Ok(())
     }
 
     /// Frees the slot of the operation `id`, whose consumer took the result and the resources, and
     /// its direction forgets the operation.
     #[cfg(local_io)]
-    fn free_taken(&mut self, id: OpId) {
-        if let Some(super::Done { resources: tag, .. }) = self.table.claim(id)
-            && let Some(resource) = tag.resource
+    pub(super) fn free_taken(&mut self, id: OpId) {
+        let Some(&Tag { resource, kind, .. }) = self.table.resources(id) else {
+            return;
+        };
+        // A file has no direction, and the end of its operation told its close ([`file::ended`]).
+        if self.table.claim(id).is_some()
+            && !matches!(kind, Kind::File(_))
+            && let Some(resource) = resource
             && let Some(owned) = self.resources.get(resource)
         {
-            owned.directions.taken(tag.kind, id);
+            owned.directions.taken(kind, id);
             if owned.directions.needs_home() {
                 self.pending.push(resource);
             }
@@ -3624,8 +3605,8 @@ impl Driver {
     }
 
     /// The poll of the home operation `id`, whose driver has the state `shared`, on the thread of the
-    /// home: gives its result and its resources, which the consumer gives back with
-    /// [`release`](Self::release). While the operation runs, the driver keeps the waiter of
+    /// home: gives its result and its resources, and the consumer then frees the slot with
+    /// [`free_taken`](Self::free_taken). While the operation runs, the driver keeps the waiter of
     /// `polled`. Gives [`Gone`](crate::completion::Gone) for an operation of another driver.
     #[cfg(local_io)]
     #[inline(always)]
@@ -4058,7 +4039,7 @@ impl Driver {
         // SAFETY: only UDP names memory, a static input header. The descriptor stays open
         // until the terminal completion of the receive. The queue has room.
         #[expect(unsafe_code, reason = "the kernel uses the descriptor of the resource")]
-        let pushed = unsafe { self.queue.push(sqe, None) }.is_ok();
+        let pushed = unsafe { self.queue.push(sqe, || None) }.is_ok();
         assert!(pushed, "the queue has room for the entry");
         if let Some(owned) = self.resources.get(resource) {
             owned.directions.armed = Armed::Runs;
@@ -4094,15 +4075,10 @@ impl Driver {
     /// closes, after a cancel found the queue full ([`Driver::start_close`]).
     pub(super) fn recancel(&mut self) {
         for index in 0..self.resources.slots.len() {
-            let Some(owned) = self.resources.slots.get(index) else {
+            let Some((resource, owned)) = self.resources.at(index) else {
                 continue;
             };
             if owned.directions.closing.is_some() {
-                let resource = Resource {
-                    driver: self.resources.driver,
-                    index: u32::try_from(index).unwrap_or(u32::MAX),
-                    generation: owned.generation,
-                };
                 #[cfg(local_io)]
                 let sends = self.cancel_record_send(resource).is_ok();
                 #[cfg(not(local_io))]
@@ -4280,7 +4256,7 @@ impl Driver {
             // until the terminal event, and the descriptor of `resource`, which stays open until
             // its close, after that event. The queue has room.
             #[expect(unsafe_code, reason = "the kernel reads the bytes of the lease")]
-            let pushed = unsafe { self.queue.push(sqe, None) }.is_ok();
+            let pushed = unsafe { self.queue.push(sqe, || None) }.is_ok();
             assert!(pushed, "the queue has room for the entry");
             return true;
         }
@@ -4428,10 +4404,8 @@ impl Driver {
                 value,
             });
         }
-        let tag = Tag::new(Some(resource), Kind::Close);
-        let id = self
-            .open(tag, 0, value, |_, _| ())
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let tag = self.tag(Some(resource), Kind::Close);
+        let id = self.open(tag, 0, value, |_, _| ())?;
         self.start_close(resource, Closing::Future(id));
         Ok(self.completion(id, false))
     }
@@ -4800,7 +4774,7 @@ fn record_send(
     // event, also after the drop of the future or of the stream, and the descriptor of `resource`,
     // which stays open until its close, after that event. The queue has room.
     #[expect(unsafe_code, reason = "the kernel reads the bytes of the lease")]
-    let pushed = unsafe { queue.push(sqe, None) }.is_ok();
+    let pushed = unsafe { queue.push(sqe, || None) }.is_ok();
     assert!(pushed, "the queue has room for the entry");
     // The record holds no send, so the start writes each field in place.
     let sending = &mut owned.directions.sending;

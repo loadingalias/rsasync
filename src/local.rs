@@ -72,7 +72,7 @@ use core::task::{Context, Poll};
 use std::io;
 
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Cleanup, Driver, Reason, Refused, Regions, Want};
+use crate::driver::{self, Cleanup, Consumer, Driver, Reason, Refused, Regions, Want};
 use crate::task::{with_driver, with_driver_task};
 
 pub mod file;
@@ -141,7 +141,7 @@ impl<T> Future for Operation<'_, T> {
     type Output = Result<T, driver::Ended>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.inner).poll(cx)
+        self.inner.poll_by(Consumer::Home, cx)
     }
 }
 
@@ -237,7 +237,7 @@ enum Form<'a> {
     },
     /// An operation of the driver: the driver has no multishot receive, or the read direction
     /// keeps an earlier operation or its result.
-    Operation(driver::Operation<'a, io::Result<Backing>>),
+    Operation(Operation<'a, io::Result<Backing>>),
 }
 
 impl<'a> Receive<'a> {
@@ -256,7 +256,7 @@ impl<'a> Receive<'a> {
             }
             driver
                 .home_call(|driver| driver.recv_selected(reader))
-                .map(Form::Operation)
+                .map(|receive| Form::Operation(Operation::home(receive)))
         })?;
         Ok(Self {
             form,
@@ -357,7 +357,7 @@ enum Sending<'a> {
     /// The record of the stream of `home` holds the send, with no operation.
     Record { home: &'a Cleanup, done: bool },
     /// An operation of the driver.
-    Operation(driver::Operation<'a, (io::Result<usize>, Lease)>),
+    Operation(Operation<'a, (io::Result<usize>, Lease)>),
 }
 
 impl<'a> Transmit<'a> {
@@ -379,7 +379,7 @@ impl<'a> Transmit<'a> {
                 Each::Send => driver.send(writer, lease),
                 Each::Byte => driver.send_all(writer, lease),
             }
-            .map(Sending::Operation),
+            .map(|send| Sending::Operation(Operation::home(send))),
         })?;
         Ok(Self {
             form,

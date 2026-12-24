@@ -64,22 +64,24 @@ impl Iterator for Completions<'_> {
 }
 
 impl Queue {
-    /// Copies `entry` of the resource `token` to the submission queue.
+    /// Copies `entry` to the submission queue. `token` gives its resource, which only a poller and a
+    /// port need.
     ///
     /// # Safety
     ///
     /// The contract of [`Ring::push`].
     #[expect(unsafe_code, reason = "the backend uses the memory that the entry names")]
     #[inline(always)]
-    pub(crate) unsafe fn push(&mut self, entry: Sqe, token: Option<Token>) -> Result<(), ()> {
+    pub(crate) unsafe fn push(&mut self, entry: Sqe, token: impl FnOnce() -> Option<Token>) -> Result<(), ()> {
         match self {
             // SAFETY: the caller's contract.
             #[cfg(linux_kernel)]
             Self::Ring(ring) => unsafe { ring.push(entry) }.map_err(drop),
+            // The call takes a copy, so the entry for a ring stays in registers.
             #[cfg(unix)]
-            Self::Poller(poller) => poller.push(entry, token).map_err(drop),
+            Self::Poller(poller) => poller.push(&{ entry }, token()).map_err(drop),
             #[cfg(target_os = "windows")]
-            Self::Port(port) => port.push(entry, token).map_err(drop),
+            Self::Port(port) => port.push(entry, token()).map_err(drop),
         }
     }
 

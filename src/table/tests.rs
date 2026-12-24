@@ -4,7 +4,7 @@ use core::assert_matches;
 use core::cell::RefCell;
 use core::num::NonZeroU64;
 
-use super::{Cause, Event, Full, Outcome, Request, Shape, Table, Taken};
+use super::{Cause, Event, Outcome, Request, Shape, Table, Taken};
 use crate::capacity::{Budget, Permit};
 
 /// `ENOENT`, `EALREADY`, and `ECANCELED` (`include/uapi/asm-generic/errno-base.h` and `errno.h`).
@@ -29,6 +29,7 @@ impl Log {
 /// The resources of a test operation: a buffer and its charge. Its drop records the release.
 #[derive(Debug)]
 pub(crate) struct Recorded {
+    #[cfg_attr(not(linux_kernel), expect(dead_code, reason = "only the tests of the ring read it"))]
     pub(crate) buffer: Vec<u8>,
     _charge: Permit,
     log: Log,
@@ -204,29 +205,6 @@ fn each_cancel_result_waits_for_the_completion_of_its_target() {
     }
 }
 
-/// A full table refuses the operation with a typed reason and gives back its resources.
-#[test]
-fn a_full_table_refuses_and_returns_the_resources() {
-    let (log, budget) = (Log::default(), budget());
-    let mut table = Table::new(1).unwrap();
-    let first = table.begin(Recorded::new(&log, &budget, Vec::new()), Shape::Single);
-    let Err(Full(second)) = table.begin(Recorded::new(&log, &budget, b"second".to_vec()), Shape::Single) else {
-        panic!("a full table accepts no operation");
-    };
-    assert_eq!(second.buffer, b"second");
-    assert!(log.take().is_empty());
-    drop((first, second));
-
-    let Err(Full(resources)) = Table::new(0)
-        .unwrap()
-        .begin(Recorded::new(&log, &budget, Vec::new()), Shape::Single)
-    else {
-        panic!("a table with no slot accepts no operation");
-    };
-    drop(resources);
-    assert_eq!(log.take(), ["released", "released"]);
-}
-
 /// Each shape of the terminal-event table releases its resources once, at its own terminal
 /// event, and the table refuses an event that has no row.
 #[test]
@@ -272,7 +250,7 @@ fn zero_copy_notice_matches_only_its_send_generation_in_either_order() {
         assert_eq!(table.running().count(), 0);
         if claim_first {
             assert_eq!(table.claim(send).unwrap().result, 3);
-            table.begin((), Shape::Single).unwrap_err();
+            assert_eq!(table.begin((), Shape::Single), None);
         }
         assert_eq!(table.take_notice(send), Some(loan));
         assert_eq!(table.take_notice(send), None);

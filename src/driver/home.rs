@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd as _, OwnedFd};
 
 #[cfg(unix)]
 use super::queue::Queue;
-use super::{Completion, Driver, Resource, Shared};
+use super::{Consumer, Driver, Resource, Shared};
 #[cfg(unix)]
 use crate::driver::out_of_memory;
 use crate::memory::items;
@@ -69,7 +69,7 @@ pub(crate) struct LocalTask {
     pub(crate) generation: u64,
 }
 
-/// The waiter of a home operation ([`Consumer::Home`](super::Consumer::Home)), or of a local receive
+/// The waiter of a home operation ([`Consumer::Home`]), or of a local receive
 /// of a stream that waits for its multishot receive with no operation.
 #[derive(Debug, Default)]
 pub(crate) enum Waiter {
@@ -109,8 +109,9 @@ impl Waiter {
 /// The consumers of the home operations of a driver: a waiter for each operation slot, which the
 /// driver makes at its start, so a wake needs no allocation.
 pub(super) struct Consumers {
-    /// A local type calls the driver: each operation that starts has its consumer at the home.
-    pub(super) calls: bool,
+    /// The consumer of each operation that starts now: at the home while a local type calls the
+    /// driver.
+    pub(super) consumer: Consumer,
     waiters: Box<[Waiter]>,
 }
 
@@ -118,7 +119,7 @@ impl Consumers {
     /// No waiter, for `operations` operation slots.
     pub(super) fn new(operations: u32) -> Result<Self, AllocError> {
         Ok(Self {
-            calls: false,
+            consumer: Consumer::Any,
             waiters: items(operations, |_| Waiter::None)?,
         })
     }
@@ -164,13 +165,22 @@ pub(crate) struct Cleanup {
 }
 
 impl Cleanup {
+    /// The home of `resource`, a resource of the driver with the state `shared`, for the local type
+    /// that owns it.
+    pub(crate) fn new(shared: &Arc<Shared>, resource: Resource) -> Self {
+        Self {
+            shared: Arc::clone(shared),
+            resource,
+        }
+    }
+
     /// Records the close at the home. The drop runs on the thread of the home, whose owner turns
     /// its driver before it waits, and that turn starts the close. A home that ended closed the
     /// resource at its teardown, and nothing reads the record.
     pub(crate) fn post(self) {
         let closes = &self.shared.closes;
-        if let Some(word) = closes.words.get(self.resource.index as usize) {
-            word.store(POSTED | u64::from(self.resource.generation), Ordering::Relaxed);
+        if let Some(word) = closes.words.get(self.resource.index() as usize) {
+            word.store(POSTED | u64::from(self.resource.generation()), Ordering::Relaxed);
             closes.posted.store(true, Ordering::Release);
         }
     }
@@ -184,11 +194,11 @@ impl Cleanup {
     /// driver, in a turn of the driver: the next turn applies it ([`Driver::take_closes`]).
     pub(crate) fn post_mark(&self, mark: Mark) {
         let closes = &self.shared.closes;
-        if let Some(word) = closes.words.get(self.resource.index as usize) {
+        if let Some(word) = closes.words.get(self.resource.index() as usize) {
             // A close of the resource that waits in the word keeps its mark. The next turn takes
             // each word before a new resource can take the slot, so the word holds no other
             // generation.
-            word.fetch_or(mark as u64 | u64::from(self.resource.generation), Ordering::Relaxed);
+            word.fetch_or(mark as u64 | u64::from(self.resource.generation()), Ordering::Relaxed);
             closes.posted.store(true, Ordering::Release);
         }
     }
@@ -197,20 +207,7 @@ impl Cleanup {
 impl Driver {
     /// The home of `resource`, which this driver adopted, for the local type that owns it.
     pub(crate) fn cleanup(&self, resource: Resource) -> Cleanup {
-        Cleanup {
-            shared: Arc::clone(&self.shared),
-            resource,
-        }
-    }
-}
-
-impl Completion {
-    /// The home of `resource`, which this operation made, for the local type that owns it.
-    pub(crate) fn cleanup(&self, resource: Resource) -> Cleanup {
-        Cleanup {
-            shared: Arc::clone(&self.shared),
-            resource,
-        }
+        Cleanup::new(&self.shared, resource)
     }
 }
 
@@ -342,8 +339,7 @@ impl Driver {
                 .map_or(0, |word| word.swap(0, Ordering::Relaxed));
             let resource = Resource {
                 driver: self.resources.driver,
-                index: u32::try_from(index).unwrap_or(u32::MAX),
-                generation: u32::try_from(word & u64::from(u32::MAX)).unwrap_or_default(),
+                slot: (index as u64) << 32 | word & u64::from(u32::MAX),
             };
             // A close ends the wait of a receive and the interest of a send too.
             if word & POSTED != 0 {
@@ -359,7 +355,7 @@ impl Driver {
                 && let Some(word) = self.shared.closes.words.get(index)
             {
                 word.fetch_or(
-                    Mark::SendCancelled as u64 | u64::from(resource.generation),
+                    Mark::SendCancelled as u64 | u64::from(resource.generation()),
                     Ordering::Relaxed,
                 );
                 self.shared.closes.posted.store(true, Ordering::Release);
@@ -371,11 +367,11 @@ impl Driver {
     }
 
     /// Calls `f` with this driver in the mode of a call of a local type: each operation that
-    /// starts has its consumer at the home ([`Consumer::Home`](super::Consumer::Home)).
+    /// starts has its consumer at the home ([`Consumer::Home`]).
     pub(crate) fn home_call<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let before = core::mem::replace(&mut self.consumers.calls, true);
+        let before = core::mem::replace(&mut self.consumers.consumer, Consumer::Home);
         let output = f(self);
-        self.consumers.calls = before;
+        self.consumers.consumer = before;
         output
     }
 
@@ -396,7 +392,7 @@ impl Driver {
         let entry = Sqe::message(home.ring.as_raw_fd(), ARRIVED, 0, user_data);
         // SAFETY: a message names no memory. The entry of `index` keeps the descriptor of the
         // target open until the completion of the message.
-        if unsafe { self.queue.push(entry, None) }.is_err() {
+        if unsafe { self.queue.push(entry, || None) }.is_err() {
             return Err(home);
         }
         self.wakes.sent[index] = Some(home);

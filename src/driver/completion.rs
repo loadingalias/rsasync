@@ -1,71 +1,73 @@
 //! The future of one driver operation.
 
-#[cfg(local_io)]
-use core::task::ready;
-use core::task::{Context, Poll};
+use core::mem;
+use core::task::{Context, Poll, ready};
 
-use crate::completion::{Entry, Gone};
+use crate::completion::Gone;
 use crate::sync::Arc;
 use crate::table::{Cause, OpId, Request};
 
-#[cfg(local_io)]
-use super::Consumer;
-use super::{Held, Shared};
+use super::{Consumer, DriverId, Held, OperationId, Shared};
 
 /// The future of one operation: it gives the result and the resources after the terminal event.
 /// It can move to another thread while the home stays driven, and it wakes the waker of its latest
 /// poll.
 #[derive(Debug)]
 pub(crate) struct Completion {
-    pub(super) shared: Arc<Shared>,
-    id: OpId,
-    /// The cause to send with the end of interest when this consumer drops.
-    pub(super) cancel_on_drop: Option<Cause>,
-    /// Where the consumer polls the operation.
-    #[cfg(local_io)]
-    consumer: Consumer,
-    done: bool,
+    op: OpId,
+    state: State,
+}
+
+/// What a [`Completion`] keeps of the home of its operation.
+#[derive(Debug)]
+enum State {
+    /// Before this consumer takes the result: the state of the home, and the cause to send with the
+    /// end of interest when this consumer drops.
+    Waits(Arc<Shared>, Option<Cause>),
+    /// After it: the identity of the driver.
+    Took(DriverId),
 }
 
 impl Completion {
-    pub(super) fn new(shared: Arc<Shared>, id: OpId, cancel_on_drop: bool) -> Self {
-        Self {
-            shared,
-            id,
-            cancel_on_drop: cancel_on_drop.then_some(Cause::Consumer),
-            #[cfg(local_io)]
-            consumer: Consumer::Any,
-            done: false,
-        }
-    }
-
-    /// The same future, with `consumer` as its consumer, which the tag of its operation names.
-    #[cfg(local_io)]
-    pub(super) const fn with_consumer(mut self, consumer: Consumer) -> Self {
-        self.consumer = consumer;
-        self
-    }
-
-    /// The operation, in the table of its home.
-    #[cfg(movable_io)]
-    pub(super) const fn op(&self) -> OpId {
-        self.id
+    #[inline(always)]
+    pub(super) fn new(shared: Arc<Shared>, op: OpId, cancel_on_drop: bool) -> Self {
+        let state = State::Waits(shared, cancel_on_drop.then_some(Cause::Consumer));
+        Self { op, state }
     }
 
     /// The identity of the operation and its driver.
-    pub(super) fn id(&self) -> super::OperationId {
-        super::OperationId {
-            driver: self.shared.driver,
-            op: self.id,
+    pub(super) fn id(&self) -> OperationId {
+        let driver = match &self.state {
+            State::Waits(shared, _) => shared.driver,
+            State::Took(driver) => *driver,
+        };
+        OperationId { driver, op: self.op }
+    }
+
+    /// The drop of this consumer closes its direction, so it cancels also a send.
+    #[cfg(movable_io)]
+    pub(super) const fn close_on_drop(&mut self) {
+        if let State::Waits(_, cancel) = &mut self.state {
+            *cancel = Some(Cause::Close);
+        }
+    }
+
+    /// This consumer took the result: gives the state of the home.
+    #[inline(always)]
+    fn took(&mut self) -> Option<Arc<Shared>> {
+        let took = State::Took(self.id().driver);
+        match mem::replace(&mut self.state, took) {
+            State::Waits(shared, _) => Some(shared),
+            State::Took(_) => None,
         }
     }
 
     /// Asks the home to cancel the operation, for `cause`. The consumer keeps its interest, and
     /// later takes the result.
     pub(super) fn cancel(&self, cause: Cause) {
-        if !self.done {
-            self.shared.requests.post(self.id, Request::Cancel(cause));
-            self.shared.wake();
+        if let State::Waits(shared, _) = &self.state {
+            shared.requests.post(self.op, Request::Cancel(cause));
+            shared.wake();
         }
     }
 
@@ -76,55 +78,43 @@ impl Completion {
     pub(super) fn take_with<T>(
         &mut self,
         cx: &Context<'_>,
-        take: impl FnOnce(i32, &mut Held, &Self) -> T,
+        take: impl FnOnce(i32, &mut Held, &Arc<Shared>) -> T,
     ) -> Poll<Result<T, Gone>> {
-        let id = self.id;
-        let Some(entry) = self.entry() else {
+        let State::Waits(shared, _) = &self.state else {
             return Poll::Ready(Err(Gone));
         };
-        let output = entry.poll_take(cx, id, |result, held| take(result, held, self));
-        if output.is_ready() {
-            self.done = true;
-            self.end_taken(id);
+        let Some(entry) = shared.entries.get(self.op.index() as usize) else {
+            return Poll::Ready(Err(Gone));
+        };
+        let output = ready!(entry.poll_take(cx, self.op, |result, held| take(result, held, shared)));
+        if let Some(shared) = self.took() {
+            end_taken(shared, self.op);
         }
-        output
+        Poll::Ready(output)
     }
 
-    /// Frees the slot of the operation `id`, whose result the consumer took. On the thread of the
-    /// home, outside a turn, the driver frees it now, so the next operation of its direction does
-    /// not look at it. Else the home frees it at its next turn, and needs no wake for that.
-    fn end_taken(&self, id: OpId) {
-        #[cfg(local_io)]
-        if crate::task::with_driver(id, |driver, id| driver.end_taken(&self.shared, id)) == Ok(true) {
-            return;
-        }
-        self.shared.requests.post(id, Request::EndInterest);
-    }
-
-    fn entry(&self) -> Option<&Entry<Held>> {
-        self.shared.entries.get(self.id.index() as usize)
-    }
-
-    /// The poll of the future of the operation: [`take_with`](Self::take_with), with the poll
-    /// budget of the task. A home operation polls through its driver. With no driver of the home on
-    /// this thread, outside a turn, it gives [`Gone`]: the context is refused, and the drop of the
-    /// future ends the interest.
+    /// The poll of the future of the operation by `consumer`, which the tag of the operation names:
+    /// [`take_with`](Self::take_with), with the poll budget of the task. A home operation polls
+    /// through its driver. With no driver of the home on this thread, outside a turn, it gives
+    /// [`Gone`]: the context is refused, and the drop of the future ends the interest.
     #[inline(always)]
     pub(super) fn poll_with<T>(
         &mut self,
+        consumer: Consumer,
         cx: &mut Context<'_>,
-        take: impl FnOnce(i32, &mut Held, &Self) -> T,
+        take: impl FnOnce(i32, &mut Held, &Arc<Shared>) -> T,
     ) -> Poll<Result<T, Gone>> {
-        assert!(!self.done, "an `Operation` was polled after it gave `Ready`");
-        crate::coop::poll(cx, |cx| {
+        assert!(
+            matches!(self.state, State::Waits(..)),
+            "an `Operation` was polled after it gave `Ready`"
+        );
+        crate::coop::poll(cx, |cx| match consumer {
+            Consumer::Any => self.take_with(cx, take),
             #[cfg(local_io)]
-            if self.consumer == Consumer::Home {
-                return crate::task::with_driver_task(cx.waker(), take, |driver, polled, take| {
-                    self.poll_home(driver, polled, take)
-                })
-                .unwrap_or(Poll::Ready(Err(Gone)));
-            }
-            self.take_with(cx, take)
+            Consumer::Home => crate::task::with_driver_task(cx.waker(), take, |driver, polled, take| {
+                self.poll_home(driver, polled, take)
+            })
+            .unwrap_or(Poll::Ready(Err(Gone))),
         })
     }
 
@@ -136,14 +126,19 @@ impl Completion {
         &mut self,
         driver: &mut super::Driver,
         polled: crate::task::Polled<'_, '_>,
-        take: impl FnOnce(i32, &mut Held, &Self) -> T,
+        take: impl FnOnce(i32, &mut Held, &Arc<Shared>) -> T,
     ) -> Poll<Result<T, Gone>> {
-        let mut taken = ready!(driver.poll_home(&self.shared, self.id, polled))?;
+        let State::Waits(shared, _) = &self.state else {
+            return Poll::Ready(Err(Gone));
+        };
+        let mut taken = ready!(driver.poll_home(shared, self.op, polled))?;
         let result = taken.result;
         let held = taken.place.held().as_mut();
-        let output = held.map(|held| take(result, held, self)).ok_or(Gone);
-        driver.release(self.id, taken);
-        self.done = true;
+        let output = held.map(|held| take(result, held, shared)).ok_or(Gone);
+        // The resources that the consumer left drop before the slot frees.
+        drop(taken);
+        driver.free_taken(self.op);
+        driver.spare = self.took();
         Poll::Ready(output)
     }
 }
@@ -151,36 +146,40 @@ impl Completion {
 impl Drop for Completion {
     #[inline]
     fn drop(&mut self) {
-        if !self.done {
-            self.forgo();
+        if let State::Waits(shared, cancel) = &self.state {
+            forgo(shared, self.op, *cancel);
         }
     }
 }
 
-impl Completion {
-    /// The consumer ends its interest before it took the result.
-    fn forgo(&self) {
-        // The waiter of a home operation is at its driver, which the end of interest clears.
-        #[cfg(local_io)]
-        let home = self.consumer == Consumer::Home;
-        #[cfg(not(local_io))]
-        let home = false;
-        if !home && let Some(entry) = self.entry() {
-            entry.cancel_wait();
-        }
-        // On the thread of the home, outside a turn, the driver ends the interest now, and the
-        // cancel needs no wake.
-        #[cfg(local_io)]
-        {
-            let cancel = self.cancel_on_drop;
-            if crate::task::with_driver(self.id, |driver, id| driver.forgo_now(&self.shared, id, cancel)) == Ok(true) {
-                return;
-            }
-        }
-        // The home can finish cancellation and park as soon as it sees the wake.
-        self.shared.requests.end_interest(self.id, self.cancel_on_drop);
-        if self.cancel_on_drop.is_some() {
-            self.shared.wake();
-        }
+/// The consumer of the operation `id` ends its interest before it took the result, and asks for a
+/// cancel for the cause `cancel`.
+fn forgo(shared: &Arc<Shared>, id: OpId, cancel: Option<Cause>) {
+    // The waiter of a home operation is at its driver, which the end of interest clears.
+    if let Some(entry) = shared.entries.get(id.index() as usize) {
+        entry.cancel_wait();
     }
+    // On the thread of the home, outside a turn, the driver ends the interest now, and the cancel
+    // needs no wake.
+    #[cfg(local_io)]
+    if crate::task::with_driver(id, |driver, id| driver.forgo_now(shared, id, cancel)) == Ok(true) {
+        return;
+    }
+    // The home can finish cancellation and park as soon as it sees the wake.
+    shared.requests.end_interest(id, cancel);
+    if cancel.is_some() {
+        shared.wake();
+    }
+}
+
+/// Frees the slot of the operation `id`, whose result the consumer took. On the thread of the
+/// home, outside a turn, the driver frees it now, so the next operation of its direction does not
+/// look at it. Else the home frees it at its next turn, and needs no wake for that.
+fn end_taken(shared: Arc<Shared>, id: OpId) {
+    #[cfg(local_io)]
+    let shared = match crate::task::with_driver(shared, |driver, shared| driver.end_taken(shared, id)) {
+        Ok(Ok(())) => return,
+        Ok(Err(shared)) | Err(shared) => shared,
+    };
+    shared.requests.post(id, Request::EndInterest);
 }

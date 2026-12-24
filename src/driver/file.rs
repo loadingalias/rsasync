@@ -50,13 +50,13 @@ use super::poller::sys;
 use super::sys;
 use super::tcp::{Regions, count};
 use super::{
-    Call, Completion, Driver, ECANCELED, Held, Kind, Medium, Operation, Owner, Payload, Reason, Refused, Resource,
-    Resources, Route, Tag,
+    Call, Completion, Driver, ECANCELED, Held, Kind, Medium, OpId, Operation, Owner, Payload, Reason, Refused,
+    Resource, Resources, Route, Tag,
 };
 #[cfg(any(target_vendor = "apple", target_os = "windows"))]
 use crate::blocking::Reservation;
 use crate::blocking::{Job, Submitter};
-use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
+use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
 use crate::memory::put;
 use crate::sync::Arc;
 use crate::uring::Sqe;
@@ -240,7 +240,7 @@ impl Op {
 /// has no resource: the gate of its descriptor orders its operations.
 #[cfg(any(target_vendor = "apple", target_os = "windows"))]
 pub(super) struct Waiting {
-    id: super::OpId,
+    id: OpId,
     resource: Option<Resource>,
     op: Op,
     start: Start,
@@ -271,7 +271,7 @@ enum Start {
 #[cfg(any(target_vendor = "apple", target_os = "windows"))]
 impl Waiting {
     /// The operation that waits.
-    pub(super) const fn id(&self) -> super::OpId {
+    pub(super) const fn id(&self) -> OpId {
         self.id
     }
 }
@@ -400,24 +400,29 @@ impl Target {
         }
     }
 
-    /// Whether a transfer of `len` bytes at `address` and the file offset `offset` has the
-    /// alignment of the file.
-    fn allows(&self, address: usize, len: usize, offset: u64) -> bool {
-        let alignment = match self {
+    /// The alignment of the direct I/O of the file.
+    pub(crate) const fn alignment(&self) -> Option<Alignment> {
+        match self {
             Self::Path => None,
             Self::Resource(_, alignment) => *alignment,
             #[cfg(movable_io)]
             Self::Plain(_, alignment) => *alignment,
-        };
-        alignment.is_none_or(|alignment| {
-            address.is_multiple_of(alignment.memory as usize)
-                && len.is_multiple_of(alignment.offset as usize)
-                && offset.is_multiple_of(u64::from(alignment.offset))
+        }
+    }
+
+    /// Whether a transfer of `len` bytes at `address` and the file offset `offset` has the
+    /// alignment of the file.
+    fn allows(&self, address: usize, len: usize, offset: u64) -> bool {
+        // Each value is a power of two, so a mask gives the rest of the division.
+        self.alignment().is_none_or(|alignment| {
+            let offset_mask = u64::from(alignment.offset) - 1;
+            address & (alignment.memory as usize - 1) == 0 && (len as u64 | offset) & offset_mask == 0
         })
     }
 
     /// Puts the descriptor of a movable file in `held`, for the count of the operation.
-    fn hold(&self, held: &mut Held) {
+    #[inline]
+    pub(super) fn hold(&self, held: &mut Held) {
         #[cfg(movable_io)]
         if let Self::Plain(fd, _) = self {
             held.plain = Some(super::plain::Plain::file(fd));
@@ -458,7 +463,8 @@ impl Directory {
     }
 }
 
-/// The alignment that direct I/O needs, from `statx` (`STATX_DIOALIGN`, Linux 6.1).
+/// The alignment that direct I/O needs, from `statx` (`STATX_DIOALIGN`, Linux 6.1). Each value is a
+/// power of two.
 ///
 /// A file system that does not report it gets 4096 bytes for both values. On macOS, both values
 /// are one page: 16 KiB on Apple silicon.
@@ -949,19 +955,19 @@ pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, reso
     }
 }
 
-/// An operation of `tag` reached its terminal event: the driver and a file of the driver count one
+/// A file operation reached its terminal event: the driver and its file, `resource`, count one
 /// running operation less, and the close of the file goes on when no other runs.
-pub(super) fn ended(resources: &mut Resources, pending: &mut Vec<Resource>, tag: Tag) {
-    if !matches!(tag.kind, Kind::File(_)) {
-        return;
-    }
+pub(super) fn ended(resources: &mut Resources, pending: &mut Vec<Resource>, resource: Option<Resource>) {
     // Each start of an operation counted it, and this is its one terminal event.
     resources.file_operations -= 1;
-    let Some(owned) = tag.resource.and_then(|resource| resources.get(resource)) else {
-        return;
-    };
-    owned.running -= 1;
-    super::tcp::after(resources, pending, tag);
+    if let Some(resource) = resource
+        && let Some(owned) = resources.get(resource)
+    {
+        owned.running -= 1;
+        if owned.directions.needs_home() {
+            pending.push(resource);
+        }
+    }
 }
 
 /// The alignment of direct I/O of the open file `fd`. It keeps the attributes that the kernel
@@ -988,8 +994,8 @@ fn alignment(fd: &OwnedFd) -> Result<Alignment, io::ErrorKind> {
     if stat.mask & sys::STATX_DIOALIGN == 0 {
         return Ok(PAGE);
     }
-    // A file system with no direct I/O for the file reports 0.
-    if stat.dio_mem_align == 0 || stat.dio_offset_align == 0 {
+    // A file system with no direct I/O for the file reports 0, which is no power of two.
+    if !(stat.dio_mem_align.is_power_of_two() && stat.dio_offset_align.is_power_of_two()) {
         return Err(io::ErrorKind::Unsupported);
     }
     Ok(Alignment {
@@ -1363,7 +1369,7 @@ impl Driver {
         path: &Path,
         options: OpenOptions,
     ) -> Result<Operation<'static, io::Result<File>>, Refused<()>> {
-        let completion = self.begin_open_file(Target::Path, path, options, Owner::Driver)?;
+        let completion = self.begin_open_file(&Target::Path, path, options, Owner::Driver)?;
         Ok(Operation::new(completion, file_opened))
     }
 
@@ -1382,7 +1388,7 @@ impl Driver {
         path: &Path,
         options: OpenOptions,
     ) -> Result<Operation<'a, io::Result<File>>, Refused<()>> {
-        let completion = self.begin_open_file(directory.target(), path, options, Owner::Driver)?;
+        let completion = self.begin_open_file(&directory.target(), path, options, Owner::Driver)?;
         Ok(Operation::new(completion, file_opened))
     }
 
@@ -1390,7 +1396,7 @@ impl Driver {
     /// `owner`.
     pub(crate) fn begin_open_file(
         &mut self,
-        base: Target,
+        base: &Target,
         path: &Path,
         options: OpenOptions,
         owner: Owner,
@@ -1420,7 +1426,7 @@ impl Driver {
     /// Starts the open of the directory at `path`, for a directory of `owner`.
     pub(crate) fn begin_open_directory(&mut self, path: &Path, owner: Owner) -> Result<Completion, Refused<()>> {
         let op = Op::Open { direct: false, owner };
-        self.begin_open(Target::Path, Opening::directory(path), op, true)
+        self.begin_open(&Target::Path, Opening::directory(path), op, true)
     }
 
     /// Reads into the capacity of `buffer` after its initialized bytes, from the file offset
@@ -1433,13 +1439,14 @@ impl Driver {
     /// A refusal, with the buffer, when the driver has no room for the operation, and
     /// [`Reason::Alignment`] for a direct-I/O file when the buffer, its capacity, or the offset
     /// does not have the alignment of the file.
+    #[inline]
     pub fn read_at<'a>(
         &mut self,
         file: &'a File,
         buffer: Backing,
         offset: u64,
     ) -> Result<Operation<'a, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let completion = self.begin_read(file.target(), buffer, offset)?;
+        let completion = self.begin_read(&file.target(), buffer, offset)?;
         Ok(Operation::new(completion, read))
     }
 
@@ -1452,13 +1459,14 @@ impl Driver {
     /// # Errors
     ///
     /// As for [`Driver::read_at`].
+    #[inline]
     pub fn read_exact_at<'a>(
         &mut self,
         file: &'a File,
         buffer: Backing,
         offset: u64,
     ) -> Result<Operation<'a, (io::Result<()>, Backing)>, Refused<Backing>> {
-        let completion = self.begin_read(file.target(), buffer, offset)?;
+        let completion = self.begin_read(&file.target(), buffer, offset)?;
         Ok(Operation::new(completion, read_exact))
     }
 
@@ -1475,33 +1483,26 @@ impl Driver {
         buffers: Buffers,
         offset: u64,
     ) -> Result<Operation<'a, (io::Result<usize>, Buffers)>, Refused<Buffers>> {
-        let completion = self.begin_read_vectored(file.target(), buffers, offset)?;
+        let completion = self.begin_read_vectored(&file.target(), buffers, offset)?;
         Ok(Operation::new(completion, read_vectored))
     }
 
     /// Starts a vectored read of `file` into `buffers` from `offset`.
     pub(crate) fn begin_read_vectored(
         &mut self,
-        file: Target,
-        buffers: Buffers,
+        file: &Target,
+        mut buffers: Buffers,
         offset: u64,
     ) -> Result<Completion, Refused<Buffers>> {
-        let mut buffers = self.own_target(&file, buffers)?;
-        if !buffers.aligned(&file, offset) {
-            return Err(Refused {
-                reason: Reason::Alignment,
-                value: buffers,
-            });
+        if !buffers.aligned(file, offset) {
+            return Err(self.misaligned(file, buffers));
         }
-        let fill = |buffers, held: &mut Held| held.payload = Payload::Buffers(buffers);
-        let entry = move |fd, held: &mut Held| match &mut held.payload {
-            Payload::Buffers(buffers) => {
-                let (vectors, count) = buffers.vectors();
-                Sqe::readv(fd, vectors, count).at(offset)
-            }
-            _ => Sqe::nop(),
+        let start = |mut buffers: Buffers, fd, held: &mut Held| {
+            let (vectors, count) = buffers.vectors();
+            held.payload = Payload::Buffers(buffers);
+            Sqe::readv(fd, vectors, count).at(offset)
         };
-        self.begin_file(file, Op::ReadVectored, buffers, fill, entry, true)
+        self.begin_file(file, Op::ReadVectored, buffers, start, true)
     }
 
     /// Writes the bytes of `lease` at the file offset `offset`, with `mode` (`IORING_OP_WRITE`).
@@ -1514,6 +1515,7 @@ impl Driver {
     /// A refusal, with the lease, when the driver has no room for the operation, and
     /// [`Reason::Alignment`] for a direct-I/O file when the bytes or the offset do not have the
     /// alignment of the file.
+    #[inline]
     pub fn write_at<'a>(
         &mut self,
         file: &'a File,
@@ -1521,34 +1523,29 @@ impl Driver {
         offset: u64,
         mode: WriteMode,
     ) -> Result<Operation<'a, (io::Result<usize>, Lease)>, Refused<Lease>> {
-        let completion = self.begin_write(file.target(), lease, offset, mode)?;
+        let completion = self.begin_write(&file.target(), lease, offset, mode)?;
         Ok(Operation::new(completion, written))
     }
 
     /// Starts a write of the bytes of `lease` into `file` at `offset`, with `mode`.
+    #[inline]
     pub(crate) fn begin_write(
         &mut self,
-        file: Target,
+        file: &Target,
         lease: Lease,
         offset: u64,
         mode: WriteMode,
     ) -> Result<Completion, Refused<Lease>> {
-        let lease = self.own_target(&file, lease)?;
         let len = submitted(lease.initialized());
         if !file.allows(lease.as_ptr().addr(), len as usize, offset) {
-            return Err(Refused {
-                reason: Reason::Alignment,
-                value: lease,
-            });
+            return Err(self.misaligned(file, lease));
         }
-        let fill = |lease, held: &mut Held| put(&mut held.payload, Payload::Lease(lease));
-        let entry = move |fd, held: &mut Held| match &held.payload {
-            Payload::Lease(lease) => Sqe::write(fd, lease.as_ptr(), len)
-                .at(offset)
-                .with_rw_flags(mode.flags()),
-            _ => Sqe::nop(),
+        let start = |lease: Lease, fd, held: &mut Held| {
+            let sqe = Sqe::write(fd, lease.as_ptr(), len);
+            put(&mut held.payload, Payload::Lease(lease));
+            sqe.at(offset).with_rw_flags(mode.flags())
         };
-        self.begin_file(file, Op::Write(mode), lease, fill, entry, false)
+        self.begin_file(file, Op::Write(mode), lease, start, false)
     }
 
     /// Writes the bytes of each region of `regions`, in order, at the file offset `offset`, with
@@ -1565,38 +1562,31 @@ impl Driver {
         offset: u64,
         mode: WriteMode,
     ) -> Result<Operation<'a, (io::Result<usize>, Regions)>, Refused<Regions>> {
-        let completion = self.begin_write_vectored(file.target(), regions, offset, mode)?;
+        let completion = self.begin_write_vectored(&file.target(), regions, offset, mode)?;
         Ok(Operation::new(completion, written_regions))
     }
 
     /// Starts a write of the bytes of `regions`, in order, into `file` at `offset`, with `mode`.
     pub(crate) fn begin_write_vectored(
         &mut self,
-        file: Target,
+        file: &Target,
         regions: Regions,
         offset: u64,
         mode: WriteMode,
     ) -> Result<Completion, Refused<Regions>> {
-        let regions = self.own_target(&file, regions)?;
         let aligned = regions
             .leases()
             .iter()
             .all(|lease| file.allows(lease.as_ptr().addr(), lease.initialized(), offset));
         if !aligned {
-            return Err(Refused {
-                reason: Reason::Alignment,
-                value: regions,
-            });
+            return Err(self.misaligned(file, regions));
         }
-        let fill = |regions, held: &mut Held| held.payload = Payload::Regions(regions);
-        let entry = move |fd, held: &mut Held| match &mut held.payload {
-            Payload::Regions(regions) => {
-                let (vectors, count) = regions.vectors();
-                Sqe::writev(fd, vectors, count).at(offset).with_rw_flags(mode.flags())
-            }
-            _ => Sqe::nop(),
+        let start = |mut regions: Regions, fd, held: &mut Held| {
+            let (vectors, count) = regions.vectors();
+            held.payload = Payload::Regions(regions);
+            Sqe::writev(fd, vectors, count).at(offset).with_rw_flags(mode.flags())
         };
-        self.begin_file(file, Op::Write(mode), regions, fill, entry, false)
+        self.begin_file(file, Op::Write(mode), regions, start, false)
     }
 
     /// The length of `file` in bytes (`IORING_OP_STATX`, and `fstat` on macOS). A drop of the
@@ -1607,7 +1597,7 @@ impl Driver {
     /// A refusal when the driver has no room for the operation. The future gives an error of the
     /// system.
     pub fn file_len<'a>(&mut self, file: &'a File) -> Result<Operation<'a, io::Result<u64>>, Refused<()>> {
-        let completion = self.begin_len(file.target())?;
+        let completion = self.begin_len(&file.target())?;
         Ok(Operation::new(completion, length_of))
     }
 
@@ -1619,32 +1609,32 @@ impl Driver {
     /// As for [`Driver::file_len`].
     #[cfg(unix)]
     pub fn file_device<'a>(&mut self, file: &'a File) -> Result<Operation<'a, io::Result<Device>>, Refused<()>> {
-        let completion = self.begin_len(file.target())?;
+        let completion = self.begin_len(&file.target())?;
         Ok(Operation::new(completion, device_of))
     }
 
     /// Starts the inspection of the length of `file`.
-    pub(crate) fn begin_len(&mut self, file: Target) -> Result<Completion, Refused<()>> {
-        let fill = |(), held: &mut Held| held.payload = Payload::Stat(Stat::default());
-        #[cfg(linux_kernel)]
-        let entry = |fd, held: &mut Held| match &mut held.payload {
-            Payload::Stat(stat) => Sqe::statx(
-                fd,
-                EMPTY.as_ptr().cast(),
-                sys::AT_EMPTY_PATH.cast_unsigned(),
-                sys::STATX_SIZE,
-                (&raw mut *stat).cast(),
-            ),
-            _ => Sqe::nop(),
+    pub(crate) fn begin_len(&mut self, file: &Target) -> Result<Completion, Refused<()>> {
+        // The job of another backend makes an `fstat` of the descriptor of the entry into its
+        // structure, and on Windows a `GetFileInformationByHandleEx` of the handle. It reads no path.
+        let start = |(), fd, held: &mut Held| {
+            held.payload = Payload::Stat(Stat::default());
+            let Payload::Stat(stat) = &mut held.payload else {
+                return Sqe::nop();
+            };
+            let stat = (&raw mut *stat).cast();
+            cfg_select! {
+                linux_kernel => Sqe::statx(
+                    fd,
+                    EMPTY.as_ptr().cast(),
+                    sys::AT_EMPTY_PATH.cast_unsigned(),
+                    sys::STATX_SIZE,
+                    stat,
+                ),
+                _ => Sqe::statx(fd, core::ptr::null(), 0, 0, stat),
+            }
         };
-        // The job makes an `fstat` of the descriptor of the entry into its structure, and on Windows
-        // a `GetFileInformationByHandleEx` of the handle.
-        #[cfg(not(linux_kernel))]
-        let entry = |fd, held: &mut Held| match &mut held.payload {
-            Payload::Stat(stat) => Sqe::statx(fd, core::ptr::null(), 0, 0, (&raw mut *stat).cast()),
-            _ => Sqe::nop(),
-        };
-        self.begin_file(file, Op::Plain, (), fill, entry, true)
+        self.begin_file(file, Op::Plain, (), start, true)
     }
 
     /// Sets the length of `file` to `len` bytes: a longer file reads as zeros after its old end.
@@ -1658,18 +1648,17 @@ impl Driver {
     /// job, or [`Reason::Allocation`] when the allocator refused it. The future gives an error of
     /// the system.
     pub fn set_file_len<'a>(&mut self, file: &'a File, len: u64) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
-        let completion = self.begin_set_len(file.target(), len)?;
+        let completion = self.begin_set_len(&file.target(), len)?;
         Ok(Operation::new(completion, finished))
     }
 
     /// Starts the change of the length of `file` to `len` bytes.
-    pub(crate) fn begin_set_len(&mut self, file: Target, len: u64) -> Result<Completion, Refused<()>> {
+    pub(crate) fn begin_set_len(&mut self, file: &Target, len: u64) -> Result<Completion, Refused<()>> {
         // The ring has the call from Linux 6.9, and on epoll and kqueue it is a file job.
         let entry = self.report.route(Call::SetFileLen) == Route::Ring
             || self.report.route(Call::File) == Route::BlockingService;
         if entry {
-            let entry = move |fd, _: &mut Held| Sqe::ftruncate(fd, len);
-            return self.begin_file(file, Op::Plain, (), |(), _| (), entry, false);
+            return self.begin_file(file, Op::Plain, (), |(), fd, _| Sqe::ftruncate(fd, len), false);
         }
         let job = move |fd: Duplicate| match fs::File::from(fd).set_len(len) {
             Ok(()) => 0,
@@ -1709,14 +1698,14 @@ impl Driver {
         len: u64,
         length: Length,
     ) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
-        let completion = self.begin_allocate(file.target(), offset, len, length)?;
+        let completion = self.begin_allocate(&file.target(), offset, len, length)?;
         Ok(Operation::new(completion, finished))
     }
 
     /// Starts the allocation of the blocks of `len` bytes from `offset` of `file`, with `length`.
     pub(crate) fn begin_allocate(
         &mut self,
-        file: Target,
+        file: &Target,
         offset: u64,
         len: u64,
         length: Length,
@@ -1762,12 +1751,12 @@ impl Driver {
         offset: u64,
         len: u64,
     ) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
-        let completion = self.begin_punch(file.target(), offset, len)?;
+        let completion = self.begin_punch(&file.target(), offset, len)?;
         Ok(Operation::new(completion, finished))
     }
 
     /// Starts the hole punch of `len` bytes from `offset` of `file`.
-    pub(crate) fn begin_punch(&mut self, file: Target, offset: u64, len: u64) -> Result<Completion, Refused<()>> {
+    pub(crate) fn begin_punch(&mut self, file: &Target, offset: u64, len: u64) -> Result<Completion, Refused<()>> {
         self.begin_fallocate(file, Op::Punch, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, len)
     }
 
@@ -1786,12 +1775,12 @@ impl Driver {
     /// error. On macOS, a file system that lacks the requested command gives `Unsupported`.
     /// The driver never makes a weaker sync in its place.
     pub fn sync<'a>(&mut self, file: &'a File, mode: SyncMode) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
-        let completion = self.begin_sync(file.target(), mode)?;
+        let completion = self.begin_sync(&file.target(), mode)?;
         Ok(Operation::new(completion, finished))
     }
 
     /// Starts the sync of the writes of `file` by `mode`.
-    pub(crate) fn begin_sync(&mut self, file: Target, mode: SyncMode) -> Result<Completion, Refused<()>> {
+    pub(crate) fn begin_sync(&mut self, file: &Target, mode: SyncMode) -> Result<Completion, Refused<()>> {
         self.begin_grouped(file, mode.flags())
     }
 
@@ -1811,12 +1800,12 @@ impl Driver {
         &mut self,
         directory: &'a Directory,
     ) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
-        let completion = self.begin_sync_directory(directory.target())?;
+        let completion = self.begin_sync_directory(&directory.target())?;
         Ok(Operation::new(completion, finished))
     }
 
     /// Starts the sync of the names of `directory`.
-    pub(crate) fn begin_sync_directory(&mut self, directory: Target) -> Result<Completion, Refused<()>> {
+    pub(crate) fn begin_sync_directory(&mut self, directory: &Target) -> Result<Completion, Refused<()>> {
         self.begin_fsync(directory, Op::SyncDirectory, 0)
     }
 
@@ -1829,7 +1818,7 @@ impl Driver {
     /// A refusal when the driver has no room for the operation. The future gives an error of the
     /// system, or `InvalidInput` for a path with a NUL byte.
     pub fn rename(&mut self, from: &Path, to: &Path) -> Result<Operation<'static, io::Result<()>>, Refused<()>> {
-        let completion = self.begin_rename(Target::Path, from, to)?;
+        let completion = self.begin_rename(&Target::Path, from, to)?;
         Ok(Operation::new(completion, finished))
     }
 
@@ -1848,35 +1837,25 @@ impl Driver {
         from: &Path,
         to: &Path,
     ) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
-        let completion = self.begin_rename(directory.target(), from, to)?;
+        let completion = self.begin_rename(&directory.target(), from, to)?;
         Ok(Operation::new(completion, finished))
     }
 
     /// Starts the rename of `from` to `to`, both relative to `base`.
-    pub(crate) fn begin_rename(&mut self, base: Target, from: &Path, to: &Path) -> Result<Completion, Refused<()>> {
-        match (name(from), name(to)) {
-            (Some(from), Some(to)) => {
-                let fill = |(path, target), held: &mut Held| {
-                    held.payload = Payload::Paths {
-                        path,
-                        target: Some(target),
-                    };
-                };
-                let entry = |fd, held: &mut Held| match &held.payload {
-                    Payload::Paths {
-                        path,
-                        target: Some(target),
-                    } => Sqe::renameat(fd, path.as_ptr().cast(), fd, target.as_ptr().cast(), 0),
-                    _ => Sqe::nop(),
-                };
-                self.begin_file(base, Op::Plain, (from, to), fill, entry, false)
-                    .map_err(|refused| Refused {
-                        reason: refused.reason,
-                        value: (),
-                    })
-            }
-            _ => self.fail_now(EINVAL),
-        }
+    pub(crate) fn begin_rename(&mut self, base: &Target, from: &Path, to: &Path) -> Result<Completion, Refused<()>> {
+        let (Some(from), Some(to)) = (name(from), name(to)) else {
+            return self.fail_now(EINVAL);
+        };
+        // The names are on the heap, so their addresses stay the same in the resources.
+        let start = |(), fd, held: &mut Held| {
+            let sqe = Sqe::renameat(fd, from.as_ptr().cast(), fd, to.as_ptr().cast(), 0);
+            held.payload = Payload::Paths {
+                _path: from,
+                _target: Some(to),
+            };
+            sqe
+        };
+        self.begin_file(base, Op::Plain, (), start, false)
     }
 
     /// Removes the file at `path` (`IORING_OP_UNLINKAT`). A sync of the parent directory makes the
@@ -1892,21 +1871,18 @@ impl Driver {
 
     /// Starts the removal of the name `path`.
     pub(crate) fn begin_unlink(&mut self, path: &Path) -> Result<Completion, Refused<()>> {
-        match name(path) {
-            Some(path) => {
-                let fill = |path, held: &mut Held| held.payload = Payload::Paths { path, target: None };
-                let entry = |_, held: &mut Held| match &held.payload {
-                    Payload::Paths { path, .. } => Sqe::unlinkat(CWD, path.as_ptr().cast(), 0),
-                    _ => Sqe::nop(),
-                };
-                self.begin_file(Target::Path, Op::Plain, path, fill, entry, false)
-                    .map_err(|refused| Refused {
-                        reason: refused.reason,
-                        value: (),
-                    })
-            }
-            None => self.fail_now(EINVAL),
-        }
+        let Some(path) = name(path) else {
+            return self.fail_now(EINVAL);
+        };
+        let start = |(), fd, held: &mut Held| {
+            let sqe = Sqe::unlinkat(fd, path.as_ptr().cast(), 0);
+            held.payload = Payload::Paths {
+                _path: path,
+                _target: None,
+            };
+            sqe
+        };
+        self.begin_file(&Target::Path, Op::Plain, (), start, false)
     }
 
     /// Closes `file`. The close waits until each operation of the file ends, also each operation
@@ -1948,7 +1924,7 @@ impl Driver {
             Ok(NvmePath::Other) => 0,
             Err(error) => error,
         };
-        let completion = self.begin_job(file.target(), job)?;
+        let completion = self.begin_job(&file.target(), job)?;
         Ok(Operation::new(completion, |result, held| {
             let path = done(result, held).map(|()| match result {
                 1 => NvmePath::Native,
@@ -2010,7 +1986,7 @@ impl Driver {
     /// drop of the future asks for a cancel when `cancel_on_drop` holds.
     fn begin_open(
         &mut self,
-        base: Target,
+        base: &Target,
         opening: Option<Opening>,
         op: Op,
         cancel_on_drop: bool,
@@ -2018,101 +1994,126 @@ impl Driver {
         let Some(opening) = opening else {
             return self.fail_now(EINVAL);
         };
-        let fill = |opening, held: &mut Held| held.payload = Payload::Open(opening);
-        // On Windows, the job of the open reads the open from the entry, and writes what it gives
-        // there.
-        let entry = move |fd, held: &mut Held| match &mut held.payload {
-            #[cfg(unix)]
-            Payload::Open(opening) => Sqe::openat(
-                fd,
-                opening.path.as_ptr().cast(),
-                opening.flags.cast_unsigned(),
-                opening.mode,
-            ),
-            #[cfg(target_os = "windows")]
-            Payload::Open(opening) => Sqe::openat(fd, core::ptr::from_mut(opening).cast(), 0, 0),
-            _ => Sqe::nop(),
+        let start = |(), fd, held: &mut Held| {
+            held.payload = Payload::Open(opening);
+            match &mut held.payload {
+                #[cfg(unix)]
+                Payload::Open(opening) => Sqe::openat(
+                    fd,
+                    opening.path.as_ptr().cast(),
+                    opening.flags.cast_unsigned(),
+                    opening.mode,
+                ),
+                // The job of the open reads the open from the entry, and writes what it gives there.
+                #[cfg(target_os = "windows")]
+                Payload::Open(opening) => Sqe::openat(fd, core::ptr::from_mut(opening).cast(), 0, 0),
+                _ => Sqe::nop(),
+            }
         };
-        self.begin_file(base, op, opening, fill, entry, cancel_on_drop)
-            .map_err(|refused| Refused {
-                reason: refused.reason,
-                value: (),
-            })
+        self.begin_file(base, op, (), start, cancel_on_drop)
     }
 
     /// Starts a read of `file` into `buffer` at `offset`.
+    #[inline]
     pub(crate) fn begin_read(
         &mut self,
-        file: Target,
-        buffer: Backing,
+        file: &Target,
+        mut buffer: Backing,
         offset: u64,
     ) -> Result<Completion, Refused<Backing>> {
-        let buffer = self.own_target(&file, buffer)?;
-        let mut loan = WriteLoan::new(buffer);
-        let len = submitted(loan.capacity());
-        if !file.allows(loan.as_mut_ptr().addr(), len as usize, offset) {
-            return Err(Refused {
-                reason: Reason::Alignment,
-                value: loan.into_inner(),
-            });
+        // The loan that the operation makes starts after the initialized bytes, and keeps their
+        // address.
+        let start = buffer.initialized();
+        let len = submitted(buffer.capacity() - start);
+        let at = buffer.as_mut_ptr().wrapping_add(start);
+        if !file.allows(at.addr(), len as usize, offset) {
+            return Err(self.misaligned(file, buffer));
         }
-        let fill = |loan, held: &mut Held| held.loan = Some(loan);
-        let entry = move |fd, held: &mut Held| match held.loan.as_mut() {
-            Some(loan) => Sqe::read(fd, loan.as_mut_ptr(), len).at(offset),
-            None => Sqe::nop(),
+        let start = |buffer, fd, held: &mut Held| {
+            put(&mut held.loan, Some(WriteLoan::new(buffer)));
+            Sqe::read(fd, at, len).at(offset)
         };
-        self.begin_file(file, Op::Read, loan, fill, entry, true)
-            .map_err(|refused| Refused {
-                reason: refused.reason,
-                value: refused.value.into_inner(),
-            })
+        self.begin_file(file, Op::Read, buffer, start, true)
     }
 
     /// Starts a `fallocate` of `file` with `mode`, as the file operation `op`.
     fn begin_fallocate(
         &mut self,
-        file: Target,
+        file: &Target,
         op: Op,
         mode: u32,
         offset: u64,
         len: u64,
     ) -> Result<Completion, Refused<()>> {
-        let entry = move |fd, _: &mut Held| Sqe::fallocate(fd, mode, offset, len);
-        self.begin_file(file, op, (), |(), _| (), entry, false)
+        self.begin_file(file, op, (), |(), fd, _| Sqe::fallocate(fd, mode, offset, len), false)
     }
 
     /// Starts the sync `op` of `file`: `fdatasync` when `data` holds, else `fsync`.
-    fn begin_fsync(&mut self, file: Target, op: Op, flags: u32) -> Result<Completion, Refused<()>> {
-        let entry = move |fd, _: &mut Held| Sqe::fsync(fd, flags);
-        self.begin_file(file, op, (), |(), _| (), entry, false)
+    fn begin_fsync(&mut self, file: &Target, op: Op, flags: u32) -> Result<Completion, Refused<()>> {
+        self.begin_file(file, op, (), |(), fd, _| Sqe::fsync(fd, flags), false)
     }
 
     /// Starts an operation that ends at once with the error `errno`, with no submission.
     fn fail_now(&mut self, errno: i32) -> Result<Completion, Refused<()>> {
-        let tag = Tag::new(None, Kind::File(Op::Plain));
-        let id = self
-            .open(tag, 0, (), |(), _| ())
-            .map_err(|(reason, value)| Refused { reason, value })?;
-        self.count_start(&Target::Path);
+        let id = self.open_counted(&Target::Path, Op::Plain, 0, (), |(), _| ())?;
         self.complete_now(id, -errno);
         Ok(self.completion(id, false))
     }
 
-    /// Starts the file operation `op` on `resource`, or on no resource for a path operation, with
-    /// the resources that `fill` makes from `value`. `entry` makes its submission from the
-    /// descriptor and the resources in their final place. A drop of the future asks for a cancel
-    /// when `cancel_on_drop` holds. A refusal gives back `value`.
-    fn begin_file<P>(
+    /// Records the file operation `op` of `file`, as [`Driver::open`] records an operation, and
+    /// counts it until its terminal event ([`ended`]). The caller found that this driver owns the
+    /// file.
+    fn open_counted<P>(
         &mut self,
-        file: Target,
+        file: &Target,
         op: Op,
+        entries: u32,
         value: P,
         fill: impl FnOnce(P, &mut Held),
-        entry: impl FnOnce(i32, &mut Held) -> Sqe,
+    ) -> Result<OpId, Refused<P>> {
+        let tag = self.tag(file.resource(), Kind::File(op));
+        let id = self.open(tag, entries, value, |value, held| {
+            file.hold(held);
+            fill(value, held);
+        })?;
+        self.resources.file_operations += 1;
+        match file {
+            Target::Path => {}
+            Target::Resource(resource, _) => self.resources.slots[resource.index() as usize].running += 1,
+            #[cfg(movable_io)]
+            Target::Plain(fd, _) => fd.start_operation(),
+        }
+        Ok(id)
+    }
+
+    /// The future of the file operation `op` on `file`, which [`start_file`](Self::start_file)
+    /// starts. A drop of the future asks for a cancel when `cancel_on_drop` holds.
+    // Inline: the frame of the caller then makes the future, which does not move out of a call.
+    #[inline(always)]
+    fn begin_file<P>(
+        &mut self,
+        file: &Target,
+        op: Op,
+        value: P,
+        start: impl FnOnce(P, i32, &mut Held) -> Sqe,
         cancel_on_drop: bool,
     ) -> Result<Completion, Refused<P>> {
+        let id = self.start_file(file, op, value, start)?;
+        Ok(self.completion(id, cancel_on_drop))
+    }
+
+    /// Starts the file operation `op` on `file`. `start` puts `value` in the resources of the
+    /// operation, which are in their final place, and makes its submission for the descriptor that
+    /// it gets. A refusal gives back `value`.
+    fn start_file<P>(
+        &mut self,
+        file: &Target,
+        op: Op,
+        value: P,
+        start: impl FnOnce(P, i32, &mut Held) -> Sqe,
+    ) -> Result<OpId, Refused<P>> {
         let mut place = None;
-        let fd = match &file {
+        let fd = match file {
             Target::Path => Some(CWD),
             Target::Resource(resource, _) => self
                 .resources
@@ -2141,65 +2142,51 @@ impl Driver {
                 .and_then(|handles| windows::number(handle(handles, op).as_raw_handle())),
         };
         let Some(fd) = fd else {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value,
-            });
+            return Err(Refused::new(Reason::Resource, value));
         };
         if self.report.route(op.call()) == Route::BlockingService {
-            return self.begin_file_job(file, op, value, fill, entry, cancel_on_drop);
+            return self.start_file_job(file, op, value, start);
         }
+        #[cfg(target_os = "windows")]
         let resource = file.resource();
         #[cfg(target_os = "windows")]
         let waits = resource.is_some_and(|resource| self.waits(resource, op));
-        let tag = Tag::new(resource, Kind::File(op));
-        let id = self
-            .open(tag, 1, value, |value, held| {
-                file.hold(held);
-                fill(value, held);
-            })
-            .map_err(|(reason, value)| Refused { reason, value })?;
-        self.count_start(&file);
+        let mut sqe = Sqe::nop();
+        let id = self.open_counted(file, op, 1, value, |value, held| sqe = start(value, fd, held))?;
         // An operation on the port or the ring waits while an operation runs alone on its file.
         #[cfg(all(movable_io, target_os = "windows"))]
         let waits = match self.pass_gate(id, op) {
             Admission::Start => waits,
             Admission::Wait => true,
-            Admission::Ended => return Ok(self.completion(id, cancel_on_drop)),
+            Admission::Ended => return Ok(id),
         };
         #[cfg(target_os = "windows")]
-        if let (true, Some(slot)) = (waits, self.shared.entries.get(id.index() as usize)) {
-            let mut sqe = None;
-            slot.update(id, |held| sqe = held.as_mut().map(|held| entry(fd, held)));
-            match sqe {
-                // At most one entry for each operation, so the capacity of the list holds it.
-                Some(sqe) => self.waiting.push(Waiting {
-                    id,
-                    resource,
-                    op,
-                    start: Start::Port(sqe),
-                }),
-                None => self.complete_now(id, -EINVAL),
-            }
-            return Ok(self.completion(id, cancel_on_drop));
+        if waits {
+            // At most one entry for each operation, so the capacity of the list holds it.
+            self.waiting.push(Waiting {
+                id,
+                resource,
+                op,
+                start: Start::Port(sqe),
+            });
+            return Ok(id);
         }
+        let sqe = sqe.file_slot(fd, place);
         #[cfg(linux_kernel)]
-        let region = resource.and_then(|_| self.queue.as_ring()?.file_region());
+        let sqe = match (file, self.queue.as_ring()) {
+            (Target::Resource(..), Some(ring)) => sqe.file_buffer(ring.file_region()),
+            _ => sqe,
+        };
         // SAFETY: the entry names only the loan, the lease, the regions, the buffers, the paths,
         // or the structure in the resources of `id`, which the home keeps until its terminal
-        // event, and the descriptor of `resource`, which stays open until its close, after each
-        // of its operations ends, or the descriptor of a movable file, which those resources hold.
-        // `open` found room in the queue.
+        // event, and the descriptor of `file`, which stays open until its close, after each of its
+        // operations ends, or the descriptor of a movable file, which those resources hold.
+        // `open_counted` found room in the queue.
         #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
         unsafe {
-            self.push(id, |held| {
-                let sqe = entry(fd, held).file_slot(fd, place);
-                #[cfg(linux_kernel)]
-                let sqe = sqe.file_buffer(region);
-                sqe
-            });
+            self.push_made(id, sqe);
         }
-        Ok(self.completion(id, cancel_on_drop))
+        Ok(id)
     }
 
     /// A duplicate of the descriptor of the file `resource`, for a job, or `None` when the driver
@@ -2228,101 +2215,88 @@ impl Driver {
         owned.file.as_ref().map(|handles| handles.file.try_clone())
     }
 
-    /// Starts the file operation `op` of [`Driver::begin_file`] as a job of the blocking service,
+    /// Starts the file operation `op` of [`Driver::start_file`] as a job of the blocking service,
     /// which makes the call of its entry with one positional call (`run_file`), because epoll and
     /// kqueue cannot wait on a file, and IOCP has no overlapped form of the call. The job owns a
     /// reference to the file, so it never names a descriptor number that the driver closed
     /// and the system gave to another file. The job posts the completion of the entry to the
     /// poller or the port when it returns.
-    fn begin_file_job<P>(
+    fn start_file_job<P>(
         &mut self,
-        file: Target,
+        file: &Target,
         op: Op,
         value: P,
-        fill: impl FnOnce(P, &mut Held),
-        entry: impl FnOnce(i32, &mut Held) -> Sqe,
-        cancel_on_drop: bool,
-    ) -> Result<Completion, Refused<P>> {
+        start: impl FnOnce(P, i32, &mut Held) -> Sqe,
+    ) -> Result<OpId, Refused<P>> {
         let Some(submitter) = &self.blocking else {
-            return Err(Refused {
-                reason: Reason::Blocking,
-                value,
-            });
+            return Err(Refused::new(Reason::Blocking, value));
         };
         // The reservation comes first, so a full service refuses before the operation exists. A
         // waiting operation keeps it, so an accepted operation never refuses later.
         let reservation = match submitter.reserve::<FileJob>() {
             Ok(reservation) => reservation,
-            Err(reason) => {
-                return Err(Refused {
-                    reason: blocking_reason(reason),
-                    value,
-                });
-            }
+            Err(reason) => return Err(Refused::new(blocking_reason(reason), value)),
         };
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         let resource = file.resource();
         #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         let waits = resource.is_some_and(|resource| self.waits(resource, op));
-        let tag = Tag::new(resource, Kind::File(op));
-        let id = self
-            .open(tag, 0, value, |value, held| {
-                file.hold(held);
-                fill(value, held);
-            })
-            .map_err(|(reason, value)| Refused { reason, value })?;
-        self.count_start(&file);
+        // The descriptor of the entry, or the error that ends the operation with no job.
         #[cfg(target_vendor = "apple")]
         let (fd, raw) = {
             let fd = match file {
                 Target::Path => None,
                 Target::Resource(resource, _) => self
                     .resources
-                    .get(resource)
+                    .get(*resource)
                     .and_then(|owned| owned.file.clone())
                     .map(JobFile::Local),
                 #[cfg(movable_io)]
-                Target::Plain(fd, _) => Some(JobFile::Movable(fd)),
+                Target::Plain(fd, _) => Some(JobFile::Movable(fd.clone())),
             };
             let raw = match &fd {
-                Some(JobFile::Local(file)) => Some(file.as_raw_fd()),
+                Some(JobFile::Local(file)) => Ok(file.as_raw_fd()),
                 #[cfg(movable_io)]
-                Some(JobFile::Movable(file)) => Some(file.as_raw_fd()),
-                None if resource.is_none() => Some(CWD),
-                None => None,
+                Some(JobFile::Movable(file)) => Ok(file.as_raw_fd()),
+                None if resource.is_none() => Ok(CWD),
+                None => Err(EINVAL),
             };
             (fd, raw)
         };
         #[cfg(not(target_vendor = "apple"))]
-        let duplicate = match &file {
-            Target::Path => Ok(None),
-            Target::Resource(resource, _) => self.duplicate(*resource).transpose(),
-            #[cfg(movable_io)]
-            Target::Plain(fd, _) => fd.duplicate().map(Some),
-        };
-        #[cfg(not(target_vendor = "apple"))]
-        let (fd, raw) = match duplicate {
-            Ok(fd) => {
-                let raw = fd.as_ref().map_or(Some(CWD), raw);
-                (fd, raw)
+        let (fd, raw) = {
+            let duplicate = match file {
+                Target::Path => Ok(None),
+                Target::Resource(resource, _) => self.duplicate(*resource).transpose(),
+                #[cfg(movable_io)]
+                Target::Plain(fd, _) => fd.duplicate().map(Some),
+            };
+            match duplicate {
+                Ok(None) => (None, Ok(CWD)),
+                Ok(Some(fd)) => {
+                    let raw = raw(&fd).ok_or(EINVAL);
+                    (Some(fd), raw)
+                }
+                Err(error) => (None, Err(error.raw_os_error().unwrap_or(EIO))),
             }
-            Err(error) => {
-                self.complete_now(id, -error.raw_os_error().unwrap_or(EIO));
-                return Ok(self.completion(id, cancel_on_drop));
-            }
         };
-        let mut sqe = None;
-        if let (Some(slot), Some(raw)) = (self.shared.entries.get(id.index() as usize), raw) {
-            slot.update(id, |held| sqe = held.as_mut().map(|held| entry(raw, held)));
+        let mut sqe = Sqe::nop();
+        let id = self.open_counted(file, op, 0, value, |value, held| {
+            sqe = start(value, raw.unwrap_or(CWD), held);
+        })?;
+        if let Err(errno) = raw {
+            self.complete_now(id, -errno);
+            return Ok(id);
         }
         // A job waits while an operation runs alone on its file.
         #[cfg(all(movable_io, any(target_vendor = "apple", target_os = "windows")))]
         let waits = match self.pass_gate(id, op) {
             Admission::Start => waits,
             Admission::Wait => true,
-            Admission::Ended => return Ok(self.completion(id, cancel_on_drop)),
+            Admission::Ended => return Ok(id),
         };
         #[cfg(any(target_vendor = "apple", target_os = "windows"))]
-        if let (true, Some(sqe)) = (waits, sqe) {
+        if waits {
             // At most one entry for each operation, so the capacity of the list holds it.
             self.waiting.push(Waiting {
                 id,
@@ -2330,7 +2304,7 @@ impl Driver {
                 op,
                 start: Start::Job(reservation, FileJob { sqe, _fd: fd }),
             });
-            return Ok(self.completion(id, cancel_on_drop));
+            return Ok(id);
         }
         #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         self.started(resource, op, id);
@@ -2338,13 +2312,11 @@ impl Driver {
         let jobs = self.queue.poller();
         #[cfg(target_os = "windows")]
         let jobs = Some(self.queue.port());
-        match (sqe, jobs) {
-            (Some(sqe), Some(jobs)) => {
-                jobs.add_job(id.user_data(), reservation.send(FileJob { sqe, _fd: fd }), &self.waker)
-            }
-            _ => self.complete_now(id, -EINVAL),
+        match jobs {
+            Some(jobs) => jobs.add_job(id.user_data(), reservation.send(FileJob { sqe, _fd: fd }), &self.waker),
+            None => self.complete_now(id, -EINVAL),
         }
-        Ok(self.completion(id, cancel_on_drop))
+        Ok(id)
     }
 
     /// Whether a new file operation `op` of `resource` waits on macOS and Windows: an earlier
@@ -2367,7 +2339,7 @@ impl Driver {
     /// Records that the file operation `id` of `resource` started on macOS and Windows: an
     /// operation of [`Op::Alone`] then runs alone on it.
     #[cfg(any(target_vendor = "apple", target_os = "windows"))]
-    fn started(&mut self, resource: Option<Resource>, op: Op, id: super::OpId) {
+    fn started(&mut self, resource: Option<Resource>, op: Op, id: OpId) {
         if op == Op::Alone
             && let Some(owned) = resource.and_then(|resource| self.resources.get(resource))
         {
@@ -2447,7 +2419,7 @@ impl Driver {
                     // which those resources hold. The queue has room.
                     #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
                     unsafe {
-                        self.push(id, |_| sqe);
+                        self.push_made(id, sqe);
                     }
                 }
             }
@@ -2460,7 +2432,7 @@ impl Driver {
     /// ([`Driver::start_waiting`]). A refusal of the memory of the wait ends the operation with
     /// `OutOfMemory`.
     #[cfg(all(movable_io, any(target_vendor = "apple", target_os = "windows")))]
-    fn pass_gate(&mut self, id: super::OpId, op: Op) -> Admission {
+    fn pass_gate(&mut self, id: OpId, op: Op) -> Admission {
         let Some(slot) = self.shared.entries.get(id.index() as usize) else {
             return Admission::Start;
         };
@@ -2484,7 +2456,7 @@ impl Driver {
     /// Ends the waiting file operation `id` on macOS and Windows, which never ran. Gives whether it
     /// waited.
     #[cfg(any(target_vendor = "apple", target_os = "windows"))]
-    pub(super) fn unwait(&mut self, id: super::OpId) -> bool {
+    pub(super) fn unwait(&mut self, id: OpId) -> bool {
         let Some(index) = self.waiting.iter().position(|waiting| waiting.id == id) else {
             return false;
         };
@@ -2499,15 +2471,19 @@ impl Driver {
     /// file.
     fn begin_job(
         &mut self,
-        file: Target,
+        file: &Target,
         job: impl FnOnce(Duplicate) -> i32 + Send + 'static,
     ) -> Result<Completion, Refused<()>> {
-        self.own_target(&file, ())?;
+        self.own_target(file, ())?;
         let refuse = |reason| Err(Refused { reason, value: () });
-        let Some(submitter) = self.blocking.clone() else {
+        let Some(submitter) = &self.blocking else {
             return refuse(Reason::Blocking);
         };
-        let duplicate = match &file {
+        let reservation = match submitter.reserve() {
+            Ok(reservation) => reservation,
+            Err(reason) => return refuse(blocking_reason(reason)),
+        };
+        let duplicate = match file {
             Target::Path => None,
             Target::Resource(resource, _) => self.duplicate(*resource),
             #[cfg(movable_io)]
@@ -2518,38 +2494,19 @@ impl Driver {
             Some(Err(error)) => return self.fail_now(error.raw_os_error().unwrap_or(EIO)),
             None => return refuse(Reason::Resource),
         };
-        let tag = Tag::new(file.resource(), Kind::File(Op::Plain));
-        let fill = |(), held: &mut Held| match submitter.submit(move || job(fd)) {
-            Ok(waiter) => {
-                file.hold(held);
-                held.payload = Payload::Job(waiter);
-                Ok(())
-            }
-            // The job drops, and its descriptor closes.
-            Err(refused) => Err((blocking_reason(refused.reason), ())),
-        };
-        let id = self
-            .open_with(tag, 0, (), fill)
-            .map_err(|(reason, value)| Refused { reason, value })?;
-        self.count_start(&file);
+        let fill = |(), held: &mut Held| held.payload = Payload::Job(reservation.send(move || job(fd)));
+        let id = self.open_counted(file, Op::Plain, 0, (), fill)?;
         // At most one entry for each operation, so the capacity of the list holds it.
         self.jobs.push(id);
         Ok(self.completion(id, false))
     }
 
-    /// Counts a started operation of `file`, which its terminal event uncounts.
-    fn count_start(&mut self, file: &Target) {
-        self.resources.file_operations += 1;
-        match file {
-            Target::Path => {}
-            Target::Resource(resource, _) => {
-                if let Some(owned) = self.resources.get(*resource) {
-                    owned.running += 1;
-                }
-            }
-            #[cfg(movable_io)]
-            Target::Plain(fd, _) => fd.start_operation(),
-        }
+    /// The refusal of a transfer of `value` that does not have the alignment of `file`: a file that
+    /// the driver does not own gives its reason first.
+    #[cold]
+    fn misaligned<P>(&mut self, file: &Target, value: P) -> Refused<P> {
+        self.own_target(file, value)
+            .map_or_else(|refused| refused, |value| Refused::new(Reason::Alignment, value))
     }
 
     /// Checks that the driver owns the file of `file`, as [`Driver::own`] does, and gives `value`

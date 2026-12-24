@@ -58,7 +58,8 @@ use super::iocp::sys;
 use super::tcp::{self, Accepted, Directions, Regions, SendLimits, SendProgress, TcpOptions, Want};
 use super::udp::{Datagram, Datagrams};
 use super::{
-    Completion, Driver, ECANCELED, Handle, Held, Kind, Medium, Payload, Reason, Refused, Shared, Tag, borrow, number,
+    Completion, Consumer, Driver, ECANCELED, Handle, Held, Kind, Medium, Payload, Reason, Refused, Shared, Tag, Target,
+    borrow, number,
 };
 use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use crate::capacity::Permit;
@@ -626,7 +627,7 @@ impl Tail {
     /// operation in the direction for its next consumer.
     const fn new(mut completion: Completion, kind: Kind) -> Self {
         if !runs_alone(kind) {
-            completion.cancel_on_drop = Some(Cause::Close);
+            completion.close_on_drop();
         }
         Self {
             completion,
@@ -968,7 +969,8 @@ impl Single {
         cx: &mut Context<'_>,
         output: fn(i32, &mut Held) -> Option<T>,
     ) -> Poll<Result<Option<T>, Gone>> {
-        self.0.poll_with(cx, |result, held, _| output(result, held))
+        self.0
+            .poll_with(Consumer::Any, cx, |result, held, _| output(result, held))
     }
 }
 
@@ -1244,7 +1246,7 @@ impl Direction {
             return Poll::Ready(Err(Gone));
         };
         let (kind, id) = (tail.kind, tail.completion.id().op);
-        let taken = ready!(tail.completion.poll_with(cx, |result, held, _| {
+        let taken = ready!(tail.completion.poll_with(Consumer::Any, cx, |result, held, _| {
             let chain = held.plain.as_mut().and_then(|plain| plain.chain.take());
             // A receive that did not fill its buffer likely emptied the socket.
             if kind == Kind::Recv
@@ -1504,7 +1506,7 @@ impl Driver {
             held.plain = Some(Plain::new(PlainFd::clone(socket), None));
             held.payload = Payload::Queued { regions, queue };
         })?;
-        let drain = (Arc::clone(&completion.shared), completion.op());
+        let drain = (Arc::clone(&self.shared), completion.id().op);
         // No future owns the drain: its end goes to the queue, through the abandoned rule.
         drop(completion);
         Ok(drain)
@@ -1521,9 +1523,7 @@ impl Driver {
         fill: impl FnOnce(P, &mut Held),
     ) -> Result<Completion, Refused<P>> {
         let tag = Tag::new(None, kind);
-        let id = self
-            .open(tag, entries, value, fill)
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let id = self.open(tag, entries, value, fill)?;
         if !self.advance(id) {
             // At most one entry for each operation, so the capacity of the list holds it.
             self.following.push(id);
@@ -1597,9 +1597,7 @@ impl Driver {
     pub(crate) fn bind_plain(&mut self, address: SocketAddr, options: TcpOptions) -> Result<Direction, Refused<()>> {
         let (storage, len) = SockAddrStorage::new(address);
         let tag = Tag::new(None, Kind::Bind);
-        let id = self
-            .open(tag, 0, (), |(), held| held.payload = Payload::socket(storage, len))
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let id = self.open(tag, 0, (), |(), held| held.payload = Payload::socket(storage, len))?;
         match tcp::listening((storage, len), options) {
             Ok((socket, (local, local_len))) => {
                 self.hold(id, |held| {
@@ -1626,9 +1624,7 @@ impl Driver {
     ) -> Result<Direction, Refused<()>> {
         let (storage, len) = SockAddrStorage::new(address);
         let tag = Tag::new(None, Kind::Bind);
-        let id = self
-            .open(tag, 0, (), |(), held| held.payload = Payload::socket(storage, len))
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let id = self.open(tag, 0, (), |(), held| held.payload = Payload::socket(storage, len))?;
         match super::udp::bound_now((storage, len), options) {
             Ok((socket, (local, local_len))) => {
                 self.hold(id, |held| {
@@ -1651,9 +1647,7 @@ impl Driver {
     pub(crate) fn connect_plain(&mut self, address: SocketAddr, options: TcpOptions) -> Result<Direction, Refused<()>> {
         let (storage, len) = SockAddrStorage::new(address);
         let tag = Tag::new(None, Kind::Connect);
-        let id = self
-            .open(tag, 1, (), |(), held| held.payload = Payload::socket(storage, len))
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let id = self.open(tag, 1, (), |(), held| held.payload = Payload::socket(storage, len))?;
         let made = tcp::new_socket(storage.ss_family, sys::SOCK_STREAM).and_then(|socket| {
             options.apply(borrow(&socket))?;
             Ok(socket)
@@ -1727,11 +1721,11 @@ impl Driver {
         Ok(room.pipe(fd))
     }
 
-    /// Starts the close of the movable file or directory `fd`, with this driver as its home. The
+    /// Starts the close of the movable file or directory `file`, with this driver as its home. The
     /// close ends when no operation of the file runs, at each home, and closes the descriptor
     /// when the last operation dropped it.
-    pub(crate) fn close_plain_file(&mut self, fd: PlainFd) -> Result<Completion, Refused<PlainFd>> {
-        self.begin_plain(Kind::Close, 0, fd, |fd, held| held.plain = Some(Plain::new(fd, None)))
+    pub(crate) fn close_plain_file(&mut self, file: Target) -> Result<Completion, Refused<Target>> {
+        self.begin_plain(Kind::Close, 0, file, |file, held| file.hold(held))
     }
 
     /// Starts the spawn of `command` with `options` for a movable child, as [`Driver::spawn`] does.
@@ -1745,7 +1739,7 @@ impl Driver {
         let completion = self.start_spawn(command, options, super::Owner::Movable)?;
         let kind = self
             .table
-            .resources(completion.op())
+            .resources(completion.id().op)
             .map_or(Kind::Other, |tag| tag.kind);
         Ok(Direction::of(completion, kind))
     }
@@ -1763,9 +1757,7 @@ impl Driver {
         kind: Kind,
         make: impl FnOnce() -> Result<(OwnedHandle, Option<Box<super::ipc::Listening>>), i32>,
     ) -> Result<Direction, Refused<()>> {
-        let id = self
-            .open(Tag::new(None, kind), 0, (), |(), _| ())
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let id = self.open(Tag::new(None, kind), 0, (), |(), _| ())?;
         match make() {
             Ok((socket, listening)) => {
                 self.hold(id, |held| held.payload = Payload::Made { socket, listening });
@@ -1799,9 +1791,7 @@ impl Driver {
         kind: Kind,
         make: impl FnOnce() -> Result<(OwnedFd, Option<OwnedFd>), i32>,
     ) -> Result<Direction, Refused<()>> {
-        let id = self
-            .open(Tag::new(None, kind), 0, (), |(), _| ())
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let id = self.open(Tag::new(None, kind), 0, (), |(), _| ())?;
         match make() {
             Ok((socket, lock)) => {
                 self.hold(id, |held| held.payload = Payload::Made { socket, lock });

@@ -745,27 +745,8 @@ impl Submitter {
     /// when no thread lives and the system does not start one, and [`Reason::Ended`] when the
     /// service stopped.
     pub fn submit<J: Job>(&self, job: J) -> Result<Waiter<J::Output>, Refused<J>> {
-        self.submit_with(job, mpmc::WakeOrder::Rotate)
-    }
-
-    /// Reuse a warm worker for serial spawns. Never wait for a busy worker.
-    #[cfg(io_driver)]
-    pub(crate) fn submit_spawn<J: Job>(&self, job: J) -> Result<Waiter<J::Output>, Refused<J>> {
-        let order = if cfg!(any(
-            target_os = "linux",
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "windows", target_arch = "x86_64")
-        )) {
-            mpmc::WakeOrder::PreferLast
-        } else {
-            mpmc::WakeOrder::Rotate
-        };
-        self.submit_with(job, order)
-    }
-
-    fn submit_with<J: Job>(&self, job: J, order: mpmc::WakeOrder) -> Result<Waiter<J::Output>, Refused<J>> {
         match self.reserve() {
-            Ok(reservation) => Ok(reservation.send_with(job, order)),
+            Ok(reservation) => Ok(reservation.send(job)),
             Err(reason) => Err(Refused { reason, job }),
         }
     }
@@ -823,9 +804,23 @@ pub(crate) struct Reservation<J: Job> {
 
 impl<J: Job> Reservation<J> {
     /// Sends `job` to the service, and gives the waiter of its result.
-    #[cfg(io_driver)]
     pub(crate) fn send(self, job: J) -> Waiter<J::Output> {
         self.send_with(job, mpmc::WakeOrder::Rotate)
+    }
+
+    /// Reuse a warm worker for serial spawns. Never wait for a busy worker.
+    #[cfg(io_driver)]
+    pub(crate) fn send_spawn(self, job: J) -> Waiter<J::Output> {
+        let order = if cfg!(any(
+            target_os = "linux",
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64")
+        )) {
+            mpmc::WakeOrder::PreferLast
+        } else {
+            mpmc::WakeOrder::Rotate
+        };
+        self.send_with(job, order)
     }
 
     fn send_with(self, job: J, order: mpmc::WakeOrder) -> Waiter<J::Output> {

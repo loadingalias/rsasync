@@ -36,7 +36,7 @@ use sys::{EADDRINUSE, EAGAIN, EBUSY, ECONNREFUSED, EINVAL, ENAMETOOLONG, ENOENT,
 #[cfg(unix)]
 use super::Medium;
 use super::tcp::{self, Closed, ReadHalf, WriteHalf};
-use super::{Driver, Held, Kind, Operation, Refused, Resource, Tag};
+use super::{Driver, Held, Kind, Operation, Refused, Resource};
 use crate::table::OpId;
 
 #[cfg(unix)]
@@ -441,9 +441,7 @@ impl Driver {
 
     /// Records an operation of `kind` that ends at once, with no submission.
     fn begin_now(&mut self, kind: Kind) -> Result<OpId, Refused<()>> {
-        let tag = Tag::new(None, kind);
-        self.open(tag, 0, (), |(), _| ())
-            .map_err(|(reason, value)| Refused { reason, value })
+        self.open(self.tag(None, kind), 0, (), |(), _| ())
     }
 
     /// Ends the operation `id` with the socket of `made` and the lock of a listener, which the
@@ -510,7 +508,13 @@ use super::iocp::sys::ERROR_NOT_ENOUGH_MEMORY as NOT_ENOUGH_MEMORY;
 /// place, the client also stays for the next accept, and this accept gives `OutOfMemory`. With no
 /// new instance, the listener waits with one instance fewer, and the next accept makes it again.
 #[cfg(target_os = "windows")]
-pub(super) fn accepted(held: &mut Held, tag: Tag, result: i32, abandoned: bool, resources: &mut super::Resources) {
+pub(super) fn accepted(
+    held: &mut Held,
+    tag: super::Tag,
+    result: i32,
+    abandoned: bool,
+    resources: &mut super::Resources,
+) {
     let Some(listener) = tag.resource.filter(|_| result >= 0 && !abandoned) else {
         return;
     };

@@ -181,7 +181,7 @@ pub(crate) use {
     ipc::{ipc_bound, ipc_connected},
 };
 
-use crate::completion::Entry;
+use crate::completion::{Entry, Place};
 pub(crate) use completion::Completion;
 #[cfg(local_io)]
 pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
@@ -779,8 +779,8 @@ pub(crate) enum Payload {
     /// The paths of a rename or an unlink, which the kernel reads: C strings, and UTF-16 strings on
     /// Windows.
     Paths {
-        path: file::Name,
-        target: Option<file::Name>,
+        _path: file::Name,
+        _target: Option<file::Name>,
     },
     /// The open of a file or a directory: its path, which the kernel reads, and what the open
     /// gives, such as the alignment of direct I/O.
@@ -1046,6 +1046,9 @@ pub(crate) enum Consumer {
 }
 
 /// Why the driver refused an operation. The caller keeps what it gave.
+// A full word: beside a buffer in a result, a byte splits each move of a buffer into odd pieces,
+// and the next load of a word waits for the stores of its pieces.
+#[repr(u64)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Reason {
@@ -1242,10 +1245,10 @@ pub struct Operation<'a, T> {
 enum Output<T> {
     /// The output of a call of the driver.
     Driver(fn(i32, &mut Held) -> Option<T>),
-    /// The output of a call of a local type, which also gets the operation: each resource that it
-    /// makes keeps the home of its close ([`Completion::cleanup`]).
+    /// The output of a call of a local type, which also gets the state of the driver: each resource
+    /// that it makes keeps the home of its close ([`Cleanup`]).
     #[cfg(local_io)]
-    Local(fn(i32, &mut Held, &Completion) -> Option<T>),
+    Local(fn(i32, &mut Held, &Arc<Shared>) -> Option<T>),
 }
 
 // The future never pins its output, which exists only at the end of a poll.
@@ -1263,7 +1266,7 @@ impl<'a, T> Operation<'a, T> {
     /// The same operation, with `output` in place of its output: the local I/O types give their own
     /// resources.
     #[cfg(local_io)]
-    pub(crate) fn with_output<U>(self, output: fn(i32, &mut Held, &Completion) -> Option<U>) -> Operation<'a, U> {
+    pub(crate) fn with_output<U>(self, output: fn(i32, &mut Held, &Arc<Shared>) -> Option<U>) -> Operation<'a, U> {
         Operation {
             completion: self.completion,
             output: Output::Local(output),
@@ -1304,15 +1307,14 @@ impl<'a, T> Operation<'a, T> {
     }
 }
 
-impl<T> Future for Operation<'_, T> {
-    type Output = Result<T, Ended>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
+impl<T> Operation<'_, T> {
+    /// The poll of the future by `consumer`: at the home for a local type, and else on any thread.
+    #[inline(always)]
+    pub(crate) fn poll_by(&mut self, consumer: Consumer, cx: &mut Context<'_>) -> Poll<Result<T, Ended>> {
         // The output has its place here, and each layer below gives only a state.
         let mut output = None;
-        let polled = this.completion.poll_with(cx, |result, held, operation| {
-            put(&mut output, this.output.make(result, held, operation));
+        let polled = self.completion.poll_with(consumer, cx, |result, held, shared| {
+            put(&mut output, self.output.make(result, held, shared));
         });
         if polled.is_pending() {
             return Poll::Pending;
@@ -1321,13 +1323,21 @@ impl<T> Future for Operation<'_, T> {
     }
 }
 
+impl<T> Future for Operation<'_, T> {
+    type Output = Result<T, Ended>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.get_mut().poll_by(Consumer::Any, cx)
+    }
+}
+
 impl<T> Output<T> {
     #[inline(always)]
-    fn make(&self, result: i32, held: &mut Held, _operation: &Completion) -> Option<T> {
+    fn make(&self, result: i32, held: &mut Held, _shared: &Arc<Shared>) -> Option<T> {
         match self {
             Self::Driver(output) => output(result, held),
             #[cfg(local_io)]
-            Self::Local(output) => output(result, held, _operation),
+            Self::Local(output) => output(result, held, _shared),
         }
     }
 }
@@ -1361,21 +1371,37 @@ impl DriverId {
 }
 
 /// A descriptor that the driver owns.
+// Two full words, which a call takes in registers. After a copy of 16 bytes, a load of 4 bytes that
+// starts in the last quarter waits until the copy is in the cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Resource {
     driver: DriverId,
-    index: u32,
-    generation: u32,
+    /// The index of the slot, above the generation of the slot.
+    slot: u64,
 }
 
 impl Resource {
+    const fn new(driver: DriverId, index: u32, generation: u32) -> Self {
+        let slot = (index as u64) << 32 | generation as u64;
+        Self { driver, slot }
+    }
+
+    const fn index(self) -> u32 {
+        (self.slot >> 32) as u32
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "the generation is the low 32 bits")]
+    const fn generation(self) -> u32 {
+        self.slot as u32
+    }
+
     /// The user data of the completions of `half` of the record of the stream of this resource.
     const fn record(self, half: Half) -> u64 {
         let write = match half {
             Half::Read => 0,
             Half::Write => RECORD_WRITE,
         };
-        RECORD | write | (self.index as u64) << 32 | self.generation as u64
+        RECORD | write | self.slot
     }
 }
 
@@ -1454,7 +1480,7 @@ impl Owned {
     const fn place(&self, resource: Resource) -> Option<u32> {
         #[cfg(linux_kernel)]
         if self.registered {
-            return Some(resource.index);
+            return Some(resource.index());
         }
         let _ = resource;
         None
@@ -1478,6 +1504,7 @@ impl Owned {
 
     /// The number of the descriptor of the slot in an entry.
     #[cfg(unix)]
+    #[inline]
     fn number(&self) -> Option<i32> {
         self.fd.as_ref().map(|fd| number(borrow(fd)))
     }
@@ -1637,7 +1664,7 @@ impl Resources {
             return Err((Reason::Register, socket));
         };
         let resource = self.adopt(socket, medium)?;
-        if let Some(slot) = self.slots.get_mut(resource.index as usize) {
+        if let Some(slot) = self.slots.get_mut(resource.index() as usize) {
             slot.skips |= skips;
         }
         Ok(resource)
@@ -1737,11 +1764,7 @@ impl Resources {
         slot.medium = medium;
         self.first_free = slot.next_free;
         self.free -= 1;
-        Ok(Resource {
-            driver: self.driver,
-            index,
-            generation: slot.generation,
-        })
+        Ok(Resource::new(self.driver, index, slot.generation))
     }
 
     /// Takes a file or directory into the first free slot. On Windows the port can also
@@ -1782,34 +1805,33 @@ impl Resources {
         slot.medium = medium;
         self.first_free = slot.next_free;
         self.free -= 1;
-        Ok(Resource {
-            driver: self.driver,
-            index,
-            generation: slot.generation,
-        })
+        Ok(Resource::new(self.driver, index, slot.generation))
     }
 
+    /// The resource that the slot `index` has now, and the slot.
+    fn at(&mut self, index: usize) -> Option<(Resource, &mut Owned)> {
+        let owned = self.slots.get_mut(index)?;
+        let resource = Resource::new(self.driver, u32::try_from(index).ok()?, owned.generation);
+        Some((resource, owned))
+    }
+
+    #[inline]
     fn get(&mut self, resource: Resource) -> Option<&mut Owned> {
         let driver = self.driver;
         self.slots
-            .get_mut(resource.index as usize)
-            .filter(|slot| resource.driver == driver && slot.generation == resource.generation && slot.used())
+            .get_mut(resource.index() as usize)
+            .filter(|slot| resource.driver == driver && slot.generation == resource.generation() && slot.used())
     }
 
     /// The resource and the half of the record whose completion has the user data `user_data`,
     /// when it is a record.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the generation is the low 32 bits of the user data, and the index fits in 28 bits"
-    )]
     const fn of_record(&self, user_data: u64) -> Option<(Resource, Half)> {
         if user_data & RECORD_MASK != RECORD {
             return None;
         }
         let resource = Resource {
             driver: self.driver,
-            index: (user_data >> 32) as u32 & (MAX_RESOURCES - 1),
-            generation: user_data as u32,
+            slot: user_data & !(RECORD_MASK | RECORD_WRITE),
         };
         let half = if user_data & RECORD_WRITE == 0 {
             Half::Read
@@ -1822,7 +1844,7 @@ impl Resources {
     /// Asks the CPU to load the first three cache lines of the slot of `resource`, which hold the
     /// record of a stream and the counts of its send queue ([`Owned`]).
     fn prefetch(&self, resource: Resource) {
-        if let Some(slot) = self.slots.get(resource.index as usize) {
+        if let Some(slot) = self.slots.get(resource.index() as usize) {
             crate::prefetch::lines(slot, 192);
         }
     }
@@ -1832,8 +1854,8 @@ impl Resources {
         let driver = self.driver;
         let owned = self
             .slots
-            .get_mut(resource.index as usize)
-            .filter(|slot| resource.driver == driver && slot.generation == resource.generation && slot.used())?;
+            .get_mut(resource.index() as usize)
+            .filter(|slot| resource.driver == driver && slot.generation == resource.generation() && slot.used())?;
         Some((owned, &mut self.shelf))
     }
 
@@ -1846,8 +1868,8 @@ impl Resources {
     /// The slot of `resource`, when this driver made it and the slot has its generation.
     fn slot(&self, resource: Resource) -> Option<&Owned> {
         self.slots
-            .get(resource.index as usize)
-            .filter(|slot| resource.driver == self.driver && slot.generation == resource.generation)
+            .get(resource.index() as usize)
+            .filter(|slot| resource.driver == self.driver && slot.generation == resource.generation())
     }
 
     /// The descriptor of `resource`, while the driver owns it.
@@ -1862,8 +1884,8 @@ impl Resources {
         let registrar = self.registrar.as_ref();
         let slot = self
             .slots
-            .get_mut(resource.index as usize)
-            .filter(|slot| resource.driver == self.driver && slot.generation == resource.generation && slot.used())?;
+            .get_mut(resource.index() as usize)
+            .filter(|slot| resource.driver == self.driver && slot.generation == resource.generation() && slot.used())?;
         #[cfg(linux_kernel)]
         {
             self.accepts.release(resource);
@@ -1877,7 +1899,7 @@ impl Resources {
         slot.directions = tcp::Directions::default();
         slot.running = 0;
         slot.next_free = self.first_free;
-        self.first_free = resource.index;
+        self.first_free = resource.index();
         self.free += 1;
         #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         {
@@ -1903,7 +1925,7 @@ impl Resources {
         if mem::take(&mut slot.registered)
             && let Some(ring) = self.files
         {
-            drop(crate::uring::update_file(ring, resource.index, -1));
+            drop(crate::uring::update_file(ring, resource.index(), -1));
         }
         let fd = slot.fd.take()?;
         // A socket stays associated with its port until its close, and no system call ends the
@@ -2156,7 +2178,7 @@ impl Selected {
 }
 
 /// The state that the futures and the wake handles share with the home.
-struct Shared {
+pub(crate) struct Shared {
     /// The driver of the operations: their identity names it ([`Operation::id`]).
     driver: DriverId,
     entries: Box<[Entry<Held>]>,
@@ -2185,6 +2207,12 @@ struct Shared {
     /// the thread of the driver adds, and the shutdown of a runtime reads it ([`WakeHandle::dropped_sent`]).
     #[cfg(local_io)]
     dropped_sent: AtomicU64,
+}
+
+/// A share of `shared` for an operation that starts: the `spare` one of an operation that ended, or
+/// a new one.
+fn share(spare: &mut Option<Arc<Shared>>, shared: &Arc<Shared>) -> Arc<Shared> {
+    spare.take().unwrap_or_else(|| Arc::clone(shared))
 }
 
 impl Shared {
@@ -2257,6 +2285,9 @@ pub struct Driver {
     queue: Queue,
     table: Table<Tag>,
     shared: Arc<Shared>,
+    /// The share of `shared` of the last operation that ended here, for the next one that starts:
+    /// an operation that follows another one changes no atomic count.
+    spare: Option<Arc<Shared>>,
     resources: Resources,
     /// The requests that a take gives, applied after the take: at most two for each slot.
     taken: Vec<Taken<Tag>>,
@@ -2454,6 +2485,7 @@ impl Driver {
             queue: Queue::Port(port),
             table,
             shared,
+            spare: None,
             resources: Resources::new(driver, config.resources, registrar).map_err(refused)?,
             taken: room(config.operations as usize * 2).map_err(refused)?,
             pending: room(config.resources as usize).map_err(refused)?,
@@ -2531,6 +2563,7 @@ impl Driver {
             queue,
             table,
             shared,
+            spare: None,
             resources: Resources::new(driver, config.resources, Some(registrar)).map_err(refused)?,
             taken: room(config.operations as usize * 2).map_err(refused)?,
             pending: room(config.resources as usize).map_err(refused)?,
@@ -2688,6 +2721,7 @@ impl Driver {
             queue,
             table,
             shared,
+            spare: None,
             resources,
             children: process::Children::new(config.children, driver).map_err(Error::System)?,
             taken: room(config.operations as usize * 2).map_err(refused)?,
@@ -3057,8 +3091,10 @@ impl Driver {
     ///
     /// On io_uring, the driver measures the CPU time of its thread for each completion, and it uses
     /// the wait that costs the least. It blocks at once, or it first looks at the queue for at most
-    /// 2 µs, or it blocks for 5 µs and takes the completions of that time together. So a completion
-    /// or a wake can end the wait at most 5 µs later.
+    /// 2 µs, or it blocks for 5 µs and takes the completions of that time together. While 16 or more
+    /// file operations run, and nothing else completes, this last wait ends when an eighth of them
+    /// ended, at most 8, or after 2 µs for each, at most 128 µs. So it can delay a completion or a
+    /// wake by that time.
     ///
     /// # Errors
     ///
@@ -3192,7 +3228,7 @@ impl Driver {
     fn enter_wait(&mut self, until: Option<crate::clock::Until>) -> io::Result<u32> {
         #[cfg(linux_kernel)]
         if let (Some(idle), Queue::Ring(ring)) = (&mut self.idle, &mut self.queue) {
-            return idle.wait(ring, until);
+            return idle.wait(ring, self.resources.file_operations, until);
         }
         match until {
             None => self.queue.submit(1),
@@ -3217,7 +3253,9 @@ impl Driver {
             },
             _ => self.enter_wait(until),
         };
-        self.file_limit.record(start.elapsed());
+        let gathered = self.idle.as_mut().map(|idle| core::mem::take(&mut idle.gathered));
+        self.file_limit
+            .record(start.elapsed().saturating_sub(gathered.unwrap_or_default()));
         entered
     }
 
@@ -3273,11 +3311,7 @@ impl Driver {
             }
         }
         for index in 0..self.resources.slots.len() {
-            let Some(resource) = self.resources.slots.get(index).map(|owned| Resource {
-                driver: self.resources.driver,
-                index: u32::try_from(index).unwrap_or(u32::MAX),
-                generation: owned.generation,
-            }) else {
+            let Some((resource, _)) = self.resources.at(index) else {
                 continue;
             };
             for kind in [Kind::Recv, Kind::Send] {
@@ -3370,32 +3404,31 @@ impl Driver {
 
     /// Whether the submission queue has room for `entries` entries, after one submit if it does
     /// not.
+    #[inline(always)]
     fn room(&mut self, entries: u32) -> bool {
-        self.queue.room() >= entries || (self.queue.submit(0).is_ok() && self.queue.room() >= entries)
+        self.queue.room() >= entries || self.make_room(entries)
     }
 
-    /// The future of the new operation `id`, which a drop cancels when `cancel_on_drop` is true.
-    /// During a call of a local type, its consumer is at the home ([`Consumer::Home`]), and its tag
-    /// says so.
+    #[cold]
+    fn make_room(&mut self, entries: u32) -> bool {
+        self.queue.submit(0).is_ok() && self.queue.room() >= entries
+    }
+
+    /// The future of the operation `id`, which this call of the driver opened. Its drop cancels the
+    /// operation when `cancel_on_drop` is true.
+    #[inline(always)]
     pub(crate) fn completion(&mut self, id: OpId, cancel_on_drop: bool) -> Completion {
-        let completion = Completion::new(Arc::clone(&self.shared), id, cancel_on_drop);
-        #[cfg(local_io)]
-        if self.consumers.calls
-            && let Some(tag) = self.table.resources_mut(id)
-        {
-            tag.consumer = Consumer::Home;
-            return completion.with_consumer(Consumer::Home);
-        }
-        completion
+        Completion::new(share(&mut self.spare, &self.shared), id, cancel_on_drop)
     }
 
-    /// The consumer of an operation that starts now.
-    #[cfg(local_io)]
-    const fn consumer(&self) -> Consumer {
-        if self.consumers.calls {
-            Consumer::Home
-        } else {
-            Consumer::Any
+    /// The tag of an operation of `kind` on `resource` whose future this call gives. A local type
+    /// polls that future at the home. [`Tag::new`] is for a future that can poll on any thread.
+    #[inline(always)]
+    fn tag(&self, resource: Option<Resource>, kind: Kind) -> Tag {
+        Tag {
+            #[cfg(local_io)]
+            consumer: self.consumers.consumer,
+            ..Tag::new(resource, kind)
         }
     }
 
@@ -3422,56 +3455,51 @@ impl Driver {
         entries: u32,
         value: P,
         fill: impl FnOnce(P, &mut Held),
-    ) -> Result<OpId, (Reason, P)> {
-        self.open_with(tag, entries, value, |value, held| {
-            fill(value, held);
-            Ok(())
-        })
+    ) -> Result<OpId, Refused<P>> {
+        // The reservation refuses with a reason only, so `value` moves one time, into its slot.
+        match self.reserve(tag, entries) {
+            Ok((id, mut place)) => {
+                fill(value, place.fill());
+                Ok(id)
+            }
+            Err(reason) => Err(Refused::new(reason, value)),
+        }
     }
 
+    /// Takes the slot of a new operation. Futures that ended give their slots back at a take of
+    /// requests.
+    #[inline(always)]
     fn reserve_operation(&mut self, tag: Tag, shape: Shape) -> Option<OpId> {
-        self.table.begin(tag, shape).ok().or_else(|| {
-            // Futures that ended give their slots back at the next take.
+        if self.table.is_full() {
             self.take_requests();
-            self.table.begin(tag, shape).ok()
-        })
+        }
+        self.table.begin(tag, shape)
     }
 
-    /// [`Driver::open`] with resources that `fill` can refuse to make, for example when a job of
-    /// the operation does not start. The refusal changes nothing.
-    pub(crate) fn open_with<P>(
-        &mut self,
-        tag: Tag,
-        entries: u32,
-        value: P,
-        fill: impl FnOnce(P, &mut Held) -> Result<(), (Reason, P)>,
-    ) -> Result<OpId, (Reason, P)> {
-        let Some(id) = self.reserve_operation(tag, tag.shape()) else {
-            return Err((Reason::Operations, value));
-        };
+    /// Takes the slot of a new operation and room in the queue for its `entries` entries. Gives the
+    /// operation and the place of its resources, or the reason of the refusal.
+    // Inline: the tag then goes from registers into its slot. Through memory, each load of a field
+    // waits for the store of the whole tag.
+    #[inline(always)]
+    fn reserve(&mut self, tag: Tag, entries: u32) -> Result<(OpId, Place<'_, Held>), Reason> {
+        let id = self.reserve_operation(tag, tag.shape()).ok_or(Reason::Operations)?;
         // The check of room comes after the take of requests, because their cancels and the
         // operations that they let start push entries.
         if !self.room(entries) {
             self.table.withdraw(id);
-            return Err((Reason::Queue, value));
+            return Err(Reason::Queue);
         }
         let Some(slot) = self.shared.entries.get(id.index() as usize) else {
             self.table.withdraw(id);
-            return Err((Reason::Operations, value));
+            return Err(Reason::Operations);
         };
-        let filled = fill(value, slot.start(id).fill());
-        if let Err(refused) = filled {
-            self.table.withdraw(id);
-            slot.reclaim(id);
-            return Err(refused);
-        }
         hook!(emit(crate::hook::Event::Submit {
             operation: OperationId {
                 driver: self.shared.driver,
                 op: id
             }
         }));
-        Ok(id)
+        Ok((id, slot.start(id)))
     }
 
     /// Submits the operation `id`: `entry` makes its submission from its resources at the home.
@@ -3482,37 +3510,50 @@ impl Driver {
     /// it names stays open until the terminal event of `id`. The queue has room.
     #[expect(unsafe_code, reason = "the kernel uses the memory that the entry names")]
     pub(crate) unsafe fn push(&mut self, id: OpId, entry: impl FnOnce(&mut Held) -> Sqe) {
-        let Some(slot) = self.shared.entries.get(id.index() as usize) else {
-            return;
-        };
         let mut sqe = None;
-        // The socket that the operation made and holds, as a connect holds its new socket.
-        let mut made = None;
-        // On IOCP, the facts of a movable socket on the port of this driver (`plain::Plain::token`).
-        #[cfg(all(movable_io, target_os = "windows"))]
-        let (mut joined, driver, registrar) = (None, self.resources.driver, &self.resources.registrar);
-        slot.update(id, |held| {
-            if let Some(held) = held {
+        if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+            slot.update(id, |held| sqe = held.as_mut().map(entry));
+        }
+        if let Some(sqe) = sqe {
+            // SAFETY: the caller gives the same promise.
+            unsafe { self.push_made(id, sqe) }
+        }
+    }
+
+    /// Submits the operation `id` with `sqe`, which its resources made already.
+    ///
+    /// # Safety
+    ///
+    /// As for [`push`](Self::push).
+    // Inline: the entry then goes straight into the ring, with no copy of it on the stack.
+    #[expect(unsafe_code, reason = "the kernel uses the memory that the entry names")]
+    #[inline(always)]
+    unsafe fn push_made(&mut self, id: OpId, sqe: Sqe) {
+        // An entry waits on the readiness of the resource of its tag, or else of the socket that its
+        // operation made and holds, as a connect holds its new socket. That socket has the
+        // registration of a resource, and a one-shot registration of its descriptor would replace it,
+        // so that no later receive or send of the socket could wait. On IOCP, the entry takes the
+        // facts of that socket, which its port holds, or of a movable socket on this port
+        // (`plain::Plain::token`): an entry with no token is a call on a socket of another port or of
+        // no port. A ring makes no token.
+        let token = || {
+            let mut made = None;
+            #[cfg(all(movable_io, target_os = "windows"))]
+            let mut joined = None;
+            self.shared.entries[id.index() as usize].update(id, |held| {
+                let Some(held) = held else { return };
                 made = held.accepted;
                 #[cfg(all(movable_io, target_os = "windows"))]
                 {
+                    let (driver, registrar) = (self.resources.driver, &self.resources.registrar);
                     joined = held.plain.as_ref().and_then(|plain| plain.token(driver, registrar));
                 }
-                sqe = Some(entry(held));
-            }
-        });
-        if let Some(sqe) = sqe {
-            // An entry waits on the readiness of the resource of its tag, or else of the socket
-            // that its operation made. That socket has the registration of a resource, and a
-            // one-shot registration of its descriptor would replace it, so that no later receive
-            // or send of the socket could wait. On IOCP, the entry takes the facts of that socket,
-            // which its port holds, or of a movable socket on this port: an entry with no token is a
-            // call on a socket of another port or of no port.
+            });
             let resource = self.table.resources(id).and_then(|tag| tag.resource).or(made);
             #[cfg(unix)]
             let token = resource.map(|resource| poller::Token {
-                index: resource.index,
-                generation: resource.generation,
+                index: resource.index(),
+                generation: resource.generation(),
             });
             #[cfg(target_os = "windows")]
             let ring = self.resources.registrar.ring;
@@ -3528,12 +3569,13 @@ impl Driver {
                 });
             #[cfg(all(movable_io, target_os = "windows"))]
             let token = token.or(joined);
-            // SAFETY: the entry of the slot keeps the resources in place until the terminal event
-            // of `id`, and nothing changes the variant of their payload before it. The caller keeps
-            // the descriptor open. The queue has room.
-            let pushed = unsafe { self.queue.push(sqe.with_user_data(id.user_data()), token) }.is_ok();
-            assert!(pushed, "the queue has room for the entry");
-        }
+            token
+        };
+        // SAFETY: the entry of the slot keeps the resources in place until the terminal event of
+        // `id`, and nothing changes the variant of their payload before it. The caller keeps the
+        // descriptor open. The queue has room.
+        let pushed = unsafe { self.queue.push(sqe.with_user_data(id.user_data()), token) }.is_ok();
+        assert!(pushed, "the queue has room for the entry");
     }
 
     /// Pushes the next entry of each pipe operation that the harvest found: the call after the end
@@ -3601,7 +3643,7 @@ impl Driver {
             // which the home keeps in their slot until its terminal event, and the descriptor of
             // its resource, which stays open until its close, after each of its operations ends, or
             // the descriptor that those resources hold. A poll names no memory. The queue has room.
-            let accepted = unsafe { self.queue.push(sqe, None) }.is_ok();
+            let accepted = unsafe { self.queue.push(sqe, || None) }.is_ok();
             assert!(accepted, "the queue has room for the entry");
             pushed = true;
         }
@@ -3617,8 +3659,8 @@ impl Driver {
         };
         let event = Event { result, more: false };
         let abandoned = match self.table.complete(id.user_data(), event) {
-            Outcome::Ready => false,
-            Outcome::Abandoned(_) => true,
+            Outcome::Ready => None,
+            Outcome::Abandoned(ended) => Some(ended),
             _ => return,
         };
         hook!(emit(crate::hook::Event::Complete {
@@ -3638,8 +3680,13 @@ impl Driver {
         if tag.form.is_some() {
             zero_copy::completed(&self.shared, &mut self.table, &mut self.resources, id, tag, event);
         }
-        file::ended(&mut self.resources, &mut self.pending, tag);
-        self.give(id, &tag, result, abandoned);
+        if matches!(tag.kind, Kind::File(_)) {
+            file::ended(&mut self.resources, &mut self.pending, tag.resource);
+        }
+        match abandoned {
+            Some(ended) => self.claimed(id, ended),
+            None => self.give(id, tag.consumer, result),
+        }
     }
 
     /// Applies the requests that other threads posted, and the closes that drops of local resources
@@ -3674,8 +3721,8 @@ impl Driver {
         self.taken = taken;
     }
 
-    /// The consumer of `id` ended its interest after the operation ended. If it took the result,
-    /// the home only frees the slot. If it did not, the home applies the abandoned rule.
+    /// The operation `id` ended, and its consumer ended its interest. If the consumer took the
+    /// result, the home only frees the slot. If it did not, the home applies the abandoned rule.
     fn claimed(&mut self, id: OpId, ended: Done<Tag>) {
         let held = self
             .shared
@@ -3689,7 +3736,7 @@ impl Driver {
                 .add_dropped_sent(tcp::abandon(&mut self.resources, tag, ended.result, held)),
             None => tcp::taken(&mut self.resources, tag, id),
         }
-        tcp::after(&mut self.resources, &mut self.pending, tag);
+        tcp::after(&mut self.resources, &mut self.pending, tag.resource);
     }
 
     /// Restart waits in order within each ring. A full stream pool must not block a UDP reader.
@@ -3931,7 +3978,7 @@ impl Driver {
         }
         let mut completed = 0;
         #[cfg(linux_kernel)]
-        let mut bytes = 0;
+        let (files, mut bytes) = (self.resources.file_operations, 0);
         while completed < limit
             && let Some(cqe) = self.next_completion()
         {
@@ -3976,7 +4023,7 @@ impl Driver {
         }
         #[cfg(linux_kernel)]
         if let Some(idle) = &mut self.idle {
-            idle.count(completed, bytes);
+            idle.count(completed, files.saturating_sub(self.resources.file_operations), bytes);
         }
         completed
     }
@@ -4010,18 +4057,23 @@ impl Driver {
                 return;
             }
         }
-        // One look at the slot gives the tag of the operation, for each step below.
-        let Some(&tag) = self.table.resources(id) else {
+        let Some(tag) = self.table.resources(id) else {
             return;
         };
         let mut event = cqe.event();
-        if tag.before_table(cqe.res) && !self.read_completion(id, &tag, cqe, &mut event) {
+        if tag.before_table(cqe.res) && !self.read_completion(id, *tag, cqe, &mut event) {
             return;
         }
         let abandoned = match self.table.complete(id.user_data(), event) {
-            Outcome::Ready => false,
-            Outcome::Abandoned(_) => true,
+            Outcome::Ready => None,
+            Outcome::Abandoned(ended) => Some(ended),
             _ => return,
+        };
+        // The slot keeps the tag until the consumer took the result. The steps below read it there:
+        // each load of a field of a copy waits for the store of the whole copy.
+        let kept = abandoned.as_ref().map(|ended| &ended.resources);
+        let Some(tag) = kept.or_else(|| self.table.resources(id)) else {
+            return;
         };
         hook!(emit(crate::hook::Event::Complete {
             operation: OperationId {
@@ -4046,8 +4098,9 @@ impl Driver {
             let Some(held) = held else {
                 return;
             };
-            let (done, dropped) = (hidden.as_ref().unwrap_or(cqe), abandoned || hidden.is_some());
-            finish(held, &tag, done, dropped, &mut self.resources, self.selected.as_mut());
+            let dropped = abandoned.is_some() || hidden.is_some();
+            let done = hidden.as_ref().unwrap_or(cqe);
+            finish(held, tag, done, dropped, &mut self.resources, self.selected.as_mut());
             if hidden.is_some()
                 && let Payload::Socket { connection, .. } = &mut held.payload
             {
@@ -4055,40 +4108,38 @@ impl Driver {
             }
         });
         if let Kind::File(op) = tag.kind {
-            file::ended(&mut self.resources, &mut self.pending, tag);
+            file::ended(&mut self.resources, &mut self.pending, tag.resource);
             if op == file::Op::Sync {
                 self.group.ended(id, event.result);
             }
         }
-        self.give(id, &tag, event.result, abandoned);
+        let consumer = tag.consumer;
+        match abandoned {
+            Some(ended) => self.claimed(id, ended),
+            None => self.give(id, consumer, event.result),
+        }
     }
 
-    /// Gives the `result` of the operation `id`, which ended, to its consumer, or applies the
-    /// abandoned rule.
+    /// Gives the `result` of the operation `id`, which ended, to `consumer`.
     #[inline(always)]
-    fn give(&mut self, id: OpId, tag: &Tag, result: i32, abandoned: bool) {
+    fn give(&mut self, id: OpId, consumer: Consumer, result: i32) {
         let Some(slot) = self.shared.entries.get(id.index() as usize) else {
             return;
         };
-        if abandoned {
-            if let Some(held) = slot.reclaim(id) {
-                self.shared
-                    .add_dropped_sent(tcp::abandon(&mut self.resources, *tag, result, held));
+        match consumer {
+            Consumer::Any => slot.publish(id, result),
+            #[cfg(local_io)]
+            Consumer::Home => {
+                slot.publish_home(id, result);
+                self.consumers.wake(id);
             }
-            return tcp::after(&mut self.resources, &mut self.pending, *tag);
         }
-        #[cfg(local_io)]
-        if tag.consumer == Consumer::Home {
-            slot.publish_home(id, result);
-            return self.consumers.wake(id);
-        }
-        slot.publish(id, result);
     }
 
     /// Reads the completion `cqe` of a running operation of a kind that does so before the table
     /// ([`Tag::before_table`]), and gives its result to `event`. Gives `false` when the operation
     /// runs on: the table does not see that completion.
-    fn read_completion(&mut self, id: OpId, tag: &Tag, cqe: &Cqe, event: &mut Event) -> bool {
+    fn read_completion(&mut self, id: OpId, tag: Tag, cqe: &Cqe, event: &mut Event) -> bool {
         let Some(slot) = self
             .shared
             .entries
@@ -4099,7 +4150,7 @@ impl Driver {
         };
         #[cfg(linux_kernel)]
         if tag.form.is_some() {
-            zero_copy::completed(&self.shared, &mut self.table, &mut self.resources, id, *tag, *event);
+            zero_copy::completed(&self.shared, &mut self.table, &mut self.resources, id, tag, *event);
         }
         match tag.kind {
             // The completion of an exit operation ends it when the home has the status of its
@@ -4680,12 +4731,12 @@ fn push_cancel(ring: &mut Queue, id: OpId) -> io::Result<()> {
 #[expect(unsafe_code, reason = "the caller gives an entry that names no memory")]
 unsafe fn push_now(ring: &mut Queue, entry: &Sqe) -> io::Result<()> {
     // SAFETY: the entry names no memory.
-    if unsafe { ring.push(*entry, None) }.is_ok() {
+    if unsafe { ring.push(*entry, || None) }.is_ok() {
         return Ok(());
     }
     ring.submit(0)?;
     // SAFETY: as above.
-    unsafe { ring.push(*entry, None) }.map_err(|_| io::ErrorKind::WouldBlock.into())
+    unsafe { ring.push(*entry, || None) }.map_err(|_| io::ErrorKind::WouldBlock.into())
 }
 
 /// Ends the registration of the wake descriptor and makes a new one, which starts with no

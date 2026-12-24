@@ -29,7 +29,7 @@ work, and then the next turn starts:
 
 A turn never waits until a batch is full. A burst of data, or a close of the peer, completes its
 operation in the turn that takes its completion. Only the wait of a local owner on io_uring can
-delay a completion, by at most 5 µs, as the next section says.
+delay a completion, as the next section says.
 
 ## The wait of a local owner on io_uring
 
@@ -42,10 +42,14 @@ wait that costs the least. There is no setting:
 | Sleep, the default | Sleeps until the next completion | Most loads |
 | Look | Looks at the completion queue for at most 2 µs, and then sleeps | One or two connections whose next request comes at once |
 | Gather, on Linux 6.12 or later | Sleeps for 5 µs, even when completions come, and takes them together. When none came, sleeps until the next one | A burst of datagrams |
+| Gather with 16 or more running file operations | Sleeps until an eighth of them ended, at most 8, or for 2 µs for each, at most 128 µs | 32 or more reads of a fast drive at one time |
 
-- A gather delays a completion or a wake by at most 5 µs. The owner gathers only when this saves at
-  least a ninth of its CPU time for a gather of three or more completions, and else a quarter.
-- An idle owner uses no CPU time. A timer that is due in 5 µs or less gives a plain sleep.
+- A gather delays a completion or a wake by at most its time. The owner starts to gather only when
+  this saves at least a ninth of its CPU time for a gather of three or more completions, and else a
+  quarter.
+- The longer gather applies only after 1,024 completions in a row that ended file operations. So a
+  scan delays at most one request or wake of the same owner in 1,024 completions by more than 5 µs.
+- An idle owner uses no CPU time. A timer that is due within the time of a gather gives a plain sleep.
 - A movable worker and an owner on another backend always sleep. An owner also sleeps while
   [the limit of a file wait](driver-only.md#wake-latency-of-a-wait) applies.
 
@@ -59,6 +63,14 @@ client on the same host. Each number is the mean of 4 to 9 runs:
 | The same bursts | p99 of the latency | 81 → 80 µs | 124 → 93 µs |
 | TCP, two connections with one request of 64 bytes at a time | Round trips each second | 181,000 → 224,000 | 231,000 → 229,000 |
 | TCP, 1,000 connections, 100,000 requests each second | CPU time for each request | 6.44 → 6.42 µs | 6.05 → 5.92 µs |
+
+The next table gives the CPU time and the p99 of each random 4 KiB direct read of a local NVMe drive, on two EC2 hosts
+with Linux 7.0. Each number is the mean of 3 runs. At a depth of 16 or less, the owner sleeps:
+
+| Reads at one time | i7ie.2xlarge, x86_64 | c8gd.4xlarge, ARM64 |
+| --- | --- | --- |
+| 32 | 3.92 → 3.37 µs, p99 326 → 340 µs | 2.42 → 1.92 µs, p99 179 → 181 µs |
+| 64 | 3.73 → 2.30 µs, p99 623 → 664 µs | 2.02 → 1.59 µs, p99 303 → 307 µs |
 
 ## The turn of a movable worker
 

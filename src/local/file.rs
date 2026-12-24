@@ -10,8 +10,9 @@ use std::path::Path;
 use super::{Homed, Operation, rewrap, submit};
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
-    self, Alignment, Buffers, Completion, Driver, Length, OpenOptions, Refused, Regions, SyncMode, WriteMode,
+    self, Alignment, Buffers, Cleanup, Driver, Length, OpenOptions, Refused, Regions, Shared, SyncMode, WriteMode,
 };
+use crate::sync::Arc;
 
 /// Registers the pool on this thread as [`Driver::register_file_pool`] does.
 ///
@@ -41,8 +42,8 @@ pub struct File {
 
 impl File {
     /// The file that `operation` opened.
-    fn new(file: driver::File, operation: &Completion) -> Self {
-        let cleanup = operation.cleanup(file.resource());
+    fn new(file: driver::File, home: &Arc<Shared>) -> Self {
+        let cleanup = Cleanup::new(home, file.resource());
         Self {
             inner: Homed::new(file, cleanup),
         }
@@ -56,8 +57,8 @@ impl File {
     /// thread. The future gives an error of the system.
     pub fn open(path: &Path, options: OpenOptions) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let open = submit((), |driver, ()| driver.open_file(path, options))?;
-        Ok(Operation::home(open.with_output(|result, held, open| {
-            driver::file_opened(result, held).map(|opened| opened.map(|file| Self::new(file, open)))
+        Ok(Operation::home(open.with_output(|result, held, home| {
+            driver::file_opened(result, held).map(|opened| opened.map(|file| Self::new(file, home)))
         })))
     }
 
@@ -75,6 +76,7 @@ impl File {
     /// A refusal, with the buffer, when the driver has no room for the operation, when no driver
     /// runs on this thread, with `Reason::Resource` when the file has another home, or with
     /// `Reason::Alignment`.
+    #[inline]
     pub fn read_at(
         &self,
         buffer: Backing,
@@ -89,6 +91,7 @@ impl File {
     /// # Errors
     ///
     /// As for [`File::read_at`].
+    #[inline]
     pub fn read_exact_at(
         &self,
         buffer: Backing,
@@ -120,6 +123,7 @@ impl File {
     /// # Errors
     ///
     /// As for [`File::read_at`], with the lease.
+    #[inline]
     pub fn write_at(
         &self,
         lease: Lease,
@@ -231,10 +235,10 @@ impl Directory {
     /// As for [`File::open`].
     pub fn open(path: &Path) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let open = submit((), |driver, ()| driver.open_directory(path))?;
-        Ok(Operation::home(open.with_output(|result, held, open| {
+        Ok(Operation::home(open.with_output(|result, held, home| {
             driver::directory_opened(result, held).map(|opened| {
                 opened.map(|directory| {
-                    let cleanup = open.cleanup(directory.resource());
+                    let cleanup = Cleanup::new(home, directory.resource());
                     Self {
                         inner: Homed::new(directory, cleanup),
                     }

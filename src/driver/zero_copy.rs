@@ -13,8 +13,8 @@ use std::io;
 use super::tcp::{self, Regions};
 use super::udp::{Datagram, fill_send, sent_datagram};
 use super::{
-    Completion, Driver, Ended, Feature, Held, Kind, Medium, Operation, Payload, Reason, Refused, Resource, Resources,
-    Shared, Tag, WriteHalf, sys,
+    Completion, Consumer, Driver, Ended, Feature, Held, Kind, Medium, Operation, Payload, Reason, Refused, Resource,
+    Resources, Shared, Tag, WriteHalf, sys,
 };
 use crate::buffer::{Buffer as _, Lease};
 use crate::clock::NativeClock;
@@ -175,7 +175,9 @@ impl<T> Release<T> {
         take: impl FnOnce(&mut Payload) -> Option<T>,
     ) -> Poll<Result<(SendUsage, T), Ended>> {
         self.0
-            .poll_with(cx, |result, held, _| SendUsage::of(result).zip(take(&mut held.payload)))
+            .poll_with(Consumer::Any, cx, |result, held, _| {
+                SendUsage::of(result).zip(take(&mut held.payload))
+            })
             .map(|released| released.ok().flatten().ok_or(Ended))
     }
 }
@@ -215,7 +217,7 @@ impl Driver {
         datagram: Datagram,
     ) -> Result<ZeroCopy<'a>, Refused<Datagram>> {
         let form = Form::datagram(&datagram, self.queue.as_ring());
-        let tag = Tag::new(Some(writer.as_mut().resource), Kind::SendTo);
+        let tag = self.tag(Some(writer.as_mut().resource), Kind::SendTo);
         self.zero_copy(
             tag,
             Medium::Udp,
@@ -249,7 +251,7 @@ impl Driver {
         lease: Lease,
     ) -> Result<ZeroCopy<'a>, Refused<Lease>> {
         let form = Form::scalar(lease.bytes(), self.queue.as_ring());
-        let tag = Tag::new(Some(writer.as_mut().resource), Kind::Send);
+        let tag = self.tag(Some(writer.as_mut().resource), Kind::Send);
         let fill = |lease, held: &mut Held| held.payload = Payload::Lease(lease);
         self.zero_copy(tag, Medium::Stream, form, lease, fill, progress)
     }
@@ -267,7 +269,7 @@ impl Driver {
         writer: &'a mut W,
         regions: Regions,
     ) -> Result<ZeroCopy<'a, Regions>, Refused<Regions>> {
-        let tag = Tag::new(Some(writer.as_mut().resource), Kind::Vectored);
+        let tag = self.tag(Some(writer.as_mut().resource), Kind::Vectored);
         let fill = |regions, held: &mut Held| held.payload = Payload::Regions(regions);
         self.zero_copy(tag, Medium::Stream, Form::Message, regions, fill, progress)
     }
@@ -403,7 +405,7 @@ pub(in crate::driver) fn notified(
         loan,
         if copied { SendUsage::Copied } else { SendUsage::ZeroCopy },
     );
-    tcp::after(resources, pending, tag);
+    tcp::after(resources, pending, tag.resource);
 }
 
 fn released(shared: &Shared, table: &mut Table<Tag>, loan: OpId, usage: SendUsage) {
@@ -597,17 +599,12 @@ impl Driver {
     /// and resets it. A stream whose close still waits for an operation detaches at its end.
     pub(super) fn reset_waiting(&mut self) {
         for index in 0..self.resources.slots.len() {
-            let Some(owned) = self.resources.slots.get_mut(index) else {
+            let Some((resource, owned)) = self.resources.at(index) else {
                 continue;
             };
             if owned.medium != Medium::Stream || owned.running == 0 || !owned.used() {
                 continue;
             }
-            let resource = Resource {
-                driver: self.resources.driver,
-                index: u32::try_from(index).unwrap_or(u32::MAX),
-                generation: owned.generation,
-            };
             if owned.directions.detach() {
                 self.detached.count();
             }

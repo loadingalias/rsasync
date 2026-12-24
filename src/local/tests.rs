@@ -1532,8 +1532,8 @@ fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader(backend: Bac
 }
 
 /// On a worker, a child spawns on the blocking service of the runtime with no driver argument, its
-/// piped output arrives, and its status comes. A child with the kill policy dies at its close, and
-/// the driver reaps it, so its process entry goes.
+/// piped output arrives, and its exit wakes the task that waits for its status. A child with the
+/// kill policy dies at its close, and the driver reaps it, so its process entry goes.
 #[cfg(unix)]
 fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at_its_close(backend: Backend) {
     let runtime = Runtime::builder()
@@ -1545,23 +1545,26 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
     let task = handle
         .spawn_on(WorkerId::new(0), || async {
             let mut command = Command::new("sh");
-            command.args(["-c", "printf out"]).stdout(Stdio::piped());
+            command.args(["-c", "printf out; cat"]);
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
             let mut child = Child::spawn(command, ChildOptions::new())
                 .unwrap()
                 .await
                 .unwrap()
                 .unwrap();
-            let mut stdout = child.stdout.take().unwrap();
+            let (stdin, mut stdout) = (child.stdin.take(), child.stdout.take().unwrap());
             let mut output = Vec::new();
-            loop {
+            while output.len() < 3 {
                 let (received, bytes) = stdout.recv(buffer()).unwrap().await.unwrap();
-                if received.unwrap() == 0 {
-                    break;
-                }
+                assert_ne!(received.unwrap(), 0, "the output ended after {output:?}");
                 output.extend_from_slice(bytes.bytes());
             }
             assert_eq!(output, b"out");
-            assert!(child.wait().await.unwrap().unwrap().success());
+            // The child ends only after its input ends, so the wait starts before the exit.
+            let mut wait = child.wait();
+            assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut wait).poll(cx).is_pending())).await);
+            drop(stdin);
+            assert!(wait.await.unwrap().unwrap().success());
 
             let mut command = Command::new("sleep");
             command.arg("600");

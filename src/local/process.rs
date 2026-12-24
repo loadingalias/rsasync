@@ -66,9 +66,9 @@ impl Child {
         options: ChildOptions,
     ) -> Result<Operation<'static, io::Result<Self>>, Refused<Command>> {
         let spawn = submit(command, |driver, command| driver.spawn(command, options))?;
-        Ok(Operation::home(spawn.with_output(|result, held, spawn| {
+        Ok(Operation::home(spawn.with_output(|result, held, home| {
             driver::spawned_child(result, held)
-                .map(|spawned| spawned.map(|child| Self::new(child, |resource| spawn.cleanup(resource))))
+                .map(|spawned| spawned.map(|child| Self::new(child, |resource| Cleanup::new(home, resource))))
         })))
     }
 

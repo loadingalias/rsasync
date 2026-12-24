@@ -14,9 +14,10 @@ use std::io;
 use super::{Home, Homed, Operation, rewrap, submit, with_driver_task};
 use crate::buffer::Backing;
 use crate::driver::{
-    self, Arrivals, Closed, Completion, Datagram, Datagrams, Driver, Held, Reason, Refused, UdpOptions,
+    self, Arrivals, Cleanup, Closed, Completion, Datagram, Datagrams, Driver, Held, Reason, Refused, Shared, UdpOptions,
 };
 use crate::memory::put;
+use crate::sync::Arc;
 use crate::udp::Received;
 
 /// A UDP socket whose home is the driver of the owner of this thread.
@@ -37,8 +38,8 @@ pub struct UdpSocket {
 
 impl UdpSocket {
     /// The socket that `operation` made.
-    fn new(socket: driver::UdpSocket, operation: &Completion) -> Self {
-        let cleanup = operation.cleanup(socket.resource());
+    fn new(socket: driver::UdpSocket, home: &Arc<Shared>) -> Self {
+        let cleanup = Cleanup::new(home, socket.resource());
         Self {
             caller: None,
             selected: None,
@@ -61,8 +62,8 @@ impl UdpSocket {
     /// thread. The future gives an error of the system.
     pub fn bind(address: SocketAddr, options: UdpOptions) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let bind = submit((), |driver, ()| driver.bind_udp(address, options))?;
-        Ok(Operation::home(bind.with_output(|result, held, bind| {
-            driver::udp_bound(result, held).map(|bound| bound.map(|socket| Self::new(socket, bind)))
+        Ok(Operation::home(bind.with_output(|result, held, home| {
+            driver::udp_bound(result, held).map(|bound| bound.map(|socket| Self::new(socket, home)))
         })))
     }
 

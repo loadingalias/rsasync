@@ -26,8 +26,14 @@ use crate::uring::Ring;
 
 /// The longest look before a sleep.
 const LOOK: Duration = Duration::from_micros(2);
-/// The time of a gather: the most that it delays a completion or a wake.
+/// The time of a short gather: the most that it delays a completion or a wake.
 const GATHER: Duration = Duration::from_micros(5);
+/// The most running file operations that make a gather longer ([`Idle::gather_until`]). One wake for
+/// 8 completions already costs little for each.
+const GATHER_FILES: u32 = 64;
+/// The completions in a row that end file operations before a gather is longer. So the reads of a
+/// scan delay at most one request or wake of the same owner in this many completions.
+const FILES_ALONE: u64 = 1024;
 /// The completions of an epoch. The owner reads its CPU time one time for each epoch.
 const EPOCH: u64 = 256;
 /// The first number of epochs between two trials. It grows by this factor after each trial that
@@ -45,8 +51,8 @@ enum Wait {
     Sleep,
     /// Looks at the queue for [`LOOK`], and then sleeps.
     Look,
-    /// Sleeps for [`GATHER`], also when completions come. When none came, it sleeps on until the
-    /// next one.
+    /// Sleeps for a time, also when completions come ([`Idle::gather_until`]). When none came, it
+    /// sleeps on until the next one.
     Gather,
 }
 
@@ -104,13 +110,17 @@ impl Choice {
             // join the data of several. The cost is for the same data.
             Wait::Look => cost * self.bytes.max(bytes) / bytes,
             // A gather delays completions, so it must save CPU time: a ninth when it takes three of
-            // them, because they queue for the owner in any case, and else a quarter.
+            // them, because they queue for the owner in any case, and else a quarter. Two epochs of
+            // one load differ by up to a tenth. So a gather of three that has its place keeps it
+            // while it costs no more than the sleep.
             Wait::Gather => {
                 let cost = cost * self.bytes.min(bytes) / bytes;
-                if completions >= 3 * gathers {
+                if completions < 3 * gathers {
+                    cost * 4 / 3
+                } else if self.trial {
                     cost * 9 / 8
                 } else {
-                    cost * 4 / 3
+                    cost
                 }
             }
         };
@@ -156,6 +166,11 @@ pub(super) struct Idle {
     completions: u64,
     bytes: u64,
     gathers: u64,
+    /// The completions that ended a file operation since the last one that did not.
+    files: u64,
+    /// The time of a gather in the last wait. Its timer keeps the CPU from a deep idle state, as
+    /// [`FILE_WAIT`] does.
+    pub(super) gathered: Duration,
 }
 
 impl Idle {
@@ -171,28 +186,50 @@ impl Idle {
             completions: 0,
             bytes: 0,
             gathers: 0,
+            files: 0,
+            gathered: Duration::ZERO,
         })
     }
 
-    /// Counts the `completions` of one harvest, which carried `bytes`.
+    /// Counts the `completions` of one harvest, which ended `files` file operations and carried
+    /// `bytes`.
     #[inline(always)]
-    pub(super) fn count(&mut self, completions: u32, bytes: u64) {
+    pub(super) fn count(&mut self, completions: u32, files: u32, bytes: u64) {
         self.completions = self.completions.saturating_add(completions.into());
         self.bytes = self.bytes.saturating_add(bytes);
+        self.files = if files < completions {
+            0
+        } else {
+            self.files.saturating_add(files.into())
+        };
+    }
+
+    /// The completions and the time that end a gather, while `running` file operations run.
+    ///
+    /// The first eighth of the running file operations ends after about an eighth of their latency.
+    /// So a gather waits for that many, and at most 2 µs for each running one.
+    fn gather_until(&self, running: u32) -> (u32, Duration) {
+        let running = running.min(GATHER_FILES);
+        if running < 16 || self.files < FILES_ALONE {
+            return (u32::MAX, GATHER);
+        }
+        (running / 8, Duration::from_micros(2 * u64::from(running)))
     }
 
     /// Submits the pushed entries of `ring`, and waits until a completion is ready, or until
-    /// `until`. Gives the number of entries that the last entry of the kernel took.
-    pub(super) fn wait(&mut self, ring: &mut Ring, until: Option<Until>) -> io::Result<u32> {
+    /// `until`, while `running` file operations run. Gives the number of entries that the last entry
+    /// of the kernel took.
+    pub(super) fn wait(&mut self, ring: &mut Ring, running: u32, until: Option<Until>) -> io::Result<u32> {
         if self.completions >= EPOCH {
             let now = self.clock.now();
             let cpu = now.saturating_sub(self.start);
             self.choice.end(cpu, self.completions, self.bytes, self.gathers);
             (self.start, self.completions, self.bytes, self.gathers) = (now, 0, 0, 0);
         }
+        let (count, gather) = self.gather_until(running);
         let mut wait = self.choice.wait();
         // Neither a look nor a gather goes past the deadline.
-        if wait != Wait::Sleep && until.is_some_and(|until| until.remaining() <= GATHER) {
+        if wait != Wait::Sleep && until.is_some_and(|until| until.remaining() <= gather) {
             wait = Wait::Sleep;
         }
         let time = match wait {
@@ -208,7 +245,8 @@ impl Idle {
             return sleep(ring, until);
         }
         self.gathers = self.gathers.saturating_add(1);
-        ring.gather(GATHER, until)
+        self.gathered = gather;
+        ring.gather(count, gather, until)
     }
 }
 

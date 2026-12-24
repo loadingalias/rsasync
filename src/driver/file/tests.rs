@@ -152,7 +152,7 @@ fn file_data_uses_its_registered_slot_and_a_refused_registration_keeps_the_descr
         let file = open(&mut driver, &path, writable());
         let ring = driver.queue.ring().unwrap().fd();
         let other = fs::File::create_new(&registered).unwrap();
-        crate::uring::update_file(ring, file.resource.index, other.as_raw_fd()).unwrap();
+        crate::uring::update_file(ring, file.resource.index(), other.as_raw_fd()).unwrap();
         drop(other);
         write(&mut driver, &file, b"slot", 0);
         assert_eq!(fs::read(&registered).unwrap(), b"slot");

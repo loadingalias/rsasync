@@ -123,8 +123,9 @@ impl<T> Entry<T> {
     #[cfg(local_io)]
     #[inline(always)]
     pub(crate) fn take_home(&self, id: OpId) -> Poll<Result<Taken<'_, T>, Gone>> {
-        // `Acquire` reads the release of the publication, which can come from `publish` too.
-        let state = self.state.load(Ordering::Acquire);
+        // The home publishes with the same exclusive access, also a harvest on another worker, whose
+        // release of the driver gives the order. So this load needs none.
+        let state = self.state.load(Ordering::Relaxed);
         if state == word(id, RUNNING) {
             return Poll::Pending;
         }

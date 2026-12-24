@@ -12,8 +12,7 @@ use std::path::Path;
 use super::{Operation, rewrap, submit_any};
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
-    self, Alignment, Buffers, Length, OpenOptions, Owner, PlainFd, Refused, Regions, Single, SyncMode, Target,
-    WriteMode,
+    self, Alignment, Buffers, Length, OpenOptions, Owner, Refused, Regions, Single, SyncMode, Target, WriteMode,
 };
 
 /// A file that moves with its task.
@@ -21,17 +20,9 @@ use crate::driver::{
 /// A drop of the file closes the descriptor when each operation of the file ended, as
 /// [`File::close`] does, with no future.
 #[derive(Debug)]
-pub struct File {
-    fd: PlainFd,
-    alignment: Option<Alignment>,
-}
+pub struct File(Target);
 
 impl File {
-    /// The file of an operation of this file.
-    fn target(&self) -> Target {
-        Target::Plain(PlainFd::clone(&self.fd), self.alignment)
-    }
-
     /// Opens the file at `path` with `options`, as
     /// [`local::File::open`](crate::local::File::open) does. The file owns its descriptor, and its
     /// memory is charged to the budget of the runtime.
@@ -44,18 +35,19 @@ impl File {
     pub fn open(path: &Path, options: OpenOptions) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let open = submit_any((), |driver, ()| {
             driver
-                .begin_open_file(Target::Path, path, options, Owner::Movable)
+                .begin_open_file(&Target::Path, path, options, Owner::Movable)
                 .map(Single::from)
         })?;
         Ok(Operation::single(open, |result, held| {
-            driver::plain_opened_file(result, held).map(|opened| opened.map(|(fd, alignment)| Self { fd, alignment }))
+            driver::plain_opened_file(result, held)
+                .map(|opened| opened.map(|(fd, alignment)| Self(Target::Plain(fd, alignment))))
         }))
     }
 
     /// The alignment of direct I/O, for a file that `Cache::Direct` opened.
     #[must_use]
     pub const fn alignment(&self) -> Option<Alignment> {
-        self.alignment
+        self.0.alignment()
     }
 
     /// Reads into the capacity of `buffer` after its initialized bytes, from `offset`, as
@@ -71,9 +63,8 @@ impl File {
         buffer: Backing,
         offset: u64,
     ) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let file = self.target();
         let read = submit_any(buffer, |driver, buffer| {
-            driver.begin_read(file, buffer, offset).map(Single::from)
+            driver.begin_read(&self.0, buffer, offset).map(Single::from)
         })?;
         Ok(Operation::single(read, driver::file_read))
     }
@@ -89,9 +80,8 @@ impl File {
         buffer: Backing,
         offset: u64,
     ) -> Result<Operation<'_, (io::Result<()>, Backing)>, Refused<Backing>> {
-        let file = self.target();
         let read = submit_any(buffer, |driver, buffer| {
-            driver.begin_read(file, buffer, offset).map(Single::from)
+            driver.begin_read(&self.0, buffer, offset).map(Single::from)
         })?;
         Ok(Operation::single(read, driver::file_read_exact))
     }
@@ -107,9 +97,8 @@ impl File {
         buffers: Buffers,
         offset: u64,
     ) -> Result<Operation<'_, (io::Result<usize>, Buffers)>, Refused<Buffers>> {
-        let file = self.target();
         let read = submit_any(buffers, |driver, buffers| {
-            driver.begin_read_vectored(file, buffers, offset).map(Single::from)
+            driver.begin_read_vectored(&self.0, buffers, offset).map(Single::from)
         })?;
         Ok(Operation::single(read, driver::file_read_vectored))
     }
@@ -127,9 +116,8 @@ impl File {
         offset: u64,
         mode: WriteMode,
     ) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
-        let file = self.target();
         let write = submit_any(lease, |driver, lease| {
-            driver.begin_write(file, lease, offset, mode).map(Single::from)
+            driver.begin_write(&self.0, lease, offset, mode).map(Single::from)
         })?;
         Ok(Operation::single(write, driver::file_written))
     }
@@ -146,10 +134,9 @@ impl File {
         offset: u64,
         mode: WriteMode,
     ) -> Result<Operation<'_, (io::Result<usize>, Regions)>, Refused<Regions>> {
-        let file = self.target();
         let write = submit_any(regions, |driver, regions| {
             driver
-                .begin_write_vectored(file, regions, offset, mode)
+                .begin_write_vectored(&self.0, regions, offset, mode)
                 .map(Single::from)
         })?;
         Ok(Operation::single(write, driver::file_written_regions))
@@ -161,8 +148,7 @@ impl File {
     ///
     /// As for [`File::read_at`].
     pub fn len(&self) -> Result<Operation<'_, io::Result<u64>>, Refused<()>> {
-        let file = self.target();
-        let len = submit_any((), |driver, ()| driver.begin_len(file).map(Single::from))?;
+        let len = submit_any((), |driver, ()| driver.begin_len(&self.0).map(Single::from))?;
         Ok(Operation::single(len, driver::length_of))
     }
 
@@ -173,8 +159,7 @@ impl File {
     ///
     /// As for [`File::read_at`].
     pub fn set_len(&self, len: u64) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
-        let file = self.target();
-        let set = submit_any((), |driver, ()| driver.begin_set_len(file, len).map(Single::from))?;
+        let set = submit_any((), |driver, ()| driver.begin_set_len(&self.0, len).map(Single::from))?;
         Ok(Operation::single(set, driver::finished))
     }
 
@@ -194,9 +179,8 @@ impl File {
         len: u64,
         length: Length,
     ) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
-        let file = self.target();
         let allocate = submit_any((), |driver, ()| {
-            driver.begin_allocate(file, offset, len, length).map(Single::from)
+            driver.begin_allocate(&self.0, offset, len, length).map(Single::from)
         })?;
         Ok(Operation::single(allocate, driver::finished))
     }
@@ -208,8 +192,9 @@ impl File {
     ///
     /// As for [`File::read_at`].
     pub fn punch_hole(&self, offset: u64, len: u64) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
-        let file = self.target();
-        let punch = submit_any((), |driver, ()| driver.begin_punch(file, offset, len).map(Single::from))?;
+        let punch = submit_any((), |driver, ()| {
+            driver.begin_punch(&self.0, offset, len).map(Single::from)
+        })?;
         Ok(Operation::single(punch, driver::finished))
     }
 
@@ -220,8 +205,7 @@ impl File {
     ///
     /// As for [`File::read_at`].
     pub fn sync(&self, mode: SyncMode) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
-        let file = self.target();
-        let sync = submit_any((), |driver, ()| driver.begin_sync(file, mode).map(Single::from))?;
+        let sync = submit_any((), |driver, ()| driver.begin_sync(&self.0, mode).map(Single::from))?;
         Ok(Operation::single(sync, driver::finished))
     }
 
@@ -233,19 +217,16 @@ impl File {
     /// A refusal, with the file, when the driver has no room for the operation or when no driver
     /// runs on this thread.
     pub fn close(self) -> Result<Operation<'static, ()>, Refused<Self>> {
-        let Self { fd, alignment } = self;
-        match submit_any(fd, |driver, fd| driver.close_plain_file(fd).map(Single::from)) {
+        match submit_any(self.0, |driver, file| driver.close_plain_file(file).map(Single::from)) {
             Ok(close) => Ok(Operation::single(close, |_, _| Some(()))),
-            Err(refused) => Err(rewrap(refused, |fd| Self { fd, alignment })),
+            Err(refused) => Err(rewrap(refused, Self)),
         }
     }
 }
 
 /// A directory that moves with its task, for [`Directory::sync`].
 #[derive(Debug)]
-pub struct Directory {
-    fd: PlainFd,
-}
+pub struct Directory(Target);
 
 impl Directory {
     /// Opens the directory at `path`, as
@@ -259,7 +240,7 @@ impl Directory {
             driver.begin_open_directory(path, Owner::Movable).map(Single::from)
         })?;
         Ok(Operation::single(open, |result, held| {
-            driver::plain_opened_file(result, held).map(|opened| opened.map(|(fd, _)| Self { fd }))
+            driver::plain_opened_file(result, held).map(|opened| opened.map(|(fd, _)| Self(Target::Plain(fd, None))))
         }))
     }
 
@@ -270,10 +251,7 @@ impl Directory {
     ///
     /// As for [`File::read_at`].
     pub fn sync(&self) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
-        let directory = Target::Plain(PlainFd::clone(&self.fd), None);
-        let sync = submit_any((), |driver, ()| {
-            driver.begin_sync_directory(directory).map(Single::from)
-        })?;
+        let sync = submit_any((), |driver, ()| driver.begin_sync_directory(&self.0).map(Single::from))?;
         Ok(Operation::single(sync, driver::finished))
     }
 
@@ -283,9 +261,11 @@ impl Directory {
     ///
     /// As for [`File::close`].
     pub fn close(self) -> Result<Operation<'static, ()>, Refused<Self>> {
-        match submit_any(self.fd, |driver, fd| driver.close_plain_file(fd).map(Single::from)) {
+        match submit_any(self.0, |driver, directory| {
+            driver.close_plain_file(directory).map(Single::from)
+        }) {
             Ok(close) => Ok(Operation::single(close, |_, _| Some(()))),
-            Err(refused) => Err(rewrap(refused, |fd| Self { fd })),
+            Err(refused) => Err(rewrap(refused, Self)),
         }
     }
 }
@@ -299,7 +279,7 @@ impl Directory {
 /// The future gives an error of the system.
 pub fn rename(from: &Path, to: &Path) -> Result<Operation<'static, io::Result<()>>, Refused<()>> {
     let rename = submit_any((), |driver, ()| {
-        driver.begin_rename(Target::Path, from, to).map(Single::from)
+        driver.begin_rename(&Target::Path, from, to).map(Single::from)
     })?;
     Ok(Operation::single(rename, driver::finished))
 }

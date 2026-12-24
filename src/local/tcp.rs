@@ -25,7 +25,10 @@ use super::{
     submit,
 };
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Accepted, Closed, Completion, Driver, Reason, Refused, Regions, SendLimits, TcpOptions};
+use crate::driver::{
+    self, Accepted, Cleanup, Closed, Driver, Reason, Refused, Regions, SendLimits, Shared, TcpOptions,
+};
+use crate::sync::Arc;
 use crate::task::with_driver_task;
 
 /// A listening TCP socket whose home is the driver of the owner of this thread.
@@ -39,8 +42,8 @@ pub struct TcpListener {
 
 impl TcpListener {
     /// The listener that `operation` made.
-    fn new(listener: driver::TcpListener, operation: &Completion) -> Self {
-        let cleanup = operation.cleanup(listener.resource());
+    fn new(listener: driver::TcpListener, home: &Arc<Shared>) -> Self {
+        let cleanup = Cleanup::new(home, listener.resource());
         Self {
             inner: Homed::new(listener, cleanup),
         }
@@ -55,8 +58,8 @@ impl TcpListener {
     /// thread. The future gives an error of the system.
     pub fn bind(address: SocketAddr, options: TcpOptions) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let bind = submit((), |driver, ()| driver.bind(address, options))?;
-        Ok(Operation::home(bind.with_output(|result, held, bind| {
-            driver::tcp_bound(result, held).map(|bound| bound.map(|listener| Self::new(listener, bind)))
+        Ok(Operation::home(bind.with_output(|result, held, home| {
+            driver::tcp_bound(result, held).map(|bound| bound.map(|listener| Self::new(listener, home)))
         })))
     }
 
@@ -76,9 +79,9 @@ impl TcpListener {
     pub fn accept(&mut self) -> Result<Operation<'_, io::Result<(TcpStream, SocketAddr)>>, Refused<()>> {
         let listener = &mut self.inner.resource;
         let accept = submit((), |driver, ()| driver.accept(listener))?;
-        Ok(Operation::home(accept.with_output(|result, held, accept| {
+        Ok(Operation::home(accept.with_output(|result, held, home| {
             driver::accepted(result, held)
-                .map(|accepted| accepted.map(|(stream, peer)| (TcpStream::new(stream, accept), peer)))
+                .map(|accepted| accepted.map(|(stream, peer)| (TcpStream::new(stream, home), peer)))
         })))
     }
 
@@ -150,7 +153,7 @@ enum Kept {
     /// The record of the stream keeps the waiter of the receive ([`Driver::poll_record`]).
     Record,
     /// The receive is an operation of the driver.
-    Operation(driver::Operation<'static, io::Result<Backing>>),
+    Operation(Operation<'static, io::Result<Backing>>),
 }
 
 impl TcpStream {
@@ -163,8 +166,8 @@ impl TcpStream {
     }
 
     /// The stream that `operation` made.
-    fn new(stream: driver::TcpStream, operation: &Completion) -> Self {
-        let cleanup = operation.cleanup(stream.resource());
+    fn new(stream: driver::TcpStream, home: &Arc<Shared>) -> Self {
+        let cleanup = Cleanup::new(home, stream.resource());
         Self::of(Homed::new(stream, cleanup))
     }
 
@@ -189,8 +192,8 @@ impl TcpStream {
         options: TcpOptions,
     ) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let connect = submit((), |driver, ()| driver.connect(address, options))?;
-        Ok(Operation::home(connect.with_output(|result, held, connect| {
-            driver::connected(result, held).map(|stream| stream.map(|stream| Self::new(stream, connect)))
+        Ok(Operation::home(connect.with_output(|result, held, home| {
+            driver::connected(result, held).map(|stream| stream.map(|stream| Self::new(stream, home)))
         })))
     }
 
@@ -379,7 +382,7 @@ impl TcpStream {
                     let polled = with_driver_task(cx.waker(), (), |driver, polled, ()| {
                         if matches!(kept, Kept::None) && !driver.by_record(reader)? {
                             let receive = driver.home_call(|driver| driver.recv_selected(reader))?;
-                            *kept = Kept::Operation(receive.detached());
+                            *kept = Kept::Operation(Operation::home(receive.detached()));
                             return Ok(Poll::Pending);
                         }
                         let poll = driver.poll_record(resource, false, || polled.task(), polled.waker());

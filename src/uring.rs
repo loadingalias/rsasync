@@ -739,11 +739,18 @@ pub(crate) struct Ring {
     sq_flags: usize,
     /// The tail after the last pushed entry. The kernel sees it at the next submit.
     sq_pushed: u32,
+    /// The head at the last submit. The kernel takes entries only there, because no kernel thread
+    /// polls the queue.
+    sq_taken: u32,
     cq_mask: u32,
     /// Byte offsets in `rings`.
     cq_head: usize,
     cq_tail: usize,
     cqes: usize,
+    /// The head after the last completion that [`Completions`] gave, and the tail that it saw last.
+    /// The kernel sees the head after the last of the seen completions, or at the next submit.
+    cq_given: u32,
+    cq_seen: u32,
     /// The clock of the absolute timeouts of the waits (`IORING_REGISTER_CLOCK`), or `None` before
     /// the probe and on a kernel with no absolute timeout, before Linux 6.12.
     clock: Option<crate::time::Suspend>,
@@ -802,10 +809,13 @@ impl Ring {
             sq_tail: offset(sq.tail),
             sq_flags: offset(sq.flags),
             sq_pushed: 0,
+            sq_taken: 0,
             cq_mask: params.cq_entries.wrapping_sub(1),
             cq_head: offset(cq.head),
             cq_tail: offset(cq.tail),
             cqes: offset(cq.cqes),
+            cq_given: 0,
+            cq_seen: 0,
             clock: None,
         };
         // Queue position `i` names entry `i` for the life of the ring, so a push only moves the
@@ -839,14 +849,13 @@ impl Ring {
     #[expect(unsafe_code, reason = "the kernel uses the memory that the entry names")]
     #[inline(always)]
     pub(crate) unsafe fn push(&mut self, entry: Sqe) -> Result<(), Full> {
-        let head = self.word(self.sq_head).load(Ordering::Acquire);
-        if self.sq_pushed.wrapping_sub(head) == self.sq_entries {
+        if self.room() == 0 {
             return Err(Full);
         }
         let index = (self.sq_pushed & self.sq_mask) as usize;
         // SAFETY: `index` is less than the number of entries in `sqes`. The entry is free: the
-        // kernel copied each entry before `head` before it released `head`, and it reads no entry
-        // after the published tail.
+        // kernel copied each entry before `sq_taken` before it released that head, and it reads no
+        // entry after the published tail.
         unsafe { self.sqes.base.cast::<Sqe>().add(index).write(entry) };
         self.sq_pushed = self.sq_pushed.wrapping_add(1);
         Ok(())
@@ -856,8 +865,25 @@ impl Ring {
     /// kernel takes the entries, runs the deferred task work of the ring, and returns when `wait`
     /// completions are ready. Gives the number of entries that the kernel took.
     pub(crate) fn submit(&mut self, wait: u32) -> io::Result<u32> {
+        self.enter(|fd, to_submit| enter(fd, to_submit, wait, sys::IORING_ENTER_GETEVENTS))
+    }
+
+    /// Shows the kernel each pushed entry and each free completion entry, calls `enter` with the
+    /// descriptor and the number of the entries to take, and reads which entries the kernel took.
+    #[inline(always)]
+    fn enter(&mut self, enter: impl FnOnce(RawFd, u32) -> io::Result<u32>) -> io::Result<u32> {
         self.word(self.sq_tail).store(self.sq_pushed, Ordering::Release);
-        enter(self.fd(), self.unsubmitted(), wait, sys::IORING_ENTER_GETEVENTS)
+        self.free_given();
+        let entered = enter(self.fd(), self.unsubmitted());
+        // The acquire keeps the copy of an entry by the kernel before its next write.
+        self.sq_taken = self.word(self.sq_head).load(Ordering::Acquire);
+        entered
+    }
+
+    /// Gives the kernel the completion entries that [`Completions`] read. The release keeps the read
+    /// of an entry before its next write by the kernel.
+    fn free_given(&self) {
+        self.word(self.cq_head).store(self.cq_given, Ordering::Release);
     }
 
     /// Submits as [`submit`](Self::submit) does, and waits for `wait` completions at most for
@@ -898,18 +924,17 @@ impl Ring {
         self.features & sys::IORING_FEAT_MIN_TIMEOUT != 0
     }
 
-    /// Submits as [`submit`](Self::submit) does, and waits for `time`, also when completions come.
-    /// When none came, the wait goes on until the next completion, or until `until`. On a ring of
-    /// [`Issuers::Owner`], a completion in the first part wakes no thread: its deferred work waits
-    /// for the end of that part.
+    /// Submits as [`submit`](Self::submit) does, and waits until `count` completions come, for at
+    /// most `time`. When none came, the wait goes on until the next completion, or until `until`. On
+    /// a ring of [`Issuers::Owner`], a completion in the first part wakes no thread: its deferred
+    /// work waits for the end of that part.
     #[cfg(feature = "driver")]
-    pub(crate) fn gather(&mut self, time: Duration, until: Option<crate::clock::Until>) -> io::Result<u32> {
+    pub(crate) fn gather(&mut self, count: u32, time: Duration, until: Option<crate::clock::Until>) -> io::Result<u32> {
         // With no other timeout, the kernel ends the wait after the first part.
         const FOREVER: Duration = Duration::from_secs(1 << 30);
         let (timeout, flags) = until.map_or((FOREVER, 0), |until| self.timeout(until));
         let min_wait_usec = u32::try_from(time.as_micros()).unwrap_or(u32::MAX);
-        // Fewer completions than a full queue would end the first part early.
-        self.enter_until(self.cq_mask.wrapping_add(1), timeout, flags, min_wait_usec)
+        self.enter_until(count.min(self.cq_mask + 1), timeout, flags, min_wait_usec)
     }
 
     /// Makes the absolute timeouts of the waits count on the clock of `suspend`
@@ -939,9 +964,8 @@ impl Ring {
     /// The wait of [`submit_timeout`](Self::submit_timeout), with the `IORING_ENTER_*` flags
     /// `flags` for the meaning of `timeout`, and a minimum time of `min_wait_usec`.
     fn enter_until(&mut self, wait: u32, timeout: Duration, flags: u32, min_wait_usec: u32) -> io::Result<u32> {
-        self.word(self.sq_tail).store(self.sq_pushed, Ordering::Release);
         let ts = timeout.into();
-        match enter_timeout(self.fd(), self.unsubmitted(), wait, &ts, flags, min_wait_usec) {
+        match self.enter(|fd, to_submit| enter_timeout(fd, to_submit, wait, &ts, flags, min_wait_usec)) {
             Err(error) if error.raw_os_error() == Some(sys::ETIME) => Ok(0),
             entered => entered,
         }
@@ -961,24 +985,20 @@ impl Ring {
     }
 
     /// The entries that the submission queue has room for.
-    pub(crate) fn room(&self) -> u32 {
-        let used = self
-            .sq_pushed
-            .wrapping_sub(self.word(self.sq_head).load(Ordering::Acquire));
-        self.sq_entries.saturating_sub(used)
+    pub(crate) const fn room(&self) -> u32 {
+        self.sq_entries - self.unsubmitted()
     }
 
     /// The pushed entries that the kernel has not taken.
-    pub(crate) fn unsubmitted(&self) -> u32 {
-        self.sq_pushed
-            .wrapping_sub(self.word(self.sq_head).load(Ordering::Acquire))
+    pub(crate) const fn unsubmitted(&self) -> u32 {
+        self.sq_pushed.wrapping_sub(self.sq_taken)
     }
 
     /// The number of ready completions.
     pub(crate) fn ready_len(&self) -> u32 {
         self.word(self.cq_tail)
             .load(Ordering::Acquire)
-            .wrapping_sub(self.word(self.cq_head).load(Ordering::Relaxed))
+            .wrapping_sub(self.cq_given)
     }
 
     /// Makes the kernel signal the event descriptor `fd` when it posts a completion or queues
@@ -1073,13 +1093,10 @@ impl Ring {
         unsafe { register(self.fd(), sys::IORING_UNREGISTER_EVENTFD, core::ptr::null_mut(), 0) }.map(drop)
     }
 
-    /// The completions that are ready, in order. Each entry goes back to the kernel as the
-    /// iterator gives it, so a leaked iterator gives no entry two times.
-    pub(crate) fn completions(&mut self) -> Completions<'_> {
-        // Only this thread writes the head.
-        let head = self.word(self.cq_head).load(Ordering::Relaxed);
-        let tail = self.word(self.cq_tail).load(Ordering::Acquire);
-        Completions { ring: self, head, tail }
+    /// The completions that are ready, in order. The ring counts each entry as the iterator gives
+    /// it, so a leaked iterator gives no entry two times.
+    pub(crate) const fn completions(&mut self) -> Completions<'_> {
+        Completions(self)
     }
 
     /// Probes each later feature. Call it once, on a new ring with no entry, completion, or buffer
@@ -1216,12 +1233,13 @@ impl Ring {
         unsafe { AtomicU32::from_ptr(self.rings.base.as_ptr().add(offset).cast()) }
     }
 
-    /// The completion entry at `index`, which the kernel has published.
+    /// The completion entry at the queue position `at`, which the kernel has published.
     #[expect(unsafe_code, reason = "the kernel writes the completion entries")]
-    fn cqe(&self, index: usize) -> Cqe {
+    fn cqe(&self, at: u32) -> Cqe {
+        let index = (at & self.cq_mask) as usize;
         // SAFETY: `index` is less than the number of completion entries, which the mapping covers
         // from the 8-aligned offset `cqes`. The kernel wrote the entry before it released the tail
-        // that `completions` acquired, and it does not write the entry again before the head
+        // that `Completions` acquired, and it does not write the entry again before the head
         // passes it.
         unsafe { self.rings.base.add(self.cqes).cast::<Cqe>().add(index).read() }
     }
@@ -1230,21 +1248,14 @@ impl Ring {
 /// The ready completions of a ring. See [`Ring::completions`].
 #[derive(Debug)]
 #[cfg(linux_kernel)]
-pub(crate) struct Completions<'ring> {
-    ring: &'ring Ring,
-    head: u32,
-    tail: u32,
-}
+pub(crate) struct Completions<'ring>(&'ring mut Ring);
 
 #[cfg(linux_kernel)]
 impl Completions<'_> {
     /// Gives `f` the user data of each of the next `count` ready completions at most, with no take.
     pub(crate) fn ahead(&self, count: u32, mut f: impl FnMut(u64)) {
-        for index in 0..self.tail.wrapping_sub(self.head).min(count) {
-            f(self
-                .ring
-                .cqe((self.head.wrapping_add(index) & self.ring.cq_mask) as usize)
-                .user_data);
+        for index in 0..self.0.ready_len().min(count) {
+            f(self.0.cqe(self.0.cq_given.wrapping_add(index)).user_data);
         }
     }
 }
@@ -1253,14 +1264,20 @@ impl Completions<'_> {
 impl Iterator for Completions<'_> {
     type Item = Cqe;
 
+    #[inline]
     fn next(&mut self) -> Option<Cqe> {
-        if self.head == self.tail {
-            return None;
+        let ring = &mut *self.0;
+        if ring.cq_given == ring.cq_seen {
+            ring.cq_seen = ring.word(ring.cq_tail).load(Ordering::Acquire);
+            if ring.cq_given == ring.cq_seen {
+                return None;
+            }
         }
-        let cqe = self.ring.cqe((self.head & self.ring.cq_mask) as usize);
-        self.head = self.head.wrapping_add(1);
-        // The release keeps the read of the entry before the kernel can reuse it.
-        self.ring.word(self.ring.cq_head).store(self.head, Ordering::Release);
+        let cqe = ring.cqe(ring.cq_given);
+        ring.cq_given = ring.cq_given.wrapping_add(1);
+        if ring.cq_given == ring.cq_seen {
+            ring.free_given();
+        }
         Some(cqe)
     }
 }

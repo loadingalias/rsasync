@@ -338,8 +338,9 @@ const ERROR_DIRECTORY: c_int = 267;
 fn alignment(file: sys::Handle) -> Result<Alignment, i32> {
     let mut storage = sys::FileStorageInfo::default();
     query(file, sys::FILE_STORAGE_INFO, &mut storage)?;
-    let offset = Some(storage.logical).filter(|&logical| logical > 0).unwrap_or(SECTOR);
-    let memory = storage.physical_performance.max(offset);
+    let known = |bytes: u32, other: u32| if bytes.is_power_of_two() { bytes } else { other };
+    let offset = known(storage.logical, SECTOR);
+    let memory = known(storage.physical_performance, offset).max(offset);
     Ok(Alignment { memory, offset })
 }
 
