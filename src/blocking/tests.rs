@@ -1,7 +1,7 @@
 use alloc::string::String;
 use core::num::NonZeroU64;
 
-use super::{Config, Reason, Refused, Service};
+use super::{Config, Reason, Service};
 use crate::capacity::Budget;
 use crate::table::tests::allocations::each_refusal;
 
@@ -21,9 +21,9 @@ fn a_submission_that_the_allocator_refuses_gives_the_job_back() {
             .map_err(|refused| (refused, budget.available()))
     });
     assert!(!refusals.is_empty());
-    for ((Refused { reason, job }, available), held) in refusals {
-        assert_eq!((reason, available, held), (Reason::Allocation, before, 0));
-        assert_eq!(job(), "done");
+    for ((refused, available), held) in refusals {
+        assert_eq!((refused.reason(), available, held), (Reason::Allocation, before, 0));
+        assert_eq!(refused.into_inner()(), "done");
     }
     service.teardown();
 }

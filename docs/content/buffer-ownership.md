@@ -47,7 +47,7 @@ A buffer gives four separate facts. Do not use one in place of another.
 | Fact | Method | Meaning |
 | --- | --- | --- |
 | Capacity | `BufferMut::capacity` | The number of bytes that the buffer can hold |
-| Initialized length | `Buffer::initialized` | The number of bytes from the start that are initialized. `Buffer::bytes` gives them |
+| Initialized length | `Buffer::initialized` | The number of bytes from the start that are initialized. `Buffer::bytes` gives them. A receive records it with the unsafe `BufferMut::set_initialized` |
 | Allocation size | `Buffer::allocation_size` | The size of the allocation that the release of the buffer frees or returns. It can be larger than the capacity. A static region gives zero |
 | Alignment | `Buffer::alignment` | The largest power of two that divides the address of the first byte. Compare it with the alignment that an operation needs, for example for direct I/O |
 

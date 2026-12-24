@@ -2,7 +2,6 @@
 //! movable worker, so no output names a movable worker.
 
 use core::cell::RefCell;
-use core::error::Error;
 use core::future::pending;
 use core::net::SocketAddr;
 use core::num::NonZeroU64;
@@ -18,6 +17,9 @@ use rsasync::local::TcpListener;
 use rsasync::runtime::{Mode, Runtime, WorkerId};
 use rsasync::task::{self, CancelHandle, Outcome};
 
+/// An error that a task can give to another thread.
+type Error = Box<dyn core::error::Error + Send + Sync>;
+
 /// A request from the local task to the movable task: the numbers to sum, and the sender of the
 /// sum.
 struct Request {
@@ -29,7 +31,7 @@ struct Request {
 type Notes = Rc<RefCell<Vec<String>>>;
 
 /// Runs each step, prints the outcomes, and stops the runtime with a report.
-pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
+pub(crate) fn run(out: &mut impl Write) -> Result<(), Error> {
     let runtime = Runtime::builder()
         .local_workers(1)
         .movable_workers(2)
@@ -49,13 +51,11 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let budget = Budget::new(NonZeroU64::new(1 << 20).ok_or("the budget is not zero")?);
     let compute = handle.compute().ok_or("the runtime has a compute service")?.clone();
     let (requests, inbox) = mpmc::channel(&budget, 1)?;
-    let server = handle.spawn_movable(serve(inbox, compute)).map_err(refused)?;
+    let server = handle.spawn_movable(serve(inbox, compute))?;
     let (_never, never) = oneshot::channel::<()>(&budget)?;
-    let waiting = handle.spawn_movable(wait(never)).map_err(refused)?;
+    let waiting = handle.spawn_movable(wait(never))?;
     let cancel = waiting.cancel_handle();
-    let local = handle
-        .spawn_on(WorkerId::new(0), move || local_task(requests, budget, cancel))
-        .map_err(|refused| format!("the spawn refused: {:?}", refused.reason()))?;
+    let local = handle.spawn_on(WorkerId::new(0), move || local_task(requests, budget, cancel))?;
     match local.join_blocking() {
         Outcome::Completed(notes) => {
             for note in notes? {
@@ -79,8 +79,8 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     }
 
     // A local task and a movable task that wait at the shutdown, which cancels them both.
-    drop(handle.spawn_on(WorkerId::new(0), pending::<()>).map_err(refused)?);
-    drop(handle.spawn_movable(pending::<()>()).map_err(refused)?);
+    drop(handle.spawn_on(WorkerId::new(0), pending::<()>)?);
+    drop(handle.spawn_movable(pending::<()>())?);
     let report = runtime.shutdown();
     let local: u32 = report.workers().iter().map(|worker| worker.cancelled()).sum();
     let debt: u32 = report.workers().iter().map(|worker| worker.debt()).sum();
@@ -133,77 +133,68 @@ async fn local_task(
     requests: mpmc::Sender<Request>,
     budget: Budget,
     cancel: CancelHandle,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, Error> {
     let notes = Notes::default();
-    let steps = async {
-        let mut sums = Vec::new();
-        // One receiver takes one reply after the other, in the same memory.
-        let mut answer = oneshot::Receiver::new(&budget)?;
-        for numbers in [10, 100, 1000] {
-            let reply = answer.sender().ok_or("the last reply has a sender")?;
-            requests.send(Request { numbers, reply }).await?;
-            sums.push(answer.recv().await?);
-        }
-        note(
-            &notes,
-            format!("handoff: the local task sent 3 requests, and the movable task sent back the sums {sums:?}"),
-        );
+    let mut sums = Vec::new();
+    // One receiver takes one reply after the other, in the same memory.
+    let mut answer = oneshot::Receiver::new(&budget)?;
+    for numbers in [10, 100, 1000] {
+        let reply = answer.sender().ok_or("the last reply has a sender")?;
+        requests.send(Request { numbers, reply }).await?;
+        sums.push(answer.recv().await?);
+    }
+    note(
+        &notes,
+        format!("handoff: the local task sent 3 requests, and the movable task sent back the sums {sums:?}"),
+    );
 
-        // A bounded channel with one place: the second value comes back, and it goes through after
-        // the first one leaves.
-        let (full, taken) = mpmc::channel::<u32>(&budget, 1)?;
-        full.try_send(1)?;
-        let Err(TrySendError::Full(again)) = full.try_send(10) else {
-            return Err("the full channel took the second value".into());
-        };
-        taken.recv().await?;
-        full.send(again).await?;
-        note(
-            &notes,
-            format!(
-                "handoff: a full channel gave the request back, and the same request then went through: {}",
-                taken.recv().await?
-            ),
-        );
-
-        // The local task drops its wait before the reply: the movable task gets the reply back.
-        let (reply, answer) = oneshot::channel(&budget)?;
-        drop(answer);
-        requests.send(Request { numbers: 5, reply }).await?;
-
-        tcp(&notes).await?;
-
-        cancel.cancel();
-        let count = notes.borrow().len();
-        note(
-            &notes,
-            format!("state: one Rc kept the {count} notes of the local task on worker 0"),
-        );
-        Ok::<(), Box<dyn Error>>(())
+    // A bounded channel with one place: the second value comes back, and it goes through after
+    // the first one leaves.
+    let (full, taken) = mpmc::channel::<u32>(&budget, 1)?;
+    full.try_send(1)?;
+    let Err(TrySendError::Full(again)) = full.try_send(10) else {
+        return Err("the full channel took the second value".into());
     };
-    steps.await.map_err(|error| error.to_string())?;
+    taken.recv().await?;
+    full.send(again).await?;
+    note(
+        &notes,
+        format!(
+            "handoff: a full channel gave the request back, and the same request then went through: {}",
+            taken.recv().await?
+        ),
+    );
+
+    // The local task drops its wait before the reply: the movable task gets the reply back.
+    let (reply, answer) = oneshot::channel(&budget)?;
+    drop(answer);
+    requests.send(Request { numbers: 5, reply }).await?;
+
+    tcp(&notes).await?;
+
+    cancel.cancel();
+    let count = notes.borrow().len();
+    note(
+        &notes,
+        format!("state: one Rc kept the {count} notes of the local task on worker 0"),
+    );
     Ok(notes.take())
 }
 
 /// A movable task sends to a stream of the local task: partial progress, and the reuse of the
 /// buffer.
-async fn tcp(notes: &Notes) -> Result<(), Box<dyn Error>> {
+async fn tcp(notes: &Notes) -> Result<(), Error> {
     let mut listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)), TcpOptions::default())?.await??;
     let address = listener.local_addr();
     let sender = task::spawn_movable(async move {
-        let mut stream = rsasync::movable::TcpStream::connect(address, TcpOptions::default())
-            .ok()?
-            .await
-            .ok()?
-            .ok()?;
-        let (sent, _lease) = stream.send(Lease::from(b"hello world".to_vec())).ok()?.await.ok()?;
-        stream.close().ok()?.await.ok()?;
-        sent.ok()
-    })
-    .map_err(|refused| format!("the spawn refused: {:?}", refused.reason()))?;
+        let mut stream = rsasync::movable::TcpStream::connect(address, TcpOptions::default())?.await??;
+        let sent = stream.send(Lease::from(b"hello world".to_vec()))?.await?.0?;
+        stream.close()?.await?;
+        Ok::<_, Error>(sent)
+    })?;
     let (mut stream, _peer) = listener.accept()?.await??;
     let sent = match sender.join().await {
-        Outcome::Completed(Some(sent)) => sent,
+        Outcome::Completed(sent) => sent?,
         other => return Err(format!("the movable sender ended with {other:?}").into()),
     };
     let (received, mut buffer) = stream.recv(Backing::from(Vec::with_capacity(8)))?.await?;
@@ -222,12 +213,8 @@ async fn tcp(notes: &Notes) -> Result<(), Box<dyn Error>> {
         notes,
         format!("tcp: the same buffer then received the rest: {:?}", text(&buffer)),
     );
-    stream.close()?.await?;
-    listener.close()?.await?;
+    // The refusal of a close holds the local resource, so it cannot leave this worker. Its reason can.
+    stream.close().map_err(|refused| refused.reason())?.await?;
+    listener.close().map_err(|refused| refused.reason())?.await?;
     Ok(())
-}
-
-/// The text of a refused spawn, for any future.
-fn refused<F>(refused: task::SpawnRefused<F>) -> String {
-    format!("the spawn refused: {:?}", refused.reason())
 }

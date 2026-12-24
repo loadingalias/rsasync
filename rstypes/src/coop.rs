@@ -3,10 +3,10 @@
 //! A leaf is a future that waits for the runtime or for a shared value, and for no other future: an
 //! I/O completion, a channel send or receive, a permit acquisition, or a timer. Each leaf of this
 //! crate and of rsasync polls through [`poll`]. An owner of rsasync gives each poll of a task, and of
-//! its root future, a budget with [`with_budget`]. Each leaf that becomes ready spends one unit. When
-//! no unit is left, the next leaf wakes its task and gives `Pending` once, with no poll of its
-//! state, so the owner polls its other ready tasks first. Thus a task that loops on leaves that are
-//! always ready yields its thread.
+//! its root future, a budget with `with_budget`, of the feature `poll-budget`. Each leaf that becomes
+//! ready spends one unit. When no unit is left, the next leaf wakes its task and gives `Pending` once,
+//! with no poll of its state, so the owner polls its other ready tasks first. Thus a task that loops on
+//! leaves that are always ready yields its thread.
 //!
 //! A leaf that gives `Pending` spends nothing. Outside a poll of an owner, and in a build with no
 //! feature `poll-budget`, a leaf has no budget. Code that uses no leaf is never stopped: the owner

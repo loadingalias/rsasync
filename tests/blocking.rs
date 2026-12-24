@@ -14,7 +14,7 @@ use std::task::Wake;
 use std::thread;
 use std::time::Instant;
 
-use rsasync::blocking::{Config, Error, Failed, Job, Reason, Refused, Service};
+use rsasync::blocking::{Config, Error, Failed, Job, Reason, Service};
 use rsasync::capacity::Budget;
 
 const STACK: usize = 256 << 10;
@@ -83,9 +83,9 @@ fn each_refusal_returns_the_job_with_its_reason() {
     let submitter = service.submitter();
 
     let rest = budget.reserve(budget.available()).unwrap();
-    let Refused { reason, job } = submitter.submit(Lookup("budget.example".into())).unwrap_err();
-    assert_matches!(reason, Reason::Budget(_));
-    assert_eq!(job.0, "budget.example");
+    let refused = submitter.submit(Lookup("budget.example".into())).unwrap_err();
+    assert_matches!(refused.reason(), Reason::Budget(_));
+    assert_eq!(refused.into_inner().0, "budget.example");
     drop(rest);
 
     let gate = Gate::default();
@@ -95,16 +95,16 @@ fn each_refusal_returns_the_job_with_its_reason() {
             move || gate.wait()
         })
         .unwrap();
-    let Refused { reason, job } = submitter.submit(Lookup("full.example".into())).unwrap_err();
-    assert_eq!(reason, Reason::Full);
-    assert_eq!(job.0, "full.example");
+    let refused = submitter.submit(Lookup("full.example".into())).unwrap_err();
+    assert_eq!(refused.reason(), Reason::Full);
+    assert_eq!(refused.into_inner().0, "full.example");
     gate.open();
     assert_eq!(held.wait_blocking(), Ok(()));
 
     service.teardown();
-    let Refused { reason, job } = submitter.submit(Lookup("ended.example".into())).unwrap_err();
-    assert_eq!(reason, Reason::Ended);
-    assert_eq!(job.0, "ended.example");
+    let refused = submitter.submit(Lookup("ended.example".into())).unwrap_err();
+    assert_eq!(refused.reason(), Reason::Ended);
+    assert_eq!(refused.into_inner().0, "ended.example");
 }
 
 /// Sends on its channel when it drops.
@@ -175,8 +175,8 @@ fn teardown_waits_for_the_running_job_drops_the_queue_and_joins_each_thread() {
         let deadline = Instant::now() + WAIT;
         let stopped = loop {
             match submitter.submit(|| 0) {
-                Err(refused) if refused.reason == Reason::Ended => break Ok(()),
-                Err(refused) if refused.reason != Reason::Full => break Err(format!("{:?}", refused.reason)),
+                Err(refused) if refused.reason() == Reason::Ended => break Ok(()),
+                Err(refused) if refused.reason() != Reason::Full => break Err(format!("{:?}", refused.reason())),
                 Ok(_) => break Err("an admitted job, while each job slot is occupied".to_owned()),
                 Err(_) if Instant::now() >= deadline => break Err(format!("no stop in {WAIT:?}")),
                 Err(_) => thread::yield_now(),
@@ -283,7 +283,7 @@ fn a_panic_in_the_drop_of_an_abandoned_result_does_not_end_the_thread() {
     let mut next = loop {
         match submitter.submit(|| 7) {
             Ok(waiter) => break waiter,
-            Err(refused) => assert_eq!(refused.reason, Reason::Full),
+            Err(refused) => assert_eq!(refused.reason(), Reason::Full),
         }
         assert!(
             Instant::now() < deadline,
@@ -348,9 +348,12 @@ fn a_submission_refuses_when_no_thread_lives_and_none_starts() {
     let config = Config::new().threads(1).jobs(1).stack(1 << 50);
     let service = Service::new(&budget, config).unwrap();
     let before = budget.available();
-    let Refused { reason, job } = service.submitter().submit(Lookup("thread.example".into())).unwrap_err();
-    assert_matches!(reason, Reason::Thread(_));
-    assert_eq!((job.0.as_str(), budget.available()), ("thread.example", before));
+    let refused = service.submitter().submit(Lookup("thread.example".into())).unwrap_err();
+    assert_matches!(refused.reason(), Reason::Thread(_));
+    assert_eq!(
+        (refused.into_inner().0.as_str(), budget.available()),
+        ("thread.example", before)
+    );
     assert_eq!(service.teardown().started(), 0);
     assert_matches!(Service::new(&budget, config.started(1)), Err(Error::Thread(_)));
 }

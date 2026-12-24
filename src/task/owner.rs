@@ -601,7 +601,7 @@ impl Local {
                 receiver,
                 cancel: CancelHandle(Target::Local(local.place(future, sender, charge, memory))),
             }),
-            Err(reason) => SpawnRefused::err(future, reason),
+            Err(reason) => SpawnRefused::err(reason, future),
         }
     }
 

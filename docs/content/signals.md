@@ -17,7 +17,7 @@ signal and starts its own shutdown.
 ## Receive a signal
 
 `Driver::signal(signal, escalation)` gives a stream of `signal`, whose home is that driver.
-`SignalStream::recv().await` gives `Ok(())` when the signal arrived since the last report, and
+`SignalStream::recv()` gives a `Recv` future. Its output is `Ok(())` when the signal arrived since the last report, and
 `Err(Ended)` when the driver dropped. `SignalStream::poll_recv(cx)` is the same step for a caller
 that polls by hand.
 
@@ -122,10 +122,11 @@ signal that comes during a turn gives its report at that turn or wakes the next 
 | `SignalError::Escalation` | The registration states `Escalation::At`, and the default action of the signal does not end the process: `SIGCHLD`, `SIGCONT`, `SIGURG`, and `SIGWINCH`, the stop signals `SIGTSTP`, `SIGTTIN`, and `SIGTTOU`, and `SIGIO` and `SIGINFO` on macOS |
 | `SignalError::Allocation` | The allocator did not give the memory of the stream |
 
-`Signal` names the common signals, such as `Signal::TERMINATE` and `Signal::HANGUP` on Linux and
-macOS. Some numbers differ between the systems, so each constant gives the number of the target:
-`Signal::USER1` is 10 on Linux and 30 on macOS. `Signal::from_raw(number)` gives each other signal,
-such as a real-time signal on Linux. On Windows, the constants are the console control events:
+On Linux and macOS, `Signal` has the constants `INTERRUPT`, `TERMINATE`, `HANGUP`, `QUIT`, `USER1`,
+`USER2`, `PIPE`, `ALARM`, `CHILD`, and `WINDOW_CHANGE`. Some numbers differ between the systems, so each
+constant has the number of the target: `Signal::USER1` is 10 on Linux and 30 on macOS. `Signal::from_raw(number)`
+gives each other signal, such as a real-time signal on Linux, and `signal.as_raw()` gives the number.
+On Windows, the constants are the console control events:
 
 | Constant | Event | Who gets it |
 | --- | --- | --- |

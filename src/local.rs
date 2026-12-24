@@ -633,7 +633,7 @@ fn admit(write: &mut driver::WriteHalf, lease: Lease) -> Result<u64, Refused<Lea
 /// Gives `write` a send queue of `limits`, charged to the budget of the owner of this thread.
 fn set_send_limits(write: &mut driver::WriteHalf, limits: driver::SendLimits) -> Result<(), Refused<()>> {
     crate::task::with_driver_budget(|driver, budget| driver.set_send_limits(write, limits, budget))
-        .unwrap_or_else(|| Err(Refused::new(Reason::NoDriver, ())))
+        .unwrap_or_else(|| Refused::err(Reason::NoDriver, ()))
 }
 
 /// The future of a wait of the send queue of a stream: [`TcpStream::room`] or
@@ -694,7 +694,7 @@ pub(crate) fn submit_any<V, T>(
     value: V,
     f: impl FnOnce(&mut Driver, V) -> Result<T, Refused<V>>,
 ) -> Result<T, Refused<V>> {
-    with_driver(value, f).unwrap_or_else(|value| Err(Refused::new(Reason::NoDriver, value)))
+    with_driver(value, f).unwrap_or_else(|value| Refused::err(Reason::NoDriver, value))
 }
 
 /// Calls `f` with the driver of the owner of this thread. With no driver, it gives an error of the

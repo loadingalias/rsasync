@@ -19,7 +19,7 @@ mod journey;
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn main() -> Result<(), Box<dyn core::error::Error>> {
+fn main() -> Result<(), Box<dyn core::error::Error + Send + Sync>> {
     journey::run(&mut std::io::stdout().lock())
 }
 
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-fn main() -> Result<(), Box<dyn core::error::Error>> {
+fn main() -> Result<(), Box<dyn core::error::Error + Send + Sync>> {
     Err("the movable-only example needs Linux, macOS, or Windows on x86_64 or aarch64".into())
 }
 

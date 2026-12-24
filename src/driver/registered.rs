@@ -67,10 +67,7 @@ impl Driver {
         options: TcpOptions,
     ) -> Result<Operation<'static, io::Result<Registered<TcpStream>>>, Refused<()>> {
         if !self.report.registered {
-            return Err(Refused {
-                reason: Reason::Unsupported,
-                value: (),
-            });
+            return Refused::err(Reason::Unsupported, ());
         }
         let completion = self.connect_socket(SockAddrStorage::new(address), iocp::registered_socket, |socket| {
             options.apply(socket)
@@ -93,10 +90,7 @@ impl Driver {
         options: UdpOptions,
     ) -> Result<Operation<'static, io::Result<Registered<UdpSocket>>>, Refused<()>> {
         if !self.report.registered || options.metadata || options.gro {
-            return Err(Refused {
-                reason: Reason::Unsupported,
-                value: (),
-            });
+            return Refused::err(Reason::Unsupported, ());
         }
         let completion = self.bind_socket(
             SockAddrStorage::new(address),
@@ -123,10 +117,7 @@ impl Driver {
 
     fn prepare_read(&mut self, resource: Resource, buffer: Backing) -> Result<Backing, Refused<Backing>> {
         if buffer.initialized() == buffer.capacity() {
-            return Err(Refused {
-                reason: Reason::Buffers,
-                value: buffer,
-            });
+            return Refused::err(Reason::Buffers, buffer);
         }
         self.prepare_registered(resource, buffer)
     }
@@ -140,20 +131,14 @@ impl Driver {
     ) -> Result<T, Refused<T>> {
         let lease = contents(&mut value);
         if lease.initialized() == 0 || !self.queue.port().exclusive(lease) {
-            return Err(Refused {
-                reason: Reason::Buffers,
-                value,
-            });
+            return Refused::err(Reason::Buffers, value);
         }
         self.prepare_registered(resource, value)
     }
 
     fn prepare_registered<T>(&mut self, resource: Resource, value: T) -> Result<T, Refused<T>> {
         let Some(owned) = self.resources.get(resource) else {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value,
-            });
+            return Refused::err(Reason::Resource, value);
         };
         if owned.rio.is_none() {
             let Some(queue) = owned
@@ -161,10 +146,7 @@ impl Driver {
                 .as_ref()
                 .and_then(|fd| self.queue.port().request(fd.as_raw_socket()).ok())
             else {
-                return Err(Refused {
-                    reason: Reason::Register,
-                    value,
-                });
+                return Refused::err(Reason::Register, value);
             };
             owned.rio = Some(queue);
         }
@@ -284,10 +266,7 @@ impl<D: AsMut<WriteHalf>> Registered<UdpSocket, D> {
             || datagram.source.is_some()
             || datagram.segment_size.is_some()
         {
-            return Err(Refused {
-                reason: Reason::Unsupported,
-                value: datagram,
-            });
+            return Refused::err(Reason::Unsupported, datagram);
         }
         let writer = self.0.as_mut();
         let datagram = driver.prepare_send(writer.resource, datagram, |d| &mut d.contents)?;

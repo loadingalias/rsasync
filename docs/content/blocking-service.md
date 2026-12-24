@@ -88,7 +88,7 @@ of a lookup or a command that the library must keep:
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs as _};
 
-use rsasync::blocking::{Job, Refused, Submitter};
+use rsasync::blocking::{Job, Submitter};
 
 /// A name lookup of a networking library. A refusal gives its host back.
 struct Resolve {
@@ -113,7 +113,10 @@ fn resolve(
     match submitter.submit(Resolve { host, port }) {
         Ok(mut lookup) => Ok(lookup.wait_blocking()??),
         // The refusal gives the lookup back, so the error can name its host.
-        Err(Refused { reason, job }) => Err(format!("{}: {reason}", job.host).into()),
+        Err(refused) => {
+            let reason = refused.reason();
+            Err(format!("{}: {reason}", refused.into_inner().host).into())
+        }
     }
 }
 ```

@@ -336,9 +336,10 @@ family and its runtimes share: `setsockopt`, `getsockopt`, and `getsockname`; on
 encoding of the control messages: `Control::encode` writes those of a `Transmit`, and
 `Control::decode` reads those of a received datagram. `rssocket::SockAddrInet` is the 28 bytes of the peer
 address of a datagram message (`SOCKADDR_INET` on Windows), and `udp::Received::from_message` reads a
-received message from it. They need only `core`, except `Received`, so a completion backend, such
-as the io_uring driver of rsasync, builds its messages with them. The calls need the `std` feature,
-which is on by default.
+received message from it. `udp::Ecn::from_bits` reads the codepoint of a traffic class. They need only
+`core`, except `Received`, so a completion backend, such as the io_uring driver of rsasync, builds its
+messages with them. `udp::Refused::of_send` adds the `Refused` payload to the error of such a send.
+The calls need the `std` feature, which is on by default.
 
 ## Limits
 

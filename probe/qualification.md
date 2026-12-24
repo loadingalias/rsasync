@@ -685,6 +685,23 @@ If any PSS change is zero or negative, keep the signed changes. The log ratio is
 Mark that metric inconclusive. It cannot pass the no-loss check. Keep every pair for the other metrics.
 Keep the output with its input. A metric win alone cannot qualify a default change.
 
+## R706 — Safe API against the driver
+
+Compare the safe API with direct use of the driver on one quiet io_uring host. `probe facade` runs one operation of the
+examples in each round: a TCP send and its receive, a datagram and its receive, or a read of a file in the page cache.
+The reference `direct` is a loop that drives its own driver. The candidate `local` is a root of `block_on`, and the
+candidate `movable` is a task of one movable worker. Each path has the same payload, buffers, checks and CPU.
+
+```sh
+cargo build --release --locked -p probe && python3 -I probe/facade.py > facade.jsonl
+```
+
+1. Count the kernel entries of a round. A candidate must have no more than `direct`.
+2. Count the user instructions of a round at 4 KiB and at 32 KiB. A copy adds at least 896 instructions, and a path
+   that adds more than 448 has one. On x86-64, a setting of glibc keeps its copies out of `rep movsb`, which is one instruction.
+3. Compare the time of a round at 4 KiB in 12 trials with fresh processes. Use each of the six orders two times.
+   Require the lower bound of 0.97 of the common method.
+
 ## Recorder check
 
 Use one quiet Linux ARM64 VM with four CPUs, perf, iproute2 and the pinned Rust tools.

@@ -365,7 +365,7 @@ fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_co
         .unwrap();
     let refused = handle.spawn_on(WorkerId::new(1), || async {}).unwrap_err();
     assert_eq!(refused.reason(), Reason::NoSlot);
-    let _factory = refused.into_future();
+    let _factory = refused.into_inner();
     let missing = handle.spawn_on(WorkerId::new(2), || async {}).unwrap_err();
     assert_eq!(missing.reason(), Reason::NoWorker);
     release.send(()).unwrap();
@@ -987,7 +987,7 @@ fn a_factory_spawn_that_the_allocator_refuses_gives_its_factory_back() {
     assert!(!refusals.is_empty());
     for ((refused, available), held) in refusals {
         assert_eq!((refused.reason(), available, held), (Reason::Allocation, before, 0));
-        let _factory = refused.into_future();
+        let _factory = refused.into_inner();
     }
 }
 
@@ -1656,7 +1656,7 @@ fn a_spawn_after_the_start_of_a_shutdown_refuses_with_closed() {
     assert_eq!(movable.unwrap_err().reason(), Reason::Closed);
     let refused = local.unwrap_err();
     assert_eq!(refused.reason(), Reason::Closed);
-    let factory = refused.into_future();
+    let factory = refused.into_inner();
     let mut future = core::pin::pin!(factory());
     assert_eq!(
         future.as_mut().poll(&mut Context::from_waker(Waker::noop())),
@@ -1935,8 +1935,8 @@ fn a_full_compute_service_refuses_a_job_with_its_reason_and_gives_it_back() {
     let (release, wait) = mpsc::channel::<()>();
     let mut running = compute.submit(move || wait.recv().is_ok()).unwrap();
     let refused = compute.submit(|| 7).unwrap_err();
-    assert_eq!(refused.reason, blocking::Reason::Full);
-    assert_eq!((refused.job)(), 7, "the refused job comes back and runs");
+    assert_eq!(refused.reason(), blocking::Reason::Full);
+    assert_eq!(refused.into_inner()(), 7, "the refused job comes back and runs");
     release.send(()).unwrap();
     assert!(running.wait_blocking().unwrap());
 }
@@ -1963,10 +1963,10 @@ fn a_shutdown_waits_for_the_running_compute_job_and_reports_the_jobs() {
             // teardown stops the service. A fixed sleep ends before a slow stop of the workers.
             loop {
                 match submitter.submit(|| ()) {
-                    Err(refused) if refused.reason == blocking::Reason::Full => {
+                    Err(refused) if refused.reason() == blocking::Reason::Full => {
                         thread::sleep(Duration::from_millis(1));
                     }
-                    other => return other.map(drop).map_err(|refused| refused.reason),
+                    other => return other.map(drop).map_err(|refused| refused.reason()),
                 }
             }
         })

@@ -405,13 +405,10 @@ fn charged(fd: OwnedFd, lock: Option<OwnedFd>) -> io::Result<PlainFd> {
 pub(crate) fn adopt_stream(fd: Handle) -> Result<PlainFd, Refused<Handle>> {
     let room = match Room::new() {
         Ok(room) => room,
-        Err(reason) => return Err(Refused { reason, value: fd }),
+        Err(reason) => return Refused::err(reason, fd),
     };
     if !tcp::adoptable(&fd) {
-        return Err(Refused {
-            reason: Reason::NotTcp,
-            value: fd,
-        });
+        return Refused::err(Reason::NotTcp, fd);
     }
     #[cfg_attr(
         not(linux_kernel),
@@ -806,7 +803,7 @@ impl QueueHandle {
     /// A send queue of `limits`, charged to the budget of the owner of this thread for the life of
     /// the stream.
     pub(crate) fn new(limits: SendLimits) -> Result<Self, Refused<()>> {
-        let refuse = |reason| Refused { reason, value: () };
+        let refuse = |reason| Refused::new(reason, ());
         let regions = usize::from(limits.regions.get());
         let size = crate::sync::arc_size::<Queue>() + limits.rooms();
         let charge = charge(size).map_err(refuse)?;
@@ -836,18 +833,17 @@ impl QueueHandle {
         write: &Direction,
         lease: Lease,
     ) -> Result<u64, Refused<Lease>> {
-        let refuse = |reason, value| Err(Refused { reason, value });
         let queue = &self.0;
         let mut state = queue.lock();
         let len = lease.initialized();
         if state.error.is_some() {
-            return refuse(Reason::Failed, lease);
+            return Refused::err(Reason::Failed, lease);
         }
         if state.closing || write.tail.is_some() {
-            return refuse(Reason::Busy, lease);
+            return Refused::err(Reason::Busy, lease);
         }
         let Some(Ok(end)) = state.progress.room(state.limits, len) else {
-            return refuse(Reason::Full, lease);
+            return Refused::err(Reason::Full, lease);
         };
         if len == 0 {
             return Ok(end);
@@ -865,13 +861,12 @@ impl QueueHandle {
             state = queue.lock();
             match started {
                 Ok(drain) => state.drain = Some(drain),
-                Err(Refused {
-                    reason,
-                    value: (mut regions, _),
-                }) => {
+                Err(refused) => {
+                    let reason = refused.reason();
+                    let (mut regions, _) = refused.into_inner();
                     let lease = regions.pop_last().expect("a refused drain keeps the lease it received");
                     state.spare = regions;
-                    return refuse(reason, lease);
+                    return Refused::err(reason, lease);
                 }
             }
         }
@@ -1169,13 +1164,13 @@ impl Direction {
         fill: impl FnOnce(P, &mut Held),
     ) -> Result<(), Refused<P>> {
         if kind.needs_pool() && driver.selected.is_none() {
-            return Err(Refused::new(Reason::Buffers, value));
+            return Refused::err(Reason::Buffers, value);
         }
         // The memory comes before the slot, so the home makes the resources with no refusal.
         let fresh = if self.tail.is_some() && self.chain.is_none() {
             match chain() {
                 Ok(chain) => Some(chain),
-                Err(reason) => return Err(Refused { reason, value }),
+                Err(reason) => return Refused::err(reason, value),
             }
         } else {
             None
@@ -1211,10 +1206,7 @@ impl Direction {
             match chain() {
                 Ok(chain) => Some(chain),
                 Err(reason) => {
-                    return Err(Refused {
-                        reason,
-                        value: (fd, read, write, queue),
-                    });
+                    return Refused::err(reason, (fd, read, write, queue));
                 }
             }
         } else {
@@ -1717,18 +1709,17 @@ impl Driver {
         fd: super::pipe::End,
         read: bool,
     ) -> Result<PlainFd, Refused<super::pipe::End>> {
-        let refuse = |reason, value| Err(Refused { reason, value });
         let fd = match super::pipe::checked(fd, read) {
             Ok(fd) => fd,
-            Err((reason, fd)) => return refuse(reason, fd),
+            Err((reason, fd)) => return Refused::err(reason, fd),
         };
         let room = match Room::new() {
             Ok(room) => room,
-            Err(reason) => return refuse(reason, fd),
+            Err(reason) => return Refused::err(reason, fd),
         };
         #[cfg(unix)]
         if !super::pipe::set_nonblocking(borrow(&fd), self.polls_pipes()) {
-            return refuse(Reason::Unsupported, fd);
+            return Refused::err(Reason::Unsupported, fd);
         }
         Ok(room.pipe(fd))
     }

@@ -24,7 +24,7 @@
 //!     // The one slot is in use: the refusal gives the future back, with its reason.
 //!     let refused = spawn_local(async { 3 }).unwrap_err();
 //!     assert_eq!(refused.reason(), Reason::NoSlot);
-//!     let _future = refused.into_future();
+//!     let _future = refused.into_inner();
 //!     match task.join().await {
 //!         Outcome::Completed(sum) => sum,
 //!         Outcome::Cancelled | Outcome::Panicked(_) | Outcome::OwnerFailed(_) => 0,
@@ -124,7 +124,6 @@ use core::future::Future;
 use core::num::NonZeroU32;
 use core::pin::{Pin, pin};
 use core::ptr;
-use core::sync::SyncView;
 use core::task::{Context, Poll};
 
 use alloc::boxed::Box;
@@ -703,78 +702,17 @@ impl fmt::Display for Reason {
     }
 }
 
-/// A refused spawn: the future that was not spawned, and the reason.
-///
-/// It is `Sync` for each future, so `?` turns the refusal of a `Send` future into a
-/// `Box<dyn Error + Send + Sync>`:
-///
-/// ```
-/// use std::cell::Cell;
-/// use std::error::Error;
-///
-/// use rsasync::task;
-///
-/// // The `Cell` makes the future `Send` and not `Sync`.
-/// fn start(seen: Cell<u32>) -> Result<(), Box<dyn Error + Send + Sync>> {
-///     let _task = task::spawn_local(async move { seen.set(seen.get() + 1) })?;
-///     Ok(())
-/// }
-/// ```
-pub struct SpawnRefused<F> {
-    future: SyncView<F>,
-    reason: Reason,
-}
-
-impl<F> SpawnRefused<F> {
-    /// The refusal of the spawn of `future`, as the result of that spawn. A spawn gives its future
-    /// to this call, and to no literal of its own: in a debug build, the literal after another
-    /// call holds two copies of the future in the frame of the spawn, and this call one.
-    pub(crate) fn err<T>(future: F, reason: Reason) -> Result<T, Self> {
-        Err(Self {
-            future: SyncView::new(future),
-            reason,
-        })
-    }
-
-    /// Why the spawn was refused.
-    pub fn reason(&self) -> Reason {
-        self.reason
-    }
-
-    /// Gives back the future that was not spawned.
-    pub fn into_future(self) -> F {
-        self.future.into_inner()
-    }
-}
-
-// Not derived: the future need not be `Debug`, and the message does not show it.
-impl<F> fmt::Debug for SpawnRefused<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SpawnRefused")
-            .field("reason", &self.reason)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<F> fmt::Display for SpawnRefused<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the spawn was refused: {}", self.reason)
-    }
-}
-
-impl<F> core::error::Error for SpawnRefused<F> {
+impl core::error::Error for Reason {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match &self.reason {
-            Reason::Budget(exhausted) => Some(exhausted),
-            Reason::NoSlot
-            | Reason::Allocation
-            | Reason::Closed
-            | Reason::NoOwner
-            | Reason::NoWorker
-            | Reason::NoPool => None,
+        match self {
+            Self::Budget(exhausted) => Some(exhausted),
+            Self::NoSlot | Self::Allocation | Self::Closed | Self::NoOwner | Self::NoWorker | Self::NoPool => None,
         }
     }
 }
+
+/// A refused spawn: the reason, and the future or the factory that was not spawned.
+pub type SpawnRefused<F> = crate::Refused<F, Reason>;
 
 /// A waiting spawn, from [`spawn_local_waiting`]. It holds the future until the spawn. A drop of
 /// this future drops it.
@@ -798,12 +736,12 @@ impl<F: Future + 'static> Future for WaitSpawn<F> {
             return Poll::Pending;
         };
         let Some(local) = this.local.as_deref() else {
-            return Poll::Ready(SpawnRefused::err(future, Reason::NoOwner));
+            return Poll::Ready(SpawnRefused::err(Reason::NoOwner, future));
         };
         let woken = local.waiting.remove(&this.node);
         match Local::spawn(Some(local), future) {
-            Err(refused) if refused.reason == Reason::NoSlot => {
-                this.future = Some(refused.into_future());
+            Err(refused) if refused.reason() == Reason::NoSlot => {
+                this.future = Some(refused.into_inner());
                 // SAFETY: the node is pinned with this future, and its drop unlinks it.
                 unsafe { local.waiting.wait(&this.node, cx.waker()) };
                 Poll::Pending

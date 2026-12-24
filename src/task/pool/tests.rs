@@ -76,7 +76,7 @@ fn a_refused_movable_spawn_gives_its_future_back() {
     let held = handle.spawn_movable(pending::<()>()).unwrap();
     let refused = handle.spawn_movable(async { 2 }).unwrap_err();
     assert_eq!(refused.reason(), Reason::NoSlot);
-    assert_eq!(runtime.block_on(refused.into_future()).unwrap(), 2);
+    assert_eq!(runtime.block_on(refused.into_inner()).unwrap(), 2);
     let report = runtime.shutdown();
     assert_eq!(report.movable_cancelled(), 1);
     assert_matches!(held.join_blocking(), Outcome::Cancelled);

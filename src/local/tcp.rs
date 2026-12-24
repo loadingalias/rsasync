@@ -392,7 +392,7 @@ impl TcpStream {
                         };
                         poll.ok_or(Refused::new(Reason::Resource, ()))
                     });
-                    match polled.unwrap_or_else(|()| Err(Refused::new(Reason::NoDriver, ()))) {
+                    match polled.unwrap_or_else(|()| Refused::err(Reason::NoDriver, ())) {
                         Ok(poll) => poll.map(Ok),
                         Err(refused) => Poll::Ready(Err(refused)),
                     }

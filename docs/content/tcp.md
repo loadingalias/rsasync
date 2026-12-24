@@ -175,7 +175,7 @@ runtime.block_on(async {
 
 `Driver::send_vectored` sends the bytes of several leases, in order, in one operation, with no copy
 that joins them. `Regions` owns the leases and the array that names them for the kernel. Make it
-one time and use it again, so that each send allocates nothing.
+one time and use it again, so that each send allocates nothing. `into_leases` gives its leases back.
 
 The count can end inside a region. `Regions::advance` then drops each region that went and makes
 the region that went in part a view of its rest, with no copy, so the next send continues the

@@ -1316,21 +1316,13 @@ impl Driver {
         pool: super::FilePool,
     ) -> Result<crate::buffer::Pool, Refused<super::FilePool>> {
         let Some(ring) = self.queue.ring() else {
-            return Err(Refused {
-                reason: Reason::Unsupported,
-                value: pool,
-            });
+            return Refused::err(Reason::Unsupported, pool);
         };
         if ring.fixed.is_some() {
-            return Err(Refused {
-                reason: Reason::Full,
-                value: pool,
-            });
+            return Refused::err(Reason::Full, pool);
         }
-        ring.register_pool(pool).map_err(|value| Refused {
-            reason: Reason::Register,
-            value,
-        })
+        ring.register_pool(pool)
+            .map_err(|value| Refused::new(Reason::Register, value))
     }
 
     /// Unpins the pool before teardown. Each live slot stays usable for ordinary I/O.
@@ -2144,7 +2136,7 @@ impl Driver {
                 .and_then(|handles| windows::number(handle(handles, op).as_raw_handle())),
         };
         let Some(fd) = fd else {
-            return Err(Refused::new(Reason::Resource, value));
+            return Refused::err(Reason::Resource, value);
         };
         if self.report.route(op.call()) == Route::BlockingService {
             return self.start_file_job(file, op, value, start);
@@ -2231,13 +2223,13 @@ impl Driver {
         start: impl FnOnce(P, i32, &mut Held) -> Sqe,
     ) -> Result<OpId, Refused<P>> {
         let Some(submitter) = &self.blocking else {
-            return Err(Refused::new(Reason::Blocking, value));
+            return Refused::err(Reason::Blocking, value);
         };
         // The reservation comes first, so a full service refuses before the operation exists. A
         // waiting operation keeps it, so an accepted operation never refuses later.
         let reservation = match submitter.reserve::<FileJob>() {
             Ok(reservation) => reservation,
-            Err(reason) => return Err(Refused::new(blocking_reason(reason), value)),
+            Err(reason) => return Refused::err(blocking_reason(reason), value),
         };
         #[cfg(any(target_vendor = "apple", target_os = "windows"))]
         let resource = file.resource();
@@ -2469,13 +2461,12 @@ impl Driver {
         job: impl FnOnce(Duplicate) -> i32 + Send + 'static,
     ) -> Result<Completion, Refused<()>> {
         self.own_target(file, ())?;
-        let refuse = |reason| Err(Refused { reason, value: () });
         let Some(submitter) = &self.blocking else {
-            return refuse(Reason::Blocking);
+            return Refused::err(Reason::Blocking, ());
         };
         let reservation = match submitter.reserve() {
             Ok(reservation) => reservation,
-            Err(reason) => return refuse(blocking_reason(reason)),
+            Err(reason) => return Refused::err(blocking_reason(reason), ()),
         };
         let duplicate = match file {
             Target::Path => None,
@@ -2486,7 +2477,7 @@ impl Driver {
         let fd = match duplicate {
             Some(Ok(fd)) => fd,
             Some(Err(error)) => return self.fail_now(error.raw_os_error().unwrap_or(EIO)),
-            None => return refuse(Reason::Resource),
+            None => return Refused::err(Reason::Resource, ()),
         };
         let fill = |(), held: &mut Held| held.payload = Payload::Job(reservation.send(move || job(fd)));
         let id = self.open_counted(file, Op::Plain, 0, (), fill)?;

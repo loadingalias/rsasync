@@ -358,7 +358,7 @@ impl TcpStream {
     /// budget refuses the memory of the queue, or `Reason::NoDriver` when the thread has no owner.
     pub fn set_send_limits(&mut self, limits: SendLimits) -> Result<(), Refused<()>> {
         if self.queue.is_some() {
-            return Err(Refused::new(driver::Reason::Busy, ()));
+            return Refused::err(driver::Reason::Busy, ());
         }
         self.queue = Some(QueueHandle::new(limits)?);
         Ok(())
@@ -722,7 +722,7 @@ impl IpcStream {
     pub fn shutdown_write(&mut self) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
         cfg_select! {
             unix => shutdown_write(&self.socket, &mut self.write, None),
-            _ => Err(Refused::new(driver::Reason::Unsupported, ())),
+            _ => Refused::err(driver::Reason::Unsupported, ()),
         }
     }
 
@@ -1024,7 +1024,7 @@ impl Child {
     pub fn adopt(child: std::process::Child, options: ChildOptions) -> Result<Self, Refused<std::process::Child>> {
         let rooms = match Self::rooms([child.stdin.is_some(), child.stdout.is_some(), child.stderr.is_some()]) {
             Ok(rooms) => rooms,
-            Err(reason) => return Err(Refused::new(reason, child)),
+            Err(reason) => return Refused::err(reason, child),
         };
         let parts = submit_any(child, |driver, child| driver.adopt_movable(child, options))?;
         Ok(Self::with_rooms(parts, rooms))
@@ -1319,7 +1319,7 @@ fn shutdown_write<'a>(
 /// `driver::Reason::Busy`: the queue owns the write direction until it is empty.
 fn unqueued<V>(queue: Option<&QueueHandle>, value: V) -> Result<V, Refused<V>> {
     match queue {
-        Some(queue) if queue.queued() => Err(Refused::new(driver::Reason::Busy, value)),
+        Some(queue) if queue.queued() => Refused::err(driver::Reason::Busy, value),
         _ => Ok(value),
     }
 }
@@ -1332,7 +1332,7 @@ fn admit(
     lease: Lease,
 ) -> Result<u64, Refused<Lease>> {
     let Some(queue) = queue else {
-        return Err(Refused::new(driver::Reason::Unsupported, lease));
+        return Refused::err(driver::Reason::Unsupported, lease);
     };
     submit_any(lease, |driver, lease| queue.admit(driver, socket, write, lease))
 }

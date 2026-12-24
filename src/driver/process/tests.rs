@@ -430,7 +430,7 @@ pub(in crate::driver) fn a_full_child_table_and_a_full_blocking_service_give_the
     let mut job = service
         .submitter()
         .submit(move || held.recv().is_ok())
-        .map_err(|refused| refused.reason)
+        .map_err(|refused| refused.reason())
         .expect("the service has a job slot");
     let refused = driver
         .spawn(Command::new("false"), ChildOptions::new())

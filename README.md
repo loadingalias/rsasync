@@ -25,6 +25,17 @@ cargo run --locked -p mixed_mode
 Look for `[45, 4950, 499500]` and `0 operations of debt` in the [output](docs/content/mixed-mode.md#expected-output-of-mixed_mode).
 On Linux or macOS with one CPU, use the [driver example](docs/content/driver-only.md#run-the-example).
 
+## Add it to your project
+
+1. Pin the `channel` of [`rust-toolchain.toml`](rust-toolchain.toml) in your project. The crate uses [unstable features](docs/content/unstable-features.md) of this nightly.
+2. Add the crate from its repository:
+
+   ```sh
+   cargo add rsasync --git https://github.com/loadingalias/rsasync
+   ```
+
+3. [Start a runtime](docs/content/runtime.md#start-a-runtime), or [port a Tokio application](docs/content/tokio-port.md).
+
 The API can change during alpha development. Applications supply HTTP and handle TLS handshakes.
 
-[Start a runtime](docs/content/runtime.md#start-a-runtime) · [Port a Tokio application](docs/content/tokio-port.md) · [All guides](docs/content/index.md) · [Apache License 2.0](LICENSE)
+[All guides](docs/content/index.md) · [Apache License 2.0](LICENSE)

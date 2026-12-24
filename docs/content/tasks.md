@@ -55,12 +55,12 @@ frees what it allocated, gives the slot and the charge back, and gives the futur
 | `NoOwner` | No `block_on` runs on this thread | Spawn from the root future or from a task |
 | `NoWorker` | `Handle::spawn_on` names no worker of the runtime | Use an index below `handle.workers()` |
 
-`SpawnRefused::into_future` gives the future back, so the caller can run it in place, keep it, or
+`SpawnRefused::into_inner` gives the future back, so the caller can run it in place, keep it, or
 drop it. The refusal of a `Send` future is `Send` and `Sync`, also when the future is not `Sync`. So
 `?` turns it into a `Box<dyn Error + Send + Sync>`.
 
-`spawn_local_waiting(future)` gives a future that waits for a free slot, and then spawns. The
-waiting spawns get the free slots first in, first out. It does not wait for budget units: for each
+`spawn_local_waiting(future)` gives a `WaitSpawn`, a future that waits for a free slot, and then
+spawns. The waiting spawns get the free slots first in, first out. It does not wait for budget units: for each
 other reason, it gives the same `SpawnRefused`.
 
 This example fills the one slot of an owner, and gets the refusal of a second spawn:
@@ -79,7 +79,7 @@ let sum = owner.block_on(async {
     // The one slot is in use: the refusal gives the future back, with its reason.
     let refused = spawn_local(async { 3 }).unwrap_err();
     assert_eq!(refused.reason(), Reason::NoSlot);
-    let _future = refused.into_future();
+    let _future = refused.into_inner();
     match task.join().await {
         Outcome::Completed(sum) => sum,
         Outcome::Cancelled | Outcome::Panicked(_) | Outcome::OwnerFailed(_) => 0,

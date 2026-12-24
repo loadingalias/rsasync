@@ -303,14 +303,11 @@ impl Driver {
             }
         };
         if let Some(reason) = reason {
-            return Err(Refused { reason, value });
+            return Refused::err(reason, value);
         }
         let release = Tag::new(tag.resource, Kind::Other);
         let Some(loan) = self.reserve_operation(release, Shape::Notice) else {
-            return Err(Refused {
-                reason: Reason::Operations,
-                value,
-            });
+            return Refused::err(Reason::Operations, value);
         };
         self.shared.entries[loan.index() as usize].start(loan).fill();
         match self.begin_tagged(tag.zero_copy(loan, form), 1, value, fill, output) {

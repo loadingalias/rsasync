@@ -44,11 +44,9 @@ const CHILDREN: [(&str, &str); 2] = [
 pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let runtime = Runtime::builder().local_workers(1).build()?;
     let mut handle = runtime.handle()?;
-    let task = handle
-        .spawn_on(WorkerId::new(0), || async {
-            supervise().await.map_err(|error| error.to_string())
-        })
-        .map_err(|refused| format!("the spawn refused: {:?}", refused.reason()))?;
+    let task = handle.spawn_on(WorkerId::new(0), || async {
+        supervise().await.map_err(|error| error.to_string())
+    })?;
     let lines = match task.join_blocking() {
         Outcome::Completed(lines) => lines?,
         other => return Err(format!("the task ended with {other:?}").into()),

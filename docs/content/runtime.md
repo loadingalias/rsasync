@@ -46,13 +46,13 @@ Each setting has a default:
 | --- | --- | --- |
 | `local_workers(n)` | 0 | The local workers. With no worker, the runtime gives only `block_on` |
 | `movable_workers(n)` | 0 | The movable workers, which poll the tasks of one pool. See [Spawn movable work](#spawn-movable-work). The local and the movable workers together are at most `MAX_WORKERS` (4096). Two or more also start the [pool monitor](#the-pool-monitor) |
-| `task_slots(n)` | 1024 | The task slots of each owner: each worker, and each call of `block_on`. From 1 to 2^16. The pool has this number of slots for each movable worker |
-| `budget(budget)` | 256 MiB | The [budget](capacity.md) that each owner charges its tables, its timers, and each task to |
+| `task_slots(n)` | 1024 (`DEFAULT_TASK_SLOTS`) | The task slots of each owner: each worker, and each call of `block_on`. From 1 to 2^16. The pool has this number of slots for each movable worker |
+| `budget(budget)` | 256 MiB (`DEFAULT_BUDGET`) | The [budget](capacity.md) that each owner charges its tables, its timers, and each task to |
 | `driver(config)` | `Config::new()` | The limits and the requirements of the driver of each owner |
-| `timers(capacity, resolution)` | 1024 timers, 1 ms | The [timers](timers.md) of each owner, on the native clock that pauses while the system is suspended |
+| `timers(capacity, resolution)` | 1024 timers (`DEFAULT_TIMERS`), 1 ms (`DEFAULT_TIMER_RESOLUTION`) | The [timers](timers.md) of each owner, on the native clock that pauses while the system is suspended |
 | `placement(placement, selection)` | `Domain`, `Permissive` | Where the workers run. See [Placement](#placement) |
 | `seed(seed)` or `generator(generator)` | A seed from the operating system | The generator of the runtime. See [Random values](#random-values) |
-| `handles(n)` | 64 | The handles that can exist at one time |
+| `handles(n)` | 64 (`DEFAULT_HANDLES`) | The handles that can exist at one time |
 | `blocking(config)` | `Some(blocking::Config::new())`: at most 4 threads, which start when jobs come, 64 jobs, 2 MiB of stack each | The blocking service of the runtime, or `None` for no service. See [The blocking service](#the-blocking-service) |
 | `compute(config)` | `None` | The compute service of the runtime, for CPU work that cannot yield. The plan counts its threads. See [The compute service](blocking-service.md#the-compute-service) |
 | `grace_period(duration)` | 5 s (`DEFAULT_GRACE`) | The grace period of `shutdown()`. See [Stop a runtime](#stop-a-runtime) |
@@ -136,7 +136,7 @@ match Runtime::builder().local_workers(4).build() {
 
 | `Cause` | When | Recovery |
 | --- | --- | --- |
-| `Plan(PlanError)` | A setting is invalid, a strict placement falls back, or the workers and compute threads outnumber the CPUs. No worker started | Correct the setting. See [Placement](#placement) and [Share CPUs](#share-cpus) |
+| `Plan(PlanError)` | The task slots are not from 1 to 2^16 (`TaskSlots`), the workers are more than `MAX_WORKERS` (`TooManyWorkers`), a strict placement falls back, or the workers and compute threads outnumber the CPUs. No worker started | Correct the setting. See [Placement](#placement) and [Share CPUs](#share-cpus) |
 | `Seed(io::Error)` | The kernel gave no seed. No worker started | Give a seed with `seed`, or start again |
 | `Allocation` | The allocator did not give the memory of the start: the default budget, the facts of the host, the plans, or the tables of the workers. No worker started | Start fewer workers, or start again when memory is free |
 | `Pool(Refused)` | The budget (`Refused::Budget`) or the allocator (`Refused::Allocation`) refused the tables of the movable pool. No worker started | Give a larger budget, or fewer movable workers or task slots |
@@ -218,7 +218,7 @@ The spawn reserves the charge of the task, allocates the memory of the task and 
 and reserves a free slot of the worker on the calling thread, before it sends the factory. So the
 worker spawns the future with no wait and no allocation, and an accepted spawn cannot fail later
 for lack of capacity or memory. The charge also covers the factory while it waits in the
-inbox. A refusal keeps no reservation, and `SpawnRefused::into_future` gives the factory back:
+inbox. A refusal keeps no reservation, and `SpawnRefused::into_inner` gives the factory back:
 
 | `Reason` | Cause | What to do |
 | --- | --- | --- |
@@ -267,7 +267,7 @@ has. Together they poll the tasks of one pool:
 
 The spawn reserves a slot of the pool and the charge of the task before it accepts the future, and
 the pool has `task_slots` slots for each movable worker. The task then needs no more capacity. A
-refusal keeps no reservation, and `SpawnRefused::into_future` gives the future back:
+refusal keeps no reservation, and `SpawnRefused::into_inner` gives the future back:
 
 | `Reason` | Cause | What to do |
 | --- | --- | --- |
@@ -468,20 +468,24 @@ is a fact of the plan, not of the load: the workers then compete only when both 
 
 ### Read the placement report
 
-`runtime.report().workers()[i].placement()` gives the placement of worker `i` in three parts:
+`runtime.report().workers()[i]` is the `WorkerReport` of worker `i`. Its `placement()` is a `Placed`, with
+three parts:
 
 - `request()`: what the worker asked for.
 - `resolved()`: the CPUs that the plan selected, or `None` for no binding.
 - `applied()`: the CPUs that the thread runs on, as the system reports them after the binding, or
   `None` if the worker runs unpinned. `fallback()` then says why.
 
+Each set of CPUs is a `CpuSet`: `iter()` gives its CPU numbers, and `contains(cpu)` checks one.
+
 `node()` gives the NUMA node of the CPUs of the binding, if they share one. Each worker makes its
 tables and its driver after its binding, so their memory is on that node.
 
 `runtime.report().host()` gives the facts that the plan used: `online()`, `allowed()`,
 `isolated()`, `cores()`, `domains()`, `nodes()`, `quota()`, and `network_interrupts()`, the CPUs
-where an interrupt of a network device fires. A fact that the host did not give is
-`None`, or `Quota::Unknown`, which is not the same as no limit. More CPUs than cores means SMT.
+where an interrupt of a network device fires. `quota()` is `Quota::Millis(n)` when the cgroup limits the
+process to `n` thousandths of a CPU, and `Quota::None` when it sets no limit. A fact that the host did not
+give is `None`, or `Quota::Unknown`, which is not the same as no limit. More CPUs than cores means SMT.
 `host.shows_dedication()` is true when the operator gave the process fewer CPUs than are online and
 no cgroup limits its CPU time, as in a Kubernetes pod with exclusive CPUs, or under `taskset`.
 `Dedicated` then pins one worker to each CPU of that set. Several processes that share one

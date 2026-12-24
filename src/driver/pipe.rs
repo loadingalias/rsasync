@@ -205,14 +205,13 @@ impl Driver {
     /// Takes the pipe end `end`, which must be readable when `read` holds, and writable when it
     /// does not.
     fn adopt_pipe(&mut self, end: End, read: bool) -> Result<Resource, Refused<End>> {
-        let refuse = |reason, value| Err(Refused { reason, value });
         let end = match checked(end, read) {
             Ok(end) => end,
-            Err((reason, end)) => return refuse(reason, end),
+            Err((reason, end)) => return Refused::err(reason, end),
         };
         self.resources
             .adopt_pipe(end)
-            .or_else(|(reason, end)| refuse(reason, end))
+            .or_else(|(reason, end)| Refused::err(reason, end))
     }
 }
 

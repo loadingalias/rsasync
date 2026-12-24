@@ -1032,7 +1032,7 @@ impl Pool {
             .and_then(|pool| Ok((pool, pool.reserve::<F>()?)));
         let (pool, ((sender, receiver), mut charge, cell, identity)) = match reserved {
             Ok(reserved) => reserved,
-            Err(reason) => return SpawnRefused::err(future, reason),
+            Err(reason) => return SpawnRefused::err(reason, future),
         };
         let slot = pool.pop_free();
         let identity_charge = charge

@@ -109,7 +109,7 @@ use crate::wait::list::Join;
 /// use std::io;
 /// use std::net::{SocketAddr, ToSocketAddrs as _};
 ///
-/// use rsasync::blocking::{Job, Refused, Submitter};
+/// use rsasync::blocking::{Job, Submitter};
 ///
 /// /// A name lookup of a networking library. A refusal gives its host back.
 /// struct Resolve {
@@ -134,7 +134,10 @@ use crate::wait::list::Join;
 ///     match submitter.submit(Resolve { host, port }) {
 ///         Ok(mut lookup) => Ok(lookup.wait_blocking()??),
 ///         // The refusal gives the lookup back, so the error can name its host.
-///         Err(Refused { reason, job }) => Err(format!("{}: {reason}", job.host).into()),
+///         Err(refused) => {
+///             let reason = refused.reason();
+///             Err(format!("{}: {reason}", refused.into_inner().host).into())
+///         }
 ///     }
 /// }
 /// # use rsasync::blocking::{Config, Service};
@@ -292,32 +295,17 @@ impl fmt::Display for Reason {
     }
 }
 
-impl core::error::Error for Reason {}
-
-/// A refused submission. The job comes back, and the refusal keeps no charge.
-pub struct Refused<J> {
-    /// Why the service refused the job.
-    pub reason: Reason,
-    /// The job, which did not run.
-    pub job: J,
-}
-
-// Not derived: the job need not be `Debug`, and the message does not show it.
-impl<J> fmt::Debug for Refused<J> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Refused")
-            .field("reason", &self.reason)
-            .finish_non_exhaustive()
+impl core::error::Error for Reason {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Budget(refused) => Some(refused),
+            Self::Full | Self::Ended | Self::Allocation | Self::Thread(_) => None,
+        }
     }
 }
 
-impl<J> fmt::Display for Refused<J> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.reason.fmt(f)
-    }
-}
-
-impl<J> core::error::Error for Refused<J> {}
+/// A refused submission: the reason, and the job, which did not run. The refusal keeps no charge.
+pub type Refused<J> = crate::Refused<J, Reason>;
 
 /// Why an admitted job gives no result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -752,7 +740,7 @@ impl Submitter {
     pub fn submit<J: Job>(&self, job: J) -> Result<Waiter<J::Output>, Refused<J>> {
         match self.reserve() {
             Ok(reservation) => Ok(reservation.send(job)),
-            Err(reason) => Err(Refused { reason, job }),
+            Err(reason) => Refused::err(reason, job),
         }
     }
 

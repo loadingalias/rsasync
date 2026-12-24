@@ -2546,10 +2546,7 @@ impl Driver {
             .get(resource)
             .is_some_and(|owned| owned.medium != Medium::Stream)
         {
-            return Err(Refused {
-                reason: Reason::Unsupported,
-                value: (),
-            });
+            return Refused::err(Reason::Unsupported, ());
         }
         self.begin(resource, Kind::Shutdown, (), |(), _| (), shut)
     }
@@ -2583,20 +2580,16 @@ impl Driver {
         let Ok(charge) = budget.reserve(size) else {
             #[cfg(linux_kernel)]
             self.relieve(size);
-            return Err(Refused {
-                reason: Reason::Budget,
-                value: (),
-            });
+            return Refused::err(Reason::Budget, ());
         };
-        let refuse = |reason| Err(Refused { reason, value: () });
         let Some(owned) = self.resources.get(writer.as_mut().resource) else {
-            return refuse(Reason::Resource);
+            return Refused::err(Reason::Resource, ());
         };
         if owned.medium != Medium::Stream {
-            return refuse(Reason::Unsupported);
+            return Refused::err(Reason::Unsupported, ());
         }
         if owned.directions.head.limits.is_some() {
-            return refuse(Reason::Busy);
+            return Refused::err(Reason::Busy, ());
         }
         owned.directions.queue = Some(
             SendQueue::new(
@@ -2605,10 +2598,7 @@ impl Driver {
                 #[cfg(linux_kernel)]
                 budget,
             )
-            .ok_or(Refused {
-                reason: Reason::Allocation,
-                value: (),
-            })?,
+            .ok_or(Refused::new(Reason::Allocation, ()))?,
         );
         owned.directions.head.limits = Some(limits);
         // The kernel copies a zero-copy send to a peer on a loopback address, and a Unix-domain
@@ -2644,10 +2634,7 @@ impl Driver {
         let resource = writer.as_mut().resource;
         let table = &self.table;
         let Some(owned) = self.resources.get(resource) else {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value: lease,
-            });
+            return Refused::err(Reason::Resource, lease);
         };
         let directions = &mut owned.directions;
         // Before an operation or the close, the direction holds no operation and no close.
@@ -2657,16 +2644,15 @@ impl Driver {
                     || directions.write.first.is_some()
                     || directions.sent == Sent::Ok && directions.write.current.is_some_and(|id| table.runs(id)));
         let (sent, head) = (directions.sent, &mut directions.head);
-        let refuse = |reason, value| Err(Refused { reason, value });
         let limits = match head.limits {
-            None => return refuse(Reason::Unsupported, lease),
-            Some(_) if !matches!(sent, Sent::Ok | Sent::Queued) => return refuse(Reason::Failed, lease),
-            Some(_) if other => return refuse(Reason::Busy, lease),
+            None => return Refused::err(Reason::Unsupported, lease),
+            Some(_) if !matches!(sent, Sent::Ok | Sent::Queued) => return Refused::err(Reason::Failed, lease),
+            Some(_) if other => return Refused::err(Reason::Busy, lease),
             Some(limits) => limits,
         };
         let len = lease.initialized();
         let Some(Ok(end)) = head.progress.room(limits, len) else {
-            return refuse(Reason::Full, lease);
+            return Refused::err(Reason::Full, lease);
         };
         if len == 0 {
             return Ok(end);
@@ -2889,7 +2875,8 @@ impl Driver {
         });
         let id = match opened {
             Ok(id) => id,
-            Err(Refused { value: mut regions, .. }) => {
+            Err(refused) => {
+                let mut regions = refused.into_inner();
                 #[cfg(linux_kernel)]
                 if let Some((loan, _)) = release {
                     self.table.withdraw(loan);
@@ -3163,16 +3150,13 @@ impl Driver {
     /// connected TCP socket, [`Reason::Resources`], or [`Reason::Register`].
     pub fn adopt_stream(&mut self, fd: Handle) -> Result<TcpStream, Refused<Handle>> {
         if !adoptable(&fd) {
-            return Err(Refused {
-                reason: Reason::NotTcp,
-                value: fd,
-            });
+            return Refused::err(Reason::NotTcp, fd);
         }
         let resource = cfg_select! {
             unix => self.adopt(fd, Medium::Stream),
             _ => self.resources.adopt_given(fd, Medium::Stream),
         }
-        .map_err(|(reason, value)| Refused { reason, value })?;
+        .map_err(|(reason, value)| Refused::new(reason, value))?;
         // A raw descriptor carries no history of MSG_ZEROCOPY calls on its socket.
         #[cfg(linux_kernel)]
         if let Some(socket) = self.resources.get(resource) {
@@ -3203,10 +3187,7 @@ impl Driver {
                 if let Some(fd) = owned.fd.as_ref()
                     && super::iocp::dissociate(borrow(fd)).is_err()
                 {
-                    return Err(Refused {
-                        reason: Reason::Register,
-                        value: stream,
-                    });
+                    return Refused::err(Reason::Register, stream);
                 }
                 None
             }
@@ -3215,7 +3196,7 @@ impl Driver {
         };
         match reason.map_or_else(|| self.resources.release(resource).ok_or(Reason::Resource), Err) {
             Ok(fd) => Ok(fd),
-            Err(reason) => Err(Refused { reason, value: stream }),
+            Err(reason) => Refused::err(reason, stream),
         }
     }
 
@@ -3414,23 +3395,23 @@ impl Driver {
         output: fn(i32, &mut Held) -> Option<T>,
     ) -> Result<Operation<'a, T>, Refused<P>> {
         let (Some(resource), kind) = (tag.resource, tag.kind) else {
-            return Err(Refused::new(Reason::Resource, value));
+            return Refused::err(Reason::Resource, value);
         };
         // Only the owner can refuse a missing pool or an oversized batch.
         let oversized = entries > self.queue.entries();
         if kind.reads_socket() || oversized {
             let Some(owned) = self.resources.get(resource) else {
-                return Err(Refused::new(Reason::Resource, value));
+                return Refused::err(Reason::Resource, value);
             };
             if kind.needs_pool() && self.selected.is_none() {
-                return Err(Refused::new(Reason::Buffers, value));
+                return Refused::err(Reason::Buffers, value);
             }
             if oversized {
-                return Err(Refused::new(Reason::Queue, value));
+                return Refused::err(Reason::Queue, value);
             }
             // Both socket types implement AsMut<ReadHalf>. Never read stream bytes as a UDP header.
             if kind.reads_datagram() != (owned.medium == Medium::Udp) {
-                return Err(Refused::new(Reason::Unsupported, value));
+                return Refused::err(Reason::Unsupported, value);
             }
         }
         // While the send queue holds bytes, it owns the write direction, so the bytes of the
@@ -3441,13 +3422,13 @@ impl Driver {
                 .get(resource)
                 .is_some_and(|owned| owned.directions.sent == Sent::Queued)
         {
-            return Err(Refused::new(Reason::Busy, value));
+            return Refused::err(Reason::Busy, value);
         }
         let Some((current, first)) = self
             .direction(resource, kind)
             .map(|direction| (direction.current, direction.first))
         else {
-            return Err(Refused::new(Reason::Resource, value));
+            return Refused::err(Reason::Resource, value);
         };
         if let Some(current) = current {
             self.forgo(current);
@@ -3460,7 +3441,7 @@ impl Driver {
         }
         let (table, resources) = (&self.table, &mut self.resources);
         let Some(owned) = resources.get(resource) else {
-            return Err(Refused::new(Reason::Resource, value));
+            return Refused::err(Reason::Resource, value);
         };
         owned.directions.operated = true;
         // A send of the record whose future was forgotten ends its interest, as `forgo` does.
@@ -3472,7 +3453,7 @@ impl Driver {
         // An operation of the write direction waits for the send of the record that runs.
         let record = kind.writes() && owned.directions.record_sends();
         let Some(direction) = owned.directions.direction(kind) else {
-            return Err(Refused::new(Reason::Resource, value));
+            return Refused::err(Reason::Resource, value);
         };
         direction.current = direction.current.filter(|&id| table.runs(id));
         let now = direction.current.is_none() && direction.first.is_none() && !record;
@@ -3689,7 +3670,7 @@ impl Driver {
                             && directions.kept.is_none()));
             }
         };
-        Err(Refused { reason, value: () })
+        Refused::err(reason, ())
     }
 
     /// The poll of a local receive of `resource` that takes the buffers of its multishot receive
@@ -4448,10 +4429,7 @@ impl Driver {
     /// Cancels each operation of `resource`, and closes it after each one ends.
     pub(super) fn close_resource<P>(&mut self, resource: Resource, value: P) -> Result<Completion, Refused<P>> {
         if self.resources.get(resource).is_none() {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value,
-            });
+            return Refused::err(Reason::Resource, value);
         }
         let tag = self.tag(Some(resource), Kind::Close);
         let id = self.open(tag, 0, value, |_, _| ())?;

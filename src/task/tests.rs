@@ -97,7 +97,7 @@ fn a_refused_spawn_gives_the_future_back_with_its_reason() {
         // No free slot. The future comes back, and it still runs.
         let refused = spawn_local(async { 7 }).unwrap_err();
         assert_eq!(refused.reason(), Reason::NoSlot);
-        assert_eq!(refused.into_future().await, 7);
+        assert_eq!(refused.into_inner().await, 7);
     });
 }
 
@@ -806,7 +806,7 @@ fn an_owner_or_a_spawn_that_the_allocator_refuses_keeps_no_charge_and_no_memory(
         assert!(!refusals.is_empty());
         for ((refused, available), held) in refusals {
             assert_eq!((refused.reason(), available, held), (Reason::Allocation, before, 0));
-            assert_eq!(refused.into_future().await, 7);
+            assert_eq!(refused.into_inner().await, 7);
         }
     });
 }

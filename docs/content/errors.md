@@ -7,10 +7,13 @@ its recovery. rsasync is in development, and these errors are not in a published
 
 - Match the type and its variant. The `Display` text and the Rust type path are not stable
   identities, so do not match them.
-- A refusal keeps no new runtime charge. Check which operation returns its input.
-  Use `SpawnRefused::into_future`, the `job` field of `blocking::Refused`, `driver::Refused::into_inner`,
-  or the value in `TrySendError` and `SendError`.
+- A refusal keeps no new runtime charge. `SpawnRefused`, `driver::Refused` and `blocking::Refused` are
+  one type, `rsasync::Refused`: `reason` gives the cause, and `into_inner` gives your value back.
+  `TrySendError` and `SendError` hold the value of a send.
   On refusal, `Lease::from_owner` drops the owner and `Pool::with_arena` drops the arena.
+- `?` turns the refusal of a `Send` value into a `Box<dyn Error + Send + Sync>`. The refusal of a local
+  resource, for example of its close, holds that resource and is not `Send`. Its reason is:
+  `stream.close().map_err(|refused| refused.reason())?`.
 - `Error::source` gives the cause of an error that has one: `capacity::Exhausted` for a budget
   refusal, and the `io::Error` for a failure of the system.
 - No allocation of runtime state aborts the process. Each operation that allocates a table, queue,
@@ -102,9 +105,9 @@ The errors of `rsasync::blocking` (see [Blocking service](blocking-service.md)).
 | `Error::Budget(Exhausted)` | The budget cannot charge the service, its queue, and its stacks | Give a larger budget, or fewer threads, jobs, or stack bytes |
 | `Error::Allocation` | The allocator did not give the memory of the service or of its queue | Give fewer jobs, or start the service when memory is free |
 | `Error::Thread(io::Error)` | The system did not start a thread | Read the `io::Error`, and give fewer threads or a smaller stack |
-| `Refused` with `Reason::Full` | Each job slot is in use | Take the `job` back, and submit it after a job returns |
+| `Refused` with `Reason::Full` | Each job slot is in use | Take the job back, and submit it after a job returns |
 | `Refused` with `Reason::Budget(Exhausted)` | The budget cannot charge the job and its result | Submit it after a charge returns |
-| `Refused` with `Reason::Allocation` | The allocator did not give the memory of the job or of its result | Take the `job` back, and submit it when memory is free |
+| `Refused` with `Reason::Allocation` | The allocator did not give the memory of the job or of its result | Take the job back, and submit it when memory is free |
 | `Refused` with `Reason::Ended` | The service stopped | Terminal: run the job in another place |
 | `Failed::Ended` | The service stopped before the job ran, and the job dropped | Run the work again in another place |
 | `Failed::Panicked` | The job panicked. The panic hook reported it | Correct the job. The service continues with the next job |
@@ -197,6 +200,6 @@ The errors of `rsasync::capacity` (see [Capacity](capacity.md)).
 | Error | When | Recovery |
 | --- | --- | --- |
 | `Exhausted` | The budget has fewer free units than the request | Request again after a release, wait with `Budget::acquire`, or give a larger budget |
-| `NotCharged` | A refund is larger than the units that the credit charged | Correct the refund: it is a defect of the caller |
+| `NotCharged { refunded, charged }` | A refund is larger than the units that the credit charged | Correct the refund: it is a defect of the caller |
 | `AllocError` from `Budget::try_new` | The allocator did not give the memory of the budget | Make the budget when memory is free |
 | `AboveBound` | A wait asks for more units than the bound of the budget | Ask for at most the bound: no release can make such a wait end |

@@ -1151,48 +1151,46 @@ pub enum Reason {
     Register,
 }
 
-/// A refused operation: the reason, and the value that the caller gave, which it keeps.
-pub struct Refused<T> {
-    reason: Reason,
-    value: T,
-}
-
-impl<T> Refused<T> {
-    /// A refusal with `reason` that gives `value` back.
-    pub(crate) const fn new(reason: Reason, value: T) -> Self {
-        Self { reason, value }
-    }
-
-    /// Why the driver refused.
-    #[must_use]
-    pub fn reason(&self) -> Reason {
-        self.reason
-    }
-
-    /// The value that the caller gave.
-    #[must_use]
-    pub fn into_inner(self) -> T {
-        self.value
-    }
-}
-
-// Not derived: the value need not be `Debug`, and the message does not show it, so a refused
-// send shows none of the bytes of its lease.
-impl<T> fmt::Debug for Refused<T> {
+impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Refused")
-            .field("reason", &self.reason)
-            .finish_non_exhaustive()
+        f.write_str(match self {
+            Self::Operations => "each operation slot of the driver is in use",
+            Self::Queue => "the submission queue of the driver is full",
+            Self::Resource => "this driver does not own the descriptor or the child",
+            #[cfg(local_io)]
+            Self::NoDriver => "this thread has no driver that the call can use",
+            Self::Buffers => "the driver has no buffer for the operation",
+            Self::Resources => "each resource slot of the driver is in use",
+            Self::NotPipe => "the descriptor is not a pipe",
+            Self::NotTcp => "the descriptor is not a connected TCP socket",
+            Self::Busy => "an earlier operation of the stream did not end",
+            Self::Full => "the send queue has no room, or the ring has a file pool",
+            Self::Failed => "the write direction of the stream failed",
+            Self::Direction => "the pipe end has the other direction",
+            Self::Unsupported => "the resource or the backend does not have this operation",
+            Self::Alignment => "the buffer, the length, or the offset is not aligned",
+            Self::Blocking => "the blocking service refused the operation, or the driver has none",
+            Self::Allocation => "the allocator did not give the memory of the operation",
+            Self::Budget => "the budget cannot charge the operation",
+            Self::Children => "each child slot of the driver is in use",
+            Self::Exited => "the child ended",
+            #[cfg(linux_kernel)]
+            Self::NotChild => "the descriptor names no unreaped child of this process",
+            #[cfg(unix)]
+            Self::NoGroup => "the child does not lead its process group",
+            #[cfg(target_os = "windows")]
+            Self::Access => "the handle does not give the access that the driver needs",
+            #[cfg(target_os = "windows")]
+            Self::NoJob => "the job object does not hold the child",
+            Self::Register => "the system did not register the descriptor or the file pool",
+        })
     }
 }
 
-impl<T> fmt::Display for Refused<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the driver refused the operation: {:?}", self.reason)
-    }
-}
+impl core::error::Error for Reason {}
 
-impl<T> core::error::Error for Refused<T> {}
+/// A refused operation: the reason, and the buffer or the resource that the caller gave.
+pub type Refused<T> = crate::Refused<T, Reason>;
 
 /// The driver ended before the operation gave its result to its future: teardown released the
 /// result, or the driver dropped.
@@ -3329,10 +3327,7 @@ impl Driver {
     fn own<P>(&mut self, resource: Resource, value: P) -> Result<P, Refused<P>> {
         match self.resources.get(resource) {
             Some(_) => Ok(value),
-            None => Err(Refused {
-                reason: Reason::Resource,
-                value,
-            }),
+            None => Refused::err(Reason::Resource, value),
         }
     }
 
@@ -3353,7 +3348,7 @@ impl Driver {
                 fill(value, place.fill());
                 Ok(id)
             }
-            Err(reason) => Err(Refused::new(reason, value)),
+            Err(reason) => Refused::err(reason, value),
         }
     }
 

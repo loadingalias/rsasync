@@ -37,6 +37,8 @@
 //! `probe send` sends one payload size to a `probe sink` on another host with a copy send or a
 //! zero-copy send, and prints the bytes and the busy time of its host (`probe/run-send.sh`).
 //! `probe close` measures the memory that short TCP connections keep until their release notices.
+//! `probe facade` compares the safe API with direct use of the driver, for one operation of an example
+//! (`probe/facade.py`).
 //! `probe rio` compares TCP and UDP sends and receives on IOCP and Registered I/O on Windows.
 
 #[cfg(all(
@@ -52,6 +54,11 @@ mod build;
 mod client;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod close;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod facade;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod file;
 #[cfg(all(
@@ -106,6 +113,8 @@ fn main() -> Result<(), String> {
         Some((command, [])) if command == "close" => close::run().map_err(|error| error.to_string()),
         #[cfg(target_os = "windows")]
         Some((command, [])) if command == "rio" => rio::run().map_err(|error| error.to_string()),
+        #[cfg(unix)]
+        Some((command, rest)) if command == "facade" => facade::run(rest).map_err(|error| error.to_string()),
         #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "file" => file::run(&file::Plan::parse(rest)?),
         #[cfg(target_os = "linux")]
@@ -119,7 +128,8 @@ fn main() -> Result<(), String> {
                   --count N --seed N --drive turn|spin [--depth N] [--host-idle] [--fixed | --pool plain|registered] \
                   [--files plain|registered] | probe time publish|read|check | probe udp send|receive | \
                   probe send --target ADDRESS [--backend io_uring|epoll] --protocol tcp|udp --mode copy|plain|registered --bytes N \
-                  [--segment BYTES] --warmup SECONDS --window SECONDS | probe sink --port P | probe close | probe rio"
+                  [--segment BYTES] --warmup SECONDS --window SECONDS | probe sink --port P | \
+                  probe facade --path direct|local|movable --op tcp|udp|file --bytes N --count N | probe close | probe rio"
                 .to_owned(),
         ),
     }

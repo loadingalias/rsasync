@@ -1417,35 +1417,33 @@ impl Driver {
         options: ChildOptions,
         owner: Owner,
     ) -> Result<Completion, Refused<Command>> {
-        #[expect(clippy::result_large_err, reason = "the refusal gives the command back")]
-        let refuse = |reason, value| Err(Refused { reason, value });
         let Some(index) = self.children.free() else {
-            return refuse(Reason::Children, command);
+            return Refused::err(Reason::Children, command);
         };
         #[cfg(linux_kernel)]
         if !self.children.can_open_pidfd {
             if unsafe_call::open(std::process::id()).is_err() {
-                return refuse(Reason::Unsupported, command);
+                return Refused::err(Reason::Unsupported, command);
             }
             self.children.can_open_pidfd = true;
         }
         let Some(submitter) = &self.blocking else {
-            return refuse(Reason::Blocking, command);
+            return Refused::err(Reason::Blocking, command);
         };
         let reservation = match submitter.reserve() {
             Ok(reservation) => reservation,
-            Err(reason) => return refuse(super::file::blocking_reason(reason), command),
+            Err(reason) => return Refused::err(super::file::blocking_reason(reason), command),
         };
         let streams = owner.streams(STREAMS);
         if !self.resources.reserve(streams) {
-            return refuse(Reason::Resources, command);
+            return Refused::err(Reason::Resources, command);
         }
         // The exit operation starts with the spawn, so the end of the job always has its slot.
         let exit = match self.open_exit(index, 0) {
             Ok(exit) => exit,
             Err(reason) => {
                 self.resources.unreserve(streams);
-                return refuse(reason, command);
+                return Refused::err(reason, command);
             }
         };
         let tree = options.tree;
@@ -1559,19 +1557,18 @@ impl Driver {
         owner: Owner,
         take: impl FnOnce(T, Tree) -> Result<Spawned, (Reason, T)>,
     ) -> Result<Registration, Refused<T>> {
-        let refuse = |reason, value| Err(Refused { reason, value });
         let Some(index) = self.children.free() else {
-            return refuse(Reason::Children, value);
+            return Refused::err(Reason::Children, value);
         };
         let streams = owner.streams(value.streams());
         if !self.resources.reserve(streams) {
-            return refuse(Reason::Resources, value);
+            return Refused::err(Reason::Resources, value);
         }
         let exit = match self.open_exit(index, 1) {
             Ok(exit) => exit,
             Err(reason) => {
                 self.resources.unreserve(streams);
-                return refuse(reason, value);
+                return Refused::err(reason, value);
             }
         };
         let spawned = match take(value, options.tree) {
@@ -1579,7 +1576,7 @@ impl Driver {
             Err((reason, value)) => {
                 self.end_exit(exit);
                 self.resources.unreserve(streams);
-                return refuse(reason, value);
+                return Refused::err(reason, value);
             }
         };
         self.children.claim(index, exit, options, owner);
@@ -1648,10 +1645,7 @@ impl Driver {
     /// That driver applies the end at a close or a drop of the child.
     pub fn close_child(&mut self, child: Child) -> Result<(), Refused<Child>> {
         if child.id.driver != self.resources.driver {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value: child,
-            });
+            return Refused::err(Reason::Resource, child);
         }
         drop(child);
         self.take_requests();
@@ -1665,7 +1659,7 @@ impl Driver {
         self.open(tag, entries, (), |(), held| {
             held.payload = Payload::Exit(sys::SigInfo::default());
         })
-        .map_err(|refused| refused.reason)
+        .map_err(|refused| refused.reason())
     }
 
     /// Ends the exit operation `exit`, which never had its entry, with no consumer.

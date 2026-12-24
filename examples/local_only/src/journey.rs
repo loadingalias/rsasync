@@ -27,8 +27,7 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let path = directory.clone();
     let result = handle
         .spawn_on(WorkerId::new(0), move || task(path))
-        .map(|task| task.join_blocking())
-        .map_err(|refused| format!("the spawn refused: {:?}", refused.reason()));
+        .map(|task| task.join_blocking());
     // No other listener uses this private directory. Remove the socket and its lock together.
     let cleanup = std::fs::remove_dir_all(directory);
     let notes = match result? {

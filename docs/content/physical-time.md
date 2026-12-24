@@ -164,7 +164,7 @@ The publisher starts no thread. Drive it from a thread or a task. One process fo
 publishes a model file. A second process that tries gets `OpenError::Published`, and it can take the
 file when the first process ends.
 
-`Publisher::state()` gives the rate terms of the model, in parts per 10^9: `rate_bound_ppb`, ρ in
+`Publisher::state()` gives a `PublisherState`, the rate terms of the model in parts per 10^9: `rate_bound_ppb`, ρ in
 use; `rate_change_ppb`, the largest change of the rate that the samples show, less its
 uncertainty; `rate_change_uncertainty_ppb`, the smallest change that they can show; and
 `rate_uncertainty_ppb`, the uncertainty of the measured rate. Send an alert when `rate_bound_ppb`
@@ -331,7 +331,7 @@ The marks are instants of `CLOCK_MONOTONIC_RAW`, so a time daemon does not move 
 | `SampleError::Invalid` | The device gave a time before the Unix epoch, or a bracket that runs back | Sample again, and check the device |
 | `SampleError::Timeout` | The NTP server sent no valid reply within 100 ms | Sample again at the next time. Report an alert when it repeats |
 | `SampleError::Kiss(code)` | The NTP server sent a kiss-o'-death reply, for example `RATE`. The interval of the samples doubled | After `RATE`, sample at the next time. After `DENY` or `RSTR`, stop the publisher: the server refuses this client |
-| `SampleError::Reply(error)` | The reply failed a check: `ReplyError` names it, for example `Origin` or `Unsynchronized` | Sample again. Report an alert when it repeats: the server is not synchronized, or something answers for it |
+| `SampleError::Reply(error)` | The reply failed a check. `ReplyError` names it: `Short`, `Origin`, `Mode`, `Version`, `Unsynchronized`, `Stratum`, `RootDistance`, or `Time` | Sample again. Report an alert when it repeats: the server is not synchronized, or something answers for it |
 
 ### Limits
 

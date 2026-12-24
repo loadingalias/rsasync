@@ -626,10 +626,7 @@ pub(in crate::driver) fn a_full_driver_refuses_a_submission_and_returns_its_reso
 /// back, so a log of the error shows no data of the caller.
 #[test]
 fn the_debug_of_a_refused_send_shows_its_reason_and_none_of_its_bytes() {
-    let refused = Refused {
-        reason: Reason::Queue,
-        value: Lease::from(b"secret".to_vec()),
-    };
+    let refused = Refused::new(Reason::Queue, Lease::from(b"secret".to_vec()));
     assert_eq!(alloc::format!("{refused:?}"), "Refused { reason: Queue, .. }");
 }
 

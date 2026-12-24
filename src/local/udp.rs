@@ -336,7 +336,7 @@ fn poll_kept<'a, T>(
         };
         *kept = None;
         if output.is_pending() {
-            put(&mut output, Poll::Ready(Err(Refused::new(reason, ()))));
+            put(&mut output, Poll::Ready(Refused::err(reason, ())));
         }
     }
     output

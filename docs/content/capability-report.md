@@ -21,7 +21,7 @@ println!("UDP receives: {:?}", report.datagram_receives());
 | Resolved | `backend()` | Linux uses io_uring or [epoll](epoll.md). macOS uses [kqueue](kqueue.md). Windows uses [IOCP or IoRing](iocp.md). |
 | Resolved | `fallback()` | Why [permissive selection](#strict-and-permissive-selection) changed the backend. Otherwise, `None`. |
 | Requested | `required()` | Features you specified with `Config::require`. A running driver has all of them. |
-| Resolved | `probed()` | Features that the driver found. On epoll, it probes only `ZeroCopySend`. On kqueue, IOCP and IoRing, the set is empty. |
+| Resolved | `probed()` | Features that the driver found. On epoll, it probes only `ZeroCopySend`. On kqueue, IOCP and IoRing, the set is `Features::NONE`. |
 | Resolved | `route(call)` | How the driver runs [each operation](#routes). |
 | Resolved | `durability()` | `Fsync` on Linux, `FullFsync` on macOS or `FlushFileBuffers` on Windows. Check the [durability level](files.md#durability) and [file system](files.md#file-systems). |
 | Resolved | `receives()` | [Selected stream receives](driver-only.md#one-multishot-receive-for-each-stream). The io_uring default is `Shot::Multi`. Other backends use `Shot::Single`. |

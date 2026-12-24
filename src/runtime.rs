@@ -1136,11 +1136,11 @@ impl Handle {
         F::Output: Send + 'static,
     {
         if self.lifecycle.closed() {
-            return SpawnRefused::err(factory, task::Reason::Closed);
+            return SpawnRefused::err(task::Reason::Closed, factory);
         }
         let index = worker.0 as usize;
         let Some(Route { sender, placer }) = self.lifecycle.routes().get(index) else {
-            return SpawnRefused::err(factory, task::Reason::NoWorker);
+            return SpawnRefused::err(task::Reason::NoWorker, factory);
         };
         let (job, handle) = placer.prepare(factory)?;
         let (closed, job) = match sender.try_send(job) {
@@ -1149,7 +1149,7 @@ impl Handle {
             Err(TrySendError::Full(job)) => (false, job),
         };
         assert!(closed, "the inbox has a place for each reserved slot");
-        SpawnRefused::err(job.into_factory::<Fa, F>(), task::Reason::Closed)
+        SpawnRefused::err(task::Reason::Closed, job.into_factory::<Fa, F>())
     }
 
     /// Spawns `future` in the movable pool of the runtime, from any thread, as
