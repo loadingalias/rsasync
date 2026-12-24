@@ -11,7 +11,7 @@
 // (docs/content/unstable-features.md).
 #![feature(allocator_ext)]
 #![cfg_attr(
-    all(target_os = "android", any(test, feature = "std")),
+    all(target_os = "android", any(test, feature = "poll-budget")),
     expect(
         clippy::missing_const_for_thread_local,
         reason = "each initializer is const: Clippy misreads the emulated thread-locals of Android"
