@@ -13,8 +13,9 @@
 //! the [`task`] module runs local tasks on a local owner.
 //!
 //! With the `std` feature, the `blocking` module holds the bounded blocking service, which runs
-//! blocking host work on a fixed number of threads, and [`clock`] has the native clocks and the
-//! physical-time source. The `driver` feature gives the I/O driver and its datagram types.
+//! blocking host work on a fixed number of threads, `once` holds the cell whose value one caller makes
+//! while the others wait, and [`clock`] has the native clocks and the physical-time source. The `driver`
+//! feature gives the I/O driver and its datagram types.
 //!
 //! The features `std`, `local`, and `movable` are on by default. Without `std`, the crate needs
 //! only `core` and `alloc`. With `std` and not `driver`, the crate builds no driver and no datagram
@@ -92,6 +93,9 @@ mod completion;
 ))]
 mod ioctl;
 mod memory;
+// The cell of `std` holds the value.
+#[cfg(feature = "std")]
+pub mod once;
 // The cache hints of the driver and of the scheduler of a local owner.
 #[cfg(any(feature = "local", io_driver))]
 mod prefetch;

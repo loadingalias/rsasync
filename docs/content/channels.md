@@ -16,7 +16,8 @@ sender to many workers, or both. Use SPSC for a long stream of values from one s
 receiver: each value costs less, above all between two threads, and one publication sends a batch.
 Give it room for a batch: between two tasks, MPMC is faster with fewer than 8 slots.
 
-To wake waiting tasks with no value, use an event (see [Events](#events)).
+To wake waiting tasks with no value, use an event (see [Events](#events)). To make a value one time for
+each task that needs it, use a once-cell (see [Once-cells](#once-cells)).
 
 ## Make a channel
 
@@ -373,3 +374,42 @@ assert_eq!(second.poll(&mut cx), Poll::Ready(()));
 ```
 
 The example is the example of the `rsasync::event` documentation, which `cargo xtask test` runs.
+
+## Once-cells
+
+`rsasync::once::OnceCell` holds a value that one caller makes while each other caller waits for it, for
+example a configuration or a connection that many tasks need. It needs the feature `std`, which is on by
+default, and no runtime. `OnceCell::new()` is `const`, so a `static` can hold a cell.
+
+- `cell.get_or_init(init)` gives the value. When the cell is empty, one caller runs its `init`, and the
+  others wait. They all wake when the value comes.
+- `cell.get_or_try_init(init)` is the form for an `init` that can fail. Its caller gets the error, and the
+  cell stays empty. The next caller then runs its own `init`.
+- `cell.get()` gives the value, or `None`. It never waits.
+
+A call that drops or panics in its `init` also gives its turn to the next caller. An `init` that waits for
+its own cell waits for ever.
+
+```rust
+use core::num::ParseIntError;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+
+use rsasync::once::OnceCell;
+
+static LIMIT: OnceCell<u32> = OnceCell::new();
+
+async fn limit(setting: &str) -> Result<&'static u32, ParseIntError> {
+    LIMIT.get_or_try_init(async || setting.parse()).await
+}
+
+let mut cx = Context::from_waker(Waker::noop());
+let mut read = |setting| pin!(limit(setting)).poll(&mut cx);
+// An error leaves the cell empty, so the next call tries again.
+assert!(matches!(read("many"), Poll::Ready(Err(_))));
+assert_eq!(read("64"), Poll::Ready(Ok(&64)));
+// The cell has its value, so the initializer does not run.
+assert_eq!(read("0"), Poll::Ready(Ok(&64)));
+```
+
+The example is the example of the `rsasync::once` documentation, which `cargo xtask test` runs.

@@ -4,7 +4,8 @@
 //! io_uring ring, which the kernel also reads and writes, and the statics of the signal handler
 //! (`driver::signal`), which a signal changes between any two instructions. The verification form cannot deliver a signal, and its
 //! atomics cannot be `const` in a static. The registrations of that handler share one
-//! `std::sync::Mutex`, which the handler never takes.
+//! `std::sync::Mutex`, which the handler never takes. The value of a once-cell is in a
+//! `std::sync::OnceLock`, and its event orders each write of it.
 //!
 //! - Native: the `core` atomics, `alloc::sync::Arc`, a `core::cell::UnsafeCell`, `core::hint`, the
 //!   lock of this module, and, with the `std` feature, `std::thread` for parking.
@@ -168,6 +169,17 @@ macro_rules! const_local {
 }
 #[cfg(feature = "local")]
 pub(crate) use const_local;
+
+/// Makes a function `const`, but not in the form of loom, whose lock has no `const` start.
+macro_rules! const_fn {
+    ($(#[$attribute:meta])* $visibility:vis fn $($rest:tt)*) => {
+        #[cfg(not(all(test, loom)))]
+        $(#[$attribute])* $visibility const fn $($rest)*
+        #[cfg(all(test, loom))]
+        $(#[$attribute])* $visibility fn $($rest)*
+    };
+}
+pub(crate) use const_fn;
 
 /// `Arc::try_new` in each form: a refusal of the allocator gives `AllocError`. The loom `Arc` has no
 /// fallible form, so its allocation never fails.

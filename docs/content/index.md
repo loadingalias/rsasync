@@ -12,7 +12,7 @@ Check [platform support](platform-support.md) and [nightly Rust requirements](un
 ## Share data and time
 
 - [Shared types](shared-types.md), [buffer ownership](buffer-ownership.md) and [capacity permits](capacity.md)
-- [Channels and events](channels.md)
+- [Channels, events and once-cells](channels.md)
 - [Clocks](clocks.md), [timers](timers.md) and [physical time with error bounds](physical-time.md)
 
 ## Use I/O

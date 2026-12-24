@@ -107,15 +107,18 @@ impl Inner {
 }
 
 impl Event {
-    /// Makes an event with no waiter and no permit.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(Inner {
-                waiters: List::new(),
-                permit: false,
-                generation: 0,
-            }),
+    crate::sync::const_fn! {
+        /// Makes an event with no waiter and no permit, for example for a `static`.
+        #[must_use]
+        pub fn new() -> Self {
+            Self::with(false)
+        }
+    }
+
+    crate::sync::const_fn! {
+        /// Makes an event with no waiter, and with a permit if `permit` is set.
+        pub(crate) fn with(permit: bool) -> Self {
+            Self { inner: Mutex::new(Inner { waiters: List::new(), permit, generation: 0 }) }
         }
     }
 
