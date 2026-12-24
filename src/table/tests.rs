@@ -29,7 +29,10 @@ impl Log {
 /// The resources of a test operation: a buffer and its charge. Its drop records the release.
 #[derive(Debug)]
 pub(crate) struct Recorded {
-    #[cfg_attr(not(linux_kernel), expect(dead_code, reason = "only the tests of the ring read it"))]
+    #[cfg_attr(
+        any(loom, not(linux_kernel)),
+        expect(dead_code, reason = "only the tests of the ring read it")
+    )]
     pub(crate) buffer: Vec<u8>,
     _charge: Permit,
     log: Log,

@@ -27,7 +27,7 @@ pub(crate) use fixed::Pages as FilePages;
 #[cfg(linux_kernel)]
 mod table_tests;
 #[cfg(test)]
-#[cfg(linux_kernel)]
+#[cfg(all(linux_kernel, not(loom)))]
 pub(crate) mod tests;
 
 #[cfg(linux_kernel)]

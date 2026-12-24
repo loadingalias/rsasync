@@ -158,19 +158,20 @@ impl ReadyQueue {
     }
 
     /// Adds the stream `fd`. Gives `None` when no slot is free, or when the kernel refuses it.
-    fn add(self: &Arc<Self>, fd: RawFd) -> Option<Registration> {
-        let slot = self.free.lock().pop()?;
+    // `this`: the `Arc` of the exploration build cannot be a `self`.
+    fn add(this: &Arc<Self>, fd: RawFd) -> Option<Registration> {
+        let slot = this.free.lock().pop()?;
         let registration = Registration {
-            queue: Arc::clone(self),
+            queue: Arc::clone(this),
             slot,
         };
         let data = registration.mark().generation() << 32 | u64::from(slot);
-        if let Err(_refused) = epoll::control(self.epoll.as_fd(), EPOLL_CTL_ADD, fd, READS, data) {
-            self.free.lock().push(slot);
+        if let Err(_refused) = epoll::control(this.epoll.as_fd(), EPOLL_CTL_ADD, fd, READS, data) {
+            this.free.lock().push(slot);
             return None;
         }
-        if !self.used() {
-            self.used.store(true, Ordering::Relaxed);
+        if !this.used() {
+            this.used.store(true, Ordering::Relaxed);
         }
         Some(registration)
     }
@@ -437,7 +438,7 @@ impl Driver {
         self.ready
             .as_ref()
             .filter(|_| self.control.is_none())
-            .and_then(|(queue, _)| queue.add(fd))
+            .and_then(|(queue, _)| ReadyQueue::add(queue, fd))
     }
 }
 
@@ -473,7 +474,7 @@ mod tests {
         let cx = Context::from_waker(&waker);
 
         let (socket, peer) = UnixStream::pair().unwrap();
-        let closed = queue.add(socket.as_raw_fd()).unwrap();
+        let closed = ReadyQueue::add(&queue, socket.as_raw_fd()).unwrap();
         drop(peer);
         let mut events = Events::new();
         assert!(!queue.take(0, Some(Duration::ZERO), &mut events, 1).unwrap());
@@ -482,7 +483,7 @@ mod tests {
         drop(socket);
 
         let (socket, _peer) = UnixStream::pair().unwrap();
-        let next = queue.add(socket.as_raw_fd()).unwrap();
+        let next = ReadyQueue::add(&queue, socket.as_raw_fd()).unwrap();
         assert!(calls(&next, &cx), "the first receive of a stream calls its socket");
         assert!(!calls(&next, &cx), "the second one waits for an event");
         queue.publish(&mut events);

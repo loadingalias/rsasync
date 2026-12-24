@@ -49,7 +49,8 @@ scheduler.
 
 An exploration test is a unit test in a module named `explore`. The explore
 command builds the unit tests with `--cfg loom`, in target/loom/, and runs only
-the exploration tests.
+the exploration tests. With the whole workspace, check also compiles this build,
+except for iOS.
 
 A model is a directory in models/. The first part of a profile's file name
 names its module: <M>.cfg and <M>.<name>.cfg are TLC profiles of <M>.tla, and
@@ -77,6 +78,9 @@ const NO_STD_PACKAGES: &[&str] = &["rstypes", "rsasync", "rssocket"];
 /// crate can give it a different meaning. For example, tokio, a
 /// dev-dependency of rssocket, does not compile with it.
 const LOOM_PACKAGES: &[&str] = &["--package", "rstypes", "--package", "rsasync"];
+
+/// The compiler flags of the exploration build.
+const LOOM_FLAGS: &str = "--cfg loom -C debug-assertions";
 
 /// The selection of the whole workspace.
 const WORKSPACE: &[&str] = &["--workspace"];
@@ -303,9 +307,32 @@ impl Repo {
         )?;
         self.clippy_no_std(&scope)?;
         self.clippy_alone(&scope)?;
+        self.check_exploration(&scope)?;
         step(
             "rustdoc",
             self.cargo(&["doc", "--locked", "--no-deps", "--quiet"]).args(&scope),
+        )
+    }
+
+    /// Compiles the exploration build. No other step does, and `explore` runs rarely, mostly on one
+    /// system. The tests need the workers of the movable pool, which iOS does not have.
+    fn check_exploration(&self, scope: &[&str]) -> Result<(), Failure> {
+        let name = "check the exploration build";
+        if !scope.contains(&"--workspace") {
+            eprintln!("── {name}\n   not run: the arguments select packages; run with no -p or --package");
+            return Ok(());
+        }
+        if target(scope).iter().any(|arg| arg.contains("ios")) {
+            eprintln!("── {name}\n   not run: iOS has no movable pool");
+            return Ok(());
+        }
+        step(
+            name,
+            self.cargo(&["check", "--locked", "--quiet", "--lib", "--profile", "test"])
+                .args(["--target-dir", "target/loom"])
+                .args(LOOM_PACKAGES)
+                .args(target(scope))
+                .env("RUSTFLAGS", LOOM_FLAGS),
         )
     }
 
@@ -343,7 +370,7 @@ impl Repo {
                 "test(/(^|::)explore::/)",
             ])
             .args(scope(args, LOOM_PACKAGES))
-            .env("RUSTFLAGS", "--cfg loom -C debug-assertions")
+            .env("RUSTFLAGS", LOOM_FLAGS)
             .env_remove("LOOM_MAX_DURATION")
             .env_remove("LOOM_MAX_PERMUTATIONS")
             .env_remove("LOOM_MAX_PREEMPTIONS")
