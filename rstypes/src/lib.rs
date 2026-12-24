@@ -11,7 +11,7 @@
 // (docs/content/unstable-features.md).
 #![feature(allocator_ext)]
 #![cfg_attr(
-    all(target_os = "android", test),
+    all(target_os = "android", any(test, feature = "std")),
     expect(
         clippy::missing_const_for_thread_local,
         reason = "each initializer is const: Clippy misreads the emulated thread-locals of Android"
@@ -25,7 +25,12 @@ extern crate std;
 // rsasync re-exports these modules by name. Write each doc example in them
 // through `rsasync::`, the path that users write, after the hidden line
 // `# extern crate rstypes as rsasync;`, so it builds without the runtime.
+#[cfg(test)]
+mod allocations;
 pub mod buffer;
 pub mod capacity;
+// The poll budget, which rsasync gives to its tasks and each leaf spends. It is not for users.
+#[doc(hidden)]
+pub mod coop;
 mod sync;
 pub mod time;

@@ -1,12 +1,10 @@
 extern crate std;
 
-use core::alloc::{AllocError, Allocator, GlobalAlloc, Layout};
-use core::cell::Cell;
+use core::alloc::{AllocError, Allocator, Layout};
 use core::num::{NonZeroU32, NonZeroU64};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Waker;
-use std::alloc::System;
 use std::task::Wake;
 
 #[cfg(feature = "std")]
@@ -16,59 +14,9 @@ use alloc::alloc::Global;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::allocations::{allocated, allocations, held, refused_after};
 use crate::buffer::{Backing, Buffer, BufferMut, Lease, WriteLoan};
 use crate::capacity::{Budget, Exhausted, Permit};
-
-/// Counts the allocations of each thread and their bytes, so that a test can show that an
-/// operation makes none, or that a charge covers each byte. It refuses each allocation from the
-/// count in `REFUSE_FROM` on.
-struct Counting;
-
-std::thread_local! {
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    static BYTES: Cell<usize> = const { Cell::new(0) };
-    static REFUSE_FROM: Cell<usize> = const { Cell::new(usize::MAX) };
-    /// The bytes that this thread allocated, less the bytes that it freed.
-    static HELD: Cell<isize> = const { Cell::new(0) };
-}
-
-#[expect(unsafe_code, reason = "the test allocator gives each call to the system allocator")]
-// SAFETY: each method gives its call to `System` with the same arguments, and only counts it.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let count = ALLOCATIONS.with(|count| count.replace(count.get() + 1));
-        if count >= REFUSE_FROM.with(Cell::get) {
-            return core::ptr::null_mut();
-        }
-        BYTES.with(|bytes| bytes.update(|bytes| bytes + layout.size()));
-        HELD.with(|held| held.update(|held| held + layout.size().cast_signed()));
-        // SAFETY: the caller gives a layout that `GlobalAlloc::alloc` accepts.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        HELD.with(|held| held.update(|held| held - layout.size().cast_signed()));
-        // SAFETY: `alloc` gave `ptr` from `System`, with `layout`.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-/// Runs `f`, and gives its result and the number of allocations that it made on this thread.
-pub(in crate::buffer) fn allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let before = ALLOCATIONS.with(Cell::get);
-    let result = f();
-    (result, ALLOCATIONS.with(Cell::get) - before)
-}
-
-/// Runs `f`, and gives its result and the number of bytes that it allocated on this thread.
-fn allocated<R>(f: impl FnOnce() -> R) -> (R, u64) {
-    let before = BYTES.with(Cell::get);
-    let result = f();
-    (result, (BYTES.with(Cell::get) - before) as u64)
-}
 
 const MIB: u64 = 1024 * 1024;
 
@@ -344,12 +292,11 @@ fn a_pool_that_the_allocator_refuses_keeps_no_charge_and_no_memory() {
     for make in makes {
         let mut refused = 0;
         loop {
-            let held = HELD.with(Cell::get);
-            REFUSE_FROM.with(|from| from.set(ALLOCATIONS.with(Cell::get) + refused));
-            let made = make();
-            REFUSE_FROM.with(|from| from.set(usize::MAX));
-            let Err(reason) = made else { break };
-            let kept = HELD.with(Cell::get) - held;
+            let before = held();
+            let Err(reason) = refused_after(refused, make) else {
+                break;
+            };
+            let kept = held() - before;
             assert_eq!((reason, kept, budget.available()), (PoolRefused::Allocation, 0, MIB));
             refused += 1;
             assert!(refused < 16, "a pool makes a few allocations");
@@ -410,14 +357,12 @@ fn a_lease_of_an_owner_allocates_the_size_of_its_owner_layout() {
 
 #[test]
 fn a_refused_lease_releases_the_supplied_owner() {
-    let held = HELD.with(Cell::get);
+    let before = held();
     let owner = b"data".to_vec();
     let size = owner.capacity();
-    REFUSE_FROM.with(|from| from.set(ALLOCATIONS.with(Cell::get)));
-    let lease = Lease::from_owner(owner, size);
-    REFUSE_FROM.with(|from| from.set(usize::MAX));
+    let lease = refused_after(0, || Lease::from_owner(owner, size));
     assert!(matches!(lease, Err(AllocError)));
-    assert_eq!(HELD.with(Cell::get), held);
+    assert_eq!(held(), before);
 }
 
 /// `Lease::from` and the first `freeze_prefix` of a heap backing allocate the size of its

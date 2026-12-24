@@ -13,6 +13,9 @@ rust-version.workspace = true
 default = ["std"]
 # Without `std`, the crate needs only `core` and `alloc`.
 std = []
+# The poll budget of the tasks of rsasync, whose feature `local` turns it on. Without it, a wait for a
+# permit reads no thread-local value.
+poll-budget = ["std"]
 
 # The exploration tests (`cargo xtask explore`) use loom. A build without
 # `--cfg loom` compiles none of it.

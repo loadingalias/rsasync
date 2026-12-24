@@ -181,11 +181,11 @@ that the kernel ran and that failed gives the `io::Error` of the kernel.
 
 ## Capacity
 
-The errors of `rsasync::capacity` and `rsasync::acquire` (see [Capacity](capacity.md)).
+The errors of `rsasync::capacity` (see [Capacity](capacity.md)).
 
 | Error | When | Recovery |
 | --- | --- | --- |
-| `Exhausted` | The budget has fewer free units than the request | Request again after a charge returns, use the waiting reservation, or give a larger budget |
+| `Exhausted` | The budget has fewer free units than the request | Request again after a release, wait with `Budget::acquire`, or give a larger budget |
 | `NotCharged` | A refund is larger than the units that the credit charged | Correct the refund: it is a defect of the caller |
-| `AllocError` from `acquire::budget` | The allocator did not give the memory of the budget | Make the budget when memory is free |
+| `AllocError` from `Budget::try_new` | The allocator did not give the memory of the budget | Make the budget when memory is free |
 | `AboveBound` | A wait asks for more units than the bound of the budget | Ask for at most the bound: no release can make such a wait end |

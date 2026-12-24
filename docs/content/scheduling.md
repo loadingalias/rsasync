@@ -229,7 +229,7 @@ future of rsasync that waits for the runtime:
 
 - an operation of the driver, such as a receive, a send, or the wait for a child process;
 - a send or a receive of a channel, also the one-shot receive of a job of the blocking service;
-- a permit acquisition of `rsasync::acquire`;
+- a wait for a permit of `rsasync::capacity`;
 - a timer of `rsasync::timer`.
 
 Each leaf that becomes ready in the poll spends one unit. A leaf that gives `Pending` spends

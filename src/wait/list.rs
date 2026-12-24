@@ -1,5 +1,4 @@
-//! The waiter list: the waiters of an event or of a waiting reservation, in the order in which they
-//! joined it.
+//! The waiter list: the waiters of an event, in the order in which they joined it.
 //!
 //! Each [`Node`] lives in the future that waits. Thus a wait allocates nothing and has no count to
 //! size: the owners of the futures bound the waiters. A [`List`] lives under the short lock of its
@@ -16,12 +15,12 @@
 //!   node is in the list, the owner removes it. When a publisher took the node out of the list, the
 //!   lock waits for that publisher, which can use the node while it holds the lock.
 //!
-//! [`List::push`] and [`List::replace`] state these two rules as their safety contract. The waker of
-//! a node goes through the handshake of its [`Waiter`]. A publisher takes the waker under the lock
+//! [`List::push`] states these two rules as its safety contract. The waker of a node goes through
+//! the handshake of its [`Waiter`]. A publisher takes the waker under the lock
 //! with [`Waiter::take`], and wakes it after it frees the lock, so no waker runs under the lock.
 
 use core::marker::PhantomPinned;
-use core::ptr::{self, NonNull};
+use core::ptr::NonNull;
 
 use super::Waiter;
 use crate::sync::UnsafeCell;
@@ -59,11 +58,6 @@ impl<T> Node<T> {
             links: UnsafeCell::new(Links::OUT),
             _pinned: PhantomPinned,
         }
-    }
-
-    /// The address of the node, which identifies it while it is in a list.
-    pub(crate) fn addr(&self) -> usize {
-        ptr::from_ref(self).addr()
     }
 }
 
@@ -111,12 +105,6 @@ impl<T> List<T> {
         unsafe { node.as_ref() }
             .links
             .with_mut(|links| f(unsafe { &mut *links }))
-    }
-
-    /// The first node of the list.
-    pub(crate) fn first(&self) -> Option<&Node<T>> {
-        // SAFETY: a node in the list is valid (module docs).
-        self.first.map(|node| unsafe { node.as_ref() })
     }
 
     /// Takes the first node out of the list when `take` gives `true` for it. The node stays valid
@@ -185,41 +173,6 @@ impl<T> List<T> {
             // SAFETY: as above.
             Some(next) => unsafe { self.links(next, |links| links.prev = prev) },
             None => self.last = prev,
-        }
-    }
-
-    /// Puts `new` at the place of `old` in the list, or at the end when `old` is in no list.
-    ///
-    /// # Safety
-    ///
-    /// `old` is valid, and it is in this list or in none. `new` meets the contract of
-    /// [`List::push`].
-    pub(crate) unsafe fn replace(&mut self, old: NonNull<Node<T>>, new: &Node<T>) {
-        // SAFETY: `old` is valid (the caller).
-        let Links { prev, next, linked } = unsafe { self.links(old, |links| core::mem::replace(links, Links::OUT)) };
-        if !linked {
-            // SAFETY: `new` meets the contract of `push` (the caller).
-            return unsafe { self.push(new) };
-        }
-        let new = NonNull::from(new);
-        // SAFETY: `new` meets the contract of `push`, and each neighbour of `old` is in this list.
-        unsafe {
-            self.links(new, |links| {
-                assert!(!links.linked, "a node joins one list at a time");
-                *links = Links {
-                    prev,
-                    next,
-                    linked: true,
-                };
-            });
-            match prev {
-                Some(prev) => self.links(prev, |links| links.next = Some(new)),
-                None => self.first = Some(new),
-            }
-            match next {
-                Some(next) => self.links(next, |links| links.prev = Some(new)),
-                None => self.last = Some(new),
-            }
         }
     }
 }

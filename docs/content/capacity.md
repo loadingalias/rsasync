@@ -1,25 +1,16 @@
 # Capacity
 
-`rsasync::capacity` counts the capacity that the runtime, the libraries, and the application
-reserve, for example bytes of memory. The application makes one budget and gives it to each of
-them, so all of their charges come from one total. `rsasync::acquire` adds the waiting
-reservation, which waits until the units are free. rsasync is in development, and its alpha
-releases are on crates.io. The waiting reservation is not in a published release yet.
+`rsasync::capacity` counts the units that the runtime, the libraries, and the application reserve, for example bytes of memory.
+The application makes one `Budget` and gives a clone to each of them, so all charges come from one total.
 
-## One budget for the runtime, the libraries, and the application
+## Reserve units
 
-A `Budget` has a fixed bound of units, which is not zero. Each clone of a budget shares the same
-units, so give a clone to each library that charges memory. A library keeps the clone and reserves
-from it. It does not make its own budget.
-
-`Budget::reserve(amount)` gives a `Permit` of `amount` units, or a refusal:
-
-- The refusal is an `Exhausted` value with the requested units and the units that were free. A
-  refusal changes nothing, so the caller can wait (see
-  [Wait for free units](#wait-for-free-units)), drop work, or try a smaller amount.
-- The permit holds its units until it drops, or until `Permit::release` ends it. Then the units are
-  free again, one time.
-- A permit can move to a different owner or thread. It then releases there.
+- `Budget::new(bound)` makes a budget with a fixed bound. Each clone shares its units.
+- `Budget::reserve(amount)` gives a `Permit`, or refuses with `Exhausted` and changes nothing.
+  The refusal has the requested units and the free units.
+- A permit releases its units one time: when it drops, or at `Permit::release`. It can move to another owner or thread.
+- `Permit::split(amount)` moves units into a new permit. Each part releases only its own units, so it can outlive the other part.
+- `Budget::available` is a snapshot, because other owners can change it at any time. Only a permit makes units yours.
 
 This example gives one budget to two libraries and to the application:
 
@@ -58,126 +49,57 @@ connection.release();
 assert_eq!(budget.available(), 64 * 1024);
 ```
 
-A `buffer::Pool` charges its slots, their entries, and its shared state to a budget when it is
-made (see
-[Receive into pool slots](buffer-ownership.md#receive-into-pool-slots)).
+A `buffer::Pool` charges its slots, their entries, and its shared state when it is made
+(see [Receive into pool slots](buffer-ownership.md#receive-into-pool-slots)).
 
-`Budget::available` is the number of free units at the time of the call. Other owners can change
-it at any time, so use the result of `reserve`, not `available`, to know if units are yours.
+A budget is one allocation of `Budget::ALLOCATION_BYTES` bytes. `Budget::new` aborts when the allocator refuses it, as `std` does.
+`Budget::try_new` gives `AllocError` instead.
 
 ## Wait for free units
 
-A budget from `rsasync::acquire::budget` lets a future wait until the units that it asks for are
-free. The wait has no spin and no timed retry: the budget wakes the waiter when units return.
-
-1. Call `acquire::budget(bound)`. It gives a `Budget` of `bound` units and an `Acquirer`, or
-   `AllocError` when the allocator refuses its memory. A refusal keeps no memory. Give clones of
-   the budget to the runtime, to each library, and to the application, as for a budget from
-   `Budget::new`.
-2. In the code that waits, call `acquirer.acquire(amount)`. It gives an `Acquire` future, or
-   `AboveBound` when `amount` is above the bound, because such a wait could never end.
-3. Await the future. It gives a `Permit` of `amount` units, which releases as each permit does.
-
-A future borrows its acquirer mutably, so an acquirer has at most one wait at a time. Clone the
-acquirer for each task that waits: a clone is an acquirer of the same budget, and it allocates
-nothing. The waiter of a wait lives in its future, so a wait allocates nothing, and any number of
-tasks can wait. Pin the future before you poll it, for example with `.await` or `pin!`.
-
-- Order:
-  1. The waiters get units first in, first out, in the order in which their waits started. Only
-     the first waiter takes units. When units return, the budget wakes the first waiter. When the
-     first waiter gets its units or stops its wait, it wakes the next one.
-  2. A new wait goes behind each waiter in the order, also when its units are free. Thus smaller
-     requests do not pass a large one. A new wait takes free units at once only when no waiter is
-     in the order.
-  3. A reservation that does not wait, such as `Budget::reserve` or `Credit::charge`, takes free
-     units at once, also when waiters are in the order. It can take returned units before the poll
-     of the woken first waiter, which then waits again at its place. Thus a stream of small
-     reservations that do not wait can delay a large waiter for as long as the stream continues.
-- Cancellation: a drop of the future stops the wait. The future holds no units before it is ready,
-  so the drop releases nothing and changes no total. When it was the first waiter, the drop wakes
-  the next one.
-- A wait for zero units ends at once, also when waiters are in the order.
-- A forgotten future keeps its place in the order. The next wait of its acquirer continues at that
-  place, and a drop of the acquirer removes it.
-
-This example has a task that waits for a unit and a second task that releases the units. It uses
-the local tasks of [Tasks](tasks.md):
+`Budget::acquire(amount)` is a future that waits for its units and then gives their permit:
 
 ```rust
-use core::num::NonZeroU64;
+use rsasync::capacity::{AboveBound, Budget};
 
-use rsasync::acquire;
-use rsasync::capacity::Budget;
-use rsasync::task::{LocalOwner, Outcome, spawn_local};
-
-// A budget of 4 connections, and a memory budget for the tasks.
-let (connections, mut acquirer) = acquire::budget(NonZeroU64::new(4).unwrap())?;
-let memory = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-let mut owner = LocalOwner::new(&memory, 4)?;
-
-let all = connections.reserve(4)?;
-let amount = owner.block_on(async move {
-    let waiter = spawn_local(async move {
-        // When no unit is free, the task waits until a release wakes it.
-        let permit = acquirer.acquire(1).expect("1 is not above the bound").await;
-        permit.amount()
-    })
-    .expect("the owner has a free slot");
-    // A second task releases the units.
-    let _releaser = spawn_local(async move { drop(all) }).expect("the owner has a free slot");
-    match waiter.join().await {
-        Outcome::Completed(amount) => amount,
-        Outcome::Cancelled | Outcome::Panicked(_) | Outcome::OwnerFailed(_) => 0,
-    }
-});
-assert_eq!((amount, connections.available()), (1, 4));
+/// Does the work of one connection when the budget has a unit for it.
+async fn serve(connections: &Budget) -> Result<(), AboveBound> {
+    let permit = connections.acquire(1).await?;
+    // The work of the connection. The drop of the permit then gives the unit to the next waiter.
+    drop(permit);
+    Ok(())
+}
 ```
 
-The waits need no scheduler: a poll with any waker works, and the release wakes that waker. The
-module documentation of `rsasync::acquire` has an example that polls the future by hand.
+- Any executor can poll it. It allocates nothing, so any number of tasks can wait.
+- It refuses with `AboveBound` when the amount is above the bound, because no release could end the wait.
+- A state machine that polls by hand keeps an `Acquirer` from `Budget::acquirer`.
+  Each `Acquirer::poll_acquire` can ask for another amount, and the wait keeps its place. `Acquirer::stop` ends the wait.
 
-### Get a call when units return
+### Order
 
-`Budget::with_listener(bound, listener)` makes a budget that calls `listener.released()` after units
-return to it, or gives `AllocError` when the allocator refuses its memory. `acquire::budget` uses
-it. Use it directly only for a waiting mechanism of your own:
+1. Waiters get their units first in, first out. A wait starts at its first poll.
+2. A release gives its units to the first waiters for which enough are free, and wakes only them. No other request can take these units.
+3. A new wait goes behind each waiter, also when its units are free. Thus small waits do not pass a large one.
+4. A reservation that does not wait, such as `Budget::reserve` or `Credit::charge`, takes free units at once, also when tasks wait.
+   A stream of them can delay a large waiter for as long as it continues.
 
-- The budget calls it on the thread that gives the units back, in the drop of a permit or a credit,
-  or in a refund of a credit. The units are free when it runs.
-- A refusal, a reservation, and a release of zero units do not call it.
-- Keep it short, and do not wait in it, because it runs in the drop of a permit.
-- A budget from `Budget::new` has no listener. Its release then costs one branch for the check.
+### Cancellation
 
-A budget is one allocation of `Budget::ALLOCATION_BYTES` bytes. `Budget::new` aborts as `std` does
-when the allocator refuses it. In a path that must refuse, call `Budget::try_new`, which gives
-`AllocError`, and charge `Budget::ALLOCATION_BYTES` to the budget that contains it.
-
-## Split a permit
-
-`Permit::split(amount)` moves `amount` units into a new permit. The two parts together hold the
-units of the original permit. Each part releases only its own units, also after the other part
-drops. Thus a part can outlive the permit that it came from: for example, a stream keeps its part
-after its connection closes. `split` refuses with `Exhausted` if the permit holds fewer units.
+A drop of the future or of the acquirer stops the wait. Units that it already got go to the next waiter.
+A forgotten waiter (`mem::forget`) keeps its place, and the waiters behind it wait too.
 
 ## Charge small amounts from a credit
 
-Each reservation and each release updates the budget that all of its owners share. A worker or a
-session that makes many small charges uses a `Credit` from `Budget::credit(idle_bound)` instead:
+Each reservation and each release changes a word that all owners of the budget share.
+A worker or a session that makes many small charges uses a `Credit` from `Budget::credit(idle_bound)` instead:
 
-- `Credit::charge(amount)` takes the units from the idle units of the credit, with no update of the
-  budget. When too few are idle, the credit takes one batch from the budget: what the charge needs,
-  and more, up to `idle_bound`, if the budget has them. If the idle units and the budget together
-  have too few, the charge refuses with `Exhausted` and changes nothing.
-- `Credit::refund(amount)` makes charged units idle again. The credit keeps at most `idle_bound`
-  idle units and gives the others back to the budget. A refund of more units than are charged
-  refuses with `NotCharged` and changes nothing.
-- Idle units stay reserved in the budget. Thus a credit never makes the budget give more than its
-  bound, and the units that it keeps idle are at most its idle bound.
-- `Credit::split(amount)` charges `amount` units as a separate permit. Use it for a charge that can
-  outlive the credit.
-- When the credit drops, it releases its charged and its idle units. Thus each charge ends with the
-  credit.
+- `Credit::charge(amount)` takes idle units of the credit, with no change of the budget. When too few are idle, it takes one batch
+  from the budget: what the charge needs, and up to `idle_bound` more. It refuses with `Exhausted` and changes nothing.
+- `Credit::refund(amount)` makes charged units idle again, and gives the idle units above `idle_bound` back to the budget.
+  It refuses with `NotCharged` when fewer units are charged.
+- `Credit::split(amount)` charges units into a separate permit, which can outlive the credit.
+- Idle units stay reserved in the budget. The drop of the credit releases its charged and its idle units.
 
 ```rust
 use core::num::NonZeroU64;
@@ -204,20 +126,11 @@ assert_eq!(budget.available(), 1024 * 1024);
 
 ## Zero and large totals
 
-- The bound of a budget is a `NonZeroU64`, so a budget always has units.
-- A reservation, a split, or a charge of zero units always succeeds and changes no total, also when
-  no unit is free.
-- A credit with an idle bound of zero keeps no idle unit. Each charge then takes exactly its units
-  from the budget, and each refund gives them back.
-- A wait for zero units ends at once.
-- Units are `u64` on every target, also on 32-bit targets such as `wasm32`. Thus a total never
-  depends on the pointer width.
+- A request for zero units always succeeds at once, also when no unit is free or when tasks wait.
+- The bound is a `NonZeroU64`. A bound above 2^61 - 1 counts as 2^61 - 1.
+- Units are `u64` on every target, also on 32-bit targets such as `wasm32`.
 
 ## Check the examples and the concurrent code
 
-The examples on this page are doctests of `rsasync::capacity` and `rsasync::acquire`. From the
-repository root, `cargo xtask test` runs them with the other tests. `cargo xtask explore -p rstypes`
-checks a concurrent split, release, and credit batch in each thread order within its preemption
-bound. `cargo xtask explore -p rsasync` checks a release that races a new wait, a cancel of the
-first waiter, and a change of the first waiter (see
-[Explore concurrent code](concurrency-exploration.md)).
+`cargo xtask test` runs the examples of this page as doctests of `rsasync::capacity`.
+`cargo xtask explore -p rstypes` runs the races of releases, waits, and cancels (see [Explore concurrent code](concurrency-exploration.md)).

@@ -8,9 +8,9 @@
 //! ```
 //!
 //! The [`channel`] module holds the bounded channels, [`event`] holds the event that wakes waiting
-//! tasks, [`acquire`] holds the waiting reservation of capacity, [`clock`] holds the native and the
-//! injected clocks, and [`timer`] holds bounded timers. None of them needs a scheduler or driver. With the `local` feature, which turns on
-//! `driver` and `std`, the [`task`] module runs local tasks on a local owner.
+//! tasks, [`clock`] holds the native and the injected clocks, and [`timer`] holds bounded timers. None
+//! of them needs a scheduler or driver. With the `local` feature, which turns on `driver` and `std`,
+//! the [`task`] module runs local tasks on a local owner.
 //!
 //! With the `std` feature, the `blocking` module holds the bounded blocking service, which runs
 //! blocking host work on a fixed number of threads, and [`clock`] has the native clocks and the
@@ -68,7 +68,6 @@ macro_rules! hook {
     };
 }
 
-pub mod acquire;
 // The blocking service needs the threads of `std`.
 #[cfg(feature = "std")]
 pub mod blocking;
@@ -81,8 +80,6 @@ pub mod event;
     expect(dead_code, reason = "with no driver, only the exploration tests use the entries")
 )]
 mod completion;
-// The poll budget of the runtime leaves.
-mod coop;
 #[cfg(any(
     all(io_driver, unix),
     all(
@@ -140,6 +137,7 @@ mod uring;
 
 // By name, not `*`: a module of this crate with one of these names is then a
 // compile error, not a module that hides the shared one.
+use rstypes::coop;
 #[doc(inline)]
 pub use rstypes::{buffer, capacity, time};
 

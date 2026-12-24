@@ -1,6 +1,6 @@
-//! The wait handshake: one waiter cell for each waiting endpoint or future of a channel, a permit
-//! wait, an event, a one-shot, or a timer. The [`list`] module holds the waiters of an event or a
-//! permit wait in the order of their waits.
+//! The wait handshake: one waiter cell for each waiting endpoint or future of a channel, an event, a
+//! one-shot, or a timer. The [`list`] module holds the waiters of an event in the order of their
+//! waits.
 //!
 //! A wait registers interest, rechecks its condition, and only then parks. A publisher first
 //! changes the condition and then wakes the waiter. Thus a publication can come before the
@@ -47,8 +47,8 @@
 //! [`Waiter::poll_wait`] and [`Waiter::wait`] check the condition one time before any change of
 //! `state`, so that check has no order from `state`.
 //!
-//! The module has no documentation for users: it is private, and each channel, permit wait, and
-//! one-shot documents its own waits.
+//! The module has no documentation for users: it is private, and each channel, event, and one-shot
+//! documents its own waits.
 
 use core::task::{Context, Poll, Waker};
 

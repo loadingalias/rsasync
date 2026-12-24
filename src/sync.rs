@@ -20,11 +20,7 @@
 #[cfg(all(test, loom, feature = "std"))]
 pub(crate) use loom::thread;
 #[cfg(all(test, loom))]
-pub(crate) use loom::{
-    cell::UnsafeCell,
-    hint,
-    sync::{Arc, atomic},
-};
+pub(crate) use loom::{cell::UnsafeCell, hint, sync::Arc};
 #[cfg(all(not(all(test, loom)), not(feature = "std")))]
 pub(crate) use native::Mutex;
 #[cfg(all(not(all(test, loom)), feature = "std"))]
@@ -36,6 +32,49 @@ pub(crate) use {alloc::sync::Arc, core::hint, core::sync::atomic, native::Unsafe
 pub(crate) use loom::cell::MutPtr;
 #[cfg(all(not(all(test, loom)), feature = "driver"))]
 pub(crate) use native::MutPtr;
+
+/// The atomics of loom, each with a condition variable that every access notifies first, so that loom sees
+/// each race. The `sync` module of `rstypes` gives the reason.
+#[cfg(all(test, loom))]
+pub(crate) mod atomic {
+    pub(crate) use loom::sync::atomic::{Ordering, fence};
+    use loom::sync::{Condvar, atomic};
+
+    pub(crate) type AtomicBool = Raced<atomic::AtomicBool>;
+    pub(crate) type AtomicU8 = Raced<atomic::AtomicU8>;
+    pub(crate) type AtomicU32 = Raced<atomic::AtomicU32>;
+    pub(crate) type AtomicU64 = Raced<atomic::AtomicU64>;
+    pub(crate) type AtomicUsize = Raced<atomic::AtomicUsize>;
+    pub(crate) type AtomicI32 = Raced<atomic::AtomicI32>;
+    pub(crate) type AtomicPtr<T> = Raced<atomic::AtomicPtr<T>>;
+
+    #[derive(Debug)]
+    pub(crate) struct Raced<A> {
+        value: A,
+        accesses: Condvar,
+    }
+
+    impl<A> Raced<A> {
+        pub(crate) fn new<V>(value: V) -> Self
+        where
+            A: From<V>,
+        {
+            Self {
+                value: A::from(value),
+                accesses: Condvar::new(),
+            }
+        }
+    }
+
+    impl<A> core::ops::Deref for Raced<A> {
+        type Target = A;
+
+        fn deref(&self) -> &A {
+            self.accesses.notify_one();
+            &self.value
+        }
+    }
+}
 
 /// `thread_local!` for values with a constant start. The native form reads each value with no check
 /// of its state. The loom form of `thread_local!` takes no `const` block.

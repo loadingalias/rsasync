@@ -22,7 +22,7 @@ driver = ["std", "dep:rssocket"]
 # The local tasks of `rsasync::task`: a scheduler. Without it, the driver builds with no scheduler.
 # On Linux, macOS, and Windows, it also gives `rsasync::runtime`, whose workers take their
 # generators from rscrypto.
-local = ["driver", "dep:rscrypto"]
+local = ["driver", "dep:rscrypto", "rstypes/poll-budget"]
 # The movable tasks of `rsasync::task`: the work-stealing pool, its workers, and the I/O types of
 # `rsasync::movable`. A movable worker is an owner of `local`, as `block_on` is. Without it, a
 # build has no pool and no movable code.
