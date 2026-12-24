@@ -333,7 +333,7 @@ impl<T> Sender<T> {
             if state.closed {
                 return Err(ReserveError::Closed);
             }
-            if !state.sends.is_empty() || state.values.len() + state.reserved + count > state.capacity {
+            if !state.sends.is_empty() || state.values.len() + state.reserved > state.capacity - count {
                 return Err(ReserveError::Full);
             }
             state.reserved += count;
