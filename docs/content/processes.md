@@ -143,7 +143,9 @@ completion packet of the port, kills the child through the handle, and closes th
 reap.
 
 1. Start the child, and keep its process handle, an `OwnedHandle`. The handle needs `SYNCHRONIZE`,
-   `PROCESS_QUERY_LIMITED_INFORMATION`, and `PROCESS_TERMINATE`.
+   `PROCESS_QUERY_LIMITED_INFORMATION`, and `PROCESS_TERMINATE`. For a `std::process::Child`, take its
+   piped streams, and then call `OwnedHandle::from(child)`. `CommandExt::async_pipes(true)` opens those
+   streams for overlapped I/O, which step 4 needs.
 2. For a tree, give the Job Object that holds the child as `job`. Its handle needs
    `JOB_OBJECT_QUERY` and `JOB_OBJECT_TERMINATE`. To keep a handle of the job, give a duplicate
    (`OwnedHandle::try_clone`).
