@@ -146,20 +146,6 @@ impl End {
     }
 }
 
-/// Changes `word` to `change` of its value, with `order` on success, unless `change` gives `None`.
-/// Gives the value before the change. A refusal reads no data, so it has no order.
-fn update(word: &AtomicU32, order: Ordering, change: impl Fn(u32) -> Option<u32>) -> Option<u32> {
-    // Ordering: `Relaxed`: the exchange below checks the value.
-    let mut current = word.load(Ordering::Relaxed);
-    loop {
-        let next = change(current)?;
-        match word.compare_exchange_weak(current, next, order, Ordering::Relaxed) {
-            Ok(_) => return Some(current),
-            Err(actual) => current = actual,
-        }
-    }
-}
-
 struct Shared<T> {
     /// The written position and the flags, with the waiter of the receiver.
     written: End,
@@ -363,10 +349,13 @@ impl<T> Sender<T> {
         }
         // Ordering: `Relaxed`: the acceptance publishes no data. The total order of the word puts
         // it before or after a close, and a close after it reads the flag.
-        update(&self.shared.written.word, Ordering::Relaxed, |word| {
-            (word & CLOSED == 0).then_some(word | RESERVED)
-        })
-        .ok_or(ReserveError::Closed)?;
+        self.shared
+            .written
+            .word
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+                (word & CLOSED == 0).then_some(word | RESERVED)
+            })
+            .map_err(|_| ReserveError::Closed)?;
         Ok(Reservation {
             sender: self,
             count,
@@ -419,10 +408,13 @@ impl<T> Sender<T> {
         // Ordering: `Release` orders the writes of the slots before the load of the receiver.
         // `Acquire` reads the release of a waiting receiver, so its waker is registered. A refusal
         // reads no data, so `Relaxed`.
-        let changed = update(&shared.written.word, Ordering::AcqRel, |word| {
-            (word & refused == 0).then_some(next | (word & (CLOSED | ABORTED)))
-        });
-        let Some(word) = changed else {
+        let changed = shared
+            .written
+            .word
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+                (word & refused == 0).then_some(next | (word & (CLOSED | ABORTED)))
+            });
+        let Ok(word) = changed else {
             return false;
         };
         self.written = next;

@@ -128,18 +128,11 @@ impl InjectedClock {
     /// clock does not move.
     pub fn advance(&self, by: Duration) -> Result<Instant, TimeError> {
         let by = u64::try_from(by.as_nanos()).map_err(|_| TimeError::Overflow)?;
-        let mut nanos = self.0.nanos.load(Ordering::Relaxed);
-        loop {
-            let later = nanos.checked_add(by).ok_or(TimeError::Overflow)?;
-            match self
-                .0
-                .nanos
-                .compare_exchange_weak(nanos, later, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => return Ok(Instant::new(self.0.domain, later)),
-                Err(now) => nanos = now,
-            }
-        }
+        self.0
+            .nanos
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |nanos| nanos.checked_add(by))
+            .map(|nanos| Instant::new(self.0.domain, nanos + by))
+            .map_err(|_| TimeError::Overflow)
     }
 }
 

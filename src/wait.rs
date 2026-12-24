@@ -271,24 +271,15 @@ impl Mark {
     /// Counts a publication for the owner of `generation`, which is an end when `ended`, then wakes
     /// it. It changes nothing for another generation.
     pub(crate) fn publish(&self, generation: u64, ended: bool) {
-        // Ordering: `Relaxed`: the compare-exchange below reads the latest word.
-        let mut word = self.word.load(Ordering::Relaxed);
-        loop {
-            if word >> Self::GENERATION != generation {
-                return;
-            }
-            let end = if ended { Self::ENDED } else { 0 };
-            let next = word & !Self::COUNT | end | word.wrapping_add(1) & Self::COUNT;
-            // Ordering: `Release` publishes the data that the event tells of to the take of the count.
-            match self
-                .word
-                .compare_exchange_weak(word, next, Ordering::Release, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(actual) => word = actual,
-            }
+        let end = if ended { Self::ENDED } else { 0 };
+        // Ordering: `Release` publishes the data that the event tells of to the take of the count.
+        let counted = self.word.try_update(Ordering::Release, Ordering::Relaxed, |word| {
+            (word >> Self::GENERATION == generation)
+                .then_some(word & !Self::COUNT | end | word.wrapping_add(1) & Self::COUNT)
+        });
+        if counted.is_ok() {
+            self.waiter.wake();
         }
-        self.waiter.wake();
     }
 
     /// Keeps a mark for the next attempt of the consumer, with no wake.

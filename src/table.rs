@@ -669,30 +669,21 @@ impl Requests {
             return;
         };
         let own = u64::from(id.generation()) << 32 | QUEUED;
-        let mut word = entry.word.load(Ordering::Relaxed);
-        loop {
+        // AcqRel: see `Table::take_requests`.
+        let posted = entry.word.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
             let held = (word >> 32) as u32;
-            let new = if word == 0 {
-                own | bits
+            if word == 0 {
+                Some(own | bits)
             } else if held == id.generation() {
-                word | bits
-            } else if held.wrapping_sub(id.generation()).cast_signed() > 0 {
-                // The entry holds a newer operation of the slot: this request is stale.
-                return;
+                Some(word | bits)
             } else {
-                // The entry holds a stale request. It is in the list already.
-                own | bits
-            };
-            // AcqRel: see `Table::take_requests`.
-            match entry
-                .word
-                .compare_exchange_weak(word, new, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(now) => word = now,
+                // A newer operation of the slot makes this request stale. An older one left a stale
+                // request, which is in the list already.
+                let newer = held.wrapping_sub(id.generation()).cast_signed() > 0;
+                (!newer).then_some(own | bits)
             }
-        }
-        if word == 0 {
+        });
+        if posted == Ok(0) {
             self.link(id.index(), entry);
         }
     }

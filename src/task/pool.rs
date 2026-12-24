@@ -1108,24 +1108,18 @@ impl Pool {
 
     /// Reserves a slot for a spawn.
     fn admit(&self) -> Result<(), Reason> {
-        // Ordering: `Relaxed`: the compare-exchange below reads the latest word.
-        let mut current = self.admission.load(Ordering::Relaxed);
-        loop {
-            if current & CLOSED != 0 {
+        // Ordering: `AcqRel`: the admissions and the close have one order in this word. A closed word is
+        // above each number of slots.
+        let admitted = self.admission.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+            (word < u64::from(self.slots)).then_some(word + 1)
+        });
+        match admitted {
+            Ok(_) => Ok(()),
+            Err(word) if word & CLOSED == 0 => Err(Reason::NoSlot),
+            Err(_) => {
                 // A later local spawn must see the deadline published before this close.
                 atomic::fence(Ordering::Acquire);
-                return Err(Reason::Closed);
-            }
-            if current >= u64::from(self.slots) {
-                return Err(Reason::NoSlot);
-            }
-            // Ordering: `AcqRel`: the admissions and the close have one order in this word.
-            match self
-                .admission
-                .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => return Ok(()),
-                Err(actual) => current = actual,
+                Err(Reason::Closed)
             }
         }
     }
