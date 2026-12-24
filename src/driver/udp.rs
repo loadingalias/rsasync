@@ -636,11 +636,11 @@ pub(crate) enum Batch {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Progress {
     /// The completions to come.
-    pub(super) remaining: u32,
+    pub(super) remaining: usize,
     /// The completions that came.
-    pub(super) done: u32,
+    pub(super) done: usize,
     /// The datagrams that the batch sent or took, from the first.
-    pub(super) count: u32,
+    pub(super) count: usize,
     /// The error of the first entry that failed, when no datagram went or came.
     pub(super) error: Option<i32>,
 }
@@ -667,7 +667,7 @@ pub(super) fn batch_completion(held: &mut Held, result: i32, buffer: Option<Back
             (Ok(len), Batch::Receive(arrivals)) => {
                 // A datagram of no bytes can come with no selected buffer.
                 let buffer = buffer.unwrap_or_else(|| Backing::from(Vec::new()));
-                if let Some(Ok(received)) = arrivals.received(index as usize, len) {
+                if let Some(Ok(received)) = arrivals.received(index, len) {
                     let mut loan = WriteLoan::new(buffer);
                     // SAFETY: a slot of the pool has no initialized bytes, so the loan starts at the
                     // start of the buffer, where the kernel wrote the bytes that the result counts,
@@ -759,7 +759,7 @@ impl Driver {
     ) -> Result<Operation<'a, (io::Result<usize>, Datagrams)>, Refused<Datagrams>> {
         let entries = batch_entries(&datagrams);
         let resource = writer.as_mut().resource;
-        let fill = |datagrams, held: &mut Held| held.payload = batch(Batch::Send(datagrams), entries);
+        let fill = |datagrams, held: &mut Held| held.payload = batch(Batch::Send(datagrams));
         self.begin_entries(resource, Kind::SendBatch, entries, datagrams, fill, sent_batch)
     }
 
@@ -794,8 +794,8 @@ impl Driver {
         self.begin(resource, Kind::RecvSelectedFrom, (), fill_selected, selected_datagram)
     }
 
-    /// Receives up to `arrivals.capacity()` datagrams with their metadata. Only the first receive waits.
-    /// Each datagram takes a buffer from [`Driver::provide`] on arrival.
+    /// Receives up to `arrivals.capacity()` datagrams with their metadata. It waits only for the first
+    /// datagram, and for a buffer for it. Each datagram takes a buffer from [`Driver::provide`] on arrival.
     /// The future returns the count and `arrivals`.
     ///
     /// # Errors
@@ -809,10 +809,13 @@ impl Driver {
         arrivals: Arrivals,
     ) -> Result<Operation<'a, (io::Result<usize>, Arrivals)>, Refused<Arrivals>> {
         let entries = u32::try_from(arrivals.capacity()).unwrap_or(u32::MAX);
+        if let Some(selected) = &mut self.selected {
+            selected.deepen(entries);
+        }
         // The admission runs this last, so a refusal gives back the datagrams of the earlier batch.
         let fill = |mut arrivals: Arrivals, held: &mut Held| {
             arrivals.datagrams.clear();
-            held.payload = batch(Batch::Receive(arrivals), entries);
+            held.payload = batch(Batch::Receive(arrivals));
         };
         self.begin_entries(
             reader.as_mut().resource,
@@ -860,14 +863,11 @@ pub(super) fn batch_entries(datagrams: &Datagrams) -> u32 {
     u32::try_from(datagrams.sendable().unwrap_or(0)).unwrap_or(u32::MAX)
 }
 
-/// The payload of `batch` in `entries` entries.
-pub(super) fn batch(batch: Batch, entries: u32) -> Payload {
+/// The payload of `batch`, whose progress starts with its entries.
+pub(super) fn batch(batch: Batch) -> Payload {
     Payload::Batch {
         batch,
-        progress: Progress {
-            remaining: entries,
-            ..Progress::default()
-        },
+        progress: Progress::default(),
     }
 }
 

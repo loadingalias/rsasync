@@ -355,13 +355,11 @@ receive that waits takes the next free slot in the order of their waits. A cance
 the wait as they end each receive: the cancel gives `ECANCELED`, and the data stays in the socket for
 the next receive. The pool pays for this wake only while a receive waits.
 
-The kernel takes the slots of its ring in order. So the driver gives the kernel at most four turns
-of completions of free slots (four times `Config::completions_per_turn`), and at least 256, and
-keeps the other free slots. Each slot then comes back to the kernel while its memory is still in
-the cache. A pool of more than 256 slots can therefore find the ring empty while it has a free slot. The
-receive then waits only until the next turn gives the kernel more slots, and each empty ring
-doubles the slots that the kernel gets, up to the whole pool. A pool of 256 slots or fewer is
-always in the ring.
+The kernel takes the slots of its ring in order, so it uses each slot that the ring holds. The driver
+therefore gives the kernel only as many free slots as receives come at one time. The ring starts with
+one slot. When a receive finds the ring empty, it waits until the next turn, and from then on the ring
+holds two times more slots, up to the whole pool. So the memory of a slot comes back to the kernel while
+it is still in the cache, and a large pool uses more memory only after many receives came at one time.
 
 ### One multishot receive for each stream
 

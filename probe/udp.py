@@ -62,7 +62,7 @@ def check(row, workers, measured):
             "missing or extra segments")
     require(result["measured"] == per_second * row["window"] * workers, "wrong measured count")
     require((sum(counts[1:]) > 0) == (row["burst"] == "gro"), "wrong GRO delivery")
-    require(row["ready"]["shot"] == ("Multi" if row["mode"] == "multi" else "Single"), "wrong receive mode")
+    require(row["ready"]["shot"] == ("Multi" if row["mode"].startswith("multi") else "Single"), "wrong receive mode")
     require(result["p999"] >= result["p99"] > 0, "missing receive latency")
     require(result["charged_bytes"] == row["ready"]["charged_bytes"], "UDP charge remained after close")
     if row.get("stall"):
@@ -84,7 +84,7 @@ def receiver_filters(row, server, cpu):
     require(len(workers) == 1 and os.sched_getaffinity(workers[0]) == {cpu}, "expected one pinned UDP worker")
     row["worker_tid"] = tid = workers[0]
     row["worker_cpu"] = cpu
-    size = 1200 * (32 if row["burst"] == "gro" else 1) + (192 if row["mode"] == "multi" else 0)
+    size = 1200 * (32 if row["burst"] == "gro" else 1) + (192 if row["mode"].startswith("multi") else 0)
     # The waker can run on any CPU. Exclude failed links, cancellation and control entries.
     completion = ["-e", COMPLETE, "--filter", f"common_pid == {tid} && res == {size}"]
     # Count the same tracepoint in the kernel without reading the recording ring.
@@ -474,7 +474,7 @@ def verify(probe):
     """Exercise the real receive paths without collecting performance evidence."""
     modes = ["batch", "single", "caller", "movable-selected", "movable-caller"]
     if sys.platform == "linux":
-        modes.append("multi")
+        modes += ["multi", "multi-batch"]
     for mode in modes:
         burst = "gro" if sys.platform == "linux" else "32"
         row = dict(mode=mode, burst=burst, slots=128, slot_bytes=65728, warmup=0, window=1, seed=615, rate=16)
@@ -629,7 +629,7 @@ def series(data, args):
                 load=args.load, runs=[])
     plans = []
     for mode, size, slots in zip(args.modes, args.payload, args.slots, strict=True):
-        stride = size + (192 if mode == "multi" else 0)
+        stride = size + (192 if mode.startswith("multi") else 0)
         plans.append(dict(mode=mode, slot_bytes=stride, slots=slots, stall=args.stall, burst=args.burst))
     require(plans[0] != plans[1], "identical UDP paths")
     if args.equal_memory:
@@ -719,7 +719,8 @@ def main():
     parser.add_argument("revision")
     parser.add_argument("output", type=Path)
     parser.add_argument("--modes", nargs=2, default=("multi", "batch"),
-                        choices=("multi", "batch", "single", "caller", "movable-selected", "movable-caller"))
+                        choices=("multi", "multi-batch", "batch", "single", "caller", "movable-selected",
+                                 "movable-caller"))
     parser.add_argument("--payload", type=int, nargs=2, choices=(4096, 65536), default=(65536, 65536))
     parser.add_argument("--slots", type=int, nargs=2, default=(128, 128))
     parser.add_argument("--equal-memory", action="store_true")

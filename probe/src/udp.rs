@@ -212,6 +212,7 @@ fn send(offer: Offer, mut trace: Option<Trace>) -> Result<()> {
 enum Mode {
     Batch,
     Multi,
+    MultiBatch,
     Single,
     Caller,
     MovableSelected,
@@ -225,6 +226,14 @@ impl Mode {
 
     fn caller(self) -> bool {
         matches!(self, Self::Caller | Self::MovableCaller)
+    }
+
+    fn batch(self) -> bool {
+        matches!(self, Self::Batch | Self::MultiBatch)
+    }
+
+    fn multishot(self) -> bool {
+        matches!(self, Self::Multi | Self::MultiBatch)
     }
 }
 
@@ -242,6 +251,7 @@ impl Plan {
         let mode = match value::<String>(args, "mode")?.as_str() {
             "batch" => Mode::Batch,
             "multi" => Mode::Multi,
+            "multi-batch" => Mode::MultiBatch,
             "single" => Mode::Single,
             "caller" => Mode::Caller,
             "movable-selected" => Mode::MovableSelected,
@@ -251,7 +261,7 @@ impl Plan {
         let bytes: usize = value(args, "slot-bytes")?;
         let slots: NonZeroU32 = value(args, "slots")?;
         let payload = if offer.burst == Burst::Gro { 65536 } else { 4096 };
-        let prefix = if mode == Mode::Multi { 192 } else { 0 };
+        let prefix = if mode.multishot() { 192 } else { 0 };
         if !(payload + prefix..=131072).contains(&bytes) || !(16..=2048).contains(&slots.get()) {
             return Err("invalid UDP slot size or count".into());
         }
@@ -418,7 +428,7 @@ impl Flow {
     async fn local(&mut self) -> Result<()> {
         let mut socket = local::UdpSocket::bind(address(0), self.options())?.await??;
         self.ready.send(socket.local_addr().port())?;
-        if self.plan.mode == Mode::Batch {
+        if self.plan.mode.batch() {
             self.batch(&mut socket).await?;
         } else if self.plan.mode.caller() {
             self.poll_socket(|cx, spare| {
@@ -493,7 +503,7 @@ fn receive(plan: Plan, peers: &str, mut trace: Option<Trace>) -> Result<()> {
         return Err("trace one UDP flow at a time".into());
     }
     let workers = u32::try_from(ports.len())?;
-    let shot = if plan.mode == Mode::Multi {
+    let shot = if plan.mode.multishot() {
         Shot::Multi
     } else {
         Shot::Single

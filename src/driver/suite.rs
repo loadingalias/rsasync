@@ -128,7 +128,8 @@
 //!     `a_selected_buffer_is_decrypted_in_place_and_returns_to_its_ring_when_its_last_view_drops_elsewhere`
 //!     and `idle_connections_with_a_waiting_selecting_receive_hold_no_receive_buffer`. With no free
 //!     buffer: `a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns` and
-//!     `a_cancel_and_a_close_end_the_wait_of_a_selected_receive_for_a_buffer`.
+//!     `a_cancel_and_a_close_end_the_wait_of_a_selected_receive_for_a_buffer`. The slots in use:
+//!     `receives_use_only_about_as_many_slots_as_arrive_at_one_time`.
 //!   - Half-close: `a_half_close_ends_the_peer_receive_at_the_sent_count_and_local_receives_go_on`
 //!     and `a_half_close_on_a_failed_write_direction_sends_no_end_of_stream`.
 //!   - Zero-copy sends and their release notices have the ownership cases above.
@@ -158,8 +159,9 @@
 //!   - Truncation: `an_oversized_datagram_gives_the_truncation_outcome`.
 //!   - Receive into a selected buffer:
 //!     `a_selected_datagram_arrives_in_the_slot_of_the_pool_which_returns_at_its_drop`.
-//!   - Batches: `a_refused_datagram_ends_its_batch_and_the_report_counts_the_datagrams_before_it`
-//!     and `a_batch_receive_returns_several_datagrams_each_with_its_metadata`.
+//!   - Batches: `a_refused_datagram_ends_its_batch_and_the_report_counts_the_datagrams_before_it`,
+//!     `a_batch_receive_returns_several_datagrams_each_with_its_metadata`, and
+//!     `a_batch_receive_with_no_free_buffer_waits_until_a_buffer_returns`.
 //!   - Half-close: `a_half_close_of_a_udp_socket_refuses_and_changes_nothing`.
 //!   - Close (`law`): `a_dropped_receive_leaves_its_datagram_metadata_and_truncation_to_the_next_receive`.
 //! - Pipe
@@ -623,6 +625,8 @@ mod operation {
         tests => a_close_with_queued_regions_ends_and_gives_back_each_region_once,
         tests => a_send_error_of_the_queue_keeps_its_prefix_and_fails_the_write_direction,
         tests => a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
+        tests => a_batch_receive_with_no_free_buffer_waits_until_a_buffer_returns,
+        tests => receives_use_only_about_as_many_slots_as_arrive_at_one_time,
         tests => a_cancel_and_a_close_end_the_wait_of_a_selected_receive_for_a_buffer,
         tests => a_connected_stream_waits_for_late_bytes_and_for_room_to_send,
         tests => a_selected_buffer_is_decrypted_in_place_and_returns_to_its_ring_when_its_last_view_drops_elsewhere,

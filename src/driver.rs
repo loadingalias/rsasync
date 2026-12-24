@@ -458,8 +458,8 @@ impl Config {
     /// Selects how [`Driver::recv_selected_from`] receives UDP datagrams on io_uring.
     /// [`Shot::Single`] is the default. [`Shot::Multi`] reserves 192 bytes of each slot
     /// for the message header, address and metadata. Add these bytes to the largest payload.
-    /// Batches keep their linked submissions. Movable sockets use single receives.
-    /// [`Report::datagram_receives`] gives the mode in use.
+    /// [`Driver::recv_batch`] then takes its datagrams from the same receive. Movable sockets use
+    /// single receives. [`Report::datagram_receives`] gives the mode in use.
     #[must_use]
     pub const fn datagram_receives(self, datagram_receives: Shot) -> Self {
         Self {
@@ -908,8 +908,8 @@ pub(crate) enum Kind {
     RecvFrom,
     /// A receive of one datagram into a buffer that the kernel selects.
     RecvSelectedFrom,
-    /// A receive of several datagrams, one linked receive for each, into buffers that the kernel
-    /// selects.
+    /// A receive of several datagrams into buffers that the kernel selects: one linked receive for
+    /// each, or the multishot receive of the socket.
     RecvBatch,
     /// A send of one datagram, or of a batch of segments.
     SendTo,
@@ -2045,11 +2045,14 @@ struct Selected {
     datagrams: Shot,
     /// The buffers that the kernel ring holds.
     provided: u32,
-    /// The most buffers that the kernel ring holds: `RING_TURNS` turns of completions, and at
-    /// least `RING_MIN`. The kernel takes the buffers of the ring in order, so a ring of each free
-    /// slot gives the kernel and the driver a slot that they used last a whole pool ago, whose
-    /// memory left the cache. Each `ENOBUFS` doubles it, up to the whole pool.
+    /// The most buffers that the kernel ring holds. The kernel takes the buffers of the ring in
+    /// order, so it uses each of them, also when the load needs one at a time: a deep ring keeps
+    /// more memory in use, and gives a slot whose memory left the cache. So the ring starts with one
+    /// buffer, and [`grow`](Self::grow) finds the depth that the load needs.
     depth: u32,
+    /// Whether the last refill reached `depth`. An empty ring then needs more depth. Without it,
+    /// the pool has no free slot, and more depth gives none.
+    full: bool,
 }
 
 /// A selected receive of a stream that found no free buffer, and waits until a slot of the pool
@@ -2074,33 +2077,20 @@ impl Resources {
     }
 }
 
-/// The turns of completions of free buffers that the kernel ring of a driver starts with.
-const RING_TURNS: u32 = 4;
-
-/// The fewest free buffers that the kernel ring of a driver holds, when the pool has them.
-const RING_MIN: u32 = 256;
-
 impl Selected {
-    /// Takes each slot of `pool`, up to 32768, and gives each to a new provided ring of `ring`. The
-    /// shelf holds the buffer of each identifier, and the other slots stay in the pool, for the
-    /// refills.
-    fn new(
-        queue: &mut Queue,
-        mut pool: LocalPool,
-        per_turn: u32,
-        datagrams: Shot,
-        group: u16,
-    ) -> io::Result<(Self, tcp::Shelf)> {
+    /// A new provided ring of `queue` with an identifier for each free slot of `pool`, up to 32768.
+    /// The shelf holds the buffer of each identifier that the ring has, and the other slots stay in
+    /// the pool, for the refills.
+    fn new(queue: &mut Queue, mut pool: LocalPool, datagrams: Shot, group: u16) -> io::Result<(Self, tcp::Shelf)> {
         let mut buffers = Vec::new();
         while buffers.len() < 1 << 15 {
             let Ok(backing) = pool.acquire() else { break };
             buffers.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
-            buffers.push(Some(backing));
+            buffers.push(backing);
         }
         let count = u16::try_from(buffers.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
         let len = buffers
             .first()
-            .and_then(|buffer| buffer.as_ref())
             .and_then(|buffer| u32::try_from(buffer.capacity()).ok())
             .ok_or(io::ErrorKind::InvalidInput)?;
         // The memory comes before the buffer ring, so a refusal of the allocator provides nothing.
@@ -2110,8 +2100,9 @@ impl Selected {
         }
         #[cfg(not(linux_kernel))]
         let _unused = datagrams;
-        let mut shelf = tcp::Shelf::new(buffers).map_err(out_of_memory)?;
-        let depth = per_turn.saturating_mul(RING_TURNS).max(RING_MIN).min(u32::from(count));
+        // The slots go back to the pool, for the refills.
+        drop(buffers);
+        let mut shelf = tcp::Shelf::new(count).map_err(out_of_memory)?;
         let mut selected = Self {
             ring: queue.provide(count.next_power_of_two(), group)?,
             pool,
@@ -2119,28 +2110,11 @@ impl Selected {
             len,
             #[cfg(linux_kernel)]
             datagrams,
-            provided: depth,
-            depth,
+            provided: 0,
+            depth: 1,
+            full: false,
         };
-        for bid in 0..count {
-            if u32::from(bid) < depth
-                && let Some(buffer) = shelf.buffer(bid)
-            {
-                #[cfg(linux_kernel)]
-                if datagrams == Shot::Multi {
-                    udp::multishot::prepare(buffer);
-                }
-                selected.ring.add(bid, buffer.as_mut_ptr(), len);
-            }
-        }
-        // The slots of the other identifiers go back to the pool, and the identifiers wait for a
-        // refill, the lowest one last in the free list, so first.
-        for bid in (0..count).rev() {
-            if u32::from(bid) >= depth {
-                shelf.free(bid);
-            }
-        }
-        selected.ring.publish();
+        selected.refill(&mut shelf);
         Ok((selected, shelf))
     }
 
@@ -2172,6 +2146,7 @@ impl Selected {
         if added {
             self.ring.publish();
         }
+        self.full = self.provided == self.depth;
     }
 
     /// Pay for a wake only when this pool has a waiter. A racing return needs another turn.
@@ -2183,10 +2158,17 @@ impl Selected {
         false
     }
 
-    /// A receive found the kernel ring empty: the ring holds two times more buffers from now on,
-    /// up to the whole pool.
+    /// The ring holds at least `depth` buffers from now on, up to the whole pool.
+    fn deepen(&mut self, depth: u32) {
+        self.depth = self.depth.max(depth).min(self.identifiers);
+    }
+
+    /// A receive found the kernel ring empty: the ring holds two times more buffers from now on.
+    /// The other receives of the same burst that found it empty change nothing until the refill.
     fn grow(&mut self) {
-        self.depth = self.depth.saturating_mul(2).min(self.identifiers);
+        if core::mem::take(&mut self.full) {
+            self.deepen(self.depth.saturating_mul(2));
+        }
     }
 }
 
@@ -2776,13 +2758,7 @@ impl Driver {
             // Movable operations have no resource slot. A local record can wait without an operation.
             .try_reserve_exact(self.resources.slots.len().saturating_add(self.shared.entries.len()))
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        let (selected, shelf) = Selected::new(
-            &mut self.queue,
-            pool,
-            self.completions_per_turn,
-            self.report.datagram_receives(),
-            GROUP,
-        )?;
+        let (selected, shelf) = Selected::new(&mut self.queue, pool, self.report.datagram_receives(), GROUP)?;
         self.resources.shelf = shelf;
         self.selected = Some(selected);
         self.starved = starved;
@@ -2804,13 +2780,7 @@ impl Driver {
         #[cfg(linux_kernel)]
         if self.control.is_none() && self.report.probed().contains(Feature::IncrementalBufferRings) {
             let regions = Box::<StreamRegions>::try_new_uninit().map_err(out_of_memory)?;
-            let (buffers, shelf) = Selected::new(
-                &mut self.queue,
-                streams,
-                self.completions_per_turn,
-                Shot::Single,
-                crate::uring::REGIONS,
-            )?;
+            let (buffers, shelf) = Selected::new(&mut self.queue, streams, Shot::Single, crate::uring::REGIONS)?;
             if let Err(error) = self.provide(whole) {
                 drop(self.queue.release(buffers.ring));
                 return Err(error);
@@ -4103,27 +4073,6 @@ impl Driver {
                     return false;
                 }
             }
-            // A selected receive that found no free buffer waits until a slot of the pool returns,
-            // with no result. A cancel ends it, and a receive whose cancel came first ends with the
-            // cancel.
-            Kind::Selected | Kind::RecvSelectedFrom => {
-                let Some(selected) = self.selected.as_mut() else {
-                    return true;
-                };
-                #[cfg(linux_kernel)]
-                let selected = match &mut self.resources.regions {
-                    Some(regions) if tag.group == crate::uring::REGIONS => &mut regions.buffers,
-                    _ => selected,
-                };
-                selected.grow();
-                let mut cancelled = false;
-                slot.update(id, |held| cancelled = held.as_ref().is_some_and(|held| held.cancelled));
-                if !cancelled {
-                    self.resources.starve(&mut self.starved, Starved::Receive(id));
-                    return false;
-                }
-                event.result = -ECANCELED;
-            }
             // A send of each byte that sent only part of its bytes goes again with the rest, after
             // the harvest. Its last completion ends it.
             Kind::SendAll => {
@@ -4146,6 +4095,31 @@ impl Driver {
                 }
             }
             _ => {}
+        }
+        if !tag.kind.needs_pool() {
+            return true;
+        }
+        if cqe.res == -tcp::ENOBUFS
+            && let Some(selected) = &mut self.selected
+        {
+            #[cfg(linux_kernel)]
+            let selected = match &mut self.resources.regions {
+                Some(regions) if tag.group == crate::uring::REGIONS => &mut regions.buffers,
+                _ => selected,
+            };
+            selected.grow();
+        }
+        // A receive that found no free buffer, or a batch whose first receive found none, waits
+        // until a slot of the pool returns, with no result. A cancel ends it, and a receive whose
+        // cancel came first ends with the cancel.
+        if event.result == -tcp::ENOBUFS && !event.more {
+            let mut cancelled = false;
+            slot.update(id, |held| cancelled = held.as_ref().is_some_and(|held| held.cancelled));
+            if !cancelled {
+                self.resources.starve(&mut self.starved, Starved::Receive(id));
+                return false;
+            }
+            event.result = -ECANCELED;
         }
         true
     }

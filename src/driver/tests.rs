@@ -42,10 +42,10 @@ pub(crate) use super::process::windows_tests::{ends, role, run_role};
 use super::suite::{self, Backend};
 use super::{
     Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Error, Operation, OperationId, Reason,
-    Refused, SendCount, SendLimits, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket, WriteFailed,
+    Refused, SendCount, SendLimits, Shot, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket, WriteFailed,
 };
 #[cfg(linux_kernel)]
-use super::{Call, Feature, Features, Files, KEPT_BUFFERS, Route, Shot, eventfd, probe, sys};
+use super::{Call, Feature, Features, Files, KEPT_BUFFERS, Route, eventfd, probe, sys};
 #[cfg(unix)]
 use super::{Ended, PipeReader};
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, LocalPool, Release, WriteLoan};
@@ -4070,7 +4070,7 @@ fn starved_pool(backend: Backend) -> (Driver, Vec<(TcpStream, std::net::TcpStrea
 }
 
 /// Turns `driver` for about 100 ms, and checks that `receive` gives no result in that time.
-fn waits_for_a_buffer<T: core::fmt::Debug>(driver: &mut Driver, receive: &mut Operation<'_, io::Result<T>>) {
+fn waits_for_a_buffer<T: core::fmt::Debug>(driver: &mut Driver, receive: &mut Operation<'_, T>) {
     for _ in 0..20 {
         driver.turn().expect("a turn of the test driver works");
         let polled = Pin::new(&mut *receive).poll(&mut Context::from_waker(Waker::noop()));
@@ -4097,6 +4097,54 @@ pub(in crate::driver) fn a_selected_receive_with_no_free_buffer_waits_until_a_bu
     let buffer = drive(&mut driver, receive).unwrap().unwrap();
     assert_eq!(buffer.bytes(), b"fifth");
     returns.join().unwrap();
+}
+
+/// A batch receive that finds no free buffer waits until a buffer returns, as a receive of one
+/// datagram does. Then it gives the datagram that waited.
+pub(in crate::driver) fn a_batch_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
+    let (mut driver, mut holders) = starved_pool(backend);
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.send_to(b"waits", socket.local_addr()).unwrap();
+    let mut receive = driver.recv_batch(&mut socket, Arrivals::with_capacity(2)).unwrap();
+    waits_for_a_buffer(&mut driver, &mut receive);
+    drop(holders.pop());
+    let (count, arrivals) = drive(&mut driver, receive).unwrap();
+    assert_eq!(count.unwrap(), 1);
+    assert_eq!(arrivals.datagrams()[0].0.bytes(), b"waits");
+}
+
+/// The kernel uses the slots that the driver gives it in turn. So the driver gives it only as many
+/// as arrive at one time: after a burst of 8 receives, receives that come one at a time use a few
+/// slots of a pool of 64, whose memory stays in the cache, and not each slot of the pool.
+pub(in crate::driver) fn receives_use_only_about_as_many_slots_as_arrive_at_one_time(backend: Backend) {
+    let mut driver = suite::driver(Config::new(), backend);
+    let budget = Budget::new(NonZeroU64::new(1 << 13).unwrap());
+    let slot = Layout::from_size_align(64, 64).unwrap();
+    driver
+        .provide(LocalPool::new(&budget, NonZeroU32::new(64).unwrap(), slot).unwrap())
+        .unwrap();
+    let mut streams: Vec<_> = (0..8).map(|_| connected(&mut driver, "127.0.0.1:0")).collect();
+    let mut receives = Vec::new();
+    for (stream, peer) in &mut streams {
+        peer.write_all(b"burst").unwrap();
+        receives.push(driver.recv_selected(stream).unwrap());
+    }
+    for receive in receives {
+        assert_eq!(drive(&mut driver, receive).unwrap().unwrap().bytes(), b"burst");
+    }
+    let (stream, peer) = &mut streams[0];
+    let mut used = std::collections::BTreeSet::new();
+    for _ in 0..64 {
+        peer.write_all(b"one").unwrap();
+        let receive = driver.recv_selected(stream).unwrap();
+        used.insert(drive(&mut driver, receive).unwrap().unwrap().as_ptr().addr());
+    }
+    assert!(
+        used.len() <= 16,
+        "receives one at a time used {} slots of 64",
+        used.len()
+    );
 }
 
 /// A cancel and a close of a selected receive that waits for a free buffer end it with their
@@ -4687,54 +4735,57 @@ pub(in crate::driver) fn a_batch_larger_than_the_submission_queue_refuses_and_gi
 }
 
 /// A batch receive takes the datagrams that wait in one kernel entry, each into a buffer that the
-/// kernel selects, with its own metadata. Its report counts them.
+/// kernel selects, with its own metadata. Its report counts them. A multishot receive gives the
+/// same batch.
 pub(in crate::driver) fn a_batch_receive_returns_several_datagrams_each_with_its_metadata(backend: Backend) {
     let budget = Budget::new(NonZeroU64::new(4096).unwrap());
-    let mut driver = suite::driver(Config::new(), backend);
-    let slot = Layout::from_size_align(64, 64).unwrap();
-    driver
-        .provide(LocalPool::new(&budget, NonZeroU32::new(1).unwrap().saturating_add(3), slot).unwrap())
-        .unwrap();
-    let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
-    let mut receiver = udp(&mut driver, "127.0.0.1:0", METADATA);
-    // Windows refuses to send the CE codepoint (`WSAEINVAL`).
-    #[cfg(unix)]
-    let codepoints = [Ecn::Ect0, Ecn::Ect1, Ecn::Ce];
-    #[cfg(target_os = "windows")]
-    let codepoints = [Ecn::Ect0, Ecn::Ect1, Ecn::Ect0];
-    for (index, ecn) in codepoints.into_iter().enumerate() {
-        let datagram = Datagram {
-            ecn: Some(ecn),
-            ..Datagram::new(Lease::from(numbered(index, 10)), receiver.local_addr())
+    let slot = Layout::from_size_align(256, 64).unwrap();
+    for shot in [Shot::Single, Shot::Multi] {
+        let mut driver = suite::driver(Config::new().datagram_receives(shot), backend);
+        driver
+            .provide(LocalPool::new(&budget, NonZeroU32::new(4).unwrap(), slot).unwrap())
+            .unwrap();
+        let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+        let mut receiver = udp(&mut driver, "127.0.0.1:0", METADATA);
+        // Windows refuses to send the CE codepoint (`WSAEINVAL`).
+        #[cfg(unix)]
+        let codepoints = [Ecn::Ect0, Ecn::Ect1, Ecn::Ce];
+        #[cfg(target_os = "windows")]
+        let codepoints = [Ecn::Ect0, Ecn::Ect1, Ecn::Ect0];
+        for (index, ecn) in codepoints.into_iter().enumerate() {
+            let datagram = Datagram {
+                ecn: Some(ecn),
+                ..Datagram::new(Lease::from(numbered(index, 10)), receiver.local_addr())
+            };
+            let send = driver.send_to(&mut sender, datagram).unwrap();
+            drive(&mut driver, send).unwrap().0.unwrap();
+        }
+        #[cfg(target_vendor = "apple")]
+        wait_datagrams(&mut driver, &mut receiver, 3);
+        let receive = driver.recv_batch(&mut receiver, Arrivals::with_capacity(4)).unwrap();
+        let (count, arrivals) = drive(&mut driver, receive).unwrap();
+        assert_eq!(count.unwrap(), 3);
+        // A refusal gives the datagrams of the batch back: here a queue with fewer entries than the
+        // batch refuses it.
+        let mut small = suite::driver(Config::new().submissions(2), backend);
+        small
+            .provide(LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap())
+            .unwrap();
+        let mut other = udp(&mut small, "127.0.0.1:0", UdpOptions::default());
+        let Err(refused) = small.recv_batch(&mut other, arrivals) else {
+            panic!("a batch above the entries of the queue refuses");
         };
-        let send = driver.send_to(&mut sender, datagram).unwrap();
-        drive(&mut driver, send).unwrap().0.unwrap();
-    }
-    #[cfg(target_vendor = "apple")]
-    wait_datagrams(&mut driver, &mut receiver, 3);
-    let receive = driver.recv_batch(&mut receiver, Arrivals::with_capacity(4)).unwrap();
-    let (count, arrivals) = drive(&mut driver, receive).unwrap();
-    assert_eq!(count.unwrap(), 3);
-    // A refusal gives the datagrams of the batch back: here a queue with fewer entries than the
-    // batch refuses it.
-    let mut small = suite::driver(Config::new().submissions(2), backend);
-    small
-        .provide(LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap())
-        .unwrap();
-    let mut other = udp(&mut small, "127.0.0.1:0", UdpOptions::default());
-    let Err(refused) = small.recv_batch(&mut other, arrivals) else {
-        panic!("a batch above the entries of the queue refuses");
-    };
-    assert_eq!(refused.reason(), Reason::Queue);
-    let mut arrivals = refused.into_inner();
-    assert_eq!(arrivals.len(), 3, "the refusal gives each datagram of the batch back");
-    for (index, (buffer, received)) in arrivals.drain().enumerate() {
-        assert!(
-            buffer.bytes() == numbered(index, 10),
-            "a datagram arrived with other bytes"
-        );
-        assert_eq!(received.metadata.ecn, Some(codepoints[index]));
-        assert_eq!(received.source, sender.local_addr());
+        assert_eq!(refused.reason(), Reason::Queue);
+        let mut arrivals = refused.into_inner();
+        assert_eq!(arrivals.len(), 3, "the refusal gives each datagram of the batch back");
+        for (index, (buffer, received)) in arrivals.drain().enumerate() {
+            assert!(
+                buffer.bytes() == numbered(index, 10),
+                "a datagram arrived with other bytes"
+            );
+            assert_eq!(received.metadata.ecn, Some(codepoints[index]));
+            assert_eq!(received.source, sender.local_addr());
+        }
     }
 }
 
@@ -4812,7 +4863,7 @@ fn selected_udp_polls_return_the_worker_slot_and_the_datagram_facts() {
     let runtime = Runtime::builder()
         .movable_workers(1)
         .receive_buffers(Some(ReceiveBuffers::new(NonZeroU32::MIN, slot)))
-        .driver(Config::new().datagram_receives(super::Shot::Multi))
+        .driver(Config::new().datagram_receives(Shot::Multi))
         .build()
         .unwrap();
     let options = UdpOptions {
@@ -4827,7 +4878,7 @@ fn selected_udp_polls_return_the_worker_slot_and_the_datagram_facts() {
             let mut socket = crate::$mode::UdpSocket::bind(address, options).unwrap().await.unwrap().unwrap();
             let own = socket.local_addr();
             let slot = with_driver((), |driver, ()| {
-                driver.resources.shelf.buffer(0).unwrap().as_ptr().addr()
+                driver.resources.shelf.places[0].buffer.as_ref().unwrap().as_ptr().addr()
             }).unwrap();
             let first = poll_fn(|cx| Poll::Ready(socket.poll_recv_selected_from(cx))).await;
             assert!(first.is_pending());
@@ -4895,6 +4946,8 @@ fn multishot_udp_preserves_each_source_and_extent_after_drop() {
         let peer = std::net::UdpSocket::bind(address).unwrap();
         let other = std::net::UdpSocket::bind(address).unwrap();
         let local = socket.local_addr();
+        // The ring holds a slot for each of the three datagrams that come at one time.
+        driver.selected.as_mut().unwrap().deepen(3);
         let pending = driver.recv_selected_from(&mut socket).unwrap();
         driver.turn().unwrap();
         peer.send_to(b"first", local).unwrap();

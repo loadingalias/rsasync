@@ -1133,7 +1133,7 @@ impl Direction {
     ) -> Result<(), Refused<Datagrams>> {
         let entries = super::udp::batch_entries(&datagrams);
         self.begin(driver, fd, (Kind::SendBatch, entries), datagrams, |datagrams, held| {
-            held.payload = super::udp::batch(super::udp::Batch::Send(datagrams), entries);
+            held.payload = super::udp::batch(super::udp::Batch::Send(datagrams));
         })
     }
 

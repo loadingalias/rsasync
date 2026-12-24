@@ -457,6 +457,7 @@ python3 -u -I probe/udp.py "$revision" target/udp.json
    Apply the [common method](#common-method). One setting cannot qualify a new default.
 
 Use `--modes multi single`, `--modes single caller` or `--modes movable-selected movable-caller` for the other pairs.
+The mode `multi-batch` gives batches of up to 16 datagrams from one multishot receive.
 Use `--stall MICROS:EVERY` for movable worker stalls, with the interval in segments.
 Use `--burst 1` or `--burst 32` for separate datagrams. Set both payload sizes with `--payload` in bytes.
 Use `--slots` for both slot counts and `--equal-memory` to match total slot bytes across paths.

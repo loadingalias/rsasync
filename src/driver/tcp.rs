@@ -997,37 +997,32 @@ const NO_PLACE: u32 = u32::MAX;
 /// data and allocates nothing.
 #[derive(Debug, Default)]
 pub(super) struct Shelf {
-    places: Box<[Place]>,
+    pub(super) places: Box<[Place]>,
     /// The identifiers with no buffer, which a refill fills from the pool, the last one first.
     free: Vec<u16>,
 }
 
 /// The place of one identifier of the [`Shelf`].
 #[derive(Debug)]
-struct Place {
-    buffer: Option<Backing>,
+pub(super) struct Place {
+    pub(super) buffer: Option<Backing>,
     /// The next identifier of its list.
     next: u32,
 }
 
 impl Shelf {
-    /// A shelf of `buffers`, the buffer of each identifier, with no identifier free. It allocates
-    /// here, one time, or refuses.
-    pub(super) fn new(buffers: Vec<Option<Backing>>) -> Result<Self, core::alloc::AllocError> {
-        let mut places = Vec::new();
-        places
-            .try_reserve_exact(buffers.len())
-            .map_err(|_| core::alloc::AllocError)?;
-        places.extend(buffers.into_iter().map(|buffer| Place { buffer, next: NO_PLACE }));
+    /// A shelf of `count` free identifiers, which a refill takes from 0. It allocates here, one
+    /// time, or refuses.
+    pub(super) fn new(count: u16) -> Result<Self, core::alloc::AllocError> {
+        let mut free = crate::memory::room(usize::from(count))?;
+        free.extend((0..count).rev());
         Ok(Self {
-            free: crate::memory::room(places.len())?,
-            places: places.into_boxed_slice(),
+            places: crate::memory::items(u32::from(count), |_| Place {
+                buffer: None,
+                next: NO_PLACE,
+            })?,
+            free,
         })
-    }
-
-    /// The buffer of `bid`, while the identifier has one.
-    pub(super) fn buffer(&mut self, bid: u16) -> Option<&mut Backing> {
-        self.places.get_mut(usize::from(bid))?.buffer.as_mut()
     }
 
     /// Frees `bid` and drops its buffer, which goes back to its pool.
@@ -3850,7 +3845,8 @@ impl Driver {
         };
         let directions = &mut owned.directions;
         let receive = kind.reads_socket();
-        let here = receive && (!directions.shelved.is_empty() || directions.ended.is_some());
+        // A batch with no capacity has its result here too.
+        let here = receive && (kind == Kind::RecvBatch || !directions.shelved.is_empty() || directions.ended.is_some());
         // The kept state is last in the directions and is large, so the start reads only its
         // discriminant, and takes it only for an accept that gets its connection.
         let connection = kind == Kind::Accept && matches!(directions.kept, Some(Kept::Connection { .. }));
@@ -3904,7 +3900,7 @@ impl Driver {
         {
             owned.directions.awaiting = true;
             // After a failed cancel, the receive copies the next buffer.
-            if !matches!(kind, Kind::Selected | Kind::RecvSelectedFrom) {
+            if !kind.needs_pool() {
                 drop(self.cancel_armed(resource));
             }
             return true;
@@ -4006,7 +4002,7 @@ impl Driver {
     fn multishot(&self, kind: Kind) -> bool {
         match kind {
             Kind::Selected => self.report.receives() == Shot::Multi,
-            Kind::RecvSelectedFrom => self.report.datagram_receives() == Shot::Multi,
+            Kind::RecvSelectedFrom | Kind::RecvBatch => self.report.datagram_receives() == Shot::Multi,
             _ => false,
         }
     }
@@ -4025,7 +4021,7 @@ impl Driver {
         };
         let sqe = match kind {
             #[cfg(linux_kernel)]
-            Kind::RecvSelectedFrom => udp::multishot::submission(fd, group),
+            Kind::RecvSelectedFrom | Kind::RecvBatch => udp::multishot::submission(fd, group),
             _ => Sqe::recv_multishot(fd, group),
         };
         self.arm_entry(resource, fd, place, sqe)
@@ -4128,11 +4124,17 @@ impl Driver {
     fn start_batch(&mut self, id: OpId, fd: i32, place: Option<u32>) -> bool {
         let mut entries = Ok(0);
         self.hold(id, |held| {
-            entries = match held.payload.batch() {
-                Some(Batch::Send(datagrams)) => datagrams.sendable(),
-                Some(Batch::Receive(arrivals)) => Ok(arrivals.capacity()),
-                None => Ok(0),
-            };
+            if let Payload::Batch { batch, progress } = &mut held.payload {
+                entries = match batch {
+                    Batch::Send(datagrams) => datagrams.sendable(),
+                    Batch::Receive(arrivals) => Ok(arrivals.capacity()),
+                };
+                // A batch receive that waited for a free buffer starts at its first entry again.
+                *progress = udp::Progress {
+                    remaining: entries.unwrap_or(0),
+                    ..udp::Progress::default()
+                };
+            }
         });
         let entries = match entries {
             Ok(0) => {

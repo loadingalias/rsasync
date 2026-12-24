@@ -176,7 +176,8 @@ Size each slot with `Builder::receive_buffers` for the largest receive, includin
 
 Use `recv_selected_from` to process a payload in place. The result is `(Received, Backing)`.
 Drop the buffer and its views to return the slot. Without a pool, the call returns `Reason::Buffers`.
-When all slots are in use, a single receive waits. A [batch](#batches) can end early.
+When all slots are in use, the receive waits until a slot returns. A [batch](#batches) waits only when
+it found no slot for its first datagram. Otherwise it gives the datagrams that found a slot.
 
 On Linux io_uring, `Config::datagram_receives(Shot::Multi)` enables multishot receives for driver and local sockets.
 Check the [active mode](capability-report.md) with `Report::datagram_receives()`.
@@ -191,10 +192,12 @@ This leaves 3,904 payload bytes in a default slot. A slot of 192 bytes or less f
 
 At 128 slots per worker, single receives reserve 512 KiB, 4,800 KiB or 8 MiB for these payloads.
 Multishot adds 24 KiB per worker for the same payload space. These figures exclude pool bookkeeping.
+The kernel uses only [as many slots as datagrams come at one time](driver-only.md#receive-with-no-buffer-while-you-wait).
 
 The driver serves completed datagrams in order. An empty datagram has length zero and can end the kernel submission.
 The socket remains open. Keep polling for the next datagram.
-A batch takes queued datagrams first. A new batch submission still uses linked receives.
+A batch takes queued datagrams first, and then the datagrams of the same multishot receive. With
+`Shot::Single`, it submits one linked receive for each datagram of its capacity, also when fewer datagrams come.
 
 ### When to use multishot
 
@@ -206,8 +209,8 @@ Each burst contained 32 datagrams of 1,200 bytes. The load is a share of the low
 | --- | --- |
 | GRO, 90% load, 64 KiB of payload space per slot (`cfc149f`) | One receive delivered all 32 datagrams. CPU time per datagram fell 3.2% on x64 and 1.8% on ARM64. Both passed p99 and p99.9 checks. Socket memory was inconclusive. |
 | No GRO, 90% load, ARM64, 128 slots of 4,288 bytes each (`ea001f1`) | Both verified 241,376 datagrams/s. In a separate count, multishot used one submission for 8,448,160 datagrams. Single receives used one per datagram. CPU, tail latency, resident memory and socket memory were inconclusive. |
-| No GRO, 50% load, x64, the same slots (`cdac7ee`) | Both verified 189,376 datagrams/s. CPU time per datagram fell 5.0%. p99 rose from 71.6 to 80.5 µs and p99.9 from 82.7 to 90.6 µs. Both tail checks failed. |
-| No GRO, 50% load, ARM64, the same slots (`cdac7ee`) | Both verified 123,008 datagrams/s. CPU, tail latency and resident memory were inconclusive. |
+| No GRO, 50% load, x64, the same slots (`4b7cb0b`) | Both verified 194,080 datagrams/s. CPU time per datagram fell 5.3%. p99 rose from 77.5 to 80.1 µs and p99.9 from 86.8 to 88.6 µs. Both tail checks passed. |
+| No GRO, 50% load, ARM64, the same slots (`4b7cb0b`) | Both verified 191,712 datagrams/s. CPU time per datagram fell 13.8%. p99 rose from 91.4 to 98.5 µs, in 11 of 12 pairs. Tail latency and resident memory were inconclusive. |
 
 Without GRO, 90% load left the one sender core no reserve, so the later runs used 50%.
 
