@@ -74,7 +74,7 @@ struct Inner {
     waiters: List<Notice>,
     /// A notification of one that found no waiter.
     permit: bool,
-    /// The number of the notifications of all, which wraps.
+    /// The number of the notifications of all. One each nanosecond needs 584 years to overflow it.
     generation: u64,
 }
 
@@ -84,13 +84,6 @@ struct Notice {
     generation: u64,
     /// A notification of one ended the wait.
     one: bool,
-}
-
-/// Whether a waiter of generation `waiter` waited before the notification of all that made
-/// generation `notification`. The generations wrap, and a waiter in the list is at most a few
-/// generations old, so a distance of up to half the range is a waiter before.
-fn before(waiter: u64, notification: u64) -> bool {
-    (1..=1 << 63).contains(&notification.wrapping_sub(waiter))
 }
 
 impl Inner {
@@ -145,14 +138,14 @@ impl Event {
     /// this call does not end.
     pub fn notify_all(&self) {
         let mut inner = self.inner.lock();
-        inner.generation = inner.generation.wrapping_add(1);
+        inner.generation += 1;
         let generation = inner.generation;
         // A waiter joins with the generation of its join, so the list holds the waiters in the order of
         // their generations.
         serve(&self.inner, inner, |inner| {
             let ended = inner
                 .waiters
-                .end(|notice| before(notice.generation, generation).then_some(()));
+                .end(|notice| (notice.generation < generation).then_some(()));
             ended.map(|((), waker)| waker)
         });
     }

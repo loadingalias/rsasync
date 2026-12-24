@@ -44,6 +44,43 @@ fn a_notification_of_all_wakes_each_of_ten_thousand_waiters_once_and_no_later_wa
     assert_eq!((later_count.get(), poll(later, &later_waker)), (0, Poll::Pending));
 }
 
+/// A task in a loop waits again at once. A notification that ended this wait too could run for ever.
+#[cfg(feature = "std")]
+#[test]
+fn a_wait_that_starts_while_a_notification_of_all_runs_does_not_end() {
+    use std::sync::Barrier;
+
+    /// Its wake runs from one meeting at the barrier to the next one.
+    struct Meet(Barrier);
+
+    impl Wake for Meet {
+        fn wake(self: Arc<Self>) {
+            self.0.wait();
+            self.0.wait();
+        }
+    }
+
+    let event = Event::new();
+    let meet = Arc::new(Meet(Barrier::new(2)));
+    let (count, waker) = counter();
+    // The notification looks for more waiters only after the wakes of two.
+    let (mut first, mut second) = (pin!(event.wait()), pin!(event.wait()));
+    assert!(poll(first.as_mut(), &Waker::from(Arc::clone(&meet))).is_pending());
+    assert!(poll(second.as_mut(), Waker::noop()).is_pending());
+    std::thread::scope(|scope| {
+        let notifier = scope.spawn(|| event.notify_all());
+        meet.0.wait();
+        let mut later = pin!(event.wait());
+        let start = poll(later.as_mut(), &waker);
+        meet.0.wait();
+        notifier.join().unwrap();
+        assert_eq!(
+            (start, count.get(), poll(later, &waker)),
+            (Poll::Pending, 0, Poll::Pending)
+        );
+    });
+}
+
 /// The pattern of a waiter: make the future, check the condition, then await. A notification
 /// between the check and the first poll ends the wait.
 #[test]

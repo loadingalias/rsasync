@@ -422,7 +422,7 @@ impl<T> SendFuture<'_, T> {
 
     /// Sends the value, or waits with `waker`. With no waker, it only looks.
     #[expect(unsafe_code, reason = "the node of a pinned future joins the list")]
-    fn step(self: Pin<&mut Self>, mut waker: Option<Waker>) -> Poll<Result<(), SendError<T>>> {
+    fn step(self: Pin<&mut Self>, waker: Option<Waker>) -> Poll<Result<(), SendError<T>>> {
         // SAFETY: as in `cancel`.
         let Self { shared, node } = unsafe { self.get_unchecked_mut() };
         let mut guard = shared.state.lock();
@@ -448,7 +448,7 @@ impl<T> SendFuture<'_, T> {
         // The drop of a waker comes after the end of the lock.
         let _old = if result.is_some() {
             None
-        } else if let Some(waker) = waker.take() {
+        } else if let Some(waker) = waker {
             // SAFETY: the future is pinned, and its drop calls `leave`.
             unsafe { state.sends.wait(node, Join::Last, waker) }
         } else {
@@ -610,7 +610,7 @@ pub struct RecvFuture<'a, T> {
 impl<T> RecvFuture<'_, T> {
     /// Takes a value, or waits with `waker`. With no waker, it only looks.
     #[expect(unsafe_code, reason = "the node of a pinned future joins the list")]
-    fn step(self: Pin<&mut Self>, mut waker: Option<Waker>) -> Poll<Result<T, Closed>> {
+    fn step(self: Pin<&mut Self>, waker: Option<Waker>) -> Poll<Result<T, Closed>> {
         // SAFETY: nothing moves out of the future.
         let Self { shared, node } = unsafe { self.get_unchecked_mut() };
         let mut guard = shared.state.lock();
@@ -623,7 +623,7 @@ impl<T> RecvFuture<'_, T> {
         let _old = if ready {
             // SAFETY: only this channel has a list for the node.
             unsafe { state.receives.leave(node) }
-        } else if let Some(waker) = waker.take() {
+        } else if let Some(waker) = waker {
             // SAFETY: the future is pinned, and its drop calls `leave`.
             unsafe { state.receives.wait(node, state.join, waker) }
         } else {

@@ -58,8 +58,8 @@ mod streams;
 
 /// The bytes of each receive buffer.
 const BUFFER: usize = 16 << 10;
-/// The connections of each worker: 10,000 connections on 4 workers, with room.
-const CONNECTIONS: u32 = 4096;
+/// The connections of each worker: 10,000 connections on 2 workers, with room.
+const CONNECTIONS: u32 = 8192;
 /// The time of a burst of the movable work, and of the pause after it.
 const BURST: Duration = Duration::from_millis(100);
 /// The streams of one I/O burst, and the bytes of each of their sends.
@@ -829,23 +829,20 @@ async fn echo_movable(mut stream: movable::TcpStream, mut pool: Pool, stall: Opt
                 }
             }
         }
-        // Only a short send needs a view of the rest.
+        // Only a short send needs another one, for the rest.
         let mut lease = Lease::from(buffer);
         loop {
             let Ok(send) = stream.send(lease) else { break 'echo };
-            let Ok((Ok(count), returned)) = send.await else {
+            let Ok((Ok(count), mut returned)) = send.await else {
                 break 'echo;
             };
             if count == returned.initialized() {
                 break;
             }
-            if count == 0 {
+            if count == 0 || returned.narrow(count..).is_none() {
                 break 'echo;
             }
-            let Some(rest) = returned.view(count..) else {
-                break 'echo;
-            };
-            lease = rest;
+            lease = returned;
         }
     }
     if let Ok(close) = stream.close() {
