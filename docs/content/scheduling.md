@@ -99,7 +99,8 @@ came. The worker puts them in its queue and polls them in order. A wake of anoth
 time. So the worker wakes an idle one only when its queue holds more than 20 µs of work for each worker
 that runs, by the same mean time. A worker that parks at the same time can miss that wake: a park
 writes only the park word of its worker, and it looks at no other worker. The worker of the turn then
-runs the tasks, or the monitor moves them within its bound.
+runs the tasks, or the monitor moves them within its bound. So a load of few short tasks runs on fewer
+workers than the pool has. That saves wakes, and the load can take longer.
 
 ## CPU time of a movable request
 

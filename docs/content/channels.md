@@ -237,6 +237,12 @@ place of a wait is in its future, so a wait allocates nothing, and any number of
 waker runs under the lock, and no value drops under it. When the system stops a thread that holds the
 lock, the other endpoints wait until that thread runs again.
 
+Endpoints on different cores take turns at this lock. With four senders and four receivers that work
+for 0.2 µs on each value, one channel with 64 slots or more moved about 4 million values in a second on
+Graviton 4, 5 to 7 million on Granite Rapids, and 8 to 12 million on Zen 5. With one slot it moved 2 to 5
+million. When the work for one value takes less than about 1 µs, send several of them as one value, for
+example in a `Vec`, or give each worker its own channel.
+
 ## One-shot
 
 `rsasync::channel::oneshot` moves one value from one sender to one receiver, such as a reply, a
