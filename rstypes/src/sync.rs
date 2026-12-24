@@ -134,8 +134,21 @@ pub(crate) unsafe fn unbox<T>(value: NonNull<T>) -> T {
     moved
 }
 
-/// The longest spin of [`back_off`]: about 5 us. The hint of x86-64 takes several times as long as the one
-/// of AArch64.
+/// Loads `word` for an exchange that follows.
+///
+/// AArch64 first asks for the cache line for a write. A load alone gives a shared copy, and the exchange then
+/// asks for the line again. When another thread changes the word in between, the exchange fails. The baseline
+/// of x86-64 has no such hint.
+#[inline]
+pub(crate) fn load_to_exchange(word: &atomic::AtomicU64) -> u64 {
+    #[cfg(all(target_arch = "aarch64", not(all(test, loom))))]
+    core::hint::prefetch_write(word.as_ptr(), core::hint::Locality::L1);
+    // Ordering: `Relaxed`: the exchange checks the value.
+    word.load(atomic::Ordering::Relaxed)
+}
+
+/// The longest spin of [`back_off`]: 5 us on AArch64, where a hint takes 10 ns. On x86-64 a hint takes 9 to
+/// 45 ns, so the spin takes 0.6 to 3 us.
 const HINTS_MAX: u32 = if cfg!(target_arch = "x86_64") { 64 } else { 512 };
 
 /// Spins after try `round` of an exchange that failed, because another thread changed the word.

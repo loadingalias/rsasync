@@ -107,7 +107,7 @@ use core::ptr::NonNull;
 
 use crate::coop;
 use crate::sync::atomic::{AtomicU64, Ordering, fence};
-use crate::sync::{UnsafeCell, back_off, try_box, unbox};
+use crate::sync::{UnsafeCell, back_off, load_to_exchange, try_box, unbox};
 
 mod order;
 
@@ -194,8 +194,7 @@ impl State {
         let word = unsafe { &(*state.as_ptr()).word };
         let mut round = 0;
         let after = loop {
-            // Ordering: `Relaxed`: the exchange checks the value.
-            let now = word.load(Ordering::Relaxed);
+            let now = load_to_exchange(word);
             if now & (WAITING | LOCKED) == WAITING {
                 // SAFETY: the contract of this call.
                 amount = unsafe { Self::give_in_order(state, amount) };
@@ -397,7 +396,7 @@ impl Budget {
         let word = &self.state().word;
         let mut round = 0;
         loop {
-            let now = word.load(Ordering::Relaxed);
+            let now = load_to_exchange(word);
             let free = now & UNITS;
             if free < min {
                 return Err(Exhausted {

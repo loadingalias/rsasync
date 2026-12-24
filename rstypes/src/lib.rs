@@ -7,9 +7,9 @@
 //! Without the `std` feature, which is on by default, the crate needs only `core` and `alloc`.
 
 #![no_std]
-// `Arc::try_new` and `Box::try_new`: each allocation on a refusal path refuses, and does not abort
-// (docs/content/unstable-features.md).
+// The reason for each feature is in docs/content/unstable-features.md.
 #![feature(allocator_ext)]
+#![cfg_attr(all(target_arch = "aarch64", not(all(test, loom))), feature(hint_prefetch))]
 #![cfg_attr(
     all(target_os = "android", any(test, feature = "poll-budget")),
     expect(
