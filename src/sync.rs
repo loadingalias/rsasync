@@ -121,9 +121,9 @@ pub(crate) fn thread_waker() -> core::task::Waker {
 #[cfg(all(not(all(test, loom)), feature = "std"))]
 pub(crate) fn spin<R>(mut look: impl FnMut() -> Poll<R>) -> Poll<R> {
     const LONGEST: Duration = Duration::from_micros(5);
-    /// About 100 ns. More looks take the cache lines from the thread that the wait is for, and fewer looks
+    /// 80 to 360 ns. More looks take the cache lines from the thread that the wait is for, and fewer looks
     /// see its change later (R806).
-    const HINTS: u32 = if cfg!(target_arch = "x86_64") { 2 } else { 8 };
+    const HINTS: u32 = 8;
     let mut start = None;
     loop {
         let result = look();
