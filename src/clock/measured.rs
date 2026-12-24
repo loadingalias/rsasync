@@ -313,7 +313,14 @@ impl fmt::Display for SampleError {
     }
 }
 
-impl core::error::Error for SampleError {}
+impl core::error::Error for SampleError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Reply(error) => Some(error),
+            Self::Early(_) | Self::Refused(_) | Self::Invalid | Self::Timeout | Self::Kiss(_) => None,
+        }
+    }
+}
 
 /// The check of an NTP reply that failed, so the reply gave no sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

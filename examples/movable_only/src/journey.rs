@@ -132,7 +132,7 @@ async fn reply(mut stream: TcpStream) -> Result<(), Error> {
         if received? == 0 {
             break;
         }
-        stream.send(Lease::from(buffer))?.await?.0?;
+        stream.send_all(Lease::from(buffer))?.await?.0?;
     }
     stream.close()?.await?;
     Ok(())
@@ -142,7 +142,7 @@ async fn reply(mut stream: TcpStream) -> Result<(), Error> {
 async fn echo(address: SocketAddr, index: u32) -> Result<(), Error> {
     let mut stream = TcpStream::connect(address, TcpOptions::default())?.await??;
     let sent = message(index);
-    stream.send(Lease::from(sent.clone()))?.await?.0?;
+    stream.send_all(Lease::from(sent.clone()))?.await?.0?;
     let mut received = Vec::new();
     while received.len() < ECHO_BYTES {
         let (count, buffer) = stream.recv(Backing::from(Vec::with_capacity(ECHO_BYTES)))?.await?;
@@ -213,7 +213,7 @@ async fn tcp() -> Result<Vec<String>, Error> {
 
     // A receive whose future drops leaves the bytes that come later to the next receive.
     drop(server.recv(Backing::from(Vec::with_capacity(8)))?);
-    client.send(Lease::from(b"late".to_vec()))?.await?.0?;
+    client.send_all(Lease::from(b"late".to_vec()))?.await?.0?;
     let (received, buffer) = server.recv(Backing::from(Vec::with_capacity(8)))?.await?;
     received?;
     notes.push(format!(
@@ -225,7 +225,7 @@ async fn tcp() -> Result<Vec<String>, Error> {
     // the receive of the client fails, and then its send fails and gives its lease back. The
     // server first receives 2 of the bytes, so the rest are in its socket at the close. A send
     // ends when the kernel of the client takes its bytes, which can come to the peer later.
-    client.send(Lease::from(b"unread".to_vec()))?.await?.0?;
+    client.send_all(Lease::from(b"unread".to_vec()))?.await?.0?;
     server.recv(Backing::from(Vec::with_capacity(2)))?.await?.0?;
     server.close()?.await?;
     let (reset, _buffer) = client.recv(Backing::from(Vec::with_capacity(8)))?.await?;
@@ -235,7 +235,7 @@ async fn tcp() -> Result<Vec<String>, Error> {
     let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
     let (mut other, _peer) = listener.accept()?.await??;
     let mut retry = connect.await??;
-    retry.send(lease)?.await?.0?;
+    retry.send_all(lease)?.await?.0?;
     let (received, buffer) = other.recv(Backing::from(Vec::with_capacity(8)))?.await?;
     received?;
     notes.push(format!(

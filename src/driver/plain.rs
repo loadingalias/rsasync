@@ -1018,16 +1018,19 @@ impl Direction {
         self.recv(driver, fd, buffer).map(|()| None)
     }
 
-    /// Starts a send of `lease` on `socket`, with `driver` as its home. A stream that takes each
+    /// Starts a send of `lease` on `socket`, with `driver` as its home: one send of the kernel
+    /// ([`Kind::Send`]), or each byte of the lease ([`Kind::SendAll`]). A stream that takes each
     /// byte of an idle direction with no wait ends the send in this call: it gives the count and
-    /// the lease, and the driver records no operation (R429). A part of the bytes ends the send at
-    /// once too, as an operation, so that a drop of its future owes that count as a short send does.
+    /// the lease, and the driver records no operation (R429). A part of the bytes ends a
+    /// [`Kind::Send`] at once too, as an operation, so that a drop of its future owes that count as
+    /// a short send does. The operation of a [`Kind::SendAll`] sends the rest.
     #[inline]
     pub(crate) fn send(
         &mut self,
         driver: &mut Driver,
         fd: &PlainFd,
         lease: Lease,
+        kind: Kind,
     ) -> Result<Option<(usize, Lease)>, Refused<Lease>> {
         #[cfg(unix)]
         let copied = if self.sends_now(driver) && fd.medium == Medium::Stream {
@@ -1041,7 +1044,7 @@ impl Direction {
         };
         #[cfg(not(unix))]
         let copied = 0;
-        self.begin(driver, fd, (Kind::Send, 1), lease, |lease, held| {
+        self.begin(driver, fd, (kind, 1), lease, |lease, held| {
             held.payload = Payload::Lease(lease);
             held.copied = copied;
         })

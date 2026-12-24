@@ -53,7 +53,7 @@
 //!     let server = task::spawn_movable(async move {
 //!         let (mut stream, _peer) = listener.accept().ok()?.await.ok()?.ok()?;
 //!         let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64))).ok()?.await.ok()?;
-//!         let (sent, _lease) = stream.send(Lease::from(buffer)).ok()?.await.ok()?;
+//!         let (sent, _lease) = stream.send_all(Lease::from(buffer)).ok()?.await.ok()?;
 //!         stream.close().ok()?.await.ok()?;
 //!         Some((received.ok()?, sent.ok()?))
 //!     });
@@ -100,7 +100,7 @@ use crate::driver::{
     self, Accepted, Closed, Direction, Ended, Held, PlainFd, QueueHandle, Refused, Regions, SendLimits, TcpOptions,
 };
 use crate::driver::{ChildOptions, MovableChild, Peer, PipeEnd, Room, SignalChildError, Stale, Wait};
-use crate::driver::{Single, Want};
+use crate::driver::{Kind, Single, Want};
 use crate::local::{rewrap, submit_any};
 
 pub mod file;
@@ -314,12 +314,21 @@ impl TcpStream {
     /// As for [`TcpStream::recv`], with the lease.
     #[inline]
     pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
-        let Self {
-            socket, write, queue, ..
-        } = self;
-        let lease = unqueued(queue.as_ref(), lease)?;
-        let now = submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
-        Ok(Operation::sent(write, now))
+        send(&self.socket, &mut self.write, self.queue.as_ref(), lease, Kind::Send)
+    }
+
+    /// Sends each byte of `lease`, as
+    /// [`local::TcpStream::send_all`](crate::local::TcpStream::send_all) does, in as many sends of
+    /// the kernel as it takes. The worker that starts the send sends the rest while the task moves.
+    /// The future gives the length of the lease, and the lease. A drop of the future does not stop
+    /// the send, and a failure then fails the write direction.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::recv`], with the lease.
+    #[inline]
+    pub fn send_all(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        send(&self.socket, &mut self.write, self.queue.as_ref(), lease, Kind::SendAll)
     }
 
     /// Sends the bytes of `regions` in order, in one operation, as
@@ -694,9 +703,16 @@ impl IpcStream {
     ///
     /// As for [`TcpStream::recv`], with the lease.
     pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
-        let Self { socket, write, .. } = self;
-        let now = submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
-        Ok(Operation::sent(write, now))
+        send(&self.socket, &mut self.write, None, lease, Kind::Send)
+    }
+
+    /// Sends each byte of `lease`, as [`TcpStream::send_all`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::recv`], with the lease.
+    pub fn send_all(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        send(&self.socket, &mut self.write, None, lease, Kind::SendAll)
     }
 
     /// Sends the bytes of `regions` in order, in one operation, as [`TcpStream::send_vectored`]
@@ -885,9 +901,16 @@ impl PipeWriter {
     ///
     /// As for [`TcpStream::recv`], with the lease.
     pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
-        let Self { pipe, write } = self;
-        let now = submit_any(lease, |driver, lease| write.send(driver, pipe, lease))?;
-        Ok(Operation::sent(write, now))
+        send(&self.pipe, &mut self.write, None, lease, Kind::Send)
+    }
+
+    /// Sends each byte of `lease`, as [`TcpStream::send_all`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::recv`], with the lease.
+    pub fn send_all(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        send(&self.pipe, &mut self.write, None, lease, Kind::SendAll)
     }
 
     /// Sends the bytes of `regions` in order, in one operation, as
@@ -1217,10 +1240,16 @@ impl WriteHalf<'_> {
     ///
     /// As for [`TcpStream::send`].
     pub fn send(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
-        let Self { socket, write, queue } = self;
-        let lease = unqueued(*queue, lease)?;
-        let now = submit_any(lease, |driver, lease| write.send(driver, socket, lease))?;
-        Ok(Operation::sent(write, now))
+        send(self.socket, self.write, self.queue, lease, Kind::Send)
+    }
+
+    /// Sends each byte of `lease`, as [`TcpStream::send_all`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::send`].
+    pub fn send_all(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        send(self.socket, self.write, self.queue, lease, Kind::SendAll)
     }
 
     /// Sends the bytes of `regions` in order, as [`TcpStream::send_vectored`] does.
@@ -1285,10 +1314,25 @@ fn recv_selected<'a>(
     read: &'a mut Direction,
 ) -> Result<Operation<'a, io::Result<Backing>>, Refused<()>> {
     // A receive that the direction kept needs no driver.
-    if !read.resume_kept(driver::Kind::Selected) {
+    if !read.resume_kept(Kind::Selected) {
         submit_any((), |driver, ()| read.recv_selected(driver, socket))?;
     }
     Ok(Operation::borrowed(read, driver::received_selected))
+}
+
+/// Starts a send of `lease` on `socket` in its direction `write`, whose send queue is `queue`: one send
+/// of the kernel ([`Kind::Send`]), or each byte of the lease ([`Kind::SendAll`]).
+#[inline]
+fn send<'a>(
+    socket: &PlainFd,
+    write: &'a mut Direction,
+    queue: Option<&QueueHandle>,
+    lease: Lease,
+    kind: Kind,
+) -> Result<Operation<'a, (io::Result<usize>, Lease)>, Refused<Lease>> {
+    let lease = unqueued(queue, lease)?;
+    let now = submit_any(lease, |driver, lease| write.send(driver, socket, lease, kind))?;
+    Ok(Operation::sent(write, now, kind))
 }
 
 /// Starts a vectored send of `regions` on `socket` in its direction `write`, whose send queue is
@@ -1453,14 +1497,21 @@ impl<T> Operation<'static, T> {
 }
 
 impl<'a> Operation<'a, (io::Result<usize>, Lease)> {
-    /// The send of `write`, or its output when the send ended in its call with `now`.
+    /// The send of `write`, of `kind`, or its output when the send ended in its call with `now`.
     #[inline]
-    fn sent(write: &'a mut Direction, now: Option<(usize, Lease)>) -> Self {
+    fn sent(write: &'a mut Direction, now: Option<(usize, Lease)>, kind: Kind) -> Self {
         let place = match now {
             Some((sent, lease)) => Place::Sent(Some((Ok(sent), lease))),
             None => Place::Borrowed(write),
         };
-        Self::new(place, driver::sent)
+        Self::new(
+            place,
+            if kind == Kind::SendAll {
+                driver::sent_all
+            } else {
+                driver::sent
+            },
+        )
     }
 }
 

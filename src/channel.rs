@@ -47,7 +47,14 @@ impl fmt::Display for Refused {
     }
 }
 
-impl core::error::Error for Refused {}
+impl core::error::Error for Refused {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Budget(exhausted) => Some(exhausted),
+            Self::Zero | Self::TooLarge | Self::Allocation => None,
+        }
+    }
+}
 
 /// A refusal of a nonblocking send. The value comes back.
 #[derive(Clone, Copy, PartialEq, Eq)]

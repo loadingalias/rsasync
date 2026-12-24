@@ -109,7 +109,14 @@ impl fmt::Display for Invalid {
     }
 }
 
-impl core::error::Error for Invalid {}
+impl core::error::Error for Invalid {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Exhausted(exhausted) => Some(exhausted),
+            Self::Resolution | Self::Capacity | Self::Allocation => None,
+        }
+    }
+}
 
 /// Why [`Timers::insert`] made no timer. A refusal changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

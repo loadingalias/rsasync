@@ -87,7 +87,7 @@ async fn steps() -> Result<Vec<String>, Box<dyn Error>> {
     // One join runs a send and a receive together. Each future borrows a stream on the stack of
     // the task, and the check borrows the greeting there too.
     let greeting = String::from("hello");
-    let send = client.send(Lease::from(greeting.as_bytes().to_vec()))?;
+    let send = client.send_all(Lease::from(greeting.as_bytes().to_vec()))?;
     let receive = server.recv(Backing::from(Vec::with_capacity(16)))?;
     let (sent, received) = join!(send, receive).await;
     sent?.0?;
@@ -104,7 +104,7 @@ async fn steps() -> Result<Vec<String>, Box<dyn Error>> {
     ));
 
     // Partial progress, and the reuse of the buffer after the success.
-    client.send(Lease::from(b"hello".to_vec()))?.await?.0?;
+    client.send_all(Lease::from(b"hello".to_vec()))?.await?.0?;
     let (received, mut buffer) = server.recv(Backing::from(Vec::with_capacity(4)))?.await?;
     received?;
     lines.push(format!("partial: a receive into 4 bytes gave {:?}", text(&buffer)));
@@ -132,7 +132,7 @@ async fn steps() -> Result<Vec<String>, Box<dyn Error>> {
             First::Right(_received) => return Err("the receive with no data ended first".into()),
         }
     }
-    client.send(Lease::from(b"after".to_vec()))?.await?.0?;
+    client.send_all(Lease::from(b"after".to_vec()))?.await?.0?;
     let (received, buffer) = server.recv(Backing::from(Vec::with_capacity(16)))?.await?;
     received?;
     lines.push(format!(
@@ -151,7 +151,7 @@ async fn steps() -> Result<Vec<String>, Box<dyn Error>> {
     server.close()?.await?;
     client.close()?.await?;
     let (listener_two, mut again, mut sender) = pair().await?;
-    sender.send(lease)?.await?.0?;
+    sender.send_all(lease)?.await?.0?;
     let (received, buffer) = again.recv(Backing::from(Vec::with_capacity(16)))?.await?;
     received?;
     lines.push(format!(

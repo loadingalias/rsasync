@@ -110,6 +110,18 @@ impl PipeWriter {
         submit(lease, |driver, lease| driver.send(writer, lease)).map(Operation::home)
     }
 
+    /// Sends each byte of `lease`, as [`Driver::send_all`] does, in as many writes of the kernel as
+    /// it takes. The future gives the length of the lease, and the lease. A drop of the future does
+    /// not stop the send, and a failure then fails the write direction.
+    ///
+    /// # Errors
+    ///
+    /// As for [`PipeReader::recv`], with the lease.
+    pub fn send_all(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        let writer = &mut self.inner.resource;
+        submit(lease, |driver, lease| driver.send_all(writer, lease)).map(Operation::home)
+    }
+
     /// Sends the bytes of `regions` in order, in one operation, as [`Driver::send_vectored`] does.
     ///
     /// # Errors

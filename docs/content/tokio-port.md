@@ -64,7 +64,7 @@ Use `rsasync::movable` for the I/O of a movable task, and `rsasync::local` for t
 | `tokio::fs::File` | [`File`](files.md) | Each read and write gives its offset |
 | `read_buf(&mut bytes)` | `stream.recv_selected()?.await??` | The driver gives a buffer when data comes, so an idle connection holds none |
 | `into_split()` | `stream.split()` | The halves borrow the stream, so one task runs both directions |
-| `write_all(&bytes)` | `stream.send(lease)?.await?` in a loop | A send can take only the first part of the bytes. See `Connection::write` in the example |
+| `write_all(&bytes)` | `stream.send_all(lease)?.await?.0?` | The driver sends the rest of a partial send itself. `stream.send(lease)` is one `write` |
 | `BufWriter`, `flush` | A `Vec` with the whole reply, and one send | A send needs no flush |
 | `Bytes`, `BytesMut` | [`Lease`](buffer-ownership.md#share-bytes-with-leases-and-views), `Vec<u8>` | A clone of a `Lease` copies no byte |
 | `signal::ctrl_c()` | [`signal(Signal::INTERRUPT, Escalation::Never)?`](signals.md#use-signals-from-a-task) | The stream gives each later signal too |
@@ -135,6 +135,7 @@ The function drops the future that did not complete. Check that this loses nothi
 | `recv_selected()` | The next receive gives the bytes |
 | `recv(buffer)` | The next receive gives the new bytes. The buffer does not come back, so the bytes that it held before are lost |
 | `accept()` | The next accept gives the connection |
+| `send_all(lease)` | [The send runs on](tcp.md#send-each-byte) until each byte went |
 | `send(lease)` | [The send runs on](tcp.md#dropped-forgotten-and-cancelled-operations). A send of only a part of the bytes fails the write direction |
 | `Receiver::recv`, `Event::wait`, `Budget::acquire`, `task::timer` | The wait ends. No value, notification, or permit is lost |
 | `Sender::send(value)` | The value drops. `SendFuture::cancel` gives it back |

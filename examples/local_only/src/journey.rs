@@ -150,7 +150,7 @@ async fn tcp(notes: &Notes) -> Result<(), Box<dyn Error>> {
 
     // A receive whose future drops leaves the bytes that come later to the next receive.
     drop(server.recv(Backing::from(Vec::with_capacity(8)))?);
-    client.send(Lease::from(b"late".to_vec()))?.await?.0?;
+    client.send_all(Lease::from(b"late".to_vec()))?.await?.0?;
     let (received, buffer) = server.recv(Backing::from(Vec::with_capacity(8)))?.await?;
     received?;
     note(
@@ -215,7 +215,7 @@ async fn ipc(directory: &Path, notes: &Notes) -> Result<(), Box<dyn Error>> {
     let connect = IpcStream::connect(&path)?;
     let mut server = listener.accept()?.await??;
     let mut client = connect.await??;
-    client.send(Lease::from(b"hello".to_vec()))?.await?.0?;
+    client.send_all(Lease::from(b"hello".to_vec()))?.await?.0?;
     let (received, buffer) = server.recv(Backing::from(Vec::with_capacity(16)))?.await?;
     received?;
     let ours = server.peer()?.user() == std::fs::metadata(&path)?.uid();

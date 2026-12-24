@@ -42,16 +42,11 @@ impl Connection {
         }
     }
 
-    /// Sends `reply`. One send can take only the first part of the bytes, so the rest follows it.
+    /// Sends `reply`.
     pub(super) async fn write(&mut self, reply: &Reply<'_>) -> Result<(), Error> {
         let mut bytes = Vec::new();
         reply.write(&mut bytes)?;
-        let mut rest = Lease::from(bytes);
-        while rest.initialized() > 0 {
-            let sent;
-            (sent, rest) = self.stream.send(rest)?.await?;
-            rest.narrow(sent?..).ok_or("a send took more than its lease")?;
-        }
+        self.stream.send_all(Lease::from(bytes))?.await?.0?;
         Ok(())
     }
 }

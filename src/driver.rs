@@ -216,7 +216,7 @@ pub(crate) use ready::{Events, ReadyQueue};
 #[cfg(all(movable_io, linux_kernel))]
 pub(crate) use tcp::received_loan;
 #[cfg(movable_io)]
-pub(crate) use tcp::{received, received_selected, sent, sent_regions, shut};
+pub(crate) use tcp::{received, received_selected, sent, sent_all, sent_regions, shut};
 #[cfg(movable_io)]
 pub(crate) use udp::sent_datagram;
 #[cfg(any(local_io, movable_io))]
@@ -4071,14 +4071,19 @@ impl Driver {
                     }
                 });
             }
-            // A send of the drain of a movable send queue goes again with the regions that wait, at
-            // this home, after the harvest ([`plain::drained`]). Its last completion ends it.
+            // The drain of a movable send queue ([`plain::drained`]) and a movable send of each byte
+            // go again with the bytes that wait, at this home, after the harvest. The last
+            // completion ends the operation.
             #[cfg(movable_io)]
-            Kind::Queued if tag.resource.is_none() => {
+            Kind::Queued | Kind::SendAll if tag.resource.is_none() => {
                 let mut again = false;
                 slot.update(id, |held| {
                     if let Some(held) = held {
-                        again = plain::drained(held, cqe.res);
+                        again = if tag.kind == Kind::Queued {
+                            plain::drained(held, cqe.res)
+                        } else {
+                            tcp::sent_part(held, event)
+                        };
                     }
                 });
                 if again {

@@ -381,7 +381,14 @@ impl fmt::Display for PoolRefused {
     }
 }
 
-impl core::error::Error for PoolRefused {}
+impl core::error::Error for PoolRefused {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Budget(exhausted) => Some(exhausted),
+            Self::Layout | Self::Allocation => None,
+        }
+    }
+}
 
 /// A refusal to acquire: no slot of the pool is free. A refusal allocates nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

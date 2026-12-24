@@ -1035,7 +1035,7 @@ fn an_owner_wakes_at_each_wake_and_uses_no_cpu_time_without_one() {
 
 /// The bytes of a numbered stream from `start`: each byte is its position modulo 251, so a lost
 /// or a repeated run of bytes changes the bytes after it.
-pub(super) fn numbered(start: usize, len: usize) -> Vec<u8> {
+pub(crate) fn numbered(start: usize, len: usize) -> Vec<u8> {
     (start..start + len)
         .map(|position| u8::try_from(position % 251).expect("a remainder of 251 fits a byte"))
         .collect()

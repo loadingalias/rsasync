@@ -27,7 +27,7 @@ use super::{
     Child, Directory, File, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket,
 };
 use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
-use crate::driver::tests::{assert_waiting, held};
+use crate::driver::tests::{assert_waiting, held, numbered};
 use crate::driver::{
     Backend, Close, Config, Datagram, Datagrams, ECANCELED, Reason, SendCount, SendLimits, TcpOptions, UdpOptions,
 };
@@ -879,6 +879,40 @@ fn dropped_send(
     (runtime, peer, stream, resume)
 }
 
+/// The home of a send of each byte sends the rest of a lease that is larger than the buffers of the
+/// socket, while the task waits on the other worker: the peer reads only after the task moved. A
+/// send of each byte whose future drops at once runs on too, and the next send follows it. The peer
+/// reads each byte in order.
+fn the_home_of_a_movable_send_of_each_byte_sends_the_rest_also_after_its_drop(backend: Backend) {
+    const LEN: usize = 16 << 20;
+    let runtime = runtime(backend);
+    let (address, addressed) = mpsc::channel();
+    let (moved, step) = mpsc::channel();
+    let server = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let (_listener, mut stream) = accepted(address).await;
+            let home = thread::current().id();
+            let send = stream.send_all(Lease::from(numbered(0, LEN))).unwrap();
+            drop(leave().await);
+            moved.send(()).unwrap();
+            let (output, _) = elsewhere(home, send).await;
+            assert_eq!(output.unwrap().0.unwrap(), LEN);
+            drop(stream.send_all(Lease::from(numbered(LEN, LEN))).unwrap());
+            let (sent, _lease) = stream.send(Lease::from(b"next".to_vec())).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap(), 4);
+        })
+        .unwrap();
+    let mut peer = client(&addressed);
+    step.recv().unwrap();
+    let mut received = alloc::vec![0; 2 * LEN + 4];
+    peer.read_exact(&mut received).unwrap();
+    assert!(received[..2 * LEN] == numbered(0, 2 * LEN), "the peer read other bytes");
+    assert_eq!(&received[2 * LEN..], b"next");
+    assert_matches!(server.join_blocking(), Outcome::Completed(()));
+}
+
 /// The second worker waits for the completion of the dropped send before it sends its bytes.
 fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backend: Backend) {
     let (runtime, mut client, mut stream, resume) = dropped_send(backend, Delivery::Native);
@@ -1505,7 +1539,8 @@ fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
 /// local types. The receive and the send start at one worker and end on the other one: the test
 /// thread writes the bytes of the receive, and reads the bytes of the send, only after the task
 /// moved. The send has more bytes than a pipe holds, so it waits for the reader. Its count
-/// depends on the backend, and each count is exact.
+/// depends on the backend, and each count is exact. A send of each byte gives the length of its
+/// lease.
 fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     let runtime = runtime(backend);
     #[cfg(unix)]
@@ -1558,6 +1593,8 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
             regions.push(Lease::from(b"po".to_vec()));
             regions.push(Lease::from(b"ng".to_vec()));
             assert_eq!(writer.send_vectored(regions).unwrap().await.unwrap().0.unwrap(), 4);
+            let all = writer.send_all(Lease::from(alloc::vec![8; 1 << 20])).unwrap();
+            assert_eq!(all.await.unwrap().0.unwrap(), 1 << 20);
             writer.close().unwrap().await.unwrap();
             reader.close().unwrap().await.unwrap();
             sent
@@ -1577,7 +1614,9 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     let (sent_bytes, rest) = rest.split_at(sent);
     assert_eq!(first, b"first");
     assert!(sent_bytes.iter().all(|&byte| byte == 7));
-    assert_eq!(rest, b"pong");
+    let (pong, all) = rest.split_at(4);
+    assert_eq!(pong, b"pong");
+    assert!(all.len() == 1 << 20 && all.iter().all(|&byte| byte == 8));
 }
 
 /// R543: on IOCP, when the port of a worker cannot wait for the event of a send on a socket of
@@ -2586,6 +2625,7 @@ backends! {
     a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive,
     a_movable_udp_socket_keeps_its_polled_receive_and_send_between_polls,
     the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_order,
+    the_home_of_a_movable_send_of_each_byte_sends_the_rest_also_after_its_drop,
     a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction,
     a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread,
     a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_worker,

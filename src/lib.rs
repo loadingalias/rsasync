@@ -29,7 +29,7 @@
 //! | `adapter` | Give a TCP stream or a file to a crate that needs the I/O traits of `futures-io` or Tokio |
 //! | `hook` | Take the events of the runtime, for example for traces and metrics |
 //!
-//! A call that takes a value and cannot start gives the value back in a [`Refused`], with the reason.
+//! A spawn, an operation, or a job that cannot start gives your value back in a [`Refused`], with the reason.
 //!
 //! # Features
 //!

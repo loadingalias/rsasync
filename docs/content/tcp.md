@@ -740,12 +740,13 @@ only its operations have a home:
   with `ECANCELED`, and `id()` gives `None`. A close with no other operation of the stream needs no
   memory, so the budget never refuses it. When the runtime of the queue ends, a receive that waits
   there gives `Err(Ended)`. Under `Delivery::Controlled`, each receive is an operation.
-- On Linux and macOS, `send(lease)` and the `send(lease)` of a `WriteHalf` first try the send on
-  the worker that polls the task, with no wait, when no earlier operation of the write direction
+- On Linux and macOS, `send(lease)` and `send_all(lease)`, also of a `WriteHalf`, first try the send
+  on the worker that polls the task, with no wait, when no earlier operation of the write direction
   runs or left a result. When the stream takes each byte, the send ends in the call: its future is
   ready at its first poll, it holds no operation slot, and `id()` gives `None`. When the stream
-  takes a part of the bytes, the send ends at once with that count, as an operation, so a drop of
-  its future fails the write direction as for each short send. Under `Delivery::Controlled`, each
+  takes a part of the bytes, `send_all` sends the rest at its home. A `send` ends at once with that
+  count, as an operation, so a drop of its future fails the write direction as for each short send.
+  Under `Delivery::Controlled`, each
   send is an operation. On c7i.metal-48xl, with a movable echo server at 100,000 requests each
   second on 4 workers, this used 41% fewer user instructions and 6% less CPU for each request.
 
@@ -755,11 +756,11 @@ only its operations have a home:
 | `listener.accept()` | `Driver::accept` |
 | `TcpStream::connect(address, options)` | `Driver::connect` |
 | `TcpStream::adopt(fd)`: a connected TCP socket (`OwnedFd`, or `OwnedSocket` on Windows), for example of a `std::net::TcpStream` whose clone you keep | `Driver::adopt_stream`, with its refusal `Reason::NotTcp`, and `Reason::Budget` or `Reason::Allocation` for the memory of the stream. On Linux and macOS, it sets `O_NONBLOCK` of the open file description, which each handle of the socket shares. The stream has no home, so the adoption registers nothing: on Windows, the socket can stay on the port of another runtime, and no call of the stream completes there. A movable stream has no `into_fd` |
-| `stream.recv(backing)`, `stream.send(lease)`, `stream.send_vectored(regions)` | `Driver::recv`, `Driver::send`, `Driver::send_vectored` |
+| `stream.recv(backing)`, `stream.send(lease)`, `stream.send_all(lease)`, `stream.send_vectored(regions)` | `Driver::recv`, `Driver::send`, `Driver::send_all`, `Driver::send_vectored` |
 | `stream.recv_selected()` | `Driver::recv_selected`, into the provided buffers of the driver of the worker |
 | `stream.poll_recv_selected(cx)` | The same receive with no future: see [Share one stream among tasks](#share-one-stream-among-tasks) |
 | `stream.shutdown_write()` | `Driver::shutdown_write` |
-| `stream.split()` | `TcpStream::split`: a `movable::ReadHalf` (`recv`, `recv_selected`) and a `movable::WriteHalf` (`send`, `send_vectored`, `shutdown_write`) |
+| `stream.split()` | `TcpStream::split`: a `movable::ReadHalf` (`recv`, `recv_selected`) and a `movable::WriteHalf` (`send`, `send_all`, `send_vectored`, `shutdown_write`) |
 | `stream.options()`, `stream.set_options(options)` | `Driver::options`, `Driver::set_options`, with no driver |
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr`, with no driver |
 | `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()`, `stream.room(len)`, `stream.settled(end)`, and the same on `movable::WriteHalf` | The [send queue](#send-in-order-through-a-queue) of `Driver::set_send_limits`, charged to the budget of the runtime. One drain at a time sends the regions, at the worker where an admission started it, so the regions go in order while the task moves. `accepted`, `room`, and `settled` need no driver. A close and a drop of the stream cancel the drain at its home, and the close ends after its end |
@@ -796,7 +797,7 @@ runtime.block_on(async {
     let server = task::spawn_movable(async move {
         let (mut stream, _peer) = listener.accept().ok()?.await.ok()?.ok()?;
         let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64))).ok()?.await.ok()?;
-        let (sent, _lease) = stream.send(Lease::from(buffer)).ok()?.await.ok()?;
+        let (sent, _lease) = stream.send_all(Lease::from(buffer)).ok()?.await.ok()?;
         stream.close().ok()?.await.ok()?;
         Some((received.ok()?, sent.ok()?))
     });

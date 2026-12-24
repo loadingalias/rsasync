@@ -1508,7 +1508,8 @@ fn an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive(backend: 
 }
 
 /// Pipe ends that a task adopts run their operations with no driver argument, and the close of the
-/// write end is the end of the stream for the read end.
+/// write end is the end of the stream for the read end. A send of each byte of more than the pipe
+/// holds goes on while the task only receives.
 #[cfg(unix)]
 fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader(backend: Backend) {
     let runtime = Runtime::builder()
@@ -1520,6 +1521,14 @@ fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader(backend: Bac
             let (read, write) = std::io::pipe().unwrap();
             let mut reader = PipeReader::adopt(OwnedFd::from(read)).unwrap();
             let mut writer = PipeWriter::adopt(OwnedFd::from(write)).unwrap();
+            const LEN: usize = 1 << 20;
+            let send = writer.send_all(Lease::from(vec![7; LEN])).unwrap();
+            let mut received = 0;
+            while received < LEN {
+                let chunk = Backing::from(Vec::with_capacity(1 << 16));
+                received += reader.recv(chunk).unwrap().await.unwrap().0.unwrap();
+            }
+            assert_eq!(send.await.unwrap().0.unwrap(), LEN);
             let (sent, _lease) = writer.send(Lease::from(b"pipe".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 4);
             writer.close().unwrap().await.unwrap();

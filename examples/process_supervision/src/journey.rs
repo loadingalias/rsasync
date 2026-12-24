@@ -145,13 +145,8 @@ async fn exchange(child: &mut Child, input: &Lease) -> Result<(Backing, Backing)
 }
 
 /// Sends each byte of `input`, and then closes `stdin`: the child then reads the end of its input.
-/// A send can take part of its bytes, so the next send starts after them, with no copy.
 async fn feed(mut stdin: PipeWriter, input: &Lease) -> Result<(), Box<dyn Error>> {
-    let mut rest = input.clone();
-    while !rest.bytes().is_empty() {
-        let (sent, lease) = stdin.send(rest)?.await?;
-        rest = lease.view(sent?..).ok_or("a send gave a count larger than its bytes")?;
-    }
+    stdin.send_all(input.clone())?.await?.0?;
     stdin.close()?.await?;
     Ok(())
 }
