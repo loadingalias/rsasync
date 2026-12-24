@@ -358,8 +358,9 @@ the next receive. The pool pays for this wake only while a receive waits.
 The kernel takes the slots of its ring in order, so it uses each slot that the ring holds. The driver
 therefore gives the kernel only as many free slots as receives come at one time. The ring starts with
 one slot. When a receive finds the ring empty, it waits until the next turn, and from then on the ring
-holds two times more slots, up to the whole pool. So the memory of a slot comes back to the kernel while
-it is still in the cache, and a large pool uses more memory only after many receives came at one time.
+holds two times more slots, up to the whole pool. After 4,096 receives in which half of the ring stayed
+unused, the ring holds half as many. So the memory of a slot comes back to the kernel while it is still in
+the cache, and a large pool uses more memory only after many receives came at one time.
 
 ### One multishot receive for each stream
 

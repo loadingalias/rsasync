@@ -151,6 +151,11 @@ Pass the reported count to `Datagrams::advance` to keep only the unsent datagram
 Each datagram takes a [pool buffer](#select-a-buffer-on-arrival) on arrival.
 Use `Arrivals::drain` to take the buffers and metadata in order. The next accepted receive batch drops any you leave.
 
+On io_uring, select [multishot](#select-a-buffer-on-arrival) when you receive batches. A batch then takes its
+datagrams from one receive. With `Shot::Single`, a batch submits one linked receive for each datagram of its
+capacity, also when fewer datagrams come. On Linux 7.0 such a batch of 16 used 1.2 times the CPU time of
+multishot on x64, and 1.8 times on ARM64. On epoll, one `recvmmsg` takes the batch.
+
 A refusal returns the original batch through `Refused::into_inner`, including any earlier arrivals.
 Another driver gives `Reason::Resource` first. A receive without a pool gives `Reason::Buffers`.
 Allow one submission queue entry per send or receive. If you get `Reason::Queue`, drive pending work to free entries.
@@ -176,6 +181,8 @@ Size each slot with `Builder::receive_buffers` for the largest receive, includin
 
 Use `recv_selected_from` to process a payload in place. The result is `(Received, Backing)`.
 Drop the buffer and its views to return the slot. Without a pool, the call returns `Reason::Buffers`.
+A receive that waits holds no slot. On io_uring, a selected buffer cost the same CPU time as your own buffer
+in twelve comparisons on Linux 7.0: from 0.7% less to 1.2% more.
 When all slots are in use, the receive waits until a slot returns. A [batch](#batches) waits only when
 it found no slot for its first datagram. Otherwise it gives the datagrams that found a slot.
 
@@ -196,23 +203,24 @@ The kernel uses only [as many slots as datagrams come at one time](driver-only.m
 
 The driver serves completed datagrams in order. An empty datagram has length zero and can end the kernel submission.
 The socket remains open. Keep polling for the next datagram.
-A batch takes queued datagrams first, and then the datagrams of the same multishot receive. With
-`Shot::Single`, it submits one linked receive for each datagram of its capacity, also when fewer datagrams come.
+A batch takes queued datagrams first, and then the datagrams of the same multishot receive.
 
 ### When to use multishot
 
-Keep single receives unless multishot improves your workload. A lower submission count alone does not establish a CPU saving.
+Use multishot for [batches](#batches). For one datagram at a time, keep single receives unless multishot improves your workload.
+A lower submission count alone does not establish a CPU saving.
 The [loopback comparisons](../../probe/qualification.md#r615--udp-receive-modes) used one local io_uring worker on Linux 7.0.
 Each burst contained 32 datagrams of 1,200 bytes. The load is a share of the lower calibrated rate.
+Without GRO, the one sender core has no reserve at 90%, so those runs used 50%.
 
-| Setting | Multishot compared with single receives |
-| --- | --- |
-| GRO, 90% load, 64 KiB of payload space per slot (`cfc149f`) | One receive delivered all 32 datagrams. CPU time per datagram fell 3.2% on x64 and 1.8% on ARM64. Both passed p99 and p99.9 checks. Socket memory was inconclusive. |
-| No GRO, 90% load, ARM64, 128 slots of 4,288 bytes each (`ea001f1`) | Both verified 241,376 datagrams/s. In a separate count, multishot used one submission for 8,448,160 datagrams. Single receives used one per datagram. CPU, tail latency, resident memory and socket memory were inconclusive. |
-| No GRO, 50% load, x64, the same slots (`4b7cb0b`) | Both verified 194,080 datagrams/s. CPU time per datagram fell 5.3%. p99 rose from 77.5 to 80.1 µs and p99.9 from 86.8 to 88.6 µs. Both tail checks passed. |
-| No GRO, 50% load, ARM64, the same slots (`4b7cb0b`) | Both verified 191,712 datagrams/s. CPU time per datagram fell 13.8%. p99 rose from 91.4 to 98.5 µs, in 11 of 12 pairs. Tail latency and resident memory were inconclusive. |
+| Multishot in place of single receives | x64 | ARM64 |
+| --- | --- | --- |
+| GRO, 90% load, 64 KiB of payload space per slot | 2.6% less CPU time. p99 35.2 → 34.8 µs, p99.9 42.1 → 40.1 µs | 1.5% less CPU time. p99 16.6 → 17.0 µs, p99.9 19.6 → 19.9 µs |
+| No GRO, 50% load, slots of 4,288 bytes | 5.0% less CPU time. p99 78.0 → 81.4 µs, p99.9 86.1 → 89.3 µs | 15.2% less CPU time. p99 75.1 → 80.3 µs, p99.9 92.8 → 99.3 µs |
 
-Without GRO, 90% load left the one sender core no reserve, so the later runs used 50%.
+The latency checks passed on x64. On ARM64 they were inconclusive.
+Multishot uses more slots, because the kernel fills one for each datagram that comes between two turns.
+With slots of 64 KiB, it used up to 6 MB of the pool in one ARM64 run, and single receives up to 2.5 MB.
 
 ## Dropped, forgotten, and cancelled operations
 

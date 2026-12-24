@@ -2045,15 +2045,23 @@ struct Selected {
     datagrams: Shot,
     /// The buffers that the kernel ring holds.
     provided: u32,
-    /// The most buffers that the kernel ring holds. The kernel takes the buffers of the ring in
-    /// order, so it uses each of them, also when the load needs one at a time: a deep ring keeps
+    /// The most buffers that a refill gives the kernel ring. The kernel takes the buffers of the ring
+    /// in order, so it uses each of them, also when the load needs one at a time: a deep ring keeps
     /// more memory in use, and gives a slot whose memory left the cache. So the ring starts with one
-    /// buffer, and [`grow`](Self::grow) finds the depth that the load needs.
+    /// buffer, and follows the load: [`grow`](Self::grow) and [`refill`](Self::refill).
     depth: u32,
     /// Whether the last refill reached `depth`. An empty ring then needs more depth. Without it,
     /// the pool has no free slot, and more depth gives none.
     full: bool,
+    /// The buffers that the refills gave since the last look at the depth ([`RING_LOOK`]).
+    given: u32,
+    /// The fewest buffers that a refill found in the ring since the last look.
+    unused: u32,
 }
+
+/// The buffers that a ring gives between two looks at its depth. The first burst after a look can find
+/// the ring too small and wait one turn, so the looks are rare enough to stay out of p99.9.
+const RING_LOOK: u32 = 4096;
 
 /// A selected receive of a stream that found no free buffer, and waits until a slot of the pool
 /// returns, with no submission.
@@ -2113,6 +2121,8 @@ impl Selected {
             provided: 0,
             depth: 1,
             full: false,
+            given: 0,
+            unused: u32::MAX,
         };
         selected.refill(&mut shelf);
         Ok((selected, shelf))
@@ -2131,7 +2141,8 @@ impl Selected {
     /// each turn.
     #[inline(always)]
     fn refill(&mut self, shelf: &mut tcp::Shelf) {
-        let mut added = false;
+        let found = self.provided;
+        self.unused = self.unused.min(found);
         while self.provided < self.depth
             && let Some((bid, buffer)) = shelf.provide(|| self.pool.acquire().ok())
         {
@@ -2141,17 +2152,25 @@ impl Selected {
             }
             self.ring.add(bid, buffer.as_mut_ptr(), self.len);
             self.provided += 1;
-            added = true;
         }
-        if added {
+        self.full = self.provided >= self.depth;
+        if self.provided > found {
             self.ring.publish();
+            self.given += self.provided - found;
+            // After a stall, the ring can be deeper than the usual load needs.
+            if self.given >= RING_LOOK {
+                if self.unused >= self.depth / 2 {
+                    self.depth = (self.depth / 2).max(1);
+                }
+                (self.given, self.unused) = (0, u32::MAX);
+            }
         }
-        self.full = self.provided == self.depth;
     }
 
     /// Pay for a wake only when this pool has a waiter. A racing return needs another turn.
     fn wait(&mut self, waiting: [bool; 2], waker: &core::task::Waker) -> bool {
         if waiting[usize::from(self.ring.group())] {
+            self.grow();
             return self.pool.arm(waker) == Arm::Returned;
         }
         self.pool.disarm();
@@ -2163,8 +2182,8 @@ impl Selected {
         self.depth = self.depth.max(depth).min(self.identifiers);
     }
 
-    /// A receive found the kernel ring empty: the ring holds two times more buffers from now on.
-    /// The other receives of the same burst that found it empty change nothing until the refill.
+    /// A receive found the kernel ring empty, or still waits after a refill: the ring holds two times
+    /// more buffers from now on. The other receives of the same burst change nothing until the refill.
     fn grow(&mut self) {
         if core::mem::take(&mut self.full) {
             self.deepen(self.depth.saturating_mul(2));

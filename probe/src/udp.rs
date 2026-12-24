@@ -346,8 +346,9 @@ impl Flow {
         for (offset, packet) in bytes.as_chunks::<SEGMENT>().0.iter().enumerate() {
             let index = first + offset as u64;
             let word = (offer.seed ^ index).to_le_bytes();
-            if packet.as_chunks::<8>().0.iter().any(|&seen| seen != word) {
-                return Err(format!("missing, reordered or corrupt UDP segment {index}").into());
+            if let Some(&seen) = packet.as_chunks::<8>().0.iter().find(|&&seen| seen != word) {
+                let came = offer.seed ^ u64::from_le_bytes(seen);
+                return Err(format!("UDP segment {came} came in place of {index}").into());
             }
         }
         let end = offer.now();

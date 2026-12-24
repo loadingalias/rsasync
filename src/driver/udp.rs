@@ -796,7 +796,9 @@ impl Driver {
 
     /// Receives up to `arrivals.capacity()` datagrams with their metadata. It waits only for the first
     /// datagram, and for a buffer for it. Each datagram takes a buffer from [`Driver::provide`] on arrival.
-    /// The future returns the count and `arrivals`.
+    /// The future returns the count and `arrivals`. On io_uring, a batch costs less CPU time with the
+    /// multishot receive of [`Config::datagram_receives`](super::Config::datagram_receives): without it, a
+    /// batch submits one receive for each place of `arrivals`.
     ///
     /// # Errors
     ///

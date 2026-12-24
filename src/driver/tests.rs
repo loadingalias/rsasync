@@ -4115,8 +4115,9 @@ pub(in crate::driver) fn a_batch_receive_with_no_free_buffer_waits_until_a_buffe
 }
 
 /// The kernel uses the slots that the driver gives it in turn. So the driver gives it only as many
-/// as arrive at one time: after a burst of 8 receives, receives that come one at a time use a few
-/// slots of a pool of 64, whose memory stays in the cache, and not each slot of the pool.
+/// as arrive at one time. A burst of 32 receives ends in a few turns, because each turn gives two times
+/// more slots than the one before. After the burst, receives that come one at a time use fewer and fewer
+/// slots of the pool, so their memory stays in the cache.
 pub(in crate::driver) fn receives_use_only_about_as_many_slots_as_arrive_at_one_time(backend: Backend) {
     let mut driver = suite::driver(Config::new(), backend);
     let budget = Budget::new(NonZeroU64::new(1 << 13).unwrap());
@@ -4124,27 +4125,40 @@ pub(in crate::driver) fn receives_use_only_about_as_many_slots_as_arrive_at_one_
     driver
         .provide(LocalPool::new(&budget, NonZeroU32::new(64).unwrap(), slot).unwrap())
         .unwrap();
-    let mut streams: Vec<_> = (0..8).map(|_| connected(&mut driver, "127.0.0.1:0")).collect();
+    let mut streams: Vec<_> = (0..32).map(|_| connected(&mut driver, "127.0.0.1:0")).collect();
     let mut receives = Vec::new();
     for (stream, peer) in &mut streams {
         peer.write_all(b"burst").unwrap();
         receives.push(driver.recv_selected(stream).unwrap());
     }
-    for receive in receives {
-        assert_eq!(drive(&mut driver, receive).unwrap().unwrap().bytes(), b"burst");
+    // Each peer's data arrives before the first turn.
+    thread::sleep(core::time::Duration::from_millis(20));
+    let mut turns = 0;
+    while !receives.is_empty() {
+        let before = receives.len();
+        driver.turn().unwrap();
+        receives.retain_mut(|receive| {
+            Pin::new(receive)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        });
+        turns += usize::from(receives.len() < before);
     }
+    assert!(turns <= 8, "a burst of 32 receives took {turns} turns");
     let (stream, peer) = &mut streams[0];
-    let mut used = std::collections::BTreeSet::new();
-    for _ in 0..64 {
-        peer.write_all(b"one").unwrap();
-        let receive = driver.recv_selected(stream).unwrap();
-        used.insert(drive(&mut driver, receive).unwrap().unwrap().as_ptr().addr());
+    for (receives, most) in [(64, 40), (5 << 12, 40), (64, 4)] {
+        let mut used = std::collections::BTreeSet::new();
+        for _ in 0..receives {
+            peer.write_all(b"one").unwrap();
+            let receive = driver.recv_selected(stream).unwrap();
+            used.insert(drive(&mut driver, receive).unwrap().unwrap().as_ptr().addr());
+        }
+        assert!(
+            used.len() <= most,
+            "{receives} receives one at a time used {} slots of 64",
+            used.len()
+        );
     }
-    assert!(
-        used.len() <= 16,
-        "receives one at a time used {} slots of 64",
-        used.len()
-    );
 }
 
 /// A cancel and a close of a selected receive that waits for a free buffer end it with their
