@@ -37,6 +37,7 @@ An empty selection fails. Check the count of tests that ran. Nextest excludes or
 2. Put a test in `#[cfg(all(test, loom))] mod explore` beside the production code.
 3. Call the real operations in a Loom model. Start peers with `loom::thread::spawn`.
 4. Check the result, including any required wake or release. An extra poll can hide a lost wake.
+5. Make the named failure in a scratch copy, and run the test there. If the test passes, it does not reach the race.
 
 ## The `sync` module
 
