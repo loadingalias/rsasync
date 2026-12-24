@@ -1450,7 +1450,7 @@ impl Driver {
         };
         let tree = options.tree;
         let fill = |command, held: &mut Held| {
-            let waiter = reservation.send_spawn(SpawnJob { command, tree });
+            let waiter = reservation.send(SpawnJob { command, tree });
             held.payload = Payload::Spawn { waiter, child: None };
         };
         match self.open(self.tag(None, Kind::Spawn(index)), 0, command, fill) {

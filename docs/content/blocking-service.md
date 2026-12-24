@@ -200,7 +200,7 @@ start never needs more of the budget:
 | The service and its queue | Their size in memory | When the service, each submitter, and each thread are gone |
 | The stack of each thread | `Config::stack` | When that thread ends, also after a drop of the service with no teardown. The stop of the service ends the charge of each thread that did not start |
 | Each job | The size of the job in memory | When the job returns |
-| The result of each job | The size of the result in memory | When the waiter and the job are both done with it |
+| The result of each job | The size of the result in memory | When the job ended and the waiter dropped |
 
 The budget does not count what a job allocates, the stack that it uses, or a rounding of the stack
 size by the platform. Keep headroom in the budget for them, or charge them in your own code.

@@ -94,23 +94,23 @@
 use core::alloc::Layout;
 use core::fmt;
 use core::future::Future;
-use core::mem::{ManuallyDrop, MaybeUninit};
+use core::mem::{self, ManuallyDrop, MaybeUninit};
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 
 use alloc::boxed::Box;
 
 use super::{Aborted, Closed, Refused, ReserveError, SendError, TryRecvError, TrySendError};
 use crate::capacity::{Budget, Permit};
 use crate::memory::items;
-#[cfg(feature = "std")]
-use crate::sync::thread;
 use crate::sync::{
     Arc, UnsafeCell, arc_size,
     atomic::{AtomicU32, Ordering},
     try_arc,
 };
 use crate::wait::Waiter;
+#[cfg(feature = "std")]
+use crate::wait::block;
 
 /// The bits of a position in each word. A position is below two times the capacity.
 const POSITION: u32 = (1 << 28) - 1;
@@ -344,16 +344,8 @@ impl<T> Sender<T> {
     /// value back in [`SendError`].
     #[cfg(feature = "std")]
     pub fn send_blocking(&mut self, value: T) -> Result<(), SendError<T>> {
-        let mut waits = false;
-        let mut value = value;
-        loop {
-            match self.send_step(value, &mut waits, Waiter::register_thread) {
-                Ok(result) => return result,
-                Err(back) => value = back,
-            }
-            // A wake can come before the park: the park then returns at once.
-            thread::park();
-        }
+        let mut send = self.send(value);
+        block(|waker| send.step(waker))
     }
 
     /// Reserves `count` free slots, which the [`Reservation`] fills and then publishes. An
@@ -440,35 +432,6 @@ impl<T> Sender<T> {
         true
     }
 
-    /// One step of a waiting send: sends `value`, or registers with `register`, rechecks, and
-    /// gives the value back to wait for a wake.
-    fn send_step(
-        &mut self,
-        value: T,
-        waits: &mut bool,
-        register: impl FnOnce(&Waiter),
-    ) -> Result<Result<(), SendError<T>>, T> {
-        if self.free(1) == 0 && !self.closed() {
-            register(&self.shared.read.waiter);
-            *waits = true;
-            // Ordering: `Release` orders the registration before the receive that reads the bit.
-            // `Acquire` reads the release of each receive before it, as in `free`.
-            self.read = self.shared.read.word.fetch_or(SENDER_WAITS, Ordering::AcqRel) & POSITION;
-            if self.free(1) == 0 && !self.closed() {
-                return Err(value);
-            }
-        }
-        if *waits {
-            self.unwait();
-            *waits = false;
-        }
-        Ok(if self.free(1) == 0 {
-            Err(SendError(value))
-        } else {
-            self.send_free(value).map_err(SendError)
-        })
-    }
-
     /// Ends the interest of a wait. A receive that cleared the bit wakes the waiter itself.
     fn unwait(&self) {
         let shared = &*self.shared;
@@ -510,6 +473,35 @@ impl<T> SendFuture<'_, T> {
     pub fn cancel(mut self) -> Option<T> {
         self.value.take()
     }
+
+    /// Sends the value, or registers `waker` and rechecks. With no waker, it only looks.
+    fn step(&mut self, waker: Option<&Waker>) -> Poll<Result<(), SendError<T>>> {
+        let sender = &mut *self.sender;
+        if sender.free(1) == 0 && !sender.closed() {
+            let Some(waker) = waker else {
+                return Poll::Pending;
+            };
+            sender.shared.read.waiter.register(waker);
+            self.waits = true;
+            // Ordering: `Release` orders the registration before the receive that reads the bit.
+            // `Acquire` reads the release of each receive before it, as in `free`.
+            sender.read = sender.shared.read.word.fetch_or(SENDER_WAITS, Ordering::AcqRel) & POSITION;
+            if sender.free(1) == 0 && !sender.closed() {
+                return Poll::Pending;
+            }
+        }
+        if mem::take(&mut self.waits) {
+            sender.unwait();
+        }
+        let Some(value) = self.value.take() else {
+            return Poll::Pending;
+        };
+        Poll::Ready(if sender.free(1) == 0 {
+            Err(SendError(value))
+        } else {
+            sender.send_free(value).map_err(SendError)
+        })
+    }
 }
 
 // The future never pins its value: it moves the value into a slot.
@@ -520,21 +512,7 @@ impl<T> Future for SendFuture<'_, T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        crate::coop::poll(cx, |cx| {
-            let Some(value) = this.value.take() else {
-                return Poll::Pending;
-            };
-            match this
-                .sender
-                .send_step(value, &mut this.waits, |waiter| waiter.register(cx.waker()))
-            {
-                Ok(result) => Poll::Ready(result),
-                Err(value) => {
-                    this.value = Some(value);
-                    Poll::Pending
-                }
-            }
-        })
+        crate::coop::poll(cx, |cx| this.step(Some(cx.waker())))
     }
 }
 
@@ -662,14 +640,8 @@ impl<T> Receiver<T> {
     /// and no value is left or can still come.
     #[cfg(feature = "std")]
     pub fn recv_blocking(&mut self) -> Result<T, Closed> {
-        let mut waits = false;
-        loop {
-            if let Some(result) = self.recv_step(&mut waits, Waiter::register_thread) {
-                return result;
-            }
-            // A wake can come before the park: the park then returns at once.
-            thread::park();
-        }
+        let mut receive = self.recv();
+        block(|waker| receive.step(waker))
     }
 
     /// The drain: later sends and reservations fail, and a pending send ends with its value. The
@@ -708,31 +680,6 @@ impl<T> Receiver<T> {
             shared.read.waiter.wake();
         }
         Ok(value)
-    }
-
-    /// One step of a waiting receive: takes a value, or registers with `register` and rechecks.
-    /// Gives `None` to wait for a wake.
-    fn recv_step(&mut self, waits: &mut bool, register: impl FnOnce(&Waiter)) -> Option<Result<T, Closed>> {
-        let result = match self.try_recv() {
-            Err(TryRecvError::Empty) => {
-                register(&self.shared.written.waiter);
-                *waits = true;
-                // Ordering: `Release` orders the registration before the publication that reads
-                // the bit. `Acquire` reads the release of each publication before it, as in
-                // `try_recv`.
-                self.written = self.shared.written.word.fetch_or(RECEIVER_WAITS, Ordering::AcqRel);
-                match self.take() {
-                    Err(TryRecvError::Empty) => return None,
-                    result => result,
-                }
-            }
-            result => result,
-        };
-        if *waits {
-            self.unwait();
-            *waits = false;
-        }
-        Some(result.map_err(|_| Closed))
     }
 
     /// Ends the interest of a wait. A publication that cleared the bit wakes the waiter itself.
@@ -778,20 +725,38 @@ pub struct RecvFuture<'a, T> {
     waits: bool,
 }
 
+impl<T> RecvFuture<'_, T> {
+    /// Takes a value, or registers `waker` and rechecks. With no waker, it only looks.
+    fn step(&mut self, waker: Option<&Waker>) -> Poll<Result<T, Closed>> {
+        let receiver = &mut *self.receiver;
+        let mut result = receiver.try_recv();
+        if matches!(result, Err(TryRecvError::Empty)) {
+            let Some(waker) = waker else {
+                return Poll::Pending;
+            };
+            receiver.shared.written.waiter.register(waker);
+            self.waits = true;
+            // Ordering: `Release` orders the registration before the publication that reads the bit.
+            // `Acquire` reads the release of each publication before it, as in `try_recv`.
+            receiver.written = receiver.shared.written.word.fetch_or(RECEIVER_WAITS, Ordering::AcqRel);
+            result = receiver.take();
+            if matches!(result, Err(TryRecvError::Empty)) {
+                return Poll::Pending;
+            }
+        }
+        if mem::take(&mut self.waits) {
+            receiver.unwait();
+        }
+        Poll::Ready(result.map_err(|_| Closed))
+    }
+}
+
 impl<T> Future for RecvFuture<'_, T> {
     type Output = Result<T, Closed>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        crate::coop::poll(cx, |cx| {
-            match this
-                .receiver
-                .recv_step(&mut this.waits, |waiter| waiter.register(cx.waker()))
-            {
-                Some(result) => Poll::Ready(result),
-                None => Poll::Pending,
-            }
-        })
+        crate::coop::poll(cx, |cx| this.step(Some(cx.waker())))
     }
 }
 

@@ -52,8 +52,8 @@
 //! with [`Reason::Thread`] and gives the job back. [`Config::started`] starts threads at once, so a
 //! failure of the system shows in [`Service::new`].
 //! - Each submission charges the memory of its job and of its result to the same budget before it
-//!   allocates. The job charge ends when the job returns. The result charge ends when the waiter
-//!   and the job are both done with it.
+//!   allocates. The job charge ends when the job returns. The result charge ends when the job
+//!   ended and the waiter dropped.
 //!
 //! The service cannot measure what a job allocates or the stack that it uses. Count that memory
 //! in the budget of the caller, or keep headroom for it.
@@ -87,15 +87,17 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io;
 use std::panic;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::capacity::{Budget, Exhausted, Permit};
 use crate::channel::{self, Closed, mpmc, oneshot};
 use crate::sync::thread::{self, JoinHandle};
 use crate::sync::{
-    Arc, Mutex, arc_size,
+    Arc, arc_size,
     atomic::{AtomicBool, AtomicU32, Ordering},
     try_arc,
 };
+use crate::wait::list::Join;
 
 /// Blocking work that the service runs on one of its threads.
 ///
@@ -431,6 +433,7 @@ struct Shared {
     idle: AtomicU32,
     /// The threads that started. Only the holder of `pool` changes it.
     started: AtomicU32,
+    /// A lock of the system: its holder can start a thread, which waits for the lock.
     pool: Mutex<Pool>,
     /// The most threads ([`Config::threads`]).
     threads: u32,
@@ -461,6 +464,10 @@ enum Start {
 }
 
 impl Shared {
+    fn pool(&self) -> MutexGuard<'_, Pool> {
+        self.pool.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Starts one more thread, unless each thread started or the service stopped.
     ///
     /// The start holds the lock of `pool`, so the stop finds each thread that starts, and no
@@ -496,7 +503,7 @@ impl Shared {
         if shared.started.load(Ordering::Relaxed) > 0 {
             return Ok(());
         }
-        let mut pool = shared.pool.lock();
+        let mut pool = shared.pool();
         // Another submission can start it first.
         if shared.started.load(Ordering::Relaxed) > 0 {
             return Ok(());
@@ -521,7 +528,7 @@ impl Shared {
             return;
         }
         // A thread lives ([`Shared::live`]), so a start that fails only delays the job.
-        drop(Self::start(shared, &mut shared.pool.lock(), Start::Taken));
+        drop(Self::start(shared, &mut shared.pool(), Start::Taken));
     }
 }
 
@@ -581,13 +588,12 @@ impl Service {
         for _ in 0..threads {
             stacks.push(budget.reserve(stack_units).map_err(Error::Budget)?);
         }
-        // A receiver place for each thread, and one for the service.
-        let (sender, receiver) =
-            mpmc::channel(budget, jobs, 1, threads.saturating_add(1)).map_err(|refused| match refused {
-                channel::Refused::Zero | channel::Refused::TooLarge => Error::Config,
-                channel::Refused::Budget(exhausted) => Error::Budget(exhausted),
-                channel::Refused::Allocation => Error::Allocation,
-            })?;
+        // A job wakes the thread that waited last, whose stack and cache are the warmest.
+        let (sender, receiver) = mpmc::with_join(budget, jobs, Join::First).map_err(|refused| match refused {
+            channel::Refused::Zero | channel::Refused::TooLarge => Error::Config,
+            channel::Refused::Budget(exhausted) => Error::Budget(exhausted),
+            channel::Refused::Allocation => Error::Allocation,
+        })?;
         let shared = try_arc(Shared {
             queue: sender,
             slots: Budget::try_new(slots).map_err(|_| Error::Allocation)?,
@@ -608,7 +614,7 @@ impl Service {
         .map_err(|_| Error::Allocation)?;
         let service = Self { shared, config };
         for _ in 0..started {
-            let begun = Shared::start(&service.shared, &mut service.shared.pool.lock(), Start::Idle);
+            let begun = Shared::start(&service.shared, &mut service.shared.pool(), Start::Idle);
             if let Err(error) = begun {
                 service.teardown();
                 return Err(Error::Thread(error));
@@ -670,7 +676,7 @@ impl Service {
         // Ordering: `Release` orders the stop before each load that sees it, so a submission or a
         // thread that sees the stop also sees each change before it.
         self.shared.stopped.store(true, Ordering::Release);
-        let mut pool = self.shared.pool.lock();
+        let mut pool = self.shared.pool();
         pool.queue.close();
         (mem::take(&mut pool.threads), mem::take(&mut pool.stacks))
     }
@@ -704,12 +710,11 @@ fn serve(shared: &Shared) -> Teardown {
         started: 1,
     };
     let taken = {
-        let mut pool = shared.pool.lock();
+        let mut pool = shared.pool();
         // A stop before this lock took each charge, and the thread then ends at once.
-        pool.stacks.pop().map(|stack| (pool.queue.try_clone(), stack))
+        pool.stacks.pop().map(|stack| (pool.queue.clone(), stack))
     };
-    // The channel has a receiver place for each thread, so the clone succeeds.
-    let Some((Ok(mut queue), _stack)) = taken else {
+    let Some((queue, _stack)) = taken else {
         return counts;
     };
     while let Ok(task) = queue.recv_blocking() {
@@ -805,25 +810,6 @@ pub(crate) struct Reservation<J: Job> {
 impl<J: Job> Reservation<J> {
     /// Sends `job` to the service, and gives the waiter of its result.
     pub(crate) fn send(self, job: J) -> Waiter<J::Output> {
-        self.send_with(job, mpmc::WakeOrder::Rotate)
-    }
-
-    /// Reuse a warm worker for serial spawns. Never wait for a busy worker.
-    #[cfg(io_driver)]
-    pub(crate) fn send_spawn(self, job: J) -> Waiter<J::Output> {
-        let order = if cfg!(any(
-            target_os = "linux",
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "windows", target_arch = "x86_64")
-        )) {
-            mpmc::WakeOrder::PreferLast
-        } else {
-            mpmc::WakeOrder::Rotate
-        };
-        self.send_with(job, order)
-    }
-
-    fn send_with(self, job: J, order: mpmc::WakeOrder) -> Waiter<J::Output> {
         let task = Box::write(
             self.task,
             Task {
@@ -835,7 +821,7 @@ impl<J: Job> Reservation<J> {
         );
         // The queue has a slot for each job slot, so only the stop refuses the task. The stop came
         // after the reservation: the task drops, and its waiter gives `Failed::Ended`.
-        drop(self.shared.queue.try_send_shared(task, order));
+        drop(self.shared.queue.try_send(task));
         Shared::take_thread(&self.shared);
         Waiter { reply: self.waiter }
     }

@@ -2,12 +2,12 @@
 //! owners, or a send or a drop of the sender that races a waiting receive loses its wake. A lost
 //! value shows as no drop of it, two owners as two drops, and a lost wake as a future that is
 //! still pending after the sender ended, with no wake of its waker. Also: a sender that touches
-//! the channel after a receive can see the value holds the charge after that receive returned.
+//! the channel after a receive can take its value breaks the next sender in the same memory.
 
 use core::sync::atomic::Ordering;
 use core::task::Poll;
 
-use super::channel;
+use super::{Receiver, channel};
 use crate::channel::tests::{BOUND, budget, counted, poll};
 use crate::channel::{Closed, SendError, TryRecvError};
 use crate::wait::tests::counter;
@@ -82,22 +82,26 @@ fn a_send_that_races_a_pending_receive_is_not_lost() {
     });
 }
 
-/// A user meets the risk as a budget that is low, or a spawn that the budget refuses, right after a
-/// join.
-#[cfg(feature = "std")]
+/// A client gives up a request, and its next request races the end of the reply to the first one.
 #[test]
-fn a_receive_that_takes_the_value_ends_the_charge_before_it_returns() {
+fn a_sender_that_ends_leaves_the_channel_to_the_next_one() {
     model(|| {
         let budget = budget();
-        let (sender, mut receiver) = channel(&budget).unwrap();
-        // The receiving thread is not the one that joins: the loom join breaks on an unpark that
-        // the receive did not use, which the standard join ignores.
-        let receives = {
-            let budget = budget.clone();
-            loom::thread::spawn(move || (receiver.recv_blocking(), budget.available()))
-        };
-        sender.send(1).unwrap();
-        assert_eq!(receives.join().unwrap(), (Ok(1), BOUND));
+        let mut receiver = Receiver::new(&budget).unwrap();
+        let sender = receiver.sender().unwrap();
+        let (_count, waker) = counter();
+        let producer = loom::thread::spawn(move || sender.send(1).unwrap());
+        // The future waits, and drops while the sender can hold its waker.
+        let _polled = poll(&mut receiver.recv(), &waker);
+        if let Some(sender) = receiver.sender() {
+            let mut recv = receiver.recv();
+            assert_eq!(poll(&mut recv, &waker), Poll::Pending);
+            sender.send(2).unwrap();
+            assert_eq!(poll(&mut recv, &waker), Poll::Ready(Ok(2)));
+        }
+        producer.join().unwrap();
+        drop(receiver);
+        assert_eq!(budget.available(), BOUND);
     });
 }
 

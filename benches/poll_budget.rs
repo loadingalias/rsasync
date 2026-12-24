@@ -20,7 +20,7 @@ use std::thread;
 use std::time::Instant;
 
 use rsasync::capacity::Budget;
-use rsasync::channel::{mpsc, spsc};
+use rsasync::channel::{mpmc, spsc};
 use rsasync::task::{LocalOwner, spawn_local};
 
 /// The budgets to compare. `u32::MAX` is no limit for this loop.
@@ -67,7 +67,7 @@ fn cost(budget: &Budget, poll_budget: u32) -> f64 {
 /// the owner, in microseconds and in increasing order.
 fn delays(budget: &Budget, poll_budget: u32) -> Vec<f64> {
     let mut owner = owner(budget, poll_budget);
-    let (mut sender, mut receiver) = mpsc::channel::<Instant>(budget, 1, 1).expect("the budget has room");
+    let (sender, receiver) = mpmc::channel::<Instant>(budget, 1).expect("the budget has room");
     let other = thread::spawn(move || {
         for _ in 0..DELAYS {
             thread::sleep(PERIOD);

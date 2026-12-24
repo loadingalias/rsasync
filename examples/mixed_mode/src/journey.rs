@@ -12,7 +12,7 @@ use std::rc::Rc;
 use rsasync::blocking::{self, Submitter};
 use rsasync::buffer::{Backing, BufferMut as _, Lease};
 use rsasync::capacity::Budget;
-use rsasync::channel::{TrySendError, mpsc, oneshot};
+use rsasync::channel::{TrySendError, mpmc, oneshot};
 use rsasync::driver::TcpOptions;
 use rsasync::local::TcpListener;
 use rsasync::runtime::{Mode, Runtime, WorkerId};
@@ -48,7 +48,7 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let mut handle = runtime.handle()?;
     let budget = Budget::new(NonZeroU64::new(1 << 20).ok_or("the budget is not zero")?);
     let compute = handle.compute().ok_or("the runtime has a compute service")?.clone();
-    let (requests, inbox) = mpsc::channel(&budget, 1, 1)?;
+    let (requests, inbox) = mpmc::channel(&budget, 1)?;
     let server = handle.spawn_movable(serve(inbox, compute)).map_err(refused)?;
     let (_never, never) = oneshot::channel::<()>(&budget)?;
     let waiting = handle.spawn_movable(wait(never)).map_err(refused)?;
@@ -97,7 +97,7 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
 /// The movable task: it sums the numbers of each request on the compute service, which runs CPU
 /// work that cannot yield, and replies. Gives the replies that came back because the requester
 /// dropped its wait.
-async fn serve(mut inbox: mpsc::Receiver<Request>, compute: Submitter) -> u32 {
+async fn serve(inbox: mpmc::Receiver<Request>, compute: Submitter) -> u32 {
     let mut returned = 0;
     while let Ok(Request { numbers, reply }) = inbox.recv().await {
         let Ok(mut job) = compute.submit(move || (0..numbers).sum::<u64>()) else {
@@ -130,15 +130,17 @@ fn text(buffer: &impl rsasync::buffer::Buffer) -> String {
 /// The local task: the handoff, the reuse of a value after a failed handoff, a dropped wait, TCP
 /// from a movable stream to a local stream, and the cancel of a movable task.
 async fn local_task(
-    mut requests: mpsc::Sender<Request>,
+    requests: mpmc::Sender<Request>,
     budget: Budget,
     cancel: CancelHandle,
 ) -> Result<Vec<String>, String> {
     let notes = Notes::default();
     let steps = async {
         let mut sums = Vec::new();
+        // One receiver takes one reply after the other, in the same memory.
+        let mut answer = oneshot::Receiver::new(&budget)?;
         for numbers in [10, 100, 1000] {
-            let (reply, mut answer) = oneshot::channel(&budget)?;
+            let reply = answer.sender().ok_or("the last reply has a sender")?;
             requests.send(Request { numbers, reply }).await?;
             sums.push(answer.recv().await?);
         }
@@ -149,7 +151,7 @@ async fn local_task(
 
         // A bounded channel with one place: the second value comes back, and it goes through after
         // the first one leaves.
-        let (mut full, mut taken) = mpsc::channel::<u32>(&budget, 1, 1)?;
+        let (full, taken) = mpmc::channel::<u32>(&budget, 1)?;
         full.try_send(1)?;
         let Err(TrySendError::Full(again)) = full.try_send(10) else {
             return Err("the full channel took the second value".into());

@@ -874,9 +874,7 @@ impl<T> JoinHandle<T> {
     /// Gives a future that waits for the outcome of the task.
     pub fn join(self) -> Join<T> {
         Join {
-            receiver: self.receiver,
-            waits: false,
-            done: false,
+            receiver: Some(self.receiver),
         }
     }
 
@@ -906,9 +904,8 @@ fn outcome<T>(received: Result<Outcome<T>, Closed>) -> Outcome<T> {
 /// A waiting join, from [`JoinHandle::join`]. A poll after its outcome gives `Pending`.
 #[must_use = "a future does nothing unless you poll it"]
 pub struct Join<T> {
-    receiver: oneshot::Receiver<Outcome<T>>,
-    waits: bool,
-    done: bool,
+    /// The channel of the outcome, until the join gives it.
+    receiver: Option<oneshot::Receiver<Outcome<T>>>,
 }
 
 impl<T> Future for Join<T> {
@@ -916,21 +913,15 @@ impl<T> Future for Join<T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if this.done {
+        let Some(receiver) = &mut this.receiver else {
             return Poll::Pending;
+        };
+        let polled = receiver.poll_recv(cx);
+        if polled.is_ready() {
+            // The charge of the outcome ends before the join gives it.
+            this.receiver = None;
         }
-        let polled = this.receiver.poll_recv(cx);
-        this.waits = polled.is_pending();
-        this.done = polled.is_ready();
         polled.map(outcome)
-    }
-}
-
-impl<T> Drop for Join<T> {
-    fn drop(&mut self) {
-        if self.waits {
-            self.receiver.unwait();
-        }
     }
 }
 

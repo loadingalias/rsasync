@@ -44,55 +44,38 @@
 //! carry it. A publisher must change the condition before it calls [`Waiter::wake`], and a waiter
 //! must recheck the condition after [`Waiter::register`]. A condition that also publishes data,
 //! such as a result in a cell, needs its own `Release` store and `Acquire` load:
-//! [`Waiter::poll_wait`] and [`Waiter::wait`] check the condition one time before any change of
-//! `state`, so that check has no order from `state`.
+//! [`Waiter::poll_wait`] checks the condition one time before any change of `state`, so that check has
+//! no order from `state`.
 //!
 //! The module has no documentation for users: it is private, and each channel, event, and one-shot
 //! documents its own waits.
 
 use core::task::{Context, Poll, Waker};
 
-#[cfg(feature = "std")]
-use crate::sync::thread;
 use crate::sync::{
     UnsafeCell,
     atomic::{AtomicUsize, Ordering},
     hint,
 };
+#[cfg(feature = "std")]
+use crate::sync::{spin, thread, thread_waker};
 
 /// The owner changes the cell.
 const REGISTERING: usize = 0b01;
 /// A publisher takes the waker.
 const WAKING: usize = 0b10;
 
-/// The waker of one waiter: a task, or a thread that parks.
-pub(crate) enum Wake {
-    Task(Waker),
-    #[cfg(feature = "std")]
-    Thread(thread::Thread),
-}
-
-impl Wake {
-    pub(crate) fn wake(self) {
-        match self {
-            Self::Task(waker) => waker.wake(),
-            #[cfg(feature = "std")]
-            Self::Thread(thread) => thread.unpark(),
-        }
-    }
-}
-
 /// The cell of one waiter. Only its owner registers and cancels; any thread can wake it.
 pub(crate) struct Waiter {
     state: AtomicUsize,
-    wake: UnsafeCell<Option<Wake>>,
+    waker: UnsafeCell<Option<Waker>>,
 }
 
 impl Waiter {
     pub(crate) fn new() -> Self {
         Self {
             state: AtomicUsize::new(0),
-            wake: UnsafeCell::new(None),
+            waker: UnsafeCell::new(None),
         }
     }
 
@@ -105,67 +88,47 @@ impl Waiter {
         unsafe_code,
         reason = "the bit that the caller set gives it the only access to the cell"
     )]
-    unsafe fn with_cell<R>(&self, f: impl FnOnce(&mut Option<Wake>) -> R) -> R {
+    unsafe fn with_cell<R>(&self, f: impl FnOnce(&mut Option<Waker>) -> R) -> R {
         // SAFETY: the caller holds the cell, so no other access to it runs.
-        self.wake.with_mut(|cell| f(unsafe { &mut *cell }))
+        self.waker.with_mut(|cell| f(unsafe { &mut *cell }))
     }
 
-    /// Registers `waker` as the waker of this waiter, in place of an earlier one.
-    pub(crate) fn register(&self, waker: &Waker) {
-        self.put(|cell| match cell {
-            Some(Wake::Task(old)) if old.will_wake(waker) => {}
-            _ => *cell = Some(Wake::Task(waker.clone())),
-        });
-    }
-
-    /// Registers the current thread as this waiter, in place of an earlier waker.
-    #[cfg(feature = "std")]
-    pub(crate) fn register_thread(&self) {
-        self.put(|cell| *cell = Some(Wake::Thread(thread::current())));
-    }
-
-    /// Changes the cell with `f` while the owner holds it. If a publisher came meanwhile, wakes
-    /// the new waker.
+    /// Registers `waker` as the waker of this waiter, in place of an earlier one. If a publisher came
+    /// meanwhile, wakes it.
     #[expect(unsafe_code, reason = "each change of the cell holds the bit that takes it")]
-    fn put(&self, f: impl FnOnce(&mut Option<Wake>)) {
+    pub(crate) fn register(&self, waker: &Waker) {
         // Ordering: `Acquire` reads the release of the last holder of the cell (module docs).
-        match self
+        if self
             .state
             .compare_exchange(0, REGISTERING, Ordering::Acquire, Ordering::Acquire)
+            .is_err()
         {
-            Ok(_) => {
-                // SAFETY: the change to `REGISTERING` took the cell.
-                unsafe { self.with_cell(f) };
-                // Ordering: `Release` publishes the new waker to the next publisher.
-                if self
-                    .state
-                    .compare_exchange(REGISTERING, 0, Ordering::Release, Ordering::Acquire)
-                    .is_err()
-                {
-                    // A publisher set `WAKING` and left the cell to the owner. Wake the new
-                    // waker, after the cell is free.
-                    // SAFETY: the owner still holds the cell: the publisher did not take it.
-                    let woken = unsafe { self.with_cell(Option::take) };
-                    // Ordering: `Release` gives the cell back, as above. `Acquire` reads the
-                    // change of each publisher that came meanwhile, so the owner sees their
-                    // conditions.
-                    self.state.swap(0, Ordering::AcqRel);
-                    if let Some(wake) = woken {
-                        wake.wake();
-                    }
-                }
-            }
-            // A publisher holds the cell and wakes the earlier waker, which can be of another
-            // task. Wake this waiter too, and give the publisher time to end its take: the next
-            // poll or park of the waiter repeats the handshake. The cell keeps the earlier waker
-            // until the publisher takes it.
-            Err(_) => {
-                let mut fresh = None;
-                f(&mut fresh);
-                if let Some(wake) = fresh {
-                    wake.wake();
-                }
-                hint::spin_loop();
+            // A publisher holds the cell and wakes the earlier waker, which can be of another task. Wake
+            // this waiter too, and give the publisher time to end its take: the next poll or park of the
+            // waiter repeats the handshake.
+            waker.wake_by_ref();
+            hint::spin_loop();
+            return;
+        }
+        // SAFETY: the change to `REGISTERING` took the cell.
+        unsafe {
+            self.with_cell(|cell| cell.get_or_insert_with(|| waker.clone()).clone_from(waker));
+        }
+        // Ordering: `Release` publishes the new waker to the next publisher.
+        if self
+            .state
+            .compare_exchange(REGISTERING, 0, Ordering::Release, Ordering::Acquire)
+            .is_err()
+        {
+            // A publisher set `WAKING` and left the cell to the owner. Wake the new waker, after the cell
+            // is free.
+            // SAFETY: the owner still holds the cell: the publisher did not take it.
+            let woken = unsafe { self.with_cell(Option::take) };
+            // Ordering: `Release` gives the cell back, as above. `Acquire` reads the change of each
+            // publisher that came meanwhile, so the owner sees their conditions.
+            self.state.swap(0, Ordering::AcqRel);
+            if let Some(waker) = woken {
+                waker.wake();
             }
         }
     }
@@ -174,14 +137,14 @@ impl Waiter {
     /// gives `false`, no waker was registered, or the owner was changing the cell and wakes its
     /// own new waker; a caller that wakes one waiter of several then wakes another.
     pub(crate) fn wake(&self) -> bool {
-        self.take().map(Wake::wake).is_some()
+        self.take().map(Waker::wake).is_some()
     }
 
     /// The first half of [`Waiter::wake`]: removes the registered waker and gives it, for a call
     /// after the caller frees its lock. Thus no waker runs under the lock. The condition changes
     /// before the call of `take`, as before a wake.
     #[expect(unsafe_code, reason = "the change that sets `WAKING` takes the cell")]
-    pub(crate) fn take(&self) -> Option<Wake> {
+    pub(crate) fn take(&self) -> Option<Waker> {
         // Ordering: `AcqRel` reads the release of the registration, and orders the change of the
         // condition before it for the next registration (module docs).
         if self.state.fetch_or(WAKING, Ordering::AcqRel) != 0 {
@@ -200,7 +163,7 @@ impl Waiter {
     /// waiter.
     #[expect(unsafe_code, reason = "the change to `REGISTERING` takes the cell")]
     pub(crate) fn cancel(&self) -> bool {
-        // Ordering: as in `put`.
+        // Ordering: as in `register`.
         if self
             .state
             .compare_exchange(0, REGISTERING, Ordering::Acquire, Ordering::Acquire)
@@ -212,7 +175,7 @@ impl Waiter {
         // SAFETY: the change to `REGISTERING` took the cell.
         let removed = unsafe { self.with_cell(Option::take) };
         // A publisher that came meanwhile set `WAKING` and left: its wake is for an interest that
-        // is now gone. Ordering: as in `put`.
+        // is now gone. Ordering: as in `register`.
         self.state.swap(0, Ordering::AcqRel);
         removed.is_some()
     }
@@ -235,13 +198,29 @@ impl Waiter {
 }
 
 #[expect(unsafe_code, reason = "the state word orders each access to the cell")]
-// SAFETY: the cell holds a `Waker` or a `Thread`, which are `Send`, and each access to it holds
-// the bit that took it.
+// SAFETY: the cell holds a `Waker`, which is `Send`, and each access to it holds the bit that took it.
 unsafe impl Send for Waiter {}
 
 #[expect(unsafe_code, reason = "the state word orders each access to the cell")]
 // SAFETY: as for `Send`: a shared `Waiter` gives access to the cell only through the state word.
 unsafe impl Sync for Waiter {}
+
+/// Waits on this thread until `step` is ready: it spins for some microseconds, and then parks. A step with
+/// no waker only looks, and a step with a waker registers it before it gives `Pending`.
+#[cfg(feature = "std")]
+pub(crate) fn block<R>(mut step: impl FnMut(Option<&Waker>) -> Poll<R>) -> R {
+    if let Poll::Ready(result) = spin(|| step(None)) {
+        return result;
+    }
+    let waker = thread_waker();
+    loop {
+        if let Poll::Ready(result) = step(Some(&waker)) {
+            return result;
+        }
+        // A wake can come before the park: the park then returns at once.
+        thread::park();
+    }
+}
 
 /// A readiness mark and the waiter of its consumer: a slot of the readiness queue of a movable pool,
 /// which one stream after the other owns (R432). One word holds the generation of the owner, the bit

@@ -1,398 +1,345 @@
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::task::Wake;
+use alloc::vec::Vec;
 use core::assert_matches;
+use core::pin::pin;
 use core::sync::atomic::Ordering;
 use core::task::{Poll, Waker};
 
-use super::channel;
+use super::{EXTRA, Receiver, channel, with_join};
 use crate::channel::tests::{BOUND, Counted, budget, counted, poll};
-#[cfg(feature = "std")]
-use crate::channel::tests::{in_producer_order, tag};
-use crate::channel::{Aborted, Closed, Refused, ReserveError, SendError, TooManyReceivers, TryRecvError, TrySendError};
+use crate::channel::{Closed, Refused, ReserveError, SendError, TryRecvError, TrySendError};
+use crate::wait::list::Join;
 use crate::wait::tests::counter;
 
 #[test]
 fn construction_refuses_with_a_typed_reason_and_keeps_no_charge() {
     let budget = budget();
-    for (capacity, senders, receivers) in [(0, 1, 1), (1, 0, 1), (1, 1, 0)] {
-        let refused = channel::<u64>(&budget, capacity, senders, receivers).unwrap_err();
-        assert_eq!(refused, Refused::Zero);
-    }
-    assert_eq!(
-        channel::<u64>(&budget, (1 << 27) + 1, 1, 1).unwrap_err(),
-        Refused::TooLarge
-    );
-    assert_eq!(
-        channel::<u64>(&budget, 1, 1, (1 << 16) + 1).unwrap_err(),
-        Refused::TooLarge
-    );
-    // 2^17 slots of 16 bytes need more than the 2^20 units of the budget.
-    assert_matches!(channel::<u64>(&budget, 1 << 17, 1, 1).unwrap_err(), Refused::Budget(_));
+    assert_eq!(channel::<u64>(&budget, 0).unwrap_err(), Refused::Zero);
+    // The slots need more than half of the address space, also on a target with 32 bits.
+    let large = channel::<[u8; 1 << (usize::BITS / 2 - 1)]>(&budget, u32::MAX);
+    assert_eq!(large.unwrap_err(), Refused::TooLarge);
+    // 2^17 slots of 8 bytes need all 2^20 units of the budget, and the shared state needs more.
+    assert_matches!(channel::<u64>(&budget, 1 << 17).unwrap_err(), Refused::Budget(_));
     assert_eq!(budget.available(), BOUND);
 }
 
 #[test]
 fn the_charge_ends_when_each_endpoint_drops() {
     let budget = budget();
-    let (sender, receiver) = channel::<u64>(&budget, 1000, 2, 2).unwrap();
-    let clone = receiver.try_clone().unwrap();
-    assert!(budget.available() <= BOUND - 16000);
+    let (sender, receiver) = channel::<u64>(&budget, 1000).unwrap();
+    let clone = receiver.clone();
     drop((sender, receiver));
-    assert!(budget.available() <= BOUND - 16000);
+    assert!(budget.available() <= BOUND - 8000);
     drop(clone);
     assert_eq!(budget.available(), BOUND);
 }
 
 #[test]
-fn a_receiver_clone_takes_a_free_place_and_a_drop_frees_it() {
-    let budget = budget();
-    let (_sender, first) = channel::<u32>(&budget, 4, 1, 2).unwrap();
-    let second = first.try_clone().unwrap();
-    assert_eq!(second.try_clone().unwrap_err(), TooManyReceivers);
-    drop(first);
-    let third = second.try_clone().unwrap();
-    assert_eq!(third.try_clone().unwrap_err(), TooManyReceivers);
-}
-
-#[test]
-fn only_the_drop_of_the_last_receiver_aborts() {
-    let budget = budget();
-    let (drops, make) = counted();
-    let (mut sender, first) = channel(&budget, 4, 1, 2).unwrap();
-    let mut second = first.try_clone().unwrap();
-    sender.try_send(make(1)).unwrap();
-    sender.try_send(make(2)).unwrap();
-    drop(first);
-    assert_eq!(second.try_recv().unwrap().0, 1);
-    assert_eq!(drops.load(Ordering::Relaxed), 1);
-    drop(second);
-    assert_eq!(drops.load(Ordering::Relaxed), 2);
-    assert_matches!(sender.try_send(make(3)), Err(TrySendError::Closed(Counted(3, _))));
-}
-
-#[test]
 fn a_full_or_closed_send_returns_the_value() {
-    let budget = budget();
-    let (mut sender, mut receiver) = channel(&budget, 1, 1, 1).unwrap();
+    let (sender, receiver) = channel(&budget(), 1).unwrap();
     sender.try_send(1).unwrap();
     assert_eq!(sender.try_send(2), Err(TrySendError::Full(2)));
     receiver.close();
     assert_eq!(sender.try_send(3), Err(TrySendError::Closed(3)));
+    assert_eq!(sender.try_reserve(1).unwrap_err(), ReserveError::Closed);
+    assert_eq!(
+        poll(&mut pin!(sender.send(4)), Waker::noop()),
+        Poll::Ready(Err(SendError(4)))
+    );
     assert_eq!(receiver.try_recv(), Ok(1));
     assert_eq!(receiver.try_recv(), Err(TryRecvError::Closed));
-    let mut send = sender.send(4);
-    assert_eq!(poll(&mut send, Waker::noop()), Poll::Ready(Err(SendError(4))));
 }
 
+/// A value has one owner in each outcome of a send that waits: the caller that cancels it, the future
+/// that drops before the channel took it, or the channel.
 #[test]
-fn a_dropped_send_future_drops_its_value_and_never_reports_it_sent() {
-    let budget = budget();
+fn a_stopped_send_drops_or_returns_its_value_only_when_the_channel_did_not_take_it() {
     let (drops, make) = counted();
-    let (mut sender, mut receiver) = channel(&budget, 1, 1, 1).unwrap();
+    let (sender, receiver) = channel(&budget(), 1).unwrap();
     sender.try_send(make(1)).unwrap();
-    let mut send = sender.send(make(2));
-    assert!(poll(&mut send, Waker::noop()).is_pending());
-    // A slot is free when the future drops, so a drop that sends would succeed.
-    assert_eq!(receiver.try_recv().unwrap().0, 1);
-    drop(send);
+    {
+        let mut dropped = pin!(sender.send(make(2)));
+        let mut cancelled = pin!(sender.send(make(3)));
+        assert!(poll(&mut dropped, Waker::noop()).is_pending());
+        assert!(poll(&mut cancelled, Waker::noop()).is_pending());
+        assert_eq!(cancelled.cancel().unwrap().0, 3);
+    }
     assert_eq!(drops.load(Ordering::Relaxed), 2);
+    {
+        let mut taken = pin!(sender.send(make(4)));
+        assert!(poll(&mut taken, Waker::noop()).is_pending());
+        assert_eq!(receiver.try_recv().unwrap().0, 1);
+        assert!(taken.cancel().is_none());
+    }
+    assert_eq!(receiver.try_recv().unwrap().0, 4);
+    assert_eq!(drops.load(Ordering::Relaxed), 4);
     assert_eq!(receiver.try_recv().unwrap_err(), TryRecvError::Empty);
 }
 
 #[test]
-fn a_free_slot_wakes_a_waiting_sender() {
-    let budget = budget();
-    let (mut sender, mut receiver) = channel(&budget, 1, 1, 1).unwrap();
+fn a_free_slot_goes_to_the_first_waiting_send_and_no_later_send_passes_it() {
+    let (sender, receiver) = channel(&budget(), 1).unwrap();
     sender.try_send(1).unwrap();
-    let (count, waker) = counter();
-    let mut send = sender.send(2);
-    assert!(poll(&mut send, &waker).is_pending());
+    let (first, second) = (counter(), counter());
+    let mut send_first = pin!(sender.send(2));
+    let mut send_second = pin!(sender.send(3));
+    assert!(poll(&mut send_first, &first.1).is_pending());
+    assert!(poll(&mut send_second, &second.1).is_pending());
+
     assert_eq!(receiver.try_recv(), Ok(1));
-    assert_eq!(count.get(), 1);
-    assert_eq!(poll(&mut send, &waker), Poll::Ready(Ok(())));
-    drop(send);
-    assert_eq!(receiver.try_recv(), Ok(2));
-}
-
-#[test]
-fn a_value_wakes_one_waiting_receiver_and_a_dropped_wait_passes_the_wake_on() {
-    let budget = budget();
-    let (mut sender, mut first) = channel(&budget, 2, 1, 2).unwrap();
-    let mut second = first.try_clone().unwrap();
-    let (a, waker_a) = counter();
-    let (b, waker_b) = counter();
-    let mut recv_a = first.recv();
-    let mut recv_b = second.recv();
-    assert!(poll(&mut recv_a, &waker_a).is_pending());
-    assert!(poll(&mut recv_b, &waker_b).is_pending());
-    sender.try_send(1).unwrap();
-    assert_eq!(a.get() + b.get(), 1);
-    // The woken receiver gives up, so the wake goes to the other one.
-    let (woken, mut other, other_waker) = if a.get() == 1 {
-        (recv_a, recv_b, &waker_b)
-    } else {
-        (recv_b, recv_a, &waker_a)
-    };
-    drop(woken);
-    assert_eq!((a.get(), b.get()), (1, 1));
-    assert_eq!(poll(&mut other, other_waker), Poll::Ready(Ok(1)));
-}
-
-#[cfg(io_driver)]
-#[test]
-fn a_spawn_prefers_the_last_waiter_but_never_waits_for_a_busy_worker() {
-    use super::WakeOrder::PreferLast;
-
-    let (mut sender, mut first) = channel(&budget(), 2, 1, 2).unwrap();
-    let mut second = first.try_clone().unwrap();
-    let (a, waker_a) = counter();
-    let (b, waker_b) = counter();
-
-    // Only the first worker waits for the initial job.
-    let mut wait = first.recv();
-    assert!(poll(&mut wait, &waker_a).is_pending());
-    sender.try_send_shared(1, PreferLast).unwrap();
-    assert_eq!(poll(&mut wait, &waker_a), Poll::Ready(Ok(1)));
-    drop(wait);
-
-    let mut other = second.recv();
-    assert!(poll(&mut other, &waker_b).is_pending());
-    let mut wait = first.recv();
-    assert!(poll(&mut wait, &waker_a).is_pending());
-    sender.try_send_shared(2, PreferLast).unwrap();
-    assert_eq!((a.get(), b.get()), (2, 0));
-    assert_eq!(poll(&mut wait, &waker_a), Poll::Ready(Ok(2)));
-    drop(wait);
-
-    // An ordinary send rotates. A second spawn must reach the worker that is still waiting.
-    let mut wait = first.recv();
-    assert!(poll(&mut wait, &waker_a).is_pending());
-    sender.try_send(3).unwrap();
-    assert_eq!((a.get(), b.get()), (2, 1));
-    assert_eq!(poll(&mut other, &waker_b), Poll::Ready(Ok(3)));
-    sender.try_send_shared(4, PreferLast).unwrap();
-    assert_eq!(a.get(), 3);
-    assert_eq!(poll(&mut wait, &waker_a), Poll::Ready(Ok(4)));
-}
-
-#[test]
-fn two_values_reach_two_waiting_receivers() {
-    let budget = budget();
-    let (mut sender, mut first) = channel(&budget, 2, 1, 2).unwrap();
-    let mut second = first.try_clone().unwrap();
-    let (a, waker_a) = counter();
-    let (b, waker_b) = counter();
-    let mut recv_a = first.recv();
-    let mut recv_b = second.recv();
-    assert!(poll(&mut recv_a, &waker_a).is_pending());
-    assert!(poll(&mut recv_b, &waker_b).is_pending());
-    sender.try_send(1).unwrap();
-    sender.try_send(2).unwrap();
-    // The first value wakes one receiver. Its take wakes the other for the second value.
-    let (mut woken, woken_waker, mut other, other_count, other_waker) = if a.get() == 1 {
-        (recv_a, &waker_a, recv_b, &b, &waker_b)
-    } else {
-        (recv_b, &waker_b, recv_a, &a, &waker_a)
-    };
-    assert_eq!(other_count.get(), 0);
-    assert_eq!(poll(&mut woken, woken_waker), Poll::Ready(Ok(1)));
-    assert_eq!(other_count.get(), 1);
-    assert_eq!(poll(&mut other, other_waker), Poll::Ready(Ok(2)));
-}
-
-#[test]
-fn a_close_wakes_each_waiting_receiver() {
-    let budget = budget();
-    let (_sender, mut first) = channel::<u32>(&budget, 1, 1, 3).unwrap();
-    let mut second = first.try_clone().unwrap();
-    let mut closer = first.try_clone().unwrap();
-    let (count, waker) = counter();
-    let mut recv_a = first.recv();
-    let mut recv_b = second.recv();
-    assert!(poll(&mut recv_a, &waker).is_pending());
-    assert!(poll(&mut recv_b, &waker).is_pending());
-    closer.close();
-    assert_eq!(count.get(), 2);
-    assert_eq!(poll(&mut recv_a, &waker), Poll::Ready(Err(Closed)));
-    assert_eq!(poll(&mut recv_b, &waker), Poll::Ready(Err(Closed)));
-}
-
-#[test]
-fn a_close_wakes_each_waiting_sender_with_its_value() {
-    let budget = budget();
-    let (mut first, mut receiver) = channel(&budget, 1, 2, 1).unwrap();
-    let mut second = first.try_clone().unwrap();
-    first.try_send(1).unwrap();
-    let (count, waker) = counter();
-    let mut send_a = first.send(2);
-    let mut send_b = second.send(3);
-    assert!(poll(&mut send_a, &waker).is_pending());
-    assert!(poll(&mut send_b, &waker).is_pending());
-    receiver.close();
-    assert_eq!(count.get(), 2);
-    assert_eq!(poll(&mut send_a, &waker), Poll::Ready(Err(SendError(2))));
-    assert_eq!(poll(&mut send_b, &waker), Poll::Ready(Err(SendError(3))));
-}
-
-#[test]
-fn a_partial_reservation_publishes_its_prefix_and_the_receivers_pass_the_rest() {
-    let budget = budget();
-    let (mut sender, mut receiver) = channel(&budget, 4, 1, 1).unwrap();
-    let mut reservation = sender.try_reserve(3).unwrap();
-    reservation.push(1).unwrap();
-    reservation.push(2).unwrap();
-    reservation.publish().unwrap();
-    sender.try_send(3).unwrap();
-    assert_eq!(receiver.try_recv(), Ok(1));
+    assert_eq!((first.0.get(), second.0.get()), (1, 0));
+    assert_eq!(sender.try_send(4), Err(TrySendError::Full(4)));
+    // The first send is complete before its next poll: its value is in the channel.
     assert_eq!(receiver.try_recv(), Ok(2));
     assert_eq!(receiver.try_recv(), Ok(3));
+    assert_eq!(poll(&mut send_first, &first.1), Poll::Ready(Ok(())));
+    assert_eq!(poll(&mut send_second, &second.1), Poll::Ready(Ok(())));
     assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
-    // The slot that was not written is free again.
-    assert_eq!(sender.try_reserve(5).unwrap_err(), ReserveError::TooLarge);
-    sender.try_reserve(4).unwrap().publish().unwrap();
 }
 
 #[test]
-fn a_drain_does_not_end_while_an_accepted_reservation_can_publish() {
-    let budget = budget();
-    let (mut sender, mut receiver) = channel(&budget, 4, 1, 1).unwrap();
+fn a_value_wakes_the_first_waiting_receiver_and_its_drop_passes_the_wake_on() {
+    let (sender, receiver) = channel(&budget(), 2).unwrap();
+    let (first, second) = (counter(), counter());
+    let mut receive_second = pin!(receiver.recv());
+    {
+        let mut receive_first = pin!(receiver.recv());
+        assert!(poll(&mut receive_first, &first.1).is_pending());
+        assert!(poll(&mut receive_second, &second.1).is_pending());
+        sender.try_send(1).unwrap();
+        assert_eq!((first.0.get(), second.0.get()), (1, 0));
+    }
+    assert_eq!(second.0.get(), 1);
+    assert_eq!(poll(&mut receive_second, &second.1), Poll::Ready(Ok(1)));
+}
+
+#[test]
+fn a_running_receiver_can_take_the_value_of_a_woken_one_which_then_gets_the_next_value() {
+    let (sender, receiver) = channel(&budget(), 1).unwrap();
+    let (wakes, waker) = counter();
+    let mut receive = pin!(receiver.recv());
+    assert!(poll(&mut receive, &waker).is_pending());
     sender.try_send(1).unwrap();
-    let mut reservation = sender.try_reserve(2).unwrap();
-    reservation.push(2).unwrap();
-    receiver.close();
     assert_eq!(receiver.try_recv(), Ok(1));
-    assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
-    reservation.publish().unwrap();
-    assert_eq!(sender.try_send(9), Err(TrySendError::Closed(9)));
-    assert_eq!(receiver.try_recv(), Ok(2));
+    assert!(poll(&mut receive, &waker).is_pending());
+    sender.try_send(2).unwrap();
+    assert_eq!(wakes.get(), 2);
+    assert_eq!(poll(&mut receive, &waker), Poll::Ready(Ok(2)));
+}
+
+/// The blocking service reuses its warm threads with this order.
+#[test]
+fn a_channel_that_joins_first_wakes_the_receiver_that_waited_last() {
+    let (sender, receiver) = with_join(&budget(), 2, Join::First).unwrap();
+    let (old, new) = (counter(), counter());
+    let mut receive_old = pin!(receiver.recv());
+    let mut receive_new = pin!(receiver.recv());
+    assert!(poll(&mut receive_old, &old.1).is_pending());
+    assert!(poll(&mut receive_new, &new.1).is_pending());
+    sender.try_send(1).unwrap();
+    assert_eq!((old.0.get(), new.0.get()), (0, 1));
+    sender.try_send(2).unwrap();
+    assert_eq!((old.0.get(), new.0.get()), (1, 1));
+}
+
+/// Each value above the capacity is for a receiver that waits, and their number has a bound, also with
+/// more receivers. The channel has no memory for one more.
+#[test]
+fn a_value_for_a_waiting_receiver_needs_no_free_slot_up_to_the_bound() {
+    let (sender, receiver) = channel(&budget(), 1).unwrap();
+    let mut receives: Vec<_> = (0..EXTRA + 2).map(|_| Box::pin(receiver.recv())).collect();
+    for receive in &mut receives {
+        assert!(poll(receive, Waker::noop()).is_pending());
+    }
+    for value in 0..=EXTRA {
+        sender.try_send(value).unwrap();
+    }
+    assert_eq!(sender.try_send(9), Err(TrySendError::Full(9)));
+    for (value, receive) in receives.iter_mut().enumerate().take(EXTRA + 1) {
+        assert_eq!(poll(receive, Waker::noop()), Poll::Ready(Ok(value)));
+    }
+    // One receiver still waits, so one value more than the capacity fits.
+    sender.try_send(7).unwrap();
+    sender.try_send(8).unwrap();
+    assert_eq!(sender.try_send(9), Err(TrySendError::Full(9)));
+}
+
+/// 20 waits of each kind: more than one group of wakes for each hold of the lock.
+#[test]
+fn a_close_wakes_each_waiting_endpoint_once() {
+    let (sender, receiver) = channel::<u32>(&budget(), 1).unwrap();
+    let mut waits: Vec<_> = (0..20).map(|_| (Box::pin(receiver.recv()), counter())).collect();
+    for (receive, (_, waker)) in &mut waits {
+        assert!(poll(receive, waker).is_pending());
+    }
+    drop(sender);
+    for (receive, (wakes, waker)) in &mut waits {
+        assert_eq!((wakes.get(), poll(receive, waker)), (1, Poll::Ready(Err(Closed))));
+    }
+
+    let (sender, receiver) = channel(&budget(), 1).unwrap();
+    sender.try_send(100).unwrap();
+    let mut waits: Vec<_> = (0..20).map(|value| (Box::pin(sender.send(value)), counter())).collect();
+    for (send, (_, waker)) in &mut waits {
+        assert!(poll(send, waker).is_pending());
+    }
+    receiver.close();
+    for (value, (send, (wakes, waker))) in (0..).zip(&mut waits) {
+        assert_eq!(
+            (wakes.get(), poll(send, waker)),
+            (1, Poll::Ready(Err(SendError(value))))
+        );
+    }
+    assert_eq!(receiver.try_recv(), Ok(100));
     assert_eq!(receiver.try_recv(), Err(TryRecvError::Closed));
 }
 
+/// A receive that waits during a drain ends when another receiver takes the last value.
 #[test]
-fn an_abort_drops_the_values_and_a_later_publication_fails_and_drops_its_values_once() {
-    let budget = budget();
-    let (drops, make) = counted();
-    let (mut sender, receiver) = channel(&budget, 4, 1, 1).unwrap();
-    sender.try_send(make(1)).unwrap();
-    let mut reservation = sender.try_reserve(3).unwrap();
-    reservation.push(make(2)).unwrap();
-    reservation.push(make(3)).unwrap();
-    drop(receiver);
-    assert_eq!(drops.load(Ordering::Relaxed), 1);
-    assert_eq!(reservation.publish(), Err(Aborted));
-    assert_eq!(drops.load(Ordering::Relaxed), 3);
+fn the_take_of_the_last_value_of_a_closed_channel_ends_the_other_receives() {
+    let (sender, receiver) = channel(&budget(), 1).unwrap();
+    let (wakes, waker) = counter();
+    let mut first = pin!(receiver.recv());
+    let mut second = pin!(receiver.recv());
+    assert!(poll(&mut first, Waker::noop()).is_pending());
+    assert!(poll(&mut second, &waker).is_pending());
+    sender.try_send(1).unwrap();
     drop(sender);
-    assert_eq!(drops.load(Ordering::Relaxed), 3);
+    assert_eq!(wakes.get(), 0);
+    assert_eq!(poll(&mut first, Waker::noop()), Poll::Ready(Ok(1)));
+    assert_eq!((wakes.get(), poll(&mut second, &waker)), (1, Poll::Ready(Err(Closed))));
 }
 
-/// A claim takes each slot of a reservation only when the slot is free for its lap. A claim that
-/// checks only the first slot takes a slot that still holds a value, and holds more than the bound.
+#[test]
+fn a_reservation_holds_its_slots_until_it_sends_or_drops() {
+    let (sender, receiver) = channel(&budget(), 2).unwrap();
+    assert_eq!(sender.try_reserve(3).unwrap_err(), ReserveError::TooLarge);
+    let mut reservation = sender.try_reserve(2).unwrap();
+    assert_eq!(sender.try_send(9), Err(TrySendError::Full(9)));
+    assert_eq!(sender.try_reserve(1).unwrap_err(), ReserveError::Full);
+    reservation.send(1).unwrap();
+    assert_eq!(receiver.try_recv(), Ok(1));
+
+    // The drop gives the slot that is left to a waiting send.
+    let (wakes, waker) = counter();
+    let mut send = pin!(sender.send(2));
+    let mut later = pin!(sender.send(3));
+    assert!(poll(&mut send, &waker).is_ready());
+    assert!(poll(&mut later, &waker).is_pending());
+    drop(reservation);
+    assert_eq!((wakes.get(), poll(&mut later, &waker)), (1, Poll::Ready(Ok(()))));
+
+    let mut full = sender.try_reserve(0).unwrap();
+    assert_eq!(full.send(4), Err(TrySendError::Full(4)));
+}
+
+#[test]
+fn a_drain_does_not_end_while_a_reservation_can_send() {
+    let (sender, receiver) = channel(&budget(), 4).unwrap();
+    let mut reservation = sender.try_reserve(2).unwrap();
+    receiver.close();
+    let (wakes, waker) = counter();
+    let mut receive = pin!(receiver.recv());
+    assert!(poll(&mut receive, &waker).is_pending());
+    reservation.send(1).unwrap();
+    assert_eq!((wakes.get(), poll(&mut receive, &waker)), (1, Poll::Ready(Ok(1))));
+    assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+    assert!(poll(&mut receive, &waker).is_pending());
+    drop(reservation);
+    assert_eq!((wakes.get(), poll(&mut receive, &waker)), (2, Poll::Ready(Err(Closed))));
+}
+
+#[test]
+fn only_the_drop_of_the_last_receiver_aborts_and_it_drops_each_value_once() {
+    let (drops, make) = counted();
+    let (sender, first) = channel(&budget(), 4).unwrap();
+    let second = first.clone();
+    let mut reservation = sender.try_reserve(1).unwrap();
+    sender.try_send(make(1)).unwrap();
+    sender.try_send(make(2)).unwrap();
+    drop(first);
+    assert_eq!(second.try_recv().unwrap().0, 1);
+    drop(second);
+    assert_eq!(drops.load(Ordering::Relaxed), 2);
+    assert_matches!(sender.try_send(make(3)), Err(TrySendError::Closed(Counted(3, _))));
+    assert_matches!(reservation.send(make(4)), Err(TrySendError::Closed(Counted(4, _))));
+}
+
+/// A waker that takes a value of its channel when it wakes, and when it drops.
+struct Enters(Receiver<u32>);
+
+impl Wake for Enters {
+    fn wake(self: Arc<Self>) {
+        let _taken = self.0.try_recv();
+    }
+}
+
+impl Drop for Enters {
+    fn drop(&mut self) {
+        let _taken = self.0.try_recv();
+    }
+}
+
+/// A waker that runs or drops under the lock stops this test.
+#[test]
+fn a_waker_can_use_the_channel_when_it_wakes_and_when_it_drops() {
+    let (sender, receiver) = channel(&budget(), 1).unwrap();
+    let enters = || Waker::from(Arc::new(Enters(receiver.clone())));
+    let mut receive = Box::pin(receiver.recv());
+    // The second poll drops the waker of the first one, and the send wakes the second one.
+    assert!(poll(&mut receive, &enters()).is_pending());
+    assert!(poll(&mut receive, &enters()).is_pending());
+    sender.try_send(1).unwrap();
+    assert!(poll(&mut receive, &enters()).is_pending());
+    drop(receive);
+
+    sender.try_send(2).unwrap();
+    let mut send = pin!(sender.send(3));
+    assert!(poll(&mut send, &enters()).is_pending());
+    // The drop of the first waker takes a value, so the channel has room for the send.
+    let _polled = poll(&mut send, &enters());
+    assert_eq!(poll(&mut send, Waker::noop()), Poll::Ready(Ok(())));
+}
+
+/// Threads that block on each side of a small channel move each value one time, and each thread ends.
+/// A lost wake stops the test.
 #[cfg(feature = "std")]
 #[test]
-fn producers_that_clone_reserve_and_drop_never_hold_more_than_the_bound() {
-    use alloc::vec::Vec;
-    use core::sync::atomic::AtomicU32;
-    use std::sync::Arc;
+fn threads_that_wait_on_both_sides_move_each_value_once_and_in_the_order_of_its_sender() {
+    use crate::channel::tests::{in_producer_order, tag};
 
-    // Not a power of two: a bound that a ring rounds up shows here.
-    const CAPACITY: u32 = 6;
-    let budget = budget();
-    for _ in 0..50 {
-        let (sender, mut receiver) = channel(&budget, CAPACITY, 16, 1).unwrap();
-        // The claimed slots: each value, and each slot of a reservation, published or not. No
-        // receive runs while the producers work, so no slot becomes free again.
-        let held = Arc::new(AtomicU32::new(0));
-        let sent = Arc::new(AtomicU32::new(0));
-        let producers = Arc::new(AtomicU32::new(0));
-        let threads: Vec<_> = (0..4)
+    const VALUES: u32 = 2_000;
+    for capacity in [1, 3] {
+        let (sender, receiver) = channel(&budget(), capacity).unwrap();
+        let receivers: Vec<_> = (0..3)
             .map(|_| {
-                let mut sender = sender.try_clone().unwrap();
-                let counts = [&held, &sent, &producers].map(Arc::clone);
+                let receiver = receiver.clone();
+                std::thread::spawn(move || core::iter::from_fn(|| receiver.recv_blocking().ok()).collect::<Vec<_>>())
+            })
+            .collect();
+        let senders: Vec<_> = (0..3)
+            .map(|producer| {
+                let sender = sender.clone();
                 std::thread::spawn(move || {
-                    let [held, sent, producers] = counts;
-                    for step in 0..8 {
-                        let mut clone = sender.try_clone().unwrap();
-                        let id = producers.fetch_add(1, Ordering::Relaxed);
-                        let mut number = 0;
-                        if clone.try_send(tag(id, number)).is_ok() {
-                            held.fetch_add(1, Ordering::Relaxed);
-                            sent.fetch_add(1, Ordering::Relaxed);
-                            number += 1;
-                        }
-                        if let Ok(mut reservation) = clone.try_reserve(2) {
-                            held.fetch_add(2, Ordering::Relaxed);
-                            reservation.push(tag(id, number)).unwrap();
-                            if step % 2 == 0 {
-                                reservation.publish().unwrap();
-                                sent.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    let id = producers.fetch_add(1, Ordering::Relaxed);
-                    if sender.try_send(tag(id, 0)).is_ok() {
-                        held.fetch_add(1, Ordering::Relaxed);
-                        sent.fetch_add(1, Ordering::Relaxed);
+                    for number in 0..VALUES {
+                        sender.send_blocking(tag(producer, number)).unwrap();
                     }
                 })
             })
             .collect();
-        drop(sender);
-        for thread in threads {
-            thread.join().unwrap();
+        drop((sender, receiver));
+        for sender in senders {
+            sender.join().unwrap();
         }
-        let held = held.load(Ordering::Relaxed);
-        assert!(held <= CAPACITY, "the senders hold {held} slots of {CAPACITY}");
-        let values: Vec<u32> = core::iter::from_fn(|| receiver.try_recv().ok()).collect();
-        assert_eq!(values.len(), sent.load(Ordering::Relaxed) as usize);
-        assert!(in_producer_order(&values));
-        assert_eq!(receiver.try_recv(), Err(TryRecvError::Closed));
+        let taken: Vec<_> = receivers.into_iter().map(|thread| thread.join().unwrap()).collect();
+        assert!(taken.iter().all(|values| in_producer_order(values)));
+        let mut all = taken.concat();
+        all.sort_unstable();
+        let sent: Vec<_> = (0..3)
+            .flat_map(|producer| (0..VALUES).map(move |number| tag(producer, number)))
+            .collect();
+        assert_eq!(all, sent);
     }
-}
-
-#[cfg(feature = "std")]
-#[test]
-fn each_value_goes_to_exactly_one_receiver_also_after_the_close() {
-    use alloc::vec::Vec;
-    use std::sync::{Arc, Barrier};
-
-    const VALUES: u32 = 300;
-    let budget = budget();
-    // Room for each value, so the senders end, and so close the channel, before any receive.
-    let (sender, receiver) = channel(&budget, 3 * VALUES, 4, 4).unwrap();
-    let start = Arc::new(Barrier::new(4));
-    let receivers: Vec<_> = (0..3)
-        .map(|_| {
-            let mut receiver = receiver.try_clone().unwrap();
-            let start = Arc::clone(&start);
-            std::thread::spawn(move || {
-                start.wait();
-                let mut values = Vec::new();
-                while let Ok(value) = receiver.recv_blocking() {
-                    values.push(value);
-                }
-                values
-            })
-        })
-        .collect();
-    drop(receiver);
-    let senders: Vec<_> = (0..3)
-        .map(|producer| {
-            let mut sender = sender.try_clone().unwrap();
-            std::thread::spawn(move || {
-                for number in 0..VALUES {
-                    sender.try_send(producer * VALUES + number).unwrap();
-                }
-            })
-        })
-        .collect();
-    drop(sender);
-    for sender in senders {
-        sender.join().unwrap();
-    }
-    // The channel is closed and full. The receivers compete for each value.
-    start.wait();
-    let mut values: Vec<u32> = receivers
-        .into_iter()
-        .flat_map(|receiver| receiver.join().unwrap())
-        .collect();
-    values.sort_unstable();
-    assert_eq!(values, (0..3 * VALUES).collect::<Vec<_>>());
 }

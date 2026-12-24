@@ -30,14 +30,14 @@ in a task of either mode. A request can carry the sender of its reply:
 
 ```rust
 use rsasync::capacity::Budget;
-use rsasync::channel::{mpsc, oneshot};
+use rsasync::channel::{mpmc, oneshot};
 use rsasync::runtime::{Runtime, WorkerId};
 use rsasync::task::Outcome;
 
 let runtime = Runtime::builder().local_workers(1).movable_workers(1).build()?;
 let mut handle = runtime.handle()?;
 let budget = Budget::new(core::num::NonZeroU64::new(1 << 20).unwrap());
-let (mut requests, mut inbox) = mpsc::channel::<(u32, oneshot::Sender<u32>)>(&budget, 4, 1)?;
+let (requests, inbox) = mpmc::channel::<(u32, oneshot::Sender<u32>)>(&budget, 4)?;
 
 // A movable task serves the requests until the channel closes.
 let server = handle.spawn_movable(async move {

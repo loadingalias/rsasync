@@ -94,7 +94,7 @@ pub use topology::{Host, Quota};
 use crate::blocking::{self, Service, Submitter};
 use crate::buffer::PoolRefused;
 use crate::capacity::Budget;
-use crate::channel::{self, TrySendError, mpsc};
+use crate::channel::{self, TrySendError, mpmc};
 use crate::clock::{self, NativeClock, Until};
 #[cfg(all(feature = "movable", linux_kernel))]
 use crate::driver::ReadyQueue;
@@ -703,7 +703,7 @@ impl Started {
             Some(lane) => (Role::Movable(lane), None, alloc::format!("rsasync-movable-{lane}")),
             _ => {
                 let (sender, inbox) =
-                    mpsc::channel(budget, start.slots, 1).map_err(|refused| failed(WorkerError::Inbox(refused)))?;
+                    mpmc::channel(budget, start.slots).map_err(|refused| failed(WorkerError::Inbox(refused)))?;
                 (
                     Role::Local(inbox),
                     Some(sender),
@@ -1080,7 +1080,7 @@ pub struct Handle {
 /// The way of a handle to one worker: a sender of its inbox, and the side of its owner that
 /// reserves a slot and a charge.
 struct Route {
-    sender: mpsc::Sender<Job>,
+    sender: mpmc::Sender<Job>,
     placer: Placer,
 }
 
@@ -1143,7 +1143,7 @@ impl Handle {
             return SpawnRefused::err(factory, task::Reason::NoWorker);
         };
         let (job, handle) = placer.prepare(factory)?;
-        let (closed, job) = match sender.send_now(job) {
+        let (closed, job) = match sender.try_send(job) {
             Ok(()) => return Ok(handle),
             Err(TrySendError::Closed(job)) => (true, job),
             Err(TrySendError::Full(job)) => (false, job),

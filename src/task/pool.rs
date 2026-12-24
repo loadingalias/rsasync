@@ -120,7 +120,7 @@ use crate::channel::oneshot::{self, Staged};
 use crate::memory::init;
 use crate::memory::{items, room};
 use crate::sync::atomic::{self, AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use crate::sync::{Arc, arc_size, thread, try_arc};
+use crate::sync::{Arc, arc_size, thread, thread_waker, try_arc};
 
 /// The link that ends a list of slots.
 const END: u32 = u32::MAX;
@@ -1234,7 +1234,7 @@ impl Pool {
         }
         self.close();
         while !self.ended() {
-            shared.cleanup.register_thread();
+            shared.cleanup.register(&thread_waker());
             if let Some(slot) = (0..self.lanes()).find_map(|index| shared.take_list(index, None)) {
                 self.run(lane, slot);
             } else if !self.ended() {

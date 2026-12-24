@@ -1840,8 +1840,7 @@ fn a_local_task_and_a_movable_task_hand_typed_values_to_each_other() {
     let runtime = Runtime::builder().local_workers(1).movable_workers(1).build().unwrap();
     let mut handle = runtime.handle().unwrap();
     let channels = budget();
-    let (mut requests, mut inbox) =
-        crate::channel::mpsc::channel::<(u32, oneshot::Sender<String>)>(&channels, 4, 1).unwrap();
+    let (requests, inbox) = crate::channel::mpmc::channel::<(u32, oneshot::Sender<String>)>(&channels, 4).unwrap();
     let server = handle
         .spawn_movable(async move {
             let mut served = 0;

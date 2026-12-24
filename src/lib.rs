@@ -25,6 +25,7 @@
 // `Arc::try_new` and `Box::try_new_uninit`: each allocation on a refusal path refuses, and does
 // not abort (docs/content/unstable-features.md).
 #![feature(allocator_ext)]
+#![cfg_attr(all(feature = "std", not(all(test, loom))), feature(thread_raw))]
 #![cfg_attr(all(target_os = "linux", io_driver), feature(linux_pidfd))]
 #![cfg_attr(
     all(test, not(loom), target_vendor = "apple", feature = "driver"),

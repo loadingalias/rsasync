@@ -83,15 +83,14 @@ The errors of `rsasync::channel` (see [Channels](channels.md)).
 | `Refused::TooLarge` | The capacity is too large for the topology or for one allocation | Give a smaller capacity |
 | `Refused::Budget(Exhausted)` | The budget cannot charge the slots | Give a larger budget or a smaller capacity |
 | `Refused::Allocation` | The allocator did not give the memory | Give a smaller capacity, or make the channel when memory is free |
-| `TrySendError::Full(value)` | No slot is free | Send the value later, or use the waiting send |
+| `TrySendError::Full(value)` | No slot is free, or a reservation has no slot left | Send the value later, or use the waiting send |
 | `TrySendError::Closed(value)`, `SendError(value)` | The channel is closed | Terminal: keep or drop the value, and stop the sends |
 | `TryRecvError::Empty` | No value is ready | Receive later, or use the waiting receive |
 | `TryRecvError::Closed`, `Closed` | The channel is closed, and no value is left | Terminal: stop the receives |
-| `Aborted` | The receiver aborted the channel before the publication of a reservation | Terminal: the channel dropped the values of the reservation |
+| `Aborted` | The receiver aborted an SPSC channel before the publication of a reservation | Terminal: the channel dropped the values of the reservation |
 | `ReserveError::Full` | Fewer slots are free than the reservation asks for | Reserve later |
 | `ReserveError::Closed` | The channel is closed | Terminal: stop the reservations |
 | `ReserveError::TooLarge` | The reservation asks for more slots than the capacity | Reserve at most the capacity |
-| `TooManySenders`, `TooManyReceivers` | Each place for a sender or a receiver is in use | Clone after a sender or a receiver drops |
 
 ## Blocking service
 

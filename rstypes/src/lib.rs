@@ -34,3 +34,7 @@ pub mod capacity;
 pub mod coop;
 mod sync;
 pub mod time;
+
+// The wait for the holder of a short lock, which the locks of rsasync share. It is not for users.
+#[doc(hidden)]
+pub use sync::pause;

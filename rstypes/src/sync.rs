@@ -172,7 +172,7 @@ pub(crate) fn back_off(round: u32) {
 /// thread a core, also when the thread that waits has a higher priority. A build without `std` only
 /// spins.
 #[cold]
-pub(crate) fn pause(round: u32) {
+pub fn pause(round: u32) {
     cfg_select! {
         all(test, loom) => {
             let _ = round;

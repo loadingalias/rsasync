@@ -6,27 +6,38 @@
 //! atomics cannot be `const` in a static. The registrations of that handler share one
 //! `std::sync::Mutex`, which the handler never takes.
 //!
-//! - Native: the `core` atomics, `alloc::sync::Arc`, a `core::cell::UnsafeCell`, `core::hint`,
-//!   and, with the `std` feature, `std::thread` for parking and `std::sync::Mutex` for the lock.
-//! - Without `std`: the same items with no thread, and a spin lock. Thus a wait in this build is
-//!   asynchronous. The spin lock is for targets on which nothing preempts a holder of the lock,
-//!   such as single-threaded WebAssembly. On a target with one thread, such as `wasm32v1-none`, the
-//!   atomic operations compile to plain memory operations, and the lock never spins.
+//! - Native: the `core` atomics, `alloc::sync::Arc`, a `core::cell::UnsafeCell`, `core::hint`, the
+//!   lock of this module, and, with the `std` feature, `std::thread` for parking.
+//! - Without `std`: the same items with no thread. Thus a wait in this build is asynchronous. A thread
+//!   that waits for the lock then only spins, so this build is for targets on which nothing preempts
+//!   the holder, such as single-threaded WebAssembly. On a target with one thread, such as
+//!   `wasm32v1-none`, the atomic operations compile to plain memory operations, and nothing spins.
 //! - Verification: with `--cfg loom`, the unit tests use the loom model of each item. Loom runs
 //!   each test in many thread orders, gives some loads an older value that the memory model
 //!   permits, and finds data races on the cells. Its spin hint lets another thread run.
 //!   `cargo xtask explore` runs these tests.
 
+#[cfg(feature = "std")]
+use core::task::Poll;
+#[cfg(all(not(all(test, loom)), feature = "std"))]
+use core::time::Duration;
+#[cfg(all(not(all(test, loom)), feature = "std"))]
+use std::time::Instant;
+
 #[cfg(all(test, loom, feature = "std"))]
 pub(crate) use loom::thread;
 #[cfg(all(test, loom))]
 pub(crate) use loom::{cell::UnsafeCell, hint, sync::Arc};
-#[cfg(all(not(all(test, loom)), not(feature = "std")))]
-pub(crate) use native::Mutex;
 #[cfg(all(not(all(test, loom)), feature = "std"))]
 pub(crate) use std::thread;
 #[cfg(not(all(test, loom)))]
-pub(crate) use {alloc::sync::Arc, core::hint, core::sync::atomic, native::UnsafeCell};
+pub(crate) use {
+    alloc::sync::Arc,
+    core::hint,
+    core::sync::atomic,
+    native::{Guard, Mutex, UnsafeCell},
+    rstypes::pause,
+};
 
 #[cfg(all(test, loom, feature = "driver"))]
 pub(crate) use loom::cell::MutPtr;
@@ -76,6 +87,74 @@ pub(crate) mod atomic {
     }
 }
 
+/// The waker of the current thread: a wake unparks it. It is the handle of the thread, so it allocates
+/// nothing.
+#[cfg(all(not(all(test, loom)), feature = "std"))]
+#[expect(
+    unsafe_code,
+    reason = "the data of each waker is a handle of the thread, which it owns"
+)]
+pub(crate) fn thread_waker() -> core::task::Waker {
+    use core::mem::ManuallyDrop;
+    use core::task::{RawWaker, RawWakerVTable, Waker};
+    use thread::Thread;
+
+    /// The handle of the waker with `data`, which only the end of the waker drops.
+    fn handle(data: *const ()) -> ManuallyDrop<Thread> {
+        // SAFETY: only the table calls this, with the data of a waker, which is from `into_raw`.
+        ManuallyDrop::new(unsafe { Thread::from_raw(data) })
+    }
+
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |data| RawWaker::new(Thread::clone(&handle(data)).into_raw(), &VTABLE),
+        |data| ManuallyDrop::into_inner(handle(data)).unpark(),
+        |data| handle(data).unpark(),
+        |data| drop(ManuallyDrop::into_inner(handle(data))),
+    );
+    // SAFETY: each function of the table is safe on each thread, and each waker drops its handle once.
+    unsafe { Waker::new(thread::current().into_raw(), &VTABLE) }
+}
+
+/// Runs `look` until it is ready, for at most about the time that a park and its wake take. So a short
+/// wait makes no call of the system.
+#[cfg(all(not(all(test, loom)), feature = "std"))]
+pub(crate) fn spin<R>(mut look: impl FnMut() -> Poll<R>) -> Poll<R> {
+    const LONGEST: Duration = Duration::from_micros(5);
+    /// About 100 ns. More looks take the cache lines from the thread that the wait is for, and fewer looks
+    /// see its change later (R806).
+    const HINTS: u32 = if cfg!(target_arch = "x86_64") { 2 } else { 8 };
+    let mut start = None;
+    loop {
+        let result = look();
+        if result.is_ready() || start.get_or_insert_with(Instant::now).elapsed() > LONGEST {
+            return result;
+        }
+        for _ in 0..HINTS {
+            hint::spin_loop();
+        }
+    }
+}
+
+/// See the native form. A model has no clock, so it looks one time.
+#[cfg(all(test, loom, feature = "std"))]
+pub(crate) fn spin<R>(mut look: impl FnMut() -> Poll<R>) -> Poll<R> {
+    look()
+}
+
+/// See the native form. The handle of a loom thread has no raw form.
+#[cfg(all(test, loom, feature = "std"))]
+pub(crate) fn thread_waker() -> core::task::Waker {
+    struct Unpark(thread::Thread);
+
+    impl alloc::task::Wake for Unpark {
+        fn wake(self: alloc::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    alloc::sync::Arc::new(Unpark(thread::current())).into()
+}
+
 /// `thread_local!` for values with a constant start. The native form reads each value with no check
 /// of its state. The loom form of `thread_local!` takes no `const` block.
 #[cfg(feature = "local")]
@@ -115,6 +194,8 @@ pub(crate) const fn arc_size<T>() -> usize {
 
 #[cfg(not(all(test, loom)))]
 mod native {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
     /// `core::cell::UnsafeCell` with the access API of the loom form. Each access is a closure or a
     /// guard, so the loom form knows when the access starts and ends.
     pub(crate) struct UnsafeCell<T: ?Sized>(core::cell::UnsafeCell<T>);
@@ -167,101 +248,102 @@ mod native {
         }
     }
 
-    /// The lock without `std`: a spin lock, for targets on which nothing preempts a holder of the
-    /// lock, such as single-threaded WebAssembly. Its users hold it for a few instructions and run
-    /// no foreign code under it, so a spin waits for those instructions only. A preempted holder
-    /// makes the others spin until it runs again. A target with one thread never spins.
-    #[cfg(not(feature = "std"))]
+    /// A lock for short changes of shared state. Its users hold it for a few instructions, and run no
+    /// waker, no drop of a permit, and no other foreign code under it.
+    ///
+    /// One exchange takes it and one store frees it. A thread that finds it taken looks again after a
+    /// longer and longer spin, and then sleeps for a short time between two looks
+    /// ([`rstypes::pause`]). So a holder that the system stopped gets a core, and no thread needs a call
+    /// of the system to free the lock.
+    #[derive(Debug)]
     pub(crate) struct Mutex<T> {
-        locked: core::sync::atomic::AtomicBool,
+        taken: AtomicBool,
         value: core::cell::UnsafeCell<T>,
     }
 
-    #[cfg(not(feature = "std"))]
     impl<T> Mutex<T> {
-        pub(crate) fn new(value: T) -> Self {
+        pub(crate) const fn new(value: T) -> Self {
             Self {
-                locked: core::sync::atomic::AtomicBool::new(false),
+                taken: AtomicBool::new(false),
                 value: core::cell::UnsafeCell::new(value),
             }
         }
 
+        #[inline]
         pub(crate) fn lock(&self) -> Guard<'_, T> {
-            use core::sync::atomic::Ordering;
-            // Ordering: `Acquire` reads the `Release` of the last unlock, so each change of the
-            // last holder happens before this holder's access.
-            while self
-                .locked
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
-                core::hint::spin_loop();
+            let mut round = 0;
+            // Ordering: `Acquire` reads the `Release` of the last holder, so its changes happen before
+            // each access of this one.
+            while self.taken.swap(true, Ordering::Acquire) {
+                // Look with loads, which leave the cache line with the holder.
+                while {
+                    rstypes::pause(round);
+                    round += 1;
+                    self.taken.load(Ordering::Relaxed)
+                } {}
             }
             Guard(self)
         }
     }
 
-    #[cfg(not(feature = "std"))]
-    #[expect(unsafe_code, reason = "the lock word gives the value to one holder at a time")]
+    #[expect(unsafe_code, reason = "the lock gives the value to one holder at a time")]
     // SAFETY: the lock moves the value between threads, so `T` is `Send`, and only its holder gets
     // access to it.
     unsafe impl<T: Send> Sync for Mutex<T> {}
 
-    /// The holder of a [`Mutex`]. Its drop unlocks.
-    #[cfg(not(feature = "std"))]
+    /// The holder of a [`Mutex`]. Its drop frees the lock.
     pub(crate) struct Guard<'a, T>(&'a Mutex<T>);
 
-    #[cfg(not(feature = "std"))]
     impl<T> core::ops::Deref for Guard<'_, T> {
         type Target = T;
 
         #[expect(unsafe_code, reason = "the guard holds the lock")]
+        #[inline]
         fn deref(&self) -> &T {
             // SAFETY: the guard holds the lock, so no other access to the value runs.
             unsafe { &*self.0.value.get() }
         }
     }
 
-    #[cfg(not(feature = "std"))]
     impl<T> core::ops::DerefMut for Guard<'_, T> {
         #[expect(unsafe_code, reason = "the guard holds the lock")]
+        #[inline]
         fn deref_mut(&mut self) -> &mut T {
             // SAFETY: the guard holds the lock, and the `&mut` guard gives the only access.
             unsafe { &mut *self.0.value.get() }
         }
     }
 
-    #[cfg(not(feature = "std"))]
     impl<T> Drop for Guard<'_, T> {
+        #[inline]
         fn drop(&mut self) {
-            // Ordering: `Release` publishes the changes of this holder to the next one.
-            self.0.locked.store(false, core::sync::atomic::Ordering::Release);
+            // Ordering: `Release` gives the changes of this holder to the next one.
+            self.0.taken.store(false, Ordering::Release);
         }
     }
 }
 
-/// A lock for short changes of shared state. Its users hold it for a few instructions, and run no
-/// waker, no drop of a permit, and no other foreign code under it. A poisoned lock is used as is:
-/// the users change their state in steps that cannot panic.
-#[cfg(any(all(test, loom), feature = "std"))]
+/// Lets the other threads run, in place of each spin and each sleep.
+#[cfg(all(test, loom))]
+pub(crate) fn pause(_round: u32) {
+    hint::spin_loop();
+}
+
+/// The lock of [`native`], with the lock of loom.
+#[cfg(all(test, loom))]
 #[derive(Debug)]
-pub(crate) struct Mutex<T>(Lock<T>);
+pub(crate) struct Mutex<T>(loom::sync::Mutex<T>);
 
 #[cfg(all(test, loom))]
-use loom::sync::Mutex as Lock;
-#[cfg(all(not(all(test, loom)), feature = "std"))]
-use std::sync::Mutex as Lock;
+pub(crate) type Guard<'a, T> = loom::sync::MutexGuard<'a, T>;
 
-#[cfg(any(all(test, loom), feature = "std"))]
+#[cfg(all(test, loom))]
 impl<T> Mutex<T> {
     pub(crate) fn new(value: T) -> Self {
-        Self(Lock::new(value))
+        Self(loom::sync::Mutex::new(value))
     }
 
-    pub(crate) fn lock(&self) -> impl core::ops::DerefMut<Target = T> + '_ {
-        match self.0.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    pub(crate) fn lock(&self) -> Guard<'_, T> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

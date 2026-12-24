@@ -60,7 +60,7 @@ pub(super) fn in_producer_order(values: &[u32]) -> bool {
 #[cfg(feature = "std")]
 #[test]
 fn each_channel_charges_each_byte_that_it_allocates() {
-    use crate::channel::{mpmc, mpsc, oneshot, spsc};
+    use crate::channel::{mpmc, oneshot, spsc};
     use crate::table::tests::allocations::bytes;
 
     /// Makes a channel with `make`, and gives its charge and the bytes that `make` allocated.
@@ -76,9 +76,7 @@ fn each_channel_charges_each_byte_that_it_allocates() {
     let budget = budget();
     let (charge, allocated) = measure(&budget, |budget| spsc::channel::<u64>(budget, 8).unwrap());
     assert_eq!(charge, allocated, "spsc");
-    let (charge, allocated) = measure(&budget, |budget| mpsc::channel::<u64>(budget, 8, 3).unwrap());
-    assert_eq!(charge, allocated, "mpsc");
-    let (charge, allocated) = measure(&budget, |budget| mpmc::channel::<u64>(budget, 8, 3, 2).unwrap());
+    let (charge, allocated) = measure(&budget, |budget| mpmc::channel::<u64>(budget, 8).unwrap());
     assert_eq!(charge, allocated, "mpmc");
     let (charge, allocated) = measure(&budget, |budget| oneshot::channel::<u64>(budget).unwrap());
     assert_eq!(charge, allocated, "oneshot");
@@ -89,14 +87,13 @@ fn each_channel_charges_each_byte_that_it_allocates() {
 #[cfg(feature = "std")]
 #[test]
 fn a_channel_that_the_allocator_refuses_keeps_no_charge_and_no_memory() {
-    use crate::channel::{Refused, mpmc, mpsc, oneshot, spsc};
+    use crate::channel::{Refused, mpmc, oneshot, spsc};
     use crate::table::tests::allocations::each_refusal;
 
     let budget = budget();
     let refusals = [
         each_refusal(|| spsc::channel::<u64>(&budget, 8).map(drop)),
-        each_refusal(|| mpsc::channel::<u64>(&budget, 8, 3).map(drop)),
-        each_refusal(|| mpmc::channel::<u64>(&budget, 8, 3, 2).map(drop)),
+        each_refusal(|| mpmc::channel::<u64>(&budget, 8).map(drop)),
         each_refusal(|| oneshot::channel::<u64>(&budget).map(drop)),
     ];
     for refusals in refusals {

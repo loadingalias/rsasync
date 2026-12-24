@@ -47,45 +47,23 @@
 //!
 //! The waiter of a wait lives in its future, so a wait allocates nothing. The owners of the
 //! futures bound the waiters, so the event has no count to size and no refusal for too many
-//! waiters. A notification of all wakes its waiters in groups of 32: it frees the lock of the event
-//! between two groups, and wakes each group with the lock free.
+//! waiters. A notification of all frees the lock of the event after each two waiters, and wakes them with
+//! the lock free.
 //!
 //! # Orderings
 //!
-//! A short lock orders the list of the waiters, the permit, and the count of the notifications of
-//! all. A notifier takes a waiter out of the list and changes its state under the lock. It takes the
-//! waker of the waiter under the lock too, and wakes it after it frees the lock (`crate::wait::list`).
-//! The waiter reads its state without the lock, and the handshake of its waker orders that read
-//! (`crate::wait`): the waiter sees the new state at its recheck, or the wake reaches its waker. A
-//! notifier can use a waiter until it frees the lock, so a waiter that a notification ended takes
-//! the lock one time before its memory can go.
+//! A short lock orders the list of the waiters, the permit, and the count of the notifications of all
+//! (`crate::wait::list`). A notifier takes a waiter out of the list, ends its wait, and takes its waker
+//! under the lock, and wakes it after it frees the lock.
 
 use core::fmt;
 use core::future::Future;
+use core::mem;
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 
-use crate::sync::{
-    Mutex,
-    atomic::{AtomicU8, Ordering},
-};
-use crate::wait::Wake;
-use crate::wait::list::{List, Node};
-
-/// The most waiters that a notification of all wakes for one hold of the lock. The wakers wait on
-/// the stack of the notifier, so the bound keeps that stack small.
-const WAKES_PER_LOCK: usize = 32;
-
-/// The state of a waiter: the wait has not joined the list.
-const IDLE: u8 = 0;
-/// The waiter is in the list.
-const WAITING: u8 = 1;
-/// A notification of one took the waiter out of the list.
-const ONE: u8 = 2;
-/// A notification of all took the waiter out of the list.
-const ALL: u8 = 3;
-/// The future gave `Ready`, and no notifier can use its waiter.
-const DONE: u8 = 4;
+use crate::sync::Mutex;
+use crate::wait::list::{Join, List, Node, attempt, serve};
 
 /// An event that wakes waiting tasks. Share it with a reference or an `Arc`.
 pub struct Event {
@@ -100,14 +78,12 @@ struct Inner {
     generation: u64,
 }
 
-/// The state of one waiter.
+/// What a wait carries.
 struct Notice {
     /// The generation of the event at the call of [`Event::wait`].
     generation: u64,
-    /// `IDLE`, `WAITING`, `ONE`, `ALL`, or `DONE`. Each change of a waiter that is in the list
-    /// holds the lock. Each access is `Relaxed`: the lock and the handshake of the waker order them
-    /// (module docs).
-    state: AtomicU8,
+    /// A notification of one ended the wait.
+    one: bool,
 }
 
 /// Whether a waiter of generation `waiter` waited before the notification of all that made
@@ -118,15 +94,15 @@ fn before(waiter: u64, notification: u64) -> bool {
 }
 
 impl Inner {
-    /// Takes the first waiter out of the list for a notification of one, and gives its waker to
-    /// wake after the lock is free. With no waiter, it keeps the permit.
-    fn notify_one(&mut self) -> Option<Wake> {
-        let Some(node) = self.waiters.pop() else {
-            self.permit = true;
-            return None;
-        };
-        node.data.state.store(ONE, Ordering::Relaxed);
-        node.waiter.take()
+    /// Ends the first wait for a notification of one, and gives its waker to wake after the lock is
+    /// free. With no waiter, it keeps the permit.
+    fn notify_one(&mut self) -> Option<Waker> {
+        let woken = self.waiters.end(|notice| {
+            notice.one = true;
+            Some(())
+        });
+        self.permit |= woken.is_none();
+        woken.map(|((), waker)| waker)
     }
 }
 
@@ -149,10 +125,7 @@ impl Event {
         let generation = self.inner.lock().generation;
         Wait {
             event: self,
-            node: Node::new(Notice {
-                generation,
-                state: AtomicU8::new(IDLE),
-            }),
+            node: Node::new(Notice { generation, one: false }),
         }
     }
 
@@ -160,8 +133,8 @@ impl Event {
     /// first poll.
     pub fn notify_one(&self) {
         let woken = self.inner.lock().notify_one();
-        if let Some(wake) = woken {
-            wake.wake();
+        if let Some(waker) = woken {
+            waker.wake();
         }
     }
 
@@ -171,26 +144,14 @@ impl Event {
         let mut inner = self.inner.lock();
         inner.generation = inner.generation.wrapping_add(1);
         let generation = inner.generation;
-        loop {
-            let mut woken = [const { None }; WAKES_PER_LOCK];
-            let mut full = true;
-            for wake in &mut woken {
-                // A waiter joins with the generation of its join, so the list holds the waiters
-                // in the order of their generations.
-                let Some(node) = inner.waiters.pop_if(|node| before(node.data.generation, generation)) else {
-                    full = false;
-                    break;
-                };
-                node.data.state.store(ALL, Ordering::Relaxed);
-                *wake = node.waiter.take();
-            }
-            drop(inner);
-            woken.into_iter().flatten().for_each(Wake::wake);
-            if !full {
-                return;
-            }
-            inner = self.inner.lock();
-        }
+        // A waiter joins with the generation of its join, so the list holds the waiters in the order of
+        // their generations.
+        serve(&self.inner, inner, |inner| {
+            let ended = inner
+                .waiters
+                .end(|notice| before(notice.generation, generation).then_some(()));
+            ended.map(|((), waker)| waker)
+        });
     }
 }
 
@@ -216,67 +177,54 @@ pub struct Wait<'a> {
     node: Node<Notice>,
 }
 
+impl Wait<'_> {
+    /// Takes the end of the wait, or waits with `waker`.
+    #[expect(unsafe_code, reason = "the node of a pinned future joins the list")]
+    fn step(self: Pin<&mut Self>, waker: Option<Waker>) -> Poll<()> {
+        // SAFETY: nothing moves out of the future.
+        let Self { event, node } = unsafe { self.get_unchecked_mut() };
+        let mut inner = event.inner.lock();
+        // SAFETY: only this event has a list for the node.
+        let ended = unsafe { inner.waiters.take_end(node) }
+            || node
+                .carried(|notice| notice.generation != inner.generation || mem::take(&mut inner.permit))
+                .unwrap_or(false);
+        if ended {
+            return Poll::Ready(());
+        }
+        // SAFETY: the future is pinned, and its drop calls `leave`.
+        let _old = waker.and_then(|waker| unsafe { inner.waiters.wait(node, Join::Last, waker) });
+        // The drop of the old waker comes after the end of the lock.
+        drop(inner);
+        Poll::Pending
+    }
+}
+
 impl Future for Wait<'_> {
     type Output = ();
 
-    #[expect(unsafe_code, reason = "the node of a pinned future joins the list")]
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = self.into_ref().get_ref();
-        let (node, state) = (&this.node, &this.node.data.state);
-        crate::coop::poll(cx, |cx| {
-            // Ordering: each access to the state is `Relaxed` (the field docs).
-            match state.load(Ordering::Relaxed) {
-                DONE => return Poll::Ready(()),
-                IDLE => {
-                    let mut inner = this.event.inner.lock();
-                    if inner.generation != node.data.generation || core::mem::take(&mut inner.permit) {
-                        state.store(DONE, Ordering::Relaxed);
-                        return Poll::Ready(());
-                    }
-                    // SAFETY: the node is in no list, this future is pinned, and its drop takes
-                    // the lock when the node joined.
-                    unsafe { inner.waiters.push(node) };
-                    state.store(WAITING, Ordering::Relaxed);
-                }
-                _ => {}
-            }
-            let polled = node
-                .waiter
-                .poll_wait(cx, || matches!(state.load(Ordering::Relaxed), ONE | ALL).then_some(()));
-            if polled.is_ready() {
-                // The notifier can use the node until it frees the lock. Wait for it, so that the
-                // drop needs no lock.
-                drop(this.event.inner.lock());
-                state.store(DONE, Ordering::Relaxed);
-            }
-            polled
-        })
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        crate::coop::poll(cx, |cx| attempt(cx, |waker| self.as_mut().step(waker)))
     }
 }
 
 impl Drop for Wait<'_> {
     #[expect(unsafe_code, reason = "the node is in the list of the event or in none")]
     fn drop(&mut self) {
-        let state = &self.node.data.state;
-        // Ordering: as in `poll`. Only this future changes `IDLE` and `DONE`.
-        if matches!(state.load(Ordering::Relaxed), IDLE | DONE) {
+        if self.node.idle() {
             return;
         }
-        let woken = {
+        let (_old, next) = {
             let mut inner = self.event.inner.lock();
-            match state.load(Ordering::Relaxed) {
-                WAITING => {
-                    // SAFETY: the node is valid, and it is in the list of this event.
-                    unsafe { inner.waiters.remove((&self.node).into()) };
-                    None
-                }
-                // A notification of one chose this wait, which did not use it.
-                ONE => inner.notify_one(),
-                _ => None,
-            }
+            let (waiters, node) = (&mut inner.waiters, &mut self.node);
+            // SAFETY: only this event has a list for the node.
+            let (ended, old) = unsafe { (waiters.take_end(node), waiters.leave(node)) };
+            // A notification of one that this wait did not use goes to the next waiter.
+            let unused = ended && node.carried(|notice| notice.one) == Some(true);
+            (old, if unused { inner.notify_one() } else { None })
         };
-        if let Some(wake) = woken {
-            wake.wake();
+        if let Some(waker) = next {
+            waker.wake();
         }
     }
 }

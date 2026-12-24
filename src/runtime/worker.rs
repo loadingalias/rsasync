@@ -10,7 +10,7 @@ use super::placement::{CpuSet, Fallback, Placed, Selection};
 use super::{Active, Lifecycle, Mode, ReceiveBuffers, TimersError, WorkerError, WorkerReport, sys};
 use crate::blocking::Submitter;
 use crate::capacity::Budget;
-use crate::channel::{mpsc, oneshot};
+use crate::channel::{mpmc, oneshot};
 use crate::clock::NativeClock;
 use crate::driver::{Config, Driver, WakeHandle};
 use crate::sync::Arc;
@@ -23,7 +23,7 @@ use crate::timer::Timers;
 /// What a worker runs.
 pub(super) enum Role {
     /// Its own tasks, and the factory spawns of its inbox.
-    Local(mpsc::Receiver<Job>),
+    Local(mpmc::Receiver<Job>),
     /// The turns of `lane` of the movable pool.
     #[cfg(feature = "movable")]
     Movable(u32),
@@ -101,7 +101,7 @@ pub(super) fn run(
         state.done.wait();
     });
     let served = match (role, active) {
-        (Role::Local(mut inbox), active) => owner.serve(active, async move {
+        (Role::Local(inbox), active) => owner.serve(active, async move {
             // After close, each job releases its reservation without calling the factory.
             while let Ok(job) = inbox.recv().await {
                 job.run();
