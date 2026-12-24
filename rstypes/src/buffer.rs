@@ -731,13 +731,20 @@ impl Lease {
     /// A lease of the bytes at `range` of this lease, for example `4..9` or `..n`, with no copy.
     /// It keeps the whole backing alive. Gives `None` if `range` is not in this lease.
     pub fn view<R: SliceIndex<[u8], Output = [u8]>>(&self, range: R) -> Option<Self> {
-        let view = self.bytes().get(range)?;
-        Some(Self {
-            owner: self.owner.clone(),
-            // The view keeps the provenance of the lease.
-            ptr: self.ptr.with_addr(NonNull::from(view).addr()),
-            len: view.len(),
-        })
+        let mut view = self.clone();
+        view.narrow(range).map(|()| view)
+    }
+
+    /// Keeps only the bytes at `range` of this lease, in place, for example `n..` after a header of `n`
+    /// bytes. It changes no count, unlike a [`view`](Self::view) that replaces its lease. Gives `None`
+    /// and changes nothing if `range` is not in this lease.
+    #[must_use = "`None` means that the lease did not change"]
+    #[inline]
+    pub fn narrow<R: SliceIndex<[u8], Output = [u8]>>(&mut self, range: R) -> Option<()> {
+        let kept = NonNull::from(self.bytes().get(range)?);
+        // The pointer keeps the provenance of the lease.
+        (self.ptr, self.len) = (self.ptr.with_addr(kept.addr()), kept.len());
+        Some(())
     }
 
     /// Lends the bytes that `owner` gives through `AsRef<[u8]>`, with no copy, for example the bytes
@@ -915,7 +922,7 @@ impl From<&'static [u8]> for Lease {
 // them. A writable rest can hold the last count of the slot, and then the slot returns only after
 // the rest drops. So nothing writes the bytes that a lease covers while it lives, and a rest
 // writes only its own bytes. Each lease covers `len` bytes from `ptr`, in bytes of its owner
-// that a backing froze: `From` and `Backing::freeze_prefix` take them, and `view` takes a
+// that a backing froze: `From` and `Backing::freeze_prefix` take them, and `narrow` keeps a
 // sub-slice of them. A move of a lease copies the `Arc` pointer, the raw pointer of the pool and
 // the index of the slot, or nothing for a static region, so the region does not move.
 unsafe impl Buffer for Lease {

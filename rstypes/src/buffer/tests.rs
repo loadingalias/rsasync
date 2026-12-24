@@ -277,6 +277,16 @@ fn a_view_outside_its_lease_is_refused() {
     assert_eq!(view.view(1..3).unwrap().bytes(), b"te");
 }
 
+#[test]
+fn a_lease_narrows_in_place_and_a_refused_range_changes_nothing() {
+    let mut lease = Lease::from(b"HEADBODY".to_vec());
+    let address = lease.as_ptr();
+    assert_eq!(lease.narrow(4..), Some(()));
+    // `..5` is in the first lease, but not in the 4 bytes that it keeps.
+    assert_eq!(lease.narrow(..5), None);
+    assert_eq!((lease.as_ptr(), lease.bytes()), (address.wrapping_add(4), &b"BODY"[..]));
+}
+
 // The WebAssembly targets of the tests have no threads.
 #[cfg(not(target_family = "wasm"))]
 #[test]

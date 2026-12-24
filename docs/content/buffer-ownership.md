@@ -125,6 +125,8 @@ give the same bytes to more than one owner:
 
 - `Lease::view` gives a lease of a sub-range, for example one record, with no copy. It gives
   `None` if the range is not in the lease.
+- `Lease::narrow` keeps only a sub-range of a lease, in place, for example `lease.narrow(n..)` after a
+  header of `n` bytes. It changes no count, so it costs less than a view that replaces its lease.
 - A clone gives one more lease of the same bytes.
 - Each lease and view keeps the backing alive, also after the first lease, the buffer, and the
   operation drop. The bytes do not change, and their address stays the same.
