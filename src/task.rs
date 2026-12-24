@@ -124,6 +124,7 @@ use core::future::Future;
 use core::num::NonZeroU32;
 use core::pin::{Pin, pin};
 use core::ptr;
+use core::sync::SyncView;
 use core::task::{Context, Poll};
 
 use alloc::boxed::Box;
@@ -703,8 +704,24 @@ impl fmt::Display for Reason {
 }
 
 /// A refused spawn: the future that was not spawned, and the reason.
+///
+/// It is `Sync` for each future, so `?` turns the refusal of a `Send` future into a
+/// `Box<dyn Error + Send + Sync>`:
+///
+/// ```
+/// use std::cell::Cell;
+/// use std::error::Error;
+///
+/// use rsasync::task;
+///
+/// // The `Cell` makes the future `Send` and not `Sync`.
+/// fn start(seen: Cell<u32>) -> Result<(), Box<dyn Error + Send + Sync>> {
+///     let _task = task::spawn_local(async move { seen.set(seen.get() + 1) })?;
+///     Ok(())
+/// }
+/// ```
 pub struct SpawnRefused<F> {
-    future: F,
+    future: SyncView<F>,
     reason: Reason,
 }
 
@@ -713,7 +730,10 @@ impl<F> SpawnRefused<F> {
     /// to this call, and to no literal of its own: in a debug build, the literal after another
     /// call holds two copies of the future in the frame of the spawn, and this call one.
     pub(crate) fn err<T>(future: F, reason: Reason) -> Result<T, Self> {
-        Err(Self { future, reason })
+        Err(Self {
+            future: SyncView::new(future),
+            reason,
+        })
     }
 
     /// Why the spawn was refused.
@@ -723,7 +743,7 @@ impl<F> SpawnRefused<F> {
 
     /// Gives back the future that was not spawned.
     pub fn into_future(self) -> F {
-        self.future
+        self.future.into_inner()
     }
 }
 
@@ -783,7 +803,7 @@ impl<F: Future + 'static> Future for WaitSpawn<F> {
         let woken = local.waiting.remove(&this.node);
         match Local::spawn(Some(local), future) {
             Err(refused) if refused.reason == Reason::NoSlot => {
-                this.future = Some(refused.future);
+                this.future = Some(refused.into_future());
                 // SAFETY: the node is pinned with this future, and its drop unlinks it.
                 unsafe { local.waiting.wait(&this.node, cx.waker()) };
                 Poll::Pending

@@ -108,7 +108,7 @@ workspace = true
 
 [workspace]
 resolver = "3"
-members = [".", "examples/driver_only", "examples/hook", "examples/local_only", "examples/mixed_mode", "examples/movable_only", "examples/process_supervision", "examples/standard_futures", "probe", "rssocket", "rstypes", "xtask"]
+members = [".", "examples/driver_only", "examples/hook", "examples/local_only", "examples/mixed_mode", "examples/movable_only", "examples/process_supervision", "examples/standard_futures", "examples/tokio_port", "probe", "rssocket", "rstypes", "xtask"]
 
 # `rust-version` is the release number of the nightly that rust-toolchain.toml pins. Cargo then
 # refuses an older toolchain with one message. A crate that turns on an unstable feature also needs

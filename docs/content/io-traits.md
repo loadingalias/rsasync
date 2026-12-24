@@ -6,6 +6,7 @@ Such a crate then runs with no change.
 
 An adapter gives the I/O traits only. It has no reactor, no timer, and no spawn, and it starts no runtime of Tokio.
 A crate that calls `tokio::spawn`, `tokio::time`, or `tokio::net` does not work through an adapter.
+For your own code, see [Port a Tokio application](tokio-port.md).
 A UDP socket has no adapter, because a stream of bytes hides the limits of its datagrams. Use the [native UDP calls](udp.md).
 
 In your own code, use the native calls of [TCP](tcp.md#use-tcp-from-a-task) and [files](files.md#use-files-from-a-task).

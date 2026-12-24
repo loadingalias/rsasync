@@ -89,12 +89,7 @@ impl Placer {
             });
         let (charge, outcome) = match reserved {
             Ok(charges) => charges,
-            Err(exhausted) => {
-                return Err(SpawnRefused {
-                    future: factory,
-                    reason: Reason::Budget(exhausted),
-                });
-            }
+            Err(exhausted) => return SpawnRefused::err(factory, Reason::Budget(exhausted)),
         };
         let mut charge = charge;
         let remote_charge = charge
@@ -118,18 +113,12 @@ impl Placer {
             Ok((sender, receiver, remote, memory, Box::<Spawn<Fa, F>>::try_new_uninit()?))
         })();
         let Ok((sender, receiver, remote, memory, spawn)) = allocated else {
-            return Err(SpawnRefused {
-                future: factory,
-                reason: Reason::Allocation,
-            });
+            return SpawnRefused::err(factory, Reason::Allocation);
         };
         // The slot comes after the charge and the memory: no refusal after this point gives a
         // reservation back, so no spawn of the owner waits for a slot that is free.
         if !self.shared.reserve_slot() {
-            return Err(SpawnRefused {
-                future: factory,
-                reason: Reason::NoSlot,
-            });
+            return SpawnRefused::err(factory, Reason::NoSlot);
         }
         let job = Job(Box::write(
             spawn,

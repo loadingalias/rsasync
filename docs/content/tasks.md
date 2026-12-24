@@ -56,7 +56,8 @@ frees what it allocated, gives the slot and the charge back, and gives the futur
 | `NoWorker` | `Handle::spawn_on` names no worker of the runtime | Use an index below `handle.workers()` |
 
 `SpawnRefused::into_future` gives the future back, so the caller can run it in place, keep it, or
-drop it.
+drop it. The refusal of a `Send` future is `Send` and `Sync`, also when the future is not `Sync`. So
+`?` turns it into a `Box<dyn Error + Send + Sync>`.
 
 `spawn_local_waiting(future)` gives a future that waits for a free slot, and then spawns. The
 waiting spawns get the free slots first in, first out. It does not wait for budget units: for each

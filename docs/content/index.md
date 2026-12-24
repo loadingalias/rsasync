@@ -1,6 +1,7 @@
 # rsasync guides
 
 Run [local and movable tasks together](../../README.md#run-both-kinds-of-task) or [drive I/O in your own loop](driver-only.md#run-the-example).
+To move from Tokio, [port your application](tokio-port.md).
 Check [platform support](platform-support.md) and [nightly Rust requirements](unstable-features.md).
 
 ## Run work

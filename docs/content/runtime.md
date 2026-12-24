@@ -203,8 +203,9 @@ same way: that operation refuses with `Reason::NoDriver`, and `block_on` gives `
 `Error::System` with `EMFILE`. A failure of the final teardown drops the output of `root`.
 
 The error holds the root, so `?` into `Box<dyn Error>` needs a root that is `'static`, such as an
-`async move` block that owns what it uses. For a root that borrows, match the error, or map it
-with `into_root` first.
+`async move` block that owns what it uses. An error type that is `Send`, such as
+`Box<dyn Error + Send + Sync>`, also needs a root that is `Send`. For each other root, match the
+error, or map it to its text: `map_err(|error| error.to_string())`.
 
 ## Spawn on a worker
 
@@ -545,8 +546,9 @@ CPU work that cannot yield goes to the [compute service](blocking-service.md#the
 ## Run the examples
 
 The examples print the same results on Linux and macOS.
-`standard_futures`, `movable_only`, and `mixed_mode` also run on Windows.
-Each example reports its shutdown with no live debt. The three local examples run one task on worker 0.
+`standard_futures`, `movable_only`, `mixed_mode`, and `tokio_port` also run on Windows.
+Each example but `tokio_port` ends by itself, and reports its shutdown with no live debt.
+The three local examples run one task on worker 0.
 
 - `cargo run --locked -p local_only` keeps task state in an `Rc` across file, TCP, UDP and IPC waits.
   It shows partial progress, buffer reuse after success and failure, a dropped receive and resource cleanup.
@@ -558,6 +560,8 @@ Each example reports its shutdown with no live debt. The three local examples ru
 - `cargo run --locked -p movable_only` and `cargo run --locked -p mixed_mode` run movable workers, and a local
   worker with them in the second one: see [Run the examples](mixed-mode.md#run-the-examples) of
   the mixed-mode page.
+- `cargo run --locked -p tokio_port` is a server that runs until Ctrl-C: see
+  [Port a Tokio application](tokio-port.md#run-the-example).
 - `cargo run --locked -p process_supervision` supervises two children with piped standard streams. It
   needs `sh`, `tee`, `sleep`, and `kill` on the host. The steps are:
   1. Register a stream of `SIGINT` with `Escalation::At(2)`, so a second interrupt ends a stuck
