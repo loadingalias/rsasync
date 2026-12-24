@@ -260,6 +260,19 @@ fn a_blocked_writer_keeps_the_order_and_a_flush_keeps_each_byte() {
     });
 }
 
+/// macOS can refuse network memory after a part of a large call went, and it gives no count of that
+/// part. So a write runs in calls of 16 KiB, each of which goes whole or not at all, and a write that
+/// fills the socket ends after a whole call.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_write_that_fills_the_socket_ends_after_a_whole_call_of_16_kib() {
+    each!(native, |mode, _backend| {
+        let (mut writer, _reader) = pair!(mode, TcpOptions::default());
+        let written = writer.write(&numbered(LEN)).await.unwrap();
+        assert_eq!(written % (16 << 10), 0);
+    });
+}
+
 /// Reads and writes share one file offset. A write goes after the last byte that a read gave, not
 /// after the bytes that the adapter read ahead. The copy of a crate then goes on from there.
 #[test]

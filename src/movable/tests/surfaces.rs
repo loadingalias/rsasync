@@ -26,6 +26,8 @@ use std::thread;
 #[cfg(unix)]
 use crate::buffer::{Backing, Lease};
 #[cfg(unix)]
+use crate::driver::Close;
+#[cfg(unix)]
 use crate::driver::SendCount;
 #[cfg(unix)]
 use crate::driver::tests::{FILL, until_window_closes};
@@ -206,6 +208,7 @@ surfaces! {
         a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send,
         a_close_ends_a_send_that_waits_behind_a_dropped_send_unsent_and_releases_its_lease_once,
         a_shutdown_reports_the_bytes_that_a_dropped_send_of_a_dropped_stream_sent,
+        the_first_send_after_a_reset_gives_the_error_of_the_connection,
     ]
 
     /// A listener, the stream of its first connection, and the peer of that stream, a client of the
@@ -380,5 +383,60 @@ surfaces! {
         let mut received = Vec::new();
         peer.read_to_end(&mut received).unwrap();
         assert_eq!(u64::try_from(received.len()).unwrap(), sent);
+    }
+
+    /// The first send after the peer reset the connection gives the error that the first write of
+    /// the standard library gives there. The kernel gives that error one time, so the start of the
+    /// send must not take it away, and it must give no error of its own.
+    #[cfg(unix)]
+    fn the_first_send_after_a_reset_gives_the_error_of_the_connection(backend: Backend) {
+        run(Config::new().backend(backend), || async {
+            let (mut listener, first, mut plain) = connected().await;
+            let mut stream = TcpStream::connect(listener.local_addr(), TcpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let (second, _address) = listener.accept().unwrap().await.unwrap().unwrap();
+            for accepted in [first, second] {
+                let reset = TcpOptions {
+                    close: Some(Close::Reset),
+                    ..TcpOptions::default()
+                };
+                accepted.set_options(reset).unwrap();
+            }
+            // A socket has no peer after the reset came. A read would take the error away.
+            while plain.peer_addr().is_ok() || stream.peer_addr().is_ok() {
+                wake_after(Duration::from_millis(1)).await;
+            }
+            let written = plain.write(b"late").unwrap_err();
+            let (sent, _lease) = stream.send(Lease::from(b"late".to_vec())).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap_err().raw_os_error(), written.raw_os_error());
+        });
+    }
+
+    /// macOS can refuse network memory after a part of a large call went, and it gives no count of
+    /// that part. So a send runs in calls of 16 KiB, each of which goes whole or not at all, and a
+    /// send that fills the buffers ends after a whole call. The peer reads late: the first send ends
+    /// in its start, and a later one waits for room.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_send_that_fills_the_buffers_ends_after_a_whole_call_of_16_kib() {
+        let counts = run(Config::new(), || async {
+            let (_listener, mut stream, mut peer) = connected().await;
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                std::io::copy(&mut peer, &mut std::io::sink())
+            });
+            let mut lease = Lease::from(alloc::vec![7; FILL]);
+            let mut counts = Vec::new();
+            for _ in 0..FILLS {
+                let (sent, back) = stream.send(lease).unwrap().await.unwrap();
+                counts.push(sent.unwrap());
+                lease = back;
+            }
+            counts
+        });
+        assert!(counts.iter().all(|sent| sent % (16 << 10) == 0), "{counts:?}");
     }
 }

@@ -135,6 +135,9 @@ pub(crate) struct Descriptor {
     /// The last receive did not fill its buffer, so the socket is likely empty: the next receive
     /// waits for data before its first try (`IORING_RECVSEND_POLL_FIRST`).
     empty: AtomicBool,
+    /// The send low-water mark of a stream socket.
+    #[cfg(target_vendor = "apple")]
+    mark: super::poller::Mark,
     /// The place of a stream in the readiness queue of a movable pool, from its first receive on a
     /// worker of the pool (R432).
     #[cfg(linux_kernel)]
@@ -191,6 +194,21 @@ impl Descriptor {
                 // A handle of a pipe is below 2^26, so the number holds it.
                 Fd::File(handles) => super::file::windows::number(handles.file.as_raw_handle()).unwrap_or(-1),
             },
+        }
+    }
+
+    /// How the entries of an operation of `kind` reach the descriptor, on a driver whose ring waits
+    /// for the readiness of a pipe first when `polls` holds.
+    #[cfg_attr(
+        not(target_vendor = "apple"),
+        expect(unused_variables, reason = "only macOS sends a stream in pieces")
+    )]
+    #[inline]
+    fn path(&self, kind: Kind, polls: bool) -> tcp::Path {
+        let path = tcp::Path::of(self.medium, polls);
+        cfg_select! {
+            target_vendor = "apple" => path.marked(kind, borrow(&self.fd), &self.mark),
+            _ => path,
         }
     }
 
@@ -354,6 +372,8 @@ impl Room {
             gate: gate::Gate::new(),
             _lock: lock,
             empty: AtomicBool::new(false),
+            #[cfg(target_vendor = "apple")]
+            mark: super::poller::Mark::default(),
             #[cfg(linux_kernel)]
             registration: std::sync::OnceLock::new(),
             #[cfg(linux_kernel)]
@@ -429,7 +449,11 @@ pub(crate) fn options(socket: &PlainFd) -> io::Result<TcpOptions> {
 
 /// Sets each TCP option of `options` that is not `None` on `socket`.
 pub(crate) fn set_options(socket: &PlainFd, options: TcpOptions) -> io::Result<()> {
-    options.apply(borrow(socket.socket()?))
+    let applied = options.apply(borrow(socket.socket()?));
+    // The send buffer bounds the mark.
+    #[cfg(target_vendor = "apple")]
+    socket.mark.clear();
+    applied
 }
 
 /// The address of the peer of the stream `socket`, with the value of the kernel.
@@ -1023,7 +1047,8 @@ impl Direction {
     /// byte of an idle direction with no wait ends the send in this call: it gives the count and
     /// the lease, and the driver records no operation (R429). A part of the bytes ends a
     /// [`Kind::Send`] at once too, as an operation, so that a drop of its future owes that count as
-    /// a short send does. The operation of a [`Kind::SendAll`] sends the rest.
+    /// a short send does. The operation of a [`Kind::SendAll`] sends the rest. An error of the
+    /// stream ends each kind in the same way: a second call can give another error.
     #[inline]
     pub(crate) fn send(
         &mut self,
@@ -1033,20 +1058,32 @@ impl Direction {
         kind: Kind,
     ) -> Result<Option<(usize, Lease)>, Refused<Lease>> {
         #[cfg(unix)]
-        let copied = if self.sends_now(driver) && fd.medium == Medium::Stream {
-            let sent = super::poller::send_now(fd.as_raw_fd(), lease.as_ref()).unwrap_or(0);
-            if sent > 0 && sent == lease.as_ref().len() {
-                return Ok(Some((sent, lease)));
+        let tried = if self.sends_now(driver) && fd.medium == Medium::Stream {
+            let bytes = lease.bytes();
+            // At most `i32::MAX` bytes, so that the count fits the result of an operation.
+            let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX).cast_unsigned();
+            let send = fd
+                .path(kind, false)
+                .send(Sqe::send(fd.as_raw_fd(), bytes.as_ptr(), len));
+            match super::poller::send_now(&send) {
+                Some(Ok(sent)) if sent > 0 && sent.cast_unsigned() as usize == bytes.len() => {
+                    return Ok(Some((bytes.len(), lease)));
+                }
+                Some(Ok(sent)) => sent,
+                Some(Err(errno)) => -errno,
+                None => 0,
             }
-            sent
         } else {
             0
         };
         #[cfg(not(unix))]
-        let copied = 0;
+        let tried = 0;
         self.begin(driver, fd, (kind, 1), lease, |lease, held| {
             held.payload = Payload::Lease(lease);
-            held.copied = copied;
+            match usize::try_from(tried) {
+                Ok(sent) if kind == Kind::SendAll => held.copied = sent,
+                _ => held.tried = tried,
+            }
         })
         .map(|()| None)
     }
@@ -1068,7 +1105,7 @@ impl Direction {
         slices: &[io::IoSlice<'_>],
     ) -> Option<io::Result<usize>> {
         self.sends_now(driver)
-            .then(|| tcp::send_slices(fd.as_raw_fd(), slices))
+            .then(|| tcp::send_slices(fd.as_raw_fd(), fd.path(Kind::Vectored, false), slices))
             .flatten()
     }
 
@@ -1428,25 +1465,25 @@ enum Step {
     Wait,
     /// The operation ends with this result and no submission.
     End(i32),
-    /// The operation needs its submission on this descriptor, of this medium.
-    Submit(i32, Medium),
+    /// The operation needs its submission on this descriptor, by this path.
+    Submit(i32, tcp::Path),
 }
 
 /// The next step of the operation of `kind` with the resources `held`, after it took the result
-/// of each earlier operation that ended.
-fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step {
+/// of each earlier operation that ended. The ring of the home waits for the readiness of a pipe
+/// first when `polls` holds.
+fn step(held: &mut Held, kind: Kind, polls: bool, cx: &Context<'_>, copied: &mut u64) -> Step {
     let Some(plain) = &mut held.plain else {
         return Step::End(-ECANCELED);
     };
-    // A send that the stream took in part in its call ends with that count (`Direction::send`).
-    if kind == Kind::Send && held.copied > 0 {
-        return Step::End(i32::try_from(held.copied).unwrap_or(i32::MAX));
+    // The first try of a send ended it in its call (`Direction::send`).
+    if held.tried != 0 {
+        return Step::End(held.tried);
     }
     // A movable file closes when each of its operations ended, at each home.
     if kind == Kind::Close && plain.fd.poll_idle(cx).is_pending() {
         return Step::Wait;
     }
-    let (fd, medium) = (plain.fd.number(), plain.fd.medium);
     let mut chain = plain.chain.take();
     if let Some(waiting) = &mut chain
         && !waiting.settle(cx, kind == Kind::Close)
@@ -1465,10 +1502,14 @@ fn step(held: &mut Held, kind: Kind, cx: &Context<'_>, copied: &mut u64) -> Step
         return Step::End(0);
     }
     let result = chain.as_mut().and_then(|chain| chain.result(held, kind, copied));
-    if let Some(plain) = &mut held.plain {
-        plain.chain = chain;
-    }
-    result.map_or(Step::Submit(fd, medium), Step::End)
+    let Some(plain) = &mut held.plain else {
+        return Step::End(-ECANCELED);
+    };
+    plain.chain = chain;
+    result.map_or_else(
+        || Step::Submit(plain.fd.number(), plain.fd.path(kind, polls)),
+        Step::End,
+    )
 }
 
 /// Receives into `loan` from the stream `fd` with no wait, on this thread (R429). Gives the result
@@ -1557,11 +1598,12 @@ impl Driver {
         let Some(slot) = self.shared.entries.get(id.index() as usize) else {
             return true;
         };
+        let polls = self.resources.waits_for_pipes();
         let (cx, copied) = (Context::from_waker(&self.waker), &mut self.copied);
         let mut next = Step::Wait;
         slot.update(id, |held| {
             if let Some(held) = held {
-                next = step(held, kind, &cx, copied);
+                next = step(held, kind, polls, &cx, copied);
             }
         });
         match next {
@@ -1570,10 +1612,7 @@ impl Driver {
                 self.complete_now(id, result);
                 true
             }
-            Step::Submit(fd, medium) => {
-                let path = tcp::Path::of(medium, self.resources.waits_for_pipes());
-                self.submit_entry(id, kind, fd, path, None)
-            }
+            Step::Submit(fd, path) => self.submit_entry(id, kind, fd, path, None),
         }
     }
 

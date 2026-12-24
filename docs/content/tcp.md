@@ -746,9 +746,10 @@ only its operations have a home:
   ready at its first poll, it holds no operation slot, and `id()` gives `None`. When the stream
   takes a part of the bytes, `send_all` sends the rest at its home. A `send` ends at once with that
   count, as an operation, so a drop of its future fails the write direction as for each short send.
-  Under `Delivery::Controlled`, each
-  send is an operation. On c7i.metal-48xl, with a movable echo server at 100,000 requests each
-  second on 4 workers, this used 41% fewer user instructions and 6% less CPU for each request.
+  An error of the stream, for example after a reset of the peer, ends each of the two in the same
+  way. Under `Delivery::Controlled`, each send is an operation. On c7i.metal-48xl, with a movable echo
+  server at 100,000 requests each second on 4 workers, this used 41% fewer user instructions and 6%
+  less CPU for each request.
 
 | Movable call | Same meaning as |
 | --- | --- |

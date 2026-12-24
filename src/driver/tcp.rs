@@ -708,19 +708,17 @@ fn message(vectors: *mut IoVec, count: usize) -> MsgHdr {
 }
 
 /// Sends the bytes of `slices` in order from the memory of the caller, as many as the stream socket
-/// `fd` takes with no wait. Gives `None` when it takes none now.
+/// `fd` takes by `path` with no wait. Gives `None` when it takes none now.
 #[cfg(all(unix, adapter_io))]
-pub(super) fn send_slices(fd: std::os::fd::RawFd, slices: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+pub(super) fn send_slices(fd: std::os::fd::RawFd, path: Path, slices: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
     // An `IoSlice` has the layout of an `iovec` (its documentation), and a send writes none.
     let regions = slices.as_ptr().cast::<IoVec>().cast_mut();
     let header = message(regions, slices.len().min(GATHER_MAX));
-    match super::poller::call(&Sqe::send_message(fd, &raw const header), None) {
-        Ok(sent) => Some(Ok(sent.cast_unsigned() as usize)),
-        Err(errno) => {
-            let error = io::Error::from_raw_os_error(errno);
-            (!super::retryable(&error)).then_some(Err(error))
-        }
-    }
+    let sent = super::poller::send_now(&path.send(Sqe::send_message(fd, &raw const header)))?;
+    Some(
+        sent.map(|sent| sent.cast_unsigned() as usize)
+            .map_err(io::Error::from_raw_os_error),
+    )
 }
 
 impl From<Vec<Lease>> for Regions {
@@ -2674,17 +2672,18 @@ impl Driver {
             && owned.medium == Medium::Stream
             && let Some(fd) = owned.number()
         {
-            match super::poller::send_now(fd, lease.as_ref()) {
-                Ok(0) | Err(EAGAIN) => {}
-                Ok(sent) => {
+            let bytes = u32::try_from(len).unwrap_or(u32::MAX);
+            match super::poller::send_now(&Sqe::send(fd, lease.as_ptr(), bytes)) {
+                None | Some(Ok(0)) => {}
+                Some(Ok(sent)) => {
+                    let sent = sent.cast_unsigned() as usize;
                     owned.directions.head.progress.accepted += sent as u64;
                     if sent == len {
                         return Ok(end);
                     }
                     lease.narrow(sent..).expect("the send fits the lease");
                 }
-                Err(errno) if super::retryable(&io::Error::from_raw_os_error(errno)) => {}
-                Err(errno) => {
+                Some(Err(errno)) => {
                     owned.directions.head.error = NonZeroI32::new(errno);
                     owned.directions.sent = Sent::Reported;
                     return Ok(end);
@@ -2959,8 +2958,13 @@ impl Driver {
     /// An error of the system, for example for `only_v6` on an IPv4 socket, or `InvalidInput` for a
     /// buffer size above `i32::MAX`.
     pub fn set_options(&mut self, socket: &impl Socket, options: TcpOptions) -> io::Result<()> {
-        let fd = self.resources.borrow(socket.id().0).ok_or(io::ErrorKind::NotFound)?;
-        options.apply(fd)
+        let owned = self.resources.get(socket.id().0).ok_or(io::ErrorKind::NotFound)?;
+        let fd = owned.fd.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let applied = options.apply(borrow(fd));
+        // The send buffer bounds the mark.
+        #[cfg(target_vendor = "apple")]
+        owned.mark.clear();
+        applied
     }
 
     /// Reads each option of `socket`, with the value of the kernel.
@@ -3314,7 +3318,7 @@ impl Driver {
             let Some(owned) = resources.get(resource) else {
                 break 'usual;
             };
-            let (Some(fd), path, place) = (owned.number(), Path::of(owned.medium, polls), owned.place(resource)) else {
+            let (Some(fd), path, place) = (owned.number(), owned.path(kind, polls), owned.place(resource)) else {
                 break 'usual;
             };
             // Both socket types implement AsMut<ReadHalf>. Never read stream bytes as a UDP header.
@@ -3782,7 +3786,7 @@ impl Driver {
         {
             return None;
         }
-        send_slices(owned.number()?, slices)
+        send_slices(owned.number()?, owned.path(Kind::Vectored, false), slices)
     }
 
     /// The poll of the send of the record of `resource` ([`Driver::send_record`]): it takes the
@@ -3865,8 +3869,8 @@ impl Driver {
         let Some(fd) = owned.number() else {
             return true;
         };
-        let (path, place) = (Path::of(owned.medium, polls), owned.place(resource));
-        let pipe = path != Path::Socket;
+        let (path, place) = (owned.path(kind, polls), owned.place(resource));
+        let pipe = owned.medium == Medium::Pipe;
         let Some(slot) = self.shared.entries.get(id.index() as usize) else {
             return true;
         };
@@ -4228,7 +4232,7 @@ impl Driver {
         if !core::mem::take(&mut owned.directions.again) {
             return true;
         }
-        let (Some(fd), path, place) = (owned.number(), Path::of(owned.medium, polls), owned.place(resource)) else {
+        let (Some(fd), path, place) = (owned.number(), owned.path(Kind::SendAll, polls), owned.place(resource)) else {
             return true;
         };
         #[cfg(local_io)]
@@ -4601,6 +4605,10 @@ impl Driver {
 pub(super) enum Path {
     /// A socket: receives and sends.
     Socket,
+    /// A stream socket of macOS, whose send runs in calls of at most this many bytes
+    /// (`poller::pieces`).
+    #[cfg(target_vendor = "apple")]
+    Pieces(NonZeroU16),
     /// A pipe end: reads and writes.
     Pipe,
     /// A pipe end on a ring that reads a pipe that blocks only on a kernel worker thread: a poll
@@ -4623,6 +4631,34 @@ impl Path {
             _ => Self::Socket,
         }
     }
+
+    /// The path of an operation of `kind` on `socket`, whose send low-water mark is `mark`: this
+    /// one, or [`Path::Pieces`] for a stream send. A socket that refuses its mark ended, and one
+    /// whole call gives its error.
+    #[cfg(target_vendor = "apple")]
+    #[inline]
+    pub(super) fn marked(self, kind: Kind, socket: Borrowed<'_>, mark: &super::poller::Mark) -> Self {
+        let sends = matches!(kind, Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Queued);
+        if sends && self == Self::Socket {
+            return mark.get(socket).map_or(self, Self::Pieces);
+        }
+        self
+    }
+
+    /// `sqe` on this path: the entry of a stream send names the size of its calls. No other entry
+    /// has [`Path::Pieces`].
+    #[cfg_attr(
+        not(target_vendor = "apple"),
+        expect(clippy::unused_self, reason = "only macOS sends a stream in pieces")
+    )]
+    #[inline(always)]
+    pub(super) fn send(self, sqe: Sqe) -> Sqe {
+        #[cfg(target_vendor = "apple")]
+        if let Self::Pieces(piece) = self {
+            return sqe.in_pieces(piece);
+        }
+        sqe
+    }
 }
 
 /// The first entry of the operation of `tag`: the zero-copy form of a send, or [`submission`].
@@ -4642,13 +4678,15 @@ fn entry(held: &mut Held, tag: &Tag, fd: i32, path: Path, slot_len: usize) -> Sq
 pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group: u16, slot_len: usize) -> Sqe {
     let pipe = match path {
         Path::Socket => false,
+        #[cfg(target_vendor = "apple")]
+        Path::Pieces(_) => false,
         Path::Pipe => true,
         #[cfg(linux_kernel)]
         Path::PipeAfterPoll if kind.writes() => return Sqe::poll_writable(fd),
         #[cfg(linux_kernel)]
         Path::PipeAfterPoll => return Sqe::poll_readable(fd),
     };
-    match (kind, &mut held.payload, held.loan.as_mut()) {
+    path.send(match (kind, &mut held.payload, held.loan.as_mut()) {
         (Kind::Recv, _, Some(loan)) => {
             let (buffer, len) = (loan.as_mut_ptr(), u32::try_from(loan.capacity()).unwrap_or(u32::MAX));
             if pipe {
@@ -4713,7 +4751,7 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
             Sqe::accept(fd, (&raw mut *peer).cast(), &raw mut *peer_len)
         }
         _ => Sqe::nop(),
-    }
+    })
 }
 
 /// `buffer` with its bytes from `start` moved to its start, and the count of the bytes that moved:

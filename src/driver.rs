@@ -704,8 +704,7 @@ pub(crate) struct Held {
     pub(crate) error: Option<io::ErrorKind>,
     /// The bytes that a receive copied from the data that an abandoned receive left, the bytes
     /// that the earlier sends of the kernel of a send of each byte sent ([`Kind::SendAll`]), or the
-    /// bytes that a movable stream took in the call of a send, or the accepted prefix that a
-    /// zero-copy send queue already moved to its release slot.
+    /// accepted prefix that a zero-copy send queue already moved to its release slot.
     pub(crate) copied: usize,
     /// A send on a failed direction gives this error, with no submission.
     pub(crate) failed: Option<WriteFailed>,
@@ -720,6 +719,10 @@ pub(crate) struct Held {
     /// before it on its direction did not fill its buffer, so the socket is likely empty.
     #[cfg(movable_io)]
     pub(crate) poll_first: bool,
+    /// The count, or the negative error number, with which the first try of a movable send ended it
+    /// in its call. 0 for an operation that needs its submission.
+    #[cfg(movable_io)]
+    pub(crate) tried: i32,
     /// The resources of the kind of the operation. Its start sets the variant, and nothing
     /// changes the variant before the terminal event.
     pub(crate) payload: Payload,
@@ -1435,6 +1438,9 @@ struct Owned {
     zero_copy: zero_copy::Socket,
     /// What the descriptor is, which selects the calls of its operations.
     medium: Medium,
+    /// The send low-water mark of a stream socket.
+    #[cfg(target_vendor = "apple")]
+    mark: poller::Mark,
     /// The directions of a stream or a listener, and what they keep.
     directions: tcp::Directions,
     /// The next free slot after this free slot, or `NO_SLOT`.
@@ -1495,6 +1501,22 @@ impl Owned {
         }
         let _ = resource;
         None
+    }
+
+    /// How the entries of an operation of `kind` reach the descriptor, on a driver whose ring waits
+    /// for the readiness of a pipe first when `polls` holds.
+    #[cfg_attr(
+        not(target_vendor = "apple"),
+        expect(unused_variables, reason = "only macOS sends a stream in pieces")
+    )]
+    #[inline(always)]
+    fn path(&self, kind: Kind, polls: bool) -> tcp::Path {
+        let path = tcp::Path::of(self.medium, polls);
+        #[cfg(target_vendor = "apple")]
+        if let Some(fd) = &self.fd {
+            return path.marked(kind, borrow(fd), &self.mark);
+        }
+        path
     }
 
     /// Whether the slot holds a resource.
@@ -1916,6 +1938,8 @@ impl Resources {
         {
             slot.exclusive = None;
         }
+        #[cfg(target_vendor = "apple")]
+        slot.mark.clear();
         // A file or a pipe closes here. It stays associated with its port until then, as a socket
         // does.
         #[cfg(any(target_vendor = "apple", target_os = "windows"))]

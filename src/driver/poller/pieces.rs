@@ -3,10 +3,14 @@
 //! XNU `sosend` (`bsd/kern/uipc_socket.c`) gives the bytes of one call to the protocol in chunks of
 //! at most `sosendmaxchain` (65536) bytes. A failed allocation of a later chunk returns `ENOBUFS`,
 //! and `sosendcheck` can return `ENOMEM` before one. `sendit` (`bsd/kern/uipc_syscalls.c`) then
-//! gives the error and no count, although the earlier chunks are in the stream. So the poller sends
-//! a stream in calls of at most one chunk, and it sets the send low-water mark to that size. Then
-//! `sosendcheck` gives `EWOULDBLOCK` unless the whole call fits, and each call sends all of its bytes
-//! or none: a refusal of memory means that no byte of the call went.
+//! gives the error and no count, although the earlier chunks are in the stream. So each stream send
+//! runs in calls of at most one chunk ([`send`]), with the send low-water mark of the socket at that
+//! size ([`Mark`]). Then `sosendcheck` gives `EWOULDBLOCK` unless the whole call fits, and each call
+//! sends all of its bytes or none: a refusal of memory means that no byte of the call went.
+//!
+//! The owner of the socket keeps the mark, and `tcp::Path` takes the size of the calls from it into
+//! the entry of the send. So the poller, and a first try outside it (`poller::send_now`), run the
+//! same calls.
 //!
 //! The calls also keep the send buffer as full as one large call does. XNU `tcp_output`
 //! (`bsd/netinet/tcp_output.c`) grows the send buffer of TCP only while it is at least 7/8 full, so
@@ -14,13 +18,13 @@
 //! calls, the buffer stays at 128 KiB.
 
 use core::ffi::c_int;
-use core::num::NonZeroUsize;
+use core::num::NonZeroU16;
 use core::ptr;
-use std::io;
+use core::sync::atomic::{AtomicU16, Ordering};
 use std::os::fd::{BorrowedFd, RawFd};
 
 use rssocket::option;
-use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr, SOCK_STREAM, SOL_SOCKET, sendmsg};
+use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr, SOL_SOCKET, sendmsg};
 
 use super::{counted, pointer};
 use crate::uring::Sqe;
@@ -28,48 +32,79 @@ use crate::uring::sys as ring;
 
 /// The most bytes of one call: 1/8 of the default send buffer of TCP, below the 64 KiB of
 /// `sosendmaxchain`.
-const PIECE: NonZeroUsize = NonZeroUsize::new(16 << 10).expect("the piece is not zero");
+const PIECE: u16 = 16 << 10;
 
 /// The most regions of one call. A window of more regions sends fewer bytes in its call.
 const REGIONS: usize = 64;
 
 /// The bytes after which one send step ends: 8 MiB, the largest send buffer of macOS
 /// (`kern.ipc.maxsockbuf`). So a peer that reads as fast as the calls write stops no turn.
-pub(super) const STEP_BYTES: usize = 8 << 20;
+const STEP_BYTES: usize = 8 << 20;
 
-/// `SO_SNDLOWAT` and `SO_TYPE` of `sys/socket.h` of the macOS 27.2 SDK.
+/// `SO_SNDLOWAT` of `sys/socket.h` of the macOS 27.2 SDK.
 const SO_SNDLOWAT: c_int = 0x1003;
-const SO_TYPE: c_int = 0x1008;
 
-/// How the poller runs the sends of one resource.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Sends {
-    /// The first send probes the socket.
-    #[default]
-    Unknown,
-    /// One call for each send: a datagram is whole in its call.
-    Whole,
-    /// Calls of at most this many bytes: the send low-water mark of a stream socket.
-    Pieces(NonZeroUsize),
+/// The send low-water mark of a stream socket, which is also the most bytes of one of its calls: 0
+/// until its first send sets it, so a stream that only receives makes no call for it.
+#[derive(Debug, Default)]
+pub(in crate::driver) struct Mark(AtomicU16);
+
+impl Mark {
+    /// The mark of `socket`. The first call sets it to [`PIECE`], and the kernel keeps at most the
+    /// send buffer. Gives `None` when the kernel refuses it, as it does after a reset. One whole
+    /// call then gives the error of the socket.
+    #[inline]
+    pub(in crate::driver) fn get(&self, socket: BorrowedFd<'_>) -> Option<NonZeroU16> {
+        // Ordering: `Relaxed`: the mark guards no other memory, and each send can set it again.
+        NonZeroU16::new(self.0.load(Ordering::Relaxed)).or_else(|| self.set(socket))
+    }
+
+    #[cold]
+    fn set(&self, socket: BorrowedFd<'_>) -> Option<NonZeroU16> {
+        option::set(socket, SOL_SOCKET, SO_SNDLOWAT, &c_int::from(PIECE)).ok()?;
+        let kept: c_int = option::get(socket, SOL_SOCKET, SO_SNDLOWAT).ok()?;
+        let mark = u16::try_from(kept).unwrap_or(PIECE).min(PIECE);
+        self.0.store(mark, Ordering::Relaxed);
+        NonZeroU16::new(mark)
+    }
+
+    /// Forgets the mark: the next send sets it again. The slot of the socket has another socket, or
+    /// its send buffer changed.
+    pub(in crate::driver) fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
 }
 
-/// How the sends of `socket` run. For a stream socket, it first sets the send low-water mark
-/// to [`PIECE`]. The kernel keeps at most the send buffer, and the mark that it kept is the size of
-/// each call. A mark of 0 has no such rule, so its sends stay whole.
-pub(super) fn probe(socket: BorrowedFd<'_>) -> io::Result<Sends> {
-    if option::get::<c_int>(socket, SOL_SOCKET, SO_TYPE)? != SOCK_STREAM {
-        return Ok(Sends::Whole);
+/// Runs the stream send `sqe` in calls of at most `piece` bytes, with no wait. It ends at the first
+/// call that the socket does not take whole, after [`STEP_BYTES`], or at its last byte. Gives the
+/// exact count of the bytes that went, or the error of the first call, of which no byte went.
+///
+/// # Safety
+///
+/// The memory that `sqe` names lives, and nothing writes it, during the call.
+#[expect(unsafe_code, reason = "the entry names the regions of the send")]
+pub(super) unsafe fn send(sqe: &Sqe, piece: NonZeroU16) -> Result<i32, i32> {
+    // SAFETY: the contract of the caller.
+    let mut pieces = unsafe { Pieces::new(sqe) };
+    let mut sent = 0;
+    while sent < STEP_BYTES {
+        match pieces.call(piece.get().into()) {
+            Ok((len, taken)) => {
+                sent += taken;
+                if taken < len || pieces.rest == 0 {
+                    break;
+                }
+            }
+            // The next send gives the error of the socket, after the count of this one.
+            Err(_) if sent > 0 => break,
+            Err(errno) => return Err(errno),
+        }
     }
-    let piece = c_int::try_from(PIECE.get()).unwrap_or(c_int::MAX);
-    option::set(socket, SOL_SOCKET, SO_SNDLOWAT, &piece)?;
-    let mark = usize::try_from(option::get::<c_int>(socket, SOL_SOCKET, SO_SNDLOWAT)?)
-        .ok()
-        .and_then(NonZeroUsize::new);
-    Ok(mark.map_or(Sends::Whole, |mark| Sends::Pieces(mark.min(PIECE))))
+    Ok(i32::try_from(sent).unwrap_or(i32::MAX))
 }
 
 /// The regions of a stream send entry, and the place of its next call.
-pub(super) struct Pieces<'a> {
+struct Pieces<'a> {
     fd: RawFd,
     flags: c_int,
     regions: Regions<'a>,
@@ -93,7 +128,7 @@ impl<'a> Pieces<'a> {
     ///
     /// The memory that `sqe` names lives, and nothing writes it, for `'a`.
     #[expect(unsafe_code, reason = "the entry names a message header and its regions")]
-    pub(super) unsafe fn new(sqe: &Sqe) -> Self {
+    unsafe fn new(sqe: &Sqe) -> Self {
         let regions = if sqe.opcode == ring::IORING_OP_SEND {
             Regions::One(IoVec {
                 iov_base: pointer(sqe.addr),
@@ -127,16 +162,11 @@ impl<'a> Pieces<'a> {
         }
     }
 
-    /// The bytes that no call sent.
-    pub(super) const fn rest(&self) -> usize {
-        self.rest
-    }
-
     /// Sends the next bytes, at most `piece` of them in at most [`REGIONS`] regions, in one
     /// nonblocking `sendmsg`. Gives the bytes of the call and the count that the kernel took. A send
     /// of no bytes makes its one call too, so that it gives the error of the socket.
     #[expect(unsafe_code, reason = "the kernel reads the regions of the entry")]
-    pub(super) fn call(&mut self, piece: NonZeroUsize) -> Result<(usize, usize), i32> {
+    fn call(&mut self, piece: usize) -> Result<(usize, usize), i32> {
         let mut window = [IoVec {
             iov_base: ptr::null_mut(),
             iov_len: 0,
@@ -147,10 +177,10 @@ impl<'a> Pieces<'a> {
         };
         let (mut count, mut len, mut within) = (0, 0, self.within);
         for region in regions.iter().skip(self.region) {
-            if count == REGIONS || len == piece.get() {
+            if count == REGIONS || len == piece {
                 break;
             }
-            let take = region.iov_len.saturating_sub(within).min(piece.get() - len);
+            let take = region.iov_len.saturating_sub(within).min(piece - len);
             if take > 0 {
                 window[count] = IoVec {
                     iov_base: region.iov_base.cast::<u8>().wrapping_add(within).cast(),

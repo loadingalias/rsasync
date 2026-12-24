@@ -41,6 +41,8 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
 use epoll::{Event, OneShots, Selector, Timer};
 #[cfg(target_vendor = "apple")]
 use kqueue::{Event, OneShots, Selector, Timer};
+#[cfg(target_vendor = "apple")]
+pub(super) use pieces::Mark;
 
 use rssocket::option;
 #[cfg(linux_kernel)]
@@ -188,6 +190,9 @@ struct Slot {
     counter: u32,
     /// The kernel took the connect of the entry, and its result comes with the next write edge.
     connecting: bool,
+    /// The stream send waits for the retry after macOS refused its memory.
+    #[cfg(target_vendor = "apple")]
+    refused: bool,
 }
 
 /// The readiness of the directions of one resource slot.
@@ -201,12 +206,6 @@ struct Readiness {
     tail: [Option<u32>; 2],
     #[cfg(linux_kernel)]
     notices: notices::Notices,
-    /// How a send of the resource runs, from the probe at its first send.
-    #[cfg(target_vendor = "apple")]
-    sends: pieces::Sends,
-    /// A send of the resource waits for the retry after macOS refused its memory.
-    #[cfg(target_vendor = "apple")]
-    refused: bool,
 }
 
 /// The retry of the stream sends that macOS refused for its memory.
@@ -359,6 +358,8 @@ impl Poller {
                 #[cfg(linux_kernel)]
                 counter: 0,
                 connecting: false,
+                #[cfg(target_vendor = "apple")]
+                refused: false,
             });
         }) {
             self.start(head);
@@ -457,11 +458,16 @@ impl Poller {
     }
 
     /// Waits for `events` of the descriptor of the entry of `index`, which is no resource, in a
-    /// one-shot registration.
+    /// one-shot registration. A send that macOS refused waits only for the retry, because its socket
+    /// has room.
     fn arm(&mut self, index: u32, events: u32) {
         let Some(slot) = self.slots[index as usize] else {
             return;
         };
+        #[cfg(target_vendor = "apple")]
+        if slot.refused {
+            return;
+        }
         let data = ONE_SHOT | u64::from(index);
         #[cfg(target_vendor = "apple")]
         let armed = if events & ELAPSED != 0 {
@@ -724,20 +730,6 @@ impl Poller {
         if matches!(slot.sqe.opcode, ring::IORING_OP_SEND_ZC | ring::IORING_OP_SENDMSG_ZC) {
             return self.send_zero_copy(index, slot);
         }
-        #[cfg(target_vendor = "apple")]
-        if matches!(slot.sqe.opcode, ring::IORING_OP_SEND | ring::IORING_OP_SENDMSG)
-            && let Some(readiness) = slot.token.and_then(|token| self.readiness_of(token))
-        {
-            if self.readiness[readiness].sends == pieces::Sends::Unknown {
-                match pieces::probe(socket(&slot.sqe)) {
-                    Ok(sends) => self.readiness[readiness].sends = sends,
-                    Err(error) => return Step::Done(super::tcp::errno(&error), 0),
-                }
-            }
-            if let pieces::Sends::Pieces(piece) = self.readiness[readiness].sends {
-                return self.send_stream(index, &slot, readiness, piece);
-            }
-        }
         let selected = slot.sqe.flags & ring::IOSQE_BUFFER_SELECT != 0;
         let buffer = if selected {
             match self.queues.group.as_ref().and_then(|group| group.peek(0)) {
@@ -747,7 +739,18 @@ impl Poller {
         } else {
             None
         };
-        match call(&slot.sqe, buffer) {
+        let result = call(&slot.sqe, buffer);
+        // A stream send that macOS refused sent no byte, so it runs again later. Each other end of
+        // one starts the retry from its first wait.
+        #[cfg(target_vendor = "apple")]
+        if slot.sqe.piece().is_some() {
+            match result {
+                Err(sys::ENOBUFS | sys::ENOMEM) => return self.refuse(index),
+                Err(sys::EAGAIN) => {}
+                _ => self.retry.delay_us = RETRY_US_FIRST,
+            }
+        }
+        match result {
             Err(sys::EAGAIN) => Step::Wait(index),
             Err(errno) => Step::Done(-errno, 0),
             Ok(result) => match buffer {
@@ -765,42 +768,11 @@ impl Poller {
         }
     }
 
-    /// A stream send on macOS, in calls of at most `piece` bytes, each of which sends all of its
-    /// bytes or none ([`pieces`]). It ends with the count of the calls that sent, at the first call
-    /// that the socket does not take whole, after [`pieces::STEP_BYTES`], or at its last byte.
-    /// With no byte sent, it waits for its next edge, and a refusal of memory (`ENOBUFS` or
-    /// `ENOMEM`) also waits for the retry.
+    /// The stream send of `index` sent no byte, because macOS refused its memory: it waits for the
+    /// retry, and a send of a resource also for its next edge. The send ends with an error, which
+    /// sent no byte, when the timer of the retry does not start.
     #[cfg(target_vendor = "apple")]
-    fn send_stream(&mut self, index: u32, slot: &Slot, readiness: usize, piece: core::num::NonZeroUsize) -> Step {
-        // SAFETY: the driver keeps the memory that the entry names until its completion, and
-        // nothing writes it meanwhile.
-        #[expect(unsafe_code, reason = "the entry names the regions of the send")]
-        let mut send = unsafe { pieces::Pieces::new(&slot.sqe) };
-        let mut sent = 0_usize;
-        while sent < pieces::STEP_BYTES {
-            match send.call(piece) {
-                Ok((len, taken)) => {
-                    sent += taken;
-                    if taken < len || send.rest() == 0 {
-                        break;
-                    }
-                }
-                // The next send gives the error of the socket, after the count of this one.
-                Err(_) if sent > 0 => break,
-                Err(sys::EAGAIN) => return Step::Wait(index),
-                Err(sys::ENOBUFS | sys::ENOMEM) => return self.refuse(index, readiness),
-                Err(errno) => return Step::Done(-errno, 0),
-            }
-        }
-        self.retry.delay_us = RETRY_US_FIRST;
-        Step::Done(i32::try_from(sent).unwrap_or(i32::MAX), 0)
-    }
-
-    /// The stream send of `index` sent no byte, because macOS refused its memory: it waits for its
-    /// next edge or the retry. The send ends with that refusal, which sent no byte, when the timer
-    /// of the retry does not start.
-    #[cfg(target_vendor = "apple")]
-    fn refuse(&mut self, index: u32, readiness: usize) -> Step {
+    fn refuse(&mut self, index: u32) -> Step {
         if !self.retry.armed {
             if let Err(error) = self.selector.delay(RETRY_TIMER, self.retry.delay_us, RETRY) {
                 return Step::Done(-error.raw_os_error().unwrap_or(sys::ENOBUFS), 0);
@@ -808,7 +780,9 @@ impl Poller {
             self.retry.armed = true;
             self.retry.delay_us = (self.retry.delay_us * 2).min(RETRY_US_MAX);
         }
-        self.readiness[readiness].refused = true;
+        if let Some(slot) = self.slots[index as usize].as_mut() {
+            slot.refused = true;
+        }
         Step::Wait(index)
     }
 
@@ -816,10 +790,17 @@ impl Poller {
     #[cfg(target_vendor = "apple")]
     fn retried(&mut self) {
         self.retry.armed = false;
-        for readiness in 0..self.readiness.len() {
-            if core::mem::take(&mut self.readiness[readiness].refused) {
+        for index in 0..self.slots.len() {
+            let Some(slot) = self.slots[index].as_mut().filter(|slot| slot.refused) else {
+                continue;
+            };
+            slot.refused = false;
+            let token = slot.token;
+            if let Some(readiness) = token.and_then(|token| self.readiness_of(token)) {
                 self.readiness[readiness].ready[WRITE] = true;
                 self.run(readiness, WRITE);
+            } else {
+                self.fired(u32::try_from(index).unwrap_or(u32::MAX), POLLOUT);
             }
         }
     }
@@ -1162,12 +1143,18 @@ unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Resul
     Ok(batch.len())
 }
 
-/// Sends on an idle stream without a wait. The caller submits any bytes that remain.
-#[cfg(any(movable_io, all(linux_kernel, local_io)))]
+/// Runs the stream send `sqe` in the call of its caller, with no wait. Gives the count, or the error
+/// of the socket, or `None` when no byte went and an operation must wait: the socket takes no byte
+/// now, or macOS has no memory for it.
+#[cfg(any(movable_io, adapter_io, all(linux_kernel, local_io)))]
 #[inline]
-pub(super) fn send_now(fd: RawFd, bytes: &[u8]) -> Result<usize, i32> {
-    let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX).cast_unsigned();
-    call(&Sqe::send(fd, bytes.as_ptr(), len), None).map(|sent| sent.cast_unsigned() as usize)
+pub(super) fn send_now(sqe: &Sqe) -> Option<Result<i32, i32>> {
+    match call(sqe, None) {
+        Err(sys::EAGAIN) => None,
+        #[cfg(target_vendor = "apple")]
+        Err(sys::ENOBUFS | sys::ENOMEM) => None,
+        sent => Some(sent),
+    }
 }
 
 /// Runs the nonblocking call of a readiness entry on the thread of the driver, into the selected
@@ -1179,6 +1166,15 @@ pub(super) fn send_now(fd: RawFd, bytes: &[u8]) -> Result<usize, i32> {
 // A send or receive in its caller has a constant opcode and no selected buffer.
 #[inline(always)]
 pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i32> {
+    // One region that fits a piece is one call already.
+    #[cfg(target_vendor = "apple")]
+    if let Some(piece) = sqe.piece()
+        && (sqe.opcode != ring::IORING_OP_SEND || sqe.len > u32::from(piece.get()))
+    {
+        // SAFETY: the driver keeps the memory that the entry names until its completion, and
+        // nothing writes it meanwhile.
+        return unsafe { pieces::send(sqe, piece) };
+    }
     let fd = sqe.fd;
     // The memory of the entry, and the region of a read or a receive: the selected buffer, at
     // most the length of the entry when it names one. The length of a message entry is its count

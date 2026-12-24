@@ -500,6 +500,22 @@ impl Sqe {
         }
     }
 
+    /// The stream send in calls of at most `piece` bytes, on macOS. Only the kqueue poller runs such
+    /// an entry, and `personality` is a field that no entry of the driver uses.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn in_pieces(self, piece: core::num::NonZeroU16) -> Self {
+        Self {
+            personality: piece.get(),
+            ..self
+        }
+    }
+
+    /// The most bytes of one call of the send ([`Sqe::in_pieces`]), and `None` for one whole call.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) const fn piece(&self) -> Option<core::num::NonZeroU16> {
+        core::num::NonZeroU16::new(self.personality)
+    }
+
     /// The entry, linked to the next one: the next one starts only after this one succeeds, and
     /// it fails with `ECANCELED` when this one fails.
     pub(crate) fn linked(self) -> Self {

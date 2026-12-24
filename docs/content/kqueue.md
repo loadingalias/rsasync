@@ -58,15 +58,17 @@ so its operation ends when the job returns.
 
 ## Stream sends
 
-A send and a vectored send on a TCP stream or an IPC stream run in calls of at most 16 KiB. At the
-first send, the driver sets the send low-water mark of the socket (`SO_SNDLOWAT`) to 16 KiB, or to
-the send buffer when it is smaller. macOS then takes each call whole or not at all.
+Each send on a TCP stream or an IPC stream runs in calls of at most 16 KiB. That is so for each
+form of a send, on the driver, on a local stream, and on a movable stream, and for a write of a
+[`TcpAdapter`](io-traits.md). The first send sets the send low-water mark of the socket
+(`SO_SNDLOWAT`) to 16 KiB, or to the send buffer when it is smaller. macOS then takes each call whole
+or not at all.
 
 - The send ends with the bytes of the calls that the socket took. It ends at the first call that
   does not fit, after 8 MiB, or at its last byte, so its count is exact.
 - When macOS refuses network memory (`ENOBUFS`, or `ENOMEM` of its memory accounting) before a byte
-  went, the send waits. It runs again at the next write event of the socket, or after 1 ms. The wait
-  doubles up to 10 ms while macOS refuses. So a stream send on kqueue never gives `ENOBUFS`.
+  went, the send waits. It runs again after at most 1 ms. The wait doubles up to 10 ms while macOS
+  refuses. So a stream send on kqueue never gives `ENOBUFS`.
 - A cancel or a close ends a waiting send, as for each operation.
 
 The calls exist because macOS can refuse network memory after it took a part of a larger call, and
