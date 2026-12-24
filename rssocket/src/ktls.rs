@@ -57,8 +57,8 @@
 //! # }
 //! ```
 
-use core::ffi::{c_int, c_void};
-use core::mem::{MaybeUninit, size_of};
+use core::ffi::c_int;
+use core::mem::MaybeUninit;
 use core::net::Ipv4Addr;
 use core::ptr;
 use core::sync::atomic::{Ordering, compiler_fence};
@@ -68,12 +68,12 @@ use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 
-use crate::Control;
 use crate::sys::{
     self, EBUSY, EEXIST, EINTR, EINVAL, EKEYEXPIRED, ENOENT, EOPNOTSUPP, IPPROTO_TCP, IoVec, MSG_DONTWAIT, MsgHdr,
     TCP_ULP, TLS_1_3_VERSION, TLS_CIPHER_AES_GCM_128, TLS_CIPHER_AES_GCM_256, TLS_CIPHER_CHACHA20_POLY1305, TLS_RX,
     TLS_TX, TlsCryptoInfo, TlsCryptoInfoAesGcm128, TlsCryptoInfoAesGcm256, TlsCryptoInfoChaCha20Poly1305,
 };
+use crate::{Control, option};
 
 #[cfg(test)]
 mod tests;
@@ -279,62 +279,30 @@ pub fn install(socket: BorrowedFd<'_>, direction: Direction, keys: &Keys, sequen
 }
 
 /// Installs the `tls` upper-layer protocol on `socket`, unless it has an upper-layer protocol.
-#[expect(unsafe_code, reason = "the kernel reads the name of the protocol from owned storage")]
 fn upper_layer(socket: BorrowedFd<'_>) -> io::Result<()> {
-    let name = *b"tls\0";
-    // SAFETY: the name lives during the call, and the kernel reads at most its length.
-    let result = unsafe {
-        sys::setsockopt(
-            socket.as_raw_fd(),
-            IPPROTO_TCP,
-            TCP_ULP,
-            name.as_ptr().cast::<c_void>(),
-            len_of::<[u8; 4]>(),
-        )
-    };
-    if result == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
+    option::set(socket, IPPROTO_TCP, TCP_ULP, b"tls\0").or_else(|error| match error.raw_os_error() {
         // An earlier install gave the socket its protocol. Another protocol makes the install of
         // the keys fail.
         Some(EEXIST) => Ok(()),
         Some(ENOENT) => Err(Refused::NoModule.error()),
         _ => Err(error),
-    }
+    })
 }
 
 /// Gives the crypto state `state` to the direction `name` of `socket`, and clears `state`, also
 /// after a failure.
-#[expect(
-    unsafe_code,
-    reason = "the kernel reads the state from owned storage, and a volatile write clears it"
-)]
-fn put<T: Default>(socket: BorrowedFd<'_>, name: c_int, state: &mut T) -> io::Result<()> {
-    // SAFETY: the state lives during the call, and the kernel reads at most its size.
-    let result = unsafe {
-        sys::setsockopt(
-            socket.as_raw_fd(),
-            sys::SOL_TLS,
-            name,
-            ptr::from_mut(state).cast_const().cast::<c_void>(),
-            len_of::<T>(),
-        )
-    };
-    let error = (result != 0).then(io::Error::last_os_error);
+#[expect(unsafe_code, reason = "a volatile write clears the state")]
+fn put<T: Default + option::Value>(socket: BorrowedFd<'_>, name: c_int, state: &mut T) -> io::Result<()> {
+    let installed = option::set(socket, sys::SOL_TLS, name, state);
     // SAFETY: the pointer comes from a mutable reference, so it is valid and aligned for a write of
     // `T`. The volatile write and the fence keep the compiler from removing the clear.
     unsafe { ptr::write_volatile(state, T::default()) };
     compiler_fence(Ordering::SeqCst);
-    let Some(error) = error else {
-        return Ok(());
-    };
-    match error.raw_os_error() {
-        Some(EBUSY) => Err(Refused::NoKeyUpdate.error()),
-        Some(EINVAL | ENOENT | EOPNOTSUPP) => Err(Refused::Suite.error()),
-        _ => Err(error),
-    }
+    installed.map_err(|error| match error.raw_os_error() {
+        Some(EBUSY) => Refused::NoKeyUpdate.error(),
+        Some(EINVAL | ENOENT | EOPNOTSUPP) => Refused::Suite.error(),
+        _ => error,
+    })
 }
 
 /// Sends `bytes` as records of `content_type`, with no wait, and gives the number of bytes that the
@@ -603,9 +571,4 @@ pub fn sessions() -> io::Result<Sessions> {
 const fn split(iv: [u8; 12]) -> ([u8; 4], [u8; 8]) {
     let [a, b, c, d, tail @ ..] = iv;
     ([a, b, c, d], tail)
-}
-
-/// The size of `T`, a small structure, as a `socklen_t`.
-fn len_of<T>() -> u32 {
-    u32::try_from(size_of::<T>()).unwrap_or(u32::MAX)
 }

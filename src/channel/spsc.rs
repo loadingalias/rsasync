@@ -445,11 +445,7 @@ impl<T> Drop for Sender<T> {
     }
 }
 
-impl<T> fmt::Debug for Sender<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Sender").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> Sender<T>);
 
 /// A waiting send, from [`Sender::send`]. It gives `Ok(())` when the receiver can take the value,
 /// or [`SendError`] with the value when the channel is closed. A poll after that gives `Pending`.
@@ -516,11 +512,7 @@ impl<T> Drop for SendFuture<'_, T> {
     }
 }
 
-impl<T> fmt::Debug for SendFuture<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SendFuture").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> SendFuture<'_, T>);
 
 /// Free slots that the sender fills, and then publishes in one step. Only the written prefix is
 /// published. A drop with no publication drops the written values, and frees the slots.
@@ -704,11 +696,7 @@ impl<T> Drop for Receiver<T> {
     }
 }
 
-impl<T> fmt::Debug for Receiver<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Receiver").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> Receiver<T>);
 
 /// A waiting receive, from [`Receiver::recv`]. A drop of the future takes no value.
 #[must_use = "a future does nothing unless you poll it"]
@@ -760,11 +748,7 @@ impl<T> Drop for RecvFuture<'_, T> {
     }
 }
 
-impl<T> fmt::Debug for RecvFuture<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RecvFuture").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> RecvFuture<'_, T>);
 
 #[cfg(test)]
 mod tests;

@@ -301,6 +301,27 @@ segment size, and turn coalesced receive off with `set_gro` or `set_uro`. A tran
 acknowledgements, such as QUIC, can detect the loss of offloaded datagrams itself and make the same
 fallback.
 
+## Other options of a socket
+
+`rssocket::option::get` and `rssocket::option::set` read and set an option that this page does not name,
+with the type of its value. Each one is one system call, on any socket:
+
+```rust
+use std::net::UdpSocket;
+use std::os::fd::AsFd;
+
+use rssocket::option;
+use rssocket::sys::{SO_RCVBUF, SOL_SOCKET};
+
+let socket = UdpSocket::bind("127.0.0.1:0")?;
+option::set(socket.as_fd(), SOL_SOCKET, SO_RCVBUF, &65_536)?;
+let bytes: i32 = option::get(socket.as_fd(), SOL_SOCKET, SO_RCVBUF)?;
+```
+
+A value is an integer, an array of integers, or a structure for which you implement `option::Value`, for
+example the `struct tcp_info` of your kernel. The type must agree with the option: the system refuses
+a value that is too short for the option.
+
 ## Declarations for other backends
 
 `rssocket::sys` declares the message headers (`MsgHdr` and `IoVec`, with `MmsgHdr` on Linux,

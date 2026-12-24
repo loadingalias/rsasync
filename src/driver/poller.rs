@@ -42,9 +42,10 @@ use epoll::{Event, OneShots, Selector, Timer};
 #[cfg(target_vendor = "apple")]
 use kqueue::{Event, OneShots, Selector, Timer};
 
+use rssocket::option;
 #[cfg(linux_kernel)]
 use rssocket::sys::MmsgHdr;
-use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr};
+use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr, SOL_SOCKET};
 
 use super::queue::Queues;
 use crate::driver::{Config, filled, out_of_memory};
@@ -348,42 +349,21 @@ impl Poller {
 
     /// Takes each chain of the submission queue that has room in flight, and starts it.
     fn take(&mut self) -> u32 {
-        let mut taken = 0;
-        loop {
-            let chain = self.queues.chain();
-            if chain == 0 {
-                return taken;
-            }
-            let mut head = None;
-            let mut previous: Option<u32> = None;
-            for _ in 0..chain {
-                let Some((sqe, token, index)) = self.queues.take() else {
-                    return taken;
-                };
-                self.slots[index as usize] = Some(Slot {
-                    sqe,
-                    token,
-                    link: None,
-                    next: None,
-                    #[cfg(linux_kernel)]
-                    counter: 0,
-                    connecting: false,
-                });
-                match previous {
-                    Some(previous) => {
-                        if let Some(slot) = self.slots[previous as usize].as_mut() {
-                            slot.link = Some(index);
-                        }
-                    }
-                    None => head = Some(index),
-                }
-                previous = Some(index);
-            }
-            taken += u32::try_from(chain).unwrap_or(u32::MAX);
-            if let Some(head) = head {
-                self.start(head);
-            }
+        let pushed = self.queues.unsubmitted();
+        while let Some(head) = self.queues.take(|index, sqe, token, link| {
+            self.slots[index as usize] = Some(Slot {
+                sqe,
+                token,
+                link,
+                next: None,
+                #[cfg(linux_kernel)]
+                counter: 0,
+                connecting: false,
+            });
+        }) {
+            self.start(head);
         }
+        pushed - self.queues.unsubmitted()
     }
 
     /// Starts the entry of `index`: it runs now, or it waits for its direction.
@@ -749,9 +729,9 @@ impl Poller {
             && let Some(readiness) = slot.token.and_then(|token| self.readiness_of(token))
         {
             if self.readiness[readiness].sends == pieces::Sends::Unknown {
-                match pieces::probe(slot.sqe.fd) {
+                match pieces::probe(socket(&slot.sqe)) {
                     Ok(sends) => self.readiness[readiness].sends = sends,
-                    Err(errno) => return Step::Done(-errno, 0),
+                    Err(error) => return Step::Done(super::tcp::errno(&error), 0),
                 }
             }
             if let pieces::Sends::Pieces(piece) = self.readiness[readiness].sends {
@@ -848,10 +828,8 @@ impl Poller {
     /// gives its result in `SO_ERROR`.
     fn connect(&mut self, index: u32, slot: Slot) -> Step {
         if slot.connecting {
-            return match pending_error(slot.sqe.fd) {
-                0 => Step::Done(0, 0),
-                errno => Step::Done(-errno, 0),
-            };
+            let error: io::Result<c_int> = option::get(socket(&slot.sqe), SOL_SOCKET, sys::SO_ERROR);
+            return Step::Done(error.map_or_else(|error| super::tcp::errno(&error), |error| -error), 0);
         }
         match call(&slot.sqe, None) {
             Ok(result) => Step::Done(result, 0),
@@ -1093,22 +1071,14 @@ fn status(result: c_int) -> Result<i32, i32> {
     if result < 0 { Err(errno()) } else { Ok(result) }
 }
 
-/// The pending error of the socket `fd` (`SO_ERROR`), which a read clears.
-#[expect(unsafe_code, reason = "the call writes one `int` that lives during the call")]
-fn pending_error(fd: RawFd) -> i32 {
-    let mut error: c_int = 0;
-    let mut len = u32::try_from(size_of::<c_int>()).unwrap_or(4);
-    // SAFETY: `error` and `len` are valid for writes during the call, and `len` is its size.
-    let result = unsafe {
-        rssocket::sys::getsockopt(
-            fd,
-            rssocket::sys::SOL_SOCKET,
-            sys::SO_ERROR,
-            (&raw mut error).cast(),
-            &raw mut len,
-        )
-    };
-    if result < 0 { errno() } else { error }
+/// The socket of the entry `sqe`.
+#[expect(
+    unsafe_code,
+    reason = "the driver keeps the descriptor of an entry open until its completion"
+)]
+fn socket(sqe: &Sqe) -> BorrowedFd<'_> {
+    // SAFETY: the driver keeps the descriptor of an entry open until its completion.
+    unsafe { BorrowedFd::borrow_raw(sqe.fd) }
 }
 
 /// Sends the datagrams of `batch` in order, with no wait. Gives the number that went, or the error

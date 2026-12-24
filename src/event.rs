@@ -56,7 +56,6 @@
 //! (`crate::wait::list`). A notifier takes a waiter out of the list, ends its wait, and takes its waker
 //! under the lock, and wakes it after it frees the lock.
 
-use core::fmt;
 use core::future::Future;
 use core::mem;
 use core::pin::Pin;
@@ -157,11 +156,7 @@ impl Default for Event {
     }
 }
 
-impl fmt::Debug for Event {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Event").finish_non_exhaustive()
-    }
-}
+opaque!(impl Event);
 
 /// The future of a wait of an [`Event`], from [`Event::wait`]. It gives `()` when a notification
 /// ends the wait.
@@ -225,11 +220,7 @@ impl Drop for Wait<'_> {
     }
 }
 
-impl fmt::Debug for Wait<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Wait").finish_non_exhaustive()
-    }
-}
+opaque!(impl Wait<'_>);
 
 #[cfg(test)]
 mod tests;

@@ -341,11 +341,7 @@ impl LocalOwner {
     }
 }
 
-impl fmt::Debug for LocalOwner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalOwner").finish_non_exhaustive()
-    }
-}
+opaque!(impl LocalOwner);
 
 /// Spawns `future` on the owner of this thread, which polls it and drops it on this thread.
 ///
@@ -815,11 +811,7 @@ impl<F> Drop for WaitSpawn<F> {
     }
 }
 
-impl<F> fmt::Debug for WaitSpawn<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WaitSpawn").finish_non_exhaustive()
-    }
-}
+opaque!(impl<F> WaitSpawn<F>);
 
 /// How a task ended.
 #[derive(Debug)]
@@ -890,11 +882,7 @@ impl<T> JoinHandle<T> {
     }
 }
 
-impl<T> fmt::Debug for JoinHandle<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("JoinHandle").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> JoinHandle<T>);
 
 /// The outcome that a join received, or `OwnerFailed` if the task ended with none.
 fn outcome<T>(received: Result<Outcome<T>, Closed>) -> Outcome<T> {
@@ -925,11 +913,7 @@ impl<T> Future for Join<T> {
     }
 }
 
-impl<T> fmt::Debug for Join<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Join").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> Join<T>);
 
 /// The handle that requests the cancel of a task, from each thread. The owner drops the future at
 /// a poll boundary, and the outcome is [`Outcome::Cancelled`]. A cancel after the task ended does
@@ -963,11 +947,7 @@ impl CancelHandle {
     }
 }
 
-impl fmt::Debug for CancelHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CancelHandle").finish_non_exhaustive()
-    }
-}
+opaque!(impl CancelHandle);
 
 #[cfg(test)]
 pub(crate) mod tests;

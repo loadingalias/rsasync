@@ -368,11 +368,7 @@ impl<T> Drop for Sender<T> {
     }
 }
 
-impl<T> fmt::Debug for Sender<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Sender").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> Sender<T>);
 
 /// A send that waits for a free slot, from [`Sender::send`]. Pin it before you poll it, for example
 /// with `.await` or `pin!`.
@@ -475,11 +471,7 @@ impl<T> Drop for SendFuture<'_, T> {
     }
 }
 
-impl<T> fmt::Debug for SendFuture<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SendFuture").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> SendFuture<'_, T>);
 
 /// Free slots that a sender holds, from [`Sender::try_reserve`]. Its drop gives back the slots that are
 /// left.
@@ -593,11 +585,7 @@ impl<T> Drop for Receiver<T> {
     }
 }
 
-impl<T> fmt::Debug for Receiver<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Receiver").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> Receiver<T>);
 
 /// A receive that waits for a value, from [`Receiver::recv`]. A drop of the future takes no value. Pin
 /// it before you poll it, for example with `.await` or `pin!`.
@@ -663,11 +651,7 @@ impl<T> Drop for RecvFuture<'_, T> {
     }
 }
 
-impl<T> fmt::Debug for RecvFuture<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RecvFuture").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> RecvFuture<'_, T>);
 
 #[cfg(test)]
 mod tests;

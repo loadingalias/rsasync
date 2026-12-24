@@ -111,11 +111,11 @@ use std::os::windows::io::{
 };
 use std::sync::OnceLock;
 
-use rssocket::{AF_INET, AF_INET6, SaFamily, SockAddrStorage};
+use rssocket::{AF_INET, AF_INET6, SaFamily, SockAddrStorage, option};
 use sys::{Overlapped, OverlappedEntry};
 
 use super::queue::Queues;
-use crate::driver::{Close, Delivery, filled, out_of_memory};
+use crate::driver::{Delivery, filled, out_of_memory};
 use crate::memory::room;
 use crate::uring::sys as ring;
 use crate::uring::{Cqe, Sqe};
@@ -538,25 +538,13 @@ fn nt(status: i32) -> io::Result<()> {
 
 /// Whether the provider of `socket` gives handles that the I/O manager completes, with no layered
 /// provider above it: the installed-provider check of skip-on-success.
-#[expect(unsafe_code, reason = "the calls write into storage that lives during the call")]
+#[expect(unsafe_code, reason = "the call writes into storage that lives during the call")]
 fn installed(socket: BorrowedSocket<'_>) -> bool {
-    let raw = socket.as_raw_socket();
-    let mut info = sys::WsaProtocolInfoW::ZERO;
-    let mut len = c_int::try_from(size_of::<sys::WsaProtocolInfoW>()).unwrap_or(0);
-    // SAFETY: the option storage and its length live during the call, and the stack writes at most
-    // `len` bytes.
-    let read = unsafe {
-        sys::getsockopt(
-            raw,
-            sys::SOL_SOCKET,
-            sys::SO_PROTOCOL_INFOW,
-            ptr::from_mut(&mut info).cast::<c_char>(),
-            &raw mut len,
-        )
-    };
-    if read == sys::SOCKET_ERROR || info.service_flags1 & sys::XP1_IFS_HANDLES == 0 {
+    let info = option::get::<sys::WsaProtocolInfoW>(socket, sys::SOL_SOCKET, sys::SO_PROTOCOL_INFOW);
+    if !info.is_ok_and(|info| info.service_flags1 & sys::XP1_IFS_HANDLES != 0) {
         return false;
     }
+    let raw = socket.as_raw_socket();
     let (mut base, mut returned): (sys::Socket, u32) = (sys::INVALID_SOCKET, 0);
     // SAFETY: the output storage lives during the call, and the stack writes at most one socket.
     let asked = unsafe {
@@ -827,46 +815,29 @@ impl Port {
         Ok(taken)
     }
 
-    /// Takes each entry of the submission queue that has room in flight, and starts it.
+    /// Takes each chain of the submission queue that has room in flight, and starts it.
     fn take(&mut self) -> u32 {
-        let mut taken = 0;
-        loop {
-            let chain = self.queues.chain();
-            if chain == 0 {
-                return taken;
-            }
-            let mut head = None;
-            let mut previous: Option<u32> = None;
-            for _ in 0..chain {
-                let Some((sqe, token, index)) = self.queues.take() else {
-                    return taken;
-                };
-                self.slots[index as usize] = Some(Slot {
-                    sqe,
-                    // A call on a socket of another port queues no packet when it ends at once.
-                    skips: token.is_none_or(|token| token.skips),
-                    file: token.is_some_and(|token| token.file),
-                    ring: token.is_some_and(|token| token.ring),
-                    rio: token.and_then(|token| token.rio),
-                    done: 0,
-                    step: 0,
-                    queued: false,
-                    accepted: None,
-                    link: None,
-                    follows: previous.is_some(),
-                    plain: token.is_none_or(|token| token.away),
-                });
-                match previous.and_then(|previous| self.slots[previous as usize].as_mut()) {
-                    Some(slot) => slot.link = Some(index),
-                    None => head = Some(index),
-                }
-                previous = Some(index);
-            }
-            taken += u32::try_from(chain).unwrap_or(u32::MAX);
-            if let Some(head) = head {
-                self.start(head);
-            }
+        let (pushed, mut linked) = (self.queues.unsubmitted(), false);
+        while let Some(head) = self.queues.take(|index, sqe, token, link| {
+            self.slots[index as usize] = Some(Slot {
+                sqe,
+                // A call on a socket of another port queues no packet when it ends at once.
+                skips: token.is_none_or(|token| token.skips),
+                file: token.is_some_and(|token| token.file),
+                ring: token.is_some_and(|token| token.ring),
+                rio: token.and_then(|token| token.rio),
+                done: 0,
+                step: 0,
+                queued: false,
+                accepted: None,
+                link,
+                follows: mem::replace(&mut linked, link.is_some()),
+                plain: token.is_none_or(|token| token.away),
+            });
+        }) {
+            self.start(head);
         }
+        pushed - self.queues.unsubmitted()
     }
 
     /// Starts the entry of `index`.
@@ -933,8 +904,9 @@ impl Port {
             // completion.
             _ if slot.file => unsafe { file_call(slot, overlapped) },
             ring::IORING_OP_RECVMSG if selects(&slot.sqe) => {
-                // SAFETY: a peek of no bytes names no memory but its `OVERLAPPED`.
-                unsafe { peek(slot.sqe.fd, overlapped) }
+                // It waits for a datagram and leaves it in the socket.
+                // SAFETY: a receive of no bytes names no memory but its `OVERLAPPED`.
+                unsafe { receive(slot.sqe.fd, ptr::null_mut(), 0, rssocket::sys::MSG_PEEK, overlapped) }
             }
             // SAFETY: the driver keeps the message, its region, its address storage, and its control
             // storage until the completion.
@@ -943,10 +915,12 @@ impl Port {
             ring::IORING_OP_SENDMSG => unsafe { send_message(slot.sqe.fd, pointer(slot.sqe.addr), overlapped) },
             ring::IORING_OP_RECV if selects(&slot.sqe) => {
                 // SAFETY: a receive of no bytes names no memory but its `OVERLAPPED`.
-                unsafe { receive(slot.sqe.fd, ptr::null_mut(), 0, overlapped) }
+                unsafe { receive(slot.sqe.fd, ptr::null_mut(), 0, 0, overlapped) }
             }
             // SAFETY: the driver keeps the buffer of the entry until its completion.
-            ring::IORING_OP_RECV => unsafe { receive(slot.sqe.fd, pointer(slot.sqe.addr), slot.sqe.len, overlapped) },
+            ring::IORING_OP_RECV => unsafe {
+                receive(slot.sqe.fd, pointer(slot.sqe.addr), slot.sqe.len, 0, overlapped)
+            },
             ring::IORING_OP_SEND => {
                 let region = sys::WsaBuf {
                     len: slot.sqe.len,
@@ -1371,7 +1345,7 @@ impl Port {
             }
         } else {
             // SAFETY: the buffer is free in the ring until the port takes it, and it has `len` bytes.
-            unsafe { receive(sqe.fd, pointer(address), len, ptr::null_mut()) }
+            unsafe { receive(sqe.fd, pointer(address), len, 0, ptr::null_mut()) }
         };
         let taken = match returned {
             Returned::Done(bytes) => Some(bytes),
@@ -1840,7 +1814,7 @@ unsafe fn file_call(slot: &Slot, overlapped: *mut Overlapped) -> Returned {
     returned(succeeded != 0, bytes)
 }
 
-/// One `WSARecv` of up to `len` bytes at `buffer` on the socket `fd`, overlapped with
+/// One `WSARecv` with `flags` of up to `len` bytes at `buffer` on the socket `fd`, overlapped with
 /// `overlapped`, or with no wait for a null `overlapped`.
 ///
 /// # Safety
@@ -1848,9 +1822,9 @@ unsafe fn file_call(slot: &Slot, overlapped: *mut Overlapped) -> Returned {
 /// `buffer` is valid for `len` bytes until the terminal event of the call, and `overlapped` stays
 /// in place until then.
 #[expect(unsafe_code, reason = "the caller keeps the buffer and the OVERLAPPED")]
-unsafe fn receive(fd: i32, buffer: *mut c_char, len: u32, overlapped: *mut Overlapped) -> Returned {
+unsafe fn receive(fd: i32, buffer: *mut c_char, len: u32, mut flags: u32, overlapped: *mut Overlapped) -> Returned {
     let mut region = sys::WsaBuf { len, buf: buffer };
-    let (mut received, mut flags) = (0, 0);
+    let mut received = 0;
     // SAFETY: the caller's contract, and the call copies the `WSABUF` before it returns.
     let result = unsafe {
         sys::WSARecv(
@@ -1869,34 +1843,6 @@ unsafe fn receive(fd: i32, buffer: *mut c_char, len: u32, overlapped: *mut Overl
 /// Whether `sqe` is a receive into a buffer that the port selects.
 const fn selects(sqe: &Sqe) -> bool {
     sqe.flags & ring::IOSQE_BUFFER_SELECT != 0
-}
-
-/// One overlapped `WSARecv` of no bytes with `MSG_PEEK` on the datagram socket `fd`: it waits for
-/// a datagram and leaves it in the socket.
-///
-/// # Safety
-///
-/// `overlapped` stays in place until the terminal event of the call.
-#[expect(unsafe_code, reason = "the caller keeps the OVERLAPPED")]
-unsafe fn peek(fd: i32, overlapped: *mut Overlapped) -> Returned {
-    let mut region = sys::WsaBuf {
-        len: 0,
-        buf: ptr::null_mut(),
-    };
-    let (mut received, mut flags) = (0, rssocket::sys::MSG_PEEK);
-    // SAFETY: the caller's contract, and the call copies the `WSABUF` before it returns.
-    let result = unsafe {
-        sys::WSARecv(
-            socket(fd),
-            &raw mut region,
-            1,
-            &raw mut received,
-            &raw mut flags,
-            overlapped,
-            ptr::null_mut(),
-        )
-    };
-    returned(result != sys::SOCKET_ERROR, received)
 }
 
 /// One `WSARecvMsg` of the message at `message` on the socket `fd`, overlapped with `overlapped`,
@@ -2020,20 +1966,10 @@ unsafe fn accept(slot: &mut Slot, overlapped: *mut Overlapped) -> Returned {
 #[expect(unsafe_code, reason = "the calls write into the storage that the entry names")]
 unsafe fn accepted_peer(listener: RawSocket, accepted: &OwnedSocket, sqe: &Sqe) -> Result<(), c_int> {
     let raw = accepted.as_raw_socket();
-    // SAFETY: the option is the listener socket, which lives during the call.
-    let updated = unsafe {
-        sys::setsockopt(
-            raw,
-            sys::SOL_SOCKET,
-            sys::SO_UPDATE_ACCEPT_CONTEXT,
-            ptr::from_ref(&listener).cast(),
-            c_int::try_from(size_of::<RawSocket>()).unwrap_or(0),
-        )
-    };
-    if updated == sys::SOCKET_ERROR {
-        return Err(last_error().saturating_neg());
-    }
-    nonblocking(raw).map_err(|error| error.raw_os_error().unwrap_or(sys::WSAEINVAL))?;
+    let (level, name) = (sys::SOL_SOCKET, sys::SO_UPDATE_ACCEPT_CONTEXT);
+    option::set(accepted.as_socket(), level, name, &listener)
+        .and_then(|()| nonblocking(raw))
+        .map_err(|error| error.raw_os_error().unwrap_or(sys::WSAEINVAL))?;
     let len = pointer::<u32>(sqe.off);
     // SAFETY: the caller's contract: the storage has room for the length that it names.
     let mut name_len = c_int::try_from(unsafe { len.read() }).unwrap_or(0);
@@ -2243,117 +2179,6 @@ fn open_socket(family: SaFamily, kind: c_int, extra: u32) -> io::Result<OwnedSoc
         return Err(io::Error::from_raw_os_error(WSAEMFILE));
     }
     Ok(socket)
-}
-
-/// Sets the option `name` of `level` of `socket` to the `int` `value`.
-///
-/// # Errors
-///
-/// The error of `setsockopt`.
-#[expect(unsafe_code, reason = "the call reads one `int` that lives during the call")]
-pub(crate) fn set_int(socket: BorrowedSocket<'_>, level: c_int, name: c_int, value: c_int) -> io::Result<()> {
-    // SAFETY: `value` is an `int` that lives during the call.
-    let result = unsafe {
-        sys::setsockopt(
-            socket.as_raw_socket(),
-            level,
-            name,
-            ptr::from_ref(&value).cast(),
-            c_int::try_from(size_of::<c_int>()).unwrap_or(0),
-        )
-    };
-    if result == sys::SOCKET_ERROR {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Sets `SO_LINGER` of `socket` for `close`: off for an orderly close, and on with a time of 0
-/// for a reset, which `closesocket` then gives.
-///
-/// # Errors
-///
-/// The error of `setsockopt`.
-#[expect(
-    unsafe_code,
-    reason = "the stack reads one `struct linger` that lives during the call"
-)]
-pub(crate) fn set_close(socket: BorrowedSocket<'_>, close: Close) -> io::Result<()> {
-    let linger = sys::Linger {
-        l_onoff: u16::from(close == Close::Reset),
-        l_linger: 0,
-    };
-    // SAFETY: `linger` lives during the call, and the length is its size.
-    let result = unsafe {
-        sys::setsockopt(
-            socket.as_raw_socket(),
-            sys::SOL_SOCKET,
-            sys::SO_LINGER,
-            ptr::from_ref(&linger).cast(),
-            c_int::try_from(size_of::<sys::Linger>()).unwrap_or(0),
-        )
-    };
-    if result == sys::SOCKET_ERROR {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// The close of `socket` that `SO_LINGER` gives, or `None` for a linger with a time other than 0.
-///
-/// # Errors
-///
-/// The error of `getsockopt`.
-#[expect(
-    unsafe_code,
-    reason = "the stack writes one `struct linger` that lives during the call"
-)]
-pub(crate) fn close(socket: BorrowedSocket<'_>) -> io::Result<Option<Close>> {
-    let mut linger = sys::Linger::default();
-    let mut len = c_int::try_from(size_of::<sys::Linger>()).unwrap_or(0);
-    // SAFETY: the stack writes at most `len` bytes into `linger`, which lives during the call.
-    let result = unsafe {
-        sys::getsockopt(
-            socket.as_raw_socket(),
-            sys::SOL_SOCKET,
-            sys::SO_LINGER,
-            ptr::from_mut(&mut linger).cast(),
-            &raw mut len,
-        )
-    };
-    if result == sys::SOCKET_ERROR {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(match (linger.l_onoff != 0, linger.l_linger) {
-        (false, _) => Some(Close::Orderly),
-        (true, 0) => Some(Close::Reset),
-        (true, _) => None,
-    })
-}
-
-/// The `int` option `name` of `level` of `socket`.
-///
-/// # Errors
-///
-/// The error of `getsockopt`.
-#[expect(unsafe_code, reason = "the stack writes one `int` that lives during the call")]
-pub(crate) fn int(socket: BorrowedSocket<'_>, level: c_int, name: c_int) -> io::Result<c_int> {
-    let mut value: c_int = 0;
-    let mut len = c_int::try_from(size_of::<c_int>()).unwrap_or(0);
-    // SAFETY: the stack writes at most `len` bytes into `value`, which lives during the call.
-    let result = unsafe {
-        sys::getsockopt(
-            socket.as_raw_socket(),
-            level,
-            name,
-            ptr::from_mut(&mut value).cast(),
-            &raw mut len,
-        )
-    };
-    if result == sys::SOCKET_ERROR {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(value)
 }
 
 /// The local address of `socket`, and its length.

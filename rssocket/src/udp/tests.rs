@@ -15,16 +15,13 @@ use super::set_gro;
 #[cfg(windows)]
 use super::set_uro;
 use super::{Ecn, Received, Refused, Transmit, configure, recv, recv_batch, send, send_batch, set_dont_fragment};
+use crate::option::set;
 #[cfg(windows)]
 use crate::sys::IPPROTO_IP;
 #[cfg(any(linux_kernel, windows))]
 use crate::sys::IPPROTO_IPV6;
 #[cfg(linux_kernel)]
 use crate::sys::IPV6_MTU;
-#[cfg(unix)]
-use crate::unix::io::set;
-#[cfg(windows)]
-use crate::windows::io::set;
 
 /// The Winsock items that only these tests use, so the crate declares none of them. They agree with
 /// `winsock2.h` and `ws2ipdef.h` of the SDK that `windows/sys.rs` names.
@@ -136,7 +133,7 @@ async fn dual_stack() -> UdpSocket {
     assert_ne!(raw, INVALID_SOCKET);
     // SAFETY: nothing else owns `raw`, and the standard socket closes it.
     let owned = unsafe { std::net::UdpSocket::from_raw_socket(raw) };
-    set(owned.as_socket(), IPPROTO_IPV6, IPV6_V6ONLY, 0).unwrap();
+    set(owned.as_socket(), IPPROTO_IPV6, IPV6_V6ONLY, &0).unwrap();
     let (any, len) = SockAddrStorage::new(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
     // SAFETY: the address and its length live during the call.
     let bound = unsafe { bind(raw, core::ptr::from_ref(&any).cast(), i32::try_from(len).unwrap()) };
@@ -188,18 +185,18 @@ fn loopback(octet: u8) -> Ipv4Addr {
 fn above_the_mtu(socket: &UdpSocket) -> (usize, usize) {
     #[cfg(linux_kernel)]
     {
-        set(socket.handle(), IPPROTO_IPV6, IPV6_MTU, 1280).unwrap();
+        set(socket.handle(), IPPROTO_IPV6, IPV6_MTU, &1280).unwrap();
         (1400, 1000)
     }
     #[cfg(target_vendor = "apple")]
     {
         // `SOL_SOCKET` and `SO_SNDBUF` of `sys/socket.h` in the macOS 27.2 SDK.
-        set(socket.handle(), 0xffff, 0x1001, 65536).unwrap();
+        set(socket.handle(), 0xffff, 0x1001, &65536).unwrap();
         (20_000, 16_000)
     }
     #[cfg(windows)]
     {
-        set(socket.handle(), IPPROTO_IP, IP_USER_MTU, 1280).unwrap();
+        set(socket.handle(), IPPROTO_IP, IP_USER_MTU, &1280).unwrap();
         (1400, 1000)
     }
 }
@@ -504,28 +501,12 @@ fn a_connected_socket_sends_to_its_peer_with_its_ecn_codepoint() {
 /// delivers a loopback datagram after its send returns, so the socket can be readable before the
 /// last datagram of a batch arrived, and one receive then gives only those that are ready.
 #[cfg(target_vendor = "apple")]
-#[expect(unsafe_code, reason = "the kernel writes one `int` option into owned storage")]
 fn wait_for_datagrams(socket: Borrowed<'_>, count: core::ffi::c_int) {
-    use std::os::fd::AsRawFd as _;
-
     /// `SO_NUMRCVPKT` of `sys/socket.h` of the macOS SDK: the datagrams in the receive buffer.
     const SO_NUMRCVPKT: core::ffi::c_int = 0x1112;
     let start = std::time::Instant::now();
     loop {
-        let mut queued: core::ffi::c_int = 0;
-        let mut len = u32::try_from(size_of::<core::ffi::c_int>()).unwrap();
-        // SAFETY: the option and its length live during the call, and the kernel writes at most
-        // `len` bytes.
-        let result = unsafe {
-            crate::sys::getsockopt(
-                socket.as_raw_fd(),
-                crate::sys::SOL_SOCKET,
-                SO_NUMRCVPKT,
-                (&raw mut queued).cast(),
-                &raw mut len,
-            )
-        };
-        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        let queued: core::ffi::c_int = crate::option::get(socket, crate::sys::SOL_SOCKET, SO_NUMRCVPKT).unwrap();
         if queued >= count {
             return;
         }

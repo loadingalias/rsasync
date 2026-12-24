@@ -70,6 +70,18 @@ macro_rules! hook {
     };
 }
 
+/// Implements `Debug` for a type with only its name: its state is not for a reader, or its generic
+/// type need not be `Debug`.
+macro_rules! opaque {
+    (impl $(<$param:ident $(: $bound:ident)?>)? $name:ident $(<$($arg:tt),+>)?) => {
+        impl $(<$param $(: $bound)?>)? core::fmt::Debug for $name $(<$($arg),+>)? {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+    };
+}
+
 // The blocking service needs the threads of `std`.
 #[cfg(feature = "std")]
 pub mod blocking;

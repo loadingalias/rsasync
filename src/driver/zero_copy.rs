@@ -38,7 +38,7 @@ pub(super) enum Socket {
 impl Socket {
     pub(super) fn enable(&mut self, fd: super::Borrowed<'_>) -> bool {
         if *self == Self::Fresh {
-            *self = if tcp::set_int(fd, rssocket::sys::SOL_SOCKET, SO_ZEROCOPY, 1).is_ok() {
+            *self = if rssocket::option::set(fd, rssocket::sys::SOL_SOCKET, SO_ZEROCOPY, &1).is_ok() {
                 Self::Enabled
             } else {
                 Self::Unavailable

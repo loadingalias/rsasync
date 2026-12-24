@@ -83,7 +83,7 @@ impl Queues {
         Ok(())
     }
 
-    fn unsubmitted(&self) -> u32 {
+    pub(super) fn unsubmitted(&self) -> u32 {
         u32::try_from(self.pushed.len()).unwrap_or(u32::MAX)
     }
 
@@ -92,24 +92,27 @@ impl Queues {
         u32::try_from(self.completions.len()).unwrap_or(u32::MAX)
     }
 
-    /// The length of the next chain, or 0 when its last entry is not pushed yet or when it has no
-    /// room in flight. An entry posts at most one completion, and a zero-copy send keeps its slot for
-    /// its second one, the notice. That one and the file jobs together use at most one more place for
-    /// each operation, so the completion queue keeps its bound.
-    pub(super) fn chain(&self) -> usize {
-        self.pushed
+    /// Takes the next chain, and gives its first slot. `add` gets each entry with its slot, its
+    /// resource, and the slot of the entry after it. A chain stays when its last entry is not pushed
+    /// yet or when it has no room in flight.
+    ///
+    /// An entry posts at most one completion, and a zero-copy send keeps its slot for its second
+    /// one, the notice. That one and the file jobs together use at most one more place for each
+    /// operation, so the completion queue keeps its bound.
+    pub(super) fn take(&mut self, mut add: impl FnMut(u32, Sqe, Option<Token>, Option<u32>)) -> Option<u32> {
+        let links = self
+            .pushed
             .iter()
-            .position(|(sqe, _)| sqe.flags & sys::IOSQE_IO_LINK == 0)
-            .map(|last| last + 1)
-            .filter(|chain| self.free.len() >= chain + self.completions.len())
-            .unwrap_or(0)
-    }
-
-    /// Takes the next pushed entry, its resource and a free slot.
-    pub(super) fn take(&mut self) -> Option<(Sqe, Option<Token>, u32)> {
-        let index = self.free.pop()?;
-        let (sqe, token) = self.pushed.pop_front()?;
-        Some((sqe, token, index))
+            .position(|(sqe, _)| sqe.flags & sys::IOSQE_IO_LINK == 0)?;
+        let head = *self.free.last()?;
+        if self.free.len() <= links + self.completions.len() {
+            return None;
+        }
+        for left in (0..=links).rev() {
+            let (index, (sqe, token)) = (self.free.pop()?, self.pushed.pop_front()?);
+            add(index, sqe, token, self.free.last().copied().filter(|_| left > 0));
+        }
+        Some(head)
     }
 
     /// Takes the waiter of a job that runs the file entry of `user_data` on the blocking service.

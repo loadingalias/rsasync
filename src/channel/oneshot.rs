@@ -89,7 +89,6 @@
 
 use alloc::boxed::Box;
 use core::alloc::AllocError;
-use core::fmt;
 use core::future::Future;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::pin::Pin;
@@ -254,11 +253,7 @@ impl Drop for Staged {
 }
 
 #[cfg(feature = "local")]
-impl fmt::Debug for Staged {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Staged").finish_non_exhaustive()
-    }
-}
+opaque!(impl Staged);
 
 /// Makes a one-shot channel. It charges the shared state to `budget`, at its size in memory, before
 /// it allocates. The charge ends when both endpoints dropped.
@@ -338,11 +333,7 @@ impl<T> Drop for Sender<T> {
     }
 }
 
-impl<T> fmt::Debug for Sender<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Sender").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> Sender<T>);
 
 /// The receiving endpoint. Its drop drops a sent value that it did not take, and a later send
 /// gives its value back.
@@ -543,11 +534,7 @@ impl<T> Drop for Receiver<T> {
     }
 }
 
-impl<T> fmt::Debug for Receiver<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Receiver").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> Receiver<T>);
 
 #[expect(
     unsafe_code,
@@ -594,11 +581,7 @@ impl<T> Drop for RecvFuture<'_, T> {
     }
 }
 
-impl<T> fmt::Debug for RecvFuture<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RecvFuture").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> RecvFuture<'_, T>);
 
 #[cfg(test)]
 mod tests;

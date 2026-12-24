@@ -827,17 +827,9 @@ impl<J: Job> Reservation<J> {
     }
 }
 
-impl<J: Job> fmt::Debug for Reservation<J> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Reservation").finish_non_exhaustive()
-    }
-}
+opaque!(impl<J: Job> Reservation<J>);
 
-impl fmt::Debug for Submitter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Submitter").finish_non_exhaustive()
-    }
-}
+opaque!(impl Submitter);
 
 /// The waiter of an admitted job. Its drop ends only the interest in the result: the job runs
 /// until it returns, and its result then drops.
@@ -912,11 +904,7 @@ impl<R> Waiter<R> {
     }
 }
 
-impl<R> fmt::Debug for Waiter<R> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Waiter").finish_non_exhaustive()
-    }
-}
+opaque!(impl<R> Waiter<R>);
 
 /// A wait for the result of a job, from [`Waiter::wait`].
 #[must_use = "a future does nothing unless you poll it"]
@@ -930,11 +918,7 @@ impl<R> Future for Wait<'_, R> {
     }
 }
 
-impl<R> fmt::Debug for Wait<'_, R> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Wait").finish_non_exhaustive()
-    }
-}
+opaque!(impl<R> Wait<'_, R>);
 
 /// The result of a wait: a one-shot that closed with no value lost its job at the stop.
 fn result<R>(received: Result<Result<R, Failed>, Closed>) -> Result<R, Failed> {

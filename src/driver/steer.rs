@@ -12,9 +12,9 @@ use core::alloc::Layout;
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
+use rssocket::option;
 use rssocket::sys::{SO_INCOMING_CPU, SOL_SOCKET};
 
-use super::tcp::{int, set_int};
 use super::{Borrowed, Driver, Resource, Resources, TcpListener};
 use crate::capacity::{Budget, Exhausted, Permit};
 use crate::memory::items;
@@ -125,12 +125,13 @@ impl Resources {
             return;
         };
         let steered = &self.steered[at];
-        let steers = int(connection, SOL_SOCKET, SO_INCOMING_CPU).is_ok_and(|cpu| steered.spread.count(cpu));
+        let steers =
+            option::get(connection, SOL_SOCKET, SO_INCOMING_CPU).is_ok_and(|cpu: c_int| steered.spread.count(cpu));
         if steers != steered.steers
             && let Some(listener) = self.borrow(listener)
         {
             let cpu = if steers { steered.cpu } else { NO_CPU };
-            drop(set_int(listener, SOL_SOCKET, SO_INCOMING_CPU, cpu));
+            drop(option::set(listener, SOL_SOCKET, SO_INCOMING_CPU, &cpu));
             self.steered[at].steers = steers;
         }
     }

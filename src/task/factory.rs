@@ -176,11 +176,7 @@ impl Job {
     }
 }
 
-impl core::fmt::Debug for Job {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Job").finish_non_exhaustive()
-    }
-}
+opaque!(impl Job);
 
 trait Run: Send {
     fn run(self: Box<Self>);

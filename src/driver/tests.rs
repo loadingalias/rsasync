@@ -4742,26 +4742,15 @@ pub(in crate::driver) fn a_batch_receive_returns_several_datagrams_each_with_its
 /// 5 seconds. The loopback of macOS can deliver a datagram after its send returns, so a case whose
 /// receive takes only the datagrams that wait first waits for them here.
 #[cfg(target_vendor = "apple")]
-#[expect(unsafe_code, reason = "the kernel writes one `int` that lives during the call")]
 fn wait_datagrams(driver: &mut Driver, socket: &mut UdpSocket, count: core::ffi::c_int) {
     const SO_NUMRCVPKT: core::ffi::c_int = 0x1112;
     let read: &mut super::ReadHalf = socket.as_mut();
     let owned = driver.resources.get(read.resource).expect("the driver owns the socket");
-    let fd = owned.fd.as_ref().expect("the slot holds the socket").as_raw_fd();
+    let fd = super::borrow(owned.fd.as_ref().expect("the slot holds the socket"));
     let start = Instant::now();
     loop {
-        let (mut waiting, mut len): (core::ffi::c_int, u32) = (0, 4);
-        // SAFETY: `waiting` is an `int` that lives during the call, and `len` is its size.
-        let result = unsafe {
-            rssocket::sys::getsockopt(
-                fd,
-                rssocket::sys::SOL_SOCKET,
-                SO_NUMRCVPKT,
-                (&raw mut waiting).cast(),
-                &raw mut len,
-            )
-        };
-        assert_eq!(result, 0, "the socket gives its datagram count");
+        let waiting: core::ffi::c_int =
+            rssocket::option::get(fd, rssocket::sys::SOL_SOCKET, SO_NUMRCVPKT).expect("the socket gives its count");
         if waiting >= count {
             return;
         }

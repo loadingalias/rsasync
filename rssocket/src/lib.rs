@@ -9,6 +9,7 @@
 //!   the kernel, and sends and receives records of a content type.
 //! - `SockAddrStorage`, `SockAddrInet`, `SockAddrIn`, and `SockAddrIn6` are the socket addresses
 //!   of the kernel, with their conversions to and from `SocketAddr`.
+//! - `option` reads and sets an option of a socket by the type of its value.
 //! - `Control` is the one encoding of the control messages, which a completion backend also uses.
 //! - `sys` declares the socket calls, their message headers, and their control messages.
 //!
@@ -45,6 +46,12 @@ mod addr;
 pub mod bpf;
 #[cfg(all(feature = "ktls", linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod ktls;
+#[cfg(all(
+    feature = "std",
+    any(linux_kernel, target_os = "macos", target_os = "ios", target_os = "windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod option;
 #[cfg(all(
     any(linux_kernel, target_os = "macos", target_os = "ios", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")

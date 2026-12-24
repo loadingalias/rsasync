@@ -19,10 +19,11 @@ use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
+use rssocket::sys::Linger;
 #[cfg(unix)]
 use rssocket::sys::{self, IoVec, IoVec as Region, MsgHdr};
 use rssocket::udp::Received;
-use rssocket::{AF_INET6, SaFamily, SockAddrStorage};
+use rssocket::{AF_INET6, SaFamily, SockAddrStorage, option};
 
 #[cfg(target_os = "windows")]
 use super::iocp::sys::{self, WsaBuf as Region};
@@ -434,7 +435,7 @@ impl TcpOptions {
         ];
         for (value, level, name) in flags {
             if let Some(value) = value {
-                set_int(socket, level, name, c_int::from(value))?;
+                option::set(socket, level, name, &c_int::from(value))?;
             }
         }
         let sizes = [
@@ -444,7 +445,7 @@ impl TcpOptions {
         for (value, name) in sizes {
             if let Some(value) = value {
                 let value = c_int::try_from(value).map_err(|_| io::Error::from_raw_os_error(EINVAL))?;
-                set_int(socket, sys::SOL_SOCKET, name, value)?;
+                option::set(socket, sys::SOL_SOCKET, name, &value)?;
             }
         }
         if let Some(close) = self.close {
@@ -455,9 +456,9 @@ impl TcpOptions {
 
     /// Reads each option of `socket`.
     pub(super) fn read(socket: Borrowed<'_>) -> io::Result<Self> {
-        let flag = |level, name| int(socket, level, name).map(|value| Some(value != 0));
+        let flag = |level, name| option::get::<c_int>(socket, level, name).map(|value| Some(value != 0));
         let size = |name| {
-            let value = int(socket, sys::SOL_SOCKET, name)?;
+            let value: c_int = option::get(socket, sys::SOL_SOCKET, name)?;
             u32::try_from(value)
                 .map(Some)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
@@ -4799,7 +4800,7 @@ const fn running(owned: &super::Owned) -> bool {
 /// it, as the standard library does.
 fn set_up_listener(socket: Borrowed<'_>, options: TcpOptions) -> io::Result<()> {
     #[cfg(unix)]
-    set_int(socket, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1)?;
+    option::set(socket, sys::SOL_SOCKET, sys::SO_REUSEADDR, &1)?;
     options.apply(socket)
 }
 
@@ -4824,13 +4825,7 @@ pub(super) fn errno(error: &io::Error) -> i32 {
 
 // The socket calls of Windows, which the port module declares.
 #[cfg(target_os = "windows")]
-pub(super) use super::iocp::{bind_now, close, int, local_address, new_socket, peer_address, set_close, set_int};
-
-/// The size of an `int`, as a `socklen_t`.
-#[cfg(unix)]
-const INT_LEN: u32 = 4;
-
-const _: () = assert!(size_of::<c_int>() == 4);
+pub(super) use super::iocp::{bind_now, local_address, new_socket, peer_address};
 
 /// A new nonblocking socket of `family` and `kind`, `SOCK_STREAM` or `SOCK_DGRAM`, which closes
 /// at an exec.
@@ -4851,94 +4846,24 @@ pub(super) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<Handle> {
     Ok(unsafe { Handle::from_raw_fd(fd) })
 }
 
-/// Sets the option `name` of `level` of `socket` to the `int` `value`.
-#[cfg(unix)]
-#[expect(unsafe_code, reason = "the call reads one `int` that lives during the call")]
-pub(super) fn set_int(socket: Borrowed<'_>, level: c_int, name: c_int, value: c_int) -> io::Result<()> {
-    // SAFETY: `value` is an `int` that lives during the call, and `INT_LEN` is its size.
-    let result = unsafe { sys::setsockopt(socket.as_raw_fd(), level, name, (&raw const value).cast(), INT_LEN) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
 /// Sets `SO_LINGER` of `socket` for `close`: off for an orderly close, and on with a time of 0
 /// for a reset.
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "the kernel reads one `struct linger` that lives during the call"
-)]
 fn set_close(socket: Borrowed<'_>, close: Close) -> io::Result<()> {
-    let linger = sys::Linger {
-        l_onoff: c_int::from(close == Close::Reset),
+    let linger = Linger {
+        l_onoff: (close == Close::Reset).into(),
         l_linger: 0,
     };
-    // SAFETY: `linger` lives during the call, and `LINGER_LEN` is its size.
-    let result = unsafe {
-        sys::setsockopt(
-            socket.as_raw_fd(),
-            sys::SOL_SOCKET,
-            sys::SO_LINGER,
-            (&raw const linger).cast(),
-            LINGER_LEN,
-        )
-    };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    option::set(socket, sys::SOL_SOCKET, sys::SO_LINGER, &linger)
 }
 
 /// The close of `socket` that `SO_LINGER` gives, or `None` for a linger with a time other than 0.
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "the kernel writes one `struct linger` that lives during the call"
-)]
 fn close(socket: Borrowed<'_>) -> io::Result<Option<Close>> {
-    let (mut linger, mut len) = (sys::Linger::default(), LINGER_LEN);
-    // SAFETY: the kernel writes at most `len` bytes into `linger`, which lives during the call,
-    // and the length into `len`.
-    let result = unsafe {
-        sys::getsockopt(
-            socket.as_raw_fd(),
-            sys::SOL_SOCKET,
-            sys::SO_LINGER,
-            (&raw mut linger).cast(),
-            &raw mut len,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let linger: Linger = option::get(socket, sys::SOL_SOCKET, sys::SO_LINGER)?;
     Ok(match (linger.l_onoff != 0, linger.l_linger) {
         (false, _) => Some(Close::Orderly),
         (true, 0) => Some(Close::Reset),
         (true, _) => None,
     })
-}
-
-/// The size of a `struct linger`, as a `socklen_t`, which the declaration asserts.
-#[cfg(unix)]
-const LINGER_LEN: u32 = 8;
-
-/// The `int` option `name` of `level` of `socket`.
-#[cfg(unix)]
-#[expect(unsafe_code, reason = "the kernel writes one `int` that lives during the call")]
-pub(super) fn int(socket: Borrowed<'_>, level: c_int, name: c_int) -> io::Result<c_int> {
-    let (mut value, mut len): (c_int, u32) = (0, INT_LEN);
-    // SAFETY: the kernel writes at most `len` bytes into `value`, which is an `int` that lives
-    // during the call, and the length into `len`.
-    let result = unsafe { sys::getsockopt(socket.as_raw_fd(), level, name, (&raw mut value).cast(), &raw mut len) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(value)
-    }
 }
 
 /// The IP socket address of a name that `local_address` or `peer_address` gave, or the error of
@@ -4954,7 +4879,8 @@ pub(super) fn socket_addr(name: Option<(SockAddrStorage, u32)>) -> io::Result<So
 /// on Linux and macOS its open file description now has `O_NONBLOCK`, as each socket that a driver
 /// makes has. On Windows, an entry can name it ([`iocp::fits`](super::iocp::fits)).
 pub(super) fn adoptable(fd: &Handle) -> bool {
-    let stream = int(borrow(fd), sys::SOL_SOCKET, sys::SO_TYPE).is_ok_and(|kind| kind == sys::SOCK_STREAM);
+    let stream =
+        option::get(borrow(fd), sys::SOL_SOCKET, sys::SO_TYPE).is_ok_and(|kind: c_int| kind == sys::SOCK_STREAM);
     let tcp = local_address(fd).is_some_and(|(address, len)| address.to_socket_addr(len).is_some());
     let connected = stream && tcp && peer_address(fd).is_some();
     cfg_select! {

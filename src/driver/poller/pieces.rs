@@ -13,14 +13,16 @@
 //! a call is at most 1/8 of the default buffer (`net.inet.tcp.sendspace`, 128 KiB). With 64 KiB
 //! calls, the buffer stays at 128 KiB.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::num::NonZeroUsize;
 use core::ptr;
-use std::os::fd::RawFd;
+use std::io;
+use std::os::fd::{BorrowedFd, RawFd};
 
-use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr, SOCK_STREAM, SOL_SOCKET, getsockopt, sendmsg, setsockopt};
+use rssocket::option;
+use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr, SOCK_STREAM, SOL_SOCKET, sendmsg};
 
-use super::{counted, errno, pointer};
+use super::{counted, pointer};
 use crate::uring::Sqe;
 use crate::uring::sys as ring;
 
@@ -51,37 +53,19 @@ pub(super) enum Sends {
     Pieces(NonZeroUsize),
 }
 
-/// How the sends of the socket `fd` run. For a stream socket, it first sets the send low-water mark
+/// How the sends of `socket` run. For a stream socket, it first sets the send low-water mark
 /// to [`PIECE`]. The kernel keeps at most the send buffer, and the mark that it kept is the size of
 /// each call. A mark of 0 has no such rule, so its sends stay whole.
-pub(super) fn probe(fd: RawFd) -> Result<Sends, i32> {
-    if option(fd, SO_TYPE)? != SOCK_STREAM {
+pub(super) fn probe(socket: BorrowedFd<'_>) -> io::Result<Sends> {
+    if option::get::<c_int>(socket, SOL_SOCKET, SO_TYPE)? != SOCK_STREAM {
         return Ok(Sends::Whole);
     }
-    set(fd, SO_SNDLOWAT, c_int::try_from(PIECE.get()).unwrap_or(c_int::MAX))?;
-    let mark = usize::try_from(option(fd, SO_SNDLOWAT)?)
+    let piece = c_int::try_from(PIECE.get()).unwrap_or(c_int::MAX);
+    option::set(socket, SOL_SOCKET, SO_SNDLOWAT, &piece)?;
+    let mark = usize::try_from(option::get::<c_int>(socket, SOL_SOCKET, SO_SNDLOWAT)?)
         .ok()
         .and_then(NonZeroUsize::new);
     Ok(mark.map_or(Sends::Whole, |mark| Sends::Pieces(mark.min(PIECE))))
-}
-
-/// The `int` option `name` of the socket level of `fd`.
-#[expect(unsafe_code, reason = "the kernel writes one `int` into owned storage")]
-fn option(fd: RawFd, name: c_int) -> Result<c_int, i32> {
-    let mut value: c_int = 0;
-    let mut len = u32::try_from(size_of::<c_int>()).unwrap_or(4);
-    // SAFETY: `value` and `len` live during the call, and the kernel writes at most `len` bytes.
-    let result = unsafe { getsockopt(fd, SOL_SOCKET, name, (&raw mut value).cast::<c_void>(), &raw mut len) };
-    if result < 0 { Err(errno()) } else { Ok(value) }
-}
-
-/// Sets the `int` option `name` of the socket level of `fd`.
-#[expect(unsafe_code, reason = "the kernel reads one `int` from owned storage")]
-fn set(fd: RawFd, name: c_int, value: c_int) -> Result<(), i32> {
-    let len = u32::try_from(size_of::<c_int>()).unwrap_or(4);
-    // SAFETY: `value` lives during the call, and the kernel reads `len` bytes.
-    let result = unsafe { setsockopt(fd, SOL_SOCKET, name, ptr::from_ref(&value).cast::<c_void>(), len) };
-    if result < 0 { Err(errno()) } else { Ok(()) }
 }
 
 /// The regions of a stream send entry, and the place of its next call.

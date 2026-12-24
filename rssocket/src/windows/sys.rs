@@ -96,14 +96,14 @@ pub struct WsaProtocolInfoW {
     pub rest: [u32; 137],
 }
 
-impl WsaProtocolInfoW {
-    /// A structure of zero bytes, which `getsockopt` fills.
-    pub const ZERO: Self = Self {
-        service_flags1: 0,
-        before_family: [0; 18],
-        address_family: 0,
-        rest: [0; 137],
-    };
+/// `struct linger` (`winsock2.h`): the value of `SO_LINGER`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Linger {
+    /// Not 0: the close waits for the output, for at most `l_linger` seconds.
+    pub l_onoff: u16,
+    /// The time of the wait, in seconds. 0 with `l_onoff` set resets the connection at the close.
+    pub l_linger: u16,
 }
 
 /// `SOL_SOCKET`, the level of the socket options.
@@ -112,6 +112,7 @@ pub const SOL_SOCKET: c_int = 0xFFFF;
 pub const SO_PROTOCOL_INFOW: c_int = 0x2005;
 
 const _: () = {
+    assert!(size_of::<Linger>() == 4);
     assert!(size_of::<WsaProtocolInfoW>() == 628);
     assert!(offset_of!(WsaProtocolInfoW, address_family) == 76);
     assert!(size_of::<WsaBuf>() == 16);

@@ -187,5 +187,5 @@ pub(super) fn reuse_port(socket: BorrowedFd<'_>, program: Option<BorrowedFd<'_>>
         Some(fd) => (SO_ATTACH_REUSEPORT_EBPF, fd.as_raw_fd()),
         None => (SO_DETACH_REUSEPORT_BPF, 0),
     };
-    crate::unix::io::set(socket, sys::SOL_SOCKET, name, value).map_err(Error::from)
+    crate::option::set(socket, sys::SOL_SOCKET, name, &value).map_err(Error::from)
 }

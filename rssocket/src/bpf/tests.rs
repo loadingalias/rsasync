@@ -10,8 +10,8 @@ use std::net::UdpSocket;
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
 
 use super::{Error, Instruction, Map, Program, SocketMap, Sockets, Xdp};
+use crate::option::set;
 use crate::sys;
-use crate::unix::io::set;
 
 const fn insn(code: u8, registers: u8, offset: i16, immediate: i32) -> Instruction {
     Instruction {
@@ -100,7 +100,7 @@ fn group() -> [UdpSocket; 2] {
     let first = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let second = UdpSocket::from(socket(i32::from(crate::AF_INET), sys::SOCK_DGRAM));
     for socket in [&first, &second] {
-        set(socket.as_fd(), sys::SOL_SOCKET, sys::SO_REUSEPORT, 1).unwrap();
+        set(socket.as_fd(), sys::SOL_SOCKET, sys::SO_REUSEPORT, &1).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     }
     let (addr, len) = crate::SockAddrInet::new(first.local_addr().unwrap());

@@ -7,7 +7,7 @@
 //! listener has the rules of a [`TcpListener`](super::TcpListener). A named pipe has no
 //! half-close.
 
-#[cfg(target_vendor = "apple")]
+#[cfg(unix)]
 use core::ffi::c_int;
 #[cfg(unix)]
 use core::ptr;
@@ -27,9 +27,9 @@ use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(unix)]
-use rssocket::SockAddrStorage;
-#[cfg(unix)]
 use rssocket::sys::SOCK_STREAM;
+#[cfg(unix)]
+use rssocket::{SockAddrStorage, option};
 #[cfg(unix)]
 use sys::{EADDRINUSE, EAGAIN, EBUSY, ECONNREFUSED, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, EPERM};
 
@@ -577,61 +577,32 @@ fn new_instance(resources: &mut super::Resources, listener: Resource) -> Option<
 
 /// The OS identity of the peer of the connected socket `fd`, from `SO_PEERCRED`.
 #[cfg(linux_kernel)]
-#[expect(
-    unsafe_code,
-    reason = "the kernel writes one `struct ucred` that lives during the call"
-)]
 pub(super) fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
-    let (mut credentials, mut len) = (sys::Ucred::default(), sys::UCRED_LEN);
-    // SAFETY: the kernel writes at most `len` bytes into `credentials`, which is a `struct ucred`
-    // that lives during the call, and the length into `len`.
-    let result = unsafe {
-        rssocket::sys::getsockopt(
-            fd.as_raw_fd(),
-            rssocket::sys::SOL_SOCKET,
-            sys::SO_PEERCRED,
-            (&raw mut credentials).cast(),
-            &raw mut len,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // The kernel gives the process 0 for a peer in a process namespace that this one cannot see.
+    // `struct ucred`: the process, the user, and the group.
+    let [process, user, group]: [c_int; 3] = option::get(fd, rssocket::sys::SOL_SOCKET, sys::SO_PEERCRED)?;
     Ok(Peer {
-        user: credentials.uid,
-        group: credentials.gid,
-        process: (credentials.pid > 0).then(|| credentials.pid.cast_unsigned()),
+        user: user.cast_unsigned(),
+        group: group.cast_unsigned(),
+        // The kernel gives 0 for a peer in a process namespace that this one cannot see.
+        process: (process > 0).then(|| process.cast_unsigned()),
     })
 }
 
 /// The OS identity of the peer of the connected socket `fd`: its user and group from
 /// `getpeereid`, and its process from `LOCAL_PEERPID`.
 #[cfg(target_vendor = "apple")]
-#[expect(unsafe_code, reason = "the kernel writes integers that live during the calls")]
+#[expect(unsafe_code, reason = "the kernel writes integers that live during the call")]
 pub(super) fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
     let (mut user, mut group) = (0, 0);
     // SAFETY: the kernel writes one `uid_t` and one `gid_t`, which live during the call.
     if unsafe { sys::getpeereid(fd.as_raw_fd(), &raw mut user, &raw mut group) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let (mut process, mut len): (c_int, u32) = (0, 4);
-    // SAFETY: the kernel writes at most `len` bytes into `process`, which is a `pid_t` that lives
-    // during the call, and the length into `len`.
-    let result = unsafe {
-        rssocket::sys::getsockopt(
-            fd.as_raw_fd(),
-            sys::SOL_LOCAL,
-            sys::LOCAL_PEERPID,
-            (&raw mut process).cast(),
-            &raw mut len,
-        )
-    };
-    // The system has no process for a peer that closed its socket.
-    let process = match result {
-        0 => Some(process.cast_unsigned()),
-        _ if last_errno() == sys::ENOTCONN => None,
-        _ => return Err(io::Error::last_os_error()),
+    let process = match option::get::<c_int>(fd, sys::SOL_LOCAL, sys::LOCAL_PEERPID) {
+        Ok(process) => Some(process.cast_unsigned()),
+        // The system has no process for a peer that closed its socket.
+        Err(error) if error.raw_os_error() == Some(sys::ENOTCONN) => None,
+        Err(error) => return Err(error),
     };
     Ok(Peer { user, group, process })
 }

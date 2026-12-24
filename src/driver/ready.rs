@@ -279,11 +279,7 @@ impl Registration {
     }
 }
 
-impl core::fmt::Debug for ReadyQueue {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ReadyQueue").finish_non_exhaustive()
-    }
-}
+opaque!(impl ReadyQueue);
 
 /// Waits for events of `epoll`, at most for `timeout`, or with no limit. Gives their number.
 ///
