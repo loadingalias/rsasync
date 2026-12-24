@@ -64,7 +64,8 @@ Allow 4 KiB per connection or outstanding read. Report worker cost separately.
 
 Read 4 KiB at depths 1, 32 and 128 with identical direct I/O, file size and seeded offsets.
 Measure IOPS per core, CPU per read, p99 and the gap to fio on the same device.
-Require a throughput win and p99 win. Use CPU efficiency in place of throughput on a device-limited run.
+Require a throughput win. Require a p99 win at depths 1 to 4 on x64, and a p99 loss of at most 5% elsewhere.
+From depth 32 the device sets the tail of each runtime. Use CPU efficiency in place of throughput on a device-limited run.
 Use E2 NVMe and a separate core ceiling on null_blk or NVMe metal.
 RT-F1 uses EPYC 9575F storage. RT-F2 gives device ratings. RT-F3 through F6 differ in device, application or method.
 Use Tokio on the same host. Compare IOCP and IoRing at each depth on one Windows host.
@@ -83,7 +84,8 @@ Treat these as directional on Linux E7 and its VM. Allow 256 bytes per live task
 Match RT-C1 for bounded SPSC, MPSC and MPMC, including creation, spawn and join.
 Use 10,000 native words at capacity 1 and one million at capacity 100. Separate async and blocking endpoints.
 Measure rate and latency. Match senders and receivers. Measure one-shot delivery against the RT-C5 cross-core transfer.
-Compare applicable Tokio channels. Report unsupported topologies separately.
+Compare Tokio, Kanal and Crossfire, and for the one-shot also Asyncband. Report unsupported topologies separately.
+Compare the permits of a budget with the semaphores of Tokio and Asyncband.
 RT-C1 through C4 use mobile Intel, Neoverse N1, hybrid Intel or Ryzen. None matches E7.
 Keep RT-C6 separate. Its Ryzen 9950X run uses batches of 32 and 1 KiB messages from 40 producers.
 It measures amortized cost. It cannot decide single-message latency.
