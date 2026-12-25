@@ -495,10 +495,11 @@ Each io_uring driver can pin one pool for reads and writes. Ordinary buffers rem
 
 Call `Driver::teardown()`. It cancels each operation that still runs, by its own identity, and it
 waits until the kernel ends each one, so it releases no buffer that the kernel can still use. Then
-it closes each resource. `Teardown::cancelled()` gives the number of cancelled operations. On Linux,
-teardown waits for no peer: it resets each stream that still waits for a
-[zero-copy release](tcp.md#close-with-a-pending-release), and `Teardown::detached()` and
-`Teardown::resets()` count them. A future
+it closes each resource. The bytes that wait in a
+[send queue](tcp.md#send-in-order-through-a-queue) do not go. `Teardown::cancelled()` gives the
+number of cancelled operations. On Linux, teardown waits for no peer: it resets each stream that
+still waits for a [zero-copy release](tcp.md#close-with-a-pending-release), and
+`Teardown::detached()` and `Teardown::resets()` count them. A future
 that did not take its result before teardown then ends with no result. Teardown also applies the end
 policy of each child process: it kills a child with `End::Kill` and waits for its reap, and it
 leaves a child with `End::Keep` running. `Teardown::kept()` counts those children (see

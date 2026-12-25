@@ -50,6 +50,8 @@ use super::poller::sys;
 use super::queue::Queue;
 #[cfg(linux_kernel)]
 use super::sys;
+#[cfg(unix)]
+use super::tcp::GATHER_MAX;
 use super::tcp::{Regions, count};
 use super::{
     Call, Completion, Driver, ECANCELED, Held, Kind, Medium, OpId, Operation, Owner, Payload, Reason, Refused,
@@ -768,7 +770,8 @@ impl fmt::Display for Incomplete {
 impl core::error::Error for Incomplete {}
 
 /// The buffers of a vectored read, in order: the read fills each one after its initialized bytes,
-/// up to its capacity, before the next one.
+/// up to its capacity, before the next one. On Linux and macOS, one read fills only the first 1,024
+/// buffers.
 #[derive(Debug)]
 pub struct Buffers {
     loans: Vec<WriteLoan<Backing>>,
@@ -809,15 +812,17 @@ impl Buffers {
         self.loans.into_iter().map(WriteLoan::into_inner).collect()
     }
 
-    /// The iovec array of the capacity of each buffer, and its length. Its capacity holds the
-    /// array, so it allocates nothing.
+    /// The iovec array of the capacity of the buffers, and its length: at most [`GATHER_MAX`]
+    /// buffers on Unix. The count of the read reports the part that it filled. Its capacity holds
+    /// the array, so it allocates nothing.
     fn vectors(&mut self) -> (*const Region, u32) {
         self.vectors.clear();
         #[cfg(unix)]
-        self.vectors.extend(self.loans.iter_mut().map(|loan| Region {
-            iov_base: loan.as_mut_ptr().cast::<c_void>(),
-            iov_len: loan.capacity(),
-        }));
+        self.vectors
+            .extend(self.loans.iter_mut().take(GATHER_MAX).map(|loan| Region {
+                iov_base: loan.as_mut_ptr().cast::<c_void>(),
+                iov_len: loan.capacity(),
+            }));
         // A `WSABUF` holds at most `u32::MAX` bytes, so a larger buffer takes a prefix, and the
         // count of the read reports it.
         #[cfg(target_os = "windows")]

@@ -95,7 +95,8 @@
 //!   - Positional reads and writes (`law`):
 //!     `a_short_read_gives_its_exact_extent_and_the_exact_read_reports_incomplete_progress` and
 //!     `a_dropped_write_changes_the_file_and_keeps_its_lease_until_its_completion`.
-//!   - Vectored reads and writes: `vectored_writes_and_reads_keep_the_order_of_their_regions`.
+//!   - Vectored reads and writes: `vectored_writes_and_reads_keep_the_order_of_their_regions` and
+//!     `a_vectored_write_and_read_of_many_regions_make_progress`.
 //!   - Inspect and change the length:
 //!     `a_length_change_runs_on_the_ring_from_linux_6_9_and_on_the_blocking_service_before`.
 //!   - Preallocation: `a_preallocation_keeps_or_extends_the_length_and_allocates_its_blocks` and
@@ -119,7 +120,8 @@
 //!   - A close that resets: `a_close_with_the_reset_mode_gives_the_peer_a_reset_after_its_bytes`.
 //!   - The ordered send queue: `the_send_queue_sends_each_admitted_region_once_in_order_with_no_call`,
 //!     `a_full_send_queue_refuses_with_the_region_and_keeps_the_order_of_the_calls`,
-//!     `a_close_with_queued_regions_ends_and_gives_back_each_region_once`, and
+//!     `a_close_with_queued_regions_ends_and_gives_back_each_region_once`,
+//!     `a_teardown_with_queued_regions_ends_and_gives_back_each_region_once`, and
 //!     `a_send_error_of_the_queue_keeps_its_prefix_and_fails_the_write_direction`.
 //!   - Accept, connect, receive, send, and close (`law`): the cases of their abandoned and failed
 //!     forms.
@@ -601,6 +603,7 @@ mod operation {
         files {
             file::tests => a_misaligned_direct_io_buffer_refuses_before_submission,
             file::tests => vectored_writes_and_reads_keep_the_order_of_their_regions,
+            file::tests => a_vectored_write_and_read_of_many_regions_make_progress,
             file::tests => a_length_change_runs_on_the_ring_from_linux_6_9_and_on_the_blocking_service_before,
             file::tests => a_preallocation_keeps_or_extends_the_length_and_allocates_its_blocks,
             file::tests => a_punched_hole_reads_as_zeros_keeps_the_length_and_frees_its_blocks,
@@ -623,6 +626,7 @@ mod operation {
         tests => the_send_queue_sends_each_admitted_region_once_in_order_with_no_call,
         tests => a_full_send_queue_refuses_with_the_region_and_keeps_the_order_of_the_calls,
         tests => a_close_with_queued_regions_ends_and_gives_back_each_region_once,
+        tests => a_teardown_with_queued_regions_ends_and_gives_back_each_region_once,
         tests => a_send_error_of_the_queue_keeps_its_prefix_and_fails_the_write_direction,
         tests => a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
         tests => a_batch_receive_with_no_free_buffer_waits_until_a_buffer_returns,

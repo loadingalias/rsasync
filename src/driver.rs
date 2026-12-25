@@ -3173,9 +3173,9 @@ impl Driver {
     }
 
     /// Cancels each running operation, drives until each terminal event, and closes each
-    /// resource. Each future that has not taken its result then gives [`Ended`]. A job of the
-    /// blocking service ([`Route::BlockingService`]) cannot be cancelled, so the teardown waits until
-    /// it returns.
+    /// resource. Each future that has not taken its result then gives [`Ended`]. The bytes that wait
+    /// in a send queue ([`Driver::admit`]) do not go. A job of the blocking service
+    /// ([`Route::BlockingService`]) cannot be cancelled, so the teardown waits until it returns.
     ///
     /// On Linux and macOS, teardown applies the `End` of each child: it kills a child with `End::Kill`, or
     /// each process of its tree, and waits until the driver reaps it. A child with `End::Keep` runs
@@ -3224,9 +3224,11 @@ impl Driver {
             }
         }
         for index in 0..self.resources.slots.len() {
-            let Some((resource, _)) = self.resources.at(index) else {
+            let Some((resource, owned)) = self.resources.at(index) else {
                 continue;
             };
+            // A cancel ends the send of a send queue that runs, and its end would start the next one.
+            owned.directions.stop_queue();
             for kind in [Kind::Recv, Kind::Send] {
                 while let Some(id) = self.dequeue(resource, kind) {
                     self.complete_now(id, -ECANCELED);

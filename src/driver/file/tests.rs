@@ -1027,6 +1027,48 @@ pub(in crate::driver) fn vectored_writes_and_reads_keep_the_order_of_their_regio
     assert_eq!(buffers[2].bytes(), numbered(750, 250));
 }
 
+/// Linux and macOS take at most 1,024 regions in one call, and refuse a call of more (`IOV_MAX`). A
+/// vectored write or read of more gives the count of a part, as a short write or read does, and the
+/// next call takes the rest.
+pub(in crate::driver) fn a_vectored_write_and_read_of_many_regions_make_progress(backend: Backend) {
+    const REGIONS: usize = 1500;
+    let scratch = Scratch::new("many-regions");
+    let mut driver = suite::driver(Config::new(), backend);
+    let file = open(&mut driver, &scratch.join("data"), writable().read(true));
+    let mut regions: Regions = (0..REGIONS)
+        .map(|region| Lease::from(numbered(region, 1)))
+        .collect::<Vec<_>>()
+        .into();
+    let mut at = 0;
+    while !regions.is_empty() {
+        let write = driver
+            .write_vectored_at(&file, regions, at as u64, WriteMode::Plain)
+            .unwrap();
+        let (wrote, rest) = drive(&mut driver, write).unwrap();
+        let wrote = wrote.unwrap();
+        assert!(wrote > 0, "a write of a region made no progress");
+        at += wrote;
+        regions = rest;
+        regions.advance(wrote);
+    }
+    assert_eq!(fs::read(scratch.join("data")).unwrap(), numbered(0, REGIONS));
+
+    let mut buffers = Buffers::with_capacity(REGIONS);
+    for _ in 0..REGIONS {
+        buffers.push(Backing::from(Vec::with_capacity(1)));
+    }
+    let read = driver.read_vectored_at(&file, buffers, 0).unwrap();
+    let (count, buffers) = drive(&mut driver, read).unwrap();
+    let count = count.unwrap();
+    assert!(count > 0, "a read into a buffer made no progress");
+    let bytes: Vec<u8> = buffers
+        .into_buffers()
+        .iter()
+        .flat_map(|buffer| buffer.bytes().to_vec())
+        .collect();
+    assert_eq!(bytes, numbered(0, count));
+}
+
 /// A backing of `capacity` bytes at an address that is a multiple of 4096, which holds the sector
 /// alignment of direct I/O, whose release, through its release hook, records "released".
 #[cfg(target_os = "windows")]

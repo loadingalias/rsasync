@@ -489,7 +489,8 @@ impl TcpOptions {
 /// with [`Driver::send_vectored`]. The future gives it back, so a `Regions` that you use again
 /// allocates nothing for each send. After a send that sent only part of the bytes,
 /// [`Regions::advance`] drops the regions that went and keeps the rest of the partial one, so that
-/// the next send continues the stream.
+/// the next send continues the stream. On Linux and macOS, one operation takes only the first 1,024
+/// regions.
 ///
 /// For example, with `run` as in [`Operation`]:
 ///
@@ -661,8 +662,7 @@ impl Regions {
         self.leases
     }
 
-    /// The header of a message of each region, for a submission. Its capacity holds the array, so
-    /// it allocates nothing.
+    /// The header of a message of the regions of [`vectors`](Self::vectors), for a submission.
     #[cfg(unix)]
     pub(super) fn message(&mut self) -> *const MsgHdr {
         self.vectors();
@@ -670,15 +670,17 @@ impl Regions {
         &raw const self.header
     }
 
-    /// The iovec array of each region, and its length, for a submission. Its capacity holds the
-    /// array, so it allocates nothing.
+    /// The iovec array of the regions, and its length, for a submission: at most [`GATHER_MAX`]
+    /// regions on Unix. The count of the call reports the part that it took. Its capacity holds
+    /// the array, so it allocates nothing.
     pub(super) fn vectors(&mut self) -> (*const Region, u32) {
         self.vectors.clear();
         #[cfg(unix)]
-        self.vectors.extend(self.leases.iter().map(|lease| IoVec {
-            iov_base: lease.as_ptr().cast_mut().cast::<c_void>(),
-            iov_len: lease.initialized(),
-        }));
+        self.vectors
+            .extend(self.leases.iter().take(GATHER_MAX).map(|lease| IoVec {
+                iov_base: lease.as_ptr().cast_mut().cast::<c_void>(),
+                iov_len: lease.initialized(),
+            }));
         // A `WSABUF` holds at most `u32::MAX` bytes, so a larger lease sends a prefix, and the
         // count of the send reports it.
         #[cfg(target_os = "windows")]
@@ -887,9 +889,9 @@ pub struct Accepted {
     pub error: Option<io::Error>,
 }
 
-/// The most regions of one send of a send queue: `IOV_MAX` of Linux and macOS. A send of more
-/// regions sends the first of them, and the next send the rest.
-const GATHER_MAX: usize = 1024;
+/// The most regions of one call: `IOV_MAX` of Linux and macOS, which refuse a call of more. A call
+/// of more regions takes the first of them, and the next call the rest.
+pub(super) const GATHER_MAX: usize = 1024;
 
 /// The send queue of the write direction of a stream ([`Driver::set_send_limits`]): the regions
 /// that the caller admitted and that did not go in full, in stream order. Its counts are in the
@@ -1650,6 +1652,13 @@ impl Directions {
             self.sent = Sent::Ok;
         }
         self.wake_queue();
+    }
+
+    /// No later send of the send queue starts, as at a teardown. Its regions drop with the stream.
+    pub(super) fn stop_queue(&mut self) {
+        if self.sent == Sent::Queued {
+            self.sent = Sent::Reported;
+        }
     }
 
     /// Wakes the wait of the send queue, if a wait set its waker. Else it reads no line of the

@@ -1858,7 +1858,6 @@ pub(in crate::driver) fn two_dropped_sends_and_a_third_send_run_in_start_order(b
 }
 
 /// A lease of 4096 numbered bytes from `start`, whose release records "released" in `log`.
-#[cfg(linux_kernel)]
 fn recorded_lease(log: &Log, start: usize) -> Lease {
     let mut loan = WriteLoan::new(recorded(log, 4096));
     assert_eq!(loan.fill_from(&numbered(start, 4096)), 4096);
@@ -4383,13 +4382,32 @@ pub(in crate::driver) fn a_close_with_queued_regions_ends_and_gives_back_each_re
     // A region that the peer never reads in full keeps the recorded regions behind it.
     driver.admit(&mut stream, Lease::from(numbered(0, AHEAD))).unwrap();
     for region in 0..3 {
-        let mut loan = WriteLoan::new(recorded(&log, 4096));
-        assert_eq!(loan.fill_from(&numbered(AHEAD + region * 4096, 4096)), 4096);
-        driver.admit(&mut stream, Lease::from(loan.into_inner())).unwrap();
+        driver
+            .admit(&mut stream, recorded_lease(&log, AHEAD + region * 4096))
+            .unwrap();
     }
     turn_a_while(&mut driver);
     let close = driver.close(stream).unwrap();
     drive(&mut driver, close).unwrap();
+    assert_eq!(taken(&log), ["released"; 3]);
+}
+
+/// A teardown of a driver with an open stream, whose send queue holds regions that the peer never
+/// reads, starts no send for them. It ends with no wait for the peer, and each region goes back once.
+pub(in crate::driver) fn a_teardown_with_queued_regions_ends_and_gives_back_each_region_once(backend: Backend) {
+    const AHEAD: usize = 16 << 20;
+    let log = Log::default();
+    let mut driver = suite::driver(Config::new(), backend);
+    let (mut stream, _peer) = queued(&mut driver, QUEUE);
+    // A region that the peer never reads in full keeps the recorded regions behind it.
+    driver.admit(&mut stream, Lease::from(numbered(0, AHEAD))).unwrap();
+    for region in 0..3 {
+        driver
+            .admit(&mut stream, recorded_lease(&log, AHEAD + region * 4096))
+            .unwrap();
+    }
+    turn_a_while(&mut driver);
+    driver.teardown().unwrap();
     assert_eq!(taken(&log), ["released"; 3]);
 }
 

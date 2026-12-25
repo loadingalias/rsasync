@@ -110,7 +110,8 @@ A refusal gives a `Reason` and changes nothing: `Operations`, `Queue`, `Resource
 A read fills the capacity of the buffer after its initialized bytes. It gives 0 at or after the end
 of the file. `Buffers` holds the buffers of a vectored read: the read fills each one to its
 capacity before the next one, and `Buffers::into_buffers` gives them back in order. `Regions`, the
-type of a vectored send, holds the leases of a vectored write.
+type of a vectored send, holds the leases of a vectored write. On Linux and macOS, one operation
+takes only the first 1,024 buffers or regions. Its count tells how far it went.
 
 On io_uring, the default file wait limits the idle states that the kernel can select.
 With a host wake latency limit, use [`FileWait::Host`](driver-only.md#wake-latency-of-a-wait) to omit the driver timer.

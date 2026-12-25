@@ -14,6 +14,7 @@ use core::future::Future;
 #[cfg(unix)]
 use core::future::{pending, poll_fn};
 use core::net::SocketAddr;
+use core::num::{NonZeroU16, NonZeroUsize};
 #[cfg(unix)]
 use core::pin::Pin;
 #[cfg(unix)]
@@ -24,15 +25,16 @@ use std::net;
 use std::thread;
 
 #[cfg(unix)]
-use crate::buffer::{Backing, Lease};
+use crate::buffer::Backing;
+use crate::buffer::Lease;
 #[cfg(unix)]
 use crate::driver::Close;
 #[cfg(unix)]
 use crate::driver::SendCount;
 #[cfg(unix)]
 use crate::driver::tests::{FILL, until_window_closes};
-use crate::driver::tests::{Log, recorded, taken};
-use crate::driver::{Backend, Config, Delivery, OperationId, TcpOptions};
+use crate::driver::tests::{Log, numbered, recorded, taken};
+use crate::driver::{Backend, Config, Delivery, OperationId, SendLimits, TcpOptions};
 use crate::runtime::Runtime;
 #[cfg(unix)]
 use crate::runtime::Shutdown;
@@ -52,6 +54,17 @@ fn buffer(capacity: usize) -> Backing {
 /// one left.
 #[cfg(unix)]
 const FILLS: usize = 16;
+
+/// More bytes than the buffers of a connection hold while its peer reads nothing.
+const AHEAD: usize = 16 << 20;
+
+/// The limits of a send queue of `regions` regions that hold [`AHEAD`] and the bytes behind it.
+fn limits(regions: u16) -> SendLimits {
+    SendLimits {
+        regions: NonZeroU16::new(regions).unwrap(),
+        bytes: NonZeroUsize::new(2 * AHEAD).unwrap(),
+    }
+}
 
 /// Only the operation's driver can inspect and deliver its completion. A timer
 /// wake can move the caller, so keep the controls in a local task on this worker.
@@ -203,6 +216,7 @@ surfaces! {
     [
         a_close_releases_the_bytes_and_the_connection_that_no_operation_took,
         an_injected_accept_error_closes_the_connection_that_the_kernel_accepted,
+        a_send_queue_sends_more_regions_than_one_kernel_send_takes_each_once_and_in_order,
     ]
     unix: [
         a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send,
@@ -413,6 +427,29 @@ surfaces! {
             let (sent, _lease) = stream.send(Lease::from(b"late".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap_err().raw_os_error(), written.raw_os_error());
         });
+    }
+
+    /// Linux and macOS take at most 1,024 regions in one send (`IOV_MAX`), and refuse a send of more.
+    /// The queue gets 1,500 regions while its first region waits for the peer, so they wait for one
+    /// send. Then the peer reads.
+    fn a_send_queue_sends_more_regions_than_one_kernel_send_takes_each_once_and_in_order(backend: Backend) {
+        const REGIONS: u16 = 1500;
+        let total = AHEAD + usize::from(REGIONS);
+        let received = run(Config::new().backend(backend), move || async move {
+            let (_listener, mut stream, mut peer) = connected().await;
+            stream.set_send_limits(limits(REGIONS + 1)).unwrap();
+            let mut end = stream.admit(Lease::from(numbered(0, AHEAD))).unwrap();
+            for region in 0..usize::from(REGIONS) {
+                end = stream.admit(Lease::from(numbered(AHEAD + region, 1))).unwrap();
+            }
+            let reader = thread::spawn(move || {
+                let mut bytes = alloc::vec![0; total];
+                peer.read_exact(&mut bytes).map(|()| bytes)
+            });
+            stream.settled(end).await.unwrap();
+            reader.join().unwrap().unwrap()
+        });
+        assert!(received == numbered(0, total), "the peer read other bytes");
     }
 
     /// macOS can refuse network memory after a part of a large call went, and it gives no count of
