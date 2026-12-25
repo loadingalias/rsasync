@@ -1,14 +1,14 @@
 //! The readiness queue that the workers of a movable pool share on Linux (R432): one epoll instance
-//! with the streams of the pool, and with the ring, or the poller, of each worker.
+//! with the sockets of the pool, and with the ring, or the poller, of each worker.
 //!
-//! # Streams
+//! # Sockets
 //!
-//! The first receive of a stream on a worker of the pool adds its socket, edge-triggered. The data
+//! The first receive of a socket on a worker of the pool adds it, edge-triggered. The data
 //! of its events names a slot of a fixed table and the generation of that slot. The slot holds the
 //! [`Mark`] that the events change and that the receive waits for. The last holder of the descriptor
 //! gives the slot its next generation and then closes the socket, which removes it from the queue. A
 //! worker can hold an event that it took before: the mark compares the generation, so that event
-//! changes nothing and wakes no later stream.
+//! changes nothing and wakes no later socket.
 //!
 //! # The seat
 //!
@@ -33,7 +33,6 @@ use core::task::{Context, Poll, ready};
 use core::time::Duration;
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
-use std::time::Instant;
 
 use super::poller::epoll::{self, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET, EPOLLONESHOT, Event};
 use super::poller::{POLLERR, POLLHUP, POLLIN, POLLRDHUP};
@@ -52,10 +51,10 @@ use crate::wait::Mark;
 /// `__NR_epoll_pwait2` (Linux 5.11), the same number on x86_64 and aarch64.
 const SYS_EPOLL_PWAIT2: c_long = 441;
 
-/// The events of the reads of a stream: each edge of its data, and the end of the write side of its
+/// The events of the reads of a socket: each edge of its data, and the end of the write side of its
 /// peer.
 const READS: u32 = POLLIN | POLLRDHUP | EPOLLET;
-/// The bits of an event after which no later event comes for the reads of a stream: the end of the
+/// The bits of an event after which no later event can come for the reads of a socket: the end of the
 /// write side of its peer, a hangup, or an error.
 const ENDS: u32 = POLLRDHUP | POLLHUP | POLLERR;
 /// The events of a ring or a poller: one event while it holds a completion, or none.
@@ -63,7 +62,7 @@ const ARMED: u32 = POLLIN | EPOLLONESHOT;
 const DISARMED: u32 = EPOLLONESHOT;
 
 /// In the data of an event: it comes from the ring of the worker whose lane the lower bits give. The
-/// data of a stream has its slot in these bits, and the generation of the slot in the high half.
+/// data of a socket has its slot in these bits, and the generation of the slot in the high half.
 const LANE: u32 = 1 << 31;
 
 /// The events that a look took from the queue.
@@ -96,7 +95,7 @@ impl Events {
     }
 }
 
-/// A mark on a cache line of its own: the workers that poll two streams change two marks.
+/// A mark on a cache line of its own: the workers that poll two sockets change two marks.
 #[repr(align(64))]
 struct Slot(Mark);
 
@@ -104,11 +103,11 @@ struct Slot(Mark);
 pub(crate) struct ReadyQueue {
     epoll: OwnedFd,
     slots: Box<[Slot]>,
-    /// The slots that no stream has.
+    /// The slots that no socket has.
     free: Mutex<Vec<u32>>,
     /// Whether the registration of the ring of each worker gives an event.
     armed: Box<[AtomicBool]>,
-    /// A stream joined the queue, so the workers read it from now on.
+    /// A socket joined the queue, so the workers read it from now on.
     used: AtomicBool,
     /// No worker reads the queue any more.
     ended: AtomicBool,
@@ -116,30 +115,30 @@ pub(crate) struct ReadyQueue {
 }
 
 impl ReadyQueue {
-    /// The streams of the queue of `lanes` workers, each with a driver of `config`: one for each
+    /// The sockets of the queue of `lanes` workers, each with a driver of `config`: one for each
     /// resource of each driver.
-    pub(crate) fn streams(config: &Config, lanes: u32) -> u32 {
+    pub(crate) fn sockets(config: &Config, lanes: u32) -> u32 {
         config.resources.saturating_mul(lanes).min(LANE)
     }
 
-    /// The bytes of a queue for `streams` streams.
-    pub(crate) fn size(streams: u32) -> u64 {
-        ((size_of::<Slot>() + size_of::<u32>()) as u64).saturating_mul(u64::from(streams))
+    /// The bytes of a queue for `sockets` sockets.
+    pub(crate) fn size(sockets: u32) -> u64 {
+        ((size_of::<Slot>() + size_of::<u32>()) as u64).saturating_mul(u64::from(sockets))
     }
 
-    /// A queue for `streams` streams at one time and `lanes` workers, with the charge of
+    /// A queue for `sockets` sockets at one time and `lanes` workers, with the charge of
     /// [`ReadyQueue::size`].
     ///
     /// # Errors
     ///
     /// The error of `epoll_create1`, or `OutOfMemory`.
-    pub(crate) fn new(streams: u32, lanes: u32, charge: Permit) -> io::Result<Self> {
-        assert!(streams <= LANE, "a slot fits in the bits below `LANE`");
+    pub(crate) fn new(sockets: u32, lanes: u32, charge: Permit) -> io::Result<Self> {
+        assert!(sockets <= LANE, "a slot fits in the bits below `LANE`");
         Ok(Self {
             epoll: epoll::create()?,
-            slots: items(streams, |_| Slot(Mark::new())).map_err(out_of_memory)?,
+            slots: items(sockets, |_| Slot(Mark::new())).map_err(out_of_memory)?,
             free: Mutex::new(
-                items(streams, |index| streams - 1 - index)
+                items(sockets, |index| sockets - 1 - index)
                     .map_err(out_of_memory)?
                     .into_vec(),
             ),
@@ -150,14 +149,14 @@ impl ReadyQueue {
         })
     }
 
-    /// Whether a stream joined the queue, so a worker of the pool must read it.
+    /// Whether a socket joined the queue, so a worker of the pool must read it.
     pub(crate) fn used(&self) -> bool {
-        // Ordering: `Relaxed`: the worker that added the first stream reads its own store before it
+        // Ordering: `Relaxed`: the worker that added the first socket reads its own store before it
         // parks, so one worker waits in the queue.
         self.used.load(Ordering::Relaxed)
     }
 
-    /// Adds the stream `fd`. Gives `None` when no slot is free, or when the kernel refuses it.
+    /// Adds the socket `fd`. Gives `None` when no slot is free, or when the kernel refuses it.
     // `this`: the `Arc` of the exploration build cannot be a `self`.
     fn add(this: &Arc<Self>, fd: RawFd) -> Option<Registration> {
         let slot = this.free.lock().pop()?;
@@ -199,7 +198,7 @@ impl ReadyQueue {
         Ok(own)
     }
 
-    /// Publishes `events` to their streams, whose tasks wake. The caller freed the seat.
+    /// Publishes `events` to their sockets, whose tasks wake. The caller freed the seat.
     fn publish(&self, events: &mut Events) {
         let publish = |(slot, generation, events)| {
             // The lane of a ring is above each slot.
@@ -226,7 +225,7 @@ impl ReadyQueue {
     }
 }
 
-/// The place of one stream in the readiness queue of a pool, which its descriptor owns.
+/// The place of one socket in the readiness queue of a pool, which its descriptor owns.
 pub(super) struct Registration {
     queue: Arc<ReadyQueue>,
     slot: u32,
@@ -265,8 +264,8 @@ impl Registration {
         self.mark().wake();
     }
 
-    /// Frees the slot of a stream whose descriptor closes next. That close removes the stream from
-    /// the queue, unless its socket has another descriptor: an adopted one, `shared`, leaves the
+    /// Frees the slot of a socket whose descriptor closes next. That close removes the socket from
+    /// the queue, unless it has another descriptor: an adopted one, `shared`, leaves the
     /// queue here. Each removal takes the one lock of the queue, and the search of this call holds it
     /// longer than a close does.
     pub(super) fn remove(self, shared: Option<RawFd>) {
@@ -321,7 +320,7 @@ fn span(left: Duration) -> Duration {
 
 impl Driver {
     /// Adds the ring, or the poller, of this driver to `queue`, as worker `lane` of its pool. The
-    /// receives of movable streams on this driver then wait in the queue.
+    /// receives of movable sockets on this driver then wait in the queue.
     pub(crate) fn join(&mut self, queue: Arc<ReadyQueue>, lane: u32) -> io::Result<()> {
         epoll::control(
             queue.epoll.as_fd(),
@@ -349,7 +348,7 @@ impl Driver {
         Ok(())
     }
 
-    /// Publishes `events` to the streams of the readiness queue, each one time. The caller freed the
+    /// Publishes `events` to the sockets of the readiness queue, each one time. The caller freed the
     /// seat.
     pub(crate) fn publish(&self, events: &mut Events) {
         if let Some((queue, _)) = &self.ready {
@@ -357,7 +356,7 @@ impl Driver {
         }
     }
 
-    /// Waits as [`wait_in`](Self::wait_in) does, and also for the streams of the readiness queue. The
+    /// Waits as [`wait_in`](Self::wait_in) does, and also for the sockets of the readiness queue. The
     /// caller holds the seat. Each call takes at most `limit` events of the queue, also when this
     /// driver has work and does not wait.
     ///
@@ -394,7 +393,7 @@ impl Driver {
                 queue.set_ring(self.queue.number(), *lane, ARMED)?;
                 armed.store(true, Ordering::Relaxed);
             }
-            let start = files.then(Instant::now);
+            let start = if files { self.file_limit.start() } else { None };
             let taken = queue.take(*lane, timeout, events, limit);
             if let Some(start) = start {
                 self.file_limit.record(start.elapsed());
@@ -428,9 +427,9 @@ impl Driver {
         Ok(())
     }
 
-    /// The place of the stream `fd` in the readiness queue of the pool of this worker, if it has one
+    /// The place of the socket `fd` in the readiness queue of the pool of this worker, if it has one
     /// with room.
-    pub(super) fn add_stream(&self, fd: RawFd) -> Option<Registration> {
+    pub(super) fn add_socket(&self, fd: RawFd) -> Option<Registration> {
         self.ready
             .as_ref()
             .filter(|_| self.control.is_none())

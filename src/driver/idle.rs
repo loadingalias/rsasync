@@ -281,6 +281,9 @@ fn look(ring: &mut Ring, time: Duration) -> io::Result<bool> {
 const SLEEP_MIN: Duration = Duration::from_micros(5);
 /// Sleeps of at most this time have a standard deviation of at most 20 µs.
 const SLEEP_EVEN: Duration = Duration::from_micros(40);
+/// The waits that the driver does not measure after one that did not sleep. A read of cached data ends in
+/// the call that submits it, and the two reads of the clock were 7% of its time (R706).
+const UNMEASURED: u8 = 15;
 
 /// Whether a wait for a file operation needs [`FILE_WAIT`]. The timer of that limit costs CPU time, so
 /// it runs only where the next sleep can reach a deep idle state.
@@ -292,8 +295,10 @@ const SLEEP_EVEN: Duration = Duration::from_micros(40);
 pub(super) struct FileLimit {
     /// The host has such a state, and the caller did not select [`FileWait::Host`].
     possible: bool,
-    /// The last 8 sleeps, one bit for each: 1 for a sleep above [`SLEEP_EVEN`].
+    /// The last 8 sleeps that it measured, one bit for each: 1 for a sleep above [`SLEEP_EVEN`].
     long: u8,
+    /// The next waits that it does not measure.
+    unmeasured: u8,
 }
 
 impl FileLimit {
@@ -301,10 +306,11 @@ impl FileLimit {
         Self {
             possible: matches!(queue, Queue::Ring(_)) && wait == FileWait::Bounded && sleeps_deep(),
             long: u8::MAX,
+            unmeasured: 0,
         }
     }
 
-    /// Whether the driver measures a wait while `operations` file operations run.
+    /// Whether a wait can need the limit while `operations` file operations run.
     pub(super) fn watches(&self, operations: u32) -> bool {
         self.possible && operations > 0
     }
@@ -313,10 +319,21 @@ impl FileLimit {
         self.long.count_ones() > 1
     }
 
+    /// The start of a wait that the driver measures, or `None`.
+    pub(super) fn start(&mut self) -> Option<Instant> {
+        if self.unmeasured > 0 {
+            self.unmeasured -= 1;
+            return None;
+        }
+        Some(Instant::now())
+    }
+
     /// Records a wait of `time`.
     pub(super) fn record(&mut self, time: Duration) {
         if time > SLEEP_MIN {
             self.long = self.long << 1 | u8::from(time > SLEEP_EVEN);
+        } else {
+            self.unmeasured = UNMEASURED;
         }
     }
 }

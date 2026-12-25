@@ -747,9 +747,19 @@ impl Local {
         !self.ready.is_empty()
             || self.shared.has_remote()
             || match awaited {
-                Awaited::Root => self.shared.root_woken(),
+                Awaited::Root => self.shared.root_woken() || self.queued(),
                 Awaited::Tasks => self.live.get() == 0,
             }
+    }
+
+    /// Whether the pool of this worker holds a task for its root future, which a push of the worker
+    /// does not wake.
+    #[inline(always)]
+    fn queued(&self) -> bool {
+        cfg_select! {
+            movable_io => self.worker.get().is_some_and(|(pool, lane)| pool.queued(*lane)),
+            _ => false,
+        }
     }
 
     /// The scheduling choice: the next ready task that came before the count `end`, first in,
@@ -963,7 +973,7 @@ impl Local {
         let mut cx = Context::from_waker(&self.root);
         let mut poll_root = true;
         let output = loop {
-            if poll_root || self.shared.take_root() {
+            if poll_root || self.shared.take_root() || self.queued() {
                 poll_root = false;
                 let polled = coop::with_budget(self.poll_budget.get(), || root.as_mut().poll(&mut cx))
                     .unwrap_or_else(|payload| resume_unwind(payload));

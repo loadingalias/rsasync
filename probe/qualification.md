@@ -693,8 +693,10 @@ The reference `direct` is a loop that drives its own driver. The candidate `loca
 candidate `movable` is a task of one movable worker. Each path has the same payload, buffers, checks and CPU.
 
 ```sh
-cargo build --release --locked -p probe && python3 -I probe/facade.py > facade.jsonl
+cargo build --release --locked -p probe && TMPDIR=$PWD/target python3 -I probe/facade.py > facade.jsonl
 ```
+
+`TMPDIR` puts the file on a disk file system. io_uring runs a read of tmpfs on another thread of the kernel.
 
 1. Count the kernel entries of a round. A candidate must have no more than `direct`.
 2. Count the user instructions of a round at 4 KiB and at 32 KiB. A copy adds at least 896 instructions, and a path

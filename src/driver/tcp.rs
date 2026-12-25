@@ -2363,12 +2363,7 @@ pub(crate) type ReceivedBytes = (io::Result<usize>, Backing);
 
 /// The output of a receive that ended with `result`, whose loan `held` has.
 pub(crate) fn received(result: i32, held: &mut Held) -> Option<ReceivedBytes> {
-    Some(received_loan(result, held.loan.take()?))
-}
-
-/// A receive on a ready socket needs only its loan to give the same output.
-pub(crate) fn received_loan(result: i32, loan: WriteLoan<Backing>) -> ReceivedBytes {
-    (count(result), loan.into_inner())
+    Some((count(result), held.loan.take()?.into_inner()))
 }
 
 /// The output of a vectored send: the count of sent bytes, or the failure of the write direction,

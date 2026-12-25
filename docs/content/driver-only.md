@@ -61,6 +61,21 @@ The [manifest](../../examples/driver_only/Cargo.toml) disables default features 
 Build this package separately because a workspace build combines features across packages.
 Check with `cargo tree --locked -p driver_only -e features`. Expect `driver` and `std` without `local` or `movable`.
 
+## Choose it for control, not for speed
+
+The [tasks of a runtime](runtime.md) use the same driver, and most of their rounds cost less than those of a simple loop
+on your own driver. Each cell gives the time of one round on one CPU: the loop, then a local task, then a movable task.
+
+| Round of 4 KiB | c8i.xlarge, x86_64 (µs) | c8g.xlarge, ARM64 (µs) |
+| --- | --- | --- |
+| A TCP send and its receive | 4.16, 4.01, 3.50 | 5.12, 5.02, 4.24 |
+| A datagram and its receive | 2.81, 2.62, 2.14 | 3.57, 3.37, 2.59 |
+| A read of a file in the page cache | 0.58, 0.49, 0.63 | 0.85, 0.72, 0.95 |
+
+Each number is the mean of 12 runs over loopback, with io_uring on Linux 7.0. The loop is that of
+[Drive it from your own loop](#drive-it-from-your-own-loop), with one operation at a time. A movable task pays more for a
+cached file read, because its worker lets another worker take the completion.
+
 ## The contract
 
 Keep the driver on the thread that created it. The future can move to another thread.

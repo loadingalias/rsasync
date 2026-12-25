@@ -869,7 +869,7 @@ only its operations have a home:
 - On Linux, `recv(backing)` and the `recv(backing)` of a `ReadHalf` on a movable worker start no
   operation when no earlier operation of the read direction runs or left a result. The first such
   receive adds the stream to the [readiness queue](scheduling.md#the-turn-of-a-movable-worker) that
-  the movable workers share. The queue has room for `Config::resources` streams for each movable
+  the movable workers share. The queue has room for `Config::resources` sockets for each movable
   worker, and each receive of a stream with no place there is an operation. The receive calls the
   socket on the worker that polls the task, with no wait, and it waits in the queue when no data
   waits. The kernel never holds its buffer, a drop of its future loses no byte, `cancel()` ends it

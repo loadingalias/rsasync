@@ -30,9 +30,10 @@
 //!   they ended.
 //!
 //! The types run on io_uring and epoll on Linux, on kqueue on macOS, and on IOCP and IoRing on
-//! Windows. On Linux, a receive of a stream on a movable worker is no operation, and it has no home:
-//! it waits in the readiness queue that the workers share, and the worker that polls its task calls
-//! the socket. An operation that waits on epoll or kqueue waits at its home, in a one-shot
+//! Windows. On Linux, a receive of a stream or of one datagram on a movable worker is no operation,
+//! and it has no home: it waits in the readiness queue that the workers share, and the worker that
+//! polls its task calls the socket. On Linux and macOS, a send that the socket takes with no wait ends
+//! in its call. An operation that waits on epoll or kqueue waits at its home, in a one-shot
 //! registration of the socket in the poller of that worker, and the home runs its call when the
 //! socket is ready. On Windows, the socket joins the port of the worker of its first operation, and
 //! each operation there completes on that port. An operation on another worker ends at an event of
@@ -253,9 +254,7 @@ impl TcpStream {
     /// driver runs on this thread.
     #[inline]
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let Self { socket, read, .. } = self;
-        let waiting = submit_any(buffer, |driver, buffer| read.recv_stream(driver, socket, buffer))?;
-        Ok(Operation::received(read, socket, waiting))
+        receive(&self.socket, &mut self.read, buffer, &STREAM)
     }
 
     /// Receives into a buffer that the kernel selects from the provided buffers of the driver of
@@ -688,9 +687,7 @@ impl IpcStream {
     ///
     /// As for [`TcpStream::recv`].
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let Self { socket, read, .. } = self;
-        let waiting = submit_any(buffer, |driver, buffer| read.recv_stream(driver, socket, buffer))?;
-        Ok(Operation::received(read, socket, waiting))
+        receive(&self.socket, &mut self.read, buffer, &STREAM)
     }
 
     /// Sends the bytes of `lease`, as [`TcpStream::send`] does. A drop of the future does not
@@ -1176,9 +1173,7 @@ impl ReadHalf<'_> {
     ///
     /// As for [`TcpStream::recv`].
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let Self { socket, read } = self;
-        let waiting = submit_any(buffer, |driver, buffer| read.recv_stream(driver, socket, buffer))?;
-        Ok(Operation::received(read, socket, waiting))
+        receive(self.socket, self.read, buffer, &STREAM)
     }
 
     /// Receives into a buffer that the kernel selects, as [`TcpStream::recv_selected`] does.
@@ -1317,6 +1312,58 @@ fn poll_kept<T>(
     polled.map_err(|Ended| Refused::new(Reason::Resource, ()))
 }
 
+/// The start of the operation of a receive.
+type Start = fn(&mut Direction, &mut driver::Driver, &PlainFd, Backing) -> Result<(), Refused<Backing>>;
+
+/// The calls of a receive that gives `T`: the start of its operation, the output of that operation,
+/// and on Linux the call of the socket of a receive that waits for readiness (R429).
+struct Receive<T> {
+    start: Start,
+    output: fn(i32, &mut Held) -> Option<T>,
+    #[cfg(linux_kernel)]
+    now: fn(&PlainFd, &mut Option<WriteLoan<Backing>>) -> Option<T>,
+}
+
+/// The receive of a stream.
+const STREAM: Receive<(io::Result<usize>, Backing)> = Receive {
+    start: Direction::recv,
+    output: driver::received,
+    #[cfg(linux_kernel)]
+    now: driver::recv_now,
+};
+
+/// Starts a receive into `buffer` on `socket` in its direction `read`: an operation, or a receive
+/// that waits for readiness.
+#[inline]
+fn receive<'a, T>(
+    socket: &'a PlainFd,
+    read: &'a mut Direction,
+    buffer: Backing,
+    calls: &Receive<T>,
+) -> Result<Operation<'a, T>, Refused<Backing>> {
+    #[cfg(linux_kernel)]
+    let mut loan = None;
+    submit_any(buffer, |driver, buffer| {
+        #[cfg(linux_kernel)]
+        if read.waits_ready(driver, socket) {
+            loan = Some(WriteLoan::new(buffer));
+            return Ok(());
+        }
+        (calls.start)(read, driver, socket, buffer)
+    })?;
+    #[cfg(linux_kernel)]
+    if loan.is_some() {
+        let place = Place::Ready {
+            direction: read,
+            socket,
+            loan,
+            now: calls.now,
+        };
+        return Ok(Operation::new(place, calls.output));
+    }
+    Ok(Operation::borrowed(read, calls.output))
+}
+
 /// Starts a send of `lease` on `socket` in its direction `write`, whose send queue is `queue`: one send
 /// of the kernel ([`Kind::Send`]), or each byte of the lease ([`Kind::SendAll`]).
 #[inline]
@@ -1329,7 +1376,12 @@ fn send<'a>(
 ) -> Result<Operation<'a, (io::Result<usize>, Lease)>, Refused<Lease>> {
     let lease = unqueued(queue, lease)?;
     let now = submit_any(lease, |driver, lease| write.send(driver, socket, lease, kind))?;
-    Ok(Operation::sent(write, now, kind))
+    let output = if kind == Kind::SendAll {
+        driver::sent_all
+    } else {
+        driver::sent
+    };
+    Ok(Operation::started(write, now, output))
 }
 
 /// Starts a vectored send of `regions` on `socket` in its direction `write`, whose send queue is
@@ -1412,19 +1464,19 @@ fn accepted(queue: Option<&QueueHandle>) -> io::Result<Accepted> {
 /// when the operation has no resource yet, or for an operation of a file, which no direction
 /// orders, the operation itself.
 enum Place<'a, T> {
-    /// The whole send ended in its call. Only its result remains.
-    Sent(Option<T>),
+    /// The operation ended in its call. Only its output remains.
+    Now(Option<T>),
     Borrowed(&'a mut Direction),
     Owned(Direction),
     Single(Single),
-    /// A receive of a stream that waits for readiness, with no operation: it calls the socket on
-    /// the thread that polls it (R429). It keeps its direction, so no other operation starts there.
+    /// A receive that waits for readiness, with no operation: it calls the socket on the thread
+    /// that polls it (R429). It keeps its direction, so no other operation starts there.
     #[cfg(linux_kernel)]
     Ready {
         direction: &'a mut Direction,
         socket: &'a PlainFd,
         loan: Option<WriteLoan<Backing>>,
-        received: fn(i32, WriteLoan<Backing>) -> T,
+        now: fn(&PlainFd, &mut Option<WriteLoan<Backing>>) -> Option<T>,
     },
 }
 
@@ -1461,14 +1513,25 @@ impl<'a, T> Operation<'a, T> {
         Self::new(Place::Borrowed(direction), output)
     }
 
+    /// The operation of `direction`, or its output `now` when it ended in its call.
+    #[inline]
+    fn started(direction: &'a mut Direction, now: Option<T>, output: fn(i32, &mut Held) -> Option<T>) -> Self {
+        let place = if now.is_some() {
+            Place::Now(now)
+        } else {
+            Place::Borrowed(direction)
+        };
+        Self::new(place, output)
+    }
+
     /// The operation of a file or of a path, which the future owns.
     const fn single(single: Single, output: fn(i32, &mut Held) -> Option<T>) -> Self {
         Self::new(Place::Single(single), output)
     }
 
     /// The identity of the operation that the future waits for, or `None` after the future gave
-    /// its output, and for a send that ended in its call. A selected receive that takes over the
-    /// receive of a dropped future has the identity of that receive.
+    /// its output, and for an operation that ended in its call. A selected receive that takes over
+    /// the receive of a dropped future has the identity of that receive.
     #[must_use]
     pub fn id(&self) -> Option<driver::OperationId> {
         if self.done {
@@ -1478,7 +1541,7 @@ impl<'a, T> Operation<'a, T> {
             Place::Borrowed(direction) => direction.id(),
             Place::Owned(direction) => direction.id(),
             Place::Single(single) => Some(single.id()),
-            Place::Sent(_) => None,
+            Place::Now(_) => None,
             #[cfg(linux_kernel)]
             Place::Ready { .. } => None,
         }
@@ -1502,7 +1565,7 @@ impl<'a, T> Operation<'a, T> {
                 Place::Borrowed(direction) => direction.cancel(),
                 Place::Owned(direction) => direction.cancel(),
                 Place::Single(single) => single.cancel(),
-                Place::Sent(_) => {}
+                Place::Now(_) => {}
                 #[cfg(linux_kernel)]
                 Place::Ready { socket, .. } => socket.wake_reader(),
             }
@@ -1516,49 +1579,6 @@ impl<T> Operation<'static, T> {
     }
 }
 
-impl<'a> Operation<'a, (io::Result<usize>, Lease)> {
-    /// The send of `write`, of `kind`, or its output when the send ended in its call with `now`.
-    #[inline]
-    fn sent(write: &'a mut Direction, now: Option<(usize, Lease)>, kind: Kind) -> Self {
-        let place = match now {
-            Some((sent, lease)) => Place::Sent(Some((Ok(sent), lease))),
-            None => Place::Borrowed(write),
-        };
-        Self::new(
-            place,
-            if kind == Kind::SendAll {
-                driver::sent_all
-            } else {
-                driver::sent
-            },
-        )
-    }
-}
-
-impl<'a> Operation<'a, (io::Result<usize>, Backing)> {
-    /// The receive of `read` on `socket`: its operation, or a receive that waits for readiness
-    /// with the buffer that `waiting` gives back (R429).
-    #[inline]
-    fn received(read: &'a mut Direction, socket: &'a PlainFd, waiting: Option<Backing>) -> Self {
-        #[cfg(linux_kernel)]
-        if let Some(buffer) = waiting {
-            let place = Place::Ready {
-                direction: read,
-                socket,
-                loan: Some(WriteLoan::new(buffer)),
-                received: driver::received_loan,
-            };
-            return Self::new(place, driver::received);
-        }
-        #[cfg(not(linux_kernel))]
-        {
-            assert!(waiting.is_none(), "a receive waits for readiness only on Linux");
-            let _unused = socket;
-        }
-        Self::borrowed(read, driver::received)
-    }
-}
-
 /// Polls a receive that waits for readiness (R429): it takes the mark of readable data and calls
 /// the socket on this thread, until the call gives data, the end of the stream, or an error. A
 /// cancel ends it with `ECANCELED`, and the kernel never held its buffer.
@@ -1569,24 +1589,21 @@ fn poll_ready<T>(
     loan: &mut Option<WriteLoan<Backing>>,
     cancelled: &AtomicBool,
     cx: &Context<'_>,
-    received: fn(i32, WriteLoan<Backing>) -> T,
+    now: fn(&PlainFd, &mut Option<WriteLoan<Backing>>) -> Option<T>,
+    output: fn(i32, &mut Held) -> Option<T>,
 ) -> Poll<Result<Option<T>, crate::completion::Gone>> {
-    let result = loop {
+    loop {
         // Ordering: `Relaxed`: the cancel wakes the receive after its store.
         if cancelled.load(Ordering::Relaxed) {
-            break -driver::ECANCELED;
+            return Poll::Ready(Ok(output(-driver::ECANCELED, &mut Held::receive(loan.take()))));
         }
         if let Err(gone) = ready!(socket.poll_readable(cx)) {
             return Poll::Ready(Err(gone));
         }
-        let Some(spare) = loan.as_mut() else {
-            return Poll::Ready(Ok(None));
-        };
-        if let Some(result) = driver::recv_now(socket, spare) {
-            break result;
+        if let Some(output) = now(socket, loan) {
+            return Poll::Ready(Ok(Some(output)));
         }
-    };
-    Poll::Ready(Ok(loan.take().map(|loan| received(result, loan))))
+    }
 }
 
 // The future never pins its output: a poll moves it out.
@@ -1606,14 +1623,14 @@ impl<T> Future for Operation<'_, T> {
         let this = &mut *self;
         let output = this.output;
         let taken = ready!(match &mut this.place {
-            Place::Sent(result) => Poll::Ready(Ok(result.take())),
+            Place::Now(output) => crate::coop::poll(cx, |_| Poll::Ready(Ok(output.take()))),
             Place::Borrowed(direction) => direction.poll(cx, output),
             Place::Owned(direction) => direction.poll(cx, output),
             Place::Single(single) => single.poll(cx, output),
             #[cfg(linux_kernel)]
-            Place::Ready {
-                socket, loan, received, ..
-            } => poll_ready(socket, loan, &this.cancelled, cx, *received),
+            Place::Ready { socket, loan, now, .. } => {
+                crate::coop::poll(cx, |cx| poll_ready(socket, loan, &this.cancelled, cx, *now, output))
+            }
         });
         self.done = true;
         Poll::Ready(taken.ok().flatten().ok_or(Ended))
@@ -1630,7 +1647,7 @@ impl<T> Drop for Operation<'_, T> {
             match &mut self.place {
                 Place::Borrowed(direction) => direction.forgo(cancelled),
                 Place::Owned(direction) => direction.forgo(cancelled),
-                Place::Single(_) | Place::Sent(_) => {}
+                Place::Single(_) | Place::Now(_) => {}
                 #[cfg(linux_kernel)]
                 Place::Ready { .. } => {}
             }
@@ -1645,7 +1662,7 @@ impl<T> fmt::Debug for Operation<'_, T> {
             Place::Borrowed(direction) => debug.field("direction", direction),
             Place::Owned(direction) => debug.field("direction", direction),
             Place::Single(single) => debug.field("operation", single),
-            Place::Sent(_) => debug.field("sent", &true),
+            Place::Now(_) => debug.field("ended", &true),
             #[cfg(linux_kernel)]
             Place::Ready { direction, .. } => debug.field("direction", direction),
         };

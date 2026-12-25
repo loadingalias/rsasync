@@ -118,9 +118,14 @@ fn the_file_limit_applies_only_while_the_sleeps_are_long() {
     let mut limit = FileLimit {
         possible: true,
         long: u8::MAX,
+        unmeasured: 0,
     };
     let mut after = |sleeps: usize, micros: u64| {
-        (0..sleeps).for_each(|_| limit.record(Duration::from_micros(micros)));
+        for _ in 0..sleeps {
+            if limit.start().is_some() {
+                limit.record(Duration::from_micros(micros));
+            }
+        }
         limit.applies()
     };
     assert!(after(0, 0), "the first waits have no history");
@@ -128,4 +133,8 @@ fn the_file_limit_applies_only_while_the_sleeps_are_long() {
     assert!(!after(1, 90), "one long sleep is an outlier");
     assert!(after(1, 90), "the reads of a depth of 1");
     assert!(after(100, 2), "a wait that did not sleep changes nothing");
+    assert!(
+        !after(15 + 8, 11),
+        "the reads of a depth of 32 after reads of cached data"
+    );
 }

@@ -85,7 +85,7 @@ a wake, a spawn, or another worker ends the wait. Only a worker that waits is id
 runs a local task is not idle, so a wake of the pool goes to a worker that waits, and that worker
 can steal the movable tasks of the busy one.
 
-On Linux, the movable workers share one queue of the readiness events of their TCP streams. One worker
+On Linux, the movable workers share one queue of the readiness events of their sockets. One worker
 reads it at a time. A worker that runs tasks looks there when it turns its driver. A worker with no
 task reads it before it steals. A worker that goes idle waits there when no other one does. So an event
 wakes one worker, and each worker can take it.
@@ -228,7 +228,7 @@ Keep each poll short: give CPU work that cannot yield to the
 Each poll of a task, and of the root future, has a budget of runtime leaves. A runtime leaf is a
 future of rsasync that waits for the runtime:
 
-- an operation of the driver, such as a receive, a send, or the wait for a child process;
+- an I/O call, such as a receive, a send, or the wait for a child process, also when it ends at once;
 - a send or a receive of a channel, also the one-shot receive of a job of the blocking service;
 - a wait for a permit of `rsasync::capacity`;
 - a timer of `rsasync::timer`.

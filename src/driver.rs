@@ -206,8 +206,6 @@ pub(crate) use ktls::ReceivedRecord;
 pub(crate) use ktls::{install_plain, plain_record};
 #[cfg(movable_io)]
 pub(crate) use pipe::End as PipeEnd;
-#[cfg(all(movable_io, linux_kernel))]
-pub(crate) use plain::recv_now;
 #[cfg(movable_io)]
 pub(crate) use plain::{
     CloseParts, Direction, PlainFd, QueueHandle, adopt_stream as adopt_plain_stream, local_addr as plain_local_addr,
@@ -220,12 +218,12 @@ pub(crate) use plain::{Room, unroomed};
 pub(crate) use plain::{Single, opened_file as plain_opened_file};
 #[cfg(movable_io)]
 pub(crate) use plain::{connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made};
+#[cfg(all(movable_io, linux_kernel))]
+pub(crate) use plain::{recv_from_now, recv_now};
 #[cfg(movable_io)]
 pub(crate) use process::{MovableChild, MovableExit, spawned_movable};
 #[cfg(all(movable_io, linux_kernel))]
 pub(crate) use ready::{Events, ReadyQueue};
-#[cfg(all(movable_io, linux_kernel))]
-pub(crate) use tcp::received_loan;
 #[cfg(local_io)]
 pub(crate) use tcp::{ReceivedBytes, received};
 #[cfg(movable_io)]
@@ -492,8 +490,8 @@ impl Config {
     }
 
     /// The resources, such as descriptors, that the driver can own at one time: at most 2^28. On
-    /// Linux, each movable worker also adds this number of streams to the readiness queue that the
-    /// movable workers share. A receive of a stream above that number is an operation of the driver.
+    /// Linux, each movable worker also adds this number of sockets to the readiness queue that the
+    /// movable workers share. A receive of a socket above that number is an operation of the driver.
     #[must_use]
     pub const fn resources(self, resources: u32) -> Self {
         Self { resources, ..self }
@@ -739,6 +737,18 @@ pub(crate) struct Held {
     /// The resources of the kind of the operation. Its start sets the variant, and nothing
     /// changes the variant before the terminal event.
     pub(crate) payload: Payload,
+}
+
+#[cfg(all(movable_io, linux_kernel))]
+impl Held {
+    /// The resources of a receive that no driver records.
+    #[cold]
+    pub(crate) fn receive(loan: Option<WriteLoan<Backing>>) -> Self {
+        Self {
+            loan,
+            ..Self::default()
+        }
+    }
 }
 
 // Each of the `Config::operations` slots holds one `Held`, so a kind with large inline resources
@@ -3201,7 +3211,7 @@ impl Driver {
     #[cfg(linux_kernel)]
     #[inline(never)]
     fn wait_for_files(&mut self, until: Option<crate::clock::Until>) -> io::Result<u32> {
-        let start = std::time::Instant::now();
+        let start = self.file_limit.start();
         let entered = match self.queue.ring() {
             Some(ring) if self.file_limit.applies() => loop {
                 let left = until.map_or(FILE_WAIT, |until| until.remaining().min(FILE_WAIT));
@@ -3214,8 +3224,10 @@ impl Driver {
             _ => self.enter_wait(until),
         };
         let gathered = self.idle.as_mut().map(|idle| core::mem::take(&mut idle.gathered));
-        self.file_limit
-            .record(start.elapsed().saturating_sub(gathered.unwrap_or_default()));
+        if let Some(start) = start {
+            self.file_limit
+                .record(start.elapsed().saturating_sub(gathered.unwrap_or_default()));
+        }
         entered
     }
 

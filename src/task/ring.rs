@@ -384,18 +384,14 @@ impl Drive<'_> {
 
     /// The park of a worker of a pool. The worker counts itself parked only for this wait, so a
     /// balance wake of the pool goes to a worker that waits, not to one that harvests or runs a
-    /// local task. A queue of the pool that holds a task ends the park before the wait, and the root
-    /// future turns again. It is out of line, so the park of a local worker stays short.
+    /// local task. It is out of line, so the park of a local worker stays short.
     #[cfg(feature = "movable")]
     #[inline(never)]
     fn park_worker(&mut self, local: &Local, driver: &mut Driver, until: Option<Until>) -> io::Result<()> {
         let Some((pool, lane)) = self.worker else {
             return Ok(());
         };
-        if matches!(pool.park(lane), super::pool::Wait::No) {
-            local.shared().wake_root();
-            return Ok(());
-        }
+        pool.park(lane);
         #[cfg(linux_kernel)]
         let waited = if driver.reads_queue()
             && let Some(limit) = pool.sit(lane, driver::Events::MOST)

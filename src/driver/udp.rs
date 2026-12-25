@@ -893,10 +893,26 @@ pub(crate) fn sent_datagram(result: i32, held: &mut Held) -> Option<(io::Result<
     let Payload::SendTo { datagram, .. } = core::mem::take(&mut held.payload) else {
         return None;
     };
-    let sent = super::tcp::count(result)
+    Some((sent(result, &datagram), datagram))
+}
+
+/// The number of datagrams of `datagram` that went, or the refusal of its send, from `result`.
+fn sent(result: i32, datagram: &Datagram) -> io::Result<usize> {
+    super::tcp::count(result)
         .map(|_| datagram.datagrams())
-        .map_err(|error| rssocket::udp::SendError::of_send(error, datagram.segment_size.is_some()));
-    Some((sent, datagram))
+        .map_err(|error| rssocket::udp::SendError::of_send(error, datagram.segment_size.is_some()))
+}
+
+/// Sends `datagram` on the socket `fd` with no wait, on this thread. Gives `None` when an operation
+/// must send it: the socket has no room now, or macOS has no segmentation offload.
+#[cfg(all(movable_io, unix))]
+pub(super) fn send_now(fd: i32, datagram: &Datagram) -> Option<io::Result<usize>> {
+    if cfg!(target_vendor = "apple") && datagram.segment_size.is_some() {
+        return None;
+    }
+    let mut message = Message::default();
+    let result = super::poller::send_now(&crate::uring::Sqe::send_message(fd, message.send(datagram)))?;
+    Some(sent(result.unwrap_or_else(|errno| -errno), datagram))
 }
 
 /// The output of a batch send: the number of datagrams that went, from the first, and the batch.

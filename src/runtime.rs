@@ -466,11 +466,11 @@ impl Builder {
                     .map_err(|error| fail(Cause::Pool(error)))?;
                 #[cfg(linux_kernel)]
                 let pool = {
-                    let streams = ReadyQueue::streams(&drivers, movable);
+                    let sockets = ReadyQueue::sockets(&drivers, movable);
                     let charge = budget
-                        .reserve(ReadyQueue::size(streams))
+                        .reserve(ReadyQueue::size(sockets))
                         .map_err(|exhausted| fail(Cause::Pool(task::Error::Budget(exhausted))))?;
-                    let queue = ReadyQueue::new(streams, movable, charge).map_err(|error| {
+                    let queue = ReadyQueue::new(sockets, movable, charge).map_err(|error| {
                         fail(Cause::Worker {
                             index: self.local_workers,
                             error: WorkerError::Driver(driver::Error::System(error)),

@@ -1083,6 +1083,61 @@ fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them(backend: B
     assert_eq!(end, 0);
 }
 
+/// Whether a second task on the one worker runs before `operations` end.
+async fn yields(operations: impl Future<Output = ()>) -> bool {
+    let (runs, ran) = mpsc::channel();
+    drop(task::spawn_movable(async move { runs.send(()).unwrap() }).unwrap());
+    operations.await;
+    ran.try_recv().is_ok()
+}
+
+/// A task that loops on sends and receives that end at once yields at its poll budget, so the one
+/// worker runs the second task before the end of each loop.
+fn a_movable_task_that_loops_on_operations_that_end_at_once_yields_its_worker(backend: Backend) {
+    const ROUNDS: usize = 512;
+    let driver = Config::new().backend(backend);
+    let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let mut peer = connect(listener.local_addr().unwrap());
+    let socket = OwnedFd::from(listener.accept().unwrap().0);
+    // One more byte: the first receive waits for the readiness queue.
+    peer.write_all(&[1; ROUNDS + 1]).unwrap();
+    let task = runtime.handle().unwrap().spawn_movable(async move {
+        let mut stream = TcpStream::adopt(socket).unwrap();
+        let sends = yields(async {
+            for _ in 0..ROUNDS {
+                let (sent, _lease) = stream.send(Lease::from(alloc::vec![1])).unwrap().await.unwrap();
+                assert_eq!(sent.unwrap(), 1);
+            }
+        })
+        .await;
+        drop(stream.recv(buffer(1)).unwrap().await.unwrap());
+        let receives = yields(async {
+            for _ in 0..ROUNDS {
+                let (received, _bytes) = stream.recv(buffer(1)).unwrap().await.unwrap();
+                assert_eq!(received.unwrap(), 1);
+            }
+        })
+        .await;
+        let mut socket = UdpSocket::bind(loopback(), UdpOptions::default())
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        let own = socket.local_addr();
+        let datagrams = yields(async {
+            for _ in 0..ROUNDS {
+                let datagram = Datagram::new(Lease::from(alloc::vec![1]), own);
+                let (sent, _datagram) = socket.send_to(datagram).unwrap().await.unwrap();
+                assert_eq!(sent.unwrap(), 1);
+            }
+        })
+        .await;
+        (sends, receives, datagrams)
+    });
+    assert_matches!(task.unwrap().join_blocking(), Ok((true, true, true)));
+}
+
 /// A stream in the readiness queue, with no operation, closes while the budget of the runtime is
 /// held, because its close needs no memory. The peer then reads the end of the stream.
 #[cfg(linux_kernel)]
@@ -2592,6 +2647,7 @@ backends! {
     a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread,
     a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_worker,
     the_receive_after_the_last_bytes_gives_the_end_that_came_with_them,
+    a_movable_task_that_loops_on_operations_that_end_at_once_yields_its_worker,
     a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_one,
     a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers,
     a_close_on_another_worker_counts_both_dropped_sends_after_both_ran,

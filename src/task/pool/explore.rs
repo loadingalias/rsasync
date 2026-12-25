@@ -12,7 +12,7 @@ use core::future::{Future as _, pending, poll_fn};
 use core::num::NonZeroU64;
 use core::task::Poll;
 
-use super::{IDLE_LOOKS, Look, Place, Pool, Turn, Wait};
+use super::{IDLE_LOOKS, Look, Place, Pool, Turn};
 use crate::capacity::Budget;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU32, Ordering};
@@ -37,7 +37,7 @@ fn worker(pool: &Arc<Pool>, lane: u32) -> loom::thread::JoinHandle<Turn> {
     let pool = Arc::clone(pool);
     loom::thread::spawn(move || {
         WORKER.with(|worker| worker.set(lane));
-        pool.turn(lane, &mut || 0, &|| 0)
+        pool.turn(lane, &mut || 0).0
     })
 }
 
@@ -77,11 +77,11 @@ fn a_task_is_polled_by_one_worker_at_a_time_and_its_location_is_that_worker() {
         event.store(1, Ordering::Relaxed);
         waker.wake();
         WORKER.with(|worker| worker.set(1));
-        pool.turn(1, &mut || 0, &|| 0);
+        pool.turn(1, &mut || 0);
         other.join().unwrap();
         // A second poll that the two turns left runs here, as lane 0.
         WORKER.with(|worker| worker.set(0));
-        pool.turn(0, &mut || 0, &|| 0);
+        pool.turn(0, &mut || 0);
         assert!(matches!(handle.join_blocking(), Ok(())));
     });
 }
@@ -111,16 +111,16 @@ fn a_wake_of_a_scheduled_task_is_not_lost() {
             })
         };
         let handle = Pool::spawn(Some(&pool), task, Place::Here).unwrap();
-        pool.turn(0, &mut || 0, &|| 0);
+        pool.turn(0, &mut || 0);
         let waker = started.recv().unwrap();
         let other = loom::thread::spawn(move || {
             waker.wake_by_ref();
             event.store(1, Ordering::Relaxed);
             waker.wake();
         });
-        pool.turn(0, &mut || 0, &|| 0);
+        pool.turn(0, &mut || 0);
         other.join().unwrap();
-        pool.turn(0, &mut || 0, &|| 0);
+        pool.turn(0, &mut || 0);
         assert!(matches!(handle.join_blocking(), Ok(())));
     });
 }
@@ -167,7 +167,7 @@ fn a_close_that_races_a_spawn_cancels_its_task_and_the_pool_ends() {
         pool.close();
         let spawn = spawner.join().unwrap();
         worker.join().unwrap();
-        assert!((0..3).any(|_| pool.turn(1, &mut || 0, &|| 0) == Turn::Ended));
+        assert!((0..3).any(|_| pool.turn(1, &mut || 0).0 == Turn::Ended));
         check_shutdown(spawn);
     });
 }
@@ -194,11 +194,11 @@ fn a_cancel_from_another_thread_that_races_a_steal_ends_the_task_once_and_the_po
         let other = worker(&pool, 0);
         started.recv().unwrap();
         handle.cancel();
-        pool.turn(1, &mut || 0, &|| 0);
+        pool.turn(1, &mut || 0);
         other.join().unwrap();
         // A turn after the cancel drops the future. A lost cancel leaves the task waiting, and its
         // join pending.
-        pool.turn(0, &mut || 0, &|| 0);
+        pool.turn(0, &mut || 0);
         let mut join = core::pin::pin!(handle);
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         assert!(
@@ -206,7 +206,7 @@ fn a_cancel_from_another_thread_that_races_a_steal_ends_the_task_once_and_the_po
             "the cancel was lost"
         );
         pool.close();
-        assert_eq!(pool.turn(0, &mut || 0, &|| 0), Turn::Ended);
+        assert_eq!(pool.turn(0, &mut || 0).0, Turn::Ended);
     });
 }
 
@@ -222,8 +222,8 @@ fn a_worker_that_comes_back_while_the_monitor_marks_the_pool_idle_wakes_the_moni
     model.check(|| {
         let pool = pool(1);
         // Both workers wait for a signal, and the monitor is one look from the mark.
-        assert!(matches!(pool.park(0), Wait::Signal));
-        assert!(matches!(pool.park(1), Wait::Signal));
+        pool.park(0);
+        pool.park(1);
         let mut quiet = 0;
         for _ in 1..IDLE_LOOKS {
             assert_eq!(pool.look(&mut quiet, 0), Look::Busy);
@@ -260,7 +260,7 @@ fn a_balance_that_races_the_return_of_a_worker_from_its_park_leaves_no_waking_ma
     model.preemption_bound = Some(3);
     model.check(|| {
         let pool = pool(1);
-        assert!(matches!(pool.park(0), Wait::Signal));
+        pool.park(0);
         let returning = {
             let pool = Arc::clone(&pool);
             loom::thread::spawn(move || pool.unpark(0))

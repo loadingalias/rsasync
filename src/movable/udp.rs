@@ -13,7 +13,7 @@ use core::net::SocketAddr;
 use core::task::{Context, Poll};
 use std::io;
 
-use super::{Operation, close, poll_kept, submit_any};
+use super::{Operation, Receive, close, poll_kept, receive, submit_any};
 use crate::buffer::Backing;
 use crate::driver::{self, Closed, Datagram, Datagrams, Direction, Kind, PlainFd, Reason, Refused, UdpOptions};
 use crate::udp::Received;
@@ -105,7 +105,7 @@ impl UdpSocket {
         &mut self,
         buffer: Backing,
     ) -> Result<Operation<'_, (io::Result<Received>, Backing)>, Refused<Backing>> {
-        recv_from(&self.socket, &mut self.read, buffer)
+        receive(&self.socket, &mut self.read, buffer, &DATAGRAM)
     }
 
     /// Polls a receive of one datagram, as
@@ -206,7 +206,7 @@ impl ReadHalf<'_> {
         &mut self,
         buffer: Backing,
     ) -> Result<Operation<'_, (io::Result<Received>, Backing)>, Refused<Backing>> {
-        recv_from(self.socket, self.read, buffer)
+        receive(self.socket, self.read, buffer, &DATAGRAM)
     }
 }
 
@@ -243,15 +243,13 @@ impl WriteHalf<'_> {
     }
 }
 
-/// Starts a receive of one datagram into `buffer` on `socket` in its direction `read`.
-fn recv_from<'a>(
-    socket: &PlainFd,
-    read: &'a mut Direction,
-    buffer: Backing,
-) -> Result<Operation<'a, (io::Result<Received>, Backing)>, Refused<Backing>> {
-    submit_any(buffer, |driver, buffer| read.recv_from(driver, socket, buffer))?;
-    Ok(Operation::borrowed(read, driver::received_datagram))
-}
+/// The receive of one datagram.
+const DATAGRAM: Receive<(io::Result<Received>, Backing)> = Receive {
+    start: Direction::recv_from,
+    output: driver::received_datagram,
+    #[cfg(linux_kernel)]
+    now: driver::recv_from_now,
+};
 
 /// Starts a send of `datagram` on `socket` in its direction `write`.
 fn send_to<'a>(
@@ -259,8 +257,8 @@ fn send_to<'a>(
     write: &'a mut Direction,
     datagram: Datagram,
 ) -> Result<Operation<'a, (io::Result<usize>, Datagram)>, Refused<Datagram>> {
-    submit_any(datagram, |driver, datagram| write.send_to(driver, socket, datagram))?;
-    Ok(Operation::borrowed(write, driver::sent_datagram))
+    let now = submit_any(datagram, |driver, datagram| write.send_to(driver, socket, datagram))?;
+    Ok(Operation::started(write, now, driver::sent_datagram))
 }
 
 /// Starts a send of the datagrams of `datagrams` on `socket` in its direction `write`.

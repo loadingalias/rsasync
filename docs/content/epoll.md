@@ -33,12 +33,12 @@ if report.backend() == Backend::Epoll {
 On epoll, only [zero-copy sends](#zero-copy-sends) have a feature probe.
 If a required feature is missing, `Driver::new` returns `Error::Unsupported`.
 
-The movable I/O types (`rsasync::movable`) run on epoll too. A receive of a stream on a movable
-worker waits in the readiness queue that the workers share, as on io_uring. Each other operation that
-must wait waits at its home, the driver of the worker that started it, in a one-shot registration of
-the socket. A receive and a send of one stream can wait there at one time. The driver first tries to
-change the stream registration with `epoll_ctl`. If the registration does not exist, a second call
-adds it. A new child watch tries to add the process descriptor first.
+The movable I/O types (`rsasync::movable`) run on epoll too. A receive of a stream or of one datagram on a movable
+worker waits in the readiness queue that the workers share, as on io_uring. Each other operation that must wait waits
+at its home, the driver of the worker that started it, in a one-shot registration of the socket. A receive and a send
+of one stream can wait there at one time. The driver first tries to change the stream registration with `epoll_ctl`.
+If the registration does not exist, a second call adds it. A new child watch tries to add the process descriptor
+first.
 See [TCP from a movable task](tcp.md#use-tcp-from-a-movable-task).
 
 ## How each operation runs

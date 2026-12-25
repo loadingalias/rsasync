@@ -307,6 +307,11 @@ The socket owns its descriptor and uses no driver resource slot. If the runtime 
 
 The starting worker's driver keeps each operation until it ends. Any worker can take the result.
 The next operation in that direction can then start on the new worker.
+Two calls need no operation when no earlier operation of their direction runs. `Operation::id()` then gives `None`:
+
+- On Linux, `recv_from` waits in the [readiness queue](scheduling.md#the-turn-of-a-movable-worker) of the workers, as a [stream receive](tcp.md#use-tcp-from-a-movable-task) does.
+- On Linux and macOS, `send_to` ends in its call when the socket takes the datagram, or refuses it, with no wait.
+
 A send batch stays together as one operation. On io_uring, each datagram uses one linked entry.
 The same [drop rules](#dropped-forgotten-and-cancelled-operations) apply.
 
