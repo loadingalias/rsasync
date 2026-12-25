@@ -390,12 +390,14 @@ async fn gathered(plan: &Plan, pages: &[Lease], meter: &mut Meter) -> Result<()>
 /// Admits payloads to the send queue of a stream until the end of the window. The queue selects
 /// the send of each one. A page goes again before its release, and each page holds the same bytes.
 async fn queued(plan: &Plan, pages: &[Lease], meter: &mut Meter) -> Result<()> {
-    use core::num::{NonZeroU16, NonZeroUsize};
+    use core::num::NonZeroUsize;
+    use rsasync::driver::SendLimits;
 
     let mut stream = TcpStream::connect(plan.target, TcpOptions::default())?.await??;
-    stream.set_send_limits(rsasync::driver::SendLimits {
-        regions: NonZeroU16::new(16).ok_or("no region")?,
+    stream.set_send_limits(SendLimits {
         bytes: NonZeroUsize::new(16 * PAGE).ok_or("no byte")?,
+        zero_copy_bytes_min: NonZeroUsize::new(plan.bytes).filter(|_| plan.mode != Mode::Copy),
+        ..SendLimits::default()
     })?;
     let mut end = 0;
     for page in pages.iter().cycle() {
@@ -474,10 +476,6 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
     } else {
         config.require(rsasync::driver::Feature::ZeroCopySend)
     };
-    // The send queue sends a payload with a zero-copy send in each mode but the copy mode.
-    #[cfg(target_os = "linux")]
-    let config =
-        config.zero_copy_bytes_min(core::num::NonZeroUsize::new(plan.bytes).filter(|_| plan.mode != Mode::Copy));
     // Each zero-copy send of the queue holds two operation slots until its release, and the queue
     // selects it only while more than half of the slots are free.
     let config = if plan.queue { config.operations(1024) } else { config };

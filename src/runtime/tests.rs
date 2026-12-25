@@ -1566,8 +1566,6 @@ fn a_sleeping_worker_resets_a_detached_stream_at_the_grace_period_on_epoll() {
 /// the test fails at its time limit.
 #[cfg(linux_kernel)]
 fn a_refused_send_queue_resets_a_detached_stream_before_its_drain_limit(backend: Backend) {
-    use core::num::{NonZeroU16, NonZeroUsize};
-
     let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).unwrap());
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -1581,10 +1579,7 @@ fn a_refused_send_queue_resets_a_detached_stream_before_its_drain_limit(backend:
         .spawn_on(WorkerId::new(0), move || async move {
             let (stream, mut peer, release) = stream_with_a_pending_release().await;
             stream.close().unwrap().await.unwrap();
-            let limits = driver::SendLimits {
-                regions: NonZeroU16::MIN,
-                bytes: NonZeroUsize::MIN,
-            };
+            let limits = driver::SendLimits::default();
             let all = budget.reserve(budget.available()).unwrap();
             let refused = peer.set_send_limits(limits).unwrap_err();
             drop(all);

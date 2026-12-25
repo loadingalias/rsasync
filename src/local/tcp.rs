@@ -328,7 +328,6 @@ impl TcpStream {
     /// bytes, and the others send with [`TcpStream::admit`] while it waits:
     ///
     /// ```
-    /// use core::num::{NonZeroU16, NonZeroUsize};
     /// use std::cell::RefCell;
     /// use std::future::poll_fn;
     /// use std::rc::Rc;
@@ -345,11 +344,7 @@ impl TcpStream {
     ///     let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
     ///     let (mut server, _peer) = listener.accept()?.await??;
     ///     let mut client = connect.await??;
-    ///     let limits = SendLimits {
-    ///         regions: NonZeroU16::new(64).unwrap(),
-    ///         bytes: NonZeroUsize::new(1 << 20).unwrap(),
-    ///     };
-    ///     server.set_send_limits(limits)?;
+    ///     server.set_send_limits(SendLimits::default())?;
     ///     let server = Rc::new(RefCell::new(server));
     ///
     ///     // This task waits for the request. It borrows the stream only in each poll.
@@ -562,7 +557,6 @@ impl TcpStream {
     /// earlier output waits for the kernel, and read the exact count of the bytes that went:
     ///
     /// ```
-    /// use core::num::{NonZeroU16, NonZeroUsize};
     /// use std::io::Read as _;
     ///
     /// use rsasync::buffer::Lease;
@@ -574,11 +568,7 @@ impl TcpStream {
     /// let runtime = Runtime::builder().build()?;
     /// runtime.block_on(async move {
     ///     let mut stream = TcpStream::connect(listener.local_addr()?, TcpOptions::default())?.await??;
-    ///     let limits = SendLimits {
-    ///         regions: NonZeroU16::new(64).unwrap(),
-    ///         bytes: NonZeroUsize::new(1 << 20).unwrap(),
-    ///     };
-    ///     stream.set_send_limits(limits)?;
+    ///     stream.set_send_limits(SendLimits::default())?;
     ///
     ///     // Each admission is at once. The driver sends the head, and then the body.
     ///     stream.admit(Lease::from(b"head:".to_vec()))?;
@@ -644,7 +634,6 @@ impl TcpStream {
     ///     stream.settled(end).await?;
     ///     Ok(())
     /// }
-    /// # use core::num::{NonZeroU16, NonZeroUsize};
     /// # use std::io::Read as _;
     /// # use rsasync::driver::{SendLimits, TcpOptions};
     /// # use rsasync::runtime::Runtime;
@@ -655,9 +644,7 @@ impl TcpStream {
     /// # let (address, file) = (listener.local_addr()?, path.clone());
     /// # Runtime::builder().build()?.block_on(async move {
     /// #     let mut stream = TcpStream::connect(address, TcpOptions::default())?.await??;
-    /// #     let regions = NonZeroU16::new(64).unwrap();
-    /// #     let bytes = NonZeroUsize::new(1 << 20).unwrap();
-    /// #     stream.set_send_limits(SendLimits { regions, bytes })?;
+    /// #     stream.set_send_limits(SendLimits::default())?;
     /// #     respond(&mut stream, &file).await?;
     /// #     stream.close()?.await?;
     /// #     Ok::<(), Box<dyn Error>>(())

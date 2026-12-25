@@ -79,6 +79,7 @@ const STAGE: usize = 64 * 1024;
 const LIMITS: SendLimits = SendLimits {
     regions: NonZeroU16::MIN,
     bytes: NonZeroUsize::new(STAGE).expect("a stage holds bytes"),
+    zero_copy_bytes_min: None,
 };
 
 /// The bytes that an adapter copied between the memory of its caller and the buffers of its

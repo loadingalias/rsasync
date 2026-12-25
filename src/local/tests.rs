@@ -225,8 +225,8 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backe
             peer.set_read_timeout(Some(core::time::Duration::from_secs(10)))
                 .unwrap();
             let limits = SendLimits {
-                regions: core::num::NonZeroU16::new(8).unwrap(),
                 bytes: core::num::NonZeroUsize::new(32 << 20).unwrap(),
+                ..SendLimits::default()
             };
             stream.set_send_limits(limits).unwrap();
             let mut end = 0;
@@ -311,8 +311,8 @@ fn a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte(backend: Bac
             let (mut peer, _) = listener.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let limits = SendLimits {
-                regions: core::num::NonZeroU16::new(8).unwrap(),
                 bytes: core::num::NonZeroUsize::new(2 * SIZE).unwrap(),
+                ..SendLimits::default()
             };
             stream.set_send_limits(limits).unwrap();
             let end = stream.admit(lease).unwrap();
@@ -548,11 +548,7 @@ fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backe
                 let mut stream = connect.await.unwrap().unwrap();
                 let (mut peer, _) = listener.accept().unwrap();
                 peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                let limits = SendLimits {
-                    regions: core::num::NonZeroU16::new(8).unwrap(),
-                    bytes: core::num::NonZeroUsize::new(1 << 20).unwrap(),
-                };
-                stream.set_send_limits(limits).unwrap();
+                stream.set_send_limits(SendLimits::default()).unwrap();
                 let stream = Rc::new(RefCell::new(stream));
                 let polls = Rc::new(Cell::new(0));
                 let waiter = {

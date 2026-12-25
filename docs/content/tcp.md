@@ -308,8 +308,9 @@ A close cancels any send that still runs.
 
 1. Call `Driver::set_send_limits(&mut stream, limits, &budget)` one time. `SendLimits` holds the
    most regions and the most bytes that the queue holds: the regions that did not go in full, and
-   the bytes that the kernel did not take. The queue charges its memory to `budget`, also its
-   arrays for the regions. Only a gathered zero-copy send needs an extra array.
+   the bytes that the kernel did not take. `SendLimits::default()` gives 16 regions and 1 MiB. The
+   queue charges its memory to `budget`, also its arrays for the regions, which take 96 bytes for
+   each region. Only a gathered zero-copy send needs an extra array.
 2. Call `Driver::admit(&mut stream, lease)` for each region. It returns at once with the offset
    after the last byte of the region, counted from the first byte that the queue admitted. An offset confirms admission. A send can still fail, even during admission.
 3. Read the progress with `Driver::accepted(&stream)`: `Accepted::bytes` counts the bytes that
@@ -320,7 +321,7 @@ A close cancels any send that still runs.
    nothing, and a drop of it changes nothing: the queue sends on. In your own loop, poll it after
    each turn and before `Driver::wait`, because a turn can end the last send.
 
-On io_uring, set `Config::zero_copy_bytes_min(NonZeroUsize::new(65_536))` to select [zero-copy sends](#request-a-zero-copy-send) on eligible TCP streams.
+On io_uring, set `zero_copy_bytes_min: NonZeroUsize::new(65_536)` in the `SendLimits` of a stream that sends large regions. Its queue then selects [zero-copy sends](#request-a-zero-copy-send).
 The setting also applies if the driver falls back to [epoll](epoll.md#zero-copy-sends). Measure your workload before you enable it there.
 The queue counts bytes in one kernel send. A single large region goes alone and can use a registered buffer.
 Small regions already waiting can reach the threshold together. An idle queue sends immediately without waiting for more regions.
@@ -332,6 +333,9 @@ Between two hosts on Linux 7.0, an io_uring sender that admitted regions of 65,5
 less CPU for each byte on ARM64, and 3.5 times less from the registered pool. On x64 the estimate
 was 1.5 to 1.6 times, and the measurement proved only that the setting is no loss there.
 
+`Accepted::zero_copy_bytes` counts the bytes that the kernel released with no copy. `Accepted::copied_bytes` counts the bytes
+that it released with its copy flag, which [does not prove a copy](#request-a-zero-copy-send) on a stream. So the first count is a lower bound.
+
 The setting is off by default, because it changes what a close gives. The kernel sends the bytes
 of a copy send after the close, also after the end of the process. The driver owns the region of a
 zero-copy send until the peer acknowledges its bytes. So a teardown of the driver, or a drop of
@@ -341,8 +345,8 @@ half-close the stream and wait for the end of the stream of the peer before the 
 
 | Fact | Detail |
 | --- | --- |
-| Setting | `Config::zero_copy_bytes_min(bytes)`. The default is `None` for copy sends only. |
-| Where it applies | The driver reports `Feature::ZeroCopySend` and the TCP peer has no loopback address. On epoll, the driver must also know the send counter and enable `SO_ZEROCOPY`. |
+| Setting | `SendLimits::zero_copy_bytes_min`, for one stream. The default is `None` for copy sends only. |
+| Where it applies | The stream belongs to a driver or to a local task. The driver reports `Feature::ZeroCopySend` and the TCP peer has no loopback address. On epoll, the driver must also know the send counter and enable `SO_ZEROCOPY`. |
 | Smaller regions | A gather stops before the next large region. Below the threshold, it uses a copy send |
 | Operation slots | Each zero-copy send holds two slots until release. The queue uses copy sends when half or more of the slots are in use |
 | Memory | A gathered zero-copy send charges one array of leases to the queue budget until release. A budget or allocation refusal selects a copy send |
@@ -752,7 +756,6 @@ for one call. It adds no allocation.
 
 <!-- The same text as the doctest of `rsasync::local::TcpStream::poll_recv_selected`. Edit both. -->
 ```rust
-use core::num::{NonZeroU16, NonZeroUsize};
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::rc::Rc;
@@ -769,11 +772,7 @@ runtime.block_on(async {
     let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
     let (mut server, _peer) = listener.accept()?.await??;
     let mut client = connect.await??;
-    let limits = SendLimits {
-        regions: NonZeroU16::new(64).unwrap(),
-        bytes: NonZeroUsize::new(1 << 20).unwrap(),
-    };
-    server.set_send_limits(limits)?;
+    server.set_send_limits(SendLimits::default())?;
     let server = Rc::new(RefCell::new(server));
 
     // This task waits for the request. It borrows the stream only in each poll.

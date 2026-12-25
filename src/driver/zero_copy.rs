@@ -347,13 +347,15 @@ pub(in crate::driver) fn completed(
     shared.entries[send.index() as usize].update(send, |held| {
         let held = held.as_mut().expect("a send owns its payload until the send result");
         shared.entries[loan.index() as usize].update(loan, |slot| {
-            let release = &mut slot.as_mut().expect("the send reserved the release slot").payload;
+            let slot = slot.as_mut().expect("the send reserved the release slot");
+            let release = &mut slot.payload;
             if let Payload::Regions(regions) = &mut held.payload
                 && tag.kind == Kind::Queued
             {
                 // Keep the two queue arrays in rotation. A failed result with MORE still needs
                 // its backing. A partial result leaves the unsent suffix first in the queue.
                 held.copied = usize::try_from(event.result).unwrap_or_else(|_| regions.total());
+                slot.copied = held.copied;
                 regions.take_prefix(held.copied, |lease| match release {
                     Payload::Gather { leases, .. } => leases.push(lease),
                     _ => *release = Payload::Lease(lease),
@@ -395,7 +397,11 @@ pub(in crate::driver) fn notified(
         .and_then(|resource| resources.get(resource))
         .expect("the descriptor lives through the last notice");
     socket.running -= 1;
-    socket.directions.released();
+    let mut bytes = 0;
+    shared.entries[loan.index() as usize].update(loan, |slot| {
+        bytes = slot.as_ref().map_or(0, |slot| slot.copied);
+    });
+    socket.directions.released(bytes, copied);
     released(
         shared,
         table,

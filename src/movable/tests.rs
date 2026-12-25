@@ -465,7 +465,7 @@ fn a_refused_drain_returns_the_lease_and_keeps_the_send_queue_storage() {
             stream
                 .set_send_limits(SendLimits {
                     regions: core::num::NonZeroU16::MIN,
-                    bytes: core::num::NonZeroUsize::MIN,
+                    ..SendLimits::default()
                 })
                 .unwrap();
             let busy = TcpListener::bind(loopback(), TcpOptions::default()).unwrap();
@@ -518,8 +518,8 @@ fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves(backend:
             };
             stream.set_options(small).unwrap();
             let limits = SendLimits {
-                regions: core::num::NonZeroU16::new(8).unwrap(),
                 bytes: core::num::NonZeroUsize::new(32 << 20).unwrap(),
+                ..SendLimits::default()
             };
             stream.set_send_limits(limits).unwrap();
             let home = thread::current().id();
@@ -585,8 +585,8 @@ fn a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once(back
             };
             stream.set_options(small).unwrap();
             let limits = SendLimits {
-                regions: core::num::NonZeroU16::new(8).unwrap(),
                 bytes: core::num::NonZeroUsize::new(32 << 20).unwrap(),
+                ..SendLimits::default()
             };
             stream.set_send_limits(limits).unwrap();
             // A region that the peer never reads in full keeps the recorded regions behind it.
@@ -738,11 +738,7 @@ fn a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_recei
         .unwrap()
         .spawn_movable(async move {
             let (_listener, mut stream) = accepted(address).await;
-            let limits = SendLimits {
-                regions: core::num::NonZeroU16::new(8).unwrap(),
-                bytes: core::num::NonZeroUsize::new(1 << 20).unwrap(),
-            };
-            stream.set_send_limits(limits).unwrap();
+            stream.set_send_limits(SendLimits::default()).unwrap();
             let stream = Arc::new(Mutex::new(stream));
             let polls = Arc::new(AtomicUsize::new(0));
             let waiter = {

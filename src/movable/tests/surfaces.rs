@@ -77,6 +77,7 @@ fn limits(regions: u16) -> SendLimits {
     SendLimits {
         regions: NonZeroU16::new(regions).unwrap(),
         bytes: NonZeroUsize::new(2 * AHEAD).unwrap(),
+        zero_copy_bytes_min: None,
     }
 }
 
@@ -509,6 +510,7 @@ surfaces! {
             let limits = SendLimits {
                 regions: NonZeroU16::new(3).unwrap(),
                 bytes: NonZeroUsize::new(AHEAD + REGION).unwrap(),
+                zero_copy_bytes_min: None,
             };
             stream.set_send_limits(limits).unwrap();
             let range = FileRange::new(unnamed_file(&sent), AHEAD as u64..MIDDLE as u64);

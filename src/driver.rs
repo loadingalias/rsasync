@@ -267,9 +267,6 @@ pub struct Config {
     /// The drain limit for TCP and UDP and the suspend rule of its clock.
     #[cfg(linux_kernel)]
     drain: (core::time::Duration, crate::time::Suspend),
-    /// The smallest kernel send eligible for zero-copy.
-    #[cfg(linux_kernel)]
-    zero_copy_bytes_min: Option<core::num::NonZeroUsize>,
 }
 
 /// The wake latency policy while a file operation runs on io_uring.
@@ -323,33 +320,6 @@ impl Config {
             issuers: Issuers::Owner,
             #[cfg(linux_kernel)]
             drain: (core::time::Duration::from_secs(5), crate::time::Suspend::Pauses),
-            #[cfg(linux_kernel)]
-            zero_copy_bytes_min: None,
-        }
-    }
-
-    /// The fewest bytes of one kernel send that a send queue ([`Driver::admit`]) sends with a zero-copy
-    /// send, or `None` for copy sends only, which is the default. On io_uring, from 65,536
-    /// bytes, a zero-copy send used 1.8 to 2.3 times less CPU for each byte than a copy send
-    /// between two hosts, on ARM64 and on x64. At 8,192 bytes and below it used more. The queue
-    /// selects the send only on a kernel with [`Feature::ZeroCopySend`], and only for a TCP
-    /// stream whose peer has no loopback address: the kernel copies on the loopback device. Each
-    /// such send holds two operation slots until its release, so the queue selects it only while
-    /// more than half of the slots are free ([`Config::operations`]). A gather of small regions
-    /// uses one charged array of leases until its notice. A refusal selects a copy send.
-    ///
-    /// The setting is off by default because it changes what a close gives. The kernel sends the
-    /// bytes of a copy send after the close, also after the end of the process. The driver owns
-    /// the region of a zero-copy send until the peer acknowledges its bytes, so its teardown
-    /// resets a stream with such bytes, and the peer then loses them. With this setting, end the
-    /// runtime with its shutdown, which waits one grace period for the releases, or wait for the
-    /// end of the stream of the peer before the close.
-    #[cfg(linux_kernel)]
-    #[must_use]
-    pub const fn zero_copy_bytes_min(self, bytes: Option<core::num::NonZeroUsize>) -> Self {
-        Self {
-            zero_copy_bytes_min: bytes,
-            ..self
         }
     }
 
@@ -2402,9 +2372,6 @@ pub struct Driver {
     /// Sockets that wait for zero-copy releases at close.
     #[cfg(linux_kernel)]
     detached: zero_copy::Detached,
-    /// The minimum kernel send size for zero-copy, or `None` if disabled or unavailable.
-    #[cfg(linux_kernel)]
-    zero_copy_bytes_min: Option<core::num::NonZeroUsize>,
     /// Something reads the wake descriptor outside a wait: the poller, from the start, or the
     /// reactor of a host, from the first `AsFd` of a ring. Each turn then clears the descriptor.
     /// A ring that only its caller waits in never sets it: the kernel then signals no descriptor
@@ -2711,10 +2678,6 @@ impl Driver {
             idle: None,
             #[cfg(linux_kernel)]
             detached: zero_copy::Detached::new(config.drain),
-            #[cfg(linux_kernel)]
-            zero_copy_bytes_min: config
-                .zero_copy_bytes_min
-                .filter(|_| probed.contains(Feature::ZeroCopySend)),
             #[cfg(linux_kernel)]
             rearm_wake: Cell::new(false),
             #[cfg(linux_kernel)]

@@ -878,7 +878,8 @@ pub enum SendCount {
 
 /// The limits of the send queue of a stream ([`Driver::set_send_limits`]). The queue holds at
 /// most `regions` regions that did not go in full, and at most `bytes` bytes that the kernel did
-/// not take. An admission above either limit refuses with [`Reason::Full`].
+/// not take. An admission above either limit refuses with [`Reason::Full`]. A literal ends with
+/// `..SendLimits::default()`: 16 regions and 1 MiB, with copy sends only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendLimits {
     /// The most regions in the queue, also those of the send that runs. On Linux and macOS, a file
@@ -887,6 +888,34 @@ pub struct SendLimits {
     /// The most bytes in the queue that the kernel did not take. The bytes of a file range stay in
     /// their file, so they do not count.
     pub bytes: NonZeroUsize,
+    /// The fewest bytes of one kernel send that the queue sends with a zero-copy send, or `None` for
+    /// copy sends only. On io_uring, from 65,536 bytes, a zero-copy send used 1.8 to 2.3 times less
+    /// CPU for each byte than a copy send between two hosts, on ARM64 and on x64. At 8,192 bytes and
+    /// below it used more.
+    ///
+    /// The queue selects the send only on Linux with `Feature::ZeroCopySend`, on a stream of a driver
+    /// or of a local task, and only for a TCP peer with no loopback address: the kernel copies on the
+    /// loopback device. Each such send holds two operation slots until its release, so the queue
+    /// selects it only while more than half of the slots are free
+    /// ([`Config::operations`](super::Config::operations)). A gather of small regions uses one charged
+    /// array of leases until its notice. A refusal selects a copy send.
+    ///
+    /// The setting changes what a close gives. The kernel sends the bytes of a copy send after the
+    /// close, also after the end of the process. The driver owns the region of a zero-copy send until
+    /// the peer acknowledges its bytes, so its teardown resets a stream with such bytes, and the peer
+    /// then loses them. With this setting, end the runtime with its shutdown, which waits one grace
+    /// period for the releases, or wait for the end of the stream of the peer before the close.
+    pub zero_copy_bytes_min: Option<NonZeroUsize>,
+}
+
+impl Default for SendLimits {
+    fn default() -> Self {
+        Self {
+            regions: const { NonZeroU16::new(16).unwrap() },
+            bytes: const { NonZeroUsize::new(1 << 20).unwrap() },
+            zero_copy_bytes_min: None,
+        }
+    }
 }
 
 impl SendLimits {
@@ -903,6 +932,11 @@ pub struct Accepted {
     /// The bytes that the kernel took, from the first byte that the queue admitted. A region
     /// went in full when this count reaches the offset that [`Driver::admit`] gave for it.
     pub bytes: u64,
+    /// The bytes of zero-copy sends of the queue ([`SendLimits::zero_copy_bytes_min`]) that the kernel
+    /// released with no copy.
+    pub zero_copy_bytes: u64,
+    /// The bytes of such sends that the kernel released with its copy flag, which does not prove a copy.
+    pub copied_bytes: u64,
     /// The error of the send that failed the write direction, or `None`. The bytes before the
     /// failure went, and no later byte goes.
     pub error: Option<io::Error>,
@@ -930,6 +964,9 @@ struct SendQueue {
     parts: Parts,
     /// The waker of the last poll of a wait for room or for the acceptance of bytes.
     waker: Option<core::task::Waker>,
+    /// The bytes of the zero-copy sends that the kernel released: with no copy, and with its copy flag.
+    #[cfg(linux_kernel)]
+    released: [u64; 2],
     _charge: Permit,
     #[cfg(unix)]
     budget: Budget,
@@ -950,6 +987,8 @@ impl SendQueue {
             #[cfg(unix)]
             parts: Parts::default(),
             waker: None,
+            #[cfg(linux_kernel)]
+            released: [0; 2],
             _charge: charge,
             #[cfg(unix)]
             budget: budget.clone(),
@@ -1043,18 +1082,24 @@ impl SendProgress {
 #[derive(Debug, Default)]
 struct QueueHead {
     progress: SendProgress,
-    /// The limits of the queue, or `None` for a stream with no queue.
+    /// The limits of the queue, or `None` for a stream with no queue. A stream that has no zero-copy
+    /// send has no such limit.
     limits: Option<SendLimits>,
-    /// The fewest bytes of one kernel send for a zero-copy send, or `None`
-    /// for copy sends only (`Config::zero_copy_bytes_min`).
-    #[cfg(linux_kernel)]
-    large: Option<NonZeroUsize>,
     /// The error number of the send that failed the write direction.
     error: Option<NonZeroI32>,
     /// A send of the queue runs.
     runs: bool,
     /// A wait of the queue set the waker of the [`SendQueue`].
     waits: bool,
+}
+
+#[cfg(linux_kernel)]
+impl QueueHead {
+    /// The fewest bytes of one kernel send for a zero-copy send, or `None` for copy sends only.
+    #[inline]
+    fn large(&self) -> Option<NonZeroUsize> {
+        self.limits?.zero_copy_bytes_min
+    }
 }
 
 /// One direction of a stream, or the accepts of a listener: the operation that runs or ran last,
@@ -1473,8 +1518,12 @@ impl Directions {
         open
     }
 
-    /// A release notice of the stream came. A detached stream then gets a new drain limit.
-    pub(super) const fn released(&mut self) {
+    /// A release notice of the stream came, for `bytes` bytes of its send queue, with the copy flag
+    /// of the kernel. A detached stream then gets a new drain limit.
+    pub(super) fn released(&mut self, bytes: usize, copied: bool) {
+        if let Some(queue) = &mut self.queue {
+            queue.released[usize::from(copied)] += bytes as u64;
+        }
         if let Some(Closing::Detached { released, .. }) = &mut self.closing {
             *released = true;
         }
@@ -1668,8 +1717,8 @@ impl Directions {
             }
         };
         let takes = free && self.closing.is_none() && zero_copy.is_none_or(|tag| tag.form.is_none());
-        if takes {
-            self.head.large = None;
+        if takes && let Some(limits) = &mut self.head.limits {
+            limits.zero_copy_bytes_min = None;
         }
         takes
     }
@@ -2724,21 +2773,24 @@ impl Driver {
             )
             .ok_or(Refused::new(Reason::Allocation, ()))?,
         );
-        owned.directions.head.limits = Some(limits);
         // The kernel copies a zero-copy send to a peer on a loopback address, and a Unix-domain
         // stream has no such send, as a stream with kernel TLS. They keep the copy send.
         #[cfg(linux_kernel)]
-        if self.zero_copy_bytes_min.is_some()
-            && let Some(fd) = &owned.fd
-            && socket_addr(peer_address(borrow(fd))).is_ok_and(|peer| !peer.ip().to_canonical().is_loopback())
-            && cfg_select! {
-                ktls_io => !super::ktls::attached(borrow(fd)),
-                _ => true,
-            }
-            && (self.queue.as_ring().is_some() || owned.zero_copy.enable(borrow(fd)))
-        {
-            owned.directions.head.large = self.zero_copy_bytes_min;
-        }
+        let limits = SendLimits {
+            zero_copy_bytes_min: limits.zero_copy_bytes_min.filter(|_| {
+                self.report.probed().contains(super::Feature::ZeroCopySend)
+                    && owned.fd.as_ref().is_some_and(|fd| {
+                        socket_addr(peer_address(borrow(fd))).is_ok_and(|peer| !peer.ip().to_canonical().is_loopback())
+                            && cfg_select! {
+                                ktls_io => !super::ktls::attached(borrow(fd)),
+                                _ => true,
+                            }
+                            && (self.queue.as_ring().is_some() || owned.zero_copy.enable(borrow(fd)))
+                    })
+            }),
+            ..limits
+        };
+        owned.directions.head.limits = Some(limits);
         Ok(())
     }
 
@@ -2779,7 +2831,7 @@ impl Driver {
         let idle = head.progress.regions == 0;
         // A large region goes with a zero-copy send of the queue, not at once with a copy.
         #[cfg(all(linux_kernel, local_io))]
-        let idle = idle && head.large.is_none_or(|min| len < min.get());
+        let idle = idle && head.large().is_none_or(|min| len < min.get());
         head.progress.admitted = end;
         // A full send on an idle stream needs no entry or completion. After a short send
         // only the suffix enters the queue. Controlled delivery holds the whole send.
@@ -2931,8 +2983,18 @@ impl Driver {
         if head.limits.is_none() {
             return Err(io::ErrorKind::Unsupported.into());
         }
+        let [zero_copy_bytes, copied_bytes] = cfg_select! {
+            // The other streams read no line of the queue.
+            linux_kernel => head
+                .large()
+                .and(owned.directions.queue.as_deref())
+                .map_or([0; 2], |queue| queue.released),
+            _ => [0; 2],
+        };
         Ok(Accepted {
             bytes: head.progress.accepted,
+            zero_copy_bytes,
+            copied_bytes,
             error: head.error.map(|error| io::Error::from_raw_os_error(error.get())),
         })
     }
@@ -3031,7 +3093,7 @@ impl Driver {
         let mut later = core::mem::replace(&mut queue.spare, Regions::with_capacity(0));
         // A large first region can use a registered slot. Gather a small prefix up to the next one.
         #[cfg(linux_kernel)]
-        let gather = directions.head.large.map_or(gather, |min| {
+        let gather = directions.head.large().map_or(gather, |min| {
             queue.waiting.leases[..gather]
                 .iter()
                 .position(|lease| lease.initialized() >= min.get())
@@ -3046,7 +3108,7 @@ impl Driver {
         #[cfg(linux_kernel)]
         let release = directions
             .head
-            .large
+            .large()
             .filter(|min| self.table.mostly_free() && regions.total() >= min.get())
             .and_then(|_| {
                 let (form, payload) = match regions.leases() {
@@ -3183,7 +3245,7 @@ impl Driver {
         #[cfg(linux_kernel)]
         if directions
             .head
-            .large
+            .large()
             .is_some_and(|min| queue.waiting.leases[0].initialized() >= min.get())
         {
             return false;

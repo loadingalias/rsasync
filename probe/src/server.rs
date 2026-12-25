@@ -576,6 +576,7 @@ impl Serve {
 const SEND_LIMITS: SendLimits = SendLimits {
     regions: NonZeroU16::new(8).expect("8 is not 0"),
     bytes: NonZeroUsize::new(64 << 10).expect("64 KiB is not 0"),
+    zero_copy_bytes_min: None,
 };
 
 /// Sends back each byte that `stream` receives into a provided buffer, until the end of its stream.

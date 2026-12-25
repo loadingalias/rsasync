@@ -1084,6 +1084,8 @@ impl QueueHandle {
         let state = self.0.lock();
         Accepted {
             bytes: state.progress.accepted,
+            zero_copy_bytes: 0,
+            copied_bytes: 0,
             error: state.error.map(io::Error::from_raw_os_error),
         }
     }

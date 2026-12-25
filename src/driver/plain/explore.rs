@@ -1,7 +1,7 @@
 //! A movable send can finish while another worker registers its wait. The owner of a
 //! sent lease can read progress when it drops, so a locked release would deadlock.
 
-use core::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+use core::num::NonZeroU64;
 use core::task::{Context, Poll};
 
 use super::{Arc, Front, Held, Lease, Payload, QueueHandle, Regions, SendLimits, Want, drained};
@@ -29,10 +29,7 @@ fn a_movable_send_releases_outside_the_lock_and_wakes_a_racing_wait() {
     model.preemption_bound = Some(3);
     model.check(|| {
         let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-        let limits = SendLimits {
-            regions: NonZeroU16::MIN,
-            bytes: NonZeroUsize::MIN,
-        };
+        let limits = SendLimits::default();
         let queue = LocalOwner::new(&budget, 1)
             .unwrap()
             .block_on(async { Arc::new(QueueHandle::new(limits).unwrap()) });

@@ -244,7 +244,7 @@ which R520 and R521 extend for their backends.
 The [table](../../src/table.rs) also supports `Shape::ZeroCopy` and `Shape::Notice` for UDP (R638) and for a stream (R603).
 The model frees a logical send slot at the result. The driver frees the direction and retains the index to identify its notice.
 The close of a stream returns with pending notices, and the stream detaches until its last notice (R611). R604 covers epoll notice ranges.
-With `Config::zero_copy_bytes_min`, one scalar or gathered queue send has one release slot with no consumer (R641).
+With `SendLimits::zero_copy_bytes_min`, one scalar or gathered queue send has one release slot with no consumer (R641).
 The [scalar](https://man7.org/linux/man-pages/man3/io_uring_prep_send_zc.3.html) and [message](https://man7.org/linux/man-pages/man3/io_uring_prep_sendmsg_zc.3.html) contracts put the send result before its notice.
 The native iterator consumes the ring in order. Controlled delivery holds both events by the same identity.
 The consumer can take either future first. The UDP test takes the second release before the second send result.

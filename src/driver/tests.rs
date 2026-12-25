@@ -3369,7 +3369,7 @@ pub(in crate::driver) fn a_budget_refusal_resets_detached_streams_oldest_first_u
     fn refuse(driver: &mut Driver, stream: &mut TcpStream, regions: NonZeroU16) {
         let limits = SendLimits {
             regions,
-            bytes: NonZeroUsize::MIN,
+            ..SendLimits::default()
         };
         let refused = driver
             .set_send_limits(stream, limits, &Budget::new(NonZeroU64::MIN))
@@ -3522,10 +3522,7 @@ pub(in crate::driver) fn pressure_resets_the_oldest_stream_after_its_deadline_re
     assert!(!first.is_reached(clock.now()).unwrap());
     let next = pass_drain_limit(&mut driver, first).unwrap();
     assert!(before.is_reached(next.instant()).unwrap() && next.is_reached(after.instant()).unwrap());
-    let limits = SendLimits {
-        regions: NonZeroU16::MIN,
-        bytes: NonZeroUsize::MIN,
-    };
+    let limits = SendLimits::default();
     let refusal = driver
         .set_send_limits(&mut peer, limits, &Budget::new(NonZeroU64::MIN))
         .unwrap_err();
@@ -3566,8 +3563,8 @@ fn queue_with_a_large_region(driver: &mut Driver, address: IpAddr, log: &Log) ->
     const FILL: usize = 64 << 10;
     let (mut stream, peer) = stream_to_a_receiver(driver, address, Some(1));
     let limits = SendLimits {
-        regions: NonZeroU16::new(64).unwrap(),
-        bytes: NonZeroUsize::new(1 << 20).unwrap(),
+        zero_copy_bytes_min: NonZeroUsize::new(LARGE_REGION),
+        ..SendLimits::default()
     };
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
     driver.set_send_limits(&mut stream, limits, &budget).unwrap();
@@ -3594,22 +3591,26 @@ const LARGE_REGION: usize = 8192;
 #[cfg(linux_kernel)]
 const QUEUED_WITH_A_LARGE_REGION: usize = (64 << 10) + LARGE_REGION + 4096;
 
-/// The send queue sends a region of at least `Config::zero_copy_bytes_min` alone with a zero-copy
-/// send, and the region drops at its release notice, not at its send result. The next send of the
-/// queue does not wait for that notice. The peer reads the bytes of each form in order.
+/// The send queue sends a region of at least `SendLimits::zero_copy_bytes_min` alone with a zero-copy
+/// send, and the region drops at its release notice, not at its send result. The progress then counts
+/// its bytes. The next send of the queue does not wait for that notice. The peer reads the bytes of
+/// each form in order.
 #[cfg(linux_kernel)]
 pub(in crate::driver) fn the_send_queue_sends_a_large_region_with_a_zero_copy_send_and_drops_it_at_its_release(
     backend: Backend,
 ) {
-    let mut driver = suite::driver(
-        Config::new().zero_copy_bytes_min(NonZeroUsize::new(LARGE_REGION)),
-        backend,
-    );
+    let mut driver = suite::driver(Config::new(), backend);
     let log = Log::default();
     let (stream, mut peer) = queue_with_a_large_region(&mut driver, host(), &log);
+    let released = |driver: &mut Driver| {
+        let progress = driver.accepted(&stream).unwrap();
+        // The kernel of one host can copy at the receive, and then sets its flag.
+        progress.zero_copy_bytes + progress.copied_bytes
+    };
     // The kernel took each byte, also of the region after the large one. The peer read no byte,
     // so the release of the large region waits.
     turn_a_while(&mut driver);
+    assert_eq!(released(&mut driver), 0);
     assert!(
         taken(&log).is_empty(),
         "the large region dropped before its release notice"
@@ -3627,12 +3628,11 @@ pub(in crate::driver) fn the_send_queue_sends_a_large_region_with_a_zero_copy_se
         received == numbered(0, QUEUED_WITH_A_LARGE_REGION),
         "the peer read other bytes"
     );
-    let mut released = Vec::new();
-    turn_until(&mut driver, "the release of the large region", |_| {
-        released.extend(taken(&log));
-        !released.is_empty()
+    turn_until(&mut driver, "the release of the large region", |driver| {
+        released(driver) > 0
     });
-    assert_eq!(released, ["released"]);
+    assert_eq!(released(&mut driver), LARGE_REGION as u64);
+    assert_eq!(taken(&log), ["released"]);
     let close = driver.close(stream).unwrap();
     drive(&mut driver, close).unwrap();
     let teardown = driver.teardown().unwrap();
@@ -3649,10 +3649,7 @@ pub(in crate::driver) fn a_gathered_send_keeps_each_lease_until_release_and_copi
         // The first byte waits for its result as the other regions enter the queue. The
         // gathered send and its notice then end on separate turns, even on a fast peer.
         let mut driver = suite::driver(
-            Config::new()
-                .delivery(Delivery::Controlled)
-                .completions_per_turn(1)
-                .zero_copy_bytes_min(NonZeroUsize::new(GATHER)),
+            Config::new().delivery(Delivery::Controlled).completions_per_turn(1),
             backend,
         );
         let (mut stream, mut peer) = stream_to_a_receiver(&mut driver, host(), None);
@@ -3660,6 +3657,7 @@ pub(in crate::driver) fn a_gathered_send_keeps_each_lease_until_release_and_copi
         let limits = SendLimits {
             regions: NonZeroU16::new(17).unwrap(),
             bytes: NonZeroUsize::new(FILL + GATHER).unwrap(),
+            zero_copy_bytes_min: NonZeroUsize::new(GATHER),
         };
         driver.set_send_limits(&mut stream, limits, &budget).unwrap();
         let _full = (!room).then(|| budget.reserve(budget.available()).unwrap());
@@ -3701,16 +3699,14 @@ pub(in crate::driver) fn a_gathered_send_keeps_each_lease_until_release_and_copi
 pub(in crate::driver) fn the_send_queue_sends_the_rest_of_a_large_region_that_went_in_part(backend: Backend) {
     const REGION: usize = 1 << 20;
     const TAIL: usize = 4096;
-    let mut driver = suite::driver(
-        Config::new().zero_copy_bytes_min(NonZeroUsize::new(LARGE_REGION)),
-        backend,
-    );
+    let mut driver = suite::driver(Config::new(), backend);
     let log = Log::default();
     // The peer has the default receive buffer and reads no byte before the check of the part.
     let (mut stream, mut peer) = stream_to_a_receiver(&mut driver, host(), None);
     let limits = SendLimits {
-        regions: NonZeroU16::new(4).unwrap(),
         bytes: NonZeroUsize::new(2 * REGION).unwrap(),
+        zero_copy_bytes_min: NonZeroUsize::new(LARGE_REGION),
+        ..SendLimits::default()
     };
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
     driver.set_send_limits(&mut stream, limits, &budget).unwrap();
@@ -3753,10 +3749,7 @@ pub(in crate::driver) fn the_send_queue_sends_the_rest_of_a_large_region_that_we
 pub(in crate::driver) fn the_send_queue_uses_no_zero_copy_send_while_half_of_the_operation_slots_are_in_use(
     backend: Backend,
 ) {
-    let config = Config::new()
-        .operations(8)
-        .zero_copy_bytes_min(NonZeroUsize::new(LARGE_REGION));
-    let mut driver = suite::driver(config, backend);
+    let mut driver = suite::driver(Config::new().operations(8), backend);
     // Four accepts with no connection hold half of the slots.
     let mut listeners: [TcpListener; 4] = core::array::from_fn(|_| listen(&mut driver, "127.0.0.1:0"));
     let _accepts = listeners.each_mut().map(|listener| driver.accept(listener).unwrap());
@@ -3770,11 +3763,7 @@ pub(in crate::driver) fn the_send_queue_uses_no_zero_copy_send_while_half_of_the
 #[test]
 fn a_send_queue_with_no_free_operation_slot_sends_when_an_operation_ends() {
     let mut driver = driver(Config::new().operations(4));
-    let limits = SendLimits {
-        regions: NonZeroU16::new(4).unwrap(),
-        bytes: NonZeroUsize::new(64 << 10).unwrap(),
-    };
-    let (mut stream, mut peer) = queued(&mut driver, limits);
+    let (mut stream, mut peer) = queued(&mut driver, SendLimits::default());
     let (mut other, _connected) = connected(&mut driver, "127.0.0.1:0");
     // Four accepts with no connection hold each operation slot.
     let mut listeners: [TcpListener; 4] = core::array::from_fn(|_| listen(&mut driver, "127.0.0.1:0"));
@@ -3802,14 +3791,13 @@ fn a_send_queue_with_no_free_operation_slot_sends_when_an_operation_ends() {
 /// no byte.
 #[cfg(linux_kernel)]
 pub(in crate::driver) fn the_send_queue_of_a_stream_to_a_loopback_address_uses_no_zero_copy_send(backend: Backend) {
-    let mut driver = suite::driver(
-        Config::new().zero_copy_bytes_min(NonZeroUsize::new(LARGE_REGION)),
-        backend,
-    );
+    let mut driver = suite::driver(Config::new(), backend);
     let log = Log::default();
     let loopback = IpAddr::V4(core::net::Ipv4Addr::LOCALHOST);
-    let (_stream, _peer) = queue_with_a_large_region(&mut driver, loopback, &log);
+    let (stream, _peer) = queue_with_a_large_region(&mut driver, loopback, &log);
     assert_eq!(taken(&log), ["released"]);
+    let progress = driver.accepted(&stream).unwrap();
+    assert_eq!((progress.zero_copy_bytes, progress.copied_bytes), (0, 0));
     driver.teardown().unwrap();
 }
 
@@ -4222,6 +4210,7 @@ pub(in crate::driver) fn a_cancel_and_a_close_end_the_wait_of_a_selected_receive
 pub(super) const QUEUE: SendLimits = SendLimits {
     regions: NonZeroU16::new(8).unwrap(),
     bytes: NonZeroUsize::new(32 << 20).unwrap(),
+    zero_copy_bytes_min: None,
 };
 
 #[cfg(movable_io)]
