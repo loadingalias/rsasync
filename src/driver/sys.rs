@@ -8,8 +8,8 @@
 //! `include/uapi/asm-generic/fcntl.h` and `include/uapi/asm-generic/poll.h` of Linux 6.1, which
 //! x86_64 and aarch64 both use. The file items agree with `include/uapi/linux/fcntl.h` and
 //! `include/uapi/linux/stat.h` of Linux 6.1 and 7.0. Two open flags have other values on aarch64,
-//! from `arch/arm64/include/uapi/asm/fcntl.h`, and the number of `statx` comes from
-//! `arch/x86/entry/syscalls/syscall_64.tbl` (x86_64) and `include/uapi/asm-generic/unistd.h`
+//! from `arch/arm64/include/uapi/asm/fcntl.h`, and the numbers of `statx` and `rt_sigtimedwait` come
+//! from `arch/x86/entry/syscalls/syscall_64.tbl` (x86_64) and `include/uapi/asm-generic/unistd.h`
 //! (aarch64). `connect` agrees with `sys/socket.h` of glibc and musl.
 
 use core::ffi::{c_int, c_long, c_short, c_uint, c_ulong, c_void};
@@ -116,10 +116,18 @@ pub(super) const SYS_STATX: c_long = 332;
 #[cfg(target_arch = "aarch64")]
 pub(super) const SYS_STATX: c_long = 291;
 
+/// `rt_sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *timeout, size_t
+/// sigsetsize)`, with a set of 8 bytes and two 64-bit words in a `struct timespec`.
+#[cfg(target_arch = "x86_64")]
+pub(super) const SYS_RT_SIGTIMEDWAIT: c_long = 128;
+#[cfg(target_arch = "aarch64")]
+pub(super) const SYS_RT_SIGTIMEDWAIT: c_long = 137;
+
 #[expect(unsafe_code, reason = "the C library of each Linux target gives this function")]
 unsafe extern "C" {
-    /// `long syscall(long number, ...)`, for `statx`, which older C libraries do not have. It
-    /// returns -1 and sets `errno` on failure.
+    /// `long syscall(long number, ...)`, for `statx`, which older C libraries do not have, and for
+    /// `rt_sigtimedwait`, whose C function Bionic gives only from API 23. It returns -1 and sets
+    /// `errno` on failure.
     pub(super) fn syscall(number: c_long, ...) -> c_long;
 }
 
@@ -149,7 +157,4 @@ unsafe extern "C" {
     pub(super) fn sendfile(out_fd: c_int, in_fd: c_int, offset: *mut i64, count: usize) -> isize;
     /// `int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset)`.
     pub(super) fn pthread_sigmask(how: c_int, set: *const SignalSet, oldset: *mut SignalSet) -> c_int;
-    /// `int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *timeout)`,
-    /// with two 64-bit words in a `struct timespec`.
-    pub(super) fn sigtimedwait(set: *const SignalSet, info: *mut c_void, timeout: *const [i64; 2]) -> c_int;
 }

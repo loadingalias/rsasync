@@ -440,10 +440,16 @@ fn send_file(socket: BorrowedFd<'_>, file: BorrowedFd<'_>, mut offset: i64, len:
     let sent = unsafe { sys::sendfile(socket.as_raw_fd(), file.as_raw_fd(), &raw mut offset, len as usize) };
     let sent = super::poller::counted(sent);
     if mask[0] & pipe[0] == 0 {
-        let no_time = [0; 2];
+        let no_time = [0_i64; 2];
         // SAFETY: the calls read the sets and the time.
         unsafe {
-            sys::sigtimedwait(&raw const pipe, ptr::null_mut(), &raw const no_time);
+            sys::syscall(
+                sys::SYS_RT_SIGTIMEDWAIT,
+                &raw const pipe,
+                ptr::null_mut::<core::ffi::c_void>(),
+                &raw const no_time,
+                size_of::<u64>(),
+            );
             sys::pthread_sigmask(sys::SIG_SETMASK, &raw const mask, ptr::null_mut());
         }
     }
