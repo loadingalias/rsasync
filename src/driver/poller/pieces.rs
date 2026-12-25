@@ -21,12 +21,14 @@ use core::ffi::c_int;
 use core::num::NonZeroU16;
 use core::ptr;
 use core::sync::atomic::{AtomicU16, Ordering};
-use std::os::fd::{BorrowedFd, RawFd};
+use core::time::Duration;
+use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
+use std::thread;
 
 use rssocket::option;
 use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr, SOL_SOCKET, sendmsg};
 
-use super::{counted, pointer};
+use super::{RETRY_US_FIRST, call, counted, pointer, sys};
 use crate::uring::Sqe;
 use crate::uring::sys as ring;
 
@@ -101,6 +103,50 @@ pub(super) unsafe fn send(sqe: &Sqe, piece: NonZeroU16) -> Result<i32, i32> {
         }
     }
     Ok(i32::try_from(sent).unwrap_or(i32::MAX))
+}
+
+/// Sends at most `len` bytes of `file` from `offset` on the stream `socket`, in calls as those of
+/// [`send`], with no wait for room. The thread can wait for the reads of the file. Gives the exact
+/// count of the bytes that went, which is 0 at the end of the file, or the error of the first call.
+///
+/// The process reads the bytes, because XNU `sendfile` can stop the network of other programs. It
+/// waits without a limit while the system has no free network buffer (`alloc_sendpkt` of
+/// `bsd/kern/uipc_syscalls.c`). After 5 s of such a wait, the kernel disconnects all sockets of the
+/// process whose sockets hold the most bytes (`mbuf_watchdog_defunct` of `bsd/kern/uipc_mbuf.c`). A
+/// send gives `ENOBUFS` in place of that wait.
+#[expect(unsafe_code, reason = "the read writes an array of this function")]
+pub(in crate::driver) fn send_file(
+    socket: BorrowedFd<'_>,
+    file: BorrowedFd<'_>,
+    offset: i64,
+    len: u32,
+) -> Result<i32, i32> {
+    let mut buffer = [0_u8; PIECE as usize];
+    let piece = Mark::default().get(socket).map_or(PIECE, NonZeroU16::get);
+    let mut sent = 0;
+    while sent < len {
+        let place = offset.saturating_add(sent.into());
+        let size = usize::from(piece).min((len - sent) as usize);
+        // SAFETY: `size` is at most the length of the array.
+        let read = counted(unsafe { sys::pread(file.as_raw_fd(), buffer.as_mut_ptr().cast(), size, place) });
+        let read = match read {
+            Ok(read) if read > 0 => read.cast_unsigned(),
+            // The next step meets the end or the error, after the count of this one.
+            Err(errno) if sent == 0 => return Err(errno),
+            _ => break,
+        };
+        match call(&Sqe::send(socket.as_raw_fd(), buffer.as_ptr(), read), None) {
+            Ok(taken) => sent += taken.cast_unsigned(),
+            Err(_) if sent > 0 => break,
+            // No event tells when the kernel has memory again, so this thread waits.
+            Err(sys::ENOBUFS | sys::ENOMEM) => {
+                thread::sleep(Duration::from_micros(RETRY_US_FIRST));
+                return Err(sys::EAGAIN);
+            }
+            Err(errno) => return Err(errno),
+        }
+    }
+    Ok(sent.cast_signed())
 }
 
 /// The regions of a stream send entry, and the place of its next call.

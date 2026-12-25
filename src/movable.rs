@@ -385,6 +385,18 @@ impl TcpStream {
         admit(&self.socket, &self.write, self.queue.as_ref(), lease)
     }
 
+    /// Admits `range` of a file to the send queue, as
+    /// [`local::TcpStream::admit_file`](crate::local::TcpStream::admit_file) does. Gives the offset
+    /// after its last byte. [`File::range`] makes a range.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with the range, as for `local::TcpStream::admit_file`.
+    #[cfg(unix)]
+    pub fn admit_file(&mut self, range: driver::FileRange) -> Result<u64, Refused<driver::FileRange>> {
+        admit_file(&self.socket, &self.write, self.queue.as_ref(), range)
+    }
+
     /// Sends from the memory of the caller with no wait, as
     /// [`Driver::send_now`](crate::driver::Driver::send_now) does.
     #[cfg(all(unix, adapter_io))]
@@ -1273,6 +1285,16 @@ impl WriteHalf<'_> {
         admit(self.socket, self.write, self.queue, lease)
     }
 
+    /// Admits `range` of a file to the send queue, as [`TcpStream::admit_file`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::admit_file`].
+    #[cfg(unix)]
+    pub fn admit_file(&mut self, range: driver::FileRange) -> Result<u64, Refused<driver::FileRange>> {
+        admit_file(self.socket, self.write, self.queue, range)
+    }
+
     /// The progress of the send queue, as [`TcpStream::accepted`] gives it.
     ///
     /// # Errors
@@ -1379,6 +1401,20 @@ fn admit(
         return Refused::err(driver::Reason::Unsupported, lease);
     };
     submit_any(lease, |driver, lease| queue.admit(driver, socket, write, lease))
+}
+
+/// Admits `range` to the send queue `queue` of `socket`, whose write direction is `write`.
+#[cfg(unix)]
+fn admit_file(
+    socket: &PlainFd,
+    write: &Direction,
+    queue: Option<&QueueHandle>,
+    range: driver::FileRange,
+) -> Result<u64, Refused<driver::FileRange>> {
+    let Some(queue) = queue else {
+        return Refused::err(driver::Reason::Unsupported, range);
+    };
+    submit_any(range, |driver, range| queue.admit_file(driver, socket, write, range))
 }
 
 /// The progress of the send queue `queue`, or `Unsupported` with no queue.

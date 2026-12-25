@@ -1,7 +1,8 @@
 //! The declarations of the wake descriptor, `eventfd`, of `poll`, which the probe of the
-//! descriptor uses, of `fcntl`, which the adoption of a pipe end uses, of the file calls, of
-//! `connect`, which the poller and IPC streams use, and of `syscall`, from the C library, glibc
-//! or musl. Child processes have their own declarations (`process/sys.rs`).
+//! descriptor and the poller use, of `fcntl`, which the adoption of a pipe end uses, of the file
+//! calls, of `connect`, which the poller and IPC streams use, of `sendfile` and the signal mask,
+//! which a job of a file range uses, and of `syscall`, from the C library, glibc or musl. Child
+//! processes have their own declarations (`process/sys.rs`).
 //!
 //! Each item agrees with `sys/eventfd.h`, `poll.h`, and `fcntl.h` of glibc and musl, and with
 //! `include/uapi/asm-generic/fcntl.h` and `include/uapi/asm-generic/poll.h` of Linux 6.1, which
@@ -11,7 +12,7 @@
 //! `arch/x86/entry/syscalls/syscall_64.tbl` (x86_64) and `include/uapi/asm-generic/unistd.h`
 //! (aarch64). `connect` agrees with `sys/socket.h` of glibc and musl.
 
-use core::ffi::{c_int, c_long, c_short, c_uint, c_ulong};
+use core::ffi::{c_int, c_long, c_short, c_uint, c_ulong, c_void};
 
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
@@ -125,8 +126,30 @@ unsafe extern "C" {
 #[expect(unsafe_code, reason = "the C library of each Linux target gives this function")]
 unsafe extern "C" {
     /// `int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen)`.
-    pub(super) fn connect(sockfd: c_int, addr: *const core::ffi::c_void, addrlen: c_uint) -> c_int;
+    pub(super) fn connect(sockfd: c_int, addr: *const c_void, addrlen: c_uint) -> c_int;
 
     /// `int shutdown(int sockfd, int how)`.
     pub(super) fn shutdown(sockfd: c_int, how: c_int) -> c_int;
+}
+
+/// A `sigset_t` of 1,024 bits, as glibc and musl have it. Signal `n` has the bit `n - 1`. Bionic
+/// uses the first word.
+pub(super) type SignalSet = [u64; 16];
+
+/// `SIGPIPE`, and the operations of `pthread_sigmask` (`include/uapi/asm-generic/signal.h` and
+/// `signal-defs.h`).
+pub(super) const SIGPIPE: u32 = 13;
+pub(super) const SIG_BLOCK: c_int = 0;
+pub(super) const SIG_SETMASK: c_int = 2;
+
+#[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
+unsafe extern "C" {
+    /// `ssize_t sendfile(int out_fd, int in_fd, off_t *offset, size_t count)`, with a 64-bit
+    /// `off_t` on both targets.
+    pub(super) fn sendfile(out_fd: c_int, in_fd: c_int, offset: *mut i64, count: usize) -> isize;
+    /// `int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset)`.
+    pub(super) fn pthread_sigmask(how: c_int, set: *const SignalSet, oldset: *mut SignalSet) -> c_int;
+    /// `int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *timeout)`,
+    /// with two 64-bit words in a `struct timespec`.
+    pub(super) fn sigtimedwait(set: *const SignalSet, info: *mut c_void, timeout: *const [i64; 2]) -> c_int;
 }

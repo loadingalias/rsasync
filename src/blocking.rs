@@ -748,29 +748,39 @@ impl Submitter {
     /// one-shot, and the memory of the job now, so sending the job cannot fail. A drop of the
     /// reservation gives them back. It never waits.
     pub(crate) fn reserve<J: Job>(&self) -> Result<Reservation<J>, Reason> {
-        let shared = &self.0;
         // Ordering: `Acquire` reads the release of the stop.
+        if self.0.stopped.load(Ordering::Acquire) {
+            return Err(Reason::Ended);
+        }
+        let slot = self.0.slots.reserve(1).map_err(|_| Reason::Full)?;
+        let memory = self
+            .0
+            .memory
+            .reserve(Reservation::<J>::SIZE as u64)
+            .map_err(Reason::Budget)?;
+        self.reserve_in(slot, memory)
+    }
+
+    /// A wait for a job slot, in the order of the waits, for [`reserve_in`](Self::reserve_in).
+    /// While it waits, [`reserve`](Self::reserve) gives [`Reason::Full`].
+    #[cfg(all(io_driver, unix))]
+    pub(crate) fn slot(&self) -> crate::capacity::Acquirer {
+        self.0.slots.acquirer()
+    }
+
+    /// Admits one job as [`reserve`](Self::reserve) does, in the job slot `slot` of this service.
+    /// `memory` holds the [`SIZE`](Reservation::SIZE) of the job, or no unit when the caller holds
+    /// that charge while its jobs run.
+    pub(crate) fn reserve_in<J: Job>(&self, slot: Permit, mut memory: Permit) -> Result<Reservation<J>, Reason> {
+        let shared = &self.0;
+        // The stop can come during the wait for the slot.
         if shared.stopped.load(Ordering::Acquire) {
             return Err(Reason::Ended);
         }
         Shared::live(shared)?;
-        let Ok(slot) = shared.slots.reserve(1) else {
-            return Err(Reason::Full);
-        };
-        let size = u64::try_from(size_of::<Task<J>>()).unwrap_or(u64::MAX);
-        let memory = shared.memory.reserve(size).map_err(Reason::Budget)?;
-        let (reply, waiter) = match oneshot::channel(&shared.memory) {
-            Ok(pair) => pair,
-            Err(channel::Refused::Budget(exhausted)) => return Err(Reason::Budget(exhausted)),
-            Err(channel::Refused::Allocation) => return Err(Reason::Allocation),
-            // A one-shot refuses its budget, or a size above `u64::MAX`, which no budget has.
-            Err(_) => {
-                return Err(Reason::Budget(Exhausted {
-                    requested: u64::MAX,
-                    available: shared.memory.available(),
-                }));
-            }
-        };
+        let reply = memory.amount().min(Reservation::<J>::REPLY as u64);
+        let reply = memory.split(reply).map_err(Reason::Budget)?;
+        let (reply, waiter) = oneshot::with_charge(reply).map_err(|_| Reason::Allocation)?;
         let task = Box::try_new_uninit().map_err(|_| Reason::Allocation)?;
         Ok(Reservation {
             shared: Arc::clone(shared),
@@ -796,6 +806,12 @@ pub(crate) struct Reservation<J: Job> {
 }
 
 impl<J: Job> Reservation<J> {
+    /// The memory of the one-shot of a job, which can outlive its task.
+    const REPLY: usize = oneshot::size::<Result<J::Output, Failed>>();
+
+    /// The memory of one job: its task, and the one-shot of its result.
+    pub(crate) const SIZE: usize = size_of::<Task<J>>() + Self::REPLY;
+
     /// Sends `job` to the service, and gives the waiter of its result.
     pub(crate) fn send(self, job: J) -> Waiter<J::Output> {
         let task = Box::write(

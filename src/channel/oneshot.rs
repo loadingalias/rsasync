@@ -274,7 +274,7 @@ pub(crate) const fn size<T>() -> usize {
 
 /// Makes a one-shot channel whose shared state `charge` pays for. The caller reserved at least
 /// [`size`] units for it. A refusal of the allocator ends the charge.
-#[cfg(feature = "local")]
+#[cfg(feature = "std")]
 pub(crate) fn with_charge<T>(charge: Permit) -> Result<(Sender<T>, Receiver<T>), AllocError> {
     let receiver = Receiver::with_charge(charge)?;
     Ok((receiver.start(), receiver))

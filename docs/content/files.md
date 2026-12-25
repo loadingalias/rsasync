@@ -98,6 +98,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::rename(from, to)` | Nothing | `io::Result<()>` | `Refused<()>` |
 | `Driver::rename_in(&directory, from, to)` | The directory, shared | `io::Result<()>` | `Refused<()>` |
 | `Driver::unlink(path)` | Nothing | `io::Result<()>` | `Refused<()>` |
+| `Driver::file_range(&file, range)`, on Linux and macOS | Nothing | `io::Result<FileRange>`, at once: a range of the bytes of the file, for the send queue of a stream. See [Send a file](tcp.md#send-a-file) | None |
 | `Driver::open_directory(path)` | Nothing | `io::Result<Directory>` | `Refused<()>` |
 | `Driver::sync_directory(&directory)` | The directory, shared | `io::Result<()>` | `Refused<()>` |
 | `Driver::close_file(file)` | Takes the file | `()`. See [Close](#close) | `Refused<File>` |
@@ -434,6 +435,9 @@ its future.
 operation whose future dropped, and then closes the descriptor. A close makes nothing durable: sync
 before it. `Driver::close_directory` closes a directory in the same way.
 
+A close does not wait for a [range of the file that a stream sends](tcp.md#send-a-file). The range
+keeps a descriptor of the file open until its last byte went.
+
 ## Use files from a task
 
 A task of a [runtime](runtime.md) owner uses `rsasync::local::File` and
@@ -449,6 +453,7 @@ operation of the file ends.
 | `file.len()`, `set_len(len)` | `Driver::file_len`, `set_file_len` |
 | `file.allocate`, `punch_hole` | `Driver::allocate`, `punch_hole` |
 | `file.sync(mode)`, `directory.sync()` | `Driver::sync`, `sync_directory` |
+| `file.range(range)`, on Linux and macOS | `Driver::file_range` |
 | `rename(from, to)`, `unlink(path)` | `Driver::rename`, `unlink` |
 | `file.close()`, `directory.close()` | `Driver::close_file`, `close_directory` |
 

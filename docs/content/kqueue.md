@@ -41,6 +41,7 @@ kqueue reports its socket ready.
 | UDP batches: `send_batch` and `recv_batch` | One `sendmsg` or `recvmsg` for each datagram, in order. A batch stops at the first datagram that the kernel does not take, and its report counts the datagrams before it |
 | Bind and listen (`Call::Bind`, `Call::BindUdp`, and `Driver::bind_ipc`) | System calls on the thread of the driver (`Route::SystemCall`) |
 | Files and directories (`Call::File`, `Call::SetFileLen`) | A job of your [blocking service](blocking-service.md), with positional calls, because kqueue cannot wait on a regular file (`Route::BlockingService`). See [Files](#files) |
+| A [file that a stream sends](tcp.md#send-a-file) (`Call::SendFile`) | kqueue waits for room in the socket, then a job of your blocking service reads the file and sends the bytes (`Route::BlockingService`). See [Stream sends](#stream-sends) |
 | Spawn of a [child](processes.md) | A job of your blocking service, as on Linux |
 | The exit of a child (`Call::WaitChild`) | kqueue waits for the exit event of the process (`EVFILT_PROC` with `NOTE_EXIT`), then one nonblocking `waitid` (`Route::Poll`). A registration that finds no process is the exit event. When the status is not ready yet, a one-shot kqueue timer waits from 100 µs, doubling up to 10 ms, and the wait repeats each 10 ms until the status comes ([Wait for the exit](processes.md#wait-for-the-exit)) |
 | [Signals](signals.md) | The handler writes the wake pipe of the home |
@@ -74,6 +75,12 @@ or not at all.
 The calls exist because macOS can refuse network memory after it took a part of a larger call, and
 it then gives no count. A call of at most 16 KiB also keeps the send buffer full enough for macOS
 to make the buffer of a TCP stream larger, as one large call does.
+
+A [range of a file](tcp.md#send-a-file) goes in the same calls. Its job reads at most 16 KiB of the
+file, sends them, and goes on until the socket has no more room. The driver does not use `sendfile`
+of macOS. When macOS has no free network memory, that call waits in the kernel. After 5 s of such a
+wait, macOS disconnects the sockets of the process that holds the most network memory, which can be
+another process.
 
 ## UDP has no segmentation offload
 

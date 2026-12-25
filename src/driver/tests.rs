@@ -1041,6 +1041,22 @@ pub(crate) fn numbered(start: usize, len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// An open file of `bytes` for the file ranges. It has no name, so nothing of it stays after the
+/// test.
+#[cfg(unix)]
+pub(crate) fn unnamed_file(bytes: &[u8]) -> Arc<File> {
+    let path = std::env::temp_dir().join(format!("rsasync-range-{}", std::process::id()));
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .expect("the test makes its file");
+    std::fs::remove_file(&path).expect("the test removes the name of its file");
+    file.write_all(bytes).expect("the volume has room");
+    Arc::new(file)
+}
+
 /// A listener of the driver at `address`, with the default options.
 fn listen(driver: &mut Driver, address: &str) -> TcpListener {
     let address = address.parse().expect("the test gives a socket address");
@@ -1220,7 +1236,7 @@ fn incremental_streams_preserve_a_dropped_receive_through_eof_and_teardown() {
 
 /// A stream of the driver that a listener at `address` accepted, and its peer. The listener is
 /// closed.
-fn connected(driver: &mut Driver, address: &str) -> (TcpStream, std::net::TcpStream) {
+pub(super) fn connected(driver: &mut Driver, address: &str) -> (TcpStream, std::net::TcpStream) {
     let mut listener = listen(driver, address);
     let peer = std::net::TcpStream::connect(listener.local_addr()).expect("the peer connects");
     let accept = driver.accept(&mut listener).expect("the test driver has room");
@@ -4184,7 +4200,7 @@ pub(in crate::driver) fn a_cancel_and_a_close_end_the_wait_of_a_selected_receive
 }
 
 /// The limits of the send queues of the tests: 8 regions and 32 MiB.
-const QUEUE: SendLimits = SendLimits {
+pub(super) const QUEUE: SendLimits = SendLimits {
     regions: NonZeroU16::new(8).unwrap(),
     bytes: NonZeroUsize::new(32 << 20).unwrap(),
 };
@@ -4229,6 +4245,7 @@ fn a_send_queue_accepts_its_last_offset_and_never_waits_for_an_offset_that_would
     let mut progress = SendProgress {
         admitted: u64::MAX - 1,
         accepted: u64::MAX - 1 - u64::from(QUEUE.regions.get()),
+        files: 0,
         regions: usize::from(QUEUE.regions.get()),
     };
     assert!(progress.ready(QUEUE, Want::Room(1), None).is_none());
@@ -4246,7 +4263,7 @@ fn accepted(driver: &mut Driver, stream: &TcpStream) -> u64 {
 }
 
 /// Turns `driver` until `done` holds, at most until the bound of a test loop.
-fn turn_until(driver: &mut Driver, what: &str, mut done: impl FnMut(&mut Driver) -> bool) {
+pub(super) fn turn_until(driver: &mut Driver, what: &str, mut done: impl FnMut(&mut Driver) -> bool) {
     let bound = Bound::new();
     while !done(driver) {
         if !driver.turn().expect("a turn of the test driver works").more() && !done(driver) {
@@ -4256,7 +4273,7 @@ fn turn_until(driver: &mut Driver, what: &str, mut done: impl FnMut(&mut Driver)
 }
 
 /// Turns `driver` for about 100 ms, so that the kernel takes what it can.
-fn turn_a_while(driver: &mut Driver) {
+pub(super) fn turn_a_while(driver: &mut Driver) {
     for _ in 0..20 {
         driver.turn().expect("a turn of the test driver works");
         thread::sleep(core::time::Duration::from_millis(5));
@@ -4264,7 +4281,7 @@ fn turn_a_while(driver: &mut Driver) {
 }
 
 /// A stream with a send queue and a send buffer of 64 KiB, and its peer, which reads with a bound.
-fn queued(driver: &mut Driver, limits: SendLimits) -> (TcpStream, std::net::TcpStream) {
+pub(super) fn queued(driver: &mut Driver, limits: SendLimits) -> (TcpStream, std::net::TcpStream) {
     let (mut stream, peer) = connected(driver, "127.0.0.1:0");
     peer.set_read_timeout(Some(WAIT_MAX)).unwrap();
     let small = TcpOptions {

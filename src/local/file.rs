@@ -68,6 +68,18 @@ impl File {
         self.inner.resource.alignment()
     }
 
+    /// `range` of the bytes of the file, for the send queue of a stream
+    /// ([`TcpStream::admit_file`](super::TcpStream::admit_file)), as [`Driver::file_range`] gives
+    /// it. The range keeps the descriptor open, also after the close of the file.
+    ///
+    /// # Errors
+    ///
+    /// As for `Driver::file_range`, plus `NotFound` when no driver runs on this thread.
+    #[cfg(unix)]
+    pub fn range(&self, range: core::ops::Range<u64>) -> io::Result<driver::FileRange> {
+        super::call(|driver| driver.file_range(&self.inner.resource, range))
+    }
+
     /// Reads into the capacity of `buffer` after its initialized bytes, from `offset`, as
     /// [`Driver::read_at`] does.
     ///

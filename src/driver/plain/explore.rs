@@ -4,7 +4,7 @@
 use core::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use core::task::{Context, Poll};
 
-use super::{Arc, Held, Lease, Payload, QueueHandle, Regions, SendLimits, Want, drained};
+use super::{Arc, Front, Held, Lease, Payload, QueueHandle, Regions, SendLimits, Want, drained};
 use crate::capacity::Budget;
 use crate::task::LocalOwner;
 use crate::wait::tests::counter;
@@ -43,10 +43,15 @@ fn a_movable_send_releases_outside_the_lock_and_wakes_a_racing_wait() {
         let mut regions = core::mem::replace(&mut state.spare, Regions::with_capacity(0));
         drop(state);
         regions.push(Lease::from_owner(Owner(Arc::clone(&queue)), 1).unwrap());
+        let front = Front {
+            regions,
+            #[cfg(unix)]
+            file: None,
+        };
         let home = Arc::clone(&queue.0);
         let done = loom::thread::spawn(move || {
             let mut held = Held {
-                payload: Payload::Queued { regions, queue: home },
+                payload: Payload::Queued { front, queue: home },
                 ..Held::default()
             };
             assert!(!drained(&mut held, 1));

@@ -73,9 +73,18 @@ fn handler_of(signal: c_int) -> usize {
 }
 
 /// Sets the disposition of `signal` to `SIG_IGN` in this test process.
-#[expect(unsafe_code, reason = "the call reads only the structure that it gets")]
 pub(in crate::driver) fn ignore(signal: c_int) {
-    let action = SigAction::new(SIG_IGN, 0);
+    set_handler(signal, SIG_IGN);
+}
+
+/// Sets the disposition of `signal` to `SIG_DFL` (0) in this test process.
+pub(in crate::driver) fn use_default(signal: c_int) {
+    set_handler(signal, 0);
+}
+
+#[expect(unsafe_code, reason = "the call reads only the structure that it gets")]
+fn set_handler(signal: c_int, handler: usize) {
+    let action = SigAction::new(handler, 0);
     // SAFETY: `action` is a valid structure for the call.
     let result = unsafe { sigaction(signal, &raw const action, core::ptr::null_mut()) };
     assert_eq!(result, 0);
@@ -250,13 +259,9 @@ fn the_handler_takes_no_lock() {
 /// macOS keeps its read end open while a stream or a handle lives.
 #[cfg(target_vendor = "apple")]
 #[test]
-#[expect(unsafe_code, reason = "the call changes only the disposition of `SIGPIPE`")]
 fn a_stream_and_a_wake_handle_that_outlive_their_driver_raise_no_sigpipe() {
-    const SIGPIPE: c_int = 13;
-    let action = SigAction::new(0, 0);
-    // SAFETY: `action` is a valid structure for the call, and the test process alone has it.
-    let result = unsafe { sigaction(SIGPIPE, &raw const action, core::ptr::null_mut()) };
-    assert_eq!(result, 0);
+    // `SIGPIPE`.
+    use_default(13);
     let mut driver = Driver::new(Config::new()).unwrap();
     let wake = driver.wake_handle();
     let stream = stream(&mut driver, Signal::TERMINATE);

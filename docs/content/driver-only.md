@@ -8,7 +8,8 @@ See [TCP](tcp.md), [UDP](udp.md), [IPC streams](ipc-streams.md), [pipes](pipes.m
 
 Check [platform support](platform-support.md#native-operations) and read the [capability report](capability-report.md) before the first operation.
 Supply a [blocking service](blocking-service.md) for any call that uses `Route::BlockingService`.
-Examples include file operations on epoll and kqueue, and [length changes](files.md#length-and-space) on Linux before 6.9.
+Examples include file operations on epoll and kqueue, [length changes](files.md#length-and-space) on Linux before 6.9,
+and a [file that a stream sends](tcp.md#send-a-file).
 See [Windows file routes](iocp.md#files) for IOCP and IoRing.
 
 ## Run the example
@@ -101,12 +102,16 @@ let mut driver = Driver::new(Config::new())?;
 // Submit operations here, and keep their futures.
 loop {
     let turn = driver.turn()?;
+    // Poll your futures here, and stop when your work is done.
     if !turn.more() {
         driver.wait()?;
     }
-    // Stop when your work is done.
 }
 ```
+
+Poll after the turn and before the wait. The turn can end your last operation, and then nothing ends
+the wait. For a [send queue](tcp.md#send-in-order-through-a-queue), read the progress there, because
+its sends have no future.
 
 A turn stops at its bound. If more completions are ready, `Turn::more()` gives `true`, and the next
 turn gives them. So a turn always returns soon, and your loop can do other work between turns.
@@ -140,11 +145,11 @@ loop {
     // 1. Poll the futures of your operations.
     // 2. Take the work that other threads gave to this loop.
     // 3. Run each timer that is due, and find the deadline of the next one.
+    // 4. Stop when your work is done.
     let next_timer = Deadline::at(clock.now().checked_add(Duration::from_millis(250))?);
     if !turn.more() {
         driver.wait_until(next_timer, clock)?;
     }
-    // Stop when your work is done.
 }
 ```
 

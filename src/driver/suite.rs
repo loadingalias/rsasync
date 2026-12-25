@@ -123,6 +123,9 @@
 //!     `a_close_with_queued_regions_ends_and_gives_back_each_region_once`,
 //!     `a_teardown_with_queued_regions_ends_and_gives_back_each_region_once`, and
 //!     `a_send_error_of_the_queue_keeps_its_prefix_and_fails_the_write_direction`.
+//!   - The file ranges of the send queue, on Linux and macOS:
+//!     `a_teardown_with_queued_file_ranges_ends_and_lets_go_of_the_file`, the cases of both surfaces
+//!     (`movable::tests::surfaces`), and `range::tests`.
 //!   - Accept, connect, receive, send, and close (`law`): the cases of their abandoned and failed
 //!     forms.
 //!   - Vectored send (`law`): `a_vectored_send_gives_its_exact_progress_across_regions`.
@@ -627,6 +630,8 @@ mod operation {
         tests => a_full_send_queue_refuses_with_the_region_and_keeps_the_order_of_the_calls,
         tests => a_close_with_queued_regions_ends_and_gives_back_each_region_once,
         tests => a_teardown_with_queued_regions_ends_and_gives_back_each_region_once,
+        #[cfg(unix)]
+        range::tests => a_teardown_with_queued_file_ranges_ends_and_lets_go_of_the_file,
         tests => a_send_error_of_the_queue_keeps_its_prefix_and_fails_the_write_direction,
         tests => a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
         tests => a_batch_receive_with_no_free_buffer_waits_until_a_buffer_returns,

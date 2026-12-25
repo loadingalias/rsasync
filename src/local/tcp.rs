@@ -25,6 +25,8 @@ use super::{
     submit,
 };
 use crate::buffer::{Backing, Lease};
+#[cfg(unix)]
+use crate::driver::FileRange;
 use crate::driver::{
     self, Accepted, Cleanup, Closed, Driver, Reason, Refused, Regions, SendLimits, Shared, TcpOptions,
 };
@@ -572,6 +574,69 @@ impl TcpStream {
     /// again only if [`TcpStream::room`] succeeds.
     pub fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
         super::admit(self.inner.resource.as_mut(), lease)
+    }
+
+    /// Admits `range` of a file to the send queue, as
+    /// [`Driver::admit_file`](crate::driver::Driver::admit_file) does: the bytes of the file go after
+    /// each earlier admitted byte. On Linux, the process copies none of them. Gives the offset after
+    /// the last byte of the range. [`File::range`](super::File::range) makes a range, and
+    /// [`FileRange::new`] makes one from each other descriptor. The stream needs a send queue
+    /// ([`TcpStream::set_send_limits`]).
+    ///
+    /// ```
+    /// use std::error::Error;
+    /// use std::path::Path;
+    ///
+    /// use rsasync::buffer::Lease;
+    /// use rsasync::driver::OpenOptions;
+    /// use rsasync::local::{File, TcpStream};
+    ///
+    /// /// Sends the head of a response, and then the file at `path` as its body.
+    /// async fn respond(stream: &mut TcpStream, path: &Path) -> Result<(), Box<dyn Error>> {
+    ///     let file = File::open(path, OpenOptions::new().read(true))?.await??;
+    ///     let len = file.len()?.await??;
+    ///
+    ///     let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\r\n");
+    ///     stream.admit(Lease::from(head.into_bytes()))?;
+    ///     let end = stream.admit_file(file.range(0..len)?)?;
+    ///     // The queue sends with no wait too. This wait gives an error of the file or of the peer.
+    ///     stream.settled(end).await?;
+    ///     Ok(())
+    /// }
+    /// # use core::num::{NonZeroU16, NonZeroUsize};
+    /// # use std::io::Read as _;
+    /// # use rsasync::driver::{SendLimits, TcpOptions};
+    /// # use rsasync::runtime::Runtime;
+    /// # fn main() -> Result<(), Box<dyn Error>> {
+    /// # let path = std::env::temp_dir().join(format!("rsasync-admit-file-{}", std::process::id()));
+    /// # std::fs::write(&path, b"body")?;
+    /// # let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    /// # let (address, file) = (listener.local_addr()?, path.clone());
+    /// # Runtime::builder().build()?.block_on(async move {
+    /// #     let mut stream = TcpStream::connect(address, TcpOptions::default())?.await??;
+    /// #     let regions = NonZeroU16::new(64).unwrap();
+    /// #     let bytes = NonZeroUsize::new(1 << 20).unwrap();
+    /// #     stream.set_send_limits(SendLimits { regions, bytes })?;
+    /// #     respond(&mut stream, &file).await?;
+    /// #     stream.close()?.await?;
+    /// #     Ok::<(), Box<dyn Error>>(())
+    /// # })??;
+    /// # let mut received = String::new();
+    /// # listener.accept()?.0.read_to_string(&mut received)?;
+    /// # assert_eq!(received, "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nbody");
+    /// # std::fs::remove_file(&path)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A refusal returns the range and the reason from `Driver::admit_file`: for example
+    /// `Reason::Blocking` when the runtime has no blocking service. For `Reason::Full`, try again
+    /// only if [`TcpStream::room`] succeeds. [`TcpStream::accepted`] gives an error of the file.
+    #[cfg(unix)]
+    pub fn admit_file(&mut self, range: FileRange) -> Result<u64, Refused<FileRange>> {
+        super::admit_file(self.inner.resource.as_mut(), range)
     }
 
     /// Sends from the memory of the caller with no wait, as [`Driver::send_now`] does.

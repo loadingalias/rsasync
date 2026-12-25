@@ -32,6 +32,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::peer_addr(&stream)`, `Driver::local_addr(&stream)` | Nothing | `io::Result<SocketAddr>`, at once. See [The addresses of a stream](#the-addresses-of-a-stream) | None |
 | `Driver::set_send_limits(&mut writer, limits, &budget)` | Nothing | `()`, at once: the stream has a send queue. See [Send in order through a queue](#send-in-order-through-a-queue) | `Refused<()>` |
 | `Driver::admit(&mut writer, lease)` | Nothing | `u64`, at once: the offset after the last byte of the lease | `Refused<Lease>`, with the lease |
+| `Driver::admit_file(&mut writer, range)` | Nothing | `u64`, at once: the offset after the last byte of a range of a file. On Linux and macOS. See [Send a file](#send-a-file) | `Refused<FileRange>`, with the range |
 | `Driver::accepted(&writer)` | Nothing | `io::Result<Accepted>`, at once, with no system call | None |
 | `Driver::poll_room(&mut writer, len, cx)`, `Driver::poll_settled(&mut writer, end, cx)` | Nothing | `Poll<io::Result<()>>` | None |
 
@@ -315,7 +316,8 @@ A close cancels any send that still runs.
    region went in full when `bytes` reaches its offset.
 4. To wait, poll `Driver::poll_room(&mut stream, len, cx)` for room for a region of `len` bytes,
    or `Driver::poll_settled(&mut stream, end, cx)` until `bytes` reaches `end`. A wait submits
-   nothing, and a drop of it changes nothing: the queue sends on.
+   nothing, and a drop of it changes nothing: the queue sends on. In your own loop, poll it after
+   each turn and before `Driver::wait`, because a turn can end the last send.
 
 On io_uring, set `Config::zero_copy_bytes_min(NonZeroUsize::new(65_536))` to select [zero-copy sends](#request-a-zero-copy-send) on eligible TCP streams.
 The setting also applies if the driver falls back to [epoll](epoll.md#zero-copy-sends). Measure your workload before you enable it there.
@@ -367,6 +369,71 @@ A send error, for example a reset of the peer, fails the write direction. The co
 the bytes before the error went, and no later byte goes. Each wait that is not ready gives the
 error. A close cancels the send in flight, waits for its end, drops each region that did not go in
 full, and does not wait for the peer.
+
+### Send a file
+
+Admit a range of a file to send its bytes in order with your regions, for example the body of a
+response after its head. The stream needs a send queue. The driver needs a
+[blocking service](blocking-service.md), which a runtime has by default. Linux and macOS have this
+call. On Windows, read the file and admit the buffers.
+
+<!-- The same text as the doctest of `rsasync::local::TcpStream::admit_file`. Edit both. -->
+```rust
+use std::error::Error;
+use std::path::Path;
+
+use rsasync::buffer::Lease;
+use rsasync::driver::OpenOptions;
+use rsasync::local::{File, TcpStream};
+
+/// Sends the head of a response, and then the file at `path` as its body.
+async fn respond(stream: &mut TcpStream, path: &Path) -> Result<(), Box<dyn Error>> {
+    let file = File::open(path, OpenOptions::new().read(true))?.await??;
+    let len = file.len()?.await??;
+
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\r\n");
+    stream.admit(Lease::from(head.into_bytes()))?;
+    let end = stream.admit_file(file.range(0..len)?)?;
+    // The queue sends with no wait too. This wait gives an error of the file or of the peer.
+    stream.settled(end).await?;
+    Ok(())
+}
+```
+
+Make the range from the file that you have:
+
+| File | Range |
+| --- | --- |
+| A file of a task | `local::File::range(0..len)` or `movable::File::range(0..len)` |
+| A file of a driver | `Driver::file_range(&file, 0..len)` |
+| Each other descriptor of a regular file, for example a `std::fs::File` | `driver::FileRange::new(Arc::new(file), 0..len)` |
+
+To send one file on many streams, clone the range or share the `Arc`.
+
+| Fact | Detail |
+| --- | --- |
+| Offsets | The range goes after each byte that the queue admitted before it, and before each later one. `accepted` and `settled` count its bytes, as the bytes of a region |
+| Copies | On Linux, the kernel sends the bytes from the file (`sendfile`), and your process copies none of them. On macOS, the job reads the bytes and sends them (see [Stream sends](kqueue.md#stream-sends)) |
+| Threads | A read of a file can block its thread, so the bytes go in jobs of the blocking service (`Call::SendFile`). A job starts when the socket has room, and sends at most 4 MiB. A slow peer holds no thread and no job slot |
+| Jobs | One driver runs at most 4 of these jobs at one time, and its other ranges wait. The drivers of a runtime share one service, by default of 4 threads and 64 jobs. If its other jobs must not wait behind the reads of a slow disk, set `threads` and `jobs` above 4 for each worker that sends files |
+| Limits | A range uses one of `SendLimits::regions` and none of `SendLimits::bytes`, because its bytes stay in the file. Wait for its room with a length of 0 |
+| Memory | The first range of a stream charges a list of its ranges to the budget, for the life of the stream. No later step needs memory from the budget |
+| The descriptor | The range keeps the descriptor open until its last byte went, also after the close of the file. It does not use the position of the file |
+| Writes to the file | Do not change the file until the peer has the bytes. The peer can get the bytes of a later write |
+
+A refusal gives the range back. It has the reasons of `admit`, `Reason::Blocking` with no blocking
+service, and for the first range of a stream `Reason::Budget` or `Reason::Allocation`. A file with
+[direct I/O](files.md#direct-io) gives no range: `file.range(...)` gives an error of the kind
+`Unsupported`.
+
+After the admission, an error fails the write direction. `accepted`, `room`, and `settled` give it:
+
+| Error | Cause |
+| --- | --- |
+| `ENODATA` (61 on Linux, 96 on macOS) | The file ends before the range. The peer waits for the missing bytes, so no later byte can take their place. Close the stream |
+| `EPIPE` or `ECONNRESET` | The peer closed the stream. No signal comes to your process |
+| `EIO` | The file system gave it, or the blocking service stopped |
+| Another error of the system, for example `EINVAL` | The descriptor is not a regular file |
 
 ## Half-close
 
@@ -512,6 +579,7 @@ same as on the driver.
 | `options()`, `set_options(options)` | `Driver::options`, `Driver::set_options` |
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr` |
 | `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()` | `Driver::set_send_limits`, charged to the budget of the runtime, `Driver::admit`, `Driver::accepted` |
+| `stream.admit_file(range)` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
 | `stream.room(len)`, `stream.settled(end)` | `Driver::poll_room`, `Driver::poll_settled`. The future is a `rsasync::local::SendWait` |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 | `stream.into_fd()`, `TcpStream::adopt(fd)` | `Driver::release_stream`, `Driver::adopt_stream` |
@@ -765,6 +833,7 @@ only its operations have a home:
 | `stream.options()`, `stream.set_options(options)` | `Driver::options`, `Driver::set_options`, with no driver |
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr`, with no driver |
 | `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()`, `stream.room(len)`, `stream.settled(end)`, and the same on `movable::WriteHalf` | The [send queue](#send-in-order-through-a-queue) of `Driver::set_send_limits`, charged to the budget of the runtime. One drain at a time sends the regions, at the worker where an admission started it, so the regions go in order while the task moves. `accepted`, `room`, and `settled` need no driver. A close and a drop of the stream cancel the drain at its home, and the close ends after its end |
+| `stream.admit_file(range)`, and the same on `movable::WriteHalf` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 
 Each call gives a `rsasync::movable::Operation` future, with `cancel()` and the same outputs as

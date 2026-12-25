@@ -21,6 +21,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::connect_ipc(path)` | Nothing | `io::Result<IpcStream>`, at once: a stream to the listener at `path` | `Refused<()>` |
 | `Driver::accept_ipc(&mut listener)` | The listener | `io::Result<IpcStream>`: the stream. See [The identity of the peer](#the-identity-of-the-peer) | `Refused<()>` |
 | `Driver::recv`, `Driver::recv_selected`, `Driver::send`, `Driver::send_all`, `Driver::send_vectored`, `Driver::shutdown_write` | The read half or the write half | As for a TCP stream: see [TCP on the driver](tcp.md#operations) | As for a TCP stream |
+| `Driver::set_send_limits`, `Driver::admit`, `Driver::admit_file`, `Driver::accepted`, `Driver::poll_room`, `Driver::poll_settled`, on Linux and macOS | Nothing | As for a TCP stream: see [Send in order through a queue](tcp.md#send-in-order-through-a-queue) | As for a TCP stream |
 | `Driver::ipc_peer(&stream)` | Nothing | `io::Result<Peer>`, at once | None |
 | `Driver::close_ipc(stream)` | Takes the stream | `Closed` | `Refused<IpcStream>`, with the stream |
 | `Driver::close_ipc_listener(listener)` | Takes the listener | `Closed` | `Refused<IpcListener>`, with the listener |

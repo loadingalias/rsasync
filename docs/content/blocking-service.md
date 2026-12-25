@@ -13,7 +13,8 @@ needs no scheduler and no driver, so an application on another runtime can take 
 ring operation for, for each file call on [epoll](epoll.md) and [kqueue](kqueue.md), for each
 file call with no overlapped form on [IOCP](iocp.md#files), and for each file call that the I/O
 ring does not have on [IoRing](iocp.md#ioring-files): see
-[Length and space](files.md#length-and-space).
+[Length and space](files.md#length-and-space). On Linux and macOS, a
+[file that a stream sends](tcp.md#send-a-file) goes in its jobs too.
 
 ## Blocking work or CPU work
 

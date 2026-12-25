@@ -655,6 +655,10 @@ states the rule, and `ExplicitAbort_bad` violates it.
 `SendQueue.tla` checks the byte order and the accepted prefix of a stream. A queue can hold several regions.
 Only one send can run at a time. A queued region needs no future.
 
+A region can be a range of a file (R619). Each search starts with every choice of these regions.
+The byte limit does not count a file range. The driver sends it alone, in jobs of the blocking service.
+A job calls a socket that does not block, so the job ends with no wait for the peer.
+
 The driver admits each region on its owner. The movable path holds the queue lock in
 `QueueHandle::admit` in `src/driver/plain.rs`. A refusal transfers nothing.
 On an idle local stream, `Driver::admit` can call `poller::send_now` with exclusive access.
@@ -664,15 +668,18 @@ No competing admission or close can observe the interval between the call and it
 | --- | --- |
 | `Admit` | Queue a region, including a nonblocking call with zero progress or a retryable error. |
 | `SendNow(n)` | Admit and count the first `n` bytes once. Only the suffix waits. A full send releases the lease. Here `n = 0` represents a permanent failure. The owner drops the lease and keeps the error. |
-| `Submit` | `record_send` takes one region or `Driver::drain` starts a queued operation. A movable stream starts one drain under its lock. |
+| `Submit` | `record_send` takes one region or `Driver::drain` starts a queued operation. A movable stream starts one drain under its lock. The send ends before the next file range, or it is the rest of one range. |
 | `Complete(s)` | `Directions::record_sent`, `Directions::queued` or `plain::drained` adds the accepted prefix. A short send leaves the first unsent byte at the head. |
+| `StartJob(s)` | `Driver::send_files` starts the job of a range in [`range.rs`](../../src/driver/range.rs). Before this action, the send waits for room in the socket or for a job slot. A cancel ends it there. |
+| `JobEnds(s)` | `Driver::complete_operation` takes the count of the job. A count of 0 means that the socket had no room. The model joins a count and a failure after it. A production job gives the count, and the next job gives the error. |
 | `Fail(s)` | The write direction fails and keeps the prefix. The model can retain the failed region until close even when a terminal error releases the real lease earlier. |
 | `Close`, `Cancelled(s)`, `CloseDone` | `start_close` requests cancellation. `close_if_idle` releases the local queue. For a movable drain between sends, `Driver::complete_now` calls `plain::drained` without a kernel event. |
 
 Here `peer` records the byte order accepted by the kernel. It cannot establish delivery to a remote application.
 Both queues use [`SendProgress::room`](../../src/driver/tcp.rs) to check both limits and the end offset.
 Each search varies the byte limit from one to one more than the entire stream. Larger limits cannot refuse an admission.
-The regions have equal lengths. The model omits allocation, counter overflow and the vector limit.
+The regions have equal lengths, also the file ranges. The model omits allocation, counter overflow and the vector limit.
+The limit of the bytes of one job is a short count here. The limit of the jobs of one driver is a longer wait before `StartJob`.
 [Rust tests](../../src/driver/tests.rs) check the last offset and cancellation between submissions.
 [Loom](../../src/driver/plain/explore.rs) checks a lease destructor and a concurrent wait.
 
@@ -683,7 +690,7 @@ The regions have equal lengths. The model omits allocation, counter overflow and
 | `SentAfterLastByte` | Invariant | A region is released only after the kernel took its last byte |
 | `Bounded` | Invariant | The queue stays within both limits, including the unsent part of the current send |
 | `CloseReleasesEach` | Invariant | After the close, each admitted region was sent or returned |
-| `Drains` | Liveness | With transport progress, the driver sends each admitted byte without another call unless the direction fails or the caller closes |
+| `Drains` | Liveness | With transport progress and a thread for each job, the driver sends each admitted byte without another call unless the direction fails or the caller closes |
 | `CloseEnds` | Liveness | A close ends even if the peer never reads |
 
 | Profile | Check |
@@ -703,9 +710,13 @@ The regions have equal lengths. The model omits allocation, counter overflow and
 | `SendQueue.ByteRoom_reach.cfg` | A short send frees exactly enough room for the next region. |
 | `SendQueue.WaitForPeer_bad.cfg` | Waiting for the peer instead of cancelling a pending send violates `CloseEnds`. |
 | `DirectShort_reach`, `DirectFull_reach`, `DirectError_reach` | Admission can send a prefix, send everything or report a permanent failure. |
+| `SendQueue.PassFile_bad.cfg` | Regions that pass a file range violate `InOrderOnce`. |
+| `SendQueue.DropCount_bad.cfg` | A job that fails after some bytes and drops their count violates `ExactPrefix`. |
+| `SendQueue.JobWaits_bad.cfg` | A job on a socket that blocks violates `CloseEnds`. |
+| `JobError_reach`, `JobClose_reach` | A job can fail after a prefix of its range, and it can take bytes while the stream closes. |
 
-Only submission, cancellation and final close have weak fairness. Each must run if it stays enabled.
-Only `Drains` assumes that the transport can eventually accept bytes from a pending send.
+Only submission, cancellation, the end of a job and final close have weak fairness. Each must run if it stays enabled.
+Only `Drains` assumes that the transport can eventually accept bytes from a pending send, and that a thread takes each job.
 `CallDriven_bad` detects a stalled submission after a short send. `WaitForPeer_bad` leaves a send in flight forever during close.
 Neither admission nor a close request has to occur.
 
@@ -749,6 +760,15 @@ A permanent removal error is outside the progress claim.
 
 ## Evidence record
 
+### Send queue checks on 2026-12-24
+
+The Mac ran all 25 `SendQueue*.cfg` profiles with Temurin 21.0.13.1+2 and TLC 1.8.0+7c00e6c4f31e.
+The 103 inputs gave `sha256:fbdaf9bcd5a0b18bf983f2ea66ff2a47eeb429115a64eb6047eebd5e6cbe767c`.
+The two searches finished with empty queues and no violation.
+`SendQueue.cfg` reached 10,062 distinct states at depth 17. `SendQueue.Wide.cfg` reached 99,834 at depth 21.
+All 13 faults violated the named property. All ten witnesses reached their targets.
+The other two modules and their 75 profiles share no inputs with this module. Their results below still apply.
+
 ### Registered send checks on 2026-12-20
 
 The Mac ran all 14 `RegisteredSend*.cfg` profiles with Temurin 21.0.13.1+2 and TLC 1.8.0+7c00e6c4f31e.
@@ -759,14 +779,9 @@ The two earlier modules and their 81 profiles share no inputs with this module. 
 
 ### Checks on 2026-12-19
 
-The 83 inputs gave `sha256:e515a5f2e5d29baf87afe3d4de30062ede5e3bd411ad699abb47b3f62cdb7a07`.
 The Mac ran Temurin 21.0.13.1+2 and TLC 1.8.0+7c00e6c4f31e on ARM64.
-The two send queue searches finished with an empty queue and no violation.
-`SendQueue.cfg` reached 849 distinct states at depth 8. `SendQueue.Wide.cfg` reached 4,215 at depth 9.
-All ten faults violated the named property. All eight witnesses reached their targets.
-
-The main ownership searches also finished with empty queues and no violation.
-Their directory digest was `sha256:78d26883cc0341f76c908cf892154570020427bcf253984ae2f4dd1134e219cf` before the last queue change.
+The main ownership searches finished with empty queues and no violation.
+The directory gave `sha256:78d26883cc0341f76c908cf892154570020427bcf253984ae2f4dd1134e219cf`.
 `Uring` reached 1,075,462 states and `Iocp` reached 454,662.
 `ExitLive_bad`, `ExplicitAbort_bad`, `ZcEarlyRelease_bad` and `ZcNotice_reach` gave their expected results.
 The module and 60 configurations match `dea1668` byte for byte. Only `ExplicitAbort_bad` changed.

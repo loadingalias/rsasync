@@ -33,7 +33,7 @@ mod pieces;
 pub(super) mod sys;
 
 use alloc::vec::Vec;
-use core::ffi::c_int;
+use core::ffi::{c_int, c_short};
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
 
@@ -42,14 +42,18 @@ use epoll::{Event, OneShots, Selector, Timer};
 #[cfg(target_vendor = "apple")]
 use kqueue::{Event, OneShots, Selector, Timer};
 #[cfg(target_vendor = "apple")]
-pub(super) use pieces::Mark;
+pub(super) use pieces::{Mark, send_file};
 
 use rssocket::option;
 #[cfg(linux_kernel)]
 use rssocket::sys::MmsgHdr;
 use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr, SOL_SOCKET};
+#[cfg(target_vendor = "apple")]
+use sys::{PollFd, poll};
 
 use super::queue::Queues;
+#[cfg(linux_kernel)]
+use super::sys::{PollFd, poll};
 use crate::driver::{Config, filled, out_of_memory};
 use crate::memory::room;
 use crate::uring::sys as ring;
@@ -377,8 +381,10 @@ impl Poller {
                 let result = self.cancel(slot.sqe.addr);
                 self.post(index, result, 0);
             }
-            ring::IORING_OP_POLL_ADD => self.arm(index, slot.sqe.rw_flags),
-            opcode => match (direction(opcode), slot.token) {
+            // A poll of a resource waits in its direction, as each other entry does: a one-shot
+            // registration of the descriptor would replace the registration of the resource.
+            ring::IORING_OP_POLL_ADD if slot.token.is_none() => self.arm(index, slot.sqe.rw_flags),
+            _ => match (direction(&slot.sqe), slot.token) {
                 (Some(direction), Some(token)) => {
                     let readiness = self.readiness_of(token);
                     let Some(readiness) = readiness else {
@@ -532,8 +538,8 @@ impl Poller {
         let Some(slot) = self.slots[index as usize] else {
             return false;
         };
-        match (slot.token, direction(slot.sqe.opcode)) {
-            (Some(token), Some(direction)) if slot.sqe.opcode != ring::IORING_OP_POLL_ADD => {
+        match (slot.token, direction(&slot.sqe)) {
+            (Some(token), Some(direction)) => {
                 let mut next = self
                     .readiness
                     .get(token.index as usize)
@@ -556,8 +562,8 @@ impl Poller {
         let Some(slot) = self.slots[index as usize] else {
             return;
         };
-        match (slot.token, direction(slot.sqe.opcode)) {
-            (Some(token), Some(direction)) if slot.sqe.opcode != ring::IORING_OP_POLL_ADD => {
+        match (slot.token, direction(&slot.sqe)) {
+            (Some(token), Some(direction)) => {
                 let Some(state) = self.readiness.get_mut(token.index as usize) else {
                     return;
                 };
@@ -989,9 +995,10 @@ impl core::fmt::Debug for Poller {
 /// `ECANCELED` (`include/uapi/asm-generic/errno.h`).
 const ECANCELED: i32 = super::ECANCELED;
 
-/// The direction of the call of `opcode`, or `None` for a call that never waits.
-const fn direction(opcode: u8) -> Option<usize> {
-    match opcode {
+/// The direction of the call of `sqe`, or `None` for a call that never waits.
+const fn direction(sqe: &Sqe) -> Option<usize> {
+    match sqe.opcode {
+        ring::IORING_OP_POLL_ADD if sqe.rw_flags == POLLOUT => Some(WRITE),
         ring::IORING_OP_READ
         | ring::IORING_OP_READV
         | ring::IORING_OP_RECV
@@ -1012,7 +1019,7 @@ const fn direction(opcode: u8) -> Option<usize> {
 /// The `poll` bits that the one-shot registration of the entry of `slot` waits for: the bits of a
 /// poll, or the readiness of the direction of its call.
 const fn interest(slot: &Slot) -> u32 {
-    match direction(slot.sqe.opcode) {
+    match direction(&slot.sqe) {
         _ if slot.sqe.opcode == ring::IORING_OP_POLL_ADD => slot.sqe.rw_flags,
         Some(READ) => POLLIN,
         _ => POLLOUT,
@@ -1040,7 +1047,7 @@ fn errno() -> i32 {
 }
 
 /// The result of a call that returns a count or -1.
-fn counted(result: isize) -> Result<i32, i32> {
+pub(super) fn counted(result: isize) -> Result<i32, i32> {
     if result < 0 {
         return Err(errno());
     }
@@ -1193,6 +1200,19 @@ pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i3
     unsafe {
         match sqe.opcode {
             ring::IORING_OP_NOP => Ok(0),
+            // A poll of a resource. An edge can be older than the state of the socket.
+            ring::IORING_OP_POLL_ADD => {
+                let mut one = PollFd {
+                    fd,
+                    events: c_short::try_from(sqe.rw_flags).unwrap_or(0),
+                    revents: 0,
+                };
+                match status(poll(&raw mut one, 1, 0)) {
+                    // A signal can end the call after it found no event.
+                    Ok(0) | Err(sys::EINTR) => Err(sys::EAGAIN),
+                    polled => polled.map(|_| i32::from(one.revents)),
+                }
+            }
             // A read or a write at the position of a pipe, which only `u64::MAX` names.
             ring::IORING_OP_READ if sqe.off == u64::MAX => counted(sys::read(fd, region, len)),
             ring::IORING_OP_WRITE if sqe.off == u64::MAX => counted(sys::write(fd, memory, len)),

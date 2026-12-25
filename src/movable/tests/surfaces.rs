@@ -32,9 +32,11 @@ use crate::driver::Close;
 #[cfg(unix)]
 use crate::driver::SendCount;
 #[cfg(unix)]
-use crate::driver::tests::{FILL, until_window_closes};
+use crate::driver::tests::{FILL, unnamed_file, until_window_closes};
 use crate::driver::tests::{Log, numbered, recorded, taken};
 use crate::driver::{Backend, Config, Delivery, OperationId, SendLimits, TcpOptions};
+#[cfg(unix)]
+use crate::driver::{FileRange, Reason};
 use crate::runtime::Runtime;
 #[cfg(unix)]
 use crate::runtime::Shutdown;
@@ -223,6 +225,9 @@ surfaces! {
         a_close_ends_a_send_that_waits_behind_a_dropped_send_unsent_and_releases_its_lease_once,
         a_shutdown_reports_the_bytes_that_a_dropped_send_of_a_dropped_stream_sent,
         the_first_send_after_a_reset_gives_the_error_of_the_connection,
+        a_file_range_between_two_regions_reaches_the_peer_once_and_in_order,
+        a_file_that_ends_before_its_range_fails_the_queue_after_its_bytes,
+        a_close_with_queued_file_ranges_ends_and_lets_go_of_the_file,
     ]
 
     /// A listener, the stream of its first connection, and the peer of that stream, a client of the
@@ -450,6 +455,88 @@ surfaces! {
             reader.join().unwrap().unwrap()
         });
         assert!(received == numbered(0, total), "the peer read other bytes");
+    }
+
+    /// A range of 64 MiB from the middle of a file goes after the region before it and before the
+    /// region after it, each byte once, and the accepted prefix counts it. The limits have room for
+    /// the two regions only: a range uses one place of a region, and its bytes stay in the file.
+    #[cfg(unix)]
+    fn a_file_range_between_two_regions_reaches_the_peer_once_and_in_order(backend: Backend) {
+        const REGION: usize = 4096;
+        const RANGE: usize = 64 << 20;
+        let bytes = numbered(0, REGION + RANGE + REGION);
+        let sent = bytes.clone();
+        let received = run(Config::new().backend(backend), move || async move {
+            let (_listener, mut stream, mut peer) = connected().await;
+            let limits = SendLimits {
+                regions: NonZeroU16::new(3).unwrap(),
+                bytes: NonZeroUsize::new(2 * REGION).unwrap(),
+            };
+            stream.set_send_limits(limits).unwrap();
+            let range = FileRange::new(unnamed_file(&sent), REGION as u64..(REGION + RANGE) as u64);
+            stream.admit(Lease::from(sent[..REGION].to_vec())).unwrap();
+            let middle = stream.admit_file(range.clone()).unwrap();
+            let end = stream.admit(Lease::from(sent[REGION + RANGE..].to_vec())).unwrap();
+            assert_eq!((middle, end), ((REGION + RANGE) as u64, sent.len() as u64));
+            assert_eq!(stream.admit_file(range).unwrap_err().reason(), Reason::Full);
+            let reader = thread::spawn(move || {
+                let mut received = alloc::vec![0; sent.len()];
+                peer.read_exact(&mut received).map(|()| received)
+            });
+            stream.settled(end).await.unwrap();
+            assert_eq!(stream.accepted().unwrap().bytes, end);
+            reader.join().unwrap().unwrap()
+        });
+        assert!(received == bytes, "the peer read other bytes");
+    }
+
+    /// The peer waits for the bytes of a range that its file does not have, so the bytes after the
+    /// range must not take their place: the write direction fails with `ENODATA` after the last byte
+    /// of the file.
+    #[cfg(unix)]
+    fn a_file_that_ends_before_its_range_fails_the_queue_after_its_bytes(backend: Backend) {
+        let received = run(Config::new().backend(backend), || async {
+            let (_listener, mut stream, mut peer) = connected().await;
+            stream.set_send_limits(limits(3)).unwrap();
+            stream.admit(Lease::from(b"head".to_vec())).unwrap();
+            stream.admit_file(FileRange::new(unnamed_file(b"body"), 0..100)).unwrap();
+            let end = stream.admit(Lease::from(b"tail".to_vec())).unwrap();
+            let error = stream.settled(end).await.unwrap_err();
+            let no_data = if cfg!(target_vendor = "apple") { 96 } else { 61 };
+            assert_eq!(error.raw_os_error(), Some(no_data));
+            assert_eq!(stream.accepted().unwrap().bytes, 8);
+            let late = stream.admit(Lease::from(b"late".to_vec())).unwrap_err();
+            assert_eq!(late.reason(), Reason::Failed);
+            stream.close().unwrap().await.unwrap();
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).unwrap();
+            received
+        });
+        assert_eq!(received, b"headbody");
+    }
+
+    /// A close of a stream whose send queue holds file ranges that the peer never reads ends with no
+    /// wait for the peer, and lets go of the file.
+    #[cfg(unix)]
+    fn a_close_with_queued_file_ranges_ends_and_lets_go_of_the_file(backend: Backend) {
+        let file = unnamed_file(&numbered(0, AHEAD));
+        let range = FileRange::new(file.clone(), 0..AHEAD as u64);
+        run(Config::new().backend(backend), move || async move {
+            let (_listener, mut stream, _peer) = connected().await;
+            stream.set_send_limits(limits(3)).unwrap();
+            stream.admit_file(range.clone()).unwrap();
+            stream.admit(Lease::from(numbered(0, 4096))).unwrap();
+            let end = stream.admit_file(range).unwrap();
+            wake_after(Duration::from_millis(100)).await;
+            let accepted = stream.accepted().unwrap();
+            assert!(accepted.error.is_none() && accepted.bytes < end, "{accepted:?}");
+            let close = {
+                let _away = away().await;
+                stream.close().unwrap()
+            };
+            close.await.unwrap();
+        });
+        assert_eq!(std::sync::Arc::strong_count(&file), 1);
     }
 
     /// macOS can refuse network memory after a part of a large call went, and it gives no count of

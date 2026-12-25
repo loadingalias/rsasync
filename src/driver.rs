@@ -37,8 +37,9 @@
 //! features of the kernel, and the [`Route`] of each [`Call`] that depends on them. The driver
 //! starts no helper thread. A kernel with no ring operation for a file call runs that call on the
 //! blocking service of the caller, which [`Driver::use_blocking`] gives. On epoll and kqueue each
-//! file call runs there, and on IOCP each file call with no overlapped form. [`Config::require`]
-//! makes a missing feature refuse the driver, and [`Config::backend`] a missing backend.
+//! file call runs there, and on IOCP each file call with no overlapped form. The send of a file
+//! range on a stream (`Driver::admit_file`) runs there on each backend. [`Config::require`] makes a
+//! missing feature refuse the driver, and [`Config::backend`] a missing backend.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -48,10 +49,10 @@
 //! // Submit operations here, and keep their futures.
 //! loop {
 //!     let turn = driver.turn()?;
+//!     // Poll your futures here, and stop when your work is done.
 //!     if !turn.more() {
 //!         driver.wait()?;
 //!     }
-//!     // Stop when your work is done.
 //! }
 //! # }
 //! ```
@@ -82,6 +83,8 @@ mod poller;
 mod probe;
 mod process;
 mod queue;
+#[cfg(unix)]
+mod range;
 #[cfg(all(movable_io, linux_kernel))]
 mod ready;
 mod signal;
@@ -160,6 +163,8 @@ pub use ipc::Sid;
 pub use ipc::{IpcListener, IpcStream, Peer, Stale};
 pub use pipe::{PipeReader, PipeWriter};
 pub use process::{Child, ChildOptions, End, SignalChildError, Tree, Wait};
+#[cfg(unix)]
+pub use range::FileRange;
 pub use signal::{Escalation, Recv, Signal, SignalError, SignalStream};
 pub use tcp::{
     Accepted, Close, Closed, ReadHalf, Regions, SendCount, SendLimits, Socket, TcpListener, TcpOptions, TcpStream,
@@ -753,10 +758,16 @@ pub(crate) enum Payload {
         leases: Vec<Lease>,
         _charge: crate::capacity::Permit,
     },
-    /// The regions of the drain of the send queue of a movable stream, and that queue, which the
-    /// end of each send of the drain updates ([`plain::drained`]).
+    /// The step of a file range of the send queue of a stream of the driver.
+    #[cfg(unix)]
+    File(range::FileSend),
+    /// What the drain of the send queue of a movable stream sends now, and that queue. The end of
+    /// each send of the drain updates both ([`plain::drained`]).
     #[cfg(movable_io)]
-    Queued { regions: Regions, queue: Arc<plain::Queue> },
+    Queued {
+        front: plain::Front,
+        queue: Arc<plain::Queue>,
+    },
     /// The socket that the bind or the connect of a movable IPC resource made at once, and the
     /// lock of a listener ([`plain::made`]).
     #[cfg(all(movable_io, unix))]
@@ -854,6 +865,17 @@ impl Payload {
     fn take_lease(&mut self) -> Option<Lease> {
         match self {
             Self::Lease(lease) => Some(mem::replace(lease, Lease::from(&[][..]))),
+            _ => None,
+        }
+    }
+
+    /// The step of a file range of a send queue.
+    #[cfg(unix)]
+    fn file(&mut self) -> Option<&mut range::FileSend> {
+        match self {
+            Self::File(send) => Some(send),
+            #[cfg(movable_io)]
+            Self::Queued { front, .. } => front.file.as_mut(),
             _ => None,
         }
     }
@@ -1097,11 +1119,11 @@ pub enum Reason {
     /// receive. A send also gives it while the send queue of the stream holds bytes
     /// ([`Driver::admit`]), and an admission while another send runs or waits.
     Busy,
-    /// The region exceeds the room or offset range of the send queue. See [`Driver::poll_room`].
-    /// For file buffers, the ring already has a registered pool.
+    /// The region or the file range exceeds the room or offset range of the send queue. See
+    /// [`Driver::poll_room`]. For file buffers, the ring already has a registered pool.
     Full,
-    /// The write direction of the stream failed, so it takes no region: [`Driver::accepted`]
-    /// gives the error and the bytes that went.
+    /// The write direction of the stream failed, so it takes no region and no file range:
+    /// [`Driver::accepted`] gives the error and the bytes that went.
     Failed,
     /// The pipe end does not have the direction of the adoption: a read end for a writer, or a
     /// write end for a reader.
@@ -1121,7 +1143,8 @@ pub enum Reason {
     /// The budget refused the memory of the operation: a call of `rsasync::movable` charges the
     /// state that its direction keeps to the budget of the owner of the thread, as each owner of a
     /// runtime charges its memory to the one budget of the runtime, and
-    /// [`Driver::set_send_limits`] charges its queue. A later operation can succeed.
+    /// [`Driver::set_send_limits`] charges its queue. On Linux and macOS, the first file range of a
+    /// queue charges the list of its ranges. A later operation can succeed.
     Budget,
     /// Each child slot of the driver is in use ([`Config::children`]).
     Children,
@@ -2383,6 +2406,9 @@ pub struct Driver {
     waker: core::task::Waker,
     /// The operations that run on the blocking service, which each turn polls.
     jobs: Vec<OpId>,
+    /// The steps of the file ranges of the send queues, which run on the blocking service.
+    #[cfg(unix)]
+    file_sends: range::Sends,
     /// The flushes of the files that run, and the syncs that wait for the next one.
     group: file::Group,
     /// The file operations that wait for an operation that runs alone on their file, or that such
@@ -2671,6 +2697,8 @@ impl Driver {
             children: process::Children::new(config.children, driver).map_err(Error::System)?,
             blocking: None,
             jobs: room(operations).map_err(refused)?,
+            #[cfg(unix)]
+            file_sends: range::Sends::new(operations).map_err(refused)?,
             group: file::Group::new(config.operations).map_err(refused)?,
             #[cfg(any(target_vendor = "apple", target_os = "windows"))]
             waiting: room(operations).map_err(refused)?,
@@ -2974,13 +3002,16 @@ impl Driver {
     }
 
     /// Goes on with what an operation that ended left: the next poll of a child, the next step of a
-    /// pipe, a receive that waits for a buffer, the next operation of a direction or of a file, and
-    /// the next send of a queue. Each look is inline, and the work after it is a call of its own.
-    /// Gives whether work remains for the next turn.
+    /// file range or a pipe, a receive that waits for a buffer, the next operation of a direction or
+    /// of a file, and the next send of a queue. Each look is inline, and the work after it is a call
+    /// of its own. Gives whether work remains for the next turn.
     #[inline(always)]
     fn attend_left(&mut self) -> bool {
         let mut more = false;
         self.poll_again();
+        // The end of a step starts the next send of its queue, so the steps come before the queues.
+        #[cfg(unix)]
+        self.send_files();
         #[cfg(linux_kernel)]
         if !self.stepping.is_empty() {
             more |= self.step_pipes();
@@ -3242,6 +3273,9 @@ impl Driver {
             #[cfg(local_io)]
             self.cancel_record_send(resource)?;
         }
+        // A file range that waits for its job has no entry in the kernel, so it ends now.
+        #[cfg(unix)]
+        self.end_file_waits();
         let mut cancelled = 0_u32;
         self.children.ending = true;
         for id in self.table.running() {
@@ -3264,6 +3298,8 @@ impl Driver {
         while self.busy() {
             self.take_requests();
             self.poll_jobs();
+            #[cfg(unix)]
+            self.send_files();
             // A pipe operation between its poll and its call has no entry in the kernel, and its
             // cancel ends it here.
             #[cfg(linux_kernel)]
@@ -3779,6 +3815,11 @@ impl Driver {
             self.complete_now(id, -ECANCELED);
             return;
         }
+        #[cfg(unix)]
+        if tag.kind == Kind::Queued && self.unsend(id) {
+            self.complete_now(id, -ECANCELED);
+            return;
+        }
         #[cfg(movable_io)]
         if self.unfollow(id) {
             self.complete_now(id, -ECANCELED);
@@ -4052,6 +4093,11 @@ impl Driver {
     /// ([`Tag::before_table`]), and gives its result to `event`. Gives `false` when the operation
     /// runs on: the table does not see that completion.
     fn read_completion(&mut self, id: OpId, tag: Tag, cqe: &Cqe, event: &mut Event) -> bool {
+        // The poll of a file range ended, and its job follows.
+        #[cfg(unix)]
+        if tag.kind == Kind::Queued && self.table.runs(id) && self.polled(id, event) {
+            return false;
+        }
         let Some(slot) = self
             .shared
             .entries
@@ -4106,7 +4152,7 @@ impl Driver {
                 slot.update(id, |held| {
                     if let Some(held) = held {
                         again = if tag.kind == Kind::Queued {
-                            plain::drained(held, cqe.res)
+                            plain::drained(held, event.result)
                         } else {
                             tcp::sent_part(held, event)
                         };
@@ -4553,8 +4599,9 @@ impl Driver {
 
 impl Drop for Driver {
     /// Ends each future: it gives [`Ended`]. The resources of a running operation leak, because the
-    /// kernel can still use them, and so do the provided buffers then; [`Driver::teardown`] ends
-    /// the operations first.
+    /// kernel can still use them, and so do the provided buffers then. A stream leaks its socket
+    /// while a job of the blocking service sends a file range on it. [`Driver::teardown`] ends the
+    /// operations first.
     fn drop(&mut self) {
         // The file table holds its own reference of each file in it. The kernel ends the table
         // with the ring, after this drop, so the table ends here, and the close of each descriptor
@@ -4570,6 +4617,11 @@ impl Drop for Driver {
         // The kernel uses nothing of an operation that waits for its start, so it leaks nothing.
         #[cfg(movable_io)]
         self.end_following();
+        #[cfg(unix)]
+        {
+            self.end_file_waits();
+            self.leak_file_sockets();
+        }
         let busy = self.busy();
         #[cfg(linux_kernel)]
         if let Some(ring) = self.queue.ring() {

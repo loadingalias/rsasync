@@ -28,6 +28,8 @@ use rssocket::{AF_INET6, SaFamily, SockAddrStorage, option};
 #[cfg(target_os = "windows")]
 use super::iocp::sys::{self, WsaBuf as Region};
 #[cfg(unix)]
+use super::range::{FileRange, FileSend, Ranges};
+#[cfg(unix)]
 use super::udp::EMPTY_HEADER;
 use super::udp::{self, Arrivals, Batch};
 use super::{
@@ -643,11 +645,25 @@ impl Regions {
         self.leases.clear();
     }
 
-    /// Moves each region of `other` after the regions of this one. It allocates only when these
-    /// regions have no room.
+    /// Moves the first `count` regions of `other` after the regions of this one. It allocates only
+    /// when these regions have no room.
     #[cfg(movable_io)]
-    pub(super) fn append(&mut self, other: &mut Self) {
-        self.leases.append(&mut other.leases);
+    pub(super) fn append(&mut self, other: &mut Self, count: usize) {
+        self.leases.extend(other.leases.drain(..count));
+    }
+
+    /// The number of the first regions that hold `bytes` bytes.
+    #[cfg(unix)]
+    pub(super) fn holding(&self, bytes: u64) -> usize {
+        let mut held = 0;
+        self.leases
+            .iter()
+            .take_while(|lease| {
+                let more = held < bytes;
+                held += lease.initialized() as u64;
+                more
+            })
+            .count()
     }
 
     /// Takes away the last region.
@@ -864,9 +880,11 @@ pub enum SendCount {
 /// not take. An admission above either limit refuses with [`Reason::Full`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendLimits {
-    /// The most regions in the queue, also those of the send that runs.
+    /// The most regions in the queue, also those of the send that runs. On Linux and macOS, a file
+    /// range is one region here (`Driver::admit_file`).
     pub regions: NonZeroU16,
-    /// The most bytes in the queue that the kernel did not take.
+    /// The most bytes in the queue that the kernel did not take. The bytes of a file range stay in
+    /// their file, so they do not count.
     pub bytes: NonZeroUsize,
 }
 
@@ -894,7 +912,7 @@ pub struct Accepted {
 pub(super) const GATHER_MAX: usize = 1024;
 
 /// The send queue of the write direction of a stream ([`Driver::set_send_limits`]): the regions
-/// that the caller admitted and that did not go in full, in stream order. Its counts are in the
+/// and the file ranges that the caller admitted and that did not go in full. Its counts are in the
 /// record of the stream ([`QueueHead`]). One send of the queue runs at a time, as an operation with
 /// no future ([`Kind::Queued`]), and its regions are in its payload while it runs. On io_uring, a
 /// send of one region of a local stream is the send of the record of the stream instead
@@ -906,10 +924,13 @@ struct SendQueue {
     waiting: Regions,
     /// Room for the regions that wait, while a send runs.
     spare: Regions,
+    /// The file ranges that wait, whose offsets give their places between the regions.
+    #[cfg(unix)]
+    files: Ranges,
     /// The waker of the last poll of a wait for room or for the acceptance of bytes.
     waker: Option<core::task::Waker>,
     _charge: Permit,
-    #[cfg(linux_kernel)]
+    #[cfg(unix)]
     budget: Budget,
 }
 
@@ -920,17 +941,27 @@ impl SendQueue {
     }
 
     /// A queue of `limits`, with the memory that `charge` holds. `None` when the allocator refuses.
-    fn new(limits: SendLimits, charge: Permit, #[cfg(linux_kernel)] budget: &Budget) -> Option<Box<Self>> {
+    fn new(limits: SendLimits, charge: Permit, #[cfg(unix)] budget: &Budget) -> Option<Box<Self>> {
         let regions = usize::from(limits.regions.get());
         Box::try_new(Self {
             waiting: Regions::try_with_capacity(regions)?,
             spare: Regions::try_with_capacity(regions)?,
+            #[cfg(unix)]
+            files: Ranges::default(),
             waker: None,
             _charge: charge,
-            #[cfg(linux_kernel)]
+            #[cfg(unix)]
             budget: budget.clone(),
         })
         .ok()
+    }
+
+    /// The number of the regions and the file ranges that wait.
+    fn len(&self) -> usize {
+        cfg_select! {
+            unix => self.waiting.leases.len() + self.files.len(),
+            _ => self.waiting.leases.len(),
+        }
     }
 
     /// Wakes the waiter of the last poll.
@@ -953,6 +984,10 @@ pub(crate) enum Want {
 pub(super) struct SendProgress {
     pub(super) admitted: u64,
     pub(super) accepted: u64,
+    /// The bytes of the file ranges that the queue admitted and the kernel did not take. They use no
+    /// memory, so the limit of the bytes does not count them.
+    pub(super) files: u64,
+    /// The regions and the file ranges that did not go in full, also those of the send that runs.
     pub(super) regions: usize,
 }
 
@@ -966,8 +1001,26 @@ impl SendProgress {
         else {
             return Some(Err(io::ErrorKind::InvalidInput.into()));
         };
-        (self.regions < usize::from(limits.regions.get()) && end - self.accepted <= limits.bytes.get() as u64)
+        (self.regions < usize::from(limits.regions.get())
+            && end - self.accepted - self.files <= limits.bytes.get() as u64)
             .then_some(Ok(end))
+    }
+
+    /// The offsets of the first byte and after the last byte of a file range of `len` bytes that the
+    /// queue admits now, or the reason of its refusal.
+    #[cfg(unix)]
+    pub(super) fn file_room(&self, limits: SendLimits, len: u64) -> Result<(u64, u64), Reason> {
+        // A file range takes the place of a region, and no byte of memory.
+        let room = self.room(limits, 0).and_then(Result::ok);
+        room.and_then(|at| Some((at, at.checked_add(len)?))).ok_or(Reason::Full)
+    }
+
+    /// Counts a file range of `len` bytes, which ends at the offset `end`.
+    #[cfg(unix)]
+    pub(super) const fn admit_file(&mut self, len: u64, end: u64) {
+        self.admitted = end;
+        self.files += len;
+        self.regions += 1;
     }
 
     /// A write error prevents admission but keeps the accepted prefix.
@@ -1565,6 +1618,24 @@ impl Directions {
                     && self.write.current.is_none_or(|current| !table.runs(current)))
     }
 
+    /// The limits of the send queue, when it can admit bytes now, or the reason of the refusal.
+    #[inline(always)]
+    fn admits(&self, table: &crate::table::Table<Tag>) -> Result<SendLimits, Reason> {
+        let Some(limits) = self.head.limits else {
+            return Err(Reason::Unsupported);
+        };
+        if !matches!(self.sent, Sent::Ok | Sent::Queued) {
+            return Err(Reason::Failed);
+        }
+        // Before an operation or the close, the direction holds no operation and no close.
+        let other = self.record_holds_other()
+            || self.operated
+                && (self.closing.is_some()
+                    || self.write.first.is_some()
+                    || self.sent == Sent::Ok && self.write.current.is_some_and(|id| table.runs(id)));
+        if other { Err(Reason::Busy) } else { Ok(limits) }
+    }
+
     /// Whether the record of the stream holds a send that its send queue did not start: of a future,
     /// or of a future that dropped.
     const fn record_holds_other(&self) -> bool {
@@ -1873,34 +1944,43 @@ impl Directions {
         }
     }
 
-    /// The send of the send queue ended with `result`, and gives back its regions in `held`. Each
-    /// region that went drops, a region that went in part keeps its rest, and the rest goes first
-    /// in the next send, before the regions that the caller admitted while the send ran. A send
-    /// error fails the write direction and keeps the count. The waiter wakes, and the home starts
-    /// the next send ([`Directions::needs_home`]).
+    /// The send of the send queue ended with `result`, and gives back its regions or its file range
+    /// in `held`. Each region that went drops, a region or a range that went in part keeps its rest,
+    /// and the rest goes first in the next send, before what the caller admitted while the send ran.
+    /// A send error fails the write direction and keeps the count. The waiter wakes, and the home
+    /// starts the next send ([`Directions::needs_home`]).
     fn queued(&mut self, result: i32, held: Held) {
         let Some(queue) = self.queue.as_deref_mut() else {
             return;
         };
         let sent = usize::try_from(result).unwrap_or(0);
         let head = &mut self.head;
-        let Payload::Regions(mut regions) = held.payload else {
-            return;
-        };
-        // A zero-copy result already moved the accepted prefix to its release slot.
-        if held.copied == 0 {
-            regions.advance(sent);
-        }
-        regions.leases.append(&mut queue.waiting.leases);
-        head.progress.regions = regions.leases.len();
-        queue.spare = core::mem::replace(&mut queue.waiting, regions);
         head.progress.accepted += sent as u64;
+        match held.payload {
+            Payload::Regions(mut regions) => {
+                // A zero-copy result already moved the accepted prefix to its release slot.
+                if held.copied == 0 {
+                    regions.advance(sent);
+                }
+                regions.leases.append(&mut queue.waiting.leases);
+                queue.spare = core::mem::replace(&mut queue.waiting, regions);
+            }
+            #[cfg(unix)]
+            Payload::File(send) => {
+                head.progress.files -= sent as u64;
+                if let Some(rest) = send.sent(sent) {
+                    queue.files.put_back(head.progress.accepted, rest);
+                }
+            }
+            _ => return,
+        }
+        head.progress.regions = queue.len();
         head.runs = false;
         if result < 0 && result != -ECANCELED {
             head.error = NonZeroI32::new(result.saturating_neg());
             self.sent = Sent::Reported;
         }
-        if queue.waiting.is_empty() && self.sent == Sent::Queued {
+        if head.progress.regions == 0 && self.sent == Sent::Queued {
             self.sent = Sent::Ok;
         }
         self.wake_queue();
@@ -2602,7 +2682,7 @@ impl Driver {
             SendQueue::new(
                 limits,
                 charge,
-                #[cfg(linux_kernel)]
+                #[cfg(unix)]
                 budget,
             )
             .ok_or(Refused::new(Reason::Allocation, ()))?,
@@ -2639,24 +2719,14 @@ impl Driver {
     #[inline]
     pub fn admit<W: AsMut<WriteHalf> + ?Sized>(&mut self, writer: &mut W, lease: Lease) -> Result<u64, Refused<Lease>> {
         let resource = writer.as_mut().resource;
-        let table = &self.table;
         let Some(owned) = self.resources.get(resource) else {
             return Refused::err(Reason::Resource, lease);
         };
-        let directions = &mut owned.directions;
-        // Before an operation or the close, the direction holds no operation and no close.
-        let other = directions.record_holds_other()
-            || directions.operated
-                && (directions.closing.is_some()
-                    || directions.write.first.is_some()
-                    || directions.sent == Sent::Ok && directions.write.current.is_some_and(|id| table.runs(id)));
-        let (sent, head) = (directions.sent, &mut directions.head);
-        let limits = match head.limits {
-            None => return Refused::err(Reason::Unsupported, lease),
-            Some(_) if !matches!(sent, Sent::Ok | Sent::Queued) => return Refused::err(Reason::Failed, lease),
-            Some(_) if other => return Refused::err(Reason::Busy, lease),
-            Some(limits) => limits,
+        let limits = match owned.directions.admits(&self.table) {
+            Ok(limits) => limits,
+            Err(reason) => return Refused::err(reason, lease),
         };
+        let head = &mut owned.directions.head;
         let len = lease.initialized();
         let Some(Ok(end)) = head.progress.room(limits, len) else {
             return Refused::err(Reason::Full, lease);
@@ -2723,6 +2793,77 @@ impl Driver {
         {
             queue.waiting.leases.push(lease);
         }
+        self.drain(resource);
+        Ok(end)
+    }
+
+    /// Admits `range` to the send queue of `writer`, as [`Driver::admit`] admits a lease: the bytes
+    /// of the file go after each byte that the queue admitted before, and before each later one.
+    /// Gives the offset after the last byte of the range, and [`Accepted::bytes`] counts its bytes.
+    /// A range with no byte drops at once.
+    ///
+    /// The bytes go in jobs of the blocking service of the driver ([`Call::SendFile`]), because a read
+    /// of a cold file blocks. On Linux, the kernel sends them from the file (`sendfile`), and the
+    /// process copies none of them. On macOS, the job reads them and sends them. A job starts when
+    /// the socket has room, and sends at most 4 MiB, so a slow peer holds no thread. One driver runs
+    /// at most 4 of these jobs at one time, and its other ranges wait. Give the service more job
+    /// slots than that for its other work.
+    ///
+    /// The range uses one of [`SendLimits::regions`] and none of [`SendLimits::bytes`]:
+    /// [`Driver::poll_room`] with 0 bytes waits for its room. The first range charges a list of the
+    /// ranges to the budget of the queue, for the life of the stream. No later step of a range needs
+    /// memory from a budget.
+    ///
+    /// # Errors
+    ///
+    /// A refusal returns the range, with the reasons of [`Driver::admit`]. A driver with no blocking
+    /// service gives [`Reason::Blocking`]. The first range of a queue can also give
+    /// [`Reason::Budget`] or [`Reason::Allocation`].
+    ///
+    /// After the admission, an error of the file or of the peer fails the write direction, and
+    /// [`Driver::accepted`] gives it. A file that ends before the range gives `ENODATA`, because the
+    /// peer waits for the missing bytes. A descriptor that is no regular file gives the error of the
+    /// kernel, for example `EINVAL`. A service that ended gives `EIO`.
+    #[cfg(unix)]
+    pub fn admit_file<W: AsMut<WriteHalf> + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        range: FileRange,
+    ) -> Result<u64, Refused<FileRange>> {
+        let resource = writer.as_mut().resource;
+        let Some(super::Owned { directions, .. }) = self.resources.get(resource) else {
+            return Refused::err(Reason::Resource, range);
+        };
+        let room = directions.admits(&self.table).and_then(|limits| {
+            let (at, end) = directions.head.progress.file_room(limits, range.len())?;
+            Ok((limits, at, end))
+        });
+        let (limits, at, end) = match room {
+            Ok(room) => room,
+            Err(reason) => return Refused::err(reason, range),
+        };
+        if range.len() == 0 {
+            return Ok(end);
+        }
+        if self.blocking.is_none() {
+            return Refused::err(Reason::Blocking, range);
+        }
+        let queue = directions.queue.as_deref_mut().expect("a queue with limits is there");
+        if !queue.files.made() {
+            let size = Ranges::size(limits) as u64;
+            let Ok(charge) = queue.budget.reserve(size) else {
+                #[cfg(linux_kernel)]
+                self.relieve(size);
+                return Refused::err(Reason::Budget, range);
+            };
+            match Ranges::new(limits, charge) {
+                Some(files) => queue.files = files,
+                None => return Refused::err(Reason::Allocation, range),
+            }
+        }
+        directions.head.progress.admit_file(range.len(), end);
+        directions.sent = Sent::Queued;
+        queue.files.push(at, range);
         self.drain(resource);
         Ok(end)
     }
@@ -2810,8 +2951,9 @@ impl Driver {
     }
 
     /// Starts the next send of the send queue of `resource`, when no send of the queue runs and
-    /// regions wait: one operation with no future, of the regions that wait, up to
-    /// [`GATHER_MAX`]. With no room for it, the next turn tries again.
+    /// bytes wait: one operation with no future, of the next step of a file range, or of the regions
+    /// that wait before the next range, up to [`GATHER_MAX`]. With no room for it, the next turn
+    /// tries again.
     fn drain(&mut self, resource: Resource) {
         #[cfg(local_io)]
         if self.drain_in_record(resource) {
@@ -2827,11 +2969,19 @@ impl Driver {
         let Some(queue) = directions.queue.as_deref_mut() else {
             return;
         };
-        if directions.head.runs || queue.waiting.is_empty() {
+        if directions.head.runs || directions.head.progress.regions == 0 {
             return;
         }
+        #[cfg(unix)]
+        let before = match queue.files.ahead(directions.head.progress.accepted) {
+            Some(0) => return self.drain_file(resource),
+            Some(bytes) => queue.waiting.holding(bytes),
+            None => queue.waiting.leases.len(),
+        };
+        #[cfg(not(unix))]
+        let before = queue.waiting.leases.len();
+        let gather = GATHER_MAX.min(before);
         let mut later = core::mem::replace(&mut queue.spare, Regions::with_capacity(0));
-        let gather = GATHER_MAX.min(queue.waiting.leases.len());
         // A large first region can use a registered slot. Gather a small prefix up to the next one.
         #[cfg(linux_kernel)]
         let gather = directions.head.large.map_or(gather, |min| {
@@ -2878,31 +3028,72 @@ impl Driver {
             });
         #[cfg(linux_kernel)]
         let tag = release.map_or(tag, |(loan, form)| tag.zero_copy(loan, form));
-        let opened = self.open(tag, 1, regions, |regions, held| {
-            held.payload = Payload::Regions(regions)
+        let started = self.start_queued(resource, tag, regions, |regions, held| {
+            held.payload = Payload::Regions(regions);
         });
-        let id = match opened {
+        if let Err(mut regions) = started {
+            #[cfg(linux_kernel)]
+            if let Some((loan, _)) = release {
+                self.table.withdraw(loan);
+                self.shared.entries[loan.index() as usize].reclaim(loan);
+            }
+            if let Some(owned) = self.resources.get(resource)
+                && let Some(queue) = owned.directions.queue.as_deref_mut()
+            {
+                regions.leases.append(&mut queue.waiting.leases);
+                queue.spare = core::mem::replace(&mut queue.waiting, regions);
+            }
+        }
+    }
+
+    /// Starts the next step of the first file range of the send queue of `resource`.
+    #[cfg(unix)]
+    fn drain_file(&mut self, resource: Resource) {
+        let Some(owned) = self.resources.get(resource) else {
+            return;
+        };
+        let accepted = owned.directions.head.progress.accepted;
+        let Some(range) = owned
+            .directions
+            .queue
+            .as_deref_mut()
+            .and_then(|queue| queue.files.take_first())
+        else {
+            return;
+        };
+        owned.directions.head.runs = true;
+        let tag = Tag::new(Some(resource), Kind::Queued);
+        let started = self.start_queued(resource, tag, range, |range, held| {
+            held.payload = Payload::File(FileSend::new(range));
+        });
+        if let Err(range) = started
+            && let Some(owned) = self.resources.get(resource)
+            && let Some(queue) = owned.directions.queue.as_deref_mut()
+        {
+            queue.files.put_back(accepted, range);
+        }
+    }
+
+    /// Starts the send `tag` of the send queue of `resource`, which the caller marked as running,
+    /// with the resources that `fill` makes from `value`. With no operation slot or no room in the
+    /// submission queue, it gives `value` back, no send runs, and the next turn tries again.
+    fn start_queued<P>(
+        &mut self,
+        resource: Resource,
+        tag: Tag,
+        value: P,
+        fill: impl FnOnce(P, &mut Held),
+    ) -> Result<(), P> {
+        let id = match self.open(tag, 1, value, fill) {
             Ok(id) => id,
             Err(refused) => {
-                let mut regions = refused.into_inner();
-                #[cfg(linux_kernel)]
-                if let Some((loan, _)) = release {
-                    self.table.withdraw(loan);
-                    self.shared.entries[loan.index() as usize].reclaim(loan);
-                }
-                // No operation slot or no room in the queue: the regions wait again, first.
-                if let Some(owned) = self.resources.get(resource)
-                    && let Some(queue) = owned.directions.queue.as_deref_mut()
-                {
-                    regions.leases.append(&mut queue.waiting.leases);
-                    queue.spare = core::mem::replace(&mut queue.waiting, regions);
+                if let Some(owned) = self.resources.get(resource) {
                     owned.directions.head.runs = false;
-                    if !owned.directions.pending {
-                        owned.directions.pending = true;
+                    if owned.directions.needs_attend() {
                         self.pending.push(resource);
                     }
                 }
-                return;
+                return Err(refused.into_inner());
             }
         };
         if let Some(direction) = self.direction(resource, Kind::Queued) {
@@ -2913,6 +3104,7 @@ impl Driver {
         }
         // No future owns the send: its end gives its count to the queue ([`Directions::queued`]).
         self.forgo(id);
+        Ok(())
     }
 
     /// Starts the next send of the send queue of `resource` in the record of the stream, when one
@@ -2934,6 +3126,11 @@ impl Driver {
             return false;
         };
         if queue.waiting.leases.len() != 1 {
+            return false;
+        }
+        // A file range that is next goes in an operation.
+        #[cfg(unix)]
+        if queue.files.ahead(directions.head.progress.accepted) == Some(0) {
             return false;
         }
         #[cfg(linux_kernel)]
@@ -4685,6 +4882,12 @@ fn entry(held: &mut Held, tag: &Tag, fd: i32, path: Path, slot_len: usize) -> Sq
 /// kind keeps only the entry of that kind.
 #[inline(always)]
 pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group: u16, slot_len: usize) -> Sqe {
+    #[cfg(unix)]
+    if kind == Kind::Queued
+        && let Some(send) = held.payload.file()
+    {
+        return send.poll(fd);
+    }
     let pipe = match path {
         Path::Socket => false,
         #[cfg(target_vendor = "apple")]
@@ -4732,7 +4935,7 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
         #[cfg(unix)]
         (Kind::Vectored | Kind::Queued, Payload::Regions(regions), _) => Sqe::send_message(fd, regions.message()),
         #[cfg(all(movable_io, unix))]
-        (Kind::Queued, Payload::Queued { regions, .. }, _) => Sqe::send_message(fd, regions.message()),
+        (Kind::Queued, Payload::Queued { front, .. }, _) => Sqe::send_message(fd, front.regions.message()),
         // The port sends the `WSABUF` array of a vectored write with one `WSASend`.
         #[cfg(target_os = "windows")]
         (Kind::Vectored | Kind::Queued, Payload::Regions(regions), _) => {
@@ -4740,8 +4943,8 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
             Sqe::writev(fd, vectors, count)
         }
         #[cfg(all(movable_io, target_os = "windows"))]
-        (Kind::Queued, Payload::Queued { regions, .. }, _) => {
-            let (vectors, count) = regions.vectors();
+        (Kind::Queued, Payload::Queued { front, .. }, _) => {
+            let (vectors, count) = front.regions.vectors();
             Sqe::writev(fd, vectors, count)
         }
         #[cfg(unix)]

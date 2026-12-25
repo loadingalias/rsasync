@@ -581,6 +581,16 @@ impl WriteHalf<'_> {
         admit(self.write, lease)
     }
 
+    /// Admits `range` of a file to the send queue, as [`TcpStream::admit_file`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::admit_file`].
+    #[cfg(unix)]
+    pub fn admit_file(&mut self, range: driver::FileRange) -> Result<u64, Refused<driver::FileRange>> {
+        admit_file(self.write, range)
+    }
+
     /// The progress of the send queue, as [`TcpStream::accepted`] gives it.
     ///
     /// # Errors
@@ -628,6 +638,12 @@ fn send_vectored_zero_copy(
 /// home call, and the driver call is inline.
 fn admit(write: &mut driver::WriteHalf, lease: Lease) -> Result<u64, Refused<Lease>> {
     submit_any(lease, |driver, lease| driver.admit(write, lease))
+}
+
+/// Admits `range` to the send queue of `write`, as [`admit`] admits a lease.
+#[cfg(unix)]
+fn admit_file(write: &mut driver::WriteHalf, range: driver::FileRange) -> Result<u64, Refused<driver::FileRange>> {
+    submit_any(range, |driver, range| driver.admit_file(write, range))
 }
 
 /// Gives `write` a send queue of `limits`, charged to the budget of the owner of this thread.

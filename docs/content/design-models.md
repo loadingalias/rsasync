@@ -6,7 +6,7 @@ Two directories contain four TLA+ modules. Each profile checks one module at spe
 | --- | ---: | --- |
 | [OperationOwnership](../../models/operation-ownership/README.md) | 61 | Ownership, cancellation, terminal release, detached buffers and shutdown on io_uring and IOCP |
 | [RegisteredSend](../../models/operation-ownership/README.md#registered-sends) | 14 | Registration charges, failed sends, refusals, late notifications, reset and teardown |
-| [SendQueue](../../models/operation-ownership/README.md#the-send-queue-r419) | 20 | Immediate and queued sends, prefix counts, byte and region limits, order and close without peer progress |
+| [SendQueue](../../models/operation-ownership/README.md#the-send-queue-r419) | 25 | Immediate and queued sends, file ranges, prefix counts, byte and region limits, order and close without peer progress |
 | [TaskLifecycle](../../models/task-lifecycle/README.md) | 35 | Admission, wake delivery, reuse, polling, cancellation, parking and shutdown |
 
 A pass covers the model at its stated bounds. The [worker exit regression](../../models/task-lifecycle/README.md#worker-exit-in-the-runtime) checks the runtime separately.
@@ -45,7 +45,7 @@ cargo xtask model task-lifecycle/TaskLifecycle.cfg                      # the de
 ```
 
 Use `cargo xtask model operation-ownership` for all three modules in that directory.
-Use `cargo xtask model` for all 130 profiles. You can give several selections to one command.
+Use `cargo xtask model` for all 135 profiles. You can give several selections to one command.
 Only one run holds the host lock at a time.
 
 The command prints the digest of the model files, then one result for each profile:
@@ -103,7 +103,7 @@ input options for explicit settings.
 
 ## Large profiles
 
-The 20 send queue profiles and 14 registered send profiles use small bounds.
+The 25 send queue profiles and 14 registered send profiles use small bounds.
 `OperationOwnership` has 49 fault and witness checks and 12 complete searches.
 The complete searches take longer. The largest profiles have these results on quiet EC2 hosts with
 16 vCPUs and 32 GiB (2026-12-14):

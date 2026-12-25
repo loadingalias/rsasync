@@ -1345,10 +1345,38 @@ impl Driver {
     }
 
     /// Gives the driver the blocking service of `submitter`, for the operations that the kernel
-    /// has no ring operation for ([`Route::BlockingService`]). The driver keeps the submitter, and
-    /// each such operation is one job of the service.
+    /// has no ring operation for ([`Route::BlockingService`]), and for the file ranges of the send
+    /// queues. The driver keeps the submitter, and each such operation is one job of the service.
     pub fn use_blocking(&mut self, submitter: Submitter) {
+        #[cfg(unix)]
+        self.file_sends.use_service(&submitter);
         self.blocking = Some(submitter);
+    }
+
+    /// `range` of the bytes of `file`, for the send queue of a stream
+    /// ([`Driver::admit_file`]). Each call on Linux duplicates the descriptor of the file. To send
+    /// one file many times, clone the range, or share one descriptor with
+    /// [`FileRange::new`](super::FileRange::new).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a file with [`Cache::Direct`], whose transfers cannot start at each byte,
+    /// `NotFound` for a file of another driver, the error of the duplicate, or `OutOfMemory`.
+    #[cfg(unix)]
+    pub fn file_range(&mut self, file: &File, range: core::ops::Range<u64>) -> io::Result<super::FileRange> {
+        if file.alignment.is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        #[cfg(target_vendor = "apple")]
+        let shared = self.resources.get(file.resource).and_then(|owned| owned.file.clone());
+        #[cfg(linux_kernel)]
+        let shared = self
+            .duplicate(file.resource)
+            .transpose()?
+            .map(alloc::sync::Arc::try_new)
+            .transpose()
+            .map_err(super::out_of_memory)?;
+        Ok(super::FileRange::new(shared.ok_or(io::ErrorKind::NotFound)?, range))
     }
 
     /// Opens the file at `path` with `options` (`IORING_OP_OPENAT`). The descriptor closes on

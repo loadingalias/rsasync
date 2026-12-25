@@ -593,7 +593,7 @@ impl Sqe {
 
     /// A one-shot poll until `fd` is writable (`IORING_OP_POLL_ADD` with `POLLOUT`). It names no
     /// memory.
-    #[cfg(linux_kernel)]
+    #[cfg(unix)]
     pub(crate) fn poll_writable(fd: RawFd) -> Self {
         Self {
             rw_flags: sys::POLLOUT,

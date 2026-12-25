@@ -534,7 +534,8 @@ if let Outcome::Completed(draw) = task.join_blocking() {
 A runtime owns one bounded [blocking service](blocking-service.md), which each driver of the
 runtime uses: each worker, and the driver of each `block_on`. A spawn of a child runs on it, and
 so does each file call that the backend has no operation for (`Route::BlockingService`). On epoll,
-for example in a container that refuses io_uring, that is each file call. The budget of the runtime
+for example in a container that refuses io_uring, that is each file call. On Linux and macOS, a
+[file that a stream sends](tcp.md#send-a-file) also goes in its jobs. The budget of the runtime
 charges the service, and `runtime.report()` does not list it. Its threads start when jobs come, as
 on [Threads and memory](blocking-service.md#threads-and-memory), so a runtime that blocks on no
 call starts no thread for it.

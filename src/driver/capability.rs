@@ -186,6 +186,10 @@ pub enum Call {
     PipeData,
     /// The operations on the bytes of a file: the positional and vectored reads and writes.
     FileData,
+    /// [`Driver::admit_file`](super::Driver::admit_file): the send of a range of a file on a
+    /// stream.
+    #[cfg(unix)]
+    SendFile,
     /// [`Driver::punch_hole`](super::Driver::punch_hole): a hole punch in a file.
     PunchHole,
     /// [`Driver::sync`](super::Driver::sync): the sync that makes the writes of a file durable.
@@ -265,6 +269,8 @@ const CALLS: &[Call] = &[
     Call::WaitChild,
     Call::PipeData,
     Call::FileData,
+    #[cfg(unix)]
+    Call::SendFile,
     Call::PunchHole,
     Call::SyncFile,
     Call::SyncDirectory,
@@ -442,6 +448,9 @@ impl Report {
             Call::WaitChild => self.probed.contains(Feature::ChildWait),
             Call::PipeData => self.probed.contains(Feature::PipeNowait),
             Call::FileData | Call::SyncFile => uring || matches!(self.backend, Backend::IoRing),
+            // A ring has no entry that sends a file on a socket.
+            #[cfg(unix)]
+            Call::SendFile => false,
             Call::PunchHole | Call::SyncDirectory | Call::File => uring,
         };
         match (ring, call) {
@@ -450,6 +459,8 @@ impl Report {
             #[cfg(target_os = "windows")]
             (false, Call::Socket | Call::RegisteredSocket) => Route::Port,
             (true, _) => Route::Ring,
+            #[cfg(unix)]
+            (false, Call::SendFile) => Route::BlockingService,
             (false, Call::FileData | Call::PunchHole) if matches!(self.backend, Backend::Iocp) => Route::Port,
             (false, Call::WaitChild | Call::PipeData) if matches!(self.backend, Backend::Iocp | Backend::IoRing) => {
                 Route::Port

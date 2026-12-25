@@ -168,6 +168,12 @@ impl AsMut<WriteHalf> for IpcStream {
     }
 }
 
+impl AsRef<WriteHalf> for IpcStream {
+    fn as_ref(&self) -> &WriteHalf {
+        &self.write
+    }
+}
+
 /// A listening Unix-domain stream socket that a driver owns, at a path.
 ///
 /// An accept borrows the listener exclusively, so one accept runs at a time. When an accept future

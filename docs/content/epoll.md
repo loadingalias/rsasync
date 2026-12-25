@@ -51,6 +51,7 @@ See [TCP from a movable task](tcp.md#use-tcp-from-a-movable-task).
 | Bind and listen (`Call::Bind`, `Call::BindUdp`) | System calls on the thread of the driver (`Route::SystemCall`) |
 | The exit of a child (`Call::WaitChild`) | epoll waits for the process descriptor, then one nonblocking `waitid` (`Route::Poll`). A poll that finds no status, for a traced child, waits for the timer of the children of the driver ([Wait for the exit](processes.md#wait-for-the-exit)) |
 | Files and directories (`Call::File`, `Call::SetFileLen`) | A job of your [blocking service](blocking-service.md), with positional calls (`preadv2`, `pwritev2`, and the others), because epoll cannot wait on a regular file (`Route::BlockingService`) |
+| A [file that a stream sends](tcp.md#send-a-file) (`Call::SendFile`) | epoll waits for room in the socket, then one `sendfile` in a job of your blocking service, as on io_uring (`Route::BlockingService`) |
 | Spawn of a child | A job of your blocking service, as on io_uring |
 | [Signals](signals.md) | The same streams as on io_uring. The handler writes the wake descriptor that epoll watches |
 

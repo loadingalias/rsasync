@@ -50,6 +50,22 @@ impl File {
         self.0.alignment()
     }
 
+    /// `range` of the bytes of the file, for the send queue of a stream
+    /// ([`TcpStream::admit_file`](super::TcpStream::admit_file)). The range shares the descriptor of
+    /// the file and keeps it open, also after the close of the file.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a file with [`Cache::Direct`](driver::Cache::Direct), whose transfers cannot
+    /// start at each byte, or `OutOfMemory`.
+    #[cfg(unix)]
+    pub fn range(&self, range: core::ops::Range<u64>) -> io::Result<driver::FileRange> {
+        match &self.0 {
+            Target::Plain(file, None) => Ok(driver::FileRange::new(file.clone(), range)),
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
     /// Reads into the capacity of `buffer` after its initialized bytes, from `offset`, as
     /// [`local::File::read_at`](crate::local::File::read_at) does. A drop of the future asks for a
     /// cancel.
