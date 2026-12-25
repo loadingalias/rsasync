@@ -1,11 +1,15 @@
 [package]
 name = "rssocket"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 description = "Kernel calls on a socket that the caller owns, for any runtime: datagram I/O with segmentation offload, ECN, packet information, and truncation, and the socket declarations that the runtime family shares."
 repository = "https://github.com/loadingalias/rsasync"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+
+# docs.rs shows the items of each feature.
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["std"]

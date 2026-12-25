@@ -103,6 +103,8 @@ A worker or a session that makes many small charges uses a `Credit` from `Budget
 - `Credit::refund(amount)` makes charged units idle again, and gives the idle units above `idle_bound` back to the budget.
   It refuses with `NotCharged` when fewer units are charged.
 - `Credit::split(amount)` charges units into a separate permit, which can outlive the credit.
+- `Credit::join(permit)` takes the units of a permit of the same budget as idle units, also above `idle_bound`. A session that
+  [waited](#wait-for-free-units) for units then charges them. If it releases the permit first, the next waiter gets them.
 - Idle units stay reserved in the budget. The drop of the credit releases its charged and its idle units.
 
 ```rust

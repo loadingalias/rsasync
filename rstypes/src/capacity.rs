@@ -536,8 +536,8 @@ impl fmt::Debug for Permit {
 /// A charge takes units from the idle units of the credit. When too few are idle, the credit takes
 /// more from the budget in one batch: what the charge needs, and more up to its idle bound if the
 /// budget has them. A refund makes charged units idle again, and the credit gives the idle units
-/// above its idle bound back to the budget. Thus the credit never keeps more idle units than its
-/// bound, and its idle units stay reserved in the budget.
+/// above its idle bound back to the budget. Only [`join`](Self::join) takes it above that bound. The
+/// idle units stay reserved in the budget.
 ///
 /// Charges end with the credit: when it drops, it releases its charged and idle units. A charge
 /// that can outlive the credit takes a permit with [`split`](Self::split) instead.
@@ -657,6 +657,23 @@ impl Credit {
         self.charge(amount)?;
         self.charged -= amount;
         self.held.split(amount)
+    }
+
+    /// Takes the units of `permit` as idle units, for the next charges. The next
+    /// [`refund`](Self::refund) gives the idle units above the idle bound back.
+    ///
+    /// So a session that waited for units, for example with [`Acquirer::poll_acquire`], charges them. A
+    /// release before the charge would give them to the next waiter.
+    ///
+    /// # Errors
+    ///
+    /// The permit, when it is of another budget.
+    pub fn join(&mut self, permit: Permit) -> Result<(), Permit> {
+        if permit.state != self.held.state {
+            return Err(permit);
+        }
+        self.held.join(permit);
+        Ok(())
     }
 }
 

@@ -1,5 +1,7 @@
 # rsasync
 
+**DO NOT USE IN PRODUCTION.**
+
 rsasync is a Rust async runtime. Local and movable tasks share one resource budget and shut down together.
 
 ## Choose an interface

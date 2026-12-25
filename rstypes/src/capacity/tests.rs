@@ -1,6 +1,8 @@
 extern crate std;
 
 use core::num::NonZeroU64;
+use core::task::{Context, Poll, Waker};
+use std::boxed::Box;
 
 use super::{Budget, Exhausted, NotCharged};
 use crate::allocations::held;
@@ -115,6 +117,40 @@ fn credit_keeps_its_idle_units_counted_and_never_takes_the_budget_above_its_boun
 
     drop((credit, other));
     assert_eq!(budget.available(), 100);
+}
+
+/// Two sessions wait, and one release pays for the first. That session charges the units that it
+/// waited for, and the second one gets them only after the first gives them back.
+#[test]
+fn a_credit_charges_the_units_of_a_permit_before_the_next_waiter_gets_them() {
+    let budget = budget(100);
+    let used = budget.reserve(100).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut waits = [(); 2].map(|()| Box::pin(budget.acquirer()));
+    for wait in &mut waits {
+        assert!(wait.as_mut().poll_acquire(&mut cx, 60).is_pending());
+    }
+    drop(used);
+    let [first, second] = &mut waits;
+    let Poll::Ready(Ok(permit)) = first.as_mut().poll_acquire(&mut cx, 60) else {
+        panic!("the release pays for the first session");
+    };
+    let mut credit = budget.credit(10);
+    credit.join(permit).unwrap();
+    credit.charge(60).unwrap();
+    assert!(second.as_mut().poll_acquire(&mut cx, 60).is_pending());
+    credit.refund(60).unwrap();
+    assert_eq!(credit.idle(), 10, "a refund gives back the units above the idle bound");
+    assert!(second.as_mut().poll_acquire(&mut cx, 60).is_ready());
+}
+
+/// A credit gives back a permit of another budget, which keeps its units.
+#[test]
+fn a_credit_refuses_a_permit_of_another_budget() {
+    let (own, other) = (budget(10), budget(10));
+    let mut credit = own.credit(10);
+    let permit = credit.join(other.reserve(4).unwrap()).unwrap_err();
+    assert_eq!((credit.idle(), permit.amount(), other.available()), (0, 4, 6));
 }
 
 #[test]
