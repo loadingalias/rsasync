@@ -4060,12 +4060,12 @@ pub(in crate::driver) fn a_link_local_destination_keeps_the_index_of_its_interfa
     assert_eq!((received.source, &bytes[..]), (link_local, &b"reply"[..]));
 }
 
-/// A driver with a pool of 4 slots of 64 bytes, and 4 streams whose receives hold each slot: the
-/// streams, their peers, and the buffers.
-fn starved_pool(backend: Backend) -> (Driver, Vec<(TcpStream, std::net::TcpStream, Backing)>) {
+/// A driver of `config` with a pool of 4 slots of 64 bytes, and 4 streams whose receives hold each
+/// slot: the streams, their peers, and the buffers.
+fn starved_pool(config: Config, backend: Backend) -> (Driver, Vec<(TcpStream, std::net::TcpStream, Backing)>) {
     let budget = pool_budget();
     let slot = Layout::from_size_align(64, 64).unwrap();
-    let mut driver = suite::driver(Config::new(), backend);
+    let mut driver = suite::driver(config, backend);
     driver
         .provide(LocalPool::new(&budget, NonZeroU32::new(4).unwrap(), slot).unwrap())
         .unwrap();
@@ -4096,7 +4096,7 @@ fn waits_for_a_buffer<T: core::fmt::Debug>(driver: &mut Driver, receive: &mut Op
 /// drop of one held buffer on another thread, while the driver waits, ends the wait: the fifth
 /// receive gives its data.
 pub(in crate::driver) fn a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
-    let (mut driver, mut holders) = starved_pool(backend);
+    let (mut driver, mut holders) = starved_pool(Config::new(), backend);
     let (mut fifth, mut peer) = connected(&mut driver, "127.0.0.1:0");
     peer.write_all(b"fifth").unwrap();
     let mut receive = driver.recv_selected(&mut fifth).unwrap();
@@ -4111,10 +4111,31 @@ pub(in crate::driver) fn a_selected_receive_with_no_free_buffer_waits_until_a_bu
     returns.join().unwrap();
 }
 
+/// A receive into the buffer of its caller needs no buffer of the pool, so it waits for none. Here the
+/// stream receives ahead on io_uring and finds no free buffer, and the turn before the receive leaves
+/// that result unread: a program that holds each buffer until this receive ends would wait forever.
+pub(in crate::driver) fn a_receive_into_a_caller_buffer_waits_for_no_buffer_of_the_pool(backend: Backend) {
+    let (mut driver, _holders) = starved_pool(Config::new().completions_per_turn(1), backend);
+    let (mut first, mut first_peer) = connected(&mut driver, "127.0.0.1:0");
+    let (mut ahead, mut ahead_peer) = connected(&mut driver, "127.0.0.1:0");
+    let mut dropped = driver.recv_selected(&mut ahead).unwrap();
+    waits_for_a_buffer(&mut driver, &mut dropped);
+    drop(dropped);
+    let receive = driver.recv(&mut first, Backing::from(Vec::with_capacity(8))).unwrap();
+    driver.turn().unwrap();
+    first_peer.write_all(b"first").unwrap();
+    ahead_peer.write_all(b"ahead").unwrap();
+    let (received, buffer) = drive(&mut driver, receive).unwrap();
+    assert_eq!((received.unwrap(), buffer.bytes()), (5, &b"first"[..]));
+    let receive = driver.recv(&mut ahead, Backing::from(Vec::with_capacity(8))).unwrap();
+    let (received, buffer) = drive(&mut driver, receive).unwrap();
+    assert_eq!((received.unwrap(), buffer.bytes()), (5, &b"ahead"[..]));
+}
+
 /// A batch receive that finds no free buffer waits until a buffer returns, as a receive of one
 /// datagram does. Then it gives the datagram that waited.
 pub(in crate::driver) fn a_batch_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
-    let (mut driver, mut holders) = starved_pool(backend);
+    let (mut driver, mut holders) = starved_pool(Config::new(), backend);
     let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.send_to(b"waits", socket.local_addr()).unwrap();
@@ -4177,7 +4198,7 @@ pub(in crate::driver) fn receives_use_only_about_as_many_slots_as_arrive_at_one_
 /// usual results, and its data stays in the socket: after a buffer returns, the next receive
 /// gives it. The close ends with no wait for a buffer.
 pub(in crate::driver) fn a_cancel_and_a_close_end_the_wait_of_a_selected_receive_for_a_buffer(backend: Backend) {
-    let (mut driver, mut holders) = starved_pool(backend);
+    let (mut driver, mut holders) = starved_pool(Config::new(), backend);
     let (mut fifth, mut peer) = connected(&mut driver, "127.0.0.1:0");
     peer.write_all(b"fifth").unwrap();
     let mut receive = driver.recv_selected(&mut fifth).unwrap();

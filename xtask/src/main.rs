@@ -82,9 +82,13 @@ const LOOM_PACKAGES: &[&str] = &["--package", "rstypes", "--package", "rsasync"]
 /// The compiler flags of the exploration build.
 const LOOM_FLAGS: &str = "--cfg loom -C debug-assertions";
 
-/// The selection of the whole workspace, with the adapters of rsasync. An example turns on each other
-/// feature of rsasync that is off by default.
-const WORKSPACE: &[&str] = &["--workspace", "--features", "rsasync/futures-io,rsasync/tokio-io"];
+/// The selection of the whole workspace, with the adapters and the kernel TLS of rsasync. An example
+/// turns on each other feature of rsasync that is off by default.
+const WORKSPACE: &[&str] = &[
+    "--workspace",
+    "--features",
+    "rsasync/futures-io,rsasync/tokio-io,rsasync/ktls",
+];
 
 /// The keywords of a TLC configuration file.
 const TLC_KEYWORDS: &[&str] = &[
@@ -264,8 +268,8 @@ impl Repo {
 
     /// Lint each feature with its tests in isolation. Cargo combines the features of a workspace
     /// build, which can hide a dependency on the driver, the scheduler, or the movable pool. The
-    /// BPF and kernel TLS features of `rssocket` are off by default. Lint each one on a Linux
-    /// target. Only the target of the caller applies here. Windows has no NTP publisher.
+    /// BPF feature of `rssocket` and the kernel TLS feature have code only on Linux, so lint a Linux
+    /// target too. Only the target of the caller applies here. Windows has no NTP publisher.
     fn clippy_alone(&self, scope: &[&str]) -> Result<(), Failure> {
         let windows = target(scope).iter().any(|arg| arg.contains("windows"));
         let tests = |feature| ["--package", "rsasync", "--no-default-features", "--features", feature];
@@ -274,12 +278,13 @@ impl Repo {
             ("clippy ntp only", &tests("ntp")),
             ("clippy driver tests", &tests("driver")),
             ("clippy local tests", &tests("local")),
+            ("clippy movable tests", &tests("movable")),
+            ("clippy ktls tests", &tests("ktls")),
             ("clippy futures-io tests", &tests("futures-io")),
             ("clippy tokio-io tests", &tests("tokio-io")),
             ("clippy driver only", &["--package", "driver_only"]),
             ("clippy local only", &["--package", "local_only"]),
             ("clippy bpf", &["--package", "rssocket", "--features", "bpf"]),
-            ("clippy ktls", &["--package", "rssocket", "--features", "ktls"]),
         ] {
             if !scope.contains(&"--workspace") {
                 eprintln!("── {name}\n   not run: the arguments select packages; run with no -p or --package");

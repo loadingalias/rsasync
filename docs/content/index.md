@@ -20,7 +20,7 @@ Check [platform support](platform-support.md) and [nightly Rust requirements](un
 
 | Resource | Guides |
 | --- | --- |
-| Network | [TCP](tcp.md), [UDP](udp.md), [UDP receive buffers](udp.md#select-a-buffer-on-arrival) |
+| Network | [TCP](tcp.md), [kernel TLS of a TCP stream](tcp.md#kernel-tls), [UDP](udp.md), [UDP receive buffers](udp.md#select-a-buffer-on-arrival) |
 | Files and local communication | [Files and durability](files.md), [IPC streams](ipc-streams.md), [pipes](pipes.md) |
 | Processes | [Child processes](processes.md), [signals](signals.md) |
 | Other crates | [Crates with the I/O traits of futures-io or Tokio](io-traits.md) |

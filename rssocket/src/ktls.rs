@@ -6,6 +6,7 @@
 //! handshake and no key schedule.
 //!
 //! - [`install`] also installs the next keys of a key update, where the kernel takes them.
+//!   [`installed`] tells whether a direction has keys.
 //! - [`send`] and [`recv`] carry the content type of each record, so an alert or a KeyUpdate is a
 //!   record of its own. Each one is one system call with no wait. A plain write sends application
 //!   data.
@@ -69,9 +70,10 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 
 use crate::sys::{
-    self, EBUSY, EEXIST, EINTR, EINVAL, EKEYEXPIRED, ENOENT, EOPNOTSUPP, IPPROTO_TCP, IoVec, MSG_DONTWAIT, MsgHdr,
-    TCP_ULP, TLS_1_3_VERSION, TLS_CIPHER_AES_GCM_128, TLS_CIPHER_AES_GCM_256, TLS_CIPHER_CHACHA20_POLY1305, TLS_RX,
-    TLS_TX, TlsCryptoInfo, TlsCryptoInfoAesGcm128, TlsCryptoInfoAesGcm256, TlsCryptoInfoChaCha20Poly1305,
+    self, EBUSY, EEXIST, EINTR, EINVAL, EKEYEXPIRED, ENOENT, ENOPROTOOPT, EOPNOTSUPP, IPPROTO_TCP, IoVec, MSG_DONTWAIT,
+    MSG_NOSIGNAL, MsgHdr, TCP_ULP, TLS_1_3_VERSION, TLS_CIPHER_AES_GCM_128, TLS_CIPHER_AES_GCM_256,
+    TLS_CIPHER_CHACHA20_POLY1305, TLS_RX, TLS_TX, TlsCryptoInfo, TlsCryptoInfoAesGcm128, TlsCryptoInfoAesGcm256,
+    TlsCryptoInfoChaCha20Poly1305,
 };
 use crate::{Control, option};
 
@@ -151,6 +153,16 @@ pub enum Direction {
     Receive,
 }
 
+impl Direction {
+    /// The option of the crypto state of the direction.
+    const fn option(self) -> c_int {
+        match self {
+            Self::Send => TLS_TX,
+            Self::Receive => TLS_RX,
+        }
+    }
+}
+
 /// The content type of a TLS record ([RFC 8446, section 5.1](https://www.rfc-editor.org/rfc/rfc8446.html#section-5.1)).
 /// On the wire each kTLS record has the outer type application data, and this type is in the
 /// sealed bytes.
@@ -186,9 +198,13 @@ pub enum Refused {
 }
 
 impl Refused {
-    /// The refusal that `error` carries, or `None` for each other error.
+    /// The refusal that `error` carries, or `None` for each other error. The raw error
+    /// `EKEYEXPIRED` of a plain read is [`Refused::KeyExpired`] too.
     #[must_use]
     pub fn of(error: &io::Error) -> Option<Self> {
+        if error.raw_os_error() == Some(EKEYEXPIRED) {
+            return Some(Self::KeyExpired);
+        }
         error.get_ref()?.downcast_ref().copied()
     }
 
@@ -231,10 +247,7 @@ impl core::error::Error for Refused {}
 /// another error of `setsockopt`, for example `NotConnected`.
 pub fn install(socket: BorrowedFd<'_>, direction: Direction, keys: &Keys, sequence: u64) -> io::Result<()> {
     upper_layer(socket)?;
-    let name = match direction {
-        Direction::Send => TLS_TX,
-        Direction::Receive => TLS_RX,
-    };
+    let name = direction.option();
     let rec_seq = sequence.to_be_bytes();
     let info = |cipher_type| TlsCryptoInfo {
         version: TLS_1_3_VERSION,
@@ -278,6 +291,21 @@ pub fn install(socket: BorrowedFd<'_>, direction: Direction, keys: &Keys, sequen
     }
 }
 
+/// Whether `direction` of `socket` has the keys of an [`install`].
+///
+/// # Errors
+///
+/// An error of `getsockopt`.
+pub fn installed(socket: BorrowedFd<'_>, direction: Direction) -> io::Result<bool> {
+    // This first part of the crypto state holds no key.
+    match option::get::<TlsCryptoInfo>(socket, sys::SOL_TLS, direction.option()) {
+        Ok(_) => Ok(true),
+        // The direction has no keys, or an IPv6 or IPv4 socket has no `tls` protocol.
+        Err(error) if matches!(error.raw_os_error(), Some(EBUSY | ENOPROTOOPT | EOPNOTSUPP)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Installs the `tls` upper-layer protocol on `socket`, unless it has an upper-layer protocol.
 fn upper_layer(socket: BorrowedFd<'_>) -> io::Result<()> {
     option::set(socket, IPPROTO_TCP, TCP_ULP, b"tls\0").or_else(|error| match error.raw_os_error() {
@@ -309,9 +337,14 @@ fn put<T: Default + option::Value>(socket: BorrowedFd<'_>, name: c_int, state: &
 /// kernel took. Send the rest again with the same type. The kernel seals the bytes in records of at
 /// most 16 KiB.
 ///
+/// First send each earlier byte whole: a write with `MSG_MORE`, or a `sendfile` that ended short,
+/// leaves a record open. When the socket has no room, a Linux without the correction of 6.18 then adds
+/// `bytes` to that record, as application data.
+///
 /// # Errors
 ///
-/// `WouldBlock` when the socket has no room, or another error of `sendmsg`.
+/// `WouldBlock` when the socket has no room, or another error of `sendmsg`. A closed peer raises no
+/// `SIGPIPE`.
 #[expect(unsafe_code, reason = "the message header names memory that lives during the call")]
 pub fn send(socket: BorrowedFd<'_>, content_type: ContentType, bytes: &[u8]) -> io::Result<usize> {
     let mut region = IoVec {
@@ -324,7 +357,7 @@ pub fn send(socket: BorrowedFd<'_>, content_type: ContentType, bytes: &[u8]) -> 
     loop {
         // SAFETY: the header names `bytes` and the control message, which live during the call, and
         // the kernel only reads them.
-        let sent = unsafe { sys::sendmsg(socket.as_raw_fd(), &raw const header, MSG_DONTWAIT) };
+        let sent = unsafe { sys::sendmsg(socket.as_raw_fd(), &raw const header, MSG_DONTWAIT | MSG_NOSIGNAL) };
         if let Ok(sent) = usize::try_from(sent) {
             return Ok(sent);
         }
@@ -335,9 +368,13 @@ pub fn send(socket: BorrowedFd<'_>, content_type: ContentType, bytes: &[u8]) -> 
     }
 }
 
-/// Receives the bytes of one record, or of several application data records, into `buffer`, with
-/// no wait, and gives them with their content type. A receive never gives bytes of two types.
-/// Gives `None` at the end of the stream. `buffer` needs no initialized byte.
+/// Receives the bytes of one record, or of several records of one type, into `buffer`, with no wait,
+/// and gives them with their content type. A receive never gives bytes of two types. Gives `None`
+/// at the end of the stream. An empty record of application data gives no byte, and does not end
+/// the stream. `buffer` needs no initialized byte.
+///
+/// A plain read cannot tell an empty record from the end of the stream: when a record of another
+/// type follows the empty one, the read gives 0 for both.
 ///
 /// # Errors
 ///
@@ -369,12 +406,18 @@ fn receive<'a>(
         // kernel writes at most their lengths.
         let len = unsafe { sys::recvmsg(socket.as_raw_fd(), &raw mut header, flags) };
         if let Ok(len) = usize::try_from(len) {
-            if len == 0 {
-                return Ok(None);
-            }
-            let content_type = control
-                .decode_record_type(header.msg_controllen)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the receive direction has no kernel TLS"))?;
+            // The type comes with each record, also with an empty one, and not with the end of the
+            // stream.
+            let Some(content_type) = control.decode_record_type(header.msg_controllen) else {
+                return if len == 0 {
+                    Ok(None)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the receive direction has no kernel TLS",
+                    ))
+                };
+            };
             let len = len.min(buffer.len());
             // SAFETY: the kernel wrote the first `len` bytes of `buffer`.
             return Ok(Some((

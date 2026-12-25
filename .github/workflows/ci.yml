@@ -154,6 +154,11 @@ jobs:
           cargo xtask check --target aarch64-linux-android
           cargo test --locked --workspace --no-run --target aarch64-linux-android
 
+      # The kernel loads the module only for a process with CAP_NET_ADMIN, which the tests do not
+      # have.
+      - name: Load the kernel TLS module
+        run: sudo modprobe tls
+
       - name: cargo xtask test
         shell: bash
         run: cargo xtask test

@@ -54,6 +54,7 @@ values!(u8, i32, u32, u64, sys::Linger);
 values!(sys::WsaProtocolInfoW);
 #[cfg(all(feature = "ktls", linux_kernel))]
 values!(
+    sys::TlsCryptoInfo,
     sys::TlsCryptoInfoAesGcm128,
     sys::TlsCryptoInfoAesGcm256,
     sys::TlsCryptoInfoChaCha20Poly1305

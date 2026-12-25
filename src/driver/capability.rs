@@ -190,6 +190,10 @@ pub enum Call {
     /// stream.
     #[cfg(unix)]
     SendFile,
+    /// [`Driver::admit_record`](super::Driver::admit_record): the send of a TLS record that is not
+    /// application data. [`ktls::probe`](crate::ktls::probe) tells whether the kernel has kernel TLS.
+    #[cfg(ktls_io)]
+    SendRecord,
     /// [`Driver::punch_hole`](super::Driver::punch_hole): a hole punch in a file.
     PunchHole,
     /// [`Driver::sync`](super::Driver::sync): the sync that makes the writes of a file durable.
@@ -271,6 +275,8 @@ const CALLS: &[Call] = &[
     Call::FileData,
     #[cfg(unix)]
     Call::SendFile,
+    #[cfg(ktls_io)]
+    Call::SendRecord,
     Call::PunchHole,
     Call::SyncFile,
     Call::SyncDirectory,
@@ -451,6 +457,9 @@ impl Report {
             // A ring has no entry that sends a file on a socket.
             #[cfg(unix)]
             Call::SendFile => false,
+            // The type of a record goes with a call after a poll, on each backend.
+            #[cfg(ktls_io)]
+            Call::SendRecord => false,
             Call::PunchHole | Call::SyncDirectory | Call::File => uring,
         };
         match (ring, call) {
@@ -461,6 +470,8 @@ impl Report {
             (true, _) => Route::Ring,
             #[cfg(unix)]
             (false, Call::SendFile) => Route::BlockingService,
+            #[cfg(ktls_io)]
+            (false, Call::SendRecord) => Route::Poll,
             (false, Call::FileData | Call::PunchHole) if matches!(self.backend, Backend::Iocp) => Route::Port,
             (false, Call::WaitChild | Call::PipeData) if matches!(self.backend, Backend::Iocp | Backend::IoRing) => {
                 Route::Port

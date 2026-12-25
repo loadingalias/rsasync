@@ -1,9 +1,8 @@
-//! The kTLS calls on a socket that `std` owns and on one that Tokio owns. The test opens each record
-//! that the socket sends with the AEAD of rscrypto, and it seals each record that the socket
-//! receives in the same way, by the nonce and the additional data of RFC 8446, section 5.
+//! The kTLS calls on a socket that `std` owns and on one that Tokio owns. The peer is a plain socket,
+//! whose records the test opens and seals itself ([`records`]).
 
 use core::mem::MaybeUninit;
-use core::net::Ipv4Addr;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -12,136 +11,15 @@ use std::thread;
 use std::time::Instant;
 use std::vec::Vec;
 
-use rscrypto::aead::Nonce96;
-use rscrypto::aead::expert::AeadWithNonce as _;
-use rscrypto::{Aead as _, Aes128Gcm, Aes128GcmKey, Aes256Gcm, Aes256GcmKey, ChaCha20Poly1305, ChaCha20Poly1305Key};
 use tokio::io::Interest;
 
-use super::{ContentType, Direction, Keys, Refused, Suite, Support, install, probe, recv, send, sessions};
+use self::records::{FIRST, RECORDS, Traffic, keys, record};
+use super::{ContentType, Direction, Keys, Refused, Suite, Support, install, installed, probe, recv, send, sessions};
 
-/// The sequence number of the first record of each direction. It is not 0, so an install that gives
-/// the kernel another sequence number fails the first record.
-const FIRST: u64 = 7;
+mod records;
 
 /// The longest wait of a test for a record.
 const WAIT: Duration = Duration::from_secs(10);
-
-/// A KeyUpdate handshake message with `update_not_requested` (RFC 8446, section 4.6.3).
-const KEY_UPDATE: [u8; 5] = [24, 0, 0, 1, 0];
-
-/// The records of each content type that a test sends in each direction.
-const RECORDS: [(ContentType, &[u8]); 3] = [
-    (ContentType::APPLICATION_DATA, b"hello"),
-    (ContentType::ALERT, &[1, 0]),
-    (ContentType::HANDSHAKE, &KEY_UPDATE),
-];
-
-/// The keys of `suite` whose key bytes are `byte`, with an IV of other bytes.
-const fn keys(suite: Suite, byte: u8) -> Keys {
-    let iv = [byte ^ 0x30; 12];
-    match suite {
-        Suite::Aes128Gcm => Keys::Aes128Gcm { key: [byte; 16], iv },
-        Suite::Aes256Gcm => Keys::Aes256Gcm { key: [byte; 32], iv },
-        Suite::ChaCha20Poly1305 => Keys::ChaCha20Poly1305 { key: [byte; 32], iv },
-    }
-}
-
-/// The AEAD of one suite, from rscrypto.
-enum Cipher {
-    Aes128Gcm(Aes128Gcm),
-    Aes256Gcm(Aes256Gcm),
-    ChaCha20Poly1305(ChaCha20Poly1305),
-}
-
-/// The records of one direction, which the test seals or opens with rscrypto.
-struct Traffic {
-    cipher: Cipher,
-    iv: [u8; 12],
-    sequence: u64,
-}
-
-impl Traffic {
-    /// The records with `keys` from the sequence number `sequence`.
-    fn new(keys: &Keys, sequence: u64) -> Self {
-        let (cipher, iv) = match keys {
-            Keys::Aes128Gcm { key, iv } => (Cipher::Aes128Gcm(Aes128Gcm::new(&Aes128GcmKey::from_bytes(*key))), *iv),
-            Keys::Aes256Gcm { key, iv } => (Cipher::Aes256Gcm(Aes256Gcm::new(&Aes256GcmKey::from_bytes(*key))), *iv),
-            Keys::ChaCha20Poly1305 { key, iv } => (
-                Cipher::ChaCha20Poly1305(ChaCha20Poly1305::new(&ChaCha20Poly1305Key::from_bytes(*key))),
-                *iv,
-            ),
-        };
-        Self { cipher, iv, sequence }
-    }
-
-    /// The nonce of the next record: the IV, with the sequence number in network byte order
-    /// combined into its last 8 bytes (RFC 8446, section 5.3). The sequence number then advances.
-    fn nonce(&mut self) -> Nonce96 {
-        let mut nonce = self.iv;
-        for (byte, sequence) in nonce[4..].iter_mut().zip(self.sequence.to_be_bytes()) {
-            *byte ^= sequence;
-        }
-        self.sequence += 1;
-        Nonce96::from_bytes(nonce)
-    }
-
-    /// One record of `content` and `content_type`, with no padding: the header, then the sealed
-    /// content, its type, and the tag (RFC 8446, section 5.2).
-    fn seal(&mut self, content_type: ContentType, content: &[u8]) -> Vec<u8> {
-        let inner = [content, &[content_type.0]].concat();
-        let header = header(inner.len() + 16);
-        let nonce = self.nonce();
-        let body = match &self.cipher {
-            Cipher::Aes128Gcm(cipher) => cipher.encrypt_to_vec(&nonce, &header, &inner),
-            Cipher::Aes256Gcm(cipher) => cipher.encrypt_to_vec(&nonce, &header, &inner),
-            Cipher::ChaCha20Poly1305(cipher) => cipher.encrypt_to_vec(&nonce, &header, &inner),
-        }
-        .expect("the record has a valid length");
-        [&header[..], &body].concat()
-    }
-
-    /// The content type and the content of `record`, a header and its body. A record that does
-    /// not open fails the test.
-    fn open(&mut self, record: &[u8]) -> (ContentType, Vec<u8>) {
-        let (header, body) = record.split_at(5);
-        assert_eq!(
-            &header[..3],
-            &[23, 3, 3],
-            "the record has another outer type or version"
-        );
-        let nonce = self.nonce();
-        let mut inner = match &self.cipher {
-            Cipher::Aes128Gcm(cipher) => cipher.decrypt_to_vec(&nonce, header, body),
-            Cipher::Aes256Gcm(cipher) => cipher.decrypt_to_vec(&nonce, header, body),
-            Cipher::ChaCha20Poly1305(cipher) => cipher.decrypt_to_vec(&nonce, header, body),
-        }
-        .expect("the record opens with its keys and its sequence number");
-        // The content type is the last byte that is not padding.
-        let end = inner
-            .iter()
-            .rposition(|&byte| byte != 0)
-            .expect("the record has a content type");
-        let content_type = ContentType(inner[end]);
-        inner.truncate(end);
-        (content_type, inner)
-    }
-}
-
-/// The header of a record whose body has `len` bytes: the outer type application data and the
-/// legacy version 1.2. It is the additional data of the AEAD.
-fn header(len: usize) -> [u8; 5] {
-    let [high, low] = u16::try_from(len).expect("a test record is short").to_be_bytes();
-    [23, 3, 3, high, low]
-}
-
-/// Reads one record from `peer`.
-fn record(peer: &mut TcpStream) -> Vec<u8> {
-    let mut header = [0; 5];
-    peer.read_exact(&mut header).expect("the peer reads a record header");
-    let mut body = std::vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
-    peer.read_exact(&mut body).expect("the peer reads a record body");
-    [&header[..], &body].concat()
-}
 
 /// The socket under test, which waits for its readiness.
 trait Socket {
@@ -199,7 +77,12 @@ impl Socket for Tokio {
 
 /// A connected loopback pair: the socket under test, then its plain peer.
 fn pair() -> (TcpStream, TcpStream) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the loopback address binds");
+    pair_at(Ipv4Addr::LOCALHOST.into())
+}
+
+/// [`pair`] at the loopback address `address`.
+fn pair_at(address: IpAddr) -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind((address, 0)).expect("the loopback address binds");
     let socket = TcpStream::connect(listener.local_addr().expect("the listener has an address"))
         .expect("the loopback connection opens");
     let (peer, _) = listener.accept().expect("the listener accepts");
@@ -316,6 +199,47 @@ fn records_of_each_type_and_a_key_update_cross_a_tokio_socket_in_each_suite() {
         };
         Tokio { runtime, stream }
     });
+}
+
+/// A plain socket of each address family gives its own error for the crypto state.
+#[test]
+fn a_direction_has_keys_after_its_own_install_on_each_address_family() {
+    for address in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
+        let (socket, _peer) = pair_at(address);
+        let fd = socket.as_fd();
+        let both = || [Direction::Send, Direction::Receive].map(|direction| installed(fd, direction).ok());
+        assert_eq!(both(), [Some(false); 2], "{address}");
+        install(fd, Direction::Receive, &keys(Suite::Aes128Gcm, 0x12), FIRST).expect("the kernel takes the keys");
+        assert_eq!(both(), [Some(false), Some(true)], "{address}");
+        install(fd, Direction::Send, &keys(Suite::Aes128Gcm, 0x11), FIRST).expect("the kernel takes the keys");
+        assert_eq!(both(), [Some(true); 2], "{address}");
+    }
+}
+
+/// The kernel gives a count of 0 for an empty record that a record of another type follows, as it does
+/// at the end of the stream. A caller that ends there loses the alert, and reads a clean close as a
+/// cut.
+#[test]
+fn an_empty_record_before_an_alert_does_not_end_the_stream() {
+    let (socket, mut peer) = pair();
+    let receive_keys = keys(Suite::Aes128Gcm, 0x12);
+    install(socket.as_fd(), Direction::Receive, &receive_keys, FIRST).expect("the kernel takes the keys");
+    let mut sealed = Traffic::new(&receive_keys, FIRST);
+    let empty = sealed.seal(ContentType::APPLICATION_DATA, b"");
+    let alert = sealed.seal(ContentType::ALERT, &[1, 0]);
+    peer.write_all(&[empty, alert].concat()).expect("the peer sends");
+    drop(peer);
+
+    let next = || {
+        let mut buffer = [MaybeUninit::uninit(); 64];
+        let received = Socket::io(&socket, Interest::READABLE, || {
+            Ok(recv(socket.as_fd(), &mut buffer)?.map(|(bytes, content_type)| (bytes.to_vec(), content_type)))
+        });
+        received.expect("the receive works")
+    };
+    assert_eq!(next(), Some((Vec::new(), ContentType::APPLICATION_DATA)));
+    assert_eq!(next(), Some((std::vec![1, 0], ContentType::ALERT)));
+    assert_eq!(next(), None);
 }
 
 /// Run it with `--run-ignored only` on a host where `lsmod` shows no `tls` module.

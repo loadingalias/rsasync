@@ -9,7 +9,7 @@
 use std::io;
 use std::path::Path;
 
-use super::{Operation, rewrap, submit_any};
+use super::{Operation, submit_any};
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
     self, Alignment, Buffers, Length, OpenOptions, Owner, Refused, Regions, Single, SyncMode, Target, WriteMode,
@@ -255,7 +255,7 @@ impl File {
     pub fn close(self) -> Result<Operation<'static, ()>, Refused<Self>> {
         match submit_any(self.0, |driver, file| driver.close_plain_file(file).map(Single::from)) {
             Ok(close) => Ok(Operation::single(close, |_, _| Some(()))),
-            Err(refused) => Err(rewrap(refused, Self)),
+            Err(refused) => Err(refused.map(Self)),
         }
     }
 }
@@ -301,7 +301,7 @@ impl Directory {
             driver.close_plain_file(directory).map(Single::from)
         }) {
             Ok(close) => Ok(Operation::single(close, |_, _| Some(()))),
-            Err(refused) => Err(rewrap(refused, Self)),
+            Err(refused) => Err(refused.map(Self)),
         }
     }
 }

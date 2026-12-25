@@ -28,7 +28,7 @@ use rssocket::{AF_INET6, SaFamily, SockAddrStorage, option};
 #[cfg(target_os = "windows")]
 use super::iocp::sys::{self, WsaBuf as Region};
 #[cfg(unix)]
-use super::range::{FileRange, FileSend, Ranges};
+use super::range::{FileRange, Part, PartSend, Parts};
 #[cfg(unix)]
 use super::udp::EMPTY_HEADER;
 use super::udp::{self, Arrivals, Batch};
@@ -924,9 +924,9 @@ struct SendQueue {
     waiting: Regions,
     /// Room for the regions that wait, while a send runs.
     spare: Regions,
-    /// The file ranges that wait, whose offsets give their places between the regions.
+    /// The parts that wait and go alone, whose offsets give their places between the regions.
     #[cfg(unix)]
-    files: Ranges,
+    parts: Parts,
     /// The waker of the last poll of a wait for room or for the acceptance of bytes.
     waker: Option<core::task::Waker>,
     _charge: Permit,
@@ -947,7 +947,7 @@ impl SendQueue {
             waiting: Regions::try_with_capacity(regions)?,
             spare: Regions::try_with_capacity(regions)?,
             #[cfg(unix)]
-            files: Ranges::default(),
+            parts: Parts::default(),
             waker: None,
             _charge: charge,
             #[cfg(unix)]
@@ -956,10 +956,10 @@ impl SendQueue {
         .ok()
     }
 
-    /// The number of the regions and the file ranges that wait.
+    /// The number of the regions and the parts that wait.
     fn len(&self) -> usize {
         cfg_select! {
-            unix => self.waiting.leases.len() + self.files.len(),
+            unix => self.waiting.leases.len() + self.parts.len(),
             _ => self.waiting.leases.len(),
         }
     }
@@ -987,7 +987,7 @@ pub(super) struct SendProgress {
     /// The bytes of the file ranges that the queue admitted and the kernel did not take. They use no
     /// memory, so the limit of the bytes does not count them.
     pub(super) files: u64,
-    /// The regions and the file ranges that did not go in full, also those of the send that runs.
+    /// The regions and the parts that did not go in full, also those of the send that runs.
     pub(super) regions: usize,
 }
 
@@ -1006,20 +1006,21 @@ impl SendProgress {
             .then_some(Ok(end))
     }
 
-    /// The offsets of the first byte and after the last byte of a file range of `len` bytes that the
-    /// queue admits now, or the reason of its refusal.
+    /// The offset after the last byte of `part`, when the queue admits it now, or the reason of its
+    /// refusal. A part takes the place of a region, and the bytes of a file use no memory.
     #[cfg(unix)]
-    pub(super) fn file_room(&self, limits: SendLimits, len: u64) -> Result<(u64, u64), Reason> {
-        // A file range takes the place of a region, and no byte of memory.
-        let room = self.room(limits, 0).and_then(Result::ok);
-        room.and_then(|at| Some((at, at.checked_add(len)?))).ok_or(Reason::Full)
+    pub(super) fn part_room(&self, limits: SendLimits, part: &Part) -> Result<u64, Reason> {
+        let in_file = part.in_file();
+        let memory = usize::try_from(part.len() - in_file).map_err(|_| Reason::Full)?;
+        let end = self.room(limits, memory).and_then(Result::ok);
+        end.and_then(|end| end.checked_add(in_file)).ok_or(Reason::Full)
     }
 
-    /// Counts a file range of `len` bytes, which ends at the offset `end`.
+    /// Counts a part with `in_file` bytes in a file, which ends at the offset `end`.
     #[cfg(unix)]
-    pub(super) const fn admit_file(&mut self, len: u64, end: u64) {
+    pub(super) const fn admit_part(&mut self, in_file: u64, end: u64) {
         self.admitted = end;
-        self.files += len;
+        self.files += in_file;
         self.regions += 1;
     }
 
@@ -1572,6 +1573,12 @@ impl Directions {
         !more && result == -ENOBUFS && self.waits() && self.shelved.is_empty()
     }
 
+    /// Whether a receive into the buffer of its caller waits for the end of the multishot receive.
+    pub(super) fn waits_with_its_buffer(&self, table: &crate::table::Table<Tag>) -> bool {
+        let tag = self.read.current.and_then(|id| table.resources(id));
+        self.awaiting && tag.is_some_and(|tag| !tag.kind.needs_pool())
+    }
+
     /// Whether a receive waits for the multishot receive: an operation, or a local receive.
     const fn waits(&self) -> bool {
         #[cfg(local_io)]
@@ -1634,6 +1641,36 @@ impl Directions {
                     || self.write.first.is_some()
                     || self.sent == Sent::Ok && self.write.current.is_some_and(|id| table.runs(id)));
         if other { Err(Reason::Busy) } else { Ok(limits) }
+    }
+
+    /// Whether `direction` takes its keys of kernel TLS now, and if so, ends the zero-copy sends of the
+    /// send queue: the kernel makes none on such a stream, and one that runs would fail. A send
+    /// direction holds no byte that did not go. A receive direction holds no byte that no receive
+    /// took, and no receive that runs or waits, which would take a record from the kernel.
+    #[cfg(ktls_io)]
+    pub(super) fn take_keys(&mut self, direction: crate::ktls::Direction, table: &crate::table::Table<Tag>) -> bool {
+        let runs = |direction: &Direction| direction.current.filter(|&id| table.runs(id));
+        let zero_copy = runs(&self.write).and_then(|id| table.resources(id));
+        let free = match direction {
+            crate::ktls::Direction::Send => {
+                self.sent == Sent::Ok
+                    && !self.record_holds()
+                    && self.write.first.is_none()
+                    && runs(&self.write).is_none()
+            }
+            crate::ktls::Direction::Receive => {
+                !self.receives_here()
+                    && !self.waits()
+                    && self.kept.is_none()
+                    && self.read.first.is_none()
+                    && runs(&self.read).is_none()
+            }
+        };
+        let takes = free && self.closing.is_none() && zero_copy.is_none_or(|tag| tag.form.is_none());
+        if takes {
+            self.head.large = None;
+        }
+        takes
     }
 
     /// Whether the record of the stream holds a send that its send queue did not start: of a future,
@@ -1944,8 +1981,8 @@ impl Directions {
         }
     }
 
-    /// The send of the send queue ended with `result`, and gives back its regions or its file range
-    /// in `held`. Each region that went drops, a region or a range that went in part keeps its rest,
+    /// The send of the send queue ended with `result`, and gives back its regions or its part in
+    /// `held`. Each region that went drops, a region or a part that did not go in full keeps its rest,
     /// and the rest goes first in the next send, before what the caller admitted while the send ran.
     /// A send error fails the write direction and keeps the count. The waiter wakes, and the home
     /// starts the next send ([`Directions::needs_home`]).
@@ -1966,10 +2003,11 @@ impl Directions {
                 queue.spare = core::mem::replace(&mut queue.waiting, regions);
             }
             #[cfg(unix)]
-            Payload::File(send) => {
-                head.progress.files -= sent as u64;
-                if let Some(rest) = send.sent(sent) {
-                    queue.files.put_back(head.progress.accepted, rest);
+            Payload::Part(send) => {
+                let (in_file, rest) = send.sent(sent);
+                head.progress.files -= in_file;
+                if let Some(rest) = rest {
+                    queue.parts.put_back(head.progress.accepted, rest);
                 }
             }
             _ => return,
@@ -2320,12 +2358,15 @@ pub(super) fn after(resources: &mut Resources, pending: &mut Vec<Resource>, reso
 }
 
 /// The output of a receive: the count of received bytes, and the buffer.
-pub(crate) fn received(result: i32, held: &mut Held) -> Option<(io::Result<usize>, Backing)> {
+pub(crate) type ReceivedBytes = (io::Result<usize>, Backing);
+
+/// The output of a receive that ended with `result`, whose loan `held` has.
+pub(crate) fn received(result: i32, held: &mut Held) -> Option<ReceivedBytes> {
     Some(received_loan(result, held.loan.take()?))
 }
 
 /// A receive on a ready socket needs only its loan to give the same output.
-pub(crate) fn received_loan(result: i32, loan: WriteLoan<Backing>) -> (io::Result<usize>, Backing) {
+pub(crate) fn received_loan(result: i32, loan: WriteLoan<Backing>) -> ReceivedBytes {
     (count(result), loan.into_inner())
 }
 
@@ -2689,11 +2730,15 @@ impl Driver {
         );
         owned.directions.head.limits = Some(limits);
         // The kernel copies a zero-copy send to a peer on a loopback address, and a Unix-domain
-        // stream has no such send. Both keep the copy send.
+        // stream has no such send, as a stream with kernel TLS. They keep the copy send.
         #[cfg(linux_kernel)]
         if self.zero_copy_bytes_min.is_some()
             && let Some(fd) = &owned.fd
             && socket_addr(peer_address(borrow(fd))).is_ok_and(|peer| !peer.ip().to_canonical().is_loopback())
+            && cfg_select! {
+                ktls_io => !super::ktls::attached(borrow(fd)),
+                _ => true,
+            }
             && (self.queue.as_ring().is_some() || owned.zero_copy.enable(borrow(fd)))
         {
             owned.directions.head.large = self.zero_copy_bytes_min;
@@ -2830,40 +2875,46 @@ impl Driver {
         writer: &mut W,
         range: FileRange,
     ) -> Result<u64, Refused<FileRange>> {
-        let resource = writer.as_mut().resource;
+        self.admit_part(writer.as_mut().resource, Part::File(range))
+            .map_err(|refused| refused.map(|part| part.into_range().expect("a refusal gives the part back")))
+    }
+
+    /// Admits `part` to the send queue of `resource`, which sends it alone.
+    #[cfg(unix)]
+    pub(super) fn admit_part(&mut self, resource: Resource, part: Part) -> Result<u64, Refused<Part>> {
         let Some(super::Owned { directions, .. }) = self.resources.get(resource) else {
-            return Refused::err(Reason::Resource, range);
+            return Refused::err(Reason::Resource, part);
         };
-        let room = directions.admits(&self.table).and_then(|limits| {
-            let (at, end) = directions.head.progress.file_room(limits, range.len())?;
-            Ok((limits, at, end))
-        });
-        let (limits, at, end) = match room {
+        let room = directions
+            .admits(&self.table)
+            .and_then(|limits| Ok((limits, directions.head.progress.part_room(limits, &part)?)));
+        let (limits, end) = match room {
             Ok(room) => room,
-            Err(reason) => return Refused::err(reason, range),
+            Err(reason) => return Refused::err(reason, part),
         };
-        if range.len() == 0 {
+        if part.len() == 0 {
             return Ok(end);
         }
-        if self.blocking.is_none() {
-            return Refused::err(Reason::Blocking, range);
+        if part.in_file() > 0 && self.blocking.is_none() {
+            return Refused::err(Reason::Blocking, part);
         }
         let queue = directions.queue.as_deref_mut().expect("a queue with limits is there");
-        if !queue.files.made() {
-            let size = Ranges::size(limits) as u64;
+        if !queue.parts.made() {
+            let size = Parts::size(limits) as u64;
             let Ok(charge) = queue.budget.reserve(size) else {
                 #[cfg(linux_kernel)]
                 self.relieve(size);
-                return Refused::err(Reason::Budget, range);
+                return Refused::err(Reason::Budget, part);
             };
-            match Ranges::new(limits, charge) {
-                Some(files) => queue.files = files,
-                None => return Refused::err(Reason::Allocation, range),
+            match Parts::new(limits, charge) {
+                Some(parts) => queue.parts = parts,
+                None => return Refused::err(Reason::Allocation, part),
             }
         }
-        directions.head.progress.admit_file(range.len(), end);
+        let at = end - part.len();
+        directions.head.progress.admit_part(part.in_file(), end);
         directions.sent = Sent::Queued;
-        queue.files.push(at, range);
+        queue.parts.push(at, part);
         self.drain(resource);
         Ok(end)
     }
@@ -2951,9 +3002,9 @@ impl Driver {
     }
 
     /// Starts the next send of the send queue of `resource`, when no send of the queue runs and
-    /// bytes wait: one operation with no future, of the next step of a file range, or of the regions
-    /// that wait before the next range, up to [`GATHER_MAX`]. With no room for it, the next turn
-    /// tries again.
+    /// bytes wait: one operation with no future, of the next step of a part, or of the regions that
+    /// wait before the next part, up to [`GATHER_MAX`]. With no room for it, the next turn tries
+    /// again.
     fn drain(&mut self, resource: Resource) {
         #[cfg(local_io)]
         if self.drain_in_record(resource) {
@@ -2973,8 +3024,8 @@ impl Driver {
             return;
         }
         #[cfg(unix)]
-        let before = match queue.files.ahead(directions.head.progress.accepted) {
-            Some(0) => return self.drain_file(resource),
+        let before = match queue.parts.ahead(directions.head.progress.accepted) {
+            Some(0) => return self.drain_part(resource),
             Some(bytes) => queue.waiting.holding(bytes),
             None => queue.waiting.leases.len(),
         };
@@ -3046,31 +3097,31 @@ impl Driver {
         }
     }
 
-    /// Starts the next step of the first file range of the send queue of `resource`.
+    /// Starts the next step of the first part of the send queue of `resource`.
     #[cfg(unix)]
-    fn drain_file(&mut self, resource: Resource) {
+    fn drain_part(&mut self, resource: Resource) {
         let Some(owned) = self.resources.get(resource) else {
             return;
         };
         let accepted = owned.directions.head.progress.accepted;
-        let Some(range) = owned
+        let Some(part) = owned
             .directions
             .queue
             .as_deref_mut()
-            .and_then(|queue| queue.files.take_first())
+            .and_then(|queue| queue.parts.take_first())
         else {
             return;
         };
         owned.directions.head.runs = true;
         let tag = Tag::new(Some(resource), Kind::Queued);
-        let started = self.start_queued(resource, tag, range, |range, held| {
-            held.payload = Payload::File(FileSend::new(range));
+        let started = self.start_queued(resource, tag, part, |part, held| {
+            held.payload = Payload::Part(PartSend::new(part));
         });
-        if let Err(range) = started
+        if let Err(part) = started
             && let Some(owned) = self.resources.get(resource)
             && let Some(queue) = owned.directions.queue.as_deref_mut()
         {
-            queue.files.put_back(accepted, range);
+            queue.parts.put_back(accepted, part);
         }
     }
 
@@ -3128,9 +3179,9 @@ impl Driver {
         if queue.waiting.leases.len() != 1 {
             return false;
         }
-        // A file range that is next goes in an operation.
+        // A part that is next goes in an operation.
         #[cfg(unix)]
-        if queue.files.ahead(directions.head.progress.accepted) == Some(0) {
+        if queue.parts.ahead(directions.head.progress.accepted) == Some(0) {
             return false;
         }
         #[cfg(linux_kernel)]
@@ -4884,7 +4935,7 @@ fn entry(held: &mut Held, tag: &Tag, fd: i32, path: Path, slot_len: usize) -> Sq
 pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group: u16, slot_len: usize) -> Sqe {
     #[cfg(unix)]
     if kind == Kind::Queued
-        && let Some(send) = held.payload.file()
+        && let Some(send) = held.payload.part()
     {
         return send.poll(fd);
     }

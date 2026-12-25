@@ -8,7 +8,7 @@
 use std::io;
 use std::path::Path;
 
-use super::{Each, Home, Homed, Operation, ReadHalf, Transmit, WriteHalf, call, rewrap, submit};
+use super::{Each, Home, Homed, Operation, ReadHalf, Transmit, WriteHalf, call, submit};
 use crate::buffer::{Backing, Lease};
 use crate::driver::{self, Cleanup, Closed, Driver, Peer, Refused, Regions, Shared, Stale};
 use crate::sync::Arc;
@@ -67,7 +67,7 @@ impl IpcListener {
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
         self.inner
             .close(Driver::close_ipc_listener)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+            .map_err(|refused| refused.map(|inner| Self { inner }))
     }
 }
 
@@ -194,6 +194,6 @@ impl IpcStream {
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
         self.inner
             .close(Driver::close_ipc)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+            .map_err(|refused| refused.map(|inner| Self { inner }))
     }
 }

@@ -72,7 +72,8 @@ use core::task::{Context, Poll};
 use std::io;
 
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Cleanup, Consumer, Driver, Reason, Refused, Regions, Want};
+use crate::driver::{self, Cleanup, Completion, Consumer, Driver, Held, Reason, Refused, Regions, Want};
+use crate::memory::put;
 use crate::task::{with_driver, with_driver_task};
 
 pub mod file;
@@ -206,7 +207,7 @@ impl<R> Homed<R> {
                 drop(DropGuard::dismiss(cleanup));
                 Ok(ended)
             }
-            Err(refused) => Err(rewrap(refused, |resource| Self {
+            Err(refused) => Err(refused.map(|resource| Self {
                 resource,
                 cleanup,
                 _home,
@@ -682,6 +683,52 @@ impl Future for SendWait<'_> {
     }
 }
 
+/// Polls the operation that `kept` holds, after `start` starts it when `kept` holds none. The
+/// operation stays in `kept` until it has its result, from which `make` makes the output.
+fn poll_kept<'a, T>(
+    kept: &mut Option<Completion>,
+    cx: &mut Context<'_>,
+    make: impl FnOnce(i32, &mut Held) -> Option<T>,
+    start: impl FnOnce(&mut Driver) -> Result<driver::Operation<'a, T>, Refused<()>>,
+) -> Poll<Result<T, Refused<()>>> {
+    // The output has its place here, and each layer below gives only a state.
+    let mut output = Poll::Pending;
+    let polled = crate::coop::poll(cx, |cx| {
+        with_driver_task(cx.waker(), (), |driver, polled, ()| {
+            let operation = match kept {
+                Some(operation) => operation,
+                None => match driver.home_call(start) {
+                    Ok(started) => kept.insert(started.into_completion()),
+                    Err(refused) => {
+                        put(&mut output, Poll::Ready(Err(refused)));
+                        return Poll::Ready(());
+                    }
+                },
+            };
+            let polled = operation.poll_home(driver, polled, |result, held, _| {
+                if let Some(made) = make(result, held) {
+                    put(&mut output, Poll::Ready(Ok(made)));
+                }
+            });
+            polled.map(|_| ())
+        })
+        // The driver ended or is in a turn, or the thread has none.
+        .unwrap_or(Poll::Ready(()))
+    });
+    if polled.is_ready() {
+        let reason = if kept.is_some() {
+            Reason::Resource
+        } else {
+            Reason::NoDriver
+        };
+        *kept = None;
+        if output.is_pending() {
+            put(&mut output, Poll::Ready(Refused::err(reason, ())));
+        }
+    }
+    output
+}
+
 /// A stream of `signal`, whose home is the driver of the owner of this thread, as
 /// [`Driver::signal`] gives it. The stream can move to another thread: a turn of its home wakes it.
 ///
@@ -718,12 +765,6 @@ pub(crate) fn submit_any<V, T>(
 /// the error allocates nothing.
 fn call<T>(f: impl FnOnce(&mut Driver) -> io::Result<T>) -> io::Result<T> {
     with_driver((), |driver, ()| f(driver)).unwrap_or_else(|()| Err(io::ErrorKind::NotFound.into()))
-}
-
-/// Gives `refused` with `wrap` applied to its value.
-pub(crate) fn rewrap<T, U>(refused: Refused<T>, wrap: impl FnOnce(T) -> U) -> Refused<U> {
-    let reason = refused.reason();
-    Refused::new(reason, wrap(refused.into_inner()))
 }
 
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).

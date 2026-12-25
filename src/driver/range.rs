@@ -1,16 +1,18 @@
-//! The ranges of files in the send queue of a stream. On Linux, the kernel sends the bytes of the
-//! file, and the process copies none of them.
+//! The parts of a send queue that go alone, between its regions: the ranges of files, and with the
+//! feature `ktls`, the records of kernel TLS with their content type. On Linux, the kernel sends the
+//! bytes of a file, and the process copies none of them.
 //!
-//! A range stands in the queue in stream order, between its regions. It goes in steps, as the send
-//! of the queue that runs. Each step polls the socket for room, and then one job of the blocking
-//! service sends the next bytes, because a read of a cold file blocks its thread. The socket does
-//! not block, so a slow peer holds no thread and no job slot.
+//! A part stands in the queue in stream order. It goes in steps, as the send of the queue that runs.
+//! Each step polls the socket for room first. One call on the thread of the driver then sends a
+//! record ([`super::ktls`]), and one job of the blocking service sends the next bytes of a file,
+//! because a read of a cold file blocks its thread. The socket does not block, so a slow peer holds
+//! no thread and no job slot.
 //!
 //! The job makes one `sendfile` on Linux. On macOS it reads the file and sends what it read
 //! ([`poller::send_file`]).
 //!
-//! No step can fail for the memory of its job: the queue pays for one job at its first range, and
-//! the steps wait for a job slot in the order of the service. One driver runs at most [`JOBS_MAX`]
+//! No step can fail for the memory of its job: the queue pays for one job at its first part, and the
+//! steps wait for a job slot in the order of the service. One driver runs at most [`JOBS_MAX`]
 //! of these jobs at one time, so the ranges of many streams leave the service to its other jobs.
 
 use alloc::boxed::Box;
@@ -28,7 +30,11 @@ use super::poller::send_file;
 use super::tcp::{EAGAIN, SendLimits};
 use super::{Driver, ECANCELED, OpId};
 use crate::blocking::{Job, Reservation, Submitter, Waiter};
+#[cfg(ktls_io)]
+use crate::buffer::{Buffer as _, Lease};
 use crate::capacity::{Acquirer, Permit};
+#[cfg(ktls_io)]
+use crate::ktls::ContentType;
 use crate::memory::room;
 use crate::table::Event;
 use crate::uring::{Cqe, Sqe};
@@ -98,11 +104,6 @@ impl FileRange {
         }
     }
 
-    /// The number of the bytes that did not go.
-    pub(super) const fn len(&self) -> u64 {
-        self.len
-    }
-
     /// Takes away the first `sent` bytes, which went.
     const fn advance(&mut self, sent: u64) {
         self.offset += sent;
@@ -120,19 +121,72 @@ impl fmt::Debug for FileRange {
     }
 }
 
-/// The file ranges of a send queue that wait. The regions of the queue wait beside them, so each
-/// range has the offset of its next byte in the bytes of the queue, which gives the order.
+/// The bytes of a send queue that go alone, and did not go.
+#[derive(Debug)]
+pub(super) enum Part {
+    /// The bytes of a file.
+    File(FileRange),
+    /// The bytes of a record of kernel TLS with its content type ([`Driver::admit_record`]).
+    #[cfg(ktls_io)]
+    Record(ContentType, Lease),
+}
+
+impl Part {
+    /// The number of the bytes.
+    pub(super) fn len(&self) -> u64 {
+        match self {
+            Self::File(range) => range.len,
+            #[cfg(ktls_io)]
+            Self::Record(_, lease) => lease.initialized() as u64,
+        }
+    }
+
+    /// The range of a file, or `None` for a record.
+    const fn file(&self) -> Option<&FileRange> {
+        match self {
+            Self::File(range) => Some(range),
+            #[cfg(ktls_io)]
+            Self::Record(..) => None,
+        }
+    }
+
+    /// The lease of a record, or `None` for a file range.
+    #[cfg(ktls_io)]
+    pub(super) fn into_lease(self) -> Option<Lease> {
+        match self {
+            Self::Record(_, lease) => Some(lease),
+            Self::File(_) => None,
+        }
+    }
+
+    /// The number of the bytes that stay in a file, so they use no memory.
+    pub(super) fn in_file(&self) -> u64 {
+        self.file().map_or(0, |range| range.len)
+    }
+
+    /// The file range that a refusal gives back.
+    pub(super) fn into_range(self) -> Option<FileRange> {
+        match self {
+            Self::File(range) => Some(range),
+            #[cfg(ktls_io)]
+            Self::Record(..) => None,
+        }
+    }
+}
+
+/// The parts of a send queue that wait. The regions of the queue wait beside them, so each part has
+/// the offset of its next byte in the bytes of the queue, which gives the order.
 #[derive(Debug, Default)]
-pub(super) struct Ranges {
-    parts: VecDeque<(u64, FileRange)>,
-    /// The memory of the list and of the job of one step, from the first range of the queue.
+pub(super) struct Parts {
+    parts: VecDeque<(u64, Part)>,
+    /// The memory of the list and of the job of one step, from the first part of the queue.
     charge: Option<Permit>,
 }
 
-impl Ranges {
-    /// The memory of the ranges of a queue of `limits`, which its charge counts.
+impl Parts {
+    /// The memory of the parts of a queue of `limits`, which its charge counts.
     pub(super) const fn size(limits: SendLimits) -> usize {
-        limits.regions.get() as usize * size_of::<(u64, FileRange)>() + Reservation::<SendFile>::SIZE
+        limits.regions.get() as usize * size_of::<(u64, Part)>() + Reservation::<SendFile>::SIZE
     }
 
     /// The list of a queue of `limits`, with the memory that `charge` holds. `None` when the
@@ -144,7 +198,7 @@ impl Ranges {
         })
     }
 
-    /// Whether the queue has its memory for file ranges.
+    /// Whether the queue has its memory for parts.
     pub(super) const fn made(&self) -> bool {
         self.charge.is_some()
     }
@@ -153,49 +207,55 @@ impl Ranges {
         self.parts.len()
     }
 
-    /// The bytes that go before the first range that waits, in a queue whose first `accepted` bytes
-    /// went: 0 when that range is next, and `None` when no range waits.
+    /// The bytes that go before the first part that waits, in a queue whose first `accepted` bytes
+    /// went: 0 when that part is next, and `None` when no part waits.
     pub(super) fn ahead(&self, accepted: u64) -> Option<u64> {
         self.parts.front().map(|(at, _)| at - accepted)
     }
 
-    /// Adds `range`, whose first byte has the offset `at` in the bytes of the queue, after the
+    /// Adds `part`, whose first byte has the offset `at` in the bytes of the queue, after the
     /// others.
-    pub(super) fn push(&mut self, at: u64, range: FileRange) {
-        // The limit of the queue counts each range, and it is the capacity of the list.
-        self.parts.push_back((at, range));
+    pub(super) fn push(&mut self, at: u64, part: Part) {
+        // The limit of the queue counts each part, and it is the capacity of the list.
+        self.parts.push_back((at, part));
     }
 
-    /// Takes the first range for its next step.
-    pub(super) fn take_first(&mut self) -> Option<FileRange> {
-        self.parts.pop_front().map(|(_, range)| range)
+    /// Takes the first part for its next step.
+    pub(super) fn take_first(&mut self) -> Option<Part> {
+        self.parts.pop_front().map(|(_, part)| part)
     }
 
-    /// Puts back the first range after a step. The offset of its next byte is `at`.
-    pub(super) fn put_back(&mut self, at: u64, range: FileRange) {
-        self.parts.push_front((at, range));
+    /// Puts back the first part after a step. The offset of its next byte is `at`.
+    pub(super) fn put_back(&mut self, at: u64, part: Part) {
+        self.parts.push_front((at, part));
     }
 }
 
-/// A file range in the send that runs, in the resources of that operation.
+/// The step of a part in the send that runs, in the resources of that operation.
 #[derive(Debug)]
-pub(crate) struct FileSend {
-    range: FileRange,
+pub(crate) struct PartSend {
+    part: Part,
     /// The number of the socket that the poll of the step names, for its job.
     socket: RawFd,
-    /// The waiter of the job of the step. `None` until the poll of the step ended and the job
-    /// started.
+    /// The waiter of the job of the step of a file. `None` until the poll of the step ended and the
+    /// job started.
     job: Option<Waiter<i32>>,
 }
 
-impl FileSend {
-    /// The next step of `range`, before its poll.
-    pub(super) const fn new(range: FileRange) -> Self {
+impl PartSend {
+    /// The next step of `part`, before its poll.
+    pub(super) const fn new(part: Part) -> Self {
         Self {
-            range,
+            part,
             socket: -1,
             job: None,
         }
+    }
+
+    /// The part of a step that did not start.
+    #[cfg(movable_io)]
+    pub(super) fn into_part(self) -> Part {
+        self.part
     }
 
     /// The poll of the step for room in `socket`.
@@ -204,25 +264,35 @@ impl FileSend {
         Sqe::poll_writable(socket)
     }
 
-    /// Ends a step that sent `sent` bytes. Gives the rest of the range, or `None` when each byte
-    /// went.
-    pub(super) fn sent(mut self, sent: usize) -> Option<FileRange> {
-        self.range.advance(sent as u64);
-        (self.range.len > 0).then_some(self.range)
+    /// Ends a step that sent `sent` bytes. Gives the number of them that a file held, and the rest of
+    /// the part, or `None` when each byte went.
+    pub(super) fn sent(mut self, sent: usize) -> (u64, Option<Part>) {
+        let in_file = self.part.in_file();
+        match &mut self.part {
+            Part::File(range) => range.advance(sent as u64),
+            #[cfg(ktls_io)]
+            Part::Record(_, lease) => lease.narrow(sent..).expect("the kernel took bytes of the record"),
+        }
+        (
+            in_file - self.part.in_file(),
+            (self.part.len() > 0).then_some(self.part),
+        )
     }
 
-    /// Starts the job of the step on `service`, when it has none, and looks at it. Gives the result
-    /// of the job, or `None` while it runs. `Pending` tells that it waits for a job slot in the
+    /// Starts the job of the step of a file on `service`, when it has none, and looks at it. Gives the
+    /// result of the job, or `None` while it runs. `Pending` tells that it waits for a job slot in the
     /// order of `slots`.
     fn run(&mut self, service: &Submitter, slots: Pin<&mut Acquirer>, cx: &mut Context<'_>) -> Poll<Option<i32>> {
-        if self.job.is_none() {
+        if self.job.is_none()
+            && let Some(range) = self.part.file()
+        {
             // One slot is never above the bound of the service.
             let mut slot = ready!(slots.poll_acquire(cx, 1)).expect("a service has a job slot");
             // The queue holds the charge of the job, so the job brings none.
             let paid = slot.split(0).expect("a permit gives no unit");
             let job = SendFile {
                 socket: self.socket,
-                range: self.range.clone(),
+                range: range.clone(),
             };
             self.job = service.reserve_in(slot, paid).ok().map(|place| place.send(job));
         }
@@ -266,25 +336,35 @@ impl Sends {
 }
 
 impl Driver {
-    /// Reads the `event` of the send `id` of a send queue. After the end of the poll of a file
-    /// range, the step waits here for its job, and this gives `true`. A cancel that came first ends
-    /// the step.
+    /// Reads the `event` of the send `id` of a send queue. After the end of its poll, the step of a
+    /// file waits here for its job, and this gives `true`. The step of a record sends its next bytes
+    /// here, and their count is the result. A cancel that came first ends the step.
     pub(super) fn polled(&mut self, id: OpId, event: &mut Event) -> bool {
-        let mut cancelled = None;
+        let mut waits = false;
         self.hold(id, |held| {
-            if held.payload.file().is_some_and(|send| send.job.is_none()) {
-                cancelled = Some(held.cancelled);
+            let Some(send) = held.payload.part().filter(|send| send.job.is_none()) else {
+                return;
+            };
+            if held.cancelled {
+                event.result = -ECANCELED;
+            } else if event.result >= 0 {
+                waits = send.part.file().is_some();
+                #[cfg(ktls_io)]
+                if let Part::Record(content_type, lease) = &send.part {
+                    let socket = self
+                        .table
+                        .resources(id)
+                        .and_then(|tag| self.resources.borrow(tag.resource?));
+                    #[cfg(movable_io)]
+                    let socket = socket.or_else(|| held.plain.as_ref().map(super::plain::Plain::socket));
+                    event.result = super::ktls::send(socket.expect("a send has its socket"), *content_type, lease);
+                }
             }
         });
-        match cancelled {
-            Some(false) if event.result >= 0 => {
-                self.file_sends.ready.push_back(id);
-                return true;
-            }
-            Some(true) => event.result = -ECANCELED,
-            _ => {}
+        if waits {
+            self.file_sends.ready.push_back(id);
         }
-        false
+        waits
     }
 
     /// Goes on with the file ranges whose socket has room: starts their jobs, and ends the step of
@@ -312,7 +392,7 @@ impl Driver {
                 && let Some(slots) = self.file_sends.slots.as_mut().as_pin_mut()
             {
                 slot.update(id, |held| {
-                    if let Some(send) = held.as_mut().and_then(|held| held.payload.file()) {
+                    if let Some(send) = held.as_mut().and_then(|held| held.payload.part()) {
                         step = send.run(service, slots, &mut cx);
                     }
                 });
@@ -382,7 +462,7 @@ impl Driver {
     }
 }
 
-/// The job of one step.
+/// The job of one step of a file.
 struct SendFile {
     /// The number of the socket of the stream. The home keeps that socket open until it takes the
     /// result of this job: a close waits for the step, and a drop of the driver leaks the socket.

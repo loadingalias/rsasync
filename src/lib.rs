@@ -26,6 +26,7 @@
 //! | [`clock`], [`time`], [`timer`] | Read clocks, compute deadlines, and keep bounded timers |
 //! | `blocking` | Run blocking calls and compute jobs on a bounded number of threads |
 //! | `driver`, `udp` | Drive the I/O in a loop of your own, or do datagram I/O on any socket |
+//! | `ktls` | Let the Linux kernel seal and open the TLS records of a TCP stream |
 //! | `adapter` | Give a TCP stream or a file to a crate that needs the I/O traits of `futures-io` or Tokio |
 //! | `hook` | Take the events of the runtime, for example for traces and metrics |
 //!
@@ -43,6 +44,7 @@
 //! | `driver` | `driver` and `udp`, with no scheduler |
 //! | `local` | `runtime`, `task`, and `local`. It turns on `driver` |
 //! | `movable` | `movable`, the movable workers of `runtime`, and the movable tasks of `task`. It turns on `local` |
+//! | `ktls` | `ktls`, and the kernel TLS calls of the TCP streams, on Linux. It turns on `driver` |
 //! | `hook` | `hook` |
 //! | `futures-io`, `tokio-io` | `adapter`, with the traits of that crate |
 //!
@@ -198,3 +200,8 @@ pub use refused::Refused;
 #[cfg(io_driver)]
 #[doc(inline)]
 pub use rssocket::udp;
+
+// Kernel TLS for the streams, so that their users add no dependency on `rssocket`.
+#[cfg(ktls_io)]
+#[doc(inline)]
+pub use rssocket::ktls;

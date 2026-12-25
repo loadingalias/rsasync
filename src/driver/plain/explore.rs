@@ -46,7 +46,7 @@ fn a_movable_send_releases_outside_the_lock_and_wakes_a_racing_wait() {
         let front = Front {
             regions,
             #[cfg(unix)]
-            file: None,
+            part: None,
         };
         let home = Arc::clone(&queue.0);
         let done = loom::thread::spawn(move || {

@@ -70,7 +70,8 @@ cargo xtask test --run-ignored ignored-only -E 'test(driver::file::tests::on_)' 
 ```
 
 The optional [packet steering](packet-steering.md) tests need a private network namespace and BPF privileges.
-The [kernel TLS](kernel-tls.md) refusal test needs an unprivileged process with the `tls` module absent at run time.
+On Linux, load the module of [kernel TLS](kernel-tls.md) before the default run: `sudo modprobe tls`.
+The refusal test of kernel TLS needs an unprivileged process with the `tls` module absent at run time.
 A test outside the selected group counts as skipped.
 
 ## Linux C libraries

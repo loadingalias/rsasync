@@ -69,6 +69,8 @@ pub(crate) use home::LocalTask;
 mod idle;
 #[cfg(target_os = "windows")]
 mod iocp;
+#[cfg(ktls_io)]
+mod ktls;
 #[cfg(target_os = "windows")]
 mod registered;
 #[cfg(target_os = "windows")]
@@ -198,6 +200,10 @@ pub(crate) use file::{
 };
 #[cfg(all(movable_io, target_os = "windows"))]
 pub(crate) use ipc::Listening;
+#[cfg(all(any(local_io, movable_io), ktls_io))]
+pub(crate) use ktls::ReceivedRecord;
+#[cfg(all(movable_io, ktls_io))]
+pub(crate) use ktls::{install_plain, plain_record};
 #[cfg(movable_io)]
 pub(crate) use pipe::End as PipeEnd;
 #[cfg(all(movable_io, linux_kernel))]
@@ -220,8 +226,10 @@ pub(crate) use process::{MovableChild, MovableExit, spawned_movable};
 pub(crate) use ready::{Events, ReadyQueue};
 #[cfg(all(movable_io, linux_kernel))]
 pub(crate) use tcp::received_loan;
+#[cfg(local_io)]
+pub(crate) use tcp::{ReceivedBytes, received};
 #[cfg(movable_io)]
-pub(crate) use tcp::{received, received_selected, sent, sent_all, sent_regions, shut};
+pub(crate) use tcp::{received_selected, sent, sent_all, sent_regions, shut};
 #[cfg(movable_io)]
 pub(crate) use udp::sent_datagram;
 #[cfg(any(local_io, movable_io))]
@@ -758,9 +766,9 @@ pub(crate) enum Payload {
         leases: Vec<Lease>,
         _charge: crate::capacity::Permit,
     },
-    /// The step of a file range of the send queue of a stream of the driver.
+    /// The step of a part of the send queue of a stream of the driver that goes alone.
     #[cfg(unix)]
-    File(range::FileSend),
+    Part(range::PartSend),
     /// What the drain of the send queue of a movable stream sends now, and that queue. The end of
     /// each send of the drain updates both ([`plain::drained`]).
     #[cfg(movable_io)]
@@ -869,13 +877,13 @@ impl Payload {
         }
     }
 
-    /// The step of a file range of a send queue.
+    /// The step of a part of a send queue that goes alone.
     #[cfg(unix)]
-    fn file(&mut self) -> Option<&mut range::FileSend> {
+    fn part(&mut self) -> Option<&mut range::PartSend> {
         match self {
-            Self::File(send) => Some(send),
+            Self::Part(send) => Some(send),
             #[cfg(movable_io)]
-            Self::Queued { front, .. } => front.file.as_mut(),
+            Self::Queued { front, .. } => front.part.as_mut(),
             _ => None,
         }
     }
@@ -1119,16 +1127,17 @@ pub enum Reason {
     /// receive. A send also gives it while the send queue of the stream holds bytes
     /// ([`Driver::admit`]), and an admission while another send runs or waits.
     Busy,
-    /// The region or the file range exceeds the room or offset range of the send queue. See
-    /// [`Driver::poll_room`]. For file buffers, the ring already has a registered pool.
+    /// The region, the file range, or the record exceeds the room or offset range of the send queue.
+    /// See [`Driver::poll_room`]. For file buffers, the ring already has a registered pool.
     Full,
-    /// The write direction of the stream failed, so it takes no region and no file range:
+    /// The write direction of the stream failed, so its send queue admits nothing:
     /// [`Driver::accepted`] gives the error and the bytes that went.
     Failed,
     /// The pipe end does not have the direction of the adoption: a read end for a writer, or a
     /// write end for a reader.
     Direction,
-    /// The operation does not apply to this resource, for example a half-close of a pipe.
+    /// The operation does not apply to this resource: for example a half-close of a pipe, or a
+    /// record with a content type on a stream with no send keys in the kernel.
     Unsupported,
     /// The buffer, the length, or the offset of a direct-I/O operation does not have the
     /// [`Alignment`] of its file.
@@ -1143,8 +1152,8 @@ pub enum Reason {
     /// The budget refused the memory of the operation: a call of `rsasync::movable` charges the
     /// state that its direction keeps to the budget of the owner of the thread, as each owner of a
     /// runtime charges its memory to the one budget of the runtime, and
-    /// [`Driver::set_send_limits`] charges its queue. On Linux and macOS, the first file range of a
-    /// queue charges the list of its ranges. A later operation can succeed.
+    /// [`Driver::set_send_limits`] charges its queue. On Linux and macOS, the first file range or
+    /// record of a queue charges the list of them. A later operation can succeed.
     Budget,
     /// Each child slot of the driver is in use ([`Config::children`]).
     Children,
@@ -1493,6 +1502,9 @@ struct Owned {
     /// The lock file of an IPC listener, whose lock lives while the socket lives.
     #[cfg(any(linux_kernel, target_vendor = "apple"))]
     lock: Option<OwnedFd>,
+    /// The kernel opens the TLS records that the stream receives, as a receive of a record found.
+    #[cfg(ktls_io)]
+    opens: bool,
 }
 
 /// What a resource of the driver is.
@@ -1954,6 +1966,10 @@ impl Resources {
         slot.directions.unshelve(&mut self.shelf);
         slot.directions = tcp::Directions::default();
         slot.running = 0;
+        #[cfg(ktls_io)]
+        {
+            slot.opens = false;
+        }
         slot.next_free = self.first_free;
         self.first_free = resource.index();
         self.free += 1;
@@ -4095,7 +4111,7 @@ impl Driver {
     /// ([`Tag::before_table`]), and gives its result to `event`. Gives `false` when the operation
     /// runs on: the table does not see that completion.
     fn read_completion(&mut self, id: OpId, tag: Tag, cqe: &Cqe, event: &mut Event) -> bool {
-        // The poll of a file range ended, and its job follows.
+        // The poll of a file range ended, and its job follows. A record goes at the end of its poll.
         #[cfg(unix)]
         if tag.kind == Kind::Queued && self.table.runs(id) && self.polled(id, event) {
             return false;
@@ -4250,9 +4266,15 @@ impl Driver {
             }
             return;
         };
-        if owned.directions.received(bid, cqe.res, more, shelf) {
+        // For a receive that needs no slot, an empty ring ends the multishot receive as a cancel does.
+        let result = if cqe.res == -tcp::ENOBUFS && owned.directions.waits_with_its_buffer(&self.table) {
+            -ECANCELED
+        } else {
+            cqe.res
+        };
+        if owned.directions.received(bid, result, more, shelf) {
             self.pending.push(resource);
-        } else if owned.directions.starves(cqe.res, more) {
+        } else if owned.directions.starves(result, more) {
             // The receive that waits waits on for a returned slot, and the home arms the multishot
             // receive again then. A local reader must wake on a returned slot. Waking now would
             // rearm an empty ring.

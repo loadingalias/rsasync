@@ -101,9 +101,11 @@ use crate::driver::{
 };
 use crate::driver::{ChildOptions, MovableChild, Peer, PipeEnd, Room, SignalChildError, Stale, Wait};
 use crate::driver::{Kind, Single, Want};
-use crate::local::{rewrap, submit_any};
+use crate::local::submit_any;
 
 pub mod file;
+#[cfg(ktls_io)]
+mod ktls;
 pub mod udp;
 
 pub use file::{Directory, File, rename, unlink};
@@ -177,11 +179,7 @@ impl TcpListener {
         let parts = (socket, accepts, Direction::default(), None);
         match submit_any(parts, Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, accepts, _, _)| Self {
-                socket,
-                local,
-                accepts,
-            })),
+            Err(refused) => Err(refused.map(|(socket, accepts, _, _)| Self { socket, local, accepts })),
         }
     }
 }
@@ -304,6 +302,27 @@ impl TcpStream {
         Pin::new(&mut receive)
             .poll(cx)
             .map_err(|Ended| Refused::new(driver::Reason::Resource, ()))
+    }
+
+    /// Polls a receive into the capacity of `buffer`, as
+    /// [`local::TcpStream::poll_recv`](crate::local::TcpStream::poll_recv) does, with no future: the
+    /// stream keeps the receive and its waiter between two polls, as
+    /// [`TcpStream::poll_recv_selected`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`local::TcpStream::poll_recv`](crate::local::TcpStream::poll_recv).
+    pub fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut Option<Backing>,
+    ) -> Poll<Result<driver::ReceivedBytes, Refused<()>>> {
+        let socket = &self.socket;
+        poll_kept(&mut self.read, Kind::Recv, cx, driver::received, |read| {
+            let taken = buffer.take().ok_or(Refused::new(driver::Reason::Buffers, ()))?;
+            submit_any(taken, |driver, taken| read.recv(driver, socket, taken))
+                .map_err(|refused| refused.map(|taken| *buffer = Some(taken)))
+        })
     }
 
     /// Sends the bytes of `lease`, as [`local::TcpStream::send`](crate::local::TcpStream::send)
@@ -509,7 +528,7 @@ impl TcpStream {
         } = self;
         match submit_any((socket, read, write, queue), Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, read, write, queue)| Self {
+            Err(refused) => Err(refused.map(|(socket, read, write, queue)| Self {
                 socket,
                 read,
                 write,
@@ -615,7 +634,7 @@ impl IpcListener {
         let parts = (socket, accepts, Direction::default(), None);
         match submit_any(parts, Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, accepts, _, _)| Self {
+            Err(refused) => Err(refused.map(|(socket, accepts, _, _)| Self {
                 socket,
                 accepts,
                 #[cfg(target_os = "windows")]
@@ -804,7 +823,7 @@ impl IpcStream {
         } = self;
         match submit_any((socket, read, write, None), Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, read, write, _)| Self {
+            Err(refused) => Err(refused.map(|(socket, read, write, _)| Self {
                 socket,
                 read,
                 write,
@@ -873,7 +892,7 @@ impl PipeReader {
         let Self { pipe, read } = self;
         match submit_any((pipe, read, Direction::default(), None), Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(pipe, read, _, _)| Self { pipe, read })),
+            Err(refused) => Err(refused.map(|(pipe, read, _, _)| Self { pipe, read })),
         }
     }
 }
@@ -949,7 +968,7 @@ impl PipeWriter {
         let Self { pipe, write } = self;
         match submit_any((pipe, Direction::default(), write, None), Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(pipe, _, write, _)| Self { pipe, write })),
+            Err(refused) => Err(refused.map(|(pipe, _, write, _)| Self { pipe, write })),
         }
     }
 }
@@ -1340,6 +1359,27 @@ fn recv_selected<'a>(
         submit_any((), |driver, ()| read.recv_selected(driver, socket))?;
     }
     Ok(Operation::borrowed(read, driver::received_selected))
+}
+
+/// Polls the operation that `direction` keeps for a poll form, after `start` starts it when the
+/// direction keeps none, and makes its output with `output`. A `Pending` poll leaves the operation
+/// with the direction, with no cancel.
+fn poll_kept<T>(
+    direction: &mut Direction,
+    kind: Kind,
+    cx: &mut Context<'_>,
+    output: fn(i32, &mut Held) -> Option<T>,
+    start: impl FnOnce(&mut Direction) -> Result<(), Refused<()>>,
+) -> Poll<Result<T, Refused<()>>> {
+    if !direction.resume_kept(kind) {
+        start(direction)?;
+    }
+    let mut operation = Operation::borrowed(direction, output);
+    let polled = Pin::new(&mut operation).poll(cx);
+    if polled.is_pending() {
+        operation.keep();
+    }
+    polled.map_err(|Ended| Refused::new(driver::Reason::Resource, ()))
 }
 
 /// Starts a send of `lease` on `socket` in its direction `write`, whose send queue is `queue`: one send

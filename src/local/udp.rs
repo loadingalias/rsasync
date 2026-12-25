@@ -11,12 +11,11 @@ use core::net::SocketAddr;
 use core::task::{Context, Poll};
 use std::io;
 
-use super::{Home, Homed, Operation, rewrap, submit, with_driver_task};
+use super::{Home, Homed, Operation, poll_kept, submit};
 use crate::buffer::Backing;
 use crate::driver::{
-    self, Arrivals, Cleanup, Closed, Completion, Datagram, Datagrams, Driver, Held, Reason, Refused, Shared, UdpOptions,
+    self, Arrivals, Cleanup, Closed, Completion, Datagram, Datagrams, Driver, Reason, Refused, Shared, UdpOptions,
 };
-use crate::memory::put;
 use crate::sync::Arc;
 use crate::udp::Received;
 
@@ -221,7 +220,7 @@ impl UdpSocket {
         poll_kept(caller, cx, driver::received_datagram, |driver| {
             let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
             let receive = driver.recv_from(&mut inner.resource, taken);
-            receive.map_err(|refused| rewrap(refused, |taken| *buffer = Some(taken)))
+            receive.map_err(|refused| refused.map(|taken| *buffer = Some(taken)))
         })
     }
 
@@ -261,7 +260,7 @@ impl UdpSocket {
         let Self { send, inner, .. } = self;
         let polled = poll_kept(send, cx, driver::sent_batch, |driver| {
             let sent = driver.send_batch(&mut inner.resource, mem::take(datagrams));
-            sent.map_err(|refused| rewrap(refused, |batch| *datagrams = batch))
+            sent.map_err(|refused| refused.map(|batch| *datagrams = batch))
         });
         polled.map_ok(|(sent, batch)| {
             *datagrams = batch;
@@ -286,7 +285,7 @@ impl UdpSocket {
         // The kept operations end before the close.
         drop((caller, selected, send));
         inner.close(Driver::close_udp).map_err(|refused| {
-            rewrap(refused, |inner| Self {
+            refused.map(|inner| Self {
                 caller: None,
                 selected: None,
                 send: None,
@@ -294,52 +293,6 @@ impl UdpSocket {
             })
         })
     }
-}
-
-/// Polls the operation that `kept` holds, after `start` starts it when `kept` holds none. The
-/// operation stays in `kept` until it has its result, from which `make` makes the output.
-fn poll_kept<'a, T>(
-    kept: &mut Option<Completion>,
-    cx: &mut Context<'_>,
-    make: impl FnOnce(i32, &mut Held) -> Option<T>,
-    start: impl FnOnce(&mut Driver) -> Result<driver::Operation<'a, T>, Refused<()>>,
-) -> Poll<Result<T, Refused<()>>> {
-    // The output has its place here, and each layer below gives only a state.
-    let mut output = Poll::Pending;
-    let polled = crate::coop::poll(cx, |cx| {
-        with_driver_task(cx.waker(), (), |driver, polled, ()| {
-            let operation = match kept {
-                Some(operation) => operation,
-                None => match driver.home_call(start) {
-                    Ok(started) => kept.insert(started.into_completion()),
-                    Err(refused) => {
-                        put(&mut output, Poll::Ready(Err(refused)));
-                        return Poll::Ready(());
-                    }
-                },
-            };
-            let polled = operation.poll_home(driver, polled, |result, held, _| {
-                if let Some(made) = make(result, held) {
-                    put(&mut output, Poll::Ready(Ok(made)));
-                }
-            });
-            polled.map(|_| ())
-        })
-        // The driver ended or is in a turn, or the thread has none.
-        .unwrap_or(Poll::Ready(()))
-    });
-    if polled.is_ready() {
-        let reason = if kept.is_some() {
-            Reason::Resource
-        } else {
-            Reason::NoDriver
-        };
-        *kept = None;
-        if output.is_pending() {
-            put(&mut output, Poll::Ready(Refused::err(reason, ())));
-        }
-    }
-    output
 }
 
 /// The read half of a [`UdpSocket`]: its receives borrow it.

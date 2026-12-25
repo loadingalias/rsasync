@@ -4,7 +4,8 @@
 Your own TLS library does the handshake. You then give the traffic keys of each direction to the
 kernel, and the kernel, or a network card with TLS offload, seals and opens each record. The calls
 work on a TCP socket that you own: a `std` socket, a Tokio socket, or a socket of your own event
-loop. Each call is one system call with no wait, and none needs a runtime.
+loop. Each call is one system call with no wait, and none needs a runtime. A stream of rsasync has
+[calls of its own](tcp.md#kernel-tls).
 
 The crate is in development, and these calls are not in a published release yet.
 
@@ -83,8 +84,9 @@ Each call takes a `BorrowedFd` of a connected TCP socket.
 | Call | What it does |
 | --- | --- |
 | `install(socket, direction, &keys, sequence)` | Installs the record layer of `direction` with `keys` and the sequence number of the next record. The first install on a socket also installs the `tls` upper-layer protocol. On a direction that has keys, it installs the next keys of a key update |
-| `send(socket, content_type, bytes)` | Sends `bytes` as records of `content_type`, with no wait. Gives the number of bytes that the kernel took: send the rest again with the same type. The kernel seals records of at most 16 KiB |
-| `recv(socket, &mut buffer)` | Receives the bytes of one record, or of several application data records, with no wait. Gives them with their `ContentType`, or `None` at the end of the stream. One receive never gives bytes of two types. `buffer` needs no initialized byte |
+| `installed(socket, direction)` | Tells whether `direction` has keys in the kernel |
+| `send(socket, content_type, bytes)` | Sends `bytes` as records of `content_type`, with no wait. Gives the number of bytes that the kernel took: send the rest again with the same type. The kernel seals records of at most 16 KiB. First send each earlier byte whole (see [Limits](#limits)) |
+| `recv(socket, &mut buffer)` | Receives the bytes of one record, or of several records of one type, with no wait. Gives them with their `ContentType`, or `None` at the end of the stream. An empty record gives no byte and does not end the stream, but a plain read can give 0 for it. `buffer` needs no initialized byte |
 | `probe()` | Installs kTLS on new loopback connections of this process, and gives a `Support`: the directions of each suite, and of the key update |
 | `sessions()` | Gives the kTLS sessions of the network namespace that run now, in software and in a device, from `/proc/net/tls_stat` |
 
@@ -94,8 +96,8 @@ constants `ALERT` (21), `HANDSHAKE` (22), and `APPLICATION_DATA` (23).
 
 ## Refusals
 
-A refusal is the payload of the `io::Error`: `Refused::of(&error)` gives it. A refused install
-changes nothing on the socket.
+A refusal is the payload of the `io::Error`: `Refused::of(&error)` gives it, also for the raw
+`EKEYEXPIRED` of a plain read. A refused install leaves the direction as it was.
 
 | `Refused` | Cause | What to do |
 | --- | --- | --- |
@@ -113,6 +115,10 @@ it.
 - The crate does no handshake and no key schedule. Your TLS library, for example rustls with its
   `KernelConnection`, gives the keys, the IV, and the sequence number of each direction.
 - There is no CCM suite: rustls never negotiates one.
+- Linux takes a key update from 6.14.
+- A write with `MSG_MORE`, or a `sendfile` that ended short, leaves a record open. When the socket has
+  no room, `send` can then add its bytes to that record, as application data. Linux 6.18, 6.12.58,
+  6.6.117, and 6.1.158 correct this.
 - On 2026-12-14 the calls passed on AWS EC2 hosts with Ubuntu 26.04 (Linux 7.0) and Debian 12
   (Linux 6.1), each on x86_64 and aarch64, with glibc and musl. On each host, every record of
   each content type crossed in each direction for each suite that `probe` reported, rscrypto

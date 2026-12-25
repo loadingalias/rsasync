@@ -7,7 +7,7 @@
 use std::io;
 use std::path::Path;
 
-use super::{Homed, Operation, rewrap, submit};
+use super::{Homed, Operation, submit};
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
     self, Alignment, Buffers, Cleanup, Driver, Length, OpenOptions, Refused, Regions, Shared, SyncMode, WriteMode,
@@ -251,7 +251,7 @@ impl File {
     pub fn close(self) -> Result<Operation<'static, ()>, Refused<Self>> {
         self.inner
             .close(Driver::close_file)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+            .map_err(|refused| refused.map(|inner| Self { inner }))
     }
 }
 
@@ -299,7 +299,7 @@ impl Directory {
     pub fn close(self) -> Result<Operation<'static, ()>, Refused<Self>> {
         self.inner
             .close(Driver::close_directory)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+            .map_err(|refused| refused.map(|inner| Self { inner }))
     }
 }
 

@@ -9,7 +9,7 @@ use std::io;
 use std::os::windows::io::OwnedHandle;
 use std::process::Command;
 
-use super::{Home, Operation, PipeReader, PipeWriter, rewrap, submit};
+use super::{Home, Operation, PipeReader, PipeWriter, submit};
 #[cfg(unix)]
 use crate::driver::Signal;
 use crate::driver::{self, ChildOptions, Cleanup, Driver, Refused, Resource, SignalChildError, Wait};
@@ -193,7 +193,7 @@ impl Child {
             _home,
         } = self;
         submit(inner, Driver::close_child).map_err(|refused| {
-            rewrap(refused, |inner| Self {
+            refused.map(|inner| Self {
                 stdin,
                 stdout,
                 stderr,

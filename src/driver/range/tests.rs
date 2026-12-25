@@ -18,6 +18,8 @@ use super::FileRange;
 use crate::blocking::{self, Service};
 use crate::buffer::Lease;
 use crate::capacity::Budget;
+#[cfg(ktls_io)]
+use crate::ktls::{ContentType, Keys};
 
 /// The bytes of one range: more than the buffers of a connection of [`queued`] take at one time.
 const RANGE: usize = 4 << 20;
@@ -165,6 +167,33 @@ fn a_range_to_a_closed_peer_fails_the_queue_and_raises_no_sigpipe() {
     let child = || Command::new("sh").args(["-c", "kill -PIPE $$"]).status();
     let status = service.submitter().submit(child).unwrap().wait_blocking().unwrap();
     assert_eq!(status.unwrap().signal(), Some(SIGPIPE));
+}
+
+/// The calls of a record have a flag against that signal. A session can send its last alert after the
+/// peer closed.
+#[cfg(ktls_io)]
+#[test]
+fn a_record_to_a_closed_peer_fails_the_queue_and_raises_no_sigpipe() {
+    const SIGPIPE: i32 = 13;
+    use_default(SIGPIPE);
+    let mut driver = driver(Config::new());
+    let (mut stream, peer) = queued(&mut driver, QUEUE);
+    let keys = Keys::Aes128Gcm {
+        key: [0x11; 16],
+        iv: [0x22; 12],
+    };
+    driver.install_send_keys(&mut stream, &keys, 0).unwrap();
+    drop(peer);
+    turn_until(&mut driver, "the error of the peer", |driver| {
+        let alert = Lease::from(alloc::vec![1, 0]);
+        let admitted = driver.admit_record(&mut stream, ContentType::ALERT, alert);
+        admitted.is_err_and(|refused| refused.reason() == Reason::Failed)
+    });
+    let kind = driver.accepted(&stream).unwrap().error.map(|error| error.kind());
+    assert!(
+        matches!(kind, Some(ErrorKind::BrokenPipe | ErrorKind::ConnectionReset)),
+        "the record failed with {kind:?}"
+    );
 }
 
 /// The job of a range that waits for a thread outlives a drop of its driver, and names its socket by

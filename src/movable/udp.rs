@@ -10,15 +10,12 @@
 
 use core::mem;
 use core::net::SocketAddr;
-use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io;
 
-use super::{Operation, rewrap, submit_any};
+use super::{Operation, poll_kept, submit_any};
 use crate::buffer::Backing;
-use crate::driver::{
-    self, Closed, Datagram, Datagrams, Direction, Ended, Held, Kind, PlainFd, Reason, Refused, UdpOptions,
-};
+use crate::driver::{self, Closed, Datagram, Datagrams, Direction, Kind, PlainFd, Reason, Refused, UdpOptions};
 use crate::udp::Received;
 
 /// A UDP socket that moves with its task.
@@ -132,7 +129,7 @@ impl UdpSocket {
         poll_kept(&mut self.read, Kind::RecvFrom, cx, driver::received_datagram, |read| {
             let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
             submit_any(taken, |driver, taken| read.recv_from(driver, socket, taken))
-                .map_err(|refused| rewrap(refused, |taken| *buffer = Some(taken)))
+                .map_err(|refused| refused.map(|taken| *buffer = Some(taken)))
         })
     }
 
@@ -172,7 +169,7 @@ impl UdpSocket {
             submit_any(mem::take(datagrams), |driver, batch| {
                 write.send_batch(driver, socket, batch)
             })
-            .map_err(|refused| rewrap(refused, |batch| *datagrams = batch))
+            .map_err(|refused| refused.map(|batch| *datagrams = batch))
         });
         polled.map_ok(|(sent, batch)| {
             *datagrams = batch;
@@ -197,7 +194,7 @@ impl UdpSocket {
         } = self;
         match submit_any((socket, read, write, None), Direction::close) {
             Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, read, write, _)| Self {
+            Err(refused) => Err(refused.map(|(socket, read, write, _)| Self {
                 socket,
                 local,
                 read,
@@ -259,27 +256,6 @@ impl WriteHalf<'_> {
     ) -> Result<Operation<'_, (io::Result<usize>, Datagrams)>, Refused<Datagrams>> {
         send_batch(self.socket, self.write, datagrams)
     }
-}
-
-/// Polls the operation that `direction` keeps for a poll form, after `start` starts it when the
-/// direction keeps none, and makes its output with `output`. A `Pending` poll leaves the operation
-/// with the direction, with no cancel.
-fn poll_kept<T>(
-    direction: &mut Direction,
-    kind: Kind,
-    cx: &mut Context<'_>,
-    output: fn(i32, &mut Held) -> Option<T>,
-    start: impl FnOnce(&mut Direction) -> Result<(), Refused<()>>,
-) -> Poll<Result<T, Refused<()>>> {
-    if !direction.resume_kept(kind) {
-        start(direction)?;
-    }
-    let mut operation = Operation::borrowed(direction, output);
-    let polled = Pin::new(&mut operation).poll(cx);
-    if polled.is_pending() {
-        operation.keep();
-    }
-    polled.map_err(|Ended| Refused::new(Reason::Resource, ()))
 }
 
 /// Starts a receive of one datagram into `buffer` on `socket` in its direction `read`.

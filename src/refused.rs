@@ -64,6 +64,12 @@ impl<T, R> Refused<T, R> {
     pub fn into_inner(self) -> T {
         self.value.into_inner()
     }
+
+    /// The refusal with `wrap` applied to its value.
+    #[cfg(any(local_io, all(io_driver, unix)))]
+    pub(crate) fn map<U>(self, wrap: impl FnOnce(T) -> U) -> Refused<U, R> {
+        Refused::new(self.reason, wrap(self.value.into_inner()))
+    }
 }
 
 // Not derived: the value need not be `Debug`, and the message does not show it. So a refused send

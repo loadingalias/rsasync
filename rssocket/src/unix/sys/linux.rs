@@ -189,6 +189,9 @@ pub const MSG_CTRUNC: c_int = 0x8;
 pub const MSG_TRUNC: c_int = 0x20;
 /// `MSG_DONTWAIT`: the call does not block.
 pub const MSG_DONTWAIT: c_int = 0x40;
+/// `MSG_NOSIGNAL`: a send to a closed peer raises no `SIGPIPE`.
+#[cfg(feature = "ktls")]
+pub const MSG_NOSIGNAL: c_int = 0x4000;
 
 /// `EINTR`.
 pub const EINTR: c_int = 4;

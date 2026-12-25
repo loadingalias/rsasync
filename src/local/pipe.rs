@@ -11,7 +11,7 @@ use std::os::fd::OwnedFd as End;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::OwnedHandle as End;
 
-use super::{Homed, Operation, rewrap, submit};
+use super::{Homed, Operation, submit};
 use crate::buffer::{Backing, Lease};
 use crate::driver::{self, Cleanup, Closed, Driver, Refused, Regions};
 
@@ -66,7 +66,7 @@ impl PipeReader {
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
         self.inner
             .close(Driver::close_reader)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+            .map_err(|refused| refused.map(|inner| Self { inner }))
     }
 }
 
@@ -144,6 +144,6 @@ impl PipeWriter {
     pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
         self.inner
             .close(Driver::close_writer)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+            .map_err(|refused| refused.map(|inner| Self { inner }))
     }
 }

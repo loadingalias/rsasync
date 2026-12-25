@@ -33,6 +33,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::set_send_limits(&mut writer, limits, &budget)` | Nothing | `()`, at once: the stream has a send queue. See [Send in order through a queue](#send-in-order-through-a-queue) | `Refused<()>` |
 | `Driver::admit(&mut writer, lease)` | Nothing | `u64`, at once: the offset after the last byte of the lease | `Refused<Lease>`, with the lease |
 | `Driver::admit_file(&mut writer, range)` | Nothing | `u64`, at once: the offset after the last byte of a range of a file. On Linux and macOS. See [Send a file](#send-a-file) | `Refused<FileRange>`, with the range |
+| `Driver::install_send_keys`, `Driver::install_receive_keys`, `Driver::admit_record`, `Driver::received_record` | Nothing | At once. On Linux, with the feature `ktls`. See [Kernel TLS](#kernel-tls) | `Refused<Lease>` of `admit_record`, with the lease |
 | `Driver::accepted(&writer)` | Nothing | `io::Result<Accepted>`, at once, with no system call | None |
 | `Driver::poll_room(&mut writer, len, cx)`, `Driver::poll_settled(&mut writer, end, cx)` | Nothing | `Poll<io::Result<()>>` | None |
 
@@ -435,6 +436,71 @@ After the admission, an error fails the write direction. `accepted`, `room`, and
 | `EIO` | The file system gave it, or the blocking service stopped |
 | Another error of the system, for example `EINVAL` | The descriptor is not a regular file |
 
+## Kernel TLS
+
+On Linux, the feature `ktls` of `rsasync` lets the kernel seal and open the TLS 1.3 records of a
+stream. Your TLS library does the handshake. You then install its traffic keys, and the sends, file
+ranges, and receives of the stream carry the content of the records. `rsasync::ktls` has the keys,
+the refusals, and the probe: first read [what the kernel needs](kernel-tls.md#before-you-start).
+
+<!-- The same text as the doctest of `rsasync::local::TcpStream::recv_record`. Edit both. -->
+```rust
+use std::error::Error;
+
+use rsasync::buffer::Lease;
+use rsasync::ktls::{ContentType, Keys};
+use rsasync::local::TcpStream;
+
+/// Sends back the application data of a session after its handshake, until the alert of the peer.
+/// `send` and `receive` hold the traffic keys and the sequence number of the next record. The stream
+/// has a send queue.
+async fn echo(stream: &mut TcpStream, send: (Keys, u64), receive: (Keys, u64)) -> Result<(), Box<dyn Error>> {
+    stream.install_send_keys(&send.0, send.1)?;
+    stream.install_receive_keys(&receive.0, receive.1)?;
+    loop {
+        match stream.recv_record().await?? {
+            Some((content, ContentType::APPLICATION_DATA)) => {
+                let end = stream.admit(Lease::from(content))?;
+                stream.settled(end).await?;
+            }
+            Some((_, ContentType::ALERT)) => {
+                // `close_notify`, the last record of this side.
+                let end = stream.admit_record(ContentType::ALERT, Lease::from(vec![1, 0]))?;
+                return Ok(stream.settled(end).await?);
+            }
+            Some(_) => return Err("this example takes no KeyUpdate".into()),
+            None => return Err("the stream ended with no alert, so it can be cut".into()),
+        }
+    }
+}
+```
+
+| Call | What it does |
+| --- | --- |
+| `stream.install_send_keys(&keys, sequence)` | The kernel seals each later record, from the number `sequence`. While an earlier byte did not go, it gives `ResourceBusy`: wait with `settled` |
+| `stream.install_receive_keys(&keys, sequence)` | The kernel opens each later record, from the number `sequence`. While the driver holds a byte of the stream, it gives `ResourceBusy`: see the first rule |
+| `stream.admit_record(content_type, lease)` | Sends an alert or a handshake message in the order of the [send queue](#send-in-order-through-a-queue). Each other send carries application data |
+| `stream.recv_record()`, `stream.poll_recv_record(cx)` | Gives the content of one record, or of several records of one type, with its `ContentType`. Gives `None` at the end of the stream |
+
+A local and a movable stream and their halves have these calls. On a driver, give the output of
+`Driver::recv_selected` to `Driver::received_record`.
+
+- **Before the receive keys**, receive each record in its exact size with `recv` or `poll_recv`, the
+  header of 5 bytes and then the body, and open it yourself. The kernel cannot open a record whose
+  bytes the driver holds. After a `recv_selected`, the install can give `ResourceBusy`: receive and
+  open the next record in its exact size, and then install.
+- **For a key update**, send the KeyUpdate with `admit_record`, wait with `settled`, and install the
+  next send keys with the sequence number 0. After a KeyUpdate of the peer, install the next receive
+  keys. Until then, each receive gives `ktls::Refused::KeyExpired`. Before Linux 6.14, the kernel
+  takes no next keys, and a KeyUpdate ends the connection. `ktls::probe()` tells.
+- **`recv` and `recv_selected`** take application data only, and so do the [adapters](io-traits.md).
+  At another record they give `EIO`, and the record waits for `recv_record`.
+- **An end of the stream with no `close_notify` alert** can be the work of an attacker who cut it.
+- **The kernel has no zero-copy send** for such a stream. The send queue copies, and
+  `send_zero_copy` gives `EOPNOTSUPP`.
+- **On Linux 6.1 with io_uring**, a receive can hold a worker thread of the kernel until the last byte
+  of a record comes.
+
 ## Half-close
 
 `Driver::shutdown_write` ends the write side of the stream (`SHUT_WR`) after the sends before it.
@@ -458,8 +524,8 @@ Local stream sockets can share a pool slot across several receives with
 [incremental stream buffers](driver-only.md#use-incremental-stream-buffers).
 Each receive gives an exclusive region. A view of that region keeps the whole slot alive.
 
-The poll form of a selected receive, `poll_recv_selected` of a local or a movable stream, has no
-future. The stream holds that receive, and each other receive of the stream ends it first. See
+The poll forms `poll_recv_selected` and `poll_recv` of a local or a movable stream have no future. The
+stream holds that receive, and each other receive of the stream ends it first. See
 [Share one stream among tasks](#share-one-stream-among-tasks).
 
 ## Dropped, forgotten, and cancelled operations
@@ -580,6 +646,7 @@ same as on the driver.
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr` |
 | `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()` | `Driver::set_send_limits`, charged to the budget of the runtime, `Driver::admit`, `Driver::accepted` |
 | `stream.admit_file(range)` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
+| `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](#kernel-tls) |
 | `stream.room(len)`, `stream.settled(end)` | `Driver::poll_room`, `Driver::poll_settled`. The future is a `rsasync::local::SendWait` |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 | `stream.into_fd()`, `TcpStream::adopt(fd)` | `Driver::release_stream`, `Driver::adopt_stream` |
@@ -752,6 +819,10 @@ These rules apply:
   A poll on any worker takes its result.
 - A receive that waits holds no buffer, as each `recv_selected()` does.
 
+`stream.poll_recv(cx, &mut buffer)` is the same form of `recv(backing)`, for a protocol that needs an
+exact count of bytes, such as the rest of a record. The poll that starts the receive takes the
+buffer out of `buffer`. `Ready` gives the count and the buffer.
+
 ## Give a connection to another worker
 
 One acceptor can give each connection to another worker. On Windows, which has no reuse-port
@@ -834,6 +905,7 @@ only its operations have a home:
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr`, with no driver |
 | `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()`, `stream.room(len)`, `stream.settled(end)`, and the same on `movable::WriteHalf` | The [send queue](#send-in-order-through-a-queue) of `Driver::set_send_limits`, charged to the budget of the runtime. One drain at a time sends the regions, at the worker where an admission started it, so the regions go in order while the task moves. `accepted`, `room`, and `settled` need no driver. A close and a drop of the stream cancel the drain at its home, and the close ends after its end |
 | `stream.admit_file(range)`, and the same on `movable::WriteHalf` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
+| `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](#kernel-tls) |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 
 Each call gives a `rsasync::movable::Operation` future, with `cancel()` and the same outputs as

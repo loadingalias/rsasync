@@ -6,48 +6,61 @@
 //! on the worker that it left: the path where a movable resource differs from a resource of a
 //! driver. Its law code is that of the driver (`tcp::Directions`). The cases after `unix:` hold on
 //! Linux and macOS only: on Windows a send goes whole or fails, and a close of a send that runs
-//! aborts the connection with no count.
+//! aborts the connection with no count. The cases after `ktls:` need the `tls` module of Linux. Their
+//! peer is a plain socket, whose records the test opens and seals itself ([`records`]).
 
-#[cfg(unix)]
 use alloc::vec::Vec;
-use core::future::Future;
 #[cfg(unix)]
-use core::future::{pending, poll_fn};
+use core::future::pending;
+use core::future::{Future, poll_fn};
 use core::net::SocketAddr;
 use core::num::{NonZeroU16, NonZeroUsize};
 #[cfg(unix)]
 use core::pin::Pin;
-#[cfg(unix)]
 use core::task::Poll;
 use core::time::Duration;
+#[cfg(ktls_io)]
+use std::io::ErrorKind;
 use std::io::{Read as _, Write as _};
 use std::net;
 use std::thread;
 
-#[cfg(unix)]
-use crate::buffer::Backing;
-use crate::buffer::Lease;
+use crate::buffer::{Backing, Buffer as _, Lease};
 #[cfg(unix)]
 use crate::driver::Close;
+#[cfg(unix)]
+use crate::driver::FileRange;
 #[cfg(unix)]
 use crate::driver::SendCount;
 #[cfg(unix)]
 use crate::driver::tests::{FILL, unnamed_file, until_window_closes};
 use crate::driver::tests::{Log, numbered, recorded, taken};
-use crate::driver::{Backend, Config, Delivery, OperationId, SendLimits, TcpOptions};
-#[cfg(unix)]
-use crate::driver::{FileRange, Reason};
+use crate::driver::{Backend, Config, Delivery, OperationId, Reason, SendLimits, TcpOptions};
 use crate::runtime::Runtime;
 #[cfg(unix)]
 use crate::runtime::Shutdown;
 use crate::task::control;
 use crate::task::tests::wake_after;
 
+#[cfg(ktls_io)]
+#[path = "../../../rssocket/src/ktls/tests/records.rs"]
+mod records;
+
+#[cfg(ktls_io)]
+use self::records::{FIRST, RECORDS, Traffic, keys, record};
+#[cfg(ktls_io)]
+use crate::ktls::{self, ContentType, Keys, Suite};
+
+/// The keys of the records that the stream sends, and of the records that it receives.
+#[cfg(ktls_io)]
+const SENT: Keys = keys(Suite::Aes128Gcm, 0x11);
+#[cfg(ktls_io)]
+const RECEIVED: Keys = keys(Suite::Aes128Gcm, 0x12);
+
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
-#[cfg(unix)]
 fn buffer(capacity: usize) -> Backing {
     Backing::from(Vec::with_capacity(capacity))
 }
@@ -111,7 +124,7 @@ fn sent(report: &Shutdown) -> u64 {
 /// Gives the cases of `$case`, with their bodies `$body`, a module for each surface, and in each one
 /// a test for each backend of the target.
 macro_rules! surfaces {
-    ([$($case:ident),* $(,)?] unix: [$($unix:ident),* $(,)?] $($body:item)*) => {
+    ([$($case:ident),* $(,)?] unix: [$($unix:ident),* $(,)?] ktls: [$($ktls:ident),* $(,)?] $($body:item)*) => {
         /// The local types, in the root of `block_on` on the thread of the test, or on a local
         /// worker.
         mod local {
@@ -152,6 +165,13 @@ macro_rules! surfaces {
             $($body)*
 
             backends! { $($case),* ; unix: $($unix),* }
+
+            #[cfg(ktls_io)]
+            mod kernel_tls {
+                use super::*;
+
+                backends! { ; unix: $($ktls),* }
+            }
         }
 
         /// The movable types, in a movable task of a runtime with two movable workers.
@@ -210,6 +230,13 @@ macro_rules! surfaces {
             $($body)*
 
             backends! { $($case),* ; unix: $($unix),* }
+
+            #[cfg(ktls_io)]
+            mod kernel_tls {
+                use super::*;
+
+                backends! { ; unix: $($ktls),* }
+            }
         }
     };
 }
@@ -219,6 +246,7 @@ surfaces! {
         a_close_releases_the_bytes_and_the_connection_that_no_operation_took,
         an_injected_accept_error_closes_the_connection_that_the_kernel_accepted,
         a_send_queue_sends_more_regions_than_one_kernel_send_takes_each_once_and_in_order,
+        a_polled_receive_takes_the_bytes_of_its_buffer_and_loses_none_to_another_receive,
     ]
     unix: [
         a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send,
@@ -228,6 +256,15 @@ surfaces! {
         a_file_range_between_two_regions_reaches_the_peer_once_and_in_order,
         a_file_that_ends_before_its_range_fails_the_queue_after_its_bytes,
         a_close_with_queued_file_ranges_ends_and_lets_go_of_the_file,
+    ]
+    ktls: [
+        records_keep_their_type_and_their_order_and_a_key_update_gives_its_probed_result,
+        the_kernel_opens_the_first_record_after_those_that_the_caller_took,
+        a_plain_receive_fails_at_an_alert_each_time_and_leaves_it_to_a_receive_of_a_record,
+        an_empty_record_before_an_alert_does_not_end_the_stream,
+        a_stream_with_no_keys_sends_no_record_and_gives_no_bytes_as_one,
+        the_send_keys_wait_for_the_bytes_of_the_queue,
+        a_file_range_goes_in_records_before_the_alert_after_it,
     ]
 
     /// A listener, the stream of its first connection, and the peer of that stream, a client of the
@@ -537,6 +574,264 @@ surfaces! {
             close.await.unwrap();
         });
         assert_eq!(std::sync::Arc::strong_count(&file), 1);
+    }
+
+    /// A caller that needs a part of the bytes, such as the rest of a record, gets no byte after them.
+    /// A poll that waits takes its buffer, and the bytes that come go to the next receive.
+    fn a_polled_receive_takes_the_bytes_of_its_buffer_and_loses_none_to_another_receive(backend: Backend) {
+        run(Config::new().backend(backend), || async {
+            let (_listener, mut stream, mut peer) = connected().await;
+            let mut spare = Some(buffer(4));
+            let waits = poll_fn(|cx| Poll::Ready(stream.poll_recv(cx, &mut spare))).await;
+            assert!(waits.is_pending() && spare.is_none());
+            peer.write_all(b"headbody").unwrap();
+            let (received, head) = poll_fn(|cx| stream.poll_recv(cx, &mut spare)).await.unwrap();
+            assert_eq!((received.unwrap(), head.bytes()), (4, &b"head"[..]));
+            let refused = poll_fn(|cx| stream.poll_recv(cx, &mut None)).await.unwrap_err();
+            assert_eq!(refused.reason(), Reason::Buffers);
+            let (received, body) = stream.recv(buffer(64)).unwrap().await.unwrap();
+            assert_eq!((received.unwrap(), body.bytes()), (4, &b"body"[..]));
+
+            let waits = poll_fn(|cx| Poll::Ready(stream.poll_recv(cx, &mut Some(buffer(64))))).await;
+            assert!(waits.is_pending());
+            peer.write_all(b"tail").unwrap();
+            let (received, tail) = stream.recv(buffer(64)).unwrap().await.unwrap();
+            assert_eq!((received.unwrap(), tail.bytes()), (4, &b"tail"[..]));
+        });
+    }
+
+    /// The next record that `stream` receives, or `None` at the end of the stream.
+    #[cfg(ktls_io)]
+    async fn next(stream: &mut TcpStream) -> Option<(ContentType, Vec<u8>)> {
+        let received = stream.recv_record().await.unwrap().unwrap();
+        received.map(|(buffer, content_type)| (content_type, buffer.bytes().to_vec()))
+    }
+
+    /// The next `len` bytes that `stream` receives, with receives that take no byte after them.
+    #[cfg(ktls_io)]
+    async fn exactly(stream: &mut TcpStream, len: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while bytes.len() < len {
+            let (received, part) = stream.recv(buffer(len - bytes.len())).unwrap().await.unwrap();
+            assert!(received.unwrap() > 0, "the stream ended");
+            bytes.extend_from_slice(part.bytes());
+        }
+        bytes
+    }
+
+    /// An alert that arrives as application data, or that passes the bytes before it, breaks the
+    /// connection, and so does a KeyUpdate. The next keys go in only on a kernel whose probe reports the
+    /// key update.
+    #[cfg(ktls_io)]
+    fn records_keep_their_type_and_their_order_and_a_key_update_gives_its_probed_result(backend: Backend) {
+        run(Config::new().backend(backend), || async {
+            let (_listener, mut stream, mut peer) = connected().await;
+            stream.set_send_limits(limits(6)).unwrap();
+            stream.install_send_keys(&SENT, FIRST).unwrap();
+            stream.install_receive_keys(&RECEIVED, FIRST).unwrap();
+            let (mut opened, mut sealed) = (Traffic::new(&SENT, FIRST), Traffic::new(&RECEIVED, FIRST));
+            let updates = ktls::probe().unwrap().key_update;
+            let data = |bytes: &[u8]| (ContentType::APPLICATION_DATA, bytes.to_vec());
+
+            let mut end = 0;
+            for (content_type, content) in RECORDS {
+                stream.admit(Lease::from(b"before".to_vec())).unwrap();
+                end = stream.admit_record(content_type, Lease::from(content.to_vec())).unwrap();
+            }
+            stream.settled(end).await.unwrap();
+            for (content_type, content) in RECORDS {
+                assert_eq!(opened.open(&record(&mut peer)), data(b"before"));
+                assert_eq!(opened.open(&record(&mut peer)), (content_type, content.to_vec()));
+            }
+            let keys = keys(Suite::Aes128Gcm, 0x13);
+            let installed = stream.install_send_keys(&keys, 0);
+            if updates.send {
+                installed.unwrap();
+                let end = stream.admit(Lease::from(b"next".to_vec())).unwrap();
+                stream.settled(end).await.unwrap();
+                assert_eq!(Traffic::new(&keys, 0).open(&record(&mut peer)), data(b"next"));
+            } else {
+                assert_eq!(ktls::Refused::of(&installed.unwrap_err()), Some(ktls::Refused::NoKeyUpdate));
+            }
+
+            let flight = RECORDS.map(|(content_type, content)| sealed.seal(content_type, content));
+            peer.write_all(&flight.concat()).unwrap();
+            for (content_type, content) in RECORDS {
+                assert_eq!(next(&mut stream).await, Some((content_type, content.to_vec())));
+            }
+            if updates.receive {
+                peer.write_all(&Traffic::new(&keys, 0).seal(ContentType::APPLICATION_DATA, b"next")).unwrap();
+                let expired = stream.recv_record().await.unwrap().unwrap_err();
+                assert_eq!(ktls::Refused::of(&expired), Some(ktls::Refused::KeyExpired));
+                stream.install_receive_keys(&keys, 0).unwrap();
+                assert_eq!(next(&mut stream).await, Some(data(b"next")));
+            } else {
+                let refused = stream.install_receive_keys(&keys, 0).unwrap_err();
+                assert_eq!(ktls::Refused::of(&refused), Some(ktls::Refused::NoKeyUpdate));
+            }
+        });
+    }
+
+    /// The caller opens the records of the handshake itself, and the peer sends more records before the
+    /// kernel has the keys. On io_uring, a local stream then holds them at its driver and receives
+    /// ahead, and refuses the keys until a receive of an exact size waited. Each record arrives once and
+    /// in order, from the caller or from the kernel.
+    #[cfg(ktls_io)]
+    fn the_kernel_opens_the_first_record_after_those_that_the_caller_took(backend: Backend) {
+        const HEADER: usize = 5;
+        run(Config::new().backend(backend), || async {
+            let (_listener, mut stream, mut peer) = connected().await;
+            let (mut sealed, mut opened) = (Traffic::new(&RECEIVED, FIRST), Traffic::new(&RECEIVED, FIRST));
+            let mut flight = |numbers: core::ops::Range<u8>| -> Vec<u8> {
+                numbers.flat_map(|number| sealed.seal(ContentType::APPLICATION_DATA, &[number; 100])).collect()
+            };
+            // The first receive takes a part of the first record, and the peer goes on.
+            let ahead = flight(0..4);
+            peer.write_all(&ahead[..60]).unwrap();
+            let mut current = Vec::new();
+            while current.len() < 60 {
+                current.extend_from_slice(stream.recv_selected().unwrap().await.unwrap().unwrap().bytes());
+            }
+            peer.write_all(&ahead[60..]).unwrap();
+            wake_after(Duration::from_millis(50)).await;
+
+            let (mut received, mut sent) = (Vec::new(), 4);
+            loop {
+                if current.is_empty() {
+                    current = exactly(&mut stream, HEADER).await;
+                }
+                let len = HEADER + usize::from(u16::from_be_bytes([current[3], current[4]]));
+                current.extend(exactly(&mut stream, len - current.len()).await);
+                received.push(opened.open(&core::mem::take(&mut current)).1);
+                match stream.install_receive_keys(&RECEIVED, FIRST + received.len() as u64) {
+                    Ok(()) => break,
+                    Err(error) => assert_eq!(error.kind(), ErrorKind::ResourceBusy, "{error}"),
+                }
+                if received.len() == usize::from(sent) {
+                    assert!(sent < 8, "the stream refuses its keys after each record");
+                    peer.write_all(&flight(sent..sent + 1)).unwrap();
+                    sent += 1;
+                }
+            }
+            peer.write_all(&flight(sent..sent + 2)).unwrap();
+            let mut bytes = received.concat();
+            while bytes.len() < 100 * usize::from(sent + 2) {
+                let (content_type, more) = next(&mut stream).await.unwrap();
+                assert_eq!(content_type, ContentType::APPLICATION_DATA);
+                bytes.extend(more);
+            }
+            assert!(bytes == (0..sent + 2).flat_map(|number| [number; 100]).collect::<Vec<_>>());
+        });
+    }
+
+    /// A caller that repeats a plain receive after the error of an alert must not wait: no more bytes
+    /// come for the readiness of the stream.
+    #[cfg(ktls_io)]
+    fn a_plain_receive_fails_at_an_alert_each_time_and_leaves_it_to_a_receive_of_a_record(backend: Backend) {
+        const EIO: i32 = 5;
+        run(Config::new().backend(backend), || async {
+            let (_listener, mut stream, mut peer) = connected().await;
+            stream.install_receive_keys(&RECEIVED, FIRST).unwrap();
+            let alert = Traffic::new(&RECEIVED, FIRST).seal(ContentType::ALERT, &[1, 0]);
+            peer.write_all(&alert).unwrap();
+            for _ in 0..3 {
+                let (received, _buffer) = stream.recv(buffer(64)).unwrap().await.unwrap();
+                assert_eq!(received.unwrap_err().raw_os_error(), Some(EIO));
+            }
+            assert_eq!(next(&mut stream).await, Some((ContentType::ALERT, alloc::vec![1, 0])));
+        });
+    }
+
+    /// The kernel gives a count of 0 for an empty record that an alert follows, as at the end of the
+    /// stream. A caller that ends there reads a clean close of the peer as a cut.
+    #[cfg(ktls_io)]
+    fn an_empty_record_before_an_alert_does_not_end_the_stream(backend: Backend) {
+        run(Config::new().backend(backend), || async {
+            let (_listener, mut stream, mut peer) = connected().await;
+            stream.install_receive_keys(&RECEIVED, FIRST).unwrap();
+            let mut sealed = Traffic::new(&RECEIVED, FIRST);
+            let empty = sealed.seal(ContentType::APPLICATION_DATA, b"");
+            peer.write_all(&[empty, sealed.seal(ContentType::ALERT, &[1, 0])].concat()).unwrap();
+            drop(peer);
+            let mut record = next(&mut stream).await;
+            if record == Some((ContentType::APPLICATION_DATA, Vec::new())) {
+                record = next(&mut stream).await;
+            }
+            assert_eq!(record, Some((ContentType::ALERT, alloc::vec![1, 0])));
+            assert_eq!(next(&mut stream).await, None);
+        });
+    }
+
+    /// Nothing seals the bytes that go, and nothing opened the bytes that come. An alert in clear breaks
+    /// the protocol, and plain bytes that pass as the content of a record are a forgery.
+    #[cfg(ktls_io)]
+    fn a_stream_with_no_keys_sends_no_record_and_gives_no_bytes_as_one(backend: Backend) {
+        run(Config::new().backend(backend), || async {
+            let (_listener, mut stream, mut peer) = connected().await;
+            stream.set_send_limits(limits(2)).unwrap();
+            let refused = stream.admit_record(ContentType::ALERT, Lease::from(alloc::vec![1, 0])).unwrap_err();
+            assert_eq!(refused.reason(), Reason::Unsupported);
+            assert_eq!(refused.into_inner().bytes(), [1, 0]);
+            peer.write_all(b"plain").unwrap();
+            let error = stream.recv_record().await.unwrap().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            stream.close().unwrap().await.unwrap();
+            assert_eq!(peer.read(&mut [0; 8]).unwrap(), 0, "bytes went in clear");
+        });
+    }
+
+    /// The bytes that the queue admitted before the keys are plain. Keys that go in while such a byte
+    /// waits would seal it, and the peer would read a broken stream.
+    #[cfg(ktls_io)]
+    fn the_send_keys_wait_for_the_bytes_of_the_queue(backend: Backend) {
+        run(Config::new().backend(backend), || async {
+            let (_listener, mut stream, mut peer) = connected().await;
+            stream.set_send_limits(limits(2)).unwrap();
+            let end = stream.admit(Lease::from(numbered(0, AHEAD))).unwrap();
+            let refused = stream.install_send_keys(&SENT, FIRST).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::ResourceBusy);
+            let reader = thread::spawn(move || {
+                let mut bytes = alloc::vec![0; AHEAD];
+                peer.read_exact(&mut bytes).map(|()| (bytes, peer))
+            });
+            stream.settled(end).await.unwrap();
+            let (bytes, mut peer) = reader.join().unwrap().unwrap();
+            assert!(bytes == numbered(0, AHEAD), "the peer read other bytes");
+            stream.install_send_keys(&SENT, FIRST).unwrap();
+            let end = stream.admit(Lease::from(b"sealed".to_vec())).unwrap();
+            stream.settled(end).await.unwrap();
+            let opened = Traffic::new(&SENT, FIRST).open(&record(&mut peer));
+            assert_eq!(opened, (ContentType::APPLICATION_DATA, b"sealed".to_vec()));
+        });
+    }
+
+    /// The kernel seals the bytes of a file in more than one call, because the peer reads late. The alert
+    /// after them waits for the last byte, and keeps its type.
+    #[cfg(ktls_io)]
+    fn a_file_range_goes_in_records_before_the_alert_after_it(backend: Backend) {
+        run(Config::new().backend(backend), || async {
+            let (_listener, mut stream, mut peer) = connected().await;
+            stream.set_send_limits(limits(3)).unwrap();
+            stream.install_send_keys(&SENT, FIRST).unwrap();
+            let bytes = numbered(0, 4 + AHEAD);
+            let range = FileRange::new(unnamed_file(&bytes), 4..bytes.len() as u64);
+            stream.admit(Lease::from(bytes[..4].to_vec())).unwrap();
+            stream.admit_file(range).unwrap();
+            let end = stream.admit_record(ContentType::ALERT, Lease::from(alloc::vec![1, 0])).unwrap();
+            let reader = thread::spawn(move || {
+                let (mut opened, mut content) = (Traffic::new(&SENT, FIRST), Vec::new());
+                loop {
+                    match opened.open(&record(&mut peer)) {
+                        (ContentType::APPLICATION_DATA, more) => content.extend(more),
+                        last => return (content, last),
+                    }
+                }
+            });
+            stream.settled(end).await.unwrap();
+            let (content, last) = reader.join().unwrap();
+            assert!(content == bytes, "the peer read other bytes");
+            assert_eq!(last, (ContentType::ALERT, alloc::vec![1, 0]));
+        });
     }
 
     /// macOS can refuse network memory after a part of a large call went, and it gives no count of
