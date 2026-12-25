@@ -15,7 +15,6 @@ use core::future::pending;
 use core::future::{Future, poll_fn};
 use core::net::SocketAddr;
 use core::num::{NonZeroU16, NonZeroUsize};
-#[cfg(unix)]
 use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
@@ -247,6 +246,7 @@ surfaces! {
         an_injected_accept_error_closes_the_connection_that_the_kernel_accepted,
         a_send_queue_sends_more_regions_than_one_kernel_send_takes_each_once_and_in_order,
         a_polled_receive_takes_the_bytes_of_its_buffer_and_loses_none_to_another_receive,
+        a_receive_of_an_exact_size_after_a_selected_receive_takes_no_later_byte,
     ]
     unix: [
         a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send,
@@ -494,27 +494,29 @@ surfaces! {
         assert!(received == numbered(0, total), "the peer read other bytes");
     }
 
-    /// A range of 64 MiB from the middle of a file goes after the region before it and before the
-    /// region after it, each byte once, and the accepted prefix counts it. The limits have room for
-    /// the two regions only: a range uses one place of a region, and its bytes stay in the file.
+    /// A range of 64 MiB from the middle of a file goes after the region before it, which waits for the
+    /// peer, and before the region after it, each byte once, and the accepted prefix counts it. The
+    /// limits have room for the two regions only: a range uses one place of a region, and its bytes
+    /// stay in the file.
     #[cfg(unix)]
     fn a_file_range_between_two_regions_reaches_the_peer_once_and_in_order(backend: Backend) {
         const REGION: usize = 4096;
         const RANGE: usize = 64 << 20;
-        let bytes = numbered(0, REGION + RANGE + REGION);
+        const MIDDLE: usize = AHEAD + RANGE;
+        let bytes = numbered(0, MIDDLE + REGION);
         let sent = bytes.clone();
         let received = run(Config::new().backend(backend), move || async move {
             let (_listener, mut stream, mut peer) = connected().await;
             let limits = SendLimits {
                 regions: NonZeroU16::new(3).unwrap(),
-                bytes: NonZeroUsize::new(2 * REGION).unwrap(),
+                bytes: NonZeroUsize::new(AHEAD + REGION).unwrap(),
             };
             stream.set_send_limits(limits).unwrap();
-            let range = FileRange::new(unnamed_file(&sent), REGION as u64..(REGION + RANGE) as u64);
-            stream.admit(Lease::from(sent[..REGION].to_vec())).unwrap();
+            let range = FileRange::new(unnamed_file(&sent), AHEAD as u64..MIDDLE as u64);
+            stream.admit(Lease::from(sent[..AHEAD].to_vec())).unwrap();
             let middle = stream.admit_file(range.clone()).unwrap();
-            let end = stream.admit(Lease::from(sent[REGION + RANGE..].to_vec())).unwrap();
-            assert_eq!((middle, end), ((REGION + RANGE) as u64, sent.len() as u64));
+            let end = stream.admit(Lease::from(sent[MIDDLE..].to_vec())).unwrap();
+            assert_eq!((middle, end), (MIDDLE as u64, sent.len() as u64));
             assert_eq!(stream.admit_file(range).unwrap_err().reason(), Reason::Full);
             let reader = thread::spawn(move || {
                 let mut received = alloc::vec![0; sent.len()];
@@ -600,6 +602,35 @@ surfaces! {
         });
     }
 
+    /// After a selected receive, the driver can receive ahead. A receive of an exact size first ends
+    /// that, and then its entry in the kernel writes into its buffer. It must go there one time, and
+    /// its drop must cancel it. Else it takes the next bytes of the stream, into a buffer that the
+    /// caller has back.
+    fn a_receive_of_an_exact_size_after_a_selected_receive_takes_no_later_byte(backend: Backend) {
+        run(Config::new().backend(backend), || async {
+            let (_listener, mut stream, mut peer) = connected().await;
+            for drops in [false, true] {
+                peer.write_all(b"ahead").unwrap();
+                let ahead = stream.recv_selected().unwrap().await.unwrap().unwrap();
+                assert_eq!(ahead.bytes(), b"ahead");
+                let mut receive = stream.recv(buffer(4)).unwrap();
+                let waits = poll_fn(|cx| Poll::Ready(Pin::new(&mut receive).poll(cx))).await;
+                assert!(waits.is_pending());
+                wake_after(Duration::from_millis(50)).await;
+                if drops {
+                    drop(receive);
+                } else {
+                    peer.write_all(b"headbody").unwrap();
+                    assert_eq!(receive.await.unwrap().1.bytes(), b"head");
+                    assert_eq!(exactly(&mut stream, 4).await, b"body");
+                }
+                peer.write_all(b"tailmore").unwrap();
+                assert_eq!(exactly(&mut stream, 4).await, b"tail");
+                assert_eq!(exactly(&mut stream, 4).await, b"more");
+            }
+        });
+    }
+
     /// The next record that `stream` receives, or `None` at the end of the stream.
     #[cfg(ktls_io)]
     async fn next(stream: &mut TcpStream) -> Option<(ContentType, Vec<u8>)> {
@@ -608,7 +639,6 @@ surfaces! {
     }
 
     /// The next `len` bytes that `stream` receives, with receives that take no byte after them.
-    #[cfg(ktls_io)]
     async fn exactly(stream: &mut TcpStream, len: usize) -> Vec<u8> {
         let mut bytes = Vec::new();
         while bytes.len() < len {

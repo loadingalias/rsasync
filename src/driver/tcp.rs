@@ -4133,6 +4133,8 @@ impl Driver {
         };
         let directions = &mut owned.directions;
         let receive = kind.reads_socket();
+        // Only a receive with no entry in the kernel waits: the next attend starts it again.
+        directions.awaiting &= !receive;
         // A batch with no capacity has its result here too.
         let here = receive && (kind == Kind::RecvBatch || !directions.shelved.is_empty() || directions.ended.is_some());
         // The kept state is last in the directions and is large, so the start reads only its
@@ -4173,9 +4175,6 @@ impl Driver {
             result
         };
         if let Some(result) = result {
-            if let Some(owned) = self.resources.get(resource) {
-                owned.directions.awaiting = false;
-            }
             self.complete_now(id, result);
             return true;
         }
@@ -4650,15 +4649,9 @@ impl Driver {
         let waiting = current
             .filter(|&current| awaiting && self.table.runs(current))
             .and_then(|current| Some((current, self.table.resources(current)?.kind)));
-        if awaiting && waiting.is_none() {
-            owned.directions.awaiting = false;
-        }
         if let Some((current, kind)) = waiting
             && !self.start(current, resource, kind)
         {
-            if let Some(owned) = self.resources.get(resource) {
-                owned.directions.awaiting = false;
-            }
             self.wait_first(resource, kind, current);
         }
         // A failed cancel asks again at the next buffer, which keeps the direction full.
