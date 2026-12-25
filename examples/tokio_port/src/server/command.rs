@@ -4,11 +4,12 @@ use core::time::Duration;
 
 use rsasync::buffer::Buffer as _;
 use rsasync::channel::mpmc::Receiver;
+use rsasync::task::{First, select};
 
+use super::Error;
 use super::connection::Connection;
 use super::db::Db;
 use super::frame::Reply;
-use super::{Error, First, select};
 
 const ARGUMENTS_WRONG: &str = "protocol error; the number of arguments is wrong";
 

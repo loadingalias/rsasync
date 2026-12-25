@@ -77,3 +77,8 @@ pub use addr::{AF_INET, AF_INET6, SaFamily, SockAddrIn, SockAddrIn6, SockAddrIne
 pub use unix::{Control, sys};
 #[cfg(all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use windows::{Control, sys};
+
+/// The doctest lane compiles and runs each example of the guide.
+#[cfg(all(doctest, unix))]
+#[doc = include_str!("../../docs/content/datagram-io.md")]
+mod guide {}

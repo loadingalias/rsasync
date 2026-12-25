@@ -102,6 +102,7 @@ Another driver checks ownership first and leaves the resource unchanged.
 | `Driver::wait()` | Blocks in the kernel until a completion is ready, or a request or a wake from another thread comes. A handled signal also ends the wait, with no completion. The kernel runs its deferred work during the wait. On io_uring, the driver uses [the wait that costs the least CPU time](scheduling.md#the-wait-of-a-local-owner-on-io_uring), which can delay a completion or a wake. By default, a pending file operation on io_uring can limit each kernel entry to 250 µs. See [Wake latency of a wait](#wake-latency-of-a-wait) |
 | `Driver::wait_until(deadline, clock)` | Blocks as `wait()` does, but at most until `deadline`, an instant of the `NativeClock` `clock`. See [Wait until a deadline](#wait-until-a-deadline) |
 | The wake descriptor (`AsFd` of the driver) | Becomes readable when work comes: a completion, deferred work of the kernel, or a request or a wake from another thread. On io_uring, the first `as_fd()` registers it. Some kernels signal deferred work only one time; see [Drive it from another reactor](#drive-it-from-another-reactor) |
+| `Driver::block_on(future)` | Drives the driver until `future` gives its output, with one kernel entry for each wait. It applies the drain limits, and a wake of the future from another thread ends its wait |
 | `Driver::wake_handle()` | A `WakeHandle` that any thread can use to make the wake descriptor readable and to end a wait. A turn takes a wake that came before it |
 | `Driver::teardown()` | Cancels each running operation, drives until each terminal event, closes each resource, and reports the cancelled operations |
 
@@ -109,17 +110,18 @@ Another driver checks ownership first and leaves the resource unchanged.
 
 Turn while work remains, and wait when no work remains:
 
-<!-- The same text as the doctest of `rsasync::driver`. Edit both. -->
-```rust
+```rust,no_run
 use rsasync::driver::{Config, Driver};
 
-let mut driver = Driver::new(Config::new())?;
-// Submit operations here, and keep their futures.
-loop {
-    let turn = driver.turn()?;
-    // Poll your futures here, and stop when your work is done.
-    if !turn.more() {
-        driver.wait()?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    // Submit operations here, and keep their futures.
+    loop {
+        let turn = driver.turn()?;
+        // Poll your futures here, and stop when your work is done.
+        if !turn.more() {
+            driver.wait()?;
+        }
     }
 }
 ```
@@ -146,24 +148,26 @@ A loop with timers waits for its I/O and for its next timer in one call. `Driver
 at a completion, at a request or a wake from another thread, at a handled signal, or when the
 deadline passed. The kernel ends the wait, so the driver starts no timer thread.
 
-```rust
+```rust,no_run
 use core::time::Duration;
 
 use rsasync::clock::NativeClock;
 use rsasync::driver::{Config, Driver};
 use rsasync::time::{Deadline, Suspend};
 
-let clock = NativeClock::new(Suspend::Pauses)?;
-let mut driver = Driver::new(Config::new())?;
-loop {
-    let turn = driver.turn()?;
-    // 1. Poll the futures of your operations.
-    // 2. Take the work that other threads gave to this loop.
-    // 3. Run each timer that is due, and find the deadline of the next one.
-    // 4. Stop when your work is done.
-    let next_timer = Deadline::at(clock.now().checked_add(Duration::from_millis(250))?);
-    if !turn.more() {
-        driver.wait_until(next_timer, clock)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = NativeClock::new(Suspend::Pauses)?;
+    let mut driver = Driver::new(Config::new())?;
+    loop {
+        let turn = driver.turn()?;
+        // 1. Poll the futures of your operations.
+        // 2. Take the work that other threads gave to this loop.
+        // 3. Run each timer that is due, and find the deadline of the next one.
+        // 4. Stop when your work is done.
+        let next_timer = Deadline::at(clock.now().checked_add(Duration::from_millis(250))?);
+        if !turn.more() {
+            driver.wait_until(next_timer, clock)?;
+        }
     }
 }
 ```
@@ -276,65 +280,41 @@ A kernel with no defect that signals in time makes no extra system call.
 The driver owns each socket that it makes. `Driver::bind` binds a nonblocking socket and listens on
 it, and `Driver::connect` connects one. `Driver::accept` gives the future of a connection: a
 `TcpStream` and the address of its peer.
-Each operation gives an `Operation` future. You poll it, and you turn the driver until it is ready.
-This helper does both:
-
-<!-- The same text as the doctest of `rsasync::driver::Operation`. Edit both. -->
-```rust
-use std::future::Future;
-use std::pin::pin;
-use std::task::{Context, Poll, Waker};
-
-use rsasync::driver::Driver;
-
-/// Polls `future` while the driver turns, until it gives its output.
-fn run<F: Future>(driver: &mut Driver, future: F) -> std::io::Result<F::Output> {
-    let mut future = pin!(future);
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return Ok(output);
-        }
-        if !driver.turn()?.more() {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                return Ok(output);
-            }
-            driver.wait()?;
-        }
-    }
-}
-```
+Each operation gives an `Operation` future. In your own loop, you poll it after each turn. `Driver::block_on` is the loop
+of a program that waits for one future at a time, such as a tool. The future can also wait for another thread.
 
 A receive takes an owned buffer by value, and the kernel writes into its capacity after its
 initialized bytes. The future gives the buffer back with the received bytes initialized, also
 after a failure. A send takes a lease, and the kernel reads its bytes. The future gives the lease
 back. Neither operation copies the bytes:
 
-<!-- The same text as the doctest of `rsasync::driver::TcpStream`. Edit both. -->
-```rust
+```rust,no_run
 use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::{Config, Driver, TcpOptions};
 
-let mut driver = Driver::new(Config::new())?;
-let bind = driver.bind("127.0.0.1:8080".parse()?, TcpOptions::default())?;
-let mut listener = run(&mut driver, bind)???;
-let accept = driver.accept(&mut listener)?;
-let (mut stream, peer) = run(&mut driver, accept)???;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    let bind = driver.bind("127.0.0.1:8080".parse()?, TcpOptions::default())?;
+    let mut listener = driver.block_on(bind)???;
+    let accept = driver.accept(&mut listener)?;
+    let (mut stream, _peer) = driver.block_on(accept)???;
 
-let receive = driver.recv(&mut stream, Backing::from(Vec::with_capacity(4096)))?;
-let (received, request) = run(&mut driver, receive)??;
-let count = received?;
-assert_eq!(request.bytes().len(), count);
+    let receive = driver.recv(&mut stream, Backing::from(Vec::with_capacity(4096)))?;
+    let (received, request) = driver.block_on(receive)??;
+    let count = received?;
+    assert_eq!(request.bytes().len(), count);
 
-let send = driver.send(&mut stream, Lease::from(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()))?;
-let (sent, _response) = run(&mut driver, send)??;
-sent?;
-let close = driver.close(stream)?;
-run(&mut driver, close)??;
+    let send = driver.send(&mut stream, Lease::from(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()))?;
+    let (sent, _response) = driver.block_on(send)??;
+    sent?;
+    let close = driver.close(stream)?;
+    driver.block_on(close)??;
+    Ok(())
+}
 ```
 
-The outer `Result` of each future is `Err(Ended)` only if the driver ended before the operation
-gave its result. A poll of a future after it gave its output panics, as for the futures of the
+`block_on` gives an `io::Error` only if the driver fails. The outer `Result` of each future is `Err(Ended)` only if the
+driver ended before the operation gave its result. A poll of a future after it gave its output panics, as for the futures of the
 standard library. A refused operation, for example when each operation slot is in use, gives its
 `Reason` and the buffer or lease back.
 
@@ -352,20 +332,22 @@ change them in place, for example to decrypt them. `Lease::from` then freezes th
 address, with no allocation. When the backing, or the last lease or view of the slot, drops, on any
 thread, the slot goes back to the pool, and the next turn gives it to the kernel again:
 
-<!-- The same text as the doctest of `rsasync::driver::Driver::provide`. Edit both. -->
 ```rust
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64};
 
-use rsasync::buffer::LocalPool;
+use rsasync::buffer::{Lease, LocalPool};
 use rsasync::capacity::Budget;
+use rsasync::driver::{Driver, TcpStream};
 
-// The pool charges its memory to a budget: 64 slots of 4096 bytes.
-let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-let slot = Layout::from_size_align(4096, 4096)?;
-driver.provide(LocalPool::new(&budget, NonZeroU32::new(64).unwrap(), slot)?)?;
-let receive = driver.recv_selected(&mut stream)?;
-let request = run(&mut driver, receive)???;
+fn request(driver: &mut Driver, stream: &mut TcpStream) -> Result<Lease, Box<dyn std::error::Error>> {
+    // The pool charges its memory to a budget: 64 slots of 4096 bytes.
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let slot = Layout::from_size_align(4096, 4096)?;
+    driver.provide(LocalPool::new(&budget, NonZeroU32::new(64).unwrap(), slot)?)?;
+    let receive = driver.recv_selected(stream)?;
+    Ok(Lease::from(driver.block_on(receive)???))
+}
 ```
 
 If no slot is free when the kernel tries the receive, the receive waits until a slot comes back,

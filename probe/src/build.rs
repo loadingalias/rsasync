@@ -4,7 +4,6 @@ mod children;
 
 use core::error::Error;
 use core::future::poll_fn;
-use core::task::Poll;
 use core::time::Duration;
 use std::io::{self, Write};
 use std::thread;
@@ -13,6 +12,7 @@ use std::time::Instant;
 use rsasync::blocking;
 use rsasync::driver::{Backend, Config};
 use rsasync::runtime::{Builder, Runtime};
+use rsasync::task::yield_now;
 
 type Result<T> = core::result::Result<T, Box<dyn Error>>;
 
@@ -69,19 +69,6 @@ fn root<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     })
 }
 
-async fn yield_once() {
-    let mut first = true;
-    poll_fn(|cx| {
-        if !first {
-            return Poll::Ready(());
-        }
-        first = false;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    })
-    .await;
-}
-
 /// The five costs of the build adapter. Keep each sample count and the order of the two jobs.
 fn costs(config: Config) -> Result<()> {
     let mut starts = [0; 201];
@@ -105,7 +92,7 @@ fn costs(config: Config) -> Result<()> {
                 for sample in &mut yields {
                     let began = Instant::now();
                     for _ in 0..2000 {
-                        yield_once().await;
+                        yield_now().await;
                     }
                     *sample = nanos(began.elapsed()) / 2000;
                 }

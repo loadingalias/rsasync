@@ -1,10 +1,7 @@
 //! The steps of the example. Each step gives one line for each outcome.
 
 use core::error::Error;
-use core::future::{Future, join, poll_fn};
-use core::num::NonZeroU32;
-use core::pin::pin;
-use core::task::Poll;
+use core::future::join;
 use core::time::Duration;
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt as _;
@@ -14,7 +11,7 @@ use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::{ChildOptions, End, Escalation, Signal, Tree};
 use rsasync::local::{self, Child, PipeReader, PipeWriter};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::sleep;
+use rsasync::task::{First, select, sleep};
 
 /// One line of the input of a child: 16 bytes.
 const LINE: &[u8] = b"0123456789abcde\n";
@@ -64,9 +61,9 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
 /// The steps of the task.
 async fn supervise() -> Result<Vec<String>, Box<dyn Error>> {
     let mut lines = Vec::new();
-    // The first interrupt goes to the stream. From the second one on, the default action ends the
-    // process, also when the stop is stuck.
-    let mut interrupt = local::signal(Signal::INTERRUPT, Escalation::At(NonZeroU32::MIN.saturating_add(1)))?;
+    // The first interrupt goes to the stream. The second one ends the process, also when the stop is
+    // stuck.
+    let mut interrupt = local::signal(Signal::INTERRUPT, Escalation::After(1))?;
     lines.push(String::from(
         "interrupt: the stream of SIGINT is ready, and a second SIGINT ends the process",
     ));
@@ -186,24 +183,4 @@ fn signal(status: ExitStatus) -> Result<i32, String> {
     status
         .signal()
         .ok_or_else(|| format!("the child exited by itself, with {status}"))
-}
-
-/// What [`select`] gives: the output of the future that was ready first.
-enum First<A, B> {
-    Left(A),
-    Right(B),
-}
-
-/// Polls `left` and then `right` in one task, and gives the first output. The other future drops
-/// with the call: a dropped wait leaves the exit of the child to the next wait, and a dropped timer
-/// is cancelled.
-async fn select<A: Future, B: Future>(left: A, right: B) -> First<A::Output, B::Output> {
-    let (mut left, mut right) = (pin!(left), pin!(right));
-    poll_fn(|cx| {
-        if let Poll::Ready(output) = left.as_mut().poll(cx) {
-            return Poll::Ready(First::Left(output));
-        }
-        right.as_mut().poll(cx).map(First::Right)
-    })
-    .await
 }

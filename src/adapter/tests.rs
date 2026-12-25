@@ -19,7 +19,7 @@ use crate::capacity::Budget;
 use crate::driver::{Backend, Config, Delivery, OpenOptions, OperationId, TcpOptions};
 use crate::runtime::{Builder, ReceiveBuffers, Runtime};
 use crate::task::control;
-use crate::task::tests::yield_once;
+use crate::task::yield_now;
 
 const BACKENDS: &[Backend] = cfg_select! {
     linux_kernel => &[Backend::IoUring, Backend::Epoll],
@@ -349,16 +349,16 @@ fn a_dropped_adapter_keeps_the_buffer_of_its_read_until_the_completion() {
         let id = running(read.id());
         control(|c| c.hold(id)).unwrap();
         while control(|c| Ok(c.posted(id)?.next().is_none())).unwrap() {
-            yield_once().await;
+            yield_now().await;
         }
         drop(adapter);
         for _ in 0..8 {
-            yield_once().await;
+            yield_now().await;
             assert!(budget.available() + STAGE as u64 <= free, "the read has no buffer");
         }
         control(|c| c.deliver(id)).unwrap();
         while budget.available() < free {
-            yield_once().await;
+            yield_now().await;
         }
     });
 }

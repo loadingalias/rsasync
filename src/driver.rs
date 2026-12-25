@@ -57,6 +57,9 @@
 //! # }
 //! ```
 
+// A waker needs the `Arc` of `alloc`, which loom replaces.
+#[cfg(not(all(test, loom)))]
+mod block_on;
 mod capability;
 mod completion;
 mod control;
@@ -358,7 +361,6 @@ impl Config {
     /// ```
     /// # #[cfg(any(linux_kernel, target_vendor = "apple", target_os = "windows"))]
     /// # fn main() -> Result<(), rsasync::driver::Error> {
-    /// // The same text as `docs/content/controlled-delivery.md`. Edit both.
     /// use rsasync::driver::{Config, Delivery, Driver};
     ///
     /// let mut driver = Driver::new(Config::new().delivery(Delivery::Controlled))?;
@@ -1230,32 +1232,7 @@ impl core::error::Error for Ended {}
 /// operation can start in that direction while it exists. A poll makes the output on the thread
 /// of the poll, so the future is `Send` only when its output is.
 ///
-/// Poll the future while you turn the driver, for example with this helper:
-///
-/// ```
-/// use std::future::Future;
-/// use std::pin::pin;
-/// use std::task::{Context, Poll, Waker};
-///
-/// use rsasync::driver::Driver;
-///
-/// /// Polls `future` while the driver turns, until it gives its output.
-/// fn run<F: Future>(driver: &mut Driver, future: F) -> std::io::Result<F::Output> {
-///     let mut future = pin!(future);
-///     let mut cx = Context::from_waker(Waker::noop());
-///     loop {
-///         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-///             return Ok(output);
-///         }
-///         if !driver.turn()?.more() {
-///             if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-///                 return Ok(output);
-///             }
-///             driver.wait()?;
-///         }
-///     }
-/// }
-/// ```
+/// Poll the future while you turn the driver. [`Driver::block_on`] does both for one future.
 ///
 /// # Panics
 ///
@@ -2264,6 +2241,9 @@ pub(crate) struct Shared {
     /// the thread of the driver adds, and the shutdown of a runtime reads it ([`WakeHandle::dropped_sent`]).
     #[cfg(local_io)]
     dropped_sent: AtomicU64,
+    /// The state of [`Driver::block_on`].
+    #[cfg(not(all(test, loom)))]
+    blocked: core::sync::atomic::AtomicU8,
 }
 
 /// A share of `shared` for an operation that starts: the `spare` one of an operation that ended, or
@@ -2633,6 +2613,8 @@ impl Driver {
             wake_read,
             #[cfg(local_io)]
             dropped_sent: AtomicU64::new(0),
+            #[cfg(not(all(test, loom)))]
+            blocked: Default::default(),
         })
         .map_err(refused)?;
         let registrar = match &queue {
@@ -2762,31 +2744,15 @@ impl Driver {
     /// receive then takes a buffer only when its data comes. A selected buffer comes back to the
     /// kernel when its last lease or view drops, on any thread, at the next turn.
     ///
-    /// For example, with `run` as in [`Operation`]:
+    /// For example:
     ///
     /// ```no_run
-    /// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-    /// #     use std::future::Future as _;
-    /// #     let mut future = std::pin::pin!(future);
-    /// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    /// #     loop {
-    /// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-    /// #             return Ok(output);
-    /// #         }
-    /// #         if !driver.turn()?.more() {
-    /// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-    /// #                 return Ok(output);
-    /// #             }
-    /// #             driver.wait()?;
-    /// #         }
-    /// #     }
-    /// # }
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let mut driver = rsasync::driver::Driver::new(rsasync::driver::Config::new())?;
     /// # let bind = driver.bind("127.0.0.1:8080".parse()?, rsasync::driver::TcpOptions::default())?;
-    /// # let mut listener = run(&mut driver, bind)???;
+    /// # let mut listener = driver.block_on(bind)???;
     /// # let accept = driver.accept(&mut listener)?;
-    /// # let (mut stream, _) = run(&mut driver, accept)???;
+    /// # let (mut stream, _) = driver.block_on(accept)???;
     /// use core::alloc::Layout;
     /// use core::num::{NonZeroU32, NonZeroU64};
     ///
@@ -2798,7 +2764,7 @@ impl Driver {
     /// let slot = Layout::from_size_align(4096, 4096)?;
     /// driver.provide(LocalPool::new(&budget, NonZeroU32::new(64).unwrap(), slot)?)?;
     /// let receive = driver.recv_selected(&mut stream)?;
-    /// let request = run(&mut driver, receive)???;
+    /// let request = driver.block_on(receive)???;
     /// # Ok(())
     /// # }
     /// ```
@@ -2914,7 +2880,6 @@ impl Driver {
     /// # Errors
     ///
     /// As for [`turn`](Self::turn), and the failure of `wait`.
-    #[cfg(local_io)]
     #[inline(always)]
     pub(crate) fn turn_around(&mut self, wait: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
         self.begin_turn();

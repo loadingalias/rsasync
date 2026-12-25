@@ -548,7 +548,6 @@ impl Driver {
     }
 
     /// Wake the owner at the next TCP or UDP drain deadline.
-    #[cfg(local_io)]
     pub(crate) fn drain_until(&self) -> Option<crate::clock::Until> {
         let &(_, deadline, _) = self.detached.waiting.front()?;
         crate::clock::Until::checked(deadline?.instant(), self.detached.clock?)

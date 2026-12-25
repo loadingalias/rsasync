@@ -5,7 +5,6 @@ use core::cell::Cell;
 use core::future::poll_fn;
 use core::num::NonZeroU64;
 use core::pin::pin;
-use core::task::Poll;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -20,10 +19,10 @@ use rsasync::clock::NativeClock;
 use rsasync::driver::{Call, ChildOptions, Config, Driver, End};
 use rsasync::local::{Child, PipeReader, PipeWriter};
 use rsasync::runtime::DEFAULT_BUDGET;
-use rsasync::task::{JoinHandle, sleep, spawn_local};
+use rsasync::task::{First, JoinHandle, select, sleep, spawn_local, yield_now};
 use rsasync::time::Suspend;
 
-use super::{Result, builder, nanos, root, yield_once};
+use super::{Result, builder, nanos, root};
 
 const LIMIT: u32 = 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -311,7 +310,7 @@ async fn supervised_batch(count: u32, clock: NativeClock, budget: &Budget) -> Re
         spawn.push(elapsed);
         cpu.end("markers")?;
     }
-    yield_once().await;
+    yield_now().await;
     if polls.armed.get() != 3 * count || polls.unrelated.get() != 0 {
         return Err("the initial wait and pipe polls did not settle".into());
     }
@@ -324,7 +323,7 @@ async fn supervised_batch(count: u32, clock: NativeClock, budget: &Budget) -> Re
         let (resumed, upper) = release(child, &polls, clock, &mut cpu).await?;
         resume.push(resumed);
         exit.push(upper);
-        yield_once().await;
+        yield_now().await;
         others.push(polls.unrelated.get() - before);
         cpu.end("finish")?;
         reaps.record(pid)?;
@@ -652,18 +651,10 @@ pub(super) fn measure(config: Config, count: u32, drains: u32) -> Result<()> {
     root(move || {
         runtime
             .block_on(async {
-                let mut work = pin!(supervise(count, drains, clock, &budget));
-                let mut limit = pin!(sleep(TIMEOUT)?);
-                poll_fn(|cx| {
-                    if let Poll::Ready(done) = work.as_mut().poll(cx) {
-                        return Poll::Ready(done);
-                    }
-                    limit
-                        .as_mut()
-                        .poll(cx)
-                        .map(|_| Err("child supervision timed out".into()))
-                })
-                .await
+                match select(supervise(count, drains, clock, &budget), sleep(TIMEOUT)?).await {
+                    First::Left(done) => done,
+                    First::Right(_) => Err("child supervision timed out".into()),
+                }
             })
             .map_err(|error| error.to_string())?
     })

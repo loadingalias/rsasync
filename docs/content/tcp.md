@@ -33,7 +33,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::set_send_limits(&mut writer, limits, &budget)` | Nothing | `()`, at once: the stream has a send queue. See [Send in order through a queue](#send-in-order-through-a-queue) | `Refused<()>` |
 | `Driver::admit(&mut writer, lease)` | Nothing | `u64`, at once: the offset after the last byte of the lease | `Refused<Lease>`, with the lease |
 | `Driver::admit_file(&mut writer, range)` | Nothing | `u64`, at once: the offset after the last byte of a range of a file. On Linux and macOS. See [Send a file](#send-a-file) | `Refused<FileRange>`, with the range |
-| `Driver::install_send_keys`, `Driver::install_receive_keys`, `Driver::admit_record`, `Driver::received_record` | Nothing | At once. On Linux, with the feature `ktls`. See [Kernel TLS](#kernel-tls) | `Refused<Lease>` of `admit_record`, with the lease |
+| `Driver::install_send_keys`, `Driver::install_receive_keys`, `Driver::admit_record`, `Driver::received_record` | Nothing | At once. On Linux, with the feature `ktls`. See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) | `Refused<Lease>` of `admit_record`, with the lease |
 | `Driver::accepted(&writer)` | Nothing | `io::Result<Accepted>`, at once, with no system call | None |
 | `Driver::poll_room(&mut writer, len, cx)`, `Driver::poll_settled(&mut writer, end, cx)` | Nothing | `Poll<io::Result<()>>` | None |
 
@@ -145,35 +145,37 @@ It then takes the result of the send, which has ended by then, with no wait. A r
 and count you do not need goes through the send queue instead, with no future for each send: see
 [Send in order through a queue](#send-in-order-through-a-queue). On a local stream:
 
-<!-- The same text as the doctest of `rsasync::local::TcpStream::send_all`. Edit both. -->
 ```rust
 use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
 
-let runtime = Runtime::builder().build()?;
-runtime.block_on(async {
-    let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
-    let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
-    let (mut server, _peer) = listener.accept()?.await??;
-    let mut client = connect.await??;
-    let (mut read, mut write) = server.split();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().build()?;
+    runtime.block_on(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+        let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
+        let (mut server, _peer) = listener.accept()?.await??;
+        let mut client = connect.await??;
+        let (mut read, mut write) = server.split();
 
-    // The server sends the response to the first request, and receives the second request while
-    // the send runs. It then takes the result of the send, which ended.
-    client.send_all(Lease::from(b"one".to_vec()))?.await?.0?;
-    let request = read.recv_selected()?.await??;
-    let send = write.send_all(Lease::from(request))?;
-    client.send_all(Lease::from(b"two".to_vec()))?.await?.0?;
-    let next = read.recv_selected()?.await??;
-    let (sent, _lease) = send.await?;
-    assert_eq!((sent?, next.bytes()), (3, &b"two"[..]));
+        // The server sends the response to the first request, and receives the second request while
+        // the send runs. It then takes the result of the send, which ended.
+        client.send_all(Lease::from(b"one".to_vec()))?.await?.0?;
+        let request = read.recv_selected()?.await??;
+        let send = write.send_all(Lease::from(request))?;
+        client.send_all(Lease::from(b"two".to_vec()))?.await?.0?;
+        let next = read.recv_selected()?.await??;
+        let (sent, _lease) = send.await?;
+        assert_eq!((sent?, next.bytes()), (3, &b"two"[..]));
 
-    let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
-    assert_eq!(&buffer.bytes()[..received?], b"one");
-    Ok::<(), Box<dyn std::error::Error>>(())
-})??;
+        let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+        assert_eq!(&buffer.bytes()[..received?], b"one");
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
 ```
 
 ## Send several regions
@@ -186,20 +188,22 @@ The count can end inside a region. On Linux and macOS, one operation takes only 
 regions. `Regions::advance` then drops each region that went and makes the region that went in part
 a view of its rest, with no copy, so the next send continues the stream:
 
-<!-- The same text as the doctest of `rsasync::driver::WriteFailed`. Edit both. -->
 ```rust
 use rsasync::buffer::Lease;
-use rsasync::driver::Regions;
+use rsasync::driver::{Driver, Regions, TcpStream};
 
-let mut regions = Regions::with_capacity(3);
-regions.push(Lease::from(b"HTTP/1.1 200 OK\r\n".to_vec()));
-regions.push(Lease::from(b"content-length: 5\r\n\r\n".to_vec()));
-regions.push(Lease::from(b"hello".to_vec()));
-while !regions.is_empty() {
-    let send = driver.send_vectored(&mut stream, regions)?;
-    let (sent, back) = run(&mut driver, send)??;
-    regions = back;
-    regions.advance(sent?);
+fn respond(driver: &mut Driver, stream: &mut TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    let mut regions = Regions::with_capacity(3);
+    regions.push(Lease::from(b"HTTP/1.1 200 OK\r\n".to_vec()));
+    regions.push(Lease::from(b"content-length: 5\r\n\r\n".to_vec()));
+    regions.push(Lease::from(b"hello".to_vec()));
+    while !regions.is_empty() {
+        let send = driver.send_vectored(stream, regions)?;
+        let (sent, back) = driver.block_on(send)??;
+        regions = back;
+        regions.advance(sent?);
+    }
+    Ok(())
 }
 ```
 
@@ -385,7 +389,6 @@ response after its head. The stream needs a send queue. The driver needs a
 [blocking service](blocking-service.md), which a runtime has by default. Linux and macOS have this
 call. On Windows, read the file and admit the buffers.
 
-<!-- The same text as the doctest of `rsasync::local::TcpStream::admit_file`. Edit both. -->
 ```rust
 use std::error::Error;
 use std::path::Path;
@@ -442,71 +445,6 @@ After the admission, an error fails the write direction. `accepted`, `room`, and
 | `EPIPE` or `ECONNRESET` | The peer closed the stream. No signal comes to your process |
 | `EIO` | The file system gave it, or the blocking service stopped |
 | Another error of the system, for example `EINVAL` | The descriptor is not a regular file |
-
-## Kernel TLS
-
-On Linux, the feature `ktls` of `rsasync` lets the kernel seal and open the TLS 1.3 records of a
-stream. Your TLS library does the handshake. You then install its traffic keys, and the sends, file
-ranges, and receives of the stream carry the content of the records. `rsasync::ktls` has the keys,
-the refusals, and the probe: first read [what the kernel needs](kernel-tls.md#before-you-start).
-
-<!-- The same text as the doctest of `rsasync::local::TcpStream::recv_record`. Edit both. -->
-```rust
-use std::error::Error;
-
-use rsasync::buffer::Lease;
-use rsasync::ktls::{ContentType, Keys};
-use rsasync::local::TcpStream;
-
-/// Sends back the application data of a session after its handshake, until the alert of the peer.
-/// `send` and `receive` hold the traffic keys and the sequence number of the next record. The stream
-/// has a send queue.
-async fn echo(stream: &mut TcpStream, send: (Keys, u64), receive: (Keys, u64)) -> Result<(), Box<dyn Error>> {
-    stream.install_send_keys(&send.0, send.1)?;
-    stream.install_receive_keys(&receive.0, receive.1)?;
-    loop {
-        match stream.recv_record().await?? {
-            Some((content, ContentType::APPLICATION_DATA)) => {
-                let end = stream.admit(Lease::from(content))?;
-                stream.settled(end).await?;
-            }
-            Some((_, ContentType::ALERT)) => {
-                // `close_notify`, the last record of this side.
-                let end = stream.admit_record(ContentType::ALERT, Lease::from(vec![1, 0]))?;
-                return Ok(stream.settled(end).await?);
-            }
-            Some(_) => return Err("this example takes no KeyUpdate".into()),
-            None => return Err("the stream ended with no alert, so it can be cut".into()),
-        }
-    }
-}
-```
-
-| Call | What it does |
-| --- | --- |
-| `stream.install_send_keys(&keys, sequence)` | The kernel seals each later record, from the number `sequence`. While an earlier byte did not go, it gives `ResourceBusy`: wait with `settled` |
-| `stream.install_receive_keys(&keys, sequence)` | The kernel opens each later record, from the number `sequence`. While the driver holds a byte of the stream, it gives `ResourceBusy`: see the first rule |
-| `stream.admit_record(content_type, lease)` | Sends an alert or a handshake message in the order of the [send queue](#send-in-order-through-a-queue). Each other send carries application data |
-| `stream.recv_record()`, `stream.poll_recv_record(cx)` | Gives the content of one record, or of several records of one type, with its `ContentType`. Gives `None` at the end of the stream |
-
-A local and a movable stream and their halves have these calls. On a driver, give the output of
-`Driver::recv_selected` to `Driver::received_record`.
-
-- **Before the receive keys**, receive each record in its exact size with `recv` or `poll_recv`, the
-  header of 5 bytes and then the body, and open it yourself. The kernel cannot open a record whose
-  bytes the driver holds. After a `recv_selected`, the install can give `ResourceBusy`: receive and
-  open the next record in its exact size, and then install.
-- **For a key update**, send the KeyUpdate with `admit_record`, wait with `settled`, and install the
-  next send keys with the sequence number 0. After a KeyUpdate of the peer, install the next receive
-  keys. Until then, each receive gives `ktls::Error::KeyExpired`. Before Linux 6.14, the kernel
-  takes no next keys, and a KeyUpdate ends the connection. `ktls::probe()` tells.
-- **`recv` and `recv_selected`** take application data only, and so do the [adapters](io-traits.md).
-  At another record they give `EIO`, and the record waits for `recv_record`.
-- **An end of the stream with no `close_notify` alert** can be the work of an attacker who cut it.
-- **The kernel has no zero-copy send** for such a stream. The send queue copies, and
-  `send_zero_copy` gives `EOPNOTSUPP`.
-- **On Linux 6.1 with io_uring**, a receive can hold a worker thread of the kernel until the last byte
-  of a record comes.
 
 ## Half-close
 
@@ -567,24 +505,24 @@ first byte of the first send whose result no future took. Each later send gives 
 
 A next send that succeeds shows that each earlier dropped send sent all its bytes.
 
-<!-- The same text as the doctest of `rsasync::driver::Regions`. Edit both. -->
 ```rust
 use rsasync::buffer::Lease;
-use rsasync::driver::WriteFailed;
+use rsasync::driver::{Driver, TcpStream, WriteFailed};
 
-let next = driver.send(&mut stream, Lease::from(b"next".to_vec()))?;
-let (result, _lease) = run(&mut driver, next)??;
-match result {
-    Ok(_) => {} // Each earlier dropped send sent all its bytes.
-    Err(error) => match WriteFailed::of(&error) {
-        // `failed.sent()` gives the count of the bytes of the dropped sends. Close the stream.
-        Some(failed) => eprintln!("{failed}"),
-        None => return Err(error.into()),
-    },
+fn send_next(driver: &mut Driver, stream: &mut TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    let next = driver.send(stream, Lease::from(b"next".to_vec()))?;
+    let (result, _lease) = driver.block_on(next)??;
+    match result {
+        Ok(_) => {} // Each earlier dropped send sent all its bytes.
+        Err(error) => match WriteFailed::of(&error) {
+            // `failed.sent()` gives the count of the bytes of the dropped sends. Close the stream.
+            Some(failed) => eprintln!("{failed}"),
+            None => return Err(error.into()),
+        },
+    }
+    Ok(())
 }
 ```
-
-`run` is the helper of [Accept, receive, and send on TCP](driver-only.md#accept-receive-and-send-on-tcp).
 
 ## Close
 
@@ -611,15 +549,21 @@ that no accept took, and closes the socket.
 
 A peer reads the end of the stream after an orderly close. When the connection has no clean end,
 for example when a response did not go out in full, the peer must not read that end as the end of
-a message. Set `TcpOptions { close: Some(Close::Reset), .. }` with `set_options` before the close,
-here on a `driver` and its `stream`:
+a message. Set `TcpOptions { close: Some(Close::Reset), .. }` with `set_options` before the close:
 
 ```rust
-use rsasync::driver::{Close, TcpOptions};
+use rsasync::driver::{Close, Driver, TcpOptions, TcpStream};
 
-let reset = TcpOptions { close: Some(Close::Reset), ..TcpOptions::default() };
-driver.set_options(&stream, reset)?;
-let close = driver.close(stream)?;
+fn reset(driver: &mut Driver, stream: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    let options = TcpOptions {
+        close: Some(Close::Reset),
+        ..TcpOptions::default()
+    };
+    driver.set_options(&stream, options)?;
+    let close = driver.close(stream)?;
+    driver.block_on(close)??;
+    Ok(())
+}
 ```
 
 The call sets `SO_LINGER` with a time of 0 at once, and a failed call returns its error and keeps
@@ -653,7 +597,7 @@ same as on the driver.
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr` |
 | `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()` | `Driver::set_send_limits`, charged to the budget of the runtime, `Driver::admit`, `Driver::accepted` |
 | `stream.admit_file(range)` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
-| `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](#kernel-tls) |
+| `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) |
 | `stream.room(len)`, `stream.settled(end)` | `Driver::poll_room`, `Driver::poll_settled`. The future is a `rsasync::local::SendWait` |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 | `stream.into_fd()`, `TcpStream::adopt(fd)` | `Driver::release_stream`, `Driver::adopt_stream` |
@@ -700,23 +644,25 @@ use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
 
-let runtime = Runtime::builder().build()?;
-runtime.block_on(async {
-    let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
-    let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
-    let (mut server, _peer) = listener.accept()?.await??;
-    let mut client = connect.await??;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().build()?;
+    runtime.block_on(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+        let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
+        let (mut server, _peer) = listener.accept()?.await??;
+        let mut client = connect.await??;
 
-    let (sent, _lease) = client.send(Lease::from(b"ping".to_vec()))?.await?;
-    assert_eq!(sent?, 4);
-    let (received, buffer) = server.recv(Backing::from(Vec::with_capacity(64)))?.await?;
-    assert_eq!(&buffer.bytes()[..received?], b"ping");
+        let (sent, _lease) = client.send(Lease::from(b"ping".to_vec()))?.await?;
+        assert_eq!(sent?, 4);
+        let (received, buffer) = server.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+        assert_eq!(&buffer.bytes()[..received?], b"ping");
 
-    server.close()?.await?;
-    client.close()?.await?;
-    Ok::<(), Box<dyn std::error::Error>>(())
-})??;
-# Ok::<(), Box<dyn std::error::Error>>(())
+        server.close()?.await?;
+        client.close()?.await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
 ```
 
 The local types differ from the driver types in two points:
@@ -757,7 +703,6 @@ for one call. It adds no allocation.
    same poll. The queue keeps the waker of the latest poll of a wait, so let one task wait for the
    queue.
 
-<!-- The same text as the doctest of `rsasync::local::TcpStream::poll_recv_selected`. Edit both. -->
 ```rust
 use std::cell::RefCell;
 use std::future::poll_fn;
@@ -769,31 +714,31 @@ use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
 use rsasync::task;
 
-let runtime = Runtime::builder().build()?;
-runtime.block_on(async {
-    let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
-    let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
-    let (mut server, _peer) = listener.accept()?.await??;
-    let mut client = connect.await??;
-    server.set_send_limits(SendLimits::default())?;
-    let server = Rc::new(RefCell::new(server));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().build()?;
+    runtime.block_on(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+        let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
+        let (mut server, _peer) = listener.accept()?.await??;
+        let mut client = connect.await??;
+        server.set_send_limits(SendLimits::default())?;
+        let server = Rc::new(RefCell::new(server));
 
-    // This task waits for the request. It borrows the stream only in each poll.
-    let reader = Rc::clone(&server);
-    let request = task::spawn_local(async move {
-        poll_fn(|cx| reader.borrow_mut().poll_recv_selected(cx)).await
-    })?;
+        // This task waits for the request. It borrows the stream only in each poll.
+        let reader = Rc::clone(&server);
+        let request = task::spawn_local(async move { poll_fn(|cx| reader.borrow_mut().poll_recv_selected(cx)).await })?;
 
-    // While it waits, the root sends on the same stream.
-    server.borrow_mut().admit(Lease::from(b"hello".to_vec()))?;
-    let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
-    assert_eq!(&buffer.bytes()[..received?], b"hello");
+        // While it waits, the root sends on the same stream.
+        server.borrow_mut().admit(Lease::from(b"hello".to_vec()))?;
+        let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+        assert_eq!(&buffer.bytes()[..received?], b"hello");
 
-    client.send_all(Lease::from(b"ping".to_vec()))?.await?.0?;
-    assert_eq!(request.await???.bytes(), b"ping");
-    Ok::<(), Box<dyn std::error::Error>>(())
-})??;
-# Ok::<(), Box<dyn std::error::Error>>(())
+        client.send_all(Lease::from(b"ping".to_vec()))?.await?.0?;
+        assert_eq!(request.await???.bytes(), b"ping");
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
 ```
 
 `poll_recv_selected(cx)` gives `Poll<Result<io::Result<Backing>, Refused<()>>>`:
@@ -904,7 +849,7 @@ only its operations have a home:
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr`, with no driver |
 | `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()`, `stream.room(len)`, `stream.settled(end)`, and the same on `movable::WriteHalf` | The [send queue](#send-in-order-through-a-queue) of `Driver::set_send_limits`, charged to the budget of the runtime. One drain at a time sends the regions, at the worker where an admission started it, so the regions go in order while the task moves. `accepted`, `room`, and `settled` need no driver. A close and a drop of the stream cancel the drain at its home, and the close ends after its end |
 | `stream.admit_file(range)`, and the same on `movable::WriteHalf` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
-| `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](#kernel-tls) |
+| `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 
 Each call gives a `rsasync::movable::Operation` future, with `cancel()` and the same outputs as
@@ -932,30 +877,32 @@ use rsasync::task;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-let runtime = Runtime::builder().movable_workers(2).build()?;
-runtime.block_on(async {
-    let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
-    let address = listener.local_addr();
-    // The listener and its stream go with the task to each worker that polls it.
-    let server = task::spawn_movable(async move {
-        let (mut stream, _peer) = listener.accept()?.await??;
-        let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64)))?.await?;
-        received?;
-        let (sent, _lease) = stream.send_all(Lease::from(buffer))?.await?;
-        stream.close()?.await?;
-        Ok::<_, Error>(sent?)
-    })?;
+fn main() -> Result<(), Error> {
+    let runtime = Runtime::builder().movable_workers(2).build()?;
+    runtime.block_on(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+        let address = listener.local_addr();
+        // The listener and its stream go with the task to each worker that polls it.
+        let server = task::spawn_movable(async move {
+            let (mut stream, _peer) = listener.accept()?.await??;
+            let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+            received?;
+            let (sent, _lease) = stream.send_all(Lease::from(buffer))?.await?;
+            stream.close()?.await?;
+            Ok::<_, Error>(sent?)
+        })?;
 
-    let mut client = TcpStream::connect(address, TcpOptions::default())?.await??;
-    let (sent, _lease) = client.send(Lease::from(b"ping".to_vec()))?.await?;
-    assert_eq!(sent?, 4);
-    let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
-    assert_eq!(&buffer.bytes()[..received?], b"ping");
-    client.close()?.await?;
-    assert_eq!(server.await??, 4);
-    Ok::<(), Error>(())
-})??;
-# Ok::<(), Box<dyn std::error::Error>>(())
+        let mut client = TcpStream::connect(address, TcpOptions::default())?.await??;
+        let (sent, _lease) = client.send(Lease::from(b"ping".to_vec()))?.await?;
+        assert_eq!(sent?, 4);
+        let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+        assert_eq!(&buffer.bytes()[..received?], b"ping");
+        client.close()?.await?;
+        assert_eq!(server.await??, 4);
+        Ok::<(), Error>(())
+    })??;
+    Ok(())
+}
 ```
 
 The rules of this page apply, with these differences from the local types:

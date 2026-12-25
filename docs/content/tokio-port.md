@@ -27,7 +27,7 @@ It knows `GET`, `SET` with `EX` or `PX`, `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, 
 | File | What it shows |
 | --- | --- |
 | [`main.rs`](../../examples/tokio_port/src/main.rs) | The start of the runtime, and Ctrl-C |
-| [`server.rs`](../../examples/tokio_port/src/server.rs) | The accept loop, the limit of connections, the stop, and `select` |
+| [`server.rs`](../../examples/tokio_port/src/server.rs) | The accept loop, the limit of connections, and the stop |
 | [`connection.rs`](../../examples/tokio_port/src/server/connection.rs) | Receives and sends with owned buffers |
 | [`command.rs`](../../examples/tokio_port/src/server/command.rs) | A task that waits for messages, requests, and the stop |
 | [`db.rs`](../../examples/tokio_port/src/server/db.rs) | Shared state, expirations, and publish and subscribe |
@@ -52,11 +52,13 @@ Use `rsasync::movable` for the I/O of a movable task, and `rsasync::local` for t
 | `LocalSet`, `spawn_local(f)` | `task::spawn_local(f)?`, `handle.spawn_on(worker, factory)?` | Each worker and each `block_on` runs local tasks, with no set |
 | `handle.await`, `handle.abort()` | `handle.await`, `handle.cancel()` | [`JoinError`](tasks.md#join-and-cancel) is an enum: `Cancelled`, `Panicked`, or `OwnerFailed` |
 | `spawn_blocking(job)` | `Submitter::submit(job)?` of the [blocking service](blocking-service.md) | The service has a limit of jobs |
-| `sleep`, `sleep_until`, `timeout` | [`task::sleep(time)?`, `task::timer(deadline)?`](timers.md#timers-of-a-task) | A deadline is an instant of a [`NativeClock`](clocks.md). A wait after the [range](timers.md#resolution-coarsening-and-range) of the timers, 795 days by default, refuses. For a timeout, `select` the work and a sleep |
+| `sleep`, `sleep_until`, `timeout` | [`task::sleep(time)?`, `task::timer(deadline)?`](timers.md#timers-of-a-task) | A deadline is an instant of a [`NativeClock`](clocks.md). A wait after the [range](timers.md#resolution-coarsening-and-range) of the timers, 795 days by default, refuses. For a `timeout`, [select](#wait-for-the-first-of-two-futures) the work and a sleep |
 | `Semaphore` | [`Budget`](capacity.md): `acquire(n).await?`, or `reserve(n)?` with no wait | The permit owns its units, as an `OwnedSemaphorePermit` |
 | `mpsc::channel(n)` | [`mpmc::channel(&budget, n)?` or `spsc::channel(&budget, n)?`](channels.md) | The channel charges its memory to a budget |
 | `oneshot::channel()` | [`oneshot::channel(&budget)?`](channels.md#one-shot) | `receiver.recv().await` gives the value |
 | `Notify` | [`Event`](channels.md#events): `wait`, `notify_one`, `notify_all` | The same rules: `notify_one` keeps one permit, and `notify_all` keeps none |
+| `select!` | [`task::select(left, right)`](#wait-for-the-first-of-two-futures) | It always polls the left future first |
+| `yield_now` | `task::yield_now` | Long CPU work that cannot yield goes to the [compute service](blocking-service.md#the-compute-service) |
 | `sync::OnceCell` | [`once::OnceCell`](channels.md#once-cells) | `get`, `get_or_init`, and `get_or_try_init` have the same names |
 | `sync::Mutex`, `RwLock` | `std::sync::Mutex`, `RwLock` | Hold no guard across an `.await`. For state that needs one, send requests to the task that owns the state |
 | `TcpListener`, `TcpStream`, `UdpSocket` | [`TcpListener`, `TcpStream`](tcp.md#use-tcp-from-a-movable-task), [`UdpSocket`](udp.md) | A call owns its buffer until it ends |
@@ -101,34 +103,20 @@ A send gives `(io::Result<usize>, Lease)` after `.await?`, so you get the buffer
 
 ## Wait for the first of two futures
 
-The example needs no macro crate. Its `select` is one function:
+`task::select` is a function. This one gives `work` a time limit:
 
-<!-- The same text as `First` and `select` of `examples/tokio_port/src/server.rs`. Edit both. -->
 ```rust,ignore
-/// The future that completed first.
-enum First<A, B> {
-    Left(A),
-    Right(B),
-}
-
-/// Waits for the first of two futures, and drops the other one. It polls `left` first.
-async fn select<A: Future, B: Future>(left: A, right: B) -> First<A::Output, B::Output> {
-    let (mut left, mut right) = (pin!(left), pin!(right));
-    poll_fn(|cx| {
-        if let Poll::Ready(output) = left.as_mut().poll(cx) {
-            return Poll::Ready(First::Left(output));
-        }
-        right.as_mut().poll(cx).map(First::Right)
-    })
-    .await
-}
+let First::Left(reply) = select(work, task::sleep(limit)?).await else {
+    return Err("the work took too long".into());
+};
 ```
 
-- `tokio::select!` starts with a random branch. This function always starts with `left`, as `biased;` does.
-  So put the stop first, and the source that can always be ready last.
+- `tokio::select!` starts with a random branch. This function always starts with the left future, as `biased;` does.
+  So put the stop on the left, and the source that can always be ready on the right.
 - To wait for three futures, put a `select` in a `select`.
+- To use a future again after the wait, pin it with `pin!`, and give its `as_mut()`.
 
-The function drops the future that did not complete. Check that this loses nothing:
+`select` drops the future that did not complete. Check that this loses nothing:
 
 | Dropped future | Result |
 | --- | --- |
@@ -188,7 +176,7 @@ ended
 | `mpsc::unbounded_channel` | A bounded channel. Choose what a full one does: wait with `send`, or refuse with `try_send` |
 | `JoinSet` | The permits of a `Budget`, as in the stop above, or a list of `JoinHandle`s |
 | `interval` | `task::timer` in a loop. Add the period to the last deadline, not to the current time |
-| `select!`, `join!` | The `select` above, and [`core::future::join!`](unstable-features.md), which needs a nightly feature |
+| `join!` | [`core::future::join!`](unstable-features.md), which needs a nightly feature |
 | `block_in_place` | The [blocking service](blocking-service.md) |
 | `time::pause`, `time::advance` | [`replay::run(seed, test)`](testing.md) on Linux and macOS: its time jumps over each wait. The example waits for the real expiration in one test |
 

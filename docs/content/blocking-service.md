@@ -4,8 +4,7 @@ Some host calls block their thread, for example a name lookup through the system
 host trust check that reads the system trust store. Run such a call on the blocking service, so
 that no task or driver thread waits for it. The service has a bound of threads, which start when
 jobs come, and a bound of jobs. Its submission is public, so the application and each library can share one
-service. The type is `rsasync::blocking::Service`. rsasync is in development, and its alpha
-releases are on crates.io.
+service. The type is `rsasync::blocking::Service`.
 
 The service needs the `std` feature (on by default) and a target where `std` starts threads. It
 needs no scheduler and no driver, so an application on another runtime can take it with
@@ -37,7 +36,6 @@ that submits no job starts no thread. `Service::submitter` gives a `Submitter`, 
 can clone and keep. `Submitter::submit` never waits: it admits the job and gives its `Waiter`, or
 it refuses and gives the job back. `Service::teardown` joins each thread.
 
-<!-- The same text as the doctest of `rsasync::blocking`. Edit both. -->
 ```rust
 use core::num::NonZeroU64;
 use std::net::ToSocketAddrs as _;
@@ -45,19 +43,22 @@ use std::net::ToSocketAddrs as _;
 use rsasync::blocking::{Config, Service};
 use rsasync::capacity::Budget;
 
-let budget = Budget::new(NonZeroU64::new(4 << 20).unwrap());
-// 2 threads of 256 KiB of stack each, and at most 8 jobs at one time.
-let service = Service::new(&budget, Config::new().threads(2).jobs(8).stack(256 << 10))?;
-let submitter = service.submitter();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(4 << 20).unwrap());
+    // 2 threads of 256 KiB of stack each, and at most 8 jobs at one time.
+    let service = Service::new(&budget, Config::new().threads(2).jobs(8).stack(256 << 10))?;
+    let submitter = service.submitter();
 
-// A name lookup blocks in the system resolver, so it runs on the service.
-let mut lookup = submitter.submit(|| "localhost:443".to_socket_addrs().map(Iterator::count))?;
-let addresses = lookup.wait_blocking()??;
-assert!(addresses > 0);
+    // A name lookup blocks in the system resolver, so it runs on the service.
+    let mut lookup = submitter.submit(|| "localhost:443".to_socket_addrs().map(Iterator::count))?;
+    let addresses = lookup.wait_blocking()??;
+    assert!(addresses > 0);
 
-// The teardown joins each thread.
-let report = service.teardown();
-assert_eq!((report.running(), report.dropped()), (0, 0));
+    // The teardown joins each thread.
+    let report = service.teardown();
+    assert_eq!((report.running(), report.dropped()), (0, 0));
+    Ok(())
+}
 ```
 
 `Config` holds the limits:
@@ -84,7 +85,6 @@ Each closure `FnOnce() -> R` that is `Send + 'static` is a job. A library can al
 type with the `Job` trait. A refusal then gives back the input of the job, for example the host
 of a lookup or a command that the library must keep:
 
-<!-- The same text as the doctest of `rsasync::blocking::Job`. Edit both. -->
 ```rust
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs as _};
@@ -236,15 +236,17 @@ plan:
 use rsasync::blocking::Config;
 use rsasync::runtime::Runtime;
 
-let runtime = Runtime::builder()
-    .local_workers(2)
-    .compute(Config::new().threads(2).jobs(16))
-    .build()?;
-let handle = runtime.handle()?;
-let compute = handle.compute().expect("the runtime has a compute service");
-let mut sum = compute.submit(|| (0..1_000_000_u64).sum::<u64>())?;
-assert_eq!(sum.wait_blocking()?, 499_999_500_000);
-let report = runtime.shutdown();
-assert_eq!(report.compute().map(|teardown| teardown.dropped()), Some(0));
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder()
+        .local_workers(2)
+        .compute(Config::new().threads(2).jobs(16))
+        .build()?;
+    let handle = runtime.handle()?;
+    let compute = handle.compute().expect("the runtime has a compute service");
+    let mut sum = compute.submit(|| (0..1_000_000_u64).sum::<u64>())?;
+    assert_eq!(sum.wait_blocking()?, 499_999_500_000);
+    let report = runtime.shutdown();
+    assert_eq!(report.compute().map(|teardown| teardown.dropped()), Some(0));
+    Ok(())
+}
 ```

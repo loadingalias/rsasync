@@ -521,6 +521,20 @@ fn a_wake_from_another_thread_ends_a_wait() {
     waker.join().unwrap();
 }
 
+/// The future of `block_on` can wait for another thread: its wake ends the wait of the driver.
+#[test]
+fn a_value_from_another_thread_ends_the_wait_of_block_on() {
+    let mut driver = driver(Config::new());
+    let budget = Budget::new(NonZeroU64::new(4096).unwrap());
+    let (sender, mut receiver) = crate::channel::oneshot::channel(&budget).unwrap();
+    let other = thread::spawn(move || {
+        thread::sleep(core::time::Duration::from_millis(20));
+        sender.send(7).unwrap();
+    });
+    assert_eq!(driver.block_on(receiver.recv()).unwrap(), Ok(7));
+    other.join().unwrap();
+}
+
 /// A submit to make room can take the only packet of a wake after the caller checked its work.
 #[cfg(target_os = "windows")]
 #[test]
@@ -3326,15 +3340,13 @@ pub(in crate::driver) fn the_drain_limit_resets_a_detached_stream_and_its_notice
     );
     assert!(taken(&first).is_empty() && taken(&second).is_empty());
 
-    driver.wait_until(deadline, clock).unwrap();
-    while !deadline.is_reached(clock.now()).unwrap() {
-        driver.wait_until(deadline, clock).unwrap();
-    }
-    assert_eq!(driver.turn().unwrap().deadline(), None);
+    // Nothing but the limit ends the wait for the first release.
     for (release, log) in [(one, &first), (two, &second)] {
-        drop(drive(&mut driver, release).unwrap());
+        drop(driver.block_on(release).unwrap().unwrap());
+        assert!(deadline.is_reached(clock.now()).unwrap());
         assert_eq!(taken(log), ["released"]);
     }
+    assert_eq!(driver.turn().unwrap().deadline(), None);
     let teardown = driver.teardown().unwrap();
     assert_eq!((teardown.detached(), teardown.resets()), (1, 1));
 }

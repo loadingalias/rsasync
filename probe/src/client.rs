@@ -19,9 +19,8 @@
 
 use core::cell::{Cell, RefCell};
 use core::cmp::Reverse;
-use core::future::{Future, poll_fn};
+use core::future::{Future, join, poll_fn};
 use core::net::SocketAddr;
-use core::pin::pin;
 use core::task::{Poll, Waker};
 use core::time::Duration;
 use std::collections::{BinaryHeap, VecDeque};
@@ -517,11 +516,12 @@ impl Connection {
             let waiting = RefCell::new(VecDeque::new());
             let result = {
                 let (read, write) = stream.split();
-                join(
+                let (sent, received) = join!(
                     self.send(write, &mut generator, &waiting, &mut at),
                     self.receive(read, &waiting),
                 )
-                .await
+                .await;
+                sent.and(received)
             };
             if let Ok(close) = stream.close() {
                 let _closed = close.await;
@@ -658,37 +658,6 @@ pub(crate) async fn send_all(write: &mut WriteHalf<'_>, lease: Lease) -> Result<
     }
 }
 
-/// Polls `first` and `second` at one time, and gives the first error, else `Ok`.
-async fn join(
-    first: impl Future<Output = Result<(), String>>,
-    second: impl Future<Output = Result<(), String>>,
-) -> Result<(), String> {
-    let (mut first, mut second) = (pin!(first), pin!(second));
-    let (mut one, mut two) = (None, None);
-    poll_fn(|context| {
-        if one.is_none()
-            && let Poll::Ready(result) = first.as_mut().poll(context)
-        {
-            one = Some(result);
-        }
-        if two.is_none()
-            && let Poll::Ready(result) = second.as_mut().poll(context)
-        {
-            two = Some(result);
-        }
-        if one.is_some() && two.is_some() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
-    match (one, two) {
-        (Some(Err(error)), _) | (_, Some(Err(error))) => Err(error),
-        _ => Ok(()),
-    }
-}
-
 /// The wakes of the connections of one worker at their scheduled instants. Its task polls in a
 /// loop, so each wake comes within one turn of the worker after its instant.
 struct Pacer {
@@ -725,7 +694,7 @@ impl Pacer {
                     waker.wake();
                 }
             }
-            yield_now().await;
+            task::yield_now().await;
         }
     }
 
@@ -749,18 +718,4 @@ impl Pacer {
     fn finish(&self) {
         self.senders.set(self.senders.get().saturating_sub(1));
     }
-}
-
-/// Gives way to the other tasks of this worker one time.
-fn yield_now() -> impl Future<Output = ()> {
-    let mut yielded = false;
-    poll_fn(move |context| {
-        if yielded {
-            Poll::Ready(())
-        } else {
-            yielded = true;
-            context.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
 }

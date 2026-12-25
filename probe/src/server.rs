@@ -33,7 +33,6 @@ use core::cell::RefCell;
 use core::future::poll_fn;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
-use core::task::Poll;
 use core::time::Duration;
 use std::io::Write as _;
 use std::rc::Rc;
@@ -670,24 +669,9 @@ async fn spin(until: Instant) -> u64 {
         for number in 0..10_000_u64 {
             total = total.wrapping_add(core::hint::black_box(number).wrapping_mul(number));
         }
-        yield_once().await;
+        task::yield_now().await;
     }
     total
-}
-
-/// Returns `Pending` one time, after a wake, so the worker polls other tasks first.
-async fn yield_once() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            Poll::Ready(())
-        } else {
-            yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
-    .await;
 }
 
 /// Accepts each stream of a flood on a loopback listener, whose address it gives first, and

@@ -71,18 +71,21 @@ use core::num::NonZeroU64;
 use rsasync::capacity::Budget;
 use rsasync::task::{LocalOwner, Reason, spawn_local};
 
-let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-let mut owner = LocalOwner::new(&budget, 1)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+    let mut owner = LocalOwner::new(&budget, 1)?;
 
-let sum = owner.block_on(async {
-    let task = spawn_local(async { 2 + 2 }).expect("the owner has a free slot");
-    // The one slot is in use: the refusal gives the future back, with its reason.
-    let refused = spawn_local(async { 3 }).unwrap_err();
-    assert_eq!(refused.reason(), Reason::NoSlot);
-    let _future = refused.into_inner();
-    task.await
-});
-assert_eq!(sum?, 4);
+    let sum = owner.block_on(async {
+        let task = spawn_local(async { 2 + 2 }).expect("the owner has a free slot");
+        // The one slot is in use: the refusal gives the future back, with its reason.
+        let refused = spawn_local(async { 3 }).unwrap_err();
+        assert_eq!(refused.reason(), Reason::NoSlot);
+        let _future = refused.into_inner();
+        task.await
+    });
+    assert_eq!(sum?, 4);
+    Ok(())
+}
 ```
 
 ## The stack that a spawn and block_on need
@@ -121,6 +124,10 @@ A `JoinHandle` is a future of `Result<T, JoinError>`, so `task.await?` gives the
   the task. It frees the channel of the output before it returns. So a spawn after a join finds all
   of them free, also on an owner with one task slot.
 - A join handle can move to another thread if the output can.
+
+`task::select(left, right)` waits for the first of two futures and drops the other one. With
+`task::sleep(limit)?` on the right, it is the time limit of the left future. [Write a TCP service](service.md)
+uses it for both a time limit and a stop.
 
 `task.cancel()` requests the cancel of the task. `JoinHandle::cancel_handle` gives a `CancelHandle`,
 which can cancel the task from each thread. The owner drops the future at a poll boundary, never

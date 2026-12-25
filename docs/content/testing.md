@@ -22,7 +22,6 @@ Outside [`replay::run`](#control-a-replay), a build with the feature runs on the
 
 Start your runtime in `replay::run`, and check what your program did. Run the test for many seeds:
 
-<!-- The same text as the doctest of `rsasync::replay`. Edit both. -->
 ```rust
 use std::time::Duration;
 
@@ -31,19 +30,21 @@ use rsasync::runtime::Runtime;
 use rsasync::time::Suspend;
 use rsasync::{replay, task};
 
-for seed in 0..20 {
-    replay::run(seed, || {
-        let clock = NativeClock::new(Suspend::Pauses).unwrap();
-        let start = clock.now();
-        let runtime = Runtime::builder().movable_workers(2).build().unwrap();
-        let job = runtime.handle().unwrap().spawn_movable(async {
-            // Your code. This wait takes no real time.
-            task::sleep(Duration::from_secs(3600)).unwrap().await.unwrap();
-            "done"
+fn main() {
+    for seed in 0..20 {
+        replay::run(seed, || {
+            let clock = NativeClock::new(Suspend::Pauses).unwrap();
+            let start = clock.now();
+            let runtime = Runtime::builder().movable_workers(2).build().unwrap();
+            let job = runtime.handle().unwrap().spawn_movable(async {
+                // Your code. This wait takes no real time.
+                task::sleep(Duration::from_secs(3600)).unwrap().await.unwrap();
+                "done"
+            });
+            assert_eq!(job.unwrap().join_blocking().unwrap(), "done");
+            assert!(clock.now().duration_since(start).unwrap() >= Duration::from_secs(3600));
         });
-        assert_eq!(job.unwrap().join_blocking().unwrap(), "done");
-        assert!(clock.now().duration_since(start).unwrap() >= Duration::from_secs(3600));
-    });
+    }
 }
 ```
 
@@ -68,7 +69,6 @@ or the moment of one completion, use [controlled delivery](controlled-delivery.m
 Give each node of a cluster its address with `replay::host`, and give each packet its fate with `replay::link`. In this
 test, the network between two hosts loses each packet for 3 seconds:
 
-<!-- The same text as the doctest of `replay::link`. Edit both. -->
 ```rust
 use std::error::Error;
 use std::net::{IpAddr, SocketAddr};
@@ -82,37 +82,39 @@ use rsasync::replay;
 use rsasync::runtime::Runtime;
 use rsasync::time::Suspend;
 
-let [client, server] = [[10, 0, 0, 1], [10, 0, 0, 2]].map(IpAddr::from);
-let address = SocketAddr::new(server, 7000);
-let node = |ip| replay::host(ip, || Runtime::builder().movable_workers(1).build().unwrap());
+fn main() {
+    let [client, server] = [[10, 0, 0, 1], [10, 0, 0, 2]].map(IpAddr::from);
+    let address = SocketAddr::new(server, 7000);
+    let node = |ip| replay::host(ip, || Runtime::builder().movable_workers(1).build().unwrap());
 
-for seed in 0..20 {
-    replay::run(seed, || {
-        let clock = NativeClock::new(Suspend::Pauses).unwrap();
-        let start = clock.now();
-        // The network between the hosts loses each packet of the first 3 seconds.
-        replay::link(move |packet| {
-            let time = clock.now().duration_since(start).unwrap();
-            (time >= Duration::from_secs(3)).then_some(packet.delay)
+    for seed in 0..20 {
+        replay::run(seed, || {
+            let clock = NativeClock::new(Suspend::Pauses).unwrap();
+            let start = clock.now();
+            // The network between the hosts loses each packet of the first 3 seconds.
+            replay::link(move |packet| {
+                let time = clock.now().duration_since(start).unwrap();
+                (time >= Duration::from_secs(3)).then_some(packet.delay)
+            });
+            let (client, server) = (node(client), node(server));
+            let served = server.handle().unwrap().spawn_movable(async move {
+                let mut listener = TcpListener::bind(address, TcpOptions::default())?.await??;
+                let (mut stream, _) = listener.accept()?.await??;
+                let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(16)))?.await?;
+                received?;
+                Ok::<_, Box<dyn Error + Send + Sync>>(buffer.bytes().to_vec())
+            });
+            let sent = client.handle().unwrap().spawn_movable(async move {
+                let mut stream = TcpStream::connect(address, TcpOptions::default())?.await??;
+                stream.send_all(Lease::from(&b"hello"[..]))?.await?.0?;
+                Ok::<_, Box<dyn Error + Send + Sync>>(())
+            });
+            sent.unwrap().join_blocking().unwrap().unwrap();
+            // A short read is correct for a stream, so a real server reads until its message is complete.
+            assert!(b"hello".starts_with(&served.unwrap().join_blocking().unwrap().unwrap()));
+            assert!(clock.now().duration_since(start).unwrap() >= Duration::from_secs(3));
         });
-        let (client, server) = (node(client), node(server));
-        let served = server.handle().unwrap().spawn_movable(async move {
-            let mut listener = TcpListener::bind(address, TcpOptions::default())?.await??;
-            let (mut stream, _) = listener.accept()?.await??;
-            let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(16)))?.await?;
-            received?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(buffer.bytes().to_vec())
-        });
-        let sent = client.handle().unwrap().spawn_movable(async move {
-            let mut stream = TcpStream::connect(address, TcpOptions::default())?.await??;
-            stream.send_all(Lease::from(&b"hello"[..]))?.await?.0?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(())
-        });
-        sent.unwrap().join_blocking().unwrap().unwrap();
-        // A short read is correct for a stream, so a real server reads until its message is complete.
-        assert!(b"hello".starts_with(&served.unwrap().join_blocking().unwrap().unwrap()));
-        assert!(clock.now().duration_since(start).unwrap() >= Duration::from_secs(3));
-    });
+    }
 }
 ```
 

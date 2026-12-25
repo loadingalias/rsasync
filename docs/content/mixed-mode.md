@@ -9,12 +9,14 @@ The default features enable both modes. See [platform support](platform-support.
 ```rust
 use rsasync::runtime::{Mode, Runtime};
 
-let runtime = Runtime::builder().local_workers(2).movable_workers(2).build()?;
-for (index, worker) in runtime.report().workers().iter().enumerate() {
-    println!("worker {index}: {:?}, shares CPUs {:?}", worker.mode(), worker.shared());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().local_workers(2).movable_workers(2).build()?;
+    for (index, worker) in runtime.report().workers().iter().enumerate() {
+        println!("worker {index}: {:?}, shares CPUs {:?}", worker.mode(), worker.shared());
+    }
+    assert_eq!(runtime.report().workers()[2].mode(), Mode::Movable);
+    Ok(())
 }
-assert_eq!(runtime.report().workers()[2].mode(), Mode::Movable);
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 The local workers come first, so `WorkerId`s 0 and 1 are local and 2 and 3 are movable. One plan
@@ -33,26 +35,28 @@ use rsasync::capacity::Budget;
 use rsasync::channel::{mpmc, oneshot};
 use rsasync::runtime::{Runtime, WorkerId};
 
-let runtime = Runtime::builder().local_workers(1).movable_workers(1).build()?;
-let mut handle = runtime.handle()?;
-let budget = Budget::new(core::num::NonZeroU64::new(1 << 20).unwrap());
-let (requests, inbox) = mpmc::channel::<(u32, oneshot::Sender<u32>)>(&budget, 4)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().local_workers(1).movable_workers(1).build()?;
+    let mut handle = runtime.handle()?;
+    let budget = Budget::new(core::num::NonZeroU64::new(1 << 20).unwrap());
+    let (requests, inbox) = mpmc::channel::<(u32, oneshot::Sender<u32>)>(&budget, 4)?;
 
-// A movable task serves the requests until the channel closes.
-let server = handle.spawn_movable(async move {
-    while let Ok((value, reply)) = inbox.recv().await {
-        let _sent = reply.send(value * 2);
-    }
-})?;
-// A local task on worker 0 sends a request and waits for its reply.
-let client = handle.spawn_on(WorkerId::new(0), move || async move {
-    let (reply, mut answer) = oneshot::channel(&budget).ok()?;
-    requests.send((21, reply)).await.ok()?;
-    answer.recv().await.ok()
-})?;
-assert_eq!(client.join_blocking()?, Some(42));
-server.join_blocking()?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+    // A movable task serves the requests until the channel closes.
+    let server = handle.spawn_movable(async move {
+        while let Ok((value, reply)) = inbox.recv().await {
+            let _sent = reply.send(value * 2);
+        }
+    })?;
+    // A local task on worker 0 sends a request and waits for its reply.
+    let client = handle.spawn_on(WorkerId::new(0), move || async move {
+        let (reply, mut answer) = oneshot::channel(&budget).ok()?;
+        requests.send((21, reply)).await.ok()?;
+        answer.recv().await.ok()
+    })?;
+    assert_eq!(client.join_blocking()?, Some(42));
+    server.join_blocking()?;
+    Ok(())
+}
 ```
 
 When the channel fills, `send` waits and `try_send` returns the value.

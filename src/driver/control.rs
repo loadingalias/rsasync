@@ -210,11 +210,8 @@ impl Controlled {
 /// ```
 /// # #[cfg(unix)]
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// // The same text as `docs/content/controlled-delivery.md`. Edit both.
 /// use std::io::Write as _;
 /// use std::os::fd::OwnedFd;
-/// use std::pin::pin;
-/// use std::task::{Context, Poll, Waker};
 ///
 /// use rsasync::buffer::{Backing, Buffer as _};
 /// use rsasync::driver::{Config, Delivery, Driver};
@@ -242,16 +239,8 @@ impl Controlled {
 /// drop(receive);
 /// driver.control().ok_or("native delivery")?.deliver(id)?;
 ///
-/// let mut next = pin!(driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?);
-/// let (count, buffer) = loop {
-///     let more = driver.turn()?.more();
-///     if let Poll::Ready(output) = next.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-///         break output?;
-///     }
-///     if !more {
-///         driver.wait()?;
-///     }
-/// };
+/// let next = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+/// let (count, buffer) = driver.block_on(next)??;
 /// assert_eq!((count?, buffer.bytes()), (5, &b"hello"[..]));
 /// // The next receive gave the kept bytes with one counted copy.
 /// assert_eq!(driver.copied(), 5);

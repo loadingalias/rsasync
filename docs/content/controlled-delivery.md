@@ -6,19 +6,20 @@ gives only by chance. Examples are a drop or a cancel before a completion, a lat
 cancel that finds its operation running. The operation table, the harvest, and the rules of each resource run
 as with native delivery. The control chooses only when each completion reaches the driver, and
 with what result. Use it with [your own driver](driver-only.md) or [a runtime worker](#control-a-worker).
-rsasync is in development, and this seam is not in a published release yet.
 
 ## Start a controlled driver
 
 Give `Delivery::Controlled` to `Config::delivery`. `Driver::control()` then gives the `Control` of
 the driver, and under native delivery, the default, it gives `None`.
 
-<!-- The same text as the doctest of `Config::delivery`. Edit both. -->
 ```rust
 use rsasync::driver::{Config, Delivery, Driver};
 
-let mut driver = Driver::new(Config::new().delivery(Delivery::Controlled))?;
-assert!(driver.control().is_some());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new().delivery(Delivery::Controlled))?;
+    assert!(driver.control().is_some());
+    Ok(())
+}
 ```
 
 Under controlled delivery:
@@ -39,29 +40,31 @@ Under controlled delivery:
 Use `task::control` to borrow the control during one call. This example holds the accept until the client connects.
 The operating system can finish either operation first. The driver delivers the client completion first.
 
-<!-- The same text as the doctest of task::control. Edit both. -->
 ```rust
 use rsasync::driver::{Config, Delivery, TcpOptions};
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
 use rsasync::task::control;
 
-let config = Config::new().delivery(Delivery::Controlled);
-let runtime = Runtime::builder().driver(config).build()?;
-runtime.block_on(async {
-    let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
-    let address = listener.local_addr();
-    let accept = listener.accept()?;
-    let id = accept.id();
-    control(|c| c.hold(id))?;
-    let client = TcpStream::connect(address, TcpOptions::default())?.await??;
-    control(|c| c.deliver(id))?;
-    let (server, _) = accept.await??;
-    server.close()?.await?;
-    client.close()?.await?;
-    listener.close()?.await?;
-    Ok::<(), Box<dyn std::error::Error>>(())
-})??;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::new().delivery(Delivery::Controlled);
+    let runtime = Runtime::builder().driver(config).build()?;
+    runtime.block_on(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+        let address = listener.local_addr();
+        let accept = listener.accept()?;
+        let id = accept.id();
+        control(|c| c.hold(id))?;
+        let client = TcpStream::connect(address, TcpOptions::default())?.await??;
+        control(|c| c.deliver(id))?;
+        let (server, _) = accept.await??;
+        server.close()?.await?;
+        client.close()?.await?;
+        listener.close()?.await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
 ```
 
 In a local task, the driver stays on the same thread.
@@ -76,53 +79,45 @@ This example shows that a receive whose future drops after its bytes came leaves
 next receive. With native delivery, the kernel can complete the receive before or after the drop.
 The hold makes the drop come first on each run.
 
-<!-- The same text as the doctest of `Control`. Edit both. -->
 ```rust
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
-use std::pin::pin;
-use std::task::{Context, Poll, Waker};
 
 use rsasync::buffer::{Backing, Buffer as _};
 use rsasync::driver::{Config, Delivery, Driver};
 
-let mut driver = Driver::new(Config::new().delivery(Delivery::Controlled))?;
-let (read, mut write) = std::io::pipe()?;
-let mut reader = driver.adopt_reader(OwnedFd::from(read))?;
-let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-let id = receive.id();
-driver.control().ok_or("native delivery")?.hold(id)?;
-write.write_all(b"hello")?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new().delivery(Delivery::Controlled))?;
+    let (read, mut write) = std::io::pipe()?;
+    let mut reader = driver.adopt_reader(OwnedFd::from(read))?;
+    let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+    let id = receive.id();
+    driver.control().ok_or("native delivery")?.hold(id)?;
+    write.write_all(b"hello")?;
 
-// A turn takes the completion into the control, so look after each turn and before each wait.
-loop {
-    let more = driver.turn()?.more();
-    if driver.control().ok_or("native delivery")?.posted(id)?.next().is_some() {
-        break;
+    // A turn takes the completion into the control, so look after each turn and before each wait.
+    loop {
+        let more = driver.turn()?.more();
+        if driver.control().ok_or("native delivery")?.posted(id)?.next().is_some() {
+            break;
+        }
+        if !more {
+            driver.wait()?;
+        }
     }
-    if !more {
-        driver.wait()?;
-    }
+    // The receive completed in the kernel, and its completion waits in the control. Its drop comes
+    // first, so the driver applies the rule of an abandoned receive: the stream keeps the bytes.
+    drop(receive);
+    driver.control().ok_or("native delivery")?.deliver(id)?;
+
+    let next = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+    let (count, buffer) = driver.block_on(next)??;
+    assert_eq!((count?, buffer.bytes()), (5, &b"hello"[..]));
+    // The next receive gave the kept bytes with one counted copy.
+    assert_eq!(driver.copied(), 5);
+    driver.teardown()?;
+    Ok(())
 }
-// The receive completed in the kernel, and its completion waits in the control. Its drop comes
-// first, so the driver applies the rule of an abandoned receive: the stream keeps the bytes.
-drop(receive);
-driver.control().ok_or("native delivery")?.deliver(id)?;
-
-let mut next = pin!(driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?);
-let (count, buffer) = loop {
-    let more = driver.turn()?.more();
-    if let Poll::Ready(output) = next.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        break output?;
-    }
-    if !more {
-        driver.wait()?;
-    }
-};
-assert_eq!((count?, buffer.bytes()), (5, &b"hello"[..]));
-// The next receive gave the kept bytes with one counted copy.
-assert_eq!(driver.copied(), 5);
-driver.teardown()?;
 ```
 
 The example uses a pipe, so it runs on Linux and macOS. On Windows, hold the receive of a TCP

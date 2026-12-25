@@ -56,34 +56,36 @@ the kernel takes a buffer from the pool only when the data comes.
 A send of more bytes than the pipe has room for depends on the backend (see [Backends](#backends)).
 Each count is exact.
 
-This example sends through a pipe, closes the writer, and receives until the end of the stream,
-with `run` as in `Operation`. It runs on Linux and macOS: on Windows, `std::io::pipe()` gives ends
+This example sends through a pipe, closes the writer, and receives until the end of the stream.
+It runs on Linux and macOS: on Windows, `std::io::pipe()` gives ends
 with no overlapped I/O, which the driver refuses.
 
-<!-- The same text as the doctest of `rsasync::driver::PipeReader`. Edit both. -->
 ```rust
 use std::os::fd::OwnedFd;
 
 use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::{Config, Driver};
 
-let mut driver = Driver::new(Config::new())?;
-let (read, write) = std::io::pipe()?;
-let mut reader = driver.adopt_reader(OwnedFd::from(read))?;
-let mut writer = driver.adopt_writer(OwnedFd::from(write))?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    let (read, write) = std::io::pipe()?;
+    let mut reader = driver.adopt_reader(OwnedFd::from(read))?;
+    let mut writer = driver.adopt_writer(OwnedFd::from(write))?;
 
-let send = driver.send(&mut writer, Lease::from(b"hello".to_vec()))?;
-let (sent, _lease) = run(&mut driver, send)??;
-assert_eq!(sent?, 5);
-let close = driver.close_writer(writer)?;
-run(&mut driver, close)??;
+    let send = driver.send(&mut writer, Lease::from(b"hello".to_vec()))?;
+    let (sent, _lease) = driver.block_on(send)??;
+    assert_eq!(sent?, 5);
+    let close = driver.close_writer(writer)?;
+    driver.block_on(close)??;
 
-let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-let (received, buffer) = run(&mut driver, receive)??;
-assert_eq!((received?, buffer.bytes()), (5, &b"hello"[..]));
-let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-let (end, _buffer) = run(&mut driver, receive)??;
-assert_eq!(end?, 0, "the end of the stream");
+    let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+    let (received, buffer) = driver.block_on(receive)??;
+    assert_eq!((received?, buffer.bytes()), (5, &b"hello"[..]));
+    let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+    let (end, _buffer) = driver.block_on(receive)??;
+    assert_eq!(end?, 0, "the end of the stream");
+    Ok(())
+}
 ```
 
 ## Backends

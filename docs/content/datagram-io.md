@@ -8,7 +8,7 @@ place of quinn-udp. With its `driver` feature, which is on by default, rsasync g
 `rsasync::udp`, so a user of rsasync adds no dependency. The io_uring driver of rsasync gives
 the same datagrams, metadata, and control messages as operations: see [UDP on the driver](udp.md).
 The `ktls` module of `rssocket` moves the record layer of a TLS connection into the kernel: see
-[Kernel TLS on any socket](kernel-tls.md).
+[Kernel TLS on any socket](kernel-tls.md#use-kernel-tls-on-any-socket).
 For a reuse-port group or XDP, see [Route packets on Linux](packet-steering.md).
 
 The calls need the `std` feature, which is on by default.
@@ -104,8 +104,7 @@ names the link. So `metadata.destination` and `source` are a `ScopedIp`:
   zone.
 
 A server on a wildcard socket replies from the address and the link that a datagram came to. The
-example runs on Linux and macOS, and it is the example of `ScopedIp` in the rustdoc, which
-`cargo xtask test` runs:
+example runs on Linux and macOS:
 
 ```rust
 use std::mem::MaybeUninit;
@@ -114,29 +113,35 @@ use std::os::fd::AsFd;
 
 use rssocket::udp::{Transmit, configure, recv, send};
 
-let server = UdpSocket::bind("[::]:0")?;
-let port = server.local_addr()?.port();
-configure(server.as_fd())?;
-let client = UdpSocket::bind("[::1]:0")?;
-client.send_to(b"ping", ("::1", port))?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let server = UdpSocket::bind("[::]:0")?;
+    let port = server.local_addr()?.port();
+    configure(server.as_fd())?;
+    let client = UdpSocket::bind("[::1]:0")?;
+    client.send_to(b"ping", ("::1", port))?;
 
-// `recv` does not wait, so wait for the datagram first.
-server.peek_from(&mut [0])?;
-let mut buffer = [MaybeUninit::uninit(); 64];
-let (bytes, received) = recv(server.as_fd(), &mut buffer)?;
-let local = received.metadata.destination.expect("`configure` reports the local address");
-let reply = Transmit {
-    destination: Some(received.source),
-    contents: bytes,
-    segment_size: None,
-    ecn: None,
-    source: Some(local),
-};
-send(server.as_fd(), &reply)?;
+    // `recv` does not wait, so wait for the datagram first.
+    server.peek_from(&mut [0])?;
+    let mut buffer = [MaybeUninit::uninit(); 64];
+    let (bytes, received) = recv(server.as_fd(), &mut buffer)?;
+    let local = received
+        .metadata
+        .destination
+        .expect("`configure` reports the local address");
+    let reply = Transmit {
+        destination: Some(received.source),
+        contents: bytes,
+        segment_size: None,
+        ecn: None,
+        source: Some(local),
+    };
+    send(server.as_fd(), &reply)?;
 
-let mut answer = [0; 64];
-let (len, from) = client.recv_from(&mut answer)?;
-assert_eq!((&answer[..len], from), (&b"ping"[..], local.with_port(port)));
+    let mut answer = [0; 64];
+    let (len, from) = client.recv_from(&mut answer)?;
+    assert_eq!((&answer[..len], from), (&b"ping"[..], local.with_port(port)));
+    Ok(())
+}
 ```
 
 To give the local address to a protocol that names a path by socket addresses, as QUIC does, use
@@ -170,51 +175,52 @@ use rssocket::udp::{Ecn, Transmit, configure, recv, send_batch};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
-let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
-runtime.block_on(async {
-    let sender = UdpSocket::bind("127.0.0.1:0").await?;
-    let receiver = UdpSocket::bind("127.0.0.1:0").await?;
-    // The receiver reports the ECN codepoint and the local address of each datagram.
-    configure(receiver.as_fd())?;
+fn main() -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    runtime.block_on(async {
+        let sender = UdpSocket::bind("127.0.0.1:0").await?;
+        let receiver = UdpSocket::bind("127.0.0.1:0").await?;
+        // The receiver reports the ECN codepoint and the local address of each datagram.
+        configure(receiver.as_fd())?;
 
-    // One batch of three datagrams of 1000 bytes. A batch can send only its first datagrams:
-    // send the rest again.
-    let contents = [7; 1000];
-    let transmits = [Transmit {
-        destination: Some(receiver.local_addr()?),
-        contents: &contents,
-        segment_size: None,
-        ecn: Some(Ecn::Ect0),
-        source: None,
-    }; 3];
-    let mut sent = 0;
-    while sent < transmits.len() {
-        sender.writable().await?;
-        match sender.try_io(Interest::WRITABLE, || send_batch(sender.as_fd(), &transmits[sent..])) {
-            Ok(count) => sent += count,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => return Err(error),
-        }
-    }
-
-    let mut buffer = [MaybeUninit::uninit(); 1500];
-    for _ in 0..3 {
-        let (bytes, received) = loop {
-            receiver.readable().await?;
-            match receiver.try_io(Interest::READABLE, || recv(receiver.as_fd(), &mut buffer)) {
-                Ok(datagram) => break datagram,
+        // One batch of three datagrams of 1000 bytes. A batch can send only its first datagrams:
+        // send the rest again.
+        let contents = [7; 1000];
+        let transmits = [Transmit {
+            destination: Some(receiver.local_addr()?),
+            contents: &contents,
+            segment_size: None,
+            ecn: Some(Ecn::Ect0),
+            source: None,
+        }; 3];
+        let mut sent = 0;
+        while sent < transmits.len() {
+            sender.writable().await?;
+            match sender.try_io(Interest::WRITABLE, || send_batch(sender.as_fd(), &transmits[sent..])) {
+                Ok(count) => sent += count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(error) => return Err(error),
             }
-        };
-        assert_eq!((&*bytes, received.metadata.ecn), (&contents[..], Some(Ecn::Ect0)));
-    }
-    Ok(())
-})
+        }
+
+        let mut buffer = [MaybeUninit::uninit(); 1500];
+        for _ in 0..3 {
+            let (bytes, received) = loop {
+                receiver.readable().await?;
+                match receiver.try_io(Interest::READABLE, || recv(receiver.as_fd(), &mut buffer)) {
+                    Ok(datagram) => break datagram,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(error) => return Err(error),
+                }
+            };
+            assert_eq!((&*bytes, received.metadata.ecn), (&contents[..], Some(Ecn::Ect0)));
+        }
+        Ok(())
+    })
+}
 ```
 
 On Windows, import `std::os::windows::io::AsSocket` and call `as_socket()` in place of `as_fd()`.
-The example is also the example of the `rssocket::udp` documentation, which `cargo xtask test` runs.
 
 The crate depends on no other crate: `cargo tree -p rssocket -e normal,build` shows only
 `rssocket`. Tokio is only a development dependency of its tests, so a plain `cargo tree` in
@@ -313,9 +319,13 @@ use std::os::fd::AsFd;
 use rssocket::option;
 use rssocket::sys::{SO_RCVBUF, SOL_SOCKET};
 
-let socket = UdpSocket::bind("127.0.0.1:0")?;
-option::set(socket.as_fd(), SOL_SOCKET, SO_RCVBUF, &65_536)?;
-let bytes: i32 = option::get(socket.as_fd(), SOL_SOCKET, SO_RCVBUF)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    option::set(socket.as_fd(), SOL_SOCKET, SO_RCVBUF, &65_536)?;
+    let bytes: i32 = option::get(socket.as_fd(), SOL_SOCKET, SO_RCVBUF)?;
+    println!("{bytes} bytes");
+    Ok(())
+}
 ```
 
 A value is an integer, an array of integers, or a structure for which you implement `option::Value`, for

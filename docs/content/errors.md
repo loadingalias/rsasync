@@ -1,7 +1,7 @@
 # Errors
 
 Each fallible operation of rsasync gives a small typed error. This page names each public error and
-its recovery. rsasync is in development, and these errors are not in a published release yet.
+its recovery.
 
 ## Rules for each error
 
@@ -159,11 +159,11 @@ that the kernel ran and that failed gives the `io::Error` of the kernel.
 | `Refused` with `Reason::NotPipe`, `Reason::Direction` | The descriptor is not a pipe, or its direction is wrong | Give a pipe end with the direction of the adoption |
 | `Refused` with `Reason::NotTcp` | `Driver::adopt_stream` got a descriptor that is not a connected TCP socket | Give a connected TCP socket. The refusal gives the descriptor back, open |
 | `Refused` with `Reason::Busy` | `Driver::release_stream` got a stream with an operation that runs or waits, with a state that a later operation takes, or with a pending [zero-copy release](tcp.md#request-a-zero-copy-send). A send or a half-close of a stream whose send queue holds bytes, and an admission while another send runs or waits, also give it | Release a stream before its first operation, for example at once after the accept, or close it. For a send queue, wait with `poll_settled` for its last offset first (see [Send in order through a queue](tcp.md#send-in-order-through-a-queue)) |
-| `Refused` with `Reason::Full` | The send queue of the stream has no room for the region, the file range, or the [record](tcp.md#kernel-tls) | Wait with `poll_room`, with a length of 0 for a file range. Then admit it again |
+| `Refused` with `Reason::Full` | The send queue of the stream has no room for the region, the file range, or the [record](kernel-tls.md#use-kernel-tls-on-a-stream) | Wait with `poll_room`, with a length of 0 for a file range. Then admit it again |
 | `Refused` with `Reason::Failed` | The write direction of the stream failed, so its send queue admits nothing | Read the error and the bytes that went with `Driver::accepted`, then close the stream. A [file range](tcp.md#send-a-file) can also cause the error |
 | `io::Error` with the code `ENODATA` from `Driver::accepted` or a wait for the send queue | A file ended before the [range](tcp.md#send-a-file) that the stream sends | Close the stream, because the peer waits for the missing bytes. Take the length of the range from the file, and do not truncate the file while a stream sends it |
 | `io::Error` of the kind `Unsupported` from `Driver::file_range`, `local::File::range`, or `movable::File::range` | The file has `Cache::Direct`, whose transfers cannot start at each byte | Open the file with `Cache::Buffered` for the range |
-| `Refused` with `Reason::Unsupported` | The operation does not apply to this resource or backend. An [epoll zero-copy send](epoll.md#zero-copy-sends) needs a known send counter and `SO_ZEROCOPY`. A [record with its content type](tcp.md#kernel-tls) needs the send keys in the kernel. | Use an available operation. For a refused zero-copy send, recover the payload with `into_inner()` and use an ordinary send. |
+| `Refused` with `Reason::Unsupported` | The operation does not apply to this resource or backend. An [epoll zero-copy send](epoll.md#zero-copy-sends) needs a known send counter and `SO_ZEROCOPY`. A [record with its content type](kernel-tls.md#use-kernel-tls-on-a-stream) needs the send keys in the kernel. | Use an available operation. For a refused zero-copy send, recover the payload with `into_inner()` and use an ordinary send. |
 | `Refused` with `Reason::Alignment` | A direct-I/O buffer, length, or offset is not aligned | Align each one to the `Alignment` of the file |
 | `Refused` with `Reason::Register` | epoll did not take the descriptor, for example at the limit of `fs.epoll.max_user_watches`. On macOS, [kqueue](kqueue.md) refused the registration. On Windows, the association of a socket with the [port](iocp.md) failed, for example for a socket that another port holds, or the end of that association at `Driver::release_stream` failed | The refusal gives the descriptor back, open, or the stream at a release. Close other resources, or raise the limit. On Windows, give a socket that no other runtime uses |
 | `Refused` with `Reason::Blocking` | The operation needs the blocking service, and it has none or it refused | Give a service with `Driver::use_blocking`, or keep the service of the runtime (`Builder::blocking`). `Driver::report` gives the route of each call |
@@ -177,7 +177,7 @@ that the kernel ran and that failed gives the `io::Error` of the kernel.
 | `ControlError` | A call of the `Control` of a driver under controlled delivery changed nothing: `OtherDriver`, `NoCompletion`, `Full`, `NoCode`, or `NoRegistration` | See [Control calls](controlled-delivery.md#control-calls) |
 | `SignalError::Fault`, `Uncatchable`, `Invalid` | No stream can take the signal | Use another signal |
 | `SignalError::Full` | Each of the 64 streams of the process is in use | Close a stream, then try again |
-| `SignalError::Escalation` | An `Escalation::At` on a signal whose default action does not end the process | Register the signal with `Escalation::Never` |
+| `SignalError::Escalation` | An `Escalation::After` on a signal whose default action does not end the process | Register the signal with `Escalation::Never` |
 | `SignalError::Allocation` | The allocator did not give the memory of the stream | Register the stream when memory is free |
 | `SignalError::NoDriver` | `rsasync::local::signal` found no driver on its thread | Register the stream in a task or the root of a `Runtime` |
 | `SignalChildError::Reaped` | The driver reaped the child, so no process has its identity for the driver | Take the status with `Child::wait` |

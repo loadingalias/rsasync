@@ -163,7 +163,7 @@ fn a_stale_wake_from_another_thread_does_not_poll_a_reused_slot() {
                     pending::<()>().await;
                 })
                 .unwrap();
-                super::tests::yield_once().await;
+                super::yield_now().await;
             });
             // The end of `block_on` drops the second task with no poll.
             polls.get()

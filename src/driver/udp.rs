@@ -39,26 +39,9 @@ use crate::memory::put;
 /// drops is not cancelled, and its result is lost, as a datagram can be lost: it fails no direction,
 /// because datagram boundaries are not at risk.
 ///
-/// A datagram with its ECN codepoint, from one socket to another, with `run` as in
-/// [`Operation`](super::Operation):
+/// A datagram with its ECN codepoint, from one socket to another:
 ///
 /// ```no_run
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use rsasync::buffer::{Backing, Buffer as _, Lease};
 /// use rsasync::udp::Ecn;
@@ -68,20 +51,20 @@ use crate::memory::put;
 /// // The receiver reports the ECN codepoint and the local address of each datagram.
 /// let options = UdpOptions { metadata: true, ..UdpOptions::default() };
 /// let bind = driver.bind_udp("127.0.0.1:0".parse()?, options)?;
-/// let mut receiver = run(&mut driver, bind)???;
+/// let mut receiver = driver.block_on(bind)???;
 /// let bind = driver.bind_udp("127.0.0.1:0".parse()?, UdpOptions::default())?;
-/// let mut sender = run(&mut driver, bind)???;
+/// let mut sender = driver.block_on(bind)???;
 ///
 /// let datagram = Datagram {
 ///     ecn: Some(Ecn::Ect0),
 ///     ..Datagram::new(Lease::from(b"hello".to_vec()), receiver.local_addr())
 /// };
 /// let send = driver.send_to(&mut sender, datagram)?;
-/// let (sent, _datagram) = run(&mut driver, send)??;
+/// let (sent, _datagram) = driver.block_on(send)??;
 /// assert_eq!(sent?, 1);
 ///
 /// let receive = driver.recv_from(&mut receiver, Backing::from(Vec::with_capacity(1500)))?;
-/// let (received, buffer) = run(&mut driver, receive)??;
+/// let (received, buffer) = driver.block_on(receive)??;
 /// let received = received?;
 /// assert_eq!(buffer.bytes(), b"hello");
 /// assert_eq!((received.truncated, received.metadata.ecn), (false, Some(Ecn::Ect0)));

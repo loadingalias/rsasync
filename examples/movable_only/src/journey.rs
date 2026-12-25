@@ -1,9 +1,7 @@
 //! The steps of the example. Each step runs in movable tasks, which an idle worker can steal, so no
 //! output names a worker.
 
-use core::future::poll_fn;
 use core::net::SocketAddr;
-use core::task::Poll;
 use std::io::Write;
 use std::sync::mpsc;
 
@@ -153,25 +151,10 @@ async fn sum() -> u64 {
     for number in 0..NUMBERS {
         total += number;
         if number % 10_000 == 0 {
-            yield_once().await;
+            task::yield_now().await;
         }
     }
     total
-}
-
-/// Returns `Pending` one time, after a wake, so the worker polls other tasks first.
-async fn yield_once() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            Poll::Ready(())
-        } else {
-            yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
-    .await;
 }
 
 /// A TCP connection between two movable streams: partial progress, the reuse of a buffer, a

@@ -24,7 +24,7 @@
 //!
 //! // A notification of all ends each wait that started before it.
 //! let mut first = pin!(event.wait());
-//! let mut second = pin!(event.wait());
+//! let second = pin!(event.wait());
 //! assert!(first.as_mut().poll(&mut cx).is_pending());
 //! event.notify_all();
 //! assert_eq!(first.poll(&mut cx), Poll::Ready(()));

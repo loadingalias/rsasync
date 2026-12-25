@@ -33,7 +33,6 @@ cargo add tokio --no-default-features --features io-util
 In this example, the `split` and the `copy` of Tokio run in a movable task:
 
 ```rust
-// The same text as the documentation of `rsasync::adapter`. Edit both.
 use rsasync::adapter::TcpAdapter;
 use rsasync::driver::TcpOptions;
 use rsasync::movable::{TcpListener, TcpStream};
@@ -41,27 +40,29 @@ use rsasync::runtime::Runtime;
 use rsasync::task::spawn_movable;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy, split};
 
-let runtime = Runtime::builder().movable_workers(1).build()?;
-runtime.block_on(async {
-    let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
-    let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
-    let (server, _peer) = listener.accept()?.await??;
-    let echo = spawn_movable(async move {
-        let (mut read, mut write) = split(TcpAdapter::new(server));
-        copy(&mut read, &mut write).await?;
-        write.shutdown().await
-    })?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().movable_workers(1).build()?;
+    runtime.block_on(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+        let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
+        let (server, _peer) = listener.accept()?.await??;
+        let echo = spawn_movable(async move {
+            let (mut read, mut write) = split(TcpAdapter::new(server));
+            copy(&mut read, &mut write).await?;
+            write.shutdown().await
+        })?;
 
-    let mut client = TcpAdapter::new(connect.await??);
-    client.write_all(b"ping").await?;
-    client.shutdown().await?;
-    let mut echoed = Vec::new();
-    client.read_to_end(&mut echoed).await?;
-    assert_eq!(echoed, b"ping");
-    echo.await??;
-    Ok::<(), Box<dyn std::error::Error>>(())
-})??;
-# Ok::<(), Box<dyn std::error::Error>>(())
+        let mut client = TcpAdapter::new(connect.await??);
+        client.write_all(b"ping").await?;
+        client.shutdown().await?;
+        let mut echoed = Vec::new();
+        client.read_to_end(&mut echoed).await?;
+        assert_eq!(echoed, b"ping");
+        echo.await??;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
 ```
 
 `get_ref` gives the stream, for example to set its options. `into_inner` gives the stream back, with the received bytes that no read took.

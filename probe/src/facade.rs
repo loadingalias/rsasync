@@ -6,15 +6,9 @@
 //! counts the system calls of a round, and its user instructions at two sizes: a path that copies the
 //! bytes executes more of them for the larger size.
 
-use core::future::Future;
 use core::net::{Ipv4Addr, SocketAddr};
-use core::pin::pin;
-use core::sync::atomic::{AtomicU32, Ordering};
-use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::io::{self, Write as _};
-use std::sync::Arc;
-use std::task::Wake;
 use std::time::Instant;
 
 use rsasync::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
@@ -138,43 +132,42 @@ fn options() -> OpenOptions {
 fn direct(plan: Plan) -> Result<Duration, Error> {
     let mut driver = Driver::new(Config::new())?;
     let driver = &mut driver;
-    let waiter = Arc::default();
     let (mut lease, mut buffer) = plan.buffers();
     let mut done;
     let mut rounds;
     match plan.kind {
         Kind::Tcp => {
             let bind = driver.bind(loopback(), TcpOptions::default())?;
-            let mut listener = drive(driver, &waiter, bind)???;
+            let mut listener = driver.block_on(bind)???;
             let connect = driver.connect(listener.local_addr(), TcpOptions::default())?;
-            let mut client = drive(driver, &waiter, connect)???;
+            let mut client = driver.block_on(connect)???;
             let accept = driver.accept(&mut listener)?;
-            let (mut server, _) = drive(driver, &waiter, accept)???;
+            let (mut server, _) = driver.block_on(accept)???;
             rounds = Rounds::new(plan.count);
             while rounds.next() {
                 let send = driver.send(&mut client, lease)?;
-                (done, lease) = drive(driver, &waiter, send)??;
+                (done, lease) = driver.block_on(send)??;
                 plan.whole(done)?;
                 let receive = driver.recv(&mut server, buffer)?;
-                (done, buffer) = drive(driver, &waiter, receive)??;
+                (done, buffer) = driver.block_on(receive)??;
                 plan.whole(done)?;
                 buffer.truncate(0);
             }
         }
         Kind::Udp => {
             let bind = driver.bind_udp(loopback(), UdpOptions::default())?;
-            let mut server = drive(driver, &waiter, bind)???;
+            let mut server = driver.block_on(bind)???;
             let bind = driver.bind_udp(loopback(), UdpOptions::default())?;
-            let mut client = drive(driver, &waiter, bind)???;
+            let mut client = driver.block_on(bind)???;
             let mut datagram = Datagram::new(lease, server.local_addr());
             rounds = Rounds::new(plan.count);
             while rounds.next() {
                 let send = driver.send_to(&mut client, datagram)?;
-                (done, datagram) = drive(driver, &waiter, send)??;
+                (done, datagram) = driver.block_on(send)??;
                 done?;
                 let receive = driver.recv_from(&mut server, buffer)?;
                 let received;
-                (received, buffer) = drive(driver, &waiter, receive)??;
+                (received, buffer) = driver.block_on(receive)??;
                 received?;
                 plan.whole(Ok(buffer.initialized()))?;
                 buffer.truncate(0);
@@ -183,14 +176,14 @@ fn direct(plan: Plan) -> Result<Duration, Error> {
         Kind::File => {
             let path = std::env::temp_dir().join(format!("rsasync-facade-{}", std::process::id()));
             let open = driver.open_file(&path, options())?;
-            let file = drive(driver, &waiter, open)???;
+            let file = driver.block_on(open)???;
             std::fs::remove_file(&path)?;
             let write = driver.write_at(&file, lease, 0, WriteMode::Plain)?;
-            plan.whole(drive(driver, &waiter, write)??.0)?;
+            plan.whole(driver.block_on(write)??.0)?;
             rounds = Rounds::new(plan.count);
             while rounds.next() {
                 let read = driver.read_at(&file, buffer, 0)?;
-                (done, buffer) = drive(driver, &waiter, read)??;
+                (done, buffer) = driver.block_on(read)??;
                 plan.whole(done)?;
                 buffer.truncate(0);
             }
@@ -261,38 +254,3 @@ macro_rules! safe {
 
 safe!(local);
 safe!(movable);
-
-/// Drives `driver` until `future` is ready. The wait submits too, so an operation that waits enters
-/// the kernel one time, as in the loop of a local owner.
-fn drive<F: Future>(driver: &mut Driver, waiter: &Arc<Count>, future: F) -> io::Result<F::Output> {
-    let waker = Waker::from(Arc::clone(waiter));
-    let mut cx = Context::from_waker(&waker);
-    let mut future = pin!(future);
-    loop {
-        let seen = waiter.0.load(Ordering::Relaxed);
-        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return Ok(output);
-        }
-        while waiter.0.load(Ordering::Relaxed) == seen {
-            if driver.turn_before_wait()?.more() {
-                driver.turn()?;
-            } else if waiter.0.load(Ordering::Relaxed) == seen {
-                driver.wait()?;
-            }
-        }
-    }
-}
-
-/// A waker that counts its wakes.
-#[derive(Default)]
-struct Count(AtomicU32);
-
-impl Wake for Count {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-}

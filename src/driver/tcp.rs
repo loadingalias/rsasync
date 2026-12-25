@@ -208,45 +208,29 @@ impl Accepts {
 /// [`Driver::close`] cancels each operation that runs, waits until each one ends, and reports the
 /// progress that dropped sends owe.
 ///
-/// An accept, a receive, a send, and a close, with `run` as in [`Operation`]:
+/// An accept, a receive, a send, and a close:
 ///
 /// ```no_run
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use rsasync::buffer::{Backing, Buffer as _, Lease};
 /// use rsasync::driver::{Config, Driver, TcpOptions};
 ///
 /// let mut driver = Driver::new(Config::new())?;
 /// let bind = driver.bind("127.0.0.1:8080".parse()?, TcpOptions::default())?;
-/// let mut listener = run(&mut driver, bind)???;
+/// let mut listener = driver.block_on(bind)???;
 /// let accept = driver.accept(&mut listener)?;
-/// let (mut stream, peer) = run(&mut driver, accept)???;
+/// let (mut stream, peer) = driver.block_on(accept)???;
 ///
 /// let receive = driver.recv(&mut stream, Backing::from(Vec::with_capacity(4096)))?;
-/// let (received, request) = run(&mut driver, receive)??;
+/// let (received, request) = driver.block_on(receive)??;
 /// let count = received?;
 /// assert_eq!(request.bytes().len(), count);
 ///
 /// let send = driver.send(&mut stream, Lease::from(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()))?;
-/// let (sent, _response) = run(&mut driver, send)??;
+/// let (sent, _response) = driver.block_on(send)??;
 /// sent?;
 /// let close = driver.close(stream)?;
-/// run(&mut driver, close)??;
+/// driver.block_on(close)??;
 /// # Ok(())
 /// # }
 /// ```
@@ -495,43 +479,27 @@ impl TcpOptions {
 /// the next send continues the stream. On Linux and macOS, one operation takes only the first 1,024
 /// regions.
 ///
-/// For example, with `run` as in [`Operation`]:
+/// For example:
 ///
 /// ```no_run
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// # let mut driver = rsasync::driver::Driver::new(rsasync::driver::Config::new())?;
 /// # let bind = driver.bind("127.0.0.1:8080".parse()?, rsasync::driver::TcpOptions::default())?;
-/// # let mut listener = run(&mut driver, bind)???;
+/// # let mut listener = driver.block_on(bind)???;
 /// # let accept = driver.accept(&mut listener)?;
-/// # let (mut stream, _) = run(&mut driver, accept)???;
+/// # let (mut stream, _) = driver.block_on(accept)???;
 /// use rsasync::buffer::Lease;
-/// use rsasync::driver::WriteFailed;
+/// use rsasync::driver::Regions;
 ///
-/// let next = driver.send(&mut stream, Lease::from(b"next".to_vec()))?;
-/// let (result, _lease) = run(&mut driver, next)??;
-/// match result {
-///     Ok(_) => {} // Each earlier dropped send sent all its bytes.
-///     Err(error) => match WriteFailed::of(&error) {
-///         // `failed.sent()` gives the count of the bytes of the dropped sends. Close the stream.
-///         Some(failed) => eprintln!("{failed}"),
-///         None => return Err(error.into()),
-///     },
+/// let mut regions = Regions::with_capacity(3);
+/// regions.push(Lease::from(b"HTTP/1.1 200 OK\r\n".to_vec()));
+/// regions.push(Lease::from(b"content-length: 5\r\n\r\n".to_vec()));
+/// regions.push(Lease::from(b"hello".to_vec()));
+/// while !regions.is_empty() {
+///     let send = driver.send_vectored(&mut stream, regions)?;
+///     let (sent, back) = driver.block_on(send)??;
+///     regions = back;
+///     regions.advance(sent?);
 /// }
 /// # Ok(())
 /// # }
@@ -756,43 +724,27 @@ impl From<Vec<Lease>> for Regions {
 /// part of its bytes, or was cancelled. The caller no longer knows the framing of its stream. It
 /// is the payload of the `io::Error` of a send: get it with [`WriteFailed::of`].
 ///
-/// For example, with `run` as in [`Operation`]:
+/// For example:
 ///
 /// ```no_run
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// # let mut driver = rsasync::driver::Driver::new(rsasync::driver::Config::new())?;
 /// # let bind = driver.bind("127.0.0.1:8080".parse()?, rsasync::driver::TcpOptions::default())?;
-/// # let mut listener = run(&mut driver, bind)???;
+/// # let mut listener = driver.block_on(bind)???;
 /// # let accept = driver.accept(&mut listener)?;
-/// # let (mut stream, _) = run(&mut driver, accept)???;
+/// # let (mut stream, _) = driver.block_on(accept)???;
 /// use rsasync::buffer::Lease;
-/// use rsasync::driver::Regions;
+/// use rsasync::driver::WriteFailed;
 ///
-/// let mut regions = Regions::with_capacity(3);
-/// regions.push(Lease::from(b"HTTP/1.1 200 OK\r\n".to_vec()));
-/// regions.push(Lease::from(b"content-length: 5\r\n\r\n".to_vec()));
-/// regions.push(Lease::from(b"hello".to_vec()));
-/// while !regions.is_empty() {
-///     let send = driver.send_vectored(&mut stream, regions)?;
-///     let (sent, back) = run(&mut driver, send)??;
-///     regions = back;
-///     regions.advance(sent?);
+/// let next = driver.send(&mut stream, Lease::from(b"next".to_vec()))?;
+/// let (result, _lease) = driver.block_on(next)??;
+/// match result {
+///     Ok(_) => {} // Each earlier dropped send sent all its bytes.
+///     Err(error) => match WriteFailed::of(&error) {
+///         // `failed.sent()` gives the count of the bytes of the dropped sends. Close the stream.
+///         Some(failed) => eprintln!("{failed}"),
+///         None => return Err(error.into()),
+///     },
 /// }
 /// # Ok(())
 /// # }

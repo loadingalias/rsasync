@@ -31,7 +31,6 @@ fn main() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod measure {
-    use core::future::Future;
     use core::num::NonZeroU64;
     use core::pin::Pin;
     use core::task::{Context, Poll, Waker};
@@ -68,9 +67,7 @@ mod measure {
         let open = driver
             .open_file(&path, OpenOptions::new().write(true).create_new(true))
             .expect("the driver has room");
-        let file = drive(&mut driver, open)
-            .expect("the operation ends")
-            .expect("the call works");
+        let file = drive(&mut driver, open).expect("the call works");
         println!("backend {:?}", driver.report().backend());
         let bare = fs::OpenOptions::new().write(true).open(&path).expect("the file opens");
         let ordered = std::env::args().any(|arg| arg == "--ordered");
@@ -89,9 +86,7 @@ mod measure {
                     commit(&mut driver, &file, 0);
                     let start = Instant::now();
                     let sync = driver.sync(&file, mode).expect("the driver has room");
-                    drive(&mut driver, sync)
-                        .expect("the operation ends")
-                        .expect("the call works");
+                    drive(&mut driver, sync).expect("the call works");
                     driven.push(start.elapsed().as_nanos());
                 }
             }
@@ -111,7 +106,7 @@ mod measure {
             rates(&mut driver, &file);
         }
         let close = driver.close_file(file).expect("the driver has room");
-        drive(&mut driver, close).expect("the close ends");
+        drive(&mut driver, close);
         fs::remove_file(path).expect("the file goes");
     }
 
@@ -145,9 +140,7 @@ mod measure {
         for index in 0..SAMPLES {
             commit(driver, file, index % COMMITS);
             let sync = driver.sync(file, SyncMode::Data).expect("the driver has room");
-            drive(driver, sync)
-                .expect("the operation ends")
-                .expect("the call works");
+            drive(driver, sync).expect("the call works");
         }
         let in_turn = rate(SAMPLES, start);
         let start = Instant::now();
@@ -220,7 +213,7 @@ mod measure {
     /// Writes one block at block `slot` of `file`.
     fn commit(driver: &mut Driver, file: &File, slot: usize) {
         let write = write(driver, file, slot);
-        let (written, _) = drive(driver, write).expect("the write ends");
+        let (written, _) = drive(driver, write);
         assert_eq!(written.expect("the write works"), BLOCK);
     }
 
@@ -265,20 +258,12 @@ mod measure {
         start.elapsed().as_nanos()
     }
 
-    /// Polls `future` and drives `driver` until the future gives its output.
-    fn drive<F: Future + Unpin>(driver: &mut Driver, mut future: F) -> F::Output {
-        let mut cx = Context::from_waker(Waker::noop());
-        // At depth one, a file call that still waits has already queued its work.
-        let mut more = false;
-        loop {
-            if let Poll::Ready(output) = Pin::new(&mut future).poll(&mut cx) {
-                return output;
-            }
-            if !more {
-                driver.wait().expect("a wait works");
-            }
-            more = driver.turn_before_wait().expect("a turn works").more();
-        }
+    /// The output of `operation`.
+    fn drive<T>(driver: &mut Driver, operation: Operation<'_, T>) -> T {
+        driver
+            .block_on(operation)
+            .expect("the driver works")
+            .expect("the operation ends")
     }
 
     /// The median of `samples`.

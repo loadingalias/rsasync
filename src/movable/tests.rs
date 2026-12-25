@@ -35,7 +35,8 @@ use crate::driver::{Cache, Delivery, Length, OpenOptions, SyncMode, WriteMode};
 use crate::driver::{ChildOptions, End, Escalation, Regions, Signal, SignalChildError, Stale, Tree};
 use crate::runtime::{Runtime, WorkerId};
 use crate::sync::Arc;
-use crate::task::tests::{next_wake, wake_after, yield_once};
+use crate::task::tests::{next_wake, wake_after};
+use crate::task::yield_now;
 use crate::task::{self, JoinError, JoinHandle};
 
 /// The prefix of the name of a pipe.
@@ -961,7 +962,7 @@ fn a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_
             let (mut measured, _peer) = listener.accept().unwrap().await.unwrap().unwrap();
             for _ in 0..SHORT {
                 for _ in 0..64 {
-                    yield_once().await;
+                    yield_now().await;
                 }
                 let (received, _byte) = control.recv(buffer(1)).unwrap().await.unwrap();
                 assert_eq!(received.unwrap(), 1);
@@ -974,7 +975,7 @@ fn a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_
             });
             for index in 0..200 {
                 // The receiver has its first poll before the second poll of this task.
-                yield_once().await;
+                yield_now().await;
                 if index == 1 {
                     holding.send(()).unwrap();
                 }

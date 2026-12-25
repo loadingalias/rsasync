@@ -22,20 +22,26 @@ Check [platform support](platform-support.md) before deployment. Inspect the [ca
 ```rust
 use rsasync::runtime::{Placement, Runtime, Selection, WorkerId};
 
-let runtime = Runtime::builder()
-    .local_workers(4)
-    .placement(Placement::Domain, Selection::Permissive)
-    .build()?;
-for (index, worker) in runtime.report().workers().iter().enumerate() {
-    println!("worker {index}: {:?} on {:?}", worker.placement().applied(), worker.driver().backend());
-}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder()
+        .local_workers(4)
+        .placement(Placement::Domain, Selection::Permissive)
+        .build()?;
+    for (index, worker) in runtime.report().workers().iter().enumerate() {
+        println!(
+            "worker {index}: {:?} on {:?}",
+            worker.placement().applied(),
+            worker.driver().backend()
+        );
+    }
 
-let mut handle = runtime.handle()?;
-let task = handle.spawn_on(WorkerId::new(1), || async { 2 + 2 })?;
-assert_eq!(task.join_blocking()?, 4);
-let report = runtime.shutdown();
-assert!(!report.expired());
-# Ok::<(), Box<dyn std::error::Error>>(())
+    let mut handle = runtime.handle()?;
+    let task = handle.spawn_on(WorkerId::new(1), || async { 2 + 2 })?;
+    assert_eq!(task.join_blocking()?, 4);
+    let report = runtime.shutdown();
+    assert!(!report.expired());
+    Ok(())
+}
 ```
 
 Each setting has a default:
@@ -64,9 +70,11 @@ If you expect many simultaneous opens, call `prepare_descriptors` before you sta
 Count files, sockets, pipes and process descriptors across the whole process. Include both ends of a connection if you own both.
 
 ```rust
-#[cfg(target_os = "linux")]
-rsasync::driver::prepare_descriptors(core::num::NonZeroU32::new(2048).unwrap())?;
-# Ok::<(), std::io::Error>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    rsasync::driver::prepare_descriptors(core::num::NonZeroU32::new(2048).unwrap())?;
+    Ok(())
+}
 ```
 
 The call closes both temporary descriptors. It reserves no file and leaves the file limit unchanged.
@@ -117,15 +125,17 @@ macOS:
 ```rust
 use rsasync::runtime::{Cause, Outcome, Runtime};
 
-match Runtime::builder().local_workers(4).build() {
-    Ok(runtime) => drop(runtime),
-    Err(failure) => {
-        if let Cause::Worker { index, error } = failure.cause() {
-            eprintln!("worker {index} did not start: {error}");
-        }
-        for cleanup in failure.cleanup() {
-            if !matches!(cleanup.outcome(), Outcome::Joined) {
-                eprintln!("worker {}: {:?}", cleanup.worker().index(), cleanup.outcome());
+fn main() {
+    match Runtime::builder().local_workers(4).build() {
+        Ok(runtime) => drop(runtime),
+        Err(failure) => {
+            if let Cause::Worker { index, error } = failure.cause() {
+                eprintln!("worker {index} did not start: {error}");
+            }
+            for cleanup in failure.cleanup() {
+                if !matches!(cleanup.outcome(), Outcome::Joined) {
+                    eprintln!("worker {}: {:?}", cleanup.worker().index(), cleanup.outcome());
+                }
             }
         }
     }
@@ -322,20 +332,24 @@ use rsasync::runtime::{Runtime, WorkerId};
 
 async fn serve(worker: WorkerId, mut listener: TcpListener) {
     while let Ok(accept) = listener.accept() {
-        let Ok(Ok((mut stream, _peer))) = accept.await else { return };
+        let Ok(Ok((mut stream, _peer))) = accept.await else {
+            return;
+        };
         if let Ok(send) = stream.send(Lease::from(format!("worker {}\n", worker.index()).into_bytes())) {
             drop(send.await);
         }
     }
 }
 
-let runtime = Runtime::builder().local_workers(4).build()?;
-let mut handle = runtime.handle()?;
-let address = "127.0.0.1:0".parse()?;
-// The root owns the handle, so `?` can give its error.
-let group = runtime.block_on(async move { handle.tcp_group(address, TcpOptions::default(), serve).await })??;
-println!("listening on {}", group.local_addr());
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().local_workers(4).build()?;
+    let mut handle = runtime.handle()?;
+    let address = "127.0.0.1:0".parse()?;
+    // The root owns the handle, so `?` can give its error.
+    let group = runtime.block_on(async move { handle.tcp_group(address, TcpOptions::default(), serve).await })??;
+    println!("listening on {}", group.local_addr());
+    Ok(())
+}
 ```
 
 The future gives `GroupError` with its cause when a member does not start. The state of the start
@@ -510,14 +524,16 @@ owner, and with `NoGenerator` on a `LocalOwner`, which has no generator.
 use rsasync::runtime::{Runtime, WorkerId};
 use rsasync::task::generator;
 
-let runtime = Runtime::builder().local_workers(2).seed([7; 32]).build()?;
-let mut handle = runtime.handle()?;
-let task = handle.spawn_on(WorkerId::new(1), || async {
-    generator(b"example\0").map(|mut generator| generator.next_u64())
-})?;
-// The same seed gives the first generator of worker 1 this value in each run.
-println!("{}", task.join_blocking()??);
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().local_workers(2).seed([7; 32]).build()?;
+    let mut handle = runtime.handle()?;
+    let task = handle.spawn_on(WorkerId::new(1), || async {
+        generator(b"example\0").map(|mut generator| generator.next_u64())
+    })?;
+    // The same seed gives the first generator of worker 1 this value in each run.
+    println!("{}", task.join_blocking()??);
+    Ok(())
+}
 ```
 
 ## The blocking service
@@ -549,8 +565,8 @@ The three local examples run one task on worker 0.
 - `cargo run --locked -p local_only` keeps task state in an `Rc` across file, TCP, UDP and IPC waits.
   It shows partial progress, buffer reuse after success and failure, a dropped receive and resource cleanup.
   After the task ends, the example removes its private directory, including the [IPC lock file](ipc-streams.md#the-lock-of-the-path).
-- `cargo run --locked -p standard_futures` combines its I/O with the standard library only:
-  `core::future::join!`, `poll_fn`, and a small select. Its join borrows data on the stack of the
+- `cargo run --locked -p standard_futures` combines its I/O with
+  `core::future::join!` and `rsasync::task::select`. Its join borrows data on the stack of the
   task, and its select abandons a receive. It shows partial progress, and the reuse of a lease
   after a failure.
 - `cargo run --locked -p movable_only` and `cargo run --locked -p mixed_mode` run movable workers, and a local
@@ -560,7 +576,7 @@ The three local examples run one task on worker 0.
   [Port a Tokio application](tokio-port.md#run-the-example).
 - `cargo run --locked -p process_supervision` supervises two children with piped standard streams. It
   needs `sh`, `tee`, `sleep`, and `kill` on the host. The steps are:
-  1. Register a stream of `SIGINT` with `Escalation::At(2)`, so a second interrupt ends a stuck
+  1. Register a stream of `SIGINT` with `Escalation::After(1)`, so a second interrupt ends a stuck
      process.
   2. Spawn each child with `ChildOptions::new().tree(Tree::New).end(End::Kill)`. The child leads its own
      process group, so a Ctrl-C at the terminal reaches only the supervisor.

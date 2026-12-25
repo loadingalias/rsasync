@@ -1,10 +1,8 @@
 //! The steps of the example. Each step gives one line for each outcome.
 
 use core::error::Error;
-use core::future::{Future, join, poll_fn};
+use core::future::join;
 use core::net::SocketAddr;
-use core::pin::pin;
-use core::task::Poll;
 use core::time::Duration;
 use std::io::Write;
 
@@ -12,7 +10,7 @@ use rsasync::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::sleep;
+use rsasync::task::{First, select, sleep};
 
 /// Runs the task on worker 0, prints its lines, and stops the runtime with a report.
 pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
@@ -34,25 +32,6 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
         report.expired()
     )?;
     Ok(())
-}
-
-/// What [`select`] gives: the output of the future that was ready first.
-enum First<A, B> {
-    Left(A),
-    Right(B),
-}
-
-/// Polls `left` and then `right` in one task, and gives the first output. The other future drops
-/// with the call, as a future that a select abandons.
-async fn select<A: Future, B: Future>(left: A, right: B) -> First<A::Output, B::Output> {
-    let (mut left, mut right) = (pin!(left), pin!(right));
-    poll_fn(|cx| {
-        if let Poll::Ready(output) = left.as_mut().poll(cx) {
-            return Poll::Ready(First::Left(output));
-        }
-        right.as_mut().poll(cx).map(First::Right)
-    })
-    .await
 }
 
 fn loopback() -> SocketAddr {

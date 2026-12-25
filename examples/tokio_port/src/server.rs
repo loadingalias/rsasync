@@ -8,10 +8,7 @@ mod frame;
 mod tests;
 
 use core::fmt::Display;
-use core::future::poll_fn;
 use core::num::NonZeroU64;
-use core::pin::pin;
-use core::task::Poll;
 use core::time::Duration;
 use std::io::Write as _;
 use std::sync::Arc;
@@ -20,7 +17,7 @@ use rsasync::capacity::Budget;
 use rsasync::channel::mpmc::{self, Receiver};
 use rsasync::clock::NativeClock;
 use rsasync::movable::{TcpListener, TcpStream};
-use rsasync::task;
+use rsasync::task::{self, First, select};
 use rsasync::time::Suspend;
 
 use connection::Connection;
@@ -116,22 +113,4 @@ async fn serve(stream: TcpStream, db: &Db, stopped: &Receiver<()>) -> Result<(),
         };
         command::run(&request, db, &mut connection, stopped).await?;
     }
-}
-
-/// The future that completed first.
-enum First<A, B> {
-    Left(A),
-    Right(B),
-}
-
-/// Waits for the first of two futures, and drops the other one. It polls `left` first.
-async fn select<A: Future, B: Future>(left: A, right: B) -> First<A::Output, B::Output> {
-    let (mut left, mut right) = (pin!(left), pin!(right));
-    poll_fn(|cx| {
-        if let Poll::Ready(output) = left.as_mut().poll(cx) {
-            return Poll::Ready(First::Left(output));
-        }
-        right.as_mut().poll(cx).map(First::Right)
-    })
-    .await
 }

@@ -286,26 +286,9 @@ impl Waiting {
 /// [`Driver::close_file`] takes it, and waits until each operation of it ends, also each operation
 /// whose future dropped.
 ///
-/// A file that is made, written, made durable, read, closed, and removed, with `run` as in
-/// [`Operation`]:
+/// A file that is made, written, made durable, read, closed, and removed:
 ///
 /// ```
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use core::num::NonZeroU64;
 ///
@@ -324,23 +307,23 @@ impl Waiting {
 ///
 /// let options = OpenOptions::new().read(true).write(true).create(true);
 /// let open = driver.open_file(&path, options)?;
-/// let file = run(&mut driver, open)???;
+/// let file = driver.block_on(open)???;
 /// let write = driver.write_at(&file, Lease::from(b"hello".to_vec()), 0, WriteMode::Plain)?;
-/// let (written, _lease) = run(&mut driver, write)??;
+/// let (written, _lease) = driver.block_on(write)??;
 /// assert_eq!(written?, 5);
 /// // The written bytes become durable.
 /// let sync = driver.sync(&file, SyncMode::Data)?;
-/// run(&mut driver, sync)???;
+/// driver.block_on(sync)???;
 ///
 /// // A read gives the exact count, which is fewer at the end of the file.
 /// let read = driver.read_at(&file, Backing::from(Vec::with_capacity(64)), 0)?;
-/// let (read, buffer) = run(&mut driver, read)??;
+/// let (read, buffer) = driver.block_on(read)??;
 /// assert_eq!((read?, buffer.bytes()), (5, &b"hello"[..]));
 ///
 /// let close = driver.close_file(file)?;
-/// run(&mut driver, close)??;
+/// driver.block_on(close)??;
 /// let unlink = driver.unlink(&path)?;
-/// run(&mut driver, unlink)???;
+/// driver.block_on(unlink)???;
 /// # Ok(())
 /// # }
 /// ```
@@ -473,26 +456,9 @@ impl Directory {
 /// A file system that does not report it gets 4096 bytes for both values. On macOS, both values
 /// are one page: 16 KiB on Apple silicon.
 ///
-/// A direct-I/O read into a buffer of a pool whose slots have the alignment, with `run` as in
-/// [`Operation`]:
+/// A direct-I/O read into a buffer of a pool whose slots have the alignment:
 ///
 /// ```
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use core::alloc::Layout;
 /// use core::num::{NonZeroU32, NonZeroU64};
@@ -509,7 +475,7 @@ impl Directory {
 /// std::fs::write(&path, vec![7; 16384])?;
 ///
 /// let open = driver.open_file(&path, OpenOptions::new().cache(Cache::Direct))?;
-/// let file = run(&mut driver, open)???;
+/// let file = driver.block_on(open)???;
 /// let alignment = file.alignment().expect("a direct-I/O file has its alignment");
 /// // Each slot starts at the memory alignment, and its size is a multiple of the offset
 /// // alignment.
@@ -518,11 +484,11 @@ impl Directory {
 /// let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
 /// let mut pool = Pool::new(&budget, NonZeroU32::MIN, slot)?;
 /// let read = driver.read_at(&file, pool.acquire()?, 0)?;
-/// let (read, buffer) = run(&mut driver, read)??;
+/// let (read, buffer) = driver.block_on(read)??;
 /// assert_eq!(read?, slot.size());
 /// assert!(buffer.bytes().iter().all(|&byte| byte == 7));
 /// # let close = driver.close_file(file)?;
-/// # run(&mut driver, close)??;
+/// # driver.block_on(close)??;
 /// # std::fs::remove_file(&path)?;
 /// # Ok(())
 /// # }

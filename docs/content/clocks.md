@@ -3,8 +3,7 @@
 `rsasync::clock` gives the instants of a clock domain. `NativeClock` reads the monotonic clock of
 the operating system. `RawClock` reads the oscillator of the system, which no time daemon slews.
 `InjectedClock` moves only when its owner advances it, so a test controls the time. For the civil
-time with an uncertainty bound, see [Physical time](physical-time.md). rsasync is in development,
-and its alpha releases are on crates.io.
+time with an uncertainty bound, see [Physical time](physical-time.md).
 
 ## Select a clock domain
 
@@ -42,11 +41,14 @@ default and needs no driver.
 use rsasync::clock::NativeClock;
 use rsasync::time::Suspend;
 
-let clock = NativeClock::new(Suspend::Pauses)?;
-let start = clock.now();
-let end = clock.now();
-assert!(end.compare(start)?.is_ge());
-assert!(!clock.resolution().is_zero());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = NativeClock::new(Suspend::Pauses)?;
+    let start = clock.now();
+    let end = clock.now();
+    assert!(end.compare(start)?.is_ge());
+    assert!(!clock.resolution().is_zero());
+    Ok(())
+}
 ```
 
 An instant is the nanoseconds since the origin of the clock, for example the start of the system. A
@@ -67,11 +69,14 @@ and `domain()`, as `NativeClock` has, and `mark()`.
 ```rust
 use rsasync::clock::{RAW, RawClock};
 
-// `Unsupported` on a target other than Linux.
-if let Ok(clock) = RawClock::new() {
-    let start = clock.now();
-    assert_eq!(start.domain().id(), RAW);
-    assert!(clock.now().compare(start)?.is_ge());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `Unsupported` on a target other than Linux.
+    if let Ok(clock) = RawClock::new() {
+        let start = clock.now();
+        assert_eq!(start.domain().id(), RAW);
+        assert!(clock.now().compare(start)?.is_ge());
+    }
+    Ok(())
 }
 ```
 
@@ -109,14 +114,16 @@ use core::time::Duration;
 
 use rsasync::clock::RawClock;
 
-// `Unsupported` on a target other than Linux.
-if let Ok(clock) = RawClock::new() {
-    let start = clock.mark();
-    let elapsed = start.elapsed(clock.mark());
-    // The longest real time, with a rate bound of 10^-3 from a qualification of the host.
-    let longest = elapsed.raw + elapsed.raw / 1_000 + elapsed.suspended_max;
-    // A lease of 10 s still holds.
-    assert!(longest < Duration::from_secs(10));
+fn main() {
+    // `Unsupported` on a target other than Linux.
+    if let Ok(clock) = RawClock::new() {
+        let start = clock.mark();
+        let elapsed = start.elapsed(clock.mark());
+        // The longest real time, with a rate bound of 10^-3 from a qualification of the host.
+        let longest = elapsed.raw + elapsed.raw / 1_000 + elapsed.suspended_max;
+        // A lease of 10 s still holds.
+        assert!(longest < Duration::from_secs(10));
+    }
 }
 ```
 
@@ -169,11 +176,14 @@ use core::time::Duration;
 use rsasync::clock::InjectedClock;
 use rsasync::time::{ClockDomain, Instant, Suspend};
 
-let clock = InjectedClock::new(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
-let start = clock.now();
-assert_eq!(clock.now(), start);
-let later = clock.advance(Duration::from_millis(5))?;
-assert_eq!(later.duration_since(start)?, Duration::from_millis(5));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = InjectedClock::new(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
+    let start = clock.now();
+    assert_eq!(clock.now(), start);
+    let later = clock.advance(Duration::from_millis(5))?;
+    assert_eq!(later.duration_since(start)?, Duration::from_millis(5));
+    Ok(())
+}
 ```
 
 Give an injected clock an identifier other than `clock::NATIVE`. A timer storage takes the instants

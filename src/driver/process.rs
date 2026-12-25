@@ -279,26 +279,10 @@ struct ChildId {
 /// end keeps its descriptor open until teardown, as for each resource of the driver: close the
 /// pipe ends that you take.
 ///
-/// Run `echo`, read its output and wait for exit. Use `run` from [`Operation`].
+/// Run `echo`, read its output and wait for exit.
 /// On Windows, `cmd.exe` supplies `echo`. Pass only fixed arguments to the shell.
 ///
 /// ```
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use std::process::{Command, Stdio};
 ///
@@ -318,18 +302,18 @@ struct ChildId {
 /// }
 /// command.arg("hello").stdout(Stdio::piped());
 /// let spawn = driver.spawn(command, ChildOptions::new())?;
-/// let mut child = run(&mut driver, spawn)???;
+/// let mut child = driver.block_on(spawn)???;
 ///
 /// let mut stdout = child.stdout.take().unwrap();
 /// let receive = driver.recv(&mut stdout, Backing::from(Vec::with_capacity(64)))?;
-/// let (received, buffer) = run(&mut driver, receive)??;
+/// let (received, buffer) = driver.block_on(receive)??;
 /// let expected: &[u8] = if cfg!(windows) { b"hello\r\n" } else { b"hello\n" };
 /// assert_eq!((received?, buffer.bytes()), (expected.len(), expected));
-/// let status = run(&mut driver, child.wait())??;
+/// let status = driver.block_on(child.wait())??;
 /// assert!(status?.success());
 ///
 /// let close = driver.close_reader(stdout)?;
-/// run(&mut driver, close)??;
+/// driver.block_on(close)??;
 /// driver.teardown()?;
 /// service.teardown();
 /// # Ok(())

@@ -25,7 +25,7 @@ use crate::driver::tests::pipe;
 use crate::driver::tests::{Log, recorded, taken};
 use crate::driver::{Backend, Config};
 #[cfg(unix)]
-use crate::task::tests::yield_once;
+use crate::task::yield_now;
 use crate::task::{JoinError, Reason, generator, spawn_local, with_driver};
 
 fn budget() -> Budget {
@@ -736,7 +736,7 @@ fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released(back
                 .unwrap();
             // The root holds the `Rc` across an await. A drop of the future would request the
             // cancel of the receive, which the turns that wait for the task would end.
-            yield_once().await;
+            yield_now().await;
             core::mem::forget(receive);
             drop(local);
             task

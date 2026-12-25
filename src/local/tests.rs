@@ -49,7 +49,7 @@ use crate::runtime::GroupError;
 use crate::runtime::WorkerId;
 use crate::runtime::{ReceiveBuffers, Runtime};
 use crate::task;
-use crate::task::tests::yield_once;
+use crate::task::yield_now;
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
@@ -183,7 +183,7 @@ fn a_local_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(bac
             for _ in 0..20 {
                 let polled = poll_fn(|cx| Poll::Ready(Pin::new(&mut receive).poll(cx))).await;
                 assert!(polled.is_pending(), "the receive ended with no buffer");
-                yield_once().await;
+                yield_now().await;
                 thread::sleep(Duration::from_millis(5));
             }
             let (_listener, _server, _client, buffer) = holders.pop().unwrap();
@@ -234,7 +234,7 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backe
                 end = stream.admit(Lease::from(numbered(region * SIZE, SIZE))).unwrap();
             }
             for _ in 0..40 {
-                yield_once().await;
+                yield_now().await;
                 thread::sleep(core::time::Duration::from_millis(5));
             }
             let paused = stream.accepted().unwrap().bytes;
@@ -263,7 +263,7 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backe
                     start.elapsed() < core::time::Duration::from_secs(20),
                     "the peer read no end"
                 );
-                yield_once().await;
+                yield_now().await;
             }
             assert!(
                 reader.join().unwrap().unwrap() == numbered(0, total),
@@ -317,7 +317,7 @@ fn a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte(backend: Bac
             stream.set_send_limits(limits).unwrap();
             let end = stream.admit(lease).unwrap();
             for _ in 0..40 {
-                yield_once().await;
+                yield_now().await;
                 thread::sleep(Duration::from_millis(5));
             }
             let paused = stream.accepted().unwrap().bytes;
@@ -340,7 +340,7 @@ fn a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte(backend: Bac
                     break back;
                 }
                 assert!(start.elapsed() < Duration::from_secs(20), "the slot never came back");
-                yield_once().await;
+                yield_now().await;
             };
             assert_eq!(stream.accepted().unwrap().bytes, end);
             assert!(reader.join().unwrap().unwrap() == numbered, "the peer read other bytes");
@@ -440,7 +440,7 @@ fn a_receive_that_another_task_awaits_wakes_that_task(backend: Backend) {
             let polled = poll_fn(|cx| Poll::Ready(Pin::new(&mut receive).poll(cx).is_pending())).await;
             assert!(polled, "no byte came before the send");
             let waiter = task::spawn_local(receive).unwrap();
-            yield_once().await;
+            yield_now().await;
             let (sent, _lease) = client.send(Lease::from(b"x".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 1);
             let Ok(Ok((received, bytes))) = waiter.await else {
@@ -454,7 +454,7 @@ fn a_receive_that_another_task_awaits_wakes_that_task(backend: Backend) {
             let polled = poll_fn(|cx| Poll::Ready(Pin::new(&mut receive).poll(cx).is_pending())).await;
             assert!(polled, "no byte came before the send");
             let waiter = task::spawn_local(receive).unwrap();
-            yield_once().await;
+            yield_now().await;
             let (sent, _lease) = client.send(Lease::from(b"y".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 1);
             let Ok(Ok(Ok(bytes))) = waiter.await else {
@@ -507,7 +507,7 @@ fn a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte(backe
             let (sent, _lease) = client.send(Lease::from(b"kept".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 4);
             while wakes.0.load(core::sync::atomic::Ordering::SeqCst) == 0 {
-                yield_once().await;
+                yield_now().await;
             }
             drop(receive);
             for bytes in [&b"first"[..], b"second"] {
@@ -560,7 +560,7 @@ fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backe
                     task::spawn_local(receive).unwrap()
                 };
                 while polls.get() == 0 {
-                    yield_once().await;
+                    yield_now().await;
                 }
 
                 // The task waits, and it holds no borrow of the stream.
@@ -583,7 +583,7 @@ fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backe
                         start.elapsed() < Duration::from_secs(10),
                         "the bytes of the peer did not wake the receive"
                     );
-                    yield_once().await;
+                    yield_now().await;
                 };
                 let received = outcome.unwrap();
                 assert_eq!(received.unwrap().unwrap().bytes(), b"request");
@@ -931,7 +931,7 @@ fn a_dropped_partial_local_send_fails_the_write_direction_with_its_count(backend
                 // The send waits in the kernel until the window of the peer fills, and a close of
                 // the peer with unread bytes then resets the connection.
                 for _ in 0..10 {
-                    yield_once().await;
+                    yield_now().await;
                 }
                 thread::sleep(Duration::from_millis(100));
                 drop(peer);
@@ -1124,7 +1124,7 @@ fn a_listener_that_drops_in_a_turn_of_its_driver_closes_in_a_later_turn(backend:
             let deadline = Instant::now() + Duration::from_secs(10);
             while KEPT.with_borrow(Option::is_some) || std::net::TcpListener::bind(address).is_err() {
                 assert!(Instant::now() < deadline, "the listener stays open");
-                yield_once().await;
+                yield_now().await;
             }
         })
         .unwrap();
@@ -1327,7 +1327,7 @@ fn a_group_that_worker_1_refuses_fails_only_after_the_listener_of_worker_0_close
         .spawn_on(WorkerId::new(0), move || async move {
             // The member binds in its first poll, which comes after a yield of this task.
             while std::net::TcpStream::connect(address).is_err() {
-                yield_once().await;
+                yield_now().await;
             }
             held.recv().unwrap();
         })
@@ -1582,7 +1582,7 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
                     start.elapsed() < Duration::from_secs(10),
                     "the child of the kill policy runs on"
                 );
-                yield_once().await;
+                yield_now().await;
             }
         })
         .unwrap();

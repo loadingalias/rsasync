@@ -5,7 +5,6 @@
 
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_short, c_void};
-use core::num::NonZeroU32;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::os::fd::{AsFd as _, AsRawFd as _};
@@ -183,13 +182,14 @@ pub(in crate::driver) fn a_fault_an_uncatchable_or_a_reserved_signal_and_a_full_
     }
     // The default action of these signals ignores them or stops the process: SIGCHLD, SIGCONT,
     // SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, and SIGWINCH, and SIGIO and SIGINFO on macOS.
-    let first = Escalation::At(NonZeroU32::MIN);
     #[cfg(linux_kernel)]
     let not_ending = [17, 18, 20, 21, 22, 23, 28].as_slice();
     #[cfg(target_vendor = "apple")]
     let not_ending = [16, 18, 19, 20, 21, 22, 23, 28, 29].as_slice();
     for &number in not_ending {
-        let refusal = driver.signal(Signal::from_raw(number), first).unwrap_err();
+        let refusal = driver
+            .signal(Signal::from_raw(number), Escalation::After(1))
+            .unwrap_err();
         assert_eq!(refusal, SignalError::Escalation);
     }
     // 0 and 65 are not signals, and the C library of Linux keeps 32 for itself. macOS has the
@@ -212,8 +212,7 @@ pub(in crate::driver) fn escalation_at_the_second_delivery_ends_a_child_that_nev
     const CHILD: &str = "RSASYNC_SIGNAL_ESCALATION_CHILD";
     if std::env::var_os(CHILD).is_some() {
         let mut driver = Driver::new(Config::new()).unwrap();
-        let second = NonZeroU32::new(2).unwrap();
-        let _stream = driver.signal(Signal::INTERRUPT, Escalation::At(second)).unwrap();
+        let _stream = driver.signal(Signal::INTERRUPT, Escalation::After(1)).unwrap();
         raise_signal(SIGINT);
         raise_signal(SIGINT);
         std::process::exit(0);

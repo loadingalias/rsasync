@@ -1,8 +1,7 @@
-//! The standard-futures example of rsasync. A task on one local worker combines its I/O with the
-//! futures and combinators of the standard library only: `core::future::join!`, `poll_fn`, and a
-//! small select that this example writes with `poll_fn`. Its joins borrow data on the stack of the
-//! task. It shows partial progress, the reuse of a buffer after a success and of a lease after a
-//! failure, and a receive that a select abandons. Then a shutdown reports no live debt.
+//! The standard-futures example of rsasync. A task on one local worker combines its I/O with
+//! `core::future::join!` and `rsasync::task::select`. Its joins borrow data on the stack of the task.
+//! It shows partial progress, the reuse of a buffer after a success and of a lease after a failure, and
+//! a receive that a select abandons. Then a shutdown reports no live debt.
 //!
 //! Run it on Linux, macOS, or Windows with `cargo run -p standard_futures`. It prints one line for each outcome.
 

@@ -3,8 +3,7 @@
 On macOS, the driver runs on kqueue. TCP, UDP, IPC streams, pipes, child processes, signal
 streams, and files have the same API and the same ownership rules as on io_uring and epoll: the terminal event of an operation releases its buffer and
 its charge, and a dropped or forgotten future ends only the interest. This page tells how each
-operation runs on kqueue, what you give the driver, and what differs from Linux. rsasync is in development, and the
-kqueue backend is not in a published release yet.
+operation runs on kqueue, what you give the driver, and what differs from Linux.
 
 The [runtime](runtime.md) runs its local workers, its movable workers, and `block_on` on kqueue
 too. Its local and movable I/O types call the operations of this page. macOS has no CPU binding:
@@ -24,8 +23,11 @@ feature of io_uring, so a macOS driver with a required feature refuses with `Err
 ```rust
 use rsasync::driver::{Backend, Config, Driver};
 
-let driver = Driver::new(Config::new())?;
-assert_eq!(driver.report().backend(), Backend::Kqueue);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = Driver::new(Config::new())?;
+    assert_eq!(driver.report().backend(), Backend::Kqueue);
+    Ok(())
+}
 ```
 
 ## How each operation runs
@@ -115,13 +117,16 @@ use rsasync::blocking::{self, Service};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Config, Driver};
 
-let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
-let service = Service::new(&budget, blocking::Config::new().threads(4).jobs(64))?;
-let mut driver = Driver::new(Config::new())?;
-driver.use_blocking(service.submitter());
-// Open, read, and write files on the driver here.
-let teardown = driver.teardown()?;
-let service = service.teardown();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new().threads(4).jobs(64))?;
+    let mut driver = Driver::new(Config::new())?;
+    driver.use_blocking(service.submitter());
+    // Open, read, and write files on the driver here.
+    driver.teardown()?;
+    service.teardown();
+    Ok(())
+}
 ```
 
 ## Files

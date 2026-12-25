@@ -9,7 +9,6 @@
 //! datagrams.
 //!
 //! ```
-//! // The same text as `docs/content/io-traits.md`. Edit both.
 //! use rsasync::adapter::TcpAdapter;
 //! use rsasync::driver::TcpOptions;
 //! use rsasync::movable::{TcpListener, TcpStream};

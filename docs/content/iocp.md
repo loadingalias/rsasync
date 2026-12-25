@@ -6,8 +6,7 @@ stays on the port. TCP, UDP, files, and IPC streams have the same API and the sa
 as on io_uring and epoll: the terminal event of an operation releases its buffer and its charge, and
 a dropped or forgotten future ends only the interest. This page tells how each TCP, UDP, file, and
 IPC stream operation runs, when the port skips a packet, which file operations run on your
-blocking service, and what differs from Linux. rsasync is in development, and these backends are
-not in a published release yet.
+blocking service, and what differs from Linux.
 
 ## Select the backend
 
@@ -29,11 +28,17 @@ with a required feature refuses with `Error::Unsupported`.
 ```rust
 use rsasync::driver::{Backend, Config, Driver};
 
-let driver = Driver::new(Config::new())?;
-let report = driver.report();
-if report.backend() == Backend::Iocp {
-    // No IoRing of version 3: the files run on the port.
-    println!("IoRing refused with {:?}", report.fallback().map(|error| format!("{error:#010X}")));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = Driver::new(Config::new())?;
+    let report = driver.report();
+    if report.backend() == Backend::Iocp {
+        // No IoRing of version 3: the files run on the port.
+        println!(
+            "IoRing refused with {:?}",
+            report.fallback().map(|error| format!("{error:#010X}"))
+        );
+    }
+    Ok(())
 }
 ```
 
@@ -154,10 +159,13 @@ use rsasync::blocking::{self, Service};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Config, Driver};
 
-let mut driver = Driver::new(Config::new())?;
-let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
-let service = Service::new(&budget, blocking::Config::new())?;
-driver.use_blocking(service.submitter());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new())?;
+    driver.use_blocking(service.submitter());
+    Ok(())
+}
 ```
 
 | Operation | On IOCP |

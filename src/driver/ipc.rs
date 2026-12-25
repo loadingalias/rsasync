@@ -61,26 +61,9 @@ const OWNER_ONLY: u16 = 0o600;
 /// [`Driver::send`], [`Driver::send_vectored`], and [`Driver::shutdown_write`] take it, with the
 /// rules of a TCP stream for a dropped, forgotten, or cancelled operation.
 ///
-/// A request and its reply over an IPC stream, with `run` as in
-/// [`Operation`](super::Operation):
+/// A request and its reply over an IPC stream:
 ///
 /// ```no_run
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use rsasync::buffer::{Backing, Buffer as _, Lease};
 /// use rsasync::driver::{Config, Driver, Stale};
@@ -89,28 +72,28 @@ const OWNER_ONLY: u16 = 0o600;
 /// let path = std::env::temp_dir().join("service.sock");
 /// // The socket file has mode 0600. A file that a closed listener left is replaced.
 /// let bind = driver.bind_ipc(&path, Stale::Replace)?;
-/// let mut listener = run(&mut driver, bind)???;
+/// let mut listener = driver.block_on(bind)???;
 ///
 /// let connect = driver.connect_ipc(&path)?;
-/// let mut client = run(&mut driver, connect)???;
+/// let mut client = driver.block_on(connect)???;
 /// let accept = driver.accept_ipc(&mut listener)?;
-/// let mut server = run(&mut driver, accept)???;
+/// let mut server = driver.block_on(accept)???;
 /// // The kernel recorded the user and the process of the client at its connect.
 /// assert_eq!(driver.ipc_peer(&server)?.process(), Some(std::process::id()));
 ///
 /// let send = driver.send(&mut client, Lease::from(b"ping".to_vec()))?;
-/// let (sent, _lease) = run(&mut driver, send)??;
+/// let (sent, _lease) = driver.block_on(send)??;
 /// assert_eq!(sent?, 4);
 /// let receive = driver.recv(&mut server, Backing::from(Vec::with_capacity(64)))?;
-/// let (received, buffer) = run(&mut driver, receive)??;
+/// let (received, buffer) = driver.block_on(receive)??;
 /// assert_eq!((received?, buffer.bytes()), (4, &b"ping"[..]));
 ///
 /// for stream in [client, server] {
 ///     let close = driver.close_ipc(stream)?;
-///     run(&mut driver, close)??;
+///     driver.block_on(close)??;
 /// }
 /// let close = driver.close_ipc_listener(listener)?;
-/// run(&mut driver, close)??;
+/// driver.block_on(close)??;
 /// # Ok(())
 /// # }
 /// ```

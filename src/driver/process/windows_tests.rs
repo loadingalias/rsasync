@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::assert_matches;
 use core::cell::RefCell;
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::NonZeroU64;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
@@ -165,8 +165,9 @@ pub(crate) fn run_role() {
         // ends it.
         "break" => {
             let mut driver = Driver::new(Config::new()).expect("the child makes a driver");
-            let second = Escalation::At(NonZeroU32::new(2).expect("not 0"));
-            let mut stream = driver.signal(Signal::BREAK, second).expect("the child registers");
+            let mut stream = driver
+                .signal(Signal::BREAK, Escalation::After(1))
+                .expect("the child registers");
             std::println!("ready");
             drive(&mut driver, pin!(stream.recv())).expect("the driver runs");
             std::println!("first");

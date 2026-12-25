@@ -2,8 +2,7 @@
 
 `rsasync::timer` holds bounded timers. A `Timers` storage holds a fixed number of timers on one
 clock domain. A `Timer` is a future that is ready at its deadline. The storage works with no
-scheduler and no driver, also without `std`. rsasync is in development, and its alpha releases are
-on crates.io.
+scheduler and no driver, also without `std`.
 
 The storage reads no clock. Its owner, the home, gives it the instants of its clock domain, for
 example from a native clock, and a test can give it the instants of an injected clock (see
@@ -29,22 +28,25 @@ use rsasync::capacity::Budget;
 use rsasync::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsasync::timer::Timers;
 
-let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-let domain = ClockDomain::new(1, Suspend::Pauses);
-let at = |nanos| Instant::new(domain, nanos);
-let tick = Duration::from_millis(1);
-let mut timers = Timers::new(NonZeroU32::new(64).unwrap(), tick, at(0), &budget)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let domain = ClockDomain::new(1, Suspend::Pauses);
+    let at = |nanos| Instant::new(domain, nanos);
+    let tick = Duration::from_millis(1);
+    let mut timers = Timers::new(NonZeroU32::new(64).unwrap(), tick, at(0), &budget)?;
 
-// A deadline of 2.5 ms goes up to the start of the third tick, at 3 ms.
-let mut timer = pin!(timers.insert(Deadline::at(at(2_500_000)))?);
-assert_eq!(timers.next_turn(), Some(at(3_000_000)));
+    // A deadline of 2.5 ms goes up to the start of the third tick, at 3 ms.
+    let mut timer = pin!(timers.insert(Deadline::at(at(2_500_000)))?);
+    assert_eq!(timers.next_turn(), Some(at(3_000_000)));
 
-let mut cx = Context::from_waker(Waker::noop());
-// Each turn fires at most 32 timers. `false`: no other timer is due.
-assert!(!timers.turn(at(2_999_999), 32)?);
-assert_eq!(timer.as_mut().poll(&mut cx), Poll::Pending);
-assert!(!timers.turn(at(3_000_000), 32)?);
-assert_eq!(timer.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    let mut cx = Context::from_waker(Waker::noop());
+    // Each turn fires at most 32 timers. `false`: no other timer is due.
+    assert!(!timers.turn(at(2_999_999), 32)?);
+    assert_eq!(timer.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(!timers.turn(at(3_000_000), 32)?);
+    assert_eq!(timer.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    Ok(())
+}
 ```
 
 A turn never blocks. Its work is a fixed number of steps for each timer that it fires, frees, or
@@ -63,6 +65,7 @@ the storage yourself:
    storage that the owner had before closes, and each of its timers gives `Closed`.
 3. In a task or in the root future, call `rsasync::task::timer(deadline)`, and await the `Timer`.
    `rsasync::task::sleep(time)` gives a `Timer` that is ready `time` from now.
+   With `rsasync::task::select(work, sleep(limit)?)`, it is the time limit of `work`.
 
 The [runtime](runtime.md) does steps 1 and 2 for each of its owners.
 
@@ -98,18 +101,21 @@ use rsasync::task::{LocalOwner, timer};
 use rsasync::time::{Deadline, Suspend};
 use rsasync::timer::Timers;
 
-let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-let clock = NativeClock::new(Suspend::Pauses)?;
-let resolution = Duration::from_millis(1);
-let timers = Timers::new(NonZeroU32::new(64).unwrap(), resolution, clock.now(), &budget)?;
-let mut owner = LocalOwner::new(&budget, 8)?;
-owner.use_timers(timers, clock)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let clock = NativeClock::new(Suspend::Pauses)?;
+    let resolution = Duration::from_millis(1);
+    let timers = Timers::new(NonZeroU32::new(64).unwrap(), resolution, clock.now(), &budget)?;
+    let mut owner = LocalOwner::new(&budget, 8)?;
+    owner.use_timers(timers, clock)?;
 
-let deadline = clock.now().checked_add(Duration::from_millis(3))?;
-let fired = owner.block_on(async { timer(Deadline::at(deadline)).expect("the owner has timers").await });
-assert_eq!(fired, Ok(()));
-// The timer fired at or after its deadline.
-assert!(deadline.compare(clock.now())?.is_le());
+    let deadline = clock.now().checked_add(Duration::from_millis(3))?;
+    let fired = owner.block_on(async { timer(Deadline::at(deadline)).expect("the owner has timers").await });
+    assert_eq!(fired, Ok(()));
+    // The timer fired at or after its deadline.
+    assert!(deadline.compare(clock.now())?.is_le());
+    Ok(())
+}
 ```
 
 A report of a kernel timer defect ([glommio issue #97](https://github.com/glommio/glommio/issues/97))
@@ -202,8 +208,7 @@ and it allocates nothing after `Timers::new`.
 
 ## Check the timers
 
-The examples on this page are doctests of `rsasync::timer` and `rsasync::task`. From the repository root,
-`cargo xtask test` runs it with the other tests. `cargo xtask explore -p rsasync` checks a fire
+`cargo xtask explore -p rsasync` checks a fire
 that races a poll on another thread, and a drop on another thread that races the reuse of its
 place, in each thread order within the preemption bound (see
 [Explore concurrent code](concurrency-exploration.md)).

@@ -1,8 +1,9 @@
 # rsasync guides
 
-Run [local and movable tasks together](../../README.md#run-both-kinds-of-task) or [drive I/O in your own loop](driver-only.md#run-the-example).
-To move from Tokio, [port your application](tokio-port.md).
+Start with [a TCP service](service.md), or [port a Tokio application](tokio-port.md).
+You can also run [local and movable tasks together](../../README.md#run-both-kinds-of-task) or [drive I/O in your own loop](driver-only.md#run-the-example).
 Check [platform support](platform-support.md) and [nightly Rust requirements](unstable-features.md).
+Each Rust example is a whole program for `src/main.rs`, or a function. `cargo xtask test` compiles them all.
 
 ## Run work
 
@@ -20,7 +21,7 @@ Check [platform support](platform-support.md) and [nightly Rust requirements](un
 
 | Resource | Guides |
 | --- | --- |
-| Network | [TCP](tcp.md), [kernel TLS of a TCP stream](tcp.md#kernel-tls), [UDP](udp.md), [UDP receive buffers](udp.md#select-a-buffer-on-arrival) |
+| Network | [TCP](tcp.md), [kernel TLS of a TCP stream](kernel-tls.md#use-kernel-tls-on-a-stream), [UDP](udp.md), [UDP receive buffers](udp.md#select-a-buffer-on-arrival) |
 | Files and local communication | [Files and durability](files.md), [IPC streams](ipc-streams.md), [pipes](pipes.md) |
 | Processes | [Child processes](processes.md), [signals](signals.md) |
 | Other crates | [Crates with the I/O traits of futures-io or Tokio](io-traits.md) |

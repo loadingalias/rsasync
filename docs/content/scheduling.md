@@ -2,7 +2,6 @@
 
 A local owner runs its tasks in turns (see [Tasks](tasks.md)). This page tells you what one turn
 does, how the poll budget keeps one busy task from the others, and what the owner cannot stop.
-rsasync is in development, and this behavior is not in a published release yet.
 
 ## The turn of an owner
 
@@ -252,8 +251,7 @@ The owner cannot preempt a poll. The budget is not a guarantee of fairness:
   parked worker within about 2 ms ([a task that waits for a busy worker](#a-task-that-waits-for-a-busy-worker)).
   Run blocking host work on the bounded blocking service (see [Blocking service](blocking-service.md)).
 
-A long computation that must share the thread gives `Pending` itself from time to time: it wakes
-its own waker, and then returns `Pending`.
+A long computation that must share the thread calls `rsasync::task::yield_now().await` between its steps.
 
 ## The measured value
 

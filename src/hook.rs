@@ -10,7 +10,6 @@
 //! and each driver of the process then reports to it.
 //!
 //! ```
-//! // The same text as `docs/content/hook.md`, Install a consumer. Edit both.
 //! use std::sync::atomic::{AtomicU64, Ordering};
 //!
 //! use rsasync::hook::{self, Event, Hook};

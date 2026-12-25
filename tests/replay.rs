@@ -4,9 +4,7 @@
 use core::fmt::Write as _;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZeroU64;
-use core::pin::pin;
 use core::sync::atomic::{AtomicU32, Ordering};
-use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::fs::File;
 use std::io::{ErrorKind, Write as _};
@@ -174,28 +172,16 @@ fn tempfile() -> std::io::Result<File> {
 
 /// A driver with no runtime, whose control fails the receive of a datagram.
 fn driven() -> Result<String, Fault> {
-    fn drive<F: Future>(driver: &mut Driver, future: F) -> F::Output {
-        let mut future = pin!(future);
-        loop {
-            let more = driver.turn().unwrap().more();
-            if let Poll::Ready(output) = future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-                return output;
-            }
-            if !more {
-                driver.wait().unwrap();
-            }
-        }
-    }
     let mut driver = Driver::new(Config::new().delivery(Delivery::Controlled))?;
     let bind = driver.bind_udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), UdpOptions::default())?;
-    let mut socket = drive(&mut driver, bind)??;
+    let mut socket = driver.block_on(bind)???;
     let datagram = Datagram::new(Lease::from(b"mine".to_vec()), socket.local_addr());
     let send = driver.send_to(&mut socket, datagram)?;
-    drive(&mut driver, send)?.0?;
+    driver.block_on(send)??.0?;
     let receive = driver.recv_from(&mut socket, Backing::from(Vec::with_capacity(8)))?;
     let mut control = driver.control().ok_or("native delivery")?;
     control.fail(receive.id(), &std::io::Error::from_raw_os_error(5))?;
-    let failed = drive(&mut driver, receive)?.0;
+    let failed = driver.block_on(receive)??.0;
     driver.teardown()?;
     Ok(format!(
         "a failed receive: {:?}",

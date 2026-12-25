@@ -53,14 +53,15 @@
 //!
 //! The budget is [`DEFAULT_POLL_BUDGET`], and [`LocalOwner::set_poll_budget`] changes it. It is not
 //! a guarantee of fairness: the owner cannot stop a poll, so code that uses no leaf runs until it
-//! gives `Pending` or ends.
+//! gives `Pending` or ends. A long computation calls [`yield_now`] between its steps.
 //!
 //! # Timers
 //!
 //! [`LocalOwner::use_timers`] gives the owner a [`Timers`] storage and the native clock of its
 //! domain. In a task or in the root future, [`timer()`] then makes a [`Timer`] in that storage for a
-//! deadline, and [`sleep()`] makes one for a time from now. Each turn of the owner fires at most 64 due
-//! timers. A timer never fires before its deadline.
+//! deadline, and [`sleep()`] makes one for a time from now. With [`select()`], a sleep is the time
+//! limit of another future. Each turn of the owner fires at most 64 due timers. A timer never fires
+//! before its deadline.
 //!
 //! The owner parks at most until the next turn of the storage that has work: the start of the tick
 //! of the next timer, or an earlier turn. That instant is at most the deadline of the timer and
@@ -113,7 +114,7 @@
 use core::any::Any;
 use core::cell::{Cell, RefCell};
 use core::fmt;
-use core::future::Future;
+use core::future::{Future, poll_fn};
 use core::num::NonZeroU32;
 use core::pin::{Pin, pin};
 use core::ptr;
@@ -145,6 +146,7 @@ mod owner;
 mod pool;
 #[cfg(local_io)]
 mod ring;
+mod select;
 mod slot;
 mod waiting;
 
@@ -156,6 +158,7 @@ pub(crate) use owner::MAX_SLOTS;
 pub(crate) use pool::{Place, Pool, serve as serve_pool};
 #[cfg(local_io)]
 pub(crate) use ring::{Drain, Ended, Failure, RingOwner, settle_wakes};
+pub use select::{First, Select, select};
 
 use owner::{Enter, Local};
 use slot::TaskRef;
@@ -401,6 +404,21 @@ pub fn sleep(time: Duration) -> Result<Timer, TimerError> {
             .map(Deadline::at)
             .map_err(|_| timer::Reason::Range)
     })
+}
+
+/// Lets the owner poll its other ready tasks and turn its driver, and then goes on. Call it between
+/// the steps of a long computation, which the [poll budget](self#poll-budget) does not stop.
+pub async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 /// Makes a timer at the deadline that `deadline` gives for the clock of the timers.

@@ -208,3 +208,26 @@ pub use rssocket::udp;
 #[cfg(ktls_io)]
 #[doc(inline)]
 pub use rssocket::ktls;
+
+/// The doctest lane compiles and runs each example of the guides that its target and features have.
+#[cfg(all(doctest, unix))]
+mod guides {
+    macro_rules! guides {
+        ($($(#[$cfg:meta])? $page:literal)*) => {$(
+            $(#[$cfg])?
+            #[doc = include_str!(concat!("../docs/content/", $page, ".md"))]
+            const _: () = ();
+        )*};
+    }
+
+    guides! {
+        "blocking-service" "buffer-ownership" "capability-report" "capacity" "channels" "clocks"
+        "controlled-delivery" "driver-only" "epoll" "files" "iocp" "ipc-streams" "mixed-mode" "physical-time"
+        "pipes" "processes" "runtime" "service" "shared-types" "signals" "tasks" "tcp" "timers" "udp"
+        #[cfg(target_os = "macos")] "kqueue"
+        #[cfg(feature = "hook")] "hook"
+        #[cfg(feature = "tokio-io")] "io-traits"
+        #[cfg(all(feature = "ktls", target_os = "linux"))] "kernel-tls"
+        #[cfg(feature = "replay")] "testing"
+    }
+}

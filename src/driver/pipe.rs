@@ -23,27 +23,10 @@ use super::{Driver, Operation, Reason, Refused, Resource};
 /// operation at a time, and the bytes of a dropped receive go to the next receive. A receive gives
 /// 0 at the end of the stream: after the close of each write end.
 ///
-/// On Unix, send bytes, close the writer and receive until the stream ends. Use `run` from [`Operation`].
+/// On Unix, send bytes, close the writer and receive until the stream ends.
 /// On Windows, [`std::io::pipe`] gives synchronous handles. Recover the handle or use a [child's output](super::Child).
 ///
 /// ```
-/// # #[cfg(unix)]
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use rsasync::driver::{Config, Driver};
 ///
@@ -68,16 +51,16 @@ use super::{Driver, Operation, Reason, Refused, Resource};
 ///     let mut writer = driver.adopt_writer(write.into())?;
 ///
 ///     let send = driver.send(&mut writer, Lease::from(b"hello".to_vec()))?;
-///     let (sent, _lease) = run(&mut driver, send)??;
+///     let (sent, _lease) = driver.block_on(send)??;
 ///     assert_eq!(sent?, 5);
 ///     let close = driver.close_writer(writer)?;
-///     run(&mut driver, close)??;
+///     driver.block_on(close)??;
 ///
 ///     let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-///     let (received, buffer) = run(&mut driver, receive)??;
+///     let (received, buffer) = driver.block_on(receive)??;
 ///     assert_eq!((received?, buffer.bytes()), (5, &b"hello"[..]));
 ///     let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-///     let (end, _buffer) = run(&mut driver, receive)??;
+///     let (end, _buffer) = driver.block_on(receive)??;
 ///     assert_eq!(end?, 0, "the end of the stream");
 /// }
 /// # Ok(())

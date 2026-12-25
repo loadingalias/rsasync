@@ -2,8 +2,7 @@
 
 `rsasync::channel` moves values between tasks and threads through a bounded channel. A channel
 needs no scheduler, driver, or runtime, so it works also with another executor or with plain
-threads. rsasync is in development, and the channels on this page are not in a published release
-yet. Select the topology from the transfer that you have:
+threads. Select the topology from the transfer that you have:
 
 | Transfer | Module | Constructor |
 | --- | --- | --- |
@@ -73,29 +72,32 @@ use rsasync::channel::spsc;
 
 type Error = Box<dyn core::error::Error + Send + Sync>;
 
-let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-let (mut sender, mut receiver) = spsc::channel::<u32>(&budget, 8)?;
+fn main() -> Result<(), Error> {
+    let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+    let (mut sender, mut receiver) = spsc::channel::<u32>(&budget, 8)?;
 
-let producer = thread::spawn(move || {
-    // One value: wait for a free slot, then send.
-    sender.send_blocking(1)?;
-    // A batch: reserve 4 slots, write 2, and publish only the 2 written values.
-    let mut batch = sender.try_reserve(4)?;
-    for value in [2, 3] {
-        batch.push(value).expect("the reservation has 4 slots");
+    let producer = thread::spawn(move || {
+        // One value: wait for a free slot, then send.
+        sender.send_blocking(1)?;
+        // A batch: reserve 4 slots, write 2, and publish only the 2 written values.
+        let mut batch = sender.try_reserve(4)?;
+        for value in [2, 3] {
+            batch.push(value).expect("the reservation has 4 slots");
+        }
+        batch.publish()?;
+        // The sender drops here, which closes the channel.
+        Ok::<(), Error>(())
+    });
+
+    // Each receive waits for the next value. After the last value, it gives `Closed`.
+    let mut values = Vec::new();
+    while let Ok(value) = receiver.recv_blocking() {
+        values.push(value);
     }
-    batch.publish()?;
-    // The sender drops here, which closes the channel.
-    Ok::<(), Error>(())
-});
-
-// Each receive waits for the next value. After the last value, it gives `Closed`.
-let mut values = Vec::new();
-while let Ok(value) = receiver.recv_blocking() {
-    values.push(value);
+    assert_eq!(values, [1, 2, 3]);
+    producer.join().expect("the producer does not panic")?;
+    Ok(())
 }
-assert_eq!(values, [1, 2, 3]);
-producer.join().expect("the producer does not panic")?;
 ```
 
 ## Many senders and receivers
@@ -127,48 +129,51 @@ use rsasync::channel::mpmc;
 
 type Error = Box<dyn core::error::Error + Send + Sync>;
 
-let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-let (jobs, receiver) = mpmc::channel::<u32>(&budget, 8)?;
+fn main() -> Result<(), Error> {
+    let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+    let (jobs, receiver) = mpmc::channel::<u32>(&budget, 8)?;
 
-let workers: Vec<_> = (0..3)
-    .map(|_| {
-        let receiver = receiver.clone();
-        thread::spawn(move || {
-            // Each worker takes the next job, until the channel is closed and empty.
-            let mut total = 0;
-            while let Ok(job) = receiver.recv_blocking() {
-                total += job;
-            }
-            total
+    let workers: Vec<_> = (0..3)
+        .map(|_| {
+            let receiver = receiver.clone();
+            thread::spawn(move || {
+                // Each worker takes the next job, until the channel is closed and empty.
+                let mut total = 0;
+                while let Ok(job) = receiver.recv_blocking() {
+                    total += job;
+                }
+                total
+            })
         })
-    })
-    .collect();
+        .collect();
 
-let producers: Vec<_> = [1..=50, 51..=100]
-    .into_iter()
-    .map(|range| {
-        let jobs = jobs.clone();
-        thread::spawn(move || {
-            for job in range {
-                // Wait for a free slot, then send.
-                jobs.send_blocking(job)?;
-            }
-            Ok::<(), Error>(())
+    let producers: Vec<_> = [1..=50, 51..=100]
+        .into_iter()
+        .map(|range| {
+            let jobs = jobs.clone();
+            thread::spawn(move || {
+                for job in range {
+                    // Wait for a free slot, then send.
+                    jobs.send_blocking(job)?;
+                }
+                Ok::<(), Error>(())
+            })
         })
-    })
-    .collect();
-// The channel closes when the last sender drops. The workers take the rest, and then end.
-drop(jobs);
+        .collect();
+    // The channel closes when the last sender drops. The workers take the rest, and then end.
+    drop(jobs);
 
-for producer in producers {
-    producer.join().expect("a producer does not panic")?;
+    for producer in producers {
+        producer.join().expect("a producer does not panic")?;
+    }
+    let total: u32 = workers
+        .into_iter()
+        .map(|worker| worker.join().expect("a worker does not panic"))
+        .sum();
+    // Each job went to exactly one worker.
+    assert_eq!(total, (1..=100).sum());
+    Ok(())
 }
-let total: u32 = workers
-    .into_iter()
-    .map(|worker| worker.join().expect("a worker does not panic"))
-    .sum();
-// Each job went to exactly one worker.
-assert_eq!(total, (1..=100).sum());
 ```
 
 ## Who owns the value
@@ -276,14 +281,17 @@ use std::thread;
 use rsasync::capacity::Budget;
 use rsasync::channel::{Closed, oneshot};
 
-let budget = Budget::new(NonZeroU64::new(4096).unwrap());
-let (sender, mut receiver) = oneshot::channel::<u32>(&budget)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(4096).unwrap());
+    let (sender, mut receiver) = oneshot::channel::<u32>(&budget)?;
 
-let worker = thread::spawn(move || sender.send(7));
-assert_eq!(receiver.recv_blocking(), Ok(7));
-assert!(worker.join().expect("the worker does not panic").is_ok());
-// The one value is taken, and no other can come.
-assert_eq!(receiver.recv_blocking(), Err(Closed));
+    let worker = thread::spawn(move || sender.send(7));
+    assert_eq!(receiver.recv_blocking(), Ok(7));
+    assert!(worker.join().expect("the worker does not panic").is_ok());
+    // The one value is taken, and no other can come.
+    assert_eq!(receiver.recv_blocking(), Err(Closed));
+    Ok(())
+}
 ```
 
 ### One reply after the other
@@ -299,22 +307,25 @@ use std::thread;
 use rsasync::capacity::Budget;
 use rsasync::channel::{mpmc, oneshot};
 
-let budget = Budget::new(NonZeroU64::new(4096).unwrap());
-let (requests, inbox) = mpmc::channel::<(u32, oneshot::Sender<u32>)>(&budget, 4)?;
-let server = thread::spawn(move || {
-    while let Ok((value, reply)) = inbox.recv_blocking() {
-        let _sent = reply.send(value * 2);
-    }
-});
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(4096).unwrap());
+    let (requests, inbox) = mpmc::channel::<(u32, oneshot::Sender<u32>)>(&budget, 4)?;
+    let server = thread::spawn(move || {
+        while let Ok((value, reply)) = inbox.recv_blocking() {
+            let _sent = reply.send(value * 2);
+        }
+    });
 
-let mut answer = oneshot::Receiver::new(&budget)?;
-for value in 1..=3 {
-    let reply = answer.sender().expect("the last sender ended with its answer");
-    requests.send_blocking((value, reply))?;
-    assert_eq!(answer.recv_blocking(), Ok(value * 2));
+    let mut answer = oneshot::Receiver::new(&budget)?;
+    for value in 1..=3 {
+        let reply = answer.sender().expect("the last sender ended with its answer");
+        requests.send_blocking((value, reply))?;
+        assert_eq!(answer.recv_blocking(), Ok(value * 2));
+    }
+    drop(requests);
+    server.join().expect("the server does not panic");
+    Ok(())
 }
-drop(requests);
-server.join().expect("the server does not panic");
 ```
 
 `Receiver::sender` gives `None` while the last sender lives, for example while the server still works
@@ -363,23 +374,23 @@ use core::task::{Context, Poll, Waker};
 
 use rsasync::event::Event;
 
-let event = Event::new();
-let mut cx = Context::from_waker(Waker::noop());
+fn main() {
+    let event = Event::new();
+    let mut cx = Context::from_waker(Waker::noop());
 
-// A notification of one with no waiter keeps one permit, and the next wait takes it.
-event.notify_one();
-assert_eq!(pin!(event.wait()).poll(&mut cx), Poll::Ready(()));
+    // A notification of one with no waiter keeps one permit, and the next wait takes it.
+    event.notify_one();
+    assert_eq!(pin!(event.wait()).poll(&mut cx), Poll::Ready(()));
 
-// A notification of all ends each wait that started before it.
-let mut first = pin!(event.wait());
-let mut second = pin!(event.wait());
-assert!(first.as_mut().poll(&mut cx).is_pending());
-event.notify_all();
-assert_eq!(first.poll(&mut cx), Poll::Ready(()));
-assert_eq!(second.poll(&mut cx), Poll::Ready(()));
+    // A notification of all ends each wait that started before it.
+    let mut first = pin!(event.wait());
+    let second = pin!(event.wait());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    event.notify_all();
+    assert_eq!(first.poll(&mut cx), Poll::Ready(()));
+    assert_eq!(second.poll(&mut cx), Poll::Ready(()));
+}
 ```
-
-The example is the example of the `rsasync::event` documentation, which `cargo xtask test` runs.
 
 ## Once-cells
 
@@ -409,13 +420,13 @@ async fn limit(setting: &str) -> Result<&'static u32, ParseIntError> {
     LIMIT.get_or_try_init(async || setting.parse()).await
 }
 
-let mut cx = Context::from_waker(Waker::noop());
-let mut read = |setting| pin!(limit(setting)).poll(&mut cx);
-// An error leaves the cell empty, so the next call tries again.
-assert!(matches!(read("many"), Poll::Ready(Err(_))));
-assert_eq!(read("64"), Poll::Ready(Ok(&64)));
-// The cell has its value, so the initializer does not run.
-assert_eq!(read("0"), Poll::Ready(Ok(&64)));
+fn main() {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut read = |setting| pin!(limit(setting)).poll(&mut cx);
+    // An error leaves the cell empty, so the next call tries again.
+    assert!(matches!(read("many"), Poll::Ready(Err(_))));
+    assert_eq!(read("64"), Poll::Ready(Ok(&64)));
+    // The cell has its value, so the initializer does not run.
+    assert_eq!(read("0"), Poll::Ready(Ok(&64)));
+}
 ```
-
-The example is the example of the `rsasync::once` documentation, which `cargo xtask test` runs.

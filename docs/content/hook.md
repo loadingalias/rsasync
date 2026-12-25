@@ -37,8 +37,11 @@ impl Hook for Polls {
 }
 
 static POLLS: Polls = Polls(AtomicU64::new(0));
-hook::install(&POLLS)?;
-# Ok::<(), hook::Installed>(())
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    hook::install(&POLLS)?;
+    Ok(())
+}
 ```
 
 `event` runs on the thread of the event, inside the runtime, on the path that it observes. Do not

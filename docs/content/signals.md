@@ -3,8 +3,7 @@
 A signal stream reports that a Unix signal arrived, for example `SIGTERM` from a service manager or
 `SIGINT` from Ctrl-C, or on Windows a console control event, for example Ctrl-C or Ctrl-Break. Its
 home is an I/O driver that you own and turn (see [Drive the I/O driver yourself](driver-only.md)).
-The type is `rsasync::driver::SignalStream`. rsasync is in development, and its alpha releases are
-on crates.io. Signal streams need the `driver` feature, which is on by default.
+The type is `rsasync::driver::SignalStream`. Signal streams need the `driver` feature, which is on by default.
 They run on Linux and Windows on x86_64 and aarch64, and on macOS on aarch64.
 Linux uses io_uring or epoll, macOS uses kqueue and Windows uses a completion port.
 
@@ -21,32 +20,20 @@ signal and starts its own shutdown.
 `Err(Ended)` when the driver dropped. `SignalStream::poll_recv(cx)` is the same step for a caller
 that polls by hand.
 
-This loop drives a driver until an interrupt arrives, and then starts the shutdown of the program:
+This program waits for an interrupt, and then ends its driver:
 
-<!-- The same text as the doctest of `rsasync::driver::SignalStream`. Edit both. -->
-```rust
-use core::future::Future;
-use core::pin::pin;
-use core::task::{Context, Poll, Waker};
-
+```rust,no_run
 use rsasync::driver::{Config, Driver, Escalation, Signal};
 
-let mut driver = Driver::new(Config::new())?;
-let mut interrupt = driver.signal(Signal::INTERRUPT, Escalation::Never)?;
-let mut cx = Context::from_waker(Waker::noop());
-loop {
-    let more = driver.turn()?.more();
-    if let Poll::Ready(result) = pin!(interrupt.recv()).poll(&mut cx) {
-        result?;
-        break;
-    }
-    if !more {
-        driver.wait()?;
-    }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    let mut interrupt = driver.signal(Signal::INTERRUPT, Escalation::Never)?;
+    driver.block_on(interrupt.recv())??;
+    // Start the shutdown of your program here. For the driver, `teardown` ends each operation.
+    drop(interrupt);
+    driver.teardown()?;
+    Ok(())
 }
-// Start the shutdown of your program here. For the driver, `teardown` ends each operation.
-drop(interrupt);
-let report = driver.teardown()?;
 ```
 
 An application with an executor starts its own shutdown at the same point, where the stream reports
@@ -60,14 +47,14 @@ wakes the home of each one.
 
 ## Escalation for a stuck program
 
-`Escalation::At(n)` states that from the `n`-th signal after the registration on, the handler
-restores the default action of the signal and raises the signal again. With `Escalation::At(2)` on
-`SIGINT`, the first Ctrl-C reaches the stream, so your program can start a clean shutdown. A second
-Ctrl-C ends the program by the default action, also when the shutdown is stuck and nothing polls the
-stream.
+With `Escalation::After(n)`, the stream gets the first `n` signals after the registration. At the next
+one, the handler restores the default action of the signal and raises the signal again. So with
+`Escalation::After(1)` on `SIGINT`, the first Ctrl-C reaches the stream, and your program can start a
+clean shutdown. A second Ctrl-C ends the program, also when the shutdown is stuck and nothing polls
+the stream.
 
-On Windows, from the stated delivery on, the handler declines the event, so the default handler of
-the system ends the process with the exit code `STATUS_CONTROL_C_EXIT` (`0xC000013A`).
+On Windows, the handler declines that next event, so the default handler of the system ends the
+process with the exit code `STATUS_CONTROL_C_EXIT` (`0xC000013A`).
 
 - When streams of one signal state different escalations, the lowest one applies.
 - An escalation on a signal whose default action does not end the process, such as `SIGWINCH`,
@@ -119,7 +106,7 @@ signal that comes during a turn gives its report at that turn or wakes the next 
 | `SignalError::Uncatchable` | No handler can take `SIGKILL` or `SIGSTOP` |
 | `SignalError::Invalid` | The number is not a signal of 1 to 64 on Linux or of 1 to 31 on macOS, or the C library keeps the signal for itself, such as 32 on Linux. On Windows, the number is not a console control event (0, 1, 2, 5, or 6), or the system refused the handler |
 | `SignalError::Full` | The process has 64 signal streams, of all signals and drivers |
-| `SignalError::Escalation` | The registration states `Escalation::At`, and the default action of the signal does not end the process: `SIGCHLD`, `SIGCONT`, `SIGURG`, and `SIGWINCH`, the stop signals `SIGTSTP`, `SIGTTIN`, and `SIGTTOU`, and `SIGIO` and `SIGINFO` on macOS |
+| `SignalError::Escalation` | The registration states `Escalation::After`, and the default action of the signal does not end the process: `SIGCHLD`, `SIGCONT`, `SIGURG`, and `SIGWINCH`, the stop signals `SIGTSTP`, `SIGTTIN`, and `SIGTTOU`, and `SIGIO` and `SIGINFO` on macOS |
 | `SignalError::Allocation` | The allocator did not give the memory of the stream |
 
 On Linux and macOS, `Signal` has the constants `INTERRUPT`, `TERMINATE`, `HANGUP`, `QUIT`, `USER1`,

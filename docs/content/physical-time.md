@@ -3,7 +3,7 @@
 `rsasync::clock::PhysicalClock` reads the civil time of the system as a `Reading`: an estimate, an
 uncertainty bound or "unknown", and the source of the bound. Use it where a decision needs the time
 of the world, for example the expiry of a certificate or a token, and needs to know how wrong the
-time can be. rsasync is in development, and its alpha releases are on crates.io.
+time can be.
 
 On a Linux host with a PTP hardware clock or an NTP server that you trust,
 `rsasync::clock::MeasuredClock` gives a bound that it measures, which is much smaller than the bound
@@ -36,13 +36,16 @@ use core::time::Duration;
 use rsasync::clock::PhysicalClock;
 use rsasync::time::TimeError;
 
-let expiry = Duration::from_secs(1_900_000_000);
-let reading = PhysicalClock::new()?.read();
-match reading.latest() {
-    Ok(latest) if latest < expiry => { /* valid at each time that the reading permits */ }
-    Ok(_) => { /* expired, or too close to the expiry for the bound */ }
-    Err(TimeError::UnknownBound) => { /* refuse, or get a bound from another source */ }
-    Err(_) => { /* the bound is too large for a `Duration` */ }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let expiry = Duration::from_secs(1_900_000_000);
+    let reading = PhysicalClock::new()?.read();
+    match reading.latest() {
+        Ok(latest) if latest < expiry => { /* valid at each time that the reading permits */ }
+        Ok(_) => { /* expired, or too close to the expiry for the bound */ }
+        Err(TimeError::UnknownBound) => { /* refuse, or get a bound from another source */ }
+        Err(_) => { /* the bound is too large for a `Duration` */ }
+    }
+    Ok(())
 }
 ```
 
@@ -78,9 +81,12 @@ use core::time::Duration;
 use rsasync::clock::PhysicalClock;
 use rsasync::time::ReadingSource;
 
-let reading = PhysicalClock::new()?.with_bound(Duration::from_millis(20)).read();
-assert_eq!(reading.bound(), Some(Duration::from_millis(20)));
-assert_eq!(reading.source(), ReadingSource::Caller);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let reading = PhysicalClock::new()?.with_bound(Duration::from_millis(20)).read();
+    assert_eq!(reading.bound(), Some(Duration::from_millis(20)));
+    assert_eq!(reading.source(), ReadingSource::Caller);
+    Ok(())
+}
 ```
 
 ## Measured physical time
@@ -89,7 +95,7 @@ The bound of the kernel grows by 500 µs each second between two updates of the 
 because the kernel assumes the worst oscillator. A measured reading uses only measured terms and
 the values that you give. A `Publisher` reads a reference, a PTP hardware clock or an NTP server,
 and publishes a model of it in a model file. Each `MeasuredClock` maps that file and reads it with
-no system call. This is not in a published release yet.
+no system call.
 
 | Target | Measured physical time |
 | --- | --- |
@@ -132,30 +138,32 @@ Prerequisites:
 - The publisher needs read permission of the device. By default, only root has it.
 - Put the model file on a local file system, such as `/run`. Its file lock works only there.
 
-```rust
+```rust,no_run
 use core::time::Duration;
 use std::path::Path;
 use std::thread;
 
 use rsasync::clock::{Check, OpenError, Publisher, PublisherSettings};
 
-// The floor of ρ, in parts per 10^9, from a qualification of the host type: 3_000 on
-// i7i.xlarge and on i8g.xlarge (see Evidence).
-let settings = PublisherSettings::new(3_000);
-let mut publisher = loop {
-    match Publisher::ptp(Path::new("/dev/ptp0"), Path::new("/run/rsasync/ptp0"), settings) {
-        Ok(publisher) => break publisher,
-        // Another process publishes this file. Its lock ends with that process.
-        Err(OpenError::Published) => thread::sleep(Duration::from_millis(100)),
-        Err(error) => return Err(error.into()),
-    }
-};
-loop {
-    thread::sleep(publisher.next_sample());
-    match publisher.sample() {
-        Ok(Check::Missed) => { /* alert: the readings are unknown until a check passes */ }
-        Ok(_) => {}
-        Err(_) => { /* no sample: the model ages, so sample again at the next time */ }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The floor of ρ, in parts per 10^9, from a qualification of the host type: 3_000 on
+    // i7i.xlarge and on i8g.xlarge (see Evidence).
+    let settings = PublisherSettings::new(3_000);
+    let mut publisher = loop {
+        match Publisher::ptp(Path::new("/dev/ptp0"), Path::new("/run/rsasync/ptp0"), settings) {
+            Ok(publisher) => break publisher,
+            // Another process publishes this file. Its lock ends with that process.
+            Err(OpenError::Published) => thread::sleep(Duration::from_millis(100)),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    loop {
+        thread::sleep(publisher.next_sample());
+        match publisher.sample() {
+            Ok(Check::Missed) => { /* alert: the readings are unknown until a check passes */ }
+            Ok(_) => {}
+            Err(_) => { /* no sample: the model ages, so sample again at the next time */ }
+        }
     }
 }
 ```
@@ -200,7 +208,7 @@ Prerequisites:
   generator of rscrypto, the only source of random values of the family. In a task of the runtime,
   take one from `rsasync::task::generator`.
 
-```rust
+```rust,no_run
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -208,18 +216,21 @@ use std::thread;
 
 use rsasync::clock::{ChaCha20Rng, Publisher, PublisherSettings, SampleError};
 
-let generator = ChaCha20Rng::try_generate_with(|seed| File::open("/dev/urandom")?.read_exact(seed))?;
-// The floor of ρ, as for a PTP clock. `ntp` gives 1 exchange each second and an age limit of 4 s.
-let settings = PublisherSettings::ntp(3_000);
-let server = "169.254.169.123:123".parse()?;
-let mut publisher = Publisher::ntp(server, Path::new("/run/rsasync/ntp"), settings, generator)?;
-loop {
-    thread::sleep(publisher.next_sample());
-    match publisher.sample() {
-        Ok(_) => {}
-        Err(SampleError::Kiss(code)) if &code != b"RATE" => break, // the server refuses this client
-        Err(_) => { /* no sample: the model ages, so sample again at the next time */ }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let generator = ChaCha20Rng::try_generate_with(|seed| File::open("/dev/urandom")?.read_exact(seed))?;
+    // The floor of ρ, as for a PTP clock. `ntp` gives 1 exchange each second and an age limit of 4 s.
+    let settings = PublisherSettings::ntp(3_000);
+    let server = "169.254.169.123:123".parse()?;
+    let mut publisher = Publisher::ntp(server, Path::new("/run/rsasync/ntp"), settings, generator)?;
+    loop {
+        thread::sleep(publisher.next_sample());
+        match publisher.sample() {
+            Ok(_) => {}
+            Err(SampleError::Kiss(code)) if &code != b"RATE" => break, // the server refuses this client
+            Err(_) => { /* no sample: the model ages, so sample again at the next time */ }
+        }
     }
+    Ok(())
 }
 ```
 
@@ -238,19 +249,23 @@ the samples, up to 1024 s, for the life of the publisher.
 
 ### Read and confirm
 
-```rust
+```rust,no_run
 use std::path::Path;
 
 use rsasync::clock::{Confirmation, MeasuredClock};
 
-// The model files in their order, and the user ID of their trusted writer: root.
-let clock = MeasuredClock::open(&[Path::new("/run/rsasync/ptp0")], 0)?;
-let (reading, mark) = clock.read();
-// Later, after the next sample of the publisher:
-match clock.confirm(mark) {
-    Confirmation::Confirmed(confirmed) => { /* store `confirmed` as evidence */ }
-    Confirmation::Pending(wait) => { /* ask again after `wait` */ }
-    Confirmation::Unknown | Confirmation::Expired => { /* the time at the mark is not confirmed */ }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The model files in their order, and the user ID of their trusted writer: root.
+    let clock = MeasuredClock::open(&[Path::new("/run/rsasync/ptp0")], 0)?;
+    let (reading, mark) = clock.read();
+    println!("now: {reading:?}");
+    // Later, after the next sample of the publisher:
+    match clock.confirm(mark) {
+        Confirmation::Confirmed(confirmed) => println!("store this evidence: {confirmed:?}"),
+        Confirmation::Pending(wait) => println!("ask again after {wait:?}"),
+        Confirmation::Unknown | Confirmation::Expired => println!("the time at the mark is not confirmed"),
+    }
+    Ok(())
 }
 ```
 
@@ -274,19 +289,22 @@ no rate bound of your own. Use it, for example, to move a time interval forward 
 elapsed time. A check that cannot wait for the next sample, such as a lease check, uses
 [`RawClock::mark`](clocks.md#bound-a-suspend-between-two-marks) with a rate bound of its own.
 
-```rust
+```rust,no_run
 use std::path::Path;
 
 use rsasync::clock::{Elapsed, MeasuredClock};
 
-let clock = MeasuredClock::open(&[Path::new("/run/rsasync/ptp0")], 0)?;
-let (_, start) = clock.read();
-// Later, and after the next sample of the publisher:
-let (_, end) = clock.read();
-match clock.elapsed(start, end) {
-    Elapsed::Bounded { elapsed, bound } => { /* the time passed is in elapsed ± bound */ }
-    Elapsed::Pending(wait) => { /* ask again after `wait` */ }
-    Elapsed::Unknown | Elapsed::Expired => { /* the elapsed time is not known */ }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = MeasuredClock::open(&[Path::new("/run/rsasync/ptp0")], 0)?;
+    let (_, start) = clock.read();
+    // Later, and after the next sample of the publisher:
+    let (_, end) = clock.read();
+    match clock.elapsed(start, end) {
+        Elapsed::Bounded { elapsed, bound } => println!("{elapsed:?} ± {bound:?}"),
+        Elapsed::Pending(wait) => println!("ask again after {wait:?}"),
+        Elapsed::Unknown | Elapsed::Expired => println!("the elapsed time is not known"),
+    }
+    Ok(())
 }
 ```
 

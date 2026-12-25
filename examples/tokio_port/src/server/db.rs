@@ -9,10 +9,10 @@ use rsasync::capacity::{Budget, Permit};
 use rsasync::channel::mpmc::{self, Receiver, Sender};
 use rsasync::clock::NativeClock;
 use rsasync::event::Event;
-use rsasync::task;
+use rsasync::task::{First, select, timer};
 use rsasync::time::{Deadline, Instant};
 
-use super::{Error, First, select};
+use super::Error;
 
 /// The most messages that wait for one subscriber. A subscriber with a full queue misses the next
 /// ones.
@@ -109,7 +109,7 @@ impl Db {
             if let Some(expires) = self.remove_expired() {
                 next = Instant::new(next.domain(), next.as_nanos().min(expires));
             }
-            if let First::Left(fired) = select(task::timer(Deadline::at(next))?, self.sooner.wait()).await {
+            if let First::Left(fired) = select(timer(Deadline::at(next))?, self.sooner.wait()).await {
                 fired?;
             }
         }

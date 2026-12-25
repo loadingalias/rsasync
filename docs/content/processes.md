@@ -45,11 +45,10 @@ does not, the driver kills and reaps the child, and the future gives `EINVAL` (`
 A drop of the future of a spawn ends only the interest: the child starts, and its end policy
 applies as at a drop of the `Child`.
 
-This example runs `echo`, receives its output, and waits for its exit, with `run` as in
-`Operation`. It runs on Linux and macOS: on Windows, `echo` is a command of `cmd.exe`, not a
+This example runs `echo`, receives its output, and waits for its exit.
+It runs on Linux and macOS: on Windows, `echo` is a command of `cmd.exe`, not a
 program.
 
-<!-- The same text as the doctest of `rsasync::driver::Child`. Edit both. -->
 ```rust
 use std::process::{Command, Stdio};
 
@@ -58,27 +57,30 @@ use rsasync::buffer::{Backing, Buffer as _};
 use rsasync::capacity::Budget;
 use rsasync::driver::{ChildOptions, Config, Driver};
 
-let budget = Budget::new(core::num::NonZeroU64::new(4 << 20).unwrap());
-let service = Service::new(&budget, blocking::Config::new().threads(1).stack(256 << 10))?;
-let mut driver = Driver::new(Config::new())?;
-driver.use_blocking(service.submitter());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(core::num::NonZeroU64::new(4 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new().threads(1).stack(256 << 10))?;
+    let mut driver = Driver::new(Config::new())?;
+    driver.use_blocking(service.submitter());
 
-let mut command = Command::new("echo");
-command.arg("hello").stdout(Stdio::piped());
-let spawn = driver.spawn(command, ChildOptions::new())?;
-let mut child = run(&mut driver, spawn)???;
+    let mut command = Command::new("echo");
+    command.arg("hello").stdout(Stdio::piped());
+    let spawn = driver.spawn(command, ChildOptions::new())?;
+    let mut child = driver.block_on(spawn)???;
 
-let mut stdout = child.stdout.take().unwrap();
-let receive = driver.recv(&mut stdout, Backing::from(Vec::with_capacity(64)))?;
-let (received, buffer) = run(&mut driver, receive)??;
-assert_eq!((received?, buffer.bytes()), (6, &b"hello\n"[..]));
-let status = run(&mut driver, child.wait())??;
-assert!(status?.success());
+    let mut stdout = child.stdout.take().unwrap();
+    let receive = driver.recv(&mut stdout, Backing::from(Vec::with_capacity(64)))?;
+    let (received, buffer) = driver.block_on(receive)??;
+    assert_eq!((received?, buffer.bytes()), (6, &b"hello\n"[..]));
+    let status = driver.block_on(child.wait())??;
+    assert!(status?.success());
 
-let close = driver.close_reader(stdout)?;
-run(&mut driver, close)??;
-driver.teardown()?;
-service.teardown();
+    let close = driver.close_reader(stdout)?;
+    driver.block_on(close)??;
+    driver.teardown()?;
+    service.teardown();
+    Ok(())
+}
 ```
 
 ## Adopt a child

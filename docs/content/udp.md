@@ -32,36 +32,40 @@ Use a UDP receive for a UDP read half. A stream receive on a UDP socket or a UDP
 the segment size of a coalesced receive. The local destination address of a link-local datagram
 keeps the index of its interface ([local addresses and their zones](datagram-io.md#local-addresses-and-their-zones)).
 
-A datagram with its ECN codepoint, from one socket to another, with the `run` helper of
-[Accept, receive, and send on TCP](driver-only.md#accept-receive-and-send-on-tcp):
+A datagram with its ECN codepoint, from one socket to another:
 
-<!-- The same text as the doctest of `rsasync::driver::UdpSocket`. Edit both. -->
 ```rust
 use rsasync::buffer::{Backing, Buffer as _, Lease};
-use rsasync::udp::Ecn;
 use rsasync::driver::{Config, Datagram, Driver, UdpOptions};
+use rsasync::udp::Ecn;
 
-let mut driver = Driver::new(Config::new())?;
-// The receiver reports the ECN codepoint and the local address of each datagram.
-let options = UdpOptions { metadata: true, ..UdpOptions::default() };
-let bind = driver.bind_udp("127.0.0.1:0".parse()?, options)?;
-let mut receiver = run(&mut driver, bind)???;
-let bind = driver.bind_udp("127.0.0.1:0".parse()?, UdpOptions::default())?;
-let mut sender = run(&mut driver, bind)???;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    // The receiver reports the ECN codepoint and the local address of each datagram.
+    let options = UdpOptions {
+        metadata: true,
+        ..UdpOptions::default()
+    };
+    let bind = driver.bind_udp("127.0.0.1:0".parse()?, options)?;
+    let mut receiver = driver.block_on(bind)???;
+    let bind = driver.bind_udp("127.0.0.1:0".parse()?, UdpOptions::default())?;
+    let mut sender = driver.block_on(bind)???;
 
-let datagram = Datagram {
-    ecn: Some(Ecn::Ect0),
-    ..Datagram::new(Lease::from(b"hello".to_vec()), receiver.local_addr())
-};
-let send = driver.send_to(&mut sender, datagram)?;
-let (sent, _datagram) = run(&mut driver, send)??;
-assert_eq!(sent?, 1);
+    let datagram = Datagram {
+        ecn: Some(Ecn::Ect0),
+        ..Datagram::new(Lease::from(b"hello".to_vec()), receiver.local_addr())
+    };
+    let send = driver.send_to(&mut sender, datagram)?;
+    let (sent, _datagram) = driver.block_on(send)??;
+    assert_eq!(sent?, 1);
 
-let receive = driver.recv_from(&mut receiver, Backing::from(Vec::with_capacity(1500)))?;
-let (received, buffer) = run(&mut driver, receive)??;
-let received = received?;
-assert_eq!(buffer.bytes(), b"hello");
-assert_eq!((received.truncated, received.metadata.ecn), (false, Some(Ecn::Ect0)));
+    let receive = driver.recv_from(&mut receiver, Backing::from(Vec::with_capacity(1500)))?;
+    let (received, buffer) = driver.block_on(receive)??;
+    let received = received?;
+    assert_eq!(buffer.bytes(), b"hello");
+    assert_eq!((received.truncated, received.metadata.ecn), (false, Some(Ecn::Ect0)));
+    Ok(())
+}
 ```
 
 ## Bind and options
@@ -272,7 +276,6 @@ A refusal leaves the supplied buffer or batch with the caller. A different recei
 The next receive takes any retained datagram first.
 `send_to`, `send_to_zero_copy`, `send_batch`, and `split` discard a pending send result. The send can still finish.
 
-<!-- The same text as the doctest of `rsasync::local::UdpSocket::poll_recv_from`. Edit both. -->
 ```rust
 use core::future::poll_fn;
 
@@ -281,21 +284,24 @@ use rsasync::driver::{Datagram, Datagrams, UdpOptions};
 use rsasync::local::UdpSocket;
 use rsasync::runtime::Runtime;
 
-let runtime = Runtime::builder().build()?;
-runtime.block_on(async {
-    let mut socket = UdpSocket::bind("127.0.0.1:0".parse()?, UdpOptions::default())?.await??;
-    let own = socket.local_addr();
-    let mut spare = Some(Backing::from(Vec::with_capacity(1500)));
-    let mut batch = Datagrams::with_capacity(8);
-    batch.push(Datagram::new(Lease::from(b"ping".to_vec()), own));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().build()?;
+    runtime.block_on(async {
+        let mut socket = UdpSocket::bind("127.0.0.1:0".parse()?, UdpOptions::default())?.await??;
+        let own = socket.local_addr();
+        let mut spare = Some(Backing::from(Vec::with_capacity(1500)));
+        let mut batch = Datagrams::with_capacity(8);
+        batch.push(Datagram::new(Lease::from(b"ping".to_vec()), own));
 
-    // Each poll borrows the socket only for its call.
-    let sent = poll_fn(|cx| socket.poll_send_batch(cx, &mut batch)).await?;
-    assert_eq!((sent?, batch.len()), (1, 1));
-    let (received, buffer) = poll_fn(|cx| socket.poll_recv_from(cx, &mut spare)).await?;
-    assert_eq!((received?.source, buffer.bytes()), (own, &b"ping"[..]));
-    Ok::<(), Box<dyn std::error::Error>>(())
-})??;
+        // Each poll borrows the socket only for its call.
+        let sent = poll_fn(|cx| socket.poll_send_batch(cx, &mut batch)).await?;
+        assert_eq!((sent?, batch.len()), (1, 1));
+        let (received, buffer) = poll_fn(|cx| socket.poll_recv_from(cx, &mut spare)).await?;
+        assert_eq!((received?.source, buffer.bytes()), (own, &b"ping"[..]));
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
 ```
 
 For one socket on each worker, see [Bind one socket on each worker](runtime.md#bind-one-socket-on-each-worker).

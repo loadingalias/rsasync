@@ -6,13 +6,11 @@
 
 #![expect(clippy::print_stdout, reason = "a measurement prints its result")]
 
-use core::future::poll_fn;
 use core::num::NonZeroU64;
-use core::task::Poll;
 use std::time::Instant;
 
 use rsasync::capacity::Budget;
-use rsasync::task::{LocalOwner, spawn_local};
+use rsasync::task::{LocalOwner, spawn_local, yield_now};
 
 /// The tasks of one sample.
 const TASKS: u32 = 1_000_000;
@@ -42,19 +40,7 @@ fn main() {
             let start = Instant::now();
             owner.block_on(async {
                 for _ in 0..TASKS {
-                    let task = spawn_local(async {
-                        let mut woke = false;
-                        poll_fn(|cx| {
-                            if woke {
-                                return Poll::Ready(());
-                            }
-                            woke = true;
-                            cx.waker().wake_by_ref();
-                            Poll::Pending
-                        })
-                        .await;
-                    })
-                    .expect("the owner has a slot");
+                    let task = spawn_local(yield_now()).expect("the owner has a slot");
                     drop(task.await);
                 }
             });

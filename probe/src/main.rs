@@ -41,6 +41,15 @@
 //! (`probe/facade.py`).
 //! `probe rio` compares TCP and UDP sends and receives on IOCP and Registered I/O on Windows.
 
+// `core::future::join!` sends and receives on one connection at one time.
+#![cfg_attr(
+    all(
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    feature(future_join)
+)]
+
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")

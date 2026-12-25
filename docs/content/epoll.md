@@ -22,11 +22,14 @@ The [capability report](capability-report.md) states the selection:
 ```rust
 use rsasync::driver::{Backend, Config, Driver};
 
-let driver = Driver::new(Config::new())?;
-let report = driver.report();
-if report.backend() == Backend::Epoll {
-    // `fallback()` is `Some(1)` (`EPERM`) under `kernel.io_uring_disabled` or a seccomp profile.
-    println!("io_uring refused with {:?}: the driver runs epoll", report.fallback());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = Driver::new(Config::new())?;
+    let report = driver.report();
+    if report.backend() == Backend::Epoll {
+        // `fallback()` is `Some(1)` (`EPERM`) under `kernel.io_uring_disabled` or a seccomp profile.
+        println!("io_uring refused with {:?}: the driver runs epoll", report.fallback());
+    }
+    Ok(())
 }
 ```
 
@@ -52,7 +55,7 @@ See [TCP from a movable task](tcp.md#use-tcp-from-a-movable-task).
 | The exit of a child (`Call::WaitChild`) | epoll waits for the process descriptor, then one nonblocking `waitid` (`Route::Poll`). A poll that finds no status, for a traced child, waits for the timer of the children of the driver ([Wait for the exit](processes.md#wait-for-the-exit)) |
 | Files and directories (`Call::File`, `Call::SetFileLen`) | A job of your [blocking service](blocking-service.md), with positional calls (`preadv2`, `pwritev2`, and the others), because epoll cannot wait on a regular file (`Route::BlockingService`) |
 | A [file that a stream sends](tcp.md#send-a-file) (`Call::SendFile`) | epoll waits for room in the socket, then one `sendfile` in a job of your blocking service, as on io_uring (`Route::BlockingService`) |
-| A [TLS record with its content type](tcp.md#kernel-tls) (`Call::SendRecord`) | epoll waits for room in the socket, then one nonblocking `sendmsg`, as on io_uring (`Route::Poll`) |
+| A [TLS record with its content type](kernel-tls.md#use-kernel-tls-on-a-stream) (`Call::SendRecord`) | epoll waits for room in the socket, then one nonblocking `sendmsg`, as on io_uring (`Route::Poll`) |
 | Spawn of a child | A job of your blocking service, as on io_uring |
 | [Signals](signals.md) | The same streams as on io_uring. The handler writes the wake descriptor that epoll watches |
 
@@ -69,20 +72,23 @@ starts, so no file call blocks the thread of the driver. Size the service for th
 that run at one time: a full service refuses with `Reason::Blocking`, and the caller keeps its
 buffer.
 
-```rust
+```rust,no_run
 use core::num::NonZeroU64;
 
 use rsasync::blocking::{self, Service};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Backend, Config, Driver};
 
-let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
-let service = Service::new(&budget, blocking::Config::new().threads(4).jobs(64))?;
-let mut driver = Driver::new(Config::new().backend(Backend::Epoll))?;
-driver.use_blocking(service.submitter());
-// Open, read, and write files on the driver here.
-let teardown = driver.teardown()?;
-let service = service.teardown();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new().threads(4).jobs(64))?;
+    let mut driver = Driver::new(Config::new().backend(Backend::Epoll))?;
+    driver.use_blocking(service.submitter());
+    // Open, read, and write files on the driver here.
+    driver.teardown()?;
+    service.teardown();
+    Ok(())
+}
 ```
 
 ## Registrations

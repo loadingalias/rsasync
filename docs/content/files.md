@@ -15,11 +15,9 @@ run at one time, and the file has no position that they share.
 ## Open and use a file
 
 This example makes a file, writes to it, makes the bytes durable, reads them, closes the file, and
-removes it. `run` turns the driver until a future is ready, as in the docs of `Operation`. On epoll
-and kqueue, each file call is a job of a [blocking service](blocking-service.md), and on IOCP each
+removes it. On epoll and kqueue, each file call is a job of a [blocking service](blocking-service.md), and on IOCP each
 file call with no overlapped form, such as the open, so the example gives the driver one:
 
-<!-- The same text as the doctest of `rsasync::driver::File`. Edit both. -->
 ```rust
 use core::num::NonZeroU64;
 
@@ -28,33 +26,36 @@ use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Config, Driver, OpenOptions, SyncMode, WriteMode};
 
-let mut driver = Driver::new(Config::new())?;
-// On epoll and kqueue, each file call is a job of a blocking service, and on IOCP each file
-// call with no overlapped form.
-let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
-let service = Service::new(&budget, blocking::Config::new())?;
-driver.use_blocking(service.submitter());
-let path = std::env::temp_dir().join(format!("rsasync-file-{}", std::process::id()));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    // On epoll and kqueue, each file call is a job of a blocking service, and on IOCP each file
+    // call with no overlapped form.
+    let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new())?;
+    driver.use_blocking(service.submitter());
+    let path = std::env::temp_dir().join(format!("rsasync-file-{}", std::process::id()));
 
-let options = OpenOptions::new().read(true).write(true).create(true);
-let open = driver.open_file(&path, options)?;
-let file = run(&mut driver, open)???;
-let write = driver.write_at(&file, Lease::from(b"hello".to_vec()), 0, WriteMode::Plain)?;
-let (written, _lease) = run(&mut driver, write)??;
-assert_eq!(written?, 5);
-// The written bytes become durable.
-let sync = driver.sync(&file, SyncMode::Data)?;
-run(&mut driver, sync)???;
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let open = driver.open_file(&path, options)?;
+    let file = driver.block_on(open)???;
+    let write = driver.write_at(&file, Lease::from(b"hello".to_vec()), 0, WriteMode::Plain)?;
+    let (written, _lease) = driver.block_on(write)??;
+    assert_eq!(written?, 5);
+    // The written bytes become durable.
+    let sync = driver.sync(&file, SyncMode::Data)?;
+    driver.block_on(sync)???;
 
-// A read gives the exact count, which is fewer at the end of the file.
-let read = driver.read_at(&file, Backing::from(Vec::with_capacity(64)), 0)?;
-let (read, buffer) = run(&mut driver, read)??;
-assert_eq!((read?, buffer.bytes()), (5, &b"hello"[..]));
+    // A read gives the exact count, which is fewer at the end of the file.
+    let read = driver.read_at(&file, Backing::from(Vec::with_capacity(64)), 0)?;
+    let (read, buffer) = driver.block_on(read)??;
+    assert_eq!((read?, buffer.bytes()), (5, &b"hello"[..]));
 
-let close = driver.close_file(file)?;
-run(&mut driver, close)??;
-let unlink = driver.unlink(&path)?;
-run(&mut driver, unlink)???;
+    let close = driver.close_file(file)?;
+    driver.block_on(close)??;
+    let unlink = driver.unlink(&path)?;
+    driver.block_on(unlink)???;
+    Ok(())
+}
 ```
 
 `OpenOptions` sets the open. Its defaults are read only, the page cache, and mode `0o666`:
@@ -146,32 +147,41 @@ A read or write whose buffer, length, or offset does not have that alignment ref
 the buffer after its initialized bytes, so that part needs the alignment. Use a `Pool` whose slots
 have the alignment:
 
-<!-- The same text as the doctest of `rsasync::driver::Alignment`. Edit both. -->
 ```rust
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64};
 
+use rsasync::blocking::{self, Service};
 use rsasync::buffer::{Buffer as _, Pool};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Cache, Config, Driver, OpenOptions};
 
-let mut driver = Driver::new(Config::new())?;
-let path = std::env::temp_dir().join(format!("rsasync-direct-{}", std::process::id()));
-std::fs::write(&path, vec![7; 16384])?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new())?;
+    driver.use_blocking(service.submitter());
+    let path = std::env::temp_dir().join(format!("rsasync-direct-{}", std::process::id()));
+    std::fs::write(&path, vec![7; 16384])?;
 
-let open = driver.open_file(&path, OpenOptions::new().cache(Cache::Direct))?;
-let file = run(&mut driver, open)???;
-let alignment = file.alignment().expect("a direct-I/O file has its alignment");
-// Each slot starts at the memory alignment, and its size is a multiple of the offset
-// alignment.
-let align = alignment.memory().max(alignment.offset()) as usize;
-let slot = Layout::from_size_align(align.max(4096), align)?;
-let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-let mut pool = Pool::new(&budget, NonZeroU32::MIN, slot)?;
-let read = driver.read_at(&file, pool.acquire()?, 0)?;
-let (read, buffer) = run(&mut driver, read)??;
-assert_eq!(read?, slot.size());
-assert!(buffer.bytes().iter().all(|&byte| byte == 7));
+    let open = driver.open_file(&path, OpenOptions::new().cache(Cache::Direct))?;
+    let file = driver.block_on(open)???;
+    let alignment = file.alignment().expect("a direct-I/O file has its alignment");
+    // Each slot starts at the memory alignment, and its size is a multiple of the offset
+    // alignment.
+    let align = alignment.memory().max(alignment.offset()) as usize;
+    let slot = Layout::from_size_align(align.max(4096), align)?;
+    let mut pool = Pool::new(&budget, NonZeroU32::MIN, slot)?;
+    let read = driver.read_at(&file, pool.acquire()?, 0)?;
+    let (read, buffer) = driver.block_on(read)??;
+    assert_eq!(read?, slot.size());
+    assert!(buffer.bytes().iter().all(|&byte| byte == 7));
+
+    let close = driver.close_file(file)?;
+    driver.block_on(close)??;
+    std::fs::remove_file(&path)?;
+    Ok(())
+}
 ```
 
 ## Registered file buffers

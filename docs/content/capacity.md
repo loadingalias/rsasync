@@ -30,23 +30,26 @@ impl Server {
     }
 }
 
-// The application makes the one budget, and gives a clone to each library.
-let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-let server = Server { budget: budget.clone() };
-let cache = budget.clone(); // a second library
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The application makes the one budget, and gives a clone to each library.
+    let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+    let server = Server { budget: budget.clone() };
+    let cache = budget.clone(); // a second library
 
-let connection = server.accept()?;
-let entry = cache.reserve(40 * 1024)?;
-assert_eq!(budget.available(), 8 * 1024);
+    let connection = server.accept()?;
+    let entry = cache.reserve(40 * 1024)?;
+    assert_eq!(budget.available(), 8 * 1024);
 
-// The next connection does not fit. The refusal tells what is free, and nothing changes.
-let refused = server.accept().unwrap_err();
-assert_eq!((refused.requested, refused.available), (16 * 1024, 8 * 1024));
+    // The next connection does not fit. The refusal tells what is free, and nothing changes.
+    let refused = server.accept().unwrap_err();
+    assert_eq!((refused.requested, refused.available), (16 * 1024, 8 * 1024));
 
-// A release makes the units free again, one time.
-drop(entry);
-connection.release();
-assert_eq!(budget.available(), 64 * 1024);
+    // A release makes the units free again, one time.
+    drop(entry);
+    connection.release();
+    assert_eq!(budget.available(), 64 * 1024);
+    Ok(())
+}
 ```
 
 A `buffer::Pool` charges its slots, their entries, and its shared state when it is made
@@ -112,22 +115,25 @@ use core::num::NonZeroU64;
 
 use rsasync::capacity::Budget;
 
-let budget = Budget::new(NonZeroU64::new(1024 * 1024).unwrap());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(1024 * 1024).unwrap());
 
-// A session charges each frame to its credit, and keeps at most 64 KiB idle.
-let mut session = budget.credit(64 * 1024);
-for _ in 0..100 {
-    session.charge(512)?; // only the first charge takes units from the budget
+    // A session charges each frame to its credit, and keeps at most 64 KiB idle.
+    let mut session = budget.credit(64 * 1024);
+    for _ in 0..100 {
+        session.charge(512)?; // only the first charge takes units from the budget
+    }
+    assert_eq!(session.charged(), 100 * 512);
+
+    // The refund keeps 64 KiB idle, and they stay reserved in the budget.
+    session.refund(100 * 512)?;
+    assert_eq!(session.idle(), 64 * 1024);
+    assert_eq!(budget.available(), 1024 * 1024 - 64 * 1024);
+
+    drop(session);
+    assert_eq!(budget.available(), 1024 * 1024);
+    Ok(())
 }
-assert_eq!(session.charged(), 100 * 512);
-
-// The refund keeps 64 KiB idle, and they stay reserved in the budget.
-session.refund(100 * 512)?;
-assert_eq!(session.idle(), 64 * 1024);
-assert_eq!(budget.available(), 1024 * 1024 - 64 * 1024);
-
-drop(session);
-assert_eq!(budget.available(), 1024 * 1024);
 ```
 
 ## Zero and large totals
@@ -136,7 +142,6 @@ assert_eq!(budget.available(), 1024 * 1024);
 - The bound is a `NonZeroU64`. A bound above 2^61 - 1 counts as 2^61 - 1.
 - Units are `u64` on every target, also on 32-bit targets such as `wasm32`.
 
-## Check the examples and the concurrent code
+## Check the concurrent code
 
-`cargo xtask test` runs the examples of this page as doctests of `rsasync::capacity`.
 `cargo xtask explore -p rstypes` runs the races of releases, waits, and cancels (see [Explore concurrent code](concurrency-exploration.md)).

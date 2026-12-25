@@ -2,7 +2,6 @@
 //! values, and what the network does. A failure of one run in a thousand then comes back each time.
 //!
 //! ```
-//! // The same text as `docs/content/testing.md`, Test an application. Edit both.
 //! use std::time::Duration;
 //!
 //! use rsasync::clock::NativeClock;
@@ -137,7 +136,6 @@ pub fn run<R>(seed: u64, test: impl FnOnce() -> R) -> R {
 /// must not call another function of the runtime.
 ///
 /// ```
-/// // The same text as `docs/content/testing.md`, Test a network. Edit both.
 /// use std::error::Error;
 /// use std::net::{IpAddr, SocketAddr};
 /// use std::time::Duration;
