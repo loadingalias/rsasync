@@ -13,7 +13,7 @@ use std::os::windows::io::{AsRawSocket as _, RawSocket};
 use rssocket::{AF_INET, SockAddrInet};
 
 use super::{Overlapped, Port, idle, last_error, pointer, ring, sys, u32_len};
-use crate::buffer::{Backing, Buffer as _, Lease, Pool, PoolRefused};
+use crate::buffer::{Backing, Buffer as _, Lease, Pool, PoolError};
 use crate::capacity::{Budget, Permit};
 use crate::driver::out_of_memory;
 use crate::memory::items;
@@ -179,9 +179,9 @@ impl State {
             .reserve((size_of::<Self>() + size_of::<Overlapped>() + frames.size()) as u64)
             .map_err(|_| io::ErrorKind::QuotaExceeded)?;
         let mut pool = Pool::new(budget, slots, layout).map_err(|error| match error {
-            PoolRefused::Layout => io::ErrorKind::InvalidInput,
-            PoolRefused::Budget(_) => io::ErrorKind::QuotaExceeded,
-            PoolRefused::Allocation => io::ErrorKind::OutOfMemory,
+            PoolError::Layout => io::ErrorKind::InvalidInput,
+            PoolError::Budget(_) => io::ErrorKind::QuotaExceeded,
+            _ => io::ErrorKind::OutOfMemory,
         })?;
         let base = pool.acquire().expect("a new pool has a slot").as_ptr().cast_mut();
         let stride = layout.pad_to_align().size();

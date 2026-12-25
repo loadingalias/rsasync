@@ -1428,7 +1428,6 @@ fn file_syncs(backend: Backend, expected: Result<(), io::ErrorKind>) {
 #[cfg(movable_io)]
 fn worker_syncs(backend: crate::driver::Backend, scratch: &Scratch, expected: Result<(), io::ErrorKind>) {
     use crate::runtime::{Runtime, WorkerId};
-    use crate::task::Outcome;
 
     macro_rules! check {
         ($surface:ident, $root:ident) => {
@@ -1469,9 +1468,7 @@ fn worker_syncs(backend: crate::driver::Backend, scratch: &Scratch, expected: Re
     let root = scratch.0.clone();
     let movable = handle.spawn_movable(check!(movable, root)).unwrap();
     for task in [local, movable] {
-        let Outcome::Completed(path) = task.join_blocking() else {
-            panic!("the worker did not complete the syncs");
-        };
+        let path = task.join_blocking().unwrap();
         assert_eq!(fs::read(path).unwrap(), numbered(0, 8192));
     }
 }

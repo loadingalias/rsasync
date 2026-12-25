@@ -34,9 +34,9 @@ See [movable work](runtime.md#spawn-movable-work) for pool admission and schedul
 4. When the root future gives its output, `block_on` cancels each task that is still live. It
    returns after each of them ended.
 
-The owner stays on the thread that made it. `LocalOwner::new` refuses with `Refused::Zero` for zero
-slots, `Refused::TooLarge` for more than 2^16, `Refused::Budget` with the `Exhausted` value of the
-budget, or `Refused::Allocation`.
+The owner stays on the thread that made it. `LocalOwner::new` gives a `task::Error`: `Zero` for zero
+slots, `TooLarge` for more than 2^16, `Budget` with the `Exhausted` value of the budget, or
+`Allocation`.
 
 ## A spawn that has no capacity
 
@@ -69,7 +69,7 @@ This example fills the one slot of an owner, and gets the refusal of a second sp
 use core::num::NonZeroU64;
 
 use rsasync::capacity::Budget;
-use rsasync::task::{LocalOwner, Outcome, Reason, spawn_local};
+use rsasync::task::{LocalOwner, Reason, spawn_local};
 
 let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
 let mut owner = LocalOwner::new(&budget, 1)?;
@@ -80,12 +80,9 @@ let sum = owner.block_on(async {
     let refused = spawn_local(async { 3 }).unwrap_err();
     assert_eq!(refused.reason(), Reason::NoSlot);
     let _future = refused.into_inner();
-    match task.join().await {
-        Outcome::Completed(sum) => sum,
-        Outcome::Cancelled | Outcome::Panicked(_) | Outcome::OwnerFailed(_) => 0,
-    }
+    task.await
 });
-assert_eq!(sum, 4);
+assert_eq!(sum?, 4);
 ```
 
 ## The stack that a spawn and block_on need
@@ -112,30 +109,29 @@ To read the size of a future, use `core::mem::size_of_val(&future)` before the s
 
 ## Join and cancel
 
-A `JoinHandle` observes the outcome of its task:
+A `JoinHandle` is a future of `Result<T, JoinError>`, so `task.await?` gives the output of the task:
 
-- `join()` gives a future of the `Outcome`. `join_blocking()` waits on the calling thread: use it on
-  another thread, never on the thread of the owner, which then cannot poll the task.
+- `join_blocking()` waits on the calling thread: use it on another thread, never on the thread of
+  the owner, which then cannot poll the task.
 - A drop of the join handle does not cancel the task. The task runs on, and the owner drops its
   output.
-- The outcome of a task stays in the channel of its join handle, charged to the budget, until the
-  join takes it or the handle drops.
-- A join sees the outcome only after the owner freed the memory, the charge, and the slot of the
-  task. The join frees the channel of the outcome before it returns. So a spawn after a join
-  finds all of them free, also on an owner with one task slot.
+- The output of a task stays in the channel of its join handle, charged to the budget, until the
+  handle gives it or drops.
+- The handle gives the output only after the owner freed the memory, the charge, and the slot of
+  the task. It frees the channel of the output before it returns. So a spawn after a join finds all
+  of them free, also on an owner with one task slot.
 - A join handle can move to another thread if the output can.
 
-`JoinHandle::cancel_handle` gives a `CancelHandle`, which works from each thread. Its `cancel`
-requests the cancel of the task. The owner drops the future at a poll boundary, never during a
-poll: at the start of the next poll, or after the poll that runs now. A cancel after the task ended
-does nothing.
+`task.cancel()` requests the cancel of the task. `JoinHandle::cancel_handle` gives a `CancelHandle`,
+which can cancel the task from each thread. The owner drops the future at a poll boundary, never
+during a poll: at the start of the next poll, or after the poll that runs now. A cancel after the
+task ended does nothing.
 
-| `Outcome` | When |
+| `JoinError` | When |
 | --- | --- |
-| `Completed(output)` | The future gave its output |
 | `Cancelled` | A cancel was requested, or `block_on` ended: the owner dropped the future at a poll boundary |
 | `Panicked(panic)` | A poll of the future, or the drop of the future, panicked: the owner dropped the future. `Panic::into_payload` gives the payload |
-| `OwnerFailed(OwnerFailure)` | The owner dropped the future with no outcome, because `block_on` ended with a panic |
+| `OwnerFailed` | The owner dropped the future with no output, because `block_on` ended with a panic or its driver failed |
 
 When the root future panics, each live task ends with `OwnerFailed`, and the panic continues out of
 `block_on`. The owner can then run `block_on` again.

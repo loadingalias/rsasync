@@ -55,8 +55,8 @@ fn builder(config: Config) -> Builder {
     Runtime::builder()
         .driver(config)
         .receive_buffers(None)
-        .blocking(Some(blocking::Config::new().threads(2)))
-        .compute(Some(blocking::Config::new().threads(1)))
+        .blocking(blocking::Config::new().threads(2))
+        .compute(blocking::Config::new().threads(1))
 }
 
 /// Include the thread and its join in the cost of a root. No runtime starts in a child.

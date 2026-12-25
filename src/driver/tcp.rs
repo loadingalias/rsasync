@@ -377,7 +377,8 @@ mod sealed {
     }
 }
 
-/// The options of a TCP socket. `None` keeps the value of the system.
+/// The options of a TCP socket. `None` keeps the value of the system. A release can add an option, so
+/// end a literal with `..TcpOptions::default()`.
 ///
 /// [`Driver::bind`] and [`Driver::connect`] set them before the bind or the connect, as
 /// `reuse_port` and `only_v6` need. [`Driver::set_options`] sets them on a socket, and

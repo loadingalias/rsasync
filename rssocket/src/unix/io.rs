@@ -13,7 +13,7 @@ use super::sys::{
 };
 use crate::addr::{AF_INET, AF_INET6, SockAddrInet, SockAddrStorage};
 use crate::option::{get, set};
-use crate::udp::{Receive, Received, Refused, Transmit};
+use crate::udp::{Receive, Received, SendError, Transmit};
 
 #[cfg(linux_kernel)]
 mod linux;
@@ -43,7 +43,7 @@ pub fn configure(socket: BorrowedFd<'_>) -> io::Result<()> {
 }
 
 /// Turns the don't-fragment option on, which path MTU discovery needs: a datagram above the path
-/// MTU is refused with [`Refused::TooLarge`].
+/// MTU is refused with [`SendError::TooLarge`].
 pub fn set_dont_fragment(socket: BorrowedFd<'_>) -> io::Result<()> {
     let (ipv4, ipv6) = families(socket)?;
     #[cfg(linux_kernel)]
@@ -67,13 +67,13 @@ pub fn set_dont_fragment(socket: BorrowedFd<'_>) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// `WouldBlock` when the socket has no room, a [`Refused`] payload, or another error of
-/// `sendmsg`. On macOS, each segment size gives [`Refused::NoSegmentation`].
+/// `WouldBlock` when the socket has no room, a [`SendError`] payload, or another error of
+/// `sendmsg`. On macOS, each segment size gives [`SendError::NoSegmentation`].
 #[expect(unsafe_code, reason = "the message header names memory that lives during the call")]
 pub fn send(socket: BorrowedFd<'_>, transmit: &Transmit<'_>) -> io::Result<usize> {
     #[cfg(target_vendor = "apple")]
     if transmit.segment_size.is_some() {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, Refused::NoSegmentation));
+        return Err(io::Error::new(io::ErrorKind::Unsupported, SendError::NoSegmentation));
     }
     let (mut name, name_len) = name(transmit);
     let mut region = region(transmit.contents);
@@ -88,7 +88,7 @@ pub fn send(socket: BorrowedFd<'_>, transmit: &Transmit<'_>) -> io::Result<usize
         }
         match io::Error::last_os_error() {
             error if error.raw_os_error() == Some(EINTR) => {}
-            error => return Err(Refused::of_send(error, transmit.segment_size.is_some())),
+            error => return Err(SendError::of_send(error, transmit.segment_size.is_some())),
         }
     }
 }
@@ -212,8 +212,8 @@ impl Received {
     }
 }
 
-impl Refused {
-    /// The error of a send, with its [`Refused`] payload when it has one. `segmented` is whether
+impl SendError {
+    /// The error of a send, with its [`SendError`] payload when it has one. `segmented` is whether
     /// the send had a segment size. A completion backend that makes its own send gives the same
     /// error as [`send`].
     #[must_use]

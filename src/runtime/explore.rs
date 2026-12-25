@@ -1,6 +1,6 @@
 //! Shutdown races the last worker. Two callers compete for the last handle.
 
-use super::{Active, Drain, Handle, HandleRefused, Lifecycle};
+use super::{Active, Drain, Handle, HandleError, Lifecycle};
 use crate::sync::Arc;
 
 fn lifecycle() -> Arc<Lifecycle> {
@@ -44,9 +44,9 @@ fn only_one_caller_gets_the_last_handle_and_drop_returns_its_place() {
         let second = caller.join().unwrap();
         assert!(matches!(
             (first, second),
-            (Ok(_), Err(HandleRefused::TooMany)) | (Err(HandleRefused::TooMany), Ok(_))
+            (Ok(_), Err(HandleError::TooMany)) | (Err(HandleError::TooMany), Ok(_))
         ));
         let next = Handle::new(&state, None, None).unwrap();
-        assert!(matches!(next.try_clone(), Err(HandleRefused::TooMany)));
+        assert!(matches!(next.try_clone(), Err(HandleError::TooMany)));
     });
 }

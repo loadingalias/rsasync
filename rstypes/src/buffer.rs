@@ -1063,7 +1063,7 @@ mod pool;
 
 #[cfg(feature = "std")]
 pub use pool::LocalPool;
-pub use pool::{Arena, Arm, Pool, PoolEmpty, PoolRefused};
+pub use pool::{Arena, Arm, Pool, PoolEmpty, PoolError};
 
 #[cfg(test)]
 mod tests;

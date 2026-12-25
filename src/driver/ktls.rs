@@ -141,8 +141,8 @@ impl Driver {
     /// # Errors
     ///
     /// `InvalidData` when the receive direction has no keys in the kernel: nothing opened the bytes,
-    /// so the call drops them. [`ktls::Refused::KeyExpired`] while the direction waits for its next
-    /// keys ([`ktls::Refused::of`]). Else the error of the receive, such as `EBADMSG` for a record
+    /// so the call drops them. [`ktls::Error::KeyExpired`] while the direction waits for its next
+    /// keys ([`ktls::Error::of`]). Else the error of the receive, such as `EBADMSG` for a record
     /// that does not open.
     pub fn received_record<R: AsMut<ReadHalf> + ?Sized>(
         &mut self,

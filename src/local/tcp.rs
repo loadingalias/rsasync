@@ -126,12 +126,10 @@ impl TcpListener {
     ///
     /// # Errors
     ///
-    /// A refusal, with the listener, when the driver has no room for the operation or when no
-    /// driver runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_listener)
-            .map_err(|refused| refused.map(|inner| Self { inner }))
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The listener then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        self.inner.close(Driver::close_listener)
     }
 }
 
@@ -237,7 +235,8 @@ impl TcpStream {
     /// use rsasync::driver::TcpOptions;
     /// use rsasync::local::{TcpListener, TcpStream};
     /// use rsasync::runtime::{Runtime, WorkerId};
-    /// use rsasync::task::Outcome;
+    ///
+    /// type Error = Box<dyn std::error::Error + Send + Sync>;
     ///
     /// let runtime = Runtime::builder().local_workers(1).build()?;
     /// let mut handle = runtime.handle()?;
@@ -248,23 +247,23 @@ impl TcpStream {
     ///     let mut client = connect.await??;
     ///
     ///     // The acceptor gives the connection to worker 0, which echoes one message.
-    ///     let fd = accepted.into_fd()?;
+    ///     let fd = accepted.into_fd().map_err(|refused| refused.reason())?;
     ///     let echo = handle.spawn_on(WorkerId::new(0), move || async move {
-    ///         let mut stream = TcpStream::adopt(fd).ok()?;
-    ///         let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64))).ok()?.await.ok()?;
-    ///         let bytes = buffer.bytes()[..received.ok()?].to_vec();
-    ///         let (sent, _lease) = stream.send(Lease::from(bytes)).ok()?.await.ok()?;
-    ///         sent.ok()
+    ///         let mut stream = TcpStream::adopt(fd)?;
+    ///         let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+    ///         received?;
+    ///         let (sent, _lease) = stream.send(Lease::from(buffer))?.await?;
+    ///         Ok::<_, Error>(sent?)
     ///     })?;
     ///
     ///     client.send(Lease::from(b"ping".to_vec()))?.await?.0?;
     ///     let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
     ///     assert_eq!(&buffer.bytes()[..received?], b"ping");
-    ///     assert!(matches!(echo.join().await, Outcome::Completed(Some(4))));
+    ///     assert_eq!(echo.await??, 4);
     ///     client.close()?.await?;
-    ///     Ok::<(), Box<dyn std::error::Error>>(())
+    ///     Ok::<(), Error>(())
     /// })??;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # Ok::<(), Error>(())
     /// ```
     ///
     /// # Errors
@@ -338,7 +337,7 @@ impl TcpStream {
     /// use rsasync::driver::{SendLimits, TcpOptions};
     /// use rsasync::local::{TcpListener, TcpStream};
     /// use rsasync::runtime::Runtime;
-    /// use rsasync::task::{self, Outcome};
+    /// use rsasync::task;
     ///
     /// let runtime = Runtime::builder().build()?;
     /// runtime.block_on(async {
@@ -365,10 +364,7 @@ impl TcpStream {
     ///     assert_eq!(&buffer.bytes()[..received?], b"hello");
     ///
     ///     client.send_all(Lease::from(b"ping".to_vec()))?.await?.0?;
-    ///     let Outcome::Completed(request) = request.join().await else {
-    ///         return Err("the task ended with no output".into());
-    ///     };
-    ///     assert_eq!(request??.bytes(), b"ping");
+    ///     assert_eq!(request.await???.bytes(), b"ping");
     ///     Ok::<(), Box<dyn std::error::Error>>(())
     /// })??;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -768,10 +764,10 @@ impl TcpStream {
     ///
     /// # Errors
     ///
-    /// A refusal, with the stream, when the driver has no room for the operation or when no driver
-    /// runs on this thread.
-    pub fn close(mut self) -> Result<Operation<'static, Closed>, Refused<Self>> {
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The stream then closes as at its drop, with no report.
+    pub fn close(mut self) -> Result<Operation<'static, Closed>, Reason> {
         self.end_polled();
-        self.inner.close(Driver::close).map_err(|refused| refused.map(Self::of))
+        self.inner.close(Driver::close)
     }
 }

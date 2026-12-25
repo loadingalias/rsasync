@@ -13,7 +13,7 @@ use std::os::windows::io::OwnedHandle as End;
 
 use super::{Homed, Operation, submit};
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Cleanup, Closed, Driver, Refused, Regions};
+use crate::driver::{self, Cleanup, Closed, Driver, Reason, Refused, Regions};
 
 /// The read end of a pipe, whose home is the driver of the owner of this thread.
 ///
@@ -61,12 +61,10 @@ impl PipeReader {
     ///
     /// # Errors
     ///
-    /// A refusal, with the read end, when the driver has no room for the operation or when no
-    /// driver runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_reader)
-            .map_err(|refused| refused.map(|inner| Self { inner }))
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The read end then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        self.inner.close(Driver::close_reader)
     }
 }
 
@@ -141,9 +139,7 @@ impl PipeWriter {
     /// # Errors
     ///
     /// As for [`PipeReader::close`].
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_writer)
-            .map_err(|refused| refused.map(|inner| Self { inner }))
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        self.inner.close(Driver::close_writer)
     }
 }

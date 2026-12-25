@@ -272,10 +272,9 @@ impl UdpSocket {
     ///
     /// # Errors
     ///
-    /// A refusal, with the socket, when the driver has no room for the operation or when no driver
-    /// runs on this thread.
-    #[expect(clippy::result_large_err, reason = "a refusal gives the caller its socket back")]
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The socket then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
         let Self {
             caller,
             selected,
@@ -284,14 +283,7 @@ impl UdpSocket {
         } = self;
         // The kept operations end before the close.
         drop((caller, selected, send));
-        inner.close(Driver::close_udp).map_err(|refused| {
-            refused.map(|inner| Self {
-                caller: None,
-                selected: None,
-                send: None,
-                inner,
-            })
-        })
+        inner.close(Driver::close_udp)
     }
 }
 

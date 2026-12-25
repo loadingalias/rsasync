@@ -33,7 +33,7 @@ use rsasync::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use rsasync::driver::{Backend, Config, TcpOptions};
 use rsasync::local::{ReadHalf, TcpStream, WriteHalf};
 use rsasync::runtime::{ChaCha20Rng, Placement, Runtime, Selection, WorkerId};
-use rsasync::task::{self, Outcome};
+use rsasync::task;
 
 use crate::histogram::Histogram;
 use crate::value;
@@ -218,11 +218,7 @@ pub(crate) fn run(plan: Plan) -> Result<(), String> {
     }
     let mut total = Stats::default();
     for task in workers {
-        match task.join_blocking() {
-            Outcome::Completed(Ok(stats)) => total.merge(&stats),
-            Outcome::Completed(Err(error)) => return Err(error),
-            _ => return Err("a worker did not complete".to_owned()),
-        }
+        total.merge(&task.join_blocking().map_err(|error| format!("a worker: {error}"))??);
     }
     let seconds = plan.window.as_secs_f64();
     #[expect(clippy::cast_precision_loss, reason = "a count of responses is far below 2^52")]
@@ -319,14 +315,9 @@ async fn worker(plan: Plan, index: u32, start: Instant) -> Result<Stats, String>
         connections.push(task);
     }
     for connection in connections {
-        match connection.join().await {
-            Outcome::Completed(result) => result?,
-            _ => return Err("a client task did not complete".into()),
-        }
+        connection.await.map_err(|error| format!("a client task: {error}"))??;
     }
-    if !matches!(pace.join().await, Outcome::Completed(())) {
-        return Err("the pacer did not complete".into());
-    }
+    pace.await.map_err(|error| format!("the pacer: {error}"))?;
     Rc::try_unwrap(stats)
         .map(RefCell::into_inner)
         .map_err(|_| "a task still holds the measurements".to_owned())

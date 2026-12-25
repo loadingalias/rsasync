@@ -40,9 +40,9 @@ use crate::driver::Backend;
 use crate::driver::tests::interrupts;
 use crate::driver::{Config, Driver};
 use crate::table::tests::allocations;
+use crate::task::spawn_local;
 #[cfg(unix)]
 use crate::task::tests::yield_once;
-use crate::task::{Outcome, spawn_local};
 
 fn owner(slots: usize) -> RingOwner {
     let slots = u32::try_from(slots).unwrap();
@@ -132,7 +132,7 @@ fn a_burst_of_wakes_from_threads_with_no_ring_signals_once_for_each_batch() {
                 assert_eq!(allocations, 0);
                 assert_eq!(take(&interrupts), 1);
                 for task in tasks {
-                    assert_matches!(task.join().await, Outcome::Completed(()));
+                    assert_matches!(task.await, Ok(()));
                 }
             }
         }))
@@ -160,7 +160,7 @@ fn a_wake_from_a_thread_with_a_ring_ends_the_wait_of_its_home_by_a_message() {
                 wakers.send(receiver.try_iter().collect()).unwrap();
                 // The owner waits in its ring until the wakes come.
                 for task in tasks {
-                    assert_matches!(task.join().await, Outcome::Completed(()));
+                    assert_matches!(task.await, Ok(()));
                 }
                 take(&interrupts)
             }))
@@ -207,10 +207,10 @@ fn a_wake_from_a_blocking_service_thread_reaches_its_home() {
                 waiter.wait().await
             })
             .unwrap();
-            task.join().await
+            task.await
         }))
         .unwrap();
-    assert_matches!(outcome, Outcome::Completed(Ok(5)));
+    assert_matches!(outcome, Ok(Ok(5)));
     service.teardown();
 }
 
@@ -258,7 +258,7 @@ fn a_busy_owner_completes_a_burst_and_a_close_while_its_task_runs() {
             let (burst, close) = (burst.await.unwrap(), close.await.unwrap());
             let at = rounds.get();
             done.set(true);
-            assert_matches!(busy.join().await, Outcome::Completed(()));
+            assert_matches!(busy.await, Ok(()));
             ((burst.0.unwrap(), burst.1.bytes().to_vec(), close.0.unwrap()), at)
         }))
         .unwrap();

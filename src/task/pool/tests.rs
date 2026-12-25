@@ -19,8 +19,8 @@ use crate::capacity::Budget;
 #[cfg(unix)]
 use crate::driver::TcpOptions;
 use crate::driver::{Backend, Config};
-use crate::runtime::{Outcome as WorkerOutcome, Runtime};
-use crate::task::{JoinHandle, Outcome, POOL, Reason, spawn_local, spawn_movable, spawn_movable_spread};
+use crate::runtime::{Outcome, Runtime};
+use crate::task::{JoinError, JoinHandle, POOL, Reason, spawn_local, spawn_movable, spawn_movable_spread};
 
 /// The pool of this thread: a worker of a runtime with movable workers.
 fn current() -> Arc<Pool> {
@@ -79,7 +79,7 @@ fn a_refused_movable_spawn_gives_its_future_back() {
     assert_eq!(runtime.block_on(refused.into_inner()).unwrap(), 2);
     let report = runtime.shutdown();
     assert_eq!(report.movable_cancelled(), 1);
-    assert_matches!(held.join_blocking(), Outcome::Cancelled);
+    assert_matches!(held.join_blocking(), Err(JoinError::Cancelled));
     let _all = budget.reserve(budget.available()).unwrap();
     let refused = handle.spawn_movable(async { 3 }).unwrap_err();
     assert_eq!(
@@ -131,12 +131,12 @@ fn idle_workers_steal_an_imbalanced_load_and_each_poll_runs_at_the_location_of_i
                     tasks.push(task);
                 }
                 for task in tasks {
-                    assert_matches!(task.join().await, Outcome::Completed(()));
+                    assert_matches!(task.await, Ok(()));
                 }
             })
             .unwrap()
     };
-    assert_matches!(producer.join_blocking(), Outcome::Completed(()));
+    assert_matches!(producer.join_blocking(), Ok(()));
     let lanes = lanes.lock().unwrap();
     assert!(lanes.len() > TASKS, "most polls had their check: {}", lanes.len());
     let ran = (0..WORKERS).filter(|worker| lanes.contains(worker)).count();
@@ -151,19 +151,16 @@ fn idle_workers_steal_an_imbalanced_load_and_each_poll_runs_at_the_location_of_i
 fn a_movable_task_ends_with_each_outcome_of_a_local_task() {
     let runtime = Runtime::builder().movable_workers(2).build().unwrap();
     let handle = runtime.handle().unwrap();
-    assert_matches!(
-        handle.spawn_movable(async { 7 }).unwrap().join_blocking(),
-        Outcome::Completed(7)
-    );
+    assert_matches!(handle.spawn_movable(async { 7 }).unwrap().join_blocking(), Ok(7));
     let panicked = handle
         .spawn_movable(async { panic!("the poll of a movable task panics") })
         .unwrap();
-    assert_matches!(panicked.join_blocking(), Outcome::Panicked(_));
+    assert_matches!(panicked.join_blocking(), Err(JoinError::Panicked(_)));
 
     let waiting = handle.spawn_movable(pending::<()>()).unwrap();
     let cancel = waiting.cancel_handle();
     std::thread::spawn(move || cancel.cancel()).join().unwrap();
-    assert_matches!(waiting.join_blocking(), Outcome::Cancelled);
+    assert_matches!(waiting.join_blocking(), Err(JoinError::Cancelled));
 
     // The drop of a join handle does not cancel its task.
     let (sender, receiver) = mpsc::channel();
@@ -172,14 +169,14 @@ fn a_movable_task_ends_with_each_outcome_of_a_local_task() {
 
     let live = handle.spawn_movable(pending::<()>()).unwrap();
     let report = runtime.shutdown();
-    assert_matches!(live.join_blocking(), Outcome::Cancelled);
+    assert_matches!(live.join_blocking(), Err(JoinError::Cancelled));
     assert_eq!(report.movable_cancelled(), 1);
     assert_eq!(report.workers().len(), 2);
     assert!(
         report
             .workers()
             .iter()
-            .all(|worker| *worker.outcome() == WorkerOutcome::Joined)
+            .all(|worker| *worker.outcome() == Outcome::Joined)
     );
 }
 
@@ -215,8 +212,8 @@ fn a_spawn_from_another_thread_runs_while_the_queue_of_its_worker_never_empties(
             .spawn_movable(async move { done.store(1, Ordering::Release) })
             .unwrap()
     };
-    assert_matches!(late.join_blocking(), Outcome::Completed(()));
-    assert_matches!(busy.join_blocking(), Outcome::Completed(()));
+    assert_matches!(late.join_blocking(), Ok(()));
+    assert_matches!(busy.join_blocking(), Ok(()));
     drop(handle);
     drop(runtime.shutdown());
 }
@@ -378,7 +375,7 @@ fn a_movable_task_that_a_local_task_makes_ready_runs_while_the_next_local_task_h
                 drop(spawn_local(async move { held.send(hold_until(&ran)).unwrap() }).unwrap());
             })
         };
-        assert_matches!(start.unwrap().join_blocking(), Outcome::Completed(()));
+        assert_matches!(start.unwrap().join_blocking(), Ok(()));
         assert!(
             result.recv().unwrap(),
             "on {backend:?}, the ready movable task waited for the whole hold of its worker, with an idle worker"
@@ -407,7 +404,7 @@ fn a_movable_task_that_a_poll_makes_ready_runs_while_that_poll_holds_the_worker(
         };
         assert_matches!(
             holder.unwrap().join_blocking(),
-            Outcome::Completed(true),
+            Ok(true),
             "on {backend:?}, the ready movable task waited for the whole poll that made it ready, with an idle worker"
         );
         drop(handle);
@@ -439,7 +436,7 @@ fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_tha
         let pool = {
             let (pool, given) = mpsc::channel();
             let task = handle.spawn_movable(async move { pool.send(current()).unwrap() });
-            assert_matches!(task.unwrap().join_blocking(), Outcome::Completed(()));
+            assert_matches!(task.unwrap().join_blocking(), Ok(()));
             given.recv().unwrap()
         };
         wait_idle(&pool, backend);
@@ -454,7 +451,7 @@ fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_tha
         };
         assert_matches!(
             holder.unwrap().join_blocking(),
-            Outcome::Completed(true),
+            Ok(true),
             "on {backend:?}, the ready movable task waited for the whole poll that made it ready, after the pool was idle"
         );
         drop(pool);
@@ -499,7 +496,7 @@ fn a_movable_task_that_a_poll_makes_ready_after_a_completion_of_its_worker_runs_
         peer.write_all(&[1]).unwrap();
         assert_matches!(
             holder.unwrap().join_blocking(),
-            Outcome::Completed(true),
+            Ok(true),
             "on {backend:?}, the ready movable task waited for the whole poll that made it ready, after a completion of its worker"
         );
         drop(pool);
@@ -534,7 +531,7 @@ fn two_movable_tasks_that_a_poll_makes_ready_run_on_parked_workers_while_that_po
         };
         assert_matches!(
             holder.unwrap().join_blocking(),
-            Outcome::Completed(true),
+            Ok(true),
             "on {backend:?}, the second ready task waited for the whole poll of the worker that made it ready"
         );
         assert!(
@@ -606,7 +603,7 @@ fn a_spread_spawn_makes_its_first_poll_on_a_parked_worker_and_a_spawn_on_the_wor
                         .unwrap_or_else(|_| panic!("on {backend:?}, a {place:?} task made no first poll"))
                 })
                 .collect();
-            assert_matches!(accepts.join_blocking(), Outcome::Completed(()));
+            assert_matches!(accepts.join_blocking(), Ok(()));
             match place {
                 Place::Spread => {
                     assert!(

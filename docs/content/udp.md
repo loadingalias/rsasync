@@ -27,7 +27,7 @@ one time. Each direction runs one operation at a time, as on a TCP stream.
 Use a UDP receive for a UDP read half. A stream receive on a UDP socket or a UDP receive on a stream returns `Reason::Unsupported`.
 
 `rsasync::udp` is the `udp` module of `rssocket`, whose types the UDP operations use: `Ecn`,
-`Received`, `Metadata`, `ScopedIp`, and `Refused`. `Received` gives `len`, the peer address
+`Received`, `Metadata`, `ScopedIp`, and `SendError`. `Received` gives `len`, the peer address
 `source`, `truncated`, and `metadata` with the ECN codepoint, the local destination address, and
 the segment size of a coalesced receive. The local destination address of a link-local datagram
 keeps the index of its interface ([local addresses and their zones](datagram-io.md#local-addresses-and-their-zones)).
@@ -73,7 +73,7 @@ the kernel has the bind operation (Linux 6.11 and later), and as a system call e
 | --- | --- |
 | `only_v6`, `send_buffer`, `receive_buffer`, `reuse_port` | As in `TcpOptions`. Linux doubles the buffer sizes, and macOS and Windows keep them |
 | `metadata` | Each receive reports the ECN codepoint and the local destination address |
-| `dont_fragment` | A datagram above the path MTU is refused with `Refused::TooLarge`, which path MTU discovery needs |
+| `dont_fragment` | A datagram above the path MTU is refused with `udp::SendError::TooLarge`, which path MTU discovery needs |
 | `gro` | One receive can give several datagrams of one peer, with their segment size. macOS has no coalesced receive, so there the bind gives `Unsupported` |
 
 ## Send a datagram
@@ -86,7 +86,7 @@ datagram came to.
 With a `segment_size`, the datagram is a batch of segments: the kernel or the device sends one
 datagram for each segment, the last one can be shorter. The send is accepted or refused as a
 whole, so the count is each segment or an error. A path that cannot segment gives
-`Refused::NoSegmentation`, and none of the segments went: send them as separate datagrams with
+`udp::SendError::NoSegmentation`, and none of the segments went: send them as separate datagrams with
 `Driver::send_batch`, and use no segment size on that path again. macOS has no segmentation offload,
 so there each send with a segment size gives `NoSegmentation`, and a batch ends before its first
 datagram with a segment size ([the kqueue backend](kqueue.md#udp-has-no-segmentation-offload)).

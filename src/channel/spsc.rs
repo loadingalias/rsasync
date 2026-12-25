@@ -100,7 +100,7 @@ use core::task::{Context, Poll, Waker};
 
 use alloc::boxed::Box;
 
-use super::{Aborted, Closed, Refused, ReserveError, SendError, TryRecvError, TrySendError};
+use super::{Aborted, Closed, Error, ReserveError, SendError, TryRecvError, TrySendError};
 use crate::capacity::{Budget, Permit};
 use crate::memory::items;
 use crate::sync::{
@@ -238,10 +238,10 @@ unsafe impl<T: Send> Sync for Shared<T> {}
 /// use core::num::NonZeroU64;
 ///
 /// use rsasync::capacity::Budget;
-/// use rsasync::channel::{Refused, TryRecvError, spsc};
+/// use rsasync::channel::{Error, TryRecvError, spsc};
 ///
 /// let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-/// assert_eq!(spsc::channel::<u64>(&budget, 0).unwrap_err(), Refused::Zero);
+/// assert_eq!(spsc::channel::<u64>(&budget, 0).unwrap_err(), Error::Zero);
 ///
 /// let (mut sender, mut receiver) = spsc::channel(&budget, 2)?;
 /// sender.try_send(1)?;
@@ -255,22 +255,22 @@ unsafe impl<T: Send> Sync for Shared<T> {}
 /// assert_eq!(receiver.try_recv(), Err(TryRecvError::Closed));
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
-pub fn channel<T>(budget: &Budget, capacity: u32) -> Result<(Sender<T>, Receiver<T>), Refused> {
+pub fn channel<T>(budget: &Budget, capacity: u32) -> Result<(Sender<T>, Receiver<T>), Error> {
     if capacity == 0 {
-        return Err(Refused::Zero);
+        return Err(Error::Zero);
     }
     if capacity > MAX_CAPACITY {
-        return Err(Refused::TooLarge);
+        return Err(Error::TooLarge);
     }
-    let slots = Layout::array::<Slot<T>>(capacity as usize).map_err(|_| Refused::TooLarge)?;
+    let slots = Layout::array::<Slot<T>>(capacity as usize).map_err(|_| Error::TooLarge)?;
     let charge = slots
         .size()
         .checked_add(arc_size::<Shared<T>>())
         .and_then(|size| u64::try_from(size).ok())
-        .ok_or(Refused::TooLarge)?;
-    let charge = budget.reserve(charge).map_err(Refused::Budget)?;
+        .ok_or(Error::TooLarge)?;
+    let charge = budget.reserve(charge).map_err(Error::Budget)?;
 
-    let slots = items(capacity, |_| UnsafeCell::new(MaybeUninit::uninit())).map_err(|_| Refused::Allocation)?;
+    let slots = items(capacity, |_| UnsafeCell::new(MaybeUninit::uninit())).map_err(|_| Error::Allocation)?;
     let shared = try_arc(Shared {
         written: End::new(),
         read: End::new(),
@@ -278,7 +278,7 @@ pub fn channel<T>(budget: &Budget, capacity: u32) -> Result<(Sender<T>, Receiver
         capacity,
         _charge: charge,
     })
-    .map_err(|_| Refused::Allocation)?;
+    .map_err(|_| Error::Allocation)?;
     let sender = Sender {
         shared: Arc::clone(&shared),
         written: 0,

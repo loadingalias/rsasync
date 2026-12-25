@@ -36,7 +36,7 @@ use crate::driver::{ChildOptions, End, Escalation, Regions, Signal, SignalChildE
 use crate::runtime::{Runtime, WorkerId};
 use crate::sync::Arc;
 use crate::task::tests::{next_wake, wake_after, yield_once};
-use crate::task::{self, JoinHandle, Outcome};
+use crate::task::{self, JoinError, JoinHandle};
 
 /// The prefix of the name of a pipe.
 #[cfg(target_os = "windows")]
@@ -179,9 +179,7 @@ fn a_task_that_another_worker_takes_during_its_receive_gets_the_bytes_on_that_wo
     let mut client = client(&addressed);
     waiting.recv().unwrap();
     client.write_all(b"ping").unwrap();
-    let Outcome::Completed((received, bytes, elsewhere)) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let (received, bytes, elsewhere) = task.join_blocking().unwrap();
     assert_eq!((received, bytes.as_slice()), (4, b"ping".as_slice()));
     assert!(elsewhere, "the other worker took the result");
 }
@@ -256,9 +254,7 @@ fn a_movable_task_adopts_a_connected_socket_that_the_caller_also_holds(backend: 
         io::ErrorKind::WouldBlock,
         "the receive took the bytes"
     );
-    let Outcome::Completed(sent) = task.join_blocking() else {
-        panic!("the task did not complete");
-    };
+    let sent = task.join_blocking().unwrap();
     #[cfg(unix)]
     assert!((1..SENT_MAX).contains(&sent), "{sent} of {SENT_MAX} bytes");
     #[cfg(target_os = "windows")]
@@ -299,9 +295,7 @@ fn a_movable_stream_gives_the_addresses_that_its_peer_sees(backend: Backend) {
             (accepted, connected)
         })
         .unwrap();
-    let Outcome::Completed((accepted, connected)) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let (accepted, connected) = task.join_blocking().unwrap();
     assert_eq!(accepted.0, accepted.1);
     assert_eq!(connected.0, connected.1);
 }
@@ -330,9 +324,7 @@ fn the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection(backen
             peer
         })
         .unwrap();
-    let Outcome::Completed(mut peer) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let mut peer = task.join_blocking().unwrap();
     let next = peer.read(&mut [0; 1]);
     assert_eq!(next.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 }
@@ -361,10 +353,7 @@ fn a_remote_drop_resets_the_peer_without_another_turn_from_the_caller(backend: B
     let slot = core::alloc::Layout::from_size_align(64, 64).unwrap();
     let runtime = Runtime::builder()
         .movable_workers(1)
-        .receive_buffers(Some(crate::runtime::ReceiveBuffers::new(
-            core::num::NonZeroU32::MIN,
-            slot,
-        )))
+        .receive_buffers(crate::runtime::ReceiveBuffers::new(core::num::NonZeroU32::MIN, slot))
         .driver(Config::new().backend(backend).operations(1))
         .build()
         .unwrap();
@@ -390,9 +379,7 @@ fn a_remote_drop_resets_the_peer_without_another_turn_from_the_caller(backend: B
                 stream
             })
             .unwrap();
-        let Outcome::Completed(stream) = task.join_blocking() else {
-            panic!("the receive did not start");
-        };
+        let stream = task.join_blocking().unwrap();
         if send {
             peer.write_all(b"x").unwrap();
             received.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -415,7 +402,7 @@ fn a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(b
     let buffers = crate::runtime::ReceiveBuffers::new(core::num::NonZeroU32::new(4).unwrap(), slot);
     let runtime = Runtime::builder()
         .movable_workers(1)
-        .receive_buffers(Some(buffers))
+        .receive_buffers(buffers)
         .driver(Config::new().backend(backend))
         .build()
         .unwrap();
@@ -460,9 +447,7 @@ fn a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(b
             received
         })
         .unwrap();
-    let Outcome::Completed(received) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let received = task.join_blocking().unwrap();
     assert_eq!(received, b"data");
 }
 
@@ -576,9 +561,7 @@ fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves(backend:
     reading.recv().unwrap();
     let mut bytes = alloc::vec![0; total];
     client.read_exact(&mut bytes).unwrap();
-    let Outcome::Completed((end, accepted)) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let (end, accepted) = task.join_blocking().unwrap();
     assert!(bytes == numbered(0, total), "the peer read other bytes");
     assert_eq!((end, accepted), (total as u64, total as u64));
 }
@@ -618,7 +601,7 @@ fn a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once(back
         })
         .unwrap();
     let _client = client(&addressed);
-    assert!(matches!(task.join_blocking(), Outcome::Completed(())));
+    assert!(matches!(task.join_blocking(), Ok(())));
     assert_eq!(crate::driver::tests::taken(&log), ["released"; 3]);
 }
 
@@ -641,7 +624,7 @@ fn a_wake_from_no_worker_goes_to_the_worker_that_waits_and_not_to_one_that_runs_
             }
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
 }
 
 /// R402: a cancel on another worker reaches the home of the operation, which ends it. The peer
@@ -670,7 +653,7 @@ fn a_cancel_on_another_worker_ends_the_receive_at_its_home(backend: Backend) {
         })
         .unwrap();
     let _client = client(&addressed);
-    assert_matches!(task.join_blocking(), Outcome::Completed((Some(ECANCELED), 0, true)));
+    assert_matches!(task.join_blocking(), Ok((Some(ECANCELED), 0, true)));
 }
 
 /// R402: a close on another worker cancels the receive at its home, ends after it, and closes the
@@ -693,7 +676,7 @@ fn a_close_on_another_worker_ends_the_receive_at_its_home_and_closes_the_socket(
         })
         .unwrap();
     let mut client = client(&addressed);
-    assert_matches!(task.join_blocking(), Outcome::Completed(SendCount::Settled));
+    assert_matches!(task.join_blocking(), Ok(SendCount::Settled));
     assert_eq!(
         client.read(&mut [0; 1]).unwrap(),
         0,
@@ -734,9 +717,7 @@ fn a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_futu
     // bytes come.
     thread::sleep(Duration::from_millis(100));
     client.write_all(b"ping").unwrap();
-    let Outcome::Completed((bytes, took_over, elsewhere)) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let (bytes, took_over, elsewhere) = task.join_blocking().unwrap();
     assert_eq!(bytes, b"ping");
     assert!(took_over, "the second receive has the identity of the first");
     assert!(elsewhere, "the other worker took the result");
@@ -780,9 +761,7 @@ fn a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_recei
             // The other task waits, and it holds no lock of the stream.
             let end = stream.lock().unwrap().admit(Lease::from(b"response".to_vec())).unwrap();
             admits.send(()).unwrap();
-            let Outcome::Completed(received) = waiter.join().await else {
-                panic!("the task that waits in the receive completes");
-            };
+            let received = waiter.await.unwrap();
             let received = received.unwrap().unwrap().bytes().to_vec();
             (received, polls.load(Ordering::Relaxed), end)
         })
@@ -793,9 +772,7 @@ fn a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_recei
     client.read_exact(&mut response).unwrap();
     assert_eq!(&response, b"response");
     client.write_all(b"request").unwrap();
-    let Outcome::Completed((received, polls, end)) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let (received, polls, end) = task.join_blocking().unwrap();
     assert_eq!((received.as_slice(), end), (b"request".as_slice(), 8));
     assert_eq!(polls, 2, "one poll waits, and one takes the bytes");
 }
@@ -832,7 +809,7 @@ fn the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_o
     let mut client = client(&addressed);
     waiting.recv().unwrap();
     client.write_all(b"abc").unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(bytes) if bytes == b"abc");
+    assert_matches!(task.join_blocking(), Ok(bytes) if bytes == b"abc");
 }
 
 /// Stop the local worker in the poll that drops the first send. No other worker drives its
@@ -874,7 +851,7 @@ fn dropped_send(
     let stream = take.recv_timeout(LIMIT).unwrap();
     let resume = async move {
         release.send(()).unwrap();
-        assert_matches!(first.join().await, Outcome::Completed(()));
+        assert_matches!(first.await, Ok(()));
     };
     (runtime, peer, stream, resume)
 }
@@ -910,7 +887,7 @@ fn the_home_of_a_movable_send_of_each_byte_sends_the_rest_also_after_its_drop(ba
     peer.read_exact(&mut received).unwrap();
     assert!(received[..2 * LEN] == numbered(0, 2 * LEN), "the peer read other bytes");
     assert_eq!(&received[2 * LEN..], b"next");
-    assert_matches!(server.join_blocking(), Outcome::Completed(()));
+    assert_matches!(server.join_blocking(), Ok(()));
 }
 
 /// The second worker waits for the completion of the dropped send before it sends its bytes.
@@ -930,7 +907,7 @@ fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backe
     let mut bytes = [0; 11];
     client.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"firstsecond");
-    assert_matches!(task.join_blocking(), Outcome::Completed(6));
+    assert_matches!(task.join_blocking(), Ok(6));
 }
 
 /// A local task holds the home of a receive in one poll of 100 ms, and the other worker is parked.
@@ -959,9 +936,7 @@ fn a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread(backend: 
     held.recv().unwrap();
     let sent = Instant::now();
     client.write_all(b"abc").unwrap();
-    let Outcome::Completed((received, at)) = task.join_blocking() else {
-        panic!("the task did not complete");
-    };
+    let (received, at) = task.join_blocking().unwrap();
     assert_eq!(received, 3);
     let waited = at - sent;
     assert!(
@@ -1013,7 +988,7 @@ fn a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_
                 }
                 task::with_driver((), |_driver, ()| ()).unwrap();
             }
-            receiver.unwrap().join().await
+            receiver.unwrap().await
         })
         .unwrap();
     let address = addressed.recv().unwrap();
@@ -1026,7 +1001,7 @@ fn a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_
     held.recv().unwrap();
     let sent = Instant::now();
     measured.write_all(b"abc").unwrap();
-    let Outcome::Completed(Outcome::Completed((received, at))) = task.join_blocking() else {
+    let Ok(Ok((received, at))) = task.join_blocking() else {
         panic!("a task did not complete");
     };
     assert_eq!(received, 3);
@@ -1052,7 +1027,7 @@ fn a_stream_goes_on_in_another_runtime_after_the_end_of_its_readiness_queue(back
     });
     let mut client = client(&addressed);
     let mut stream = stream.recv().unwrap();
-    assert_matches!(start.unwrap().join_blocking(), Outcome::Completed(()));
+    assert_matches!(start.unwrap().join_blocking(), Ok(()));
     let (waits, waiting) = mpsc::channel();
     let task = second.handle().unwrap().spawn_movable(async move {
         let mut receive = stream.recv(buffer(64)).unwrap();
@@ -1067,7 +1042,7 @@ fn a_stream_goes_on_in_another_runtime_after_the_end_of_its_readiness_queue(back
     drop(first.shutdown());
     waiting.recv().unwrap();
     client.write_all(b"abc").unwrap();
-    assert_matches!(task.unwrap().join_blocking(), Outcome::Completed((true, 3)));
+    assert_matches!(task.unwrap().join_blocking(), Ok((true, 3)));
 }
 
 /// The peer sends its last bytes and ends its write side while the one worker holds its thread. The
@@ -1135,10 +1110,7 @@ fn an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held(backend: Ba
             drop(receive);
             registered.send(()).unwrap();
             wait.recv().unwrap();
-            match stream.close() {
-                Ok(close) => Ok(close.await.is_ok()),
-                Err(refused) => Err(refused.reason()),
-            }
+            stream.close()?.await.map_err(|_ended| Reason::Resource)
         })
         .unwrap();
     registration.recv().unwrap();
@@ -1146,7 +1118,7 @@ fn an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held(backend: Ba
     go.send(()).unwrap();
     let closed = task.join_blocking();
     drop(drained);
-    assert_matches!(closed, Outcome::Completed(Ok(true)));
+    assert_matches!(closed, Ok(Ok(_)));
     assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
 }
 
@@ -1221,7 +1193,7 @@ fn a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_o
     let mut client = client(&addressed);
     waiting.recv().unwrap();
     client.write_all(b"abc").unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed((3, bytes)) if bytes == b"abc");
+    assert_matches!(task.join_blocking(), Ok((3, bytes)) if bytes == b"abc");
 }
 
 /// A send that the stream takes in part in its call ends at once with that count. Its future drops,
@@ -1242,7 +1214,7 @@ fn a_close_owes_the_bytes_of_a_dropped_send_that_the_stream_took_in_part_in_its_
         })
         .unwrap();
     let mut client = client(&addressed);
-    let Outcome::Completed(SendCount::Sent(sent)) = task.join_blocking() else {
+    let Ok(SendCount::Sent(sent)) = task.join_blocking() else {
         panic!("the close owed no count for the part of a dropped send");
     };
     let mut bytes = Vec::new();
@@ -1279,7 +1251,7 @@ fn a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_work
     client.read_to_end(&mut bytes).unwrap();
     assert_matches!(
         (task.join_blocking(), bytes.as_slice()),
-        (Outcome::Completed(SendCount::Sent(5)), b"first")
+        (Ok(SendCount::Sent(5)), b"first")
     );
 }
 
@@ -1303,7 +1275,7 @@ fn a_close_on_another_worker_counts_both_dropped_sends_after_both_ran(backend: B
     client.read_to_end(&mut bytes).unwrap();
     assert_matches!(
         (task.join_blocking(), bytes.as_slice()),
-        (Outcome::Completed(SendCount::Sent(11)), b"firstsecond")
+        (Ok(SendCount::Sent(11)), b"firstsecond")
     );
 }
 
@@ -1352,16 +1324,14 @@ fn the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_rea
     for _ in 0..TASKS {
         waiting.recv().unwrap();
     }
-    let Outcome::Completed((blocked, tasks)) = parent.unwrap().join_blocking() else {
-        panic!("the parent ended with no output");
-    };
+    let (blocked, tasks) = parent.unwrap().join_blocking().unwrap();
     drop(blocked);
     for client in &mut clients {
         client.write_all(b"x").unwrap();
     }
     for task in tasks {
         let task: JoinHandle<()> = task;
-        assert_matches!(task.join_blocking(), Outcome::Completed(()));
+        assert_matches!(task.join_blocking(), Ok(()));
     }
     let workers: HashSet<ThreadId> = pollers.lock().unwrap().iter().copied().collect();
     assert_eq!(
@@ -1393,7 +1363,7 @@ fn a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket
     waiting.recv().unwrap();
     let report = runtime.shutdown();
     assert_eq!(report.movable_cancelled(), 1);
-    assert_matches!(task.join_blocking(), Outcome::Cancelled);
+    assert_matches!(task.join_blocking(), Err(JoinError::Cancelled));
     assert_eq!(
         client.read(&mut [0; 1]).unwrap(),
         0,
@@ -1433,7 +1403,7 @@ fn the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_pee
     client.write_all(b"pong").unwrap();
     assert_eq!(client.read(&mut [0; 8]).unwrap(), 0, "the half-close ends the stream");
     client.write_all(b"after").unwrap();
-    assert_matches!(server.join_blocking(), Outcome::Completed(bytes) if bytes == b"after");
+    assert_matches!(server.join_blocking(), Ok(bytes) if bytes == b"after");
 }
 
 /// R412: each call of the movable IPC types runs while its task moves, with the outcome of the
@@ -1524,7 +1494,7 @@ fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
     assert_eq!(&pong, b"pong");
     #[cfg(unix)]
     assert_eq!(peer.read(&mut [0; 8]).unwrap(), 0, "the half-close ends the stream");
-    assert_matches!(server.join_blocking(), Outcome::Completed(()));
+    assert_matches!(server.join_blocking(), Ok(()));
     // The socket file stays at its path after the close, as for a local listener.
     #[cfg(unix)]
     {
@@ -1606,9 +1576,7 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     // The read ends at the close of the writer.
     let mut bytes = Vec::new();
     peer_read.read_to_end(&mut bytes).unwrap();
-    let Outcome::Completed(sent) = task.join_blocking() else {
-        panic!("the task did not complete");
-    };
+    let sent = task.join_blocking().unwrap();
     assert!(sent > 0);
     let (first, rest) = bytes.split_at(5);
     let (sent_bytes, rest) = rest.split_at(sent);
@@ -1667,9 +1635,7 @@ fn a_send_whose_event_the_port_cannot_wait_for_ends_with_its_count_and_no_abort(
     assert_eq!(step.recv().unwrap(), "waiting");
     let mut bytes = alloc::vec![0; 5 + LEN + 4];
     peer.read_exact(&mut bytes).unwrap();
-    let Outcome::Completed(sent) = task.join_blocking() else {
-        panic!("the task did not complete");
-    };
+    let sent = task.join_blocking().unwrap();
     assert_eq!(sent, (LEN, 4));
     let (first, rest) = bytes.split_at(5);
     let (body, next) = rest.split_at(LEN);
@@ -1715,7 +1681,7 @@ fn a_movable_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend:
             socket.close().unwrap().await.unwrap();
         })
         .unwrap();
-    assert!(matches!(task.join_blocking(), Outcome::Completed(())));
+    assert!(matches!(task.join_blocking(), Ok(())));
 }
 
 /// R412: each call of a movable UDP socket runs while its task moves, with the outcome of the local
@@ -1788,7 +1754,7 @@ fn a_movable_udp_socket_runs_each_call_while_its_task_moves(backend: Backend) {
     }
     assert_eq!(step.recv().unwrap(), "truncating");
     peer.send_to(b"longer than eight", address).unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
 }
 
 /// A datagram that a dropped receive took goes to the next receive on the other worker, with its
@@ -1830,7 +1796,7 @@ fn a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker(ba
     peer.send_to(b"datagram", address.recv().unwrap()).unwrap();
     assert_matches!(
         task.join_blocking(),
-        Outcome::Completed((4, source, true, bytes)) if source == peer_address && bytes == b"data"
+        Ok((4, source, true, bytes)) if source == peer_address && bytes == b"data"
     );
 }
 
@@ -1970,7 +1936,7 @@ fn a_movable_file_runs_each_call_while_its_task_moves(backend: Backend) {
             assert!(!renamed.exists(), "the unlink left the name");
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -2007,7 +1973,7 @@ fn the_close_of_a_movable_file_waits_for_the_operations_of_each_home(backend: Ba
             within(close).await.unwrap();
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(bytes.len(), 2 * LEN);
     assert!(
@@ -2060,7 +2026,7 @@ fn a_preallocation_waits_for_a_write_of_another_home_and_holds_back_the_next_wri
             file.close().unwrap().await.unwrap();
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(bytes.len() as u64, LEN);
     assert_eq!((&bytes[..5], &bytes[8..14]), (&b"first"[..], &b"second"[..]));
@@ -2183,7 +2149,7 @@ fn a_movable_child_runs_each_call_while_its_task_moves(backend: Backend) {
             assert_matches!(alone.signal(Signal::TERMINATE), Err(SignalChildError::Reaped));
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
 }
 
 /// R412: a movable task adopts a child that it started, on Linux the process descriptor of one,
@@ -2261,9 +2227,7 @@ fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Back
             pid
         })
         .unwrap();
-    let Outcome::Completed(pid) = task.join_blocking() else {
-        panic!("the task did not complete");
-    };
+    let pid = task.join_blocking().unwrap();
     // The home kills and reaps the child, so its process ID ends.
     let start = Instant::now();
     while exists(pid) {
@@ -2314,7 +2278,7 @@ fn a_movable_signal_stream_reports_on_the_other_worker(backend: Backend) {
     assert_eq!(step.recv().unwrap(), "receiving");
     // SAFETY: `raise` names no memory.
     assert_eq!(unsafe { raise(Signal::WINDOW_CHANGE.as_raw()) }, 0);
-    assert_matches!(task.join_blocking(), Outcome::Completed(true));
+    assert_matches!(task.join_blocking(), Ok(true));
 }
 
 /// R539: a signal stream of a movable task reports a console control event on the other worker,
@@ -2334,7 +2298,7 @@ fn a_movable_signal_stream_reports_on_the_other_worker(backend: Backend) {
             .unwrap()
             .spawn_movable(signal_reports_elsewhere(Signal::BREAK, receiving))
             .unwrap();
-        let reported = matches!(task.join_blocking(), Outcome::Completed(true));
+        let reported = matches!(task.join_blocking(), Ok(true));
         std::process::exit(i32::from(!reported));
     }
     crate::driver::tests::console();
@@ -2428,9 +2392,7 @@ fn a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends(backend
             count => read += count,
         }
     }
-    let Outcome::Completed(sent) = server.join_blocking() else {
-        panic!("the server ended with no output");
-    };
+    let sent = server.join_blocking().unwrap();
     assert_eq!(read, sent, "the peer reads each byte that went");
 }
 
@@ -2472,7 +2434,7 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
         } else {
             Ok(())
         };
-        assert_matches!(connected, Outcome::Completed(result) if result == expected);
+        assert_matches!(connected, Ok(result) if result == expected);
     }
 
     // A receive after a selected receive whose future dropped needs the memory of a chain, which the
@@ -2503,7 +2465,7 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
     go.send(()).unwrap();
     let refused = task.join_blocking();
     drop(drained);
-    assert_matches!(refused, Outcome::Completed(Reason::Budget));
+    assert_matches!(refused, Ok(Reason::Budget));
 }
 
 /// Each case runs on each backend of a movable worker: `io_uring::<case>` and `epoll::<case>` on

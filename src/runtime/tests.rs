@@ -26,17 +26,10 @@ use crate::driver::tests::{Log, recorded, taken};
 use crate::driver::{Backend, Config};
 #[cfg(unix)]
 use crate::task::tests::yield_once;
-use crate::task::{Outcome as TaskOutcome, Reason, generator, spawn_local, with_driver};
+use crate::task::{JoinError, Reason, generator, spawn_local, with_driver};
 
 fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 20).unwrap())
-}
-
-fn completed<T: core::fmt::Debug>(outcome: TaskOutcome<T>) -> T {
-    match outcome {
-        TaskOutcome::Completed(value) => value,
-        other => panic!("the task did not complete: {other:?}"),
-    }
 }
 
 /// The directory that lists the open descriptors of this process.
@@ -292,7 +285,7 @@ fn a_lazy_driver_that_does_not_start_fails_block_on_and_each_live_task() {
         Err(BlockOnError::Start(driver::Error::System(error))) if error.raw_os_error() == Some(EMFILE)
     );
     let task = live.take().unwrap();
-    assert_matches!(task.join_blocking(), TaskOutcome::OwnerFailed(_));
+    assert_matches!(task.join_blocking(), Err(JoinError::OwnerFailed));
 }
 
 /// A worker that the descriptor limit leaves no room for its driver fails the start. The start
@@ -369,7 +362,7 @@ fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_co
     let missing = handle.spawn_on(WorkerId::new(2), || async {}).unwrap_err();
     assert_eq!(missing.reason(), Reason::NoWorker);
     release.send(()).unwrap();
-    assert_eq!(completed(held.join_blocking()).as_deref(), Some("rsasync-local-1"));
+    assert_eq!(held.join_blocking().unwrap().as_deref(), Some("rsasync-local-1"));
 }
 
 #[test]
@@ -420,14 +413,14 @@ fn a_cancel_ends_a_factory_spawn_before_or_after_its_worker_places_it() {
             }
         })
         .unwrap();
-    early.cancel_handle().cancel();
+    early.cancel();
     unblock.send(()).unwrap();
-    assert_matches!(early.join_blocking(), TaskOutcome::Cancelled);
+    assert_matches!(early.join_blocking(), Err(JoinError::Cancelled));
     assert!(
         !called.load(Ordering::Relaxed),
         "a cancel that came first drops the factory uncalled"
     );
-    completed(blocker.join_blocking());
+    blocker.join_blocking().unwrap();
     let (polled, mut started) = oneshot::channel::<()>(&budget()).unwrap();
     let late = handle
         .spawn_on(WorkerId::new(0), move || async move {
@@ -436,8 +429,8 @@ fn a_cancel_ends_a_factory_spawn_before_or_after_its_worker_places_it() {
         })
         .unwrap();
     started.recv_blocking().unwrap();
-    late.cancel_handle().cancel();
-    assert_matches!(late.join_blocking(), TaskOutcome::Cancelled);
+    late.cancel();
+    assert_matches!(late.join_blocking(), Err(JoinError::Cancelled));
 }
 
 /// The first CPU of the physical core of `cpu`, from the topology files of the kernel: a list in
@@ -471,7 +464,7 @@ fn dedicated_placement_pins_each_worker_to_one_cpu_of_its_own_physical_core() {
         let inside = handle
             .spawn_on(WorkerId::new(index), || async { sys::affinity().unwrap() })
             .unwrap();
-        assert_eq!(completed(inside.join_blocking()), applied);
+        assert_eq!(inside.join_blocking().unwrap(), applied);
         pinned.push(first_sibling(applied.iter().next().unwrap()));
     }
     pinned.sort_unstable();
@@ -730,8 +723,7 @@ fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released(back
                     pending::<()>().await;
                     drop(local);
                 }
-            })
-            .unwrap();
+            });
             // A drop of the reader would close the pipe, and the turns that wait for the task
             // would then end the receive before the teardown.
             let reader = Box::leak(Box::new(
@@ -751,7 +743,7 @@ fn block_on_returns_after_its_task_is_cancelled_and_its_receive_is_released(back
         })
         .unwrap();
     assert_eq!(taken(&log), ["released"], "the release came before block_on returned");
-    assert_matches!(task.join_blocking(), TaskOutcome::Cancelled);
+    assert_matches!(task.unwrap().join_blocking(), Err(JoinError::Cancelled));
 }
 
 #[test]
@@ -855,7 +847,7 @@ fn draws(builder: Builder) -> Vec<u64> {
     let mut draws: Vec<u64> = (0..2)
         .map(|index| {
             let task = handle.spawn_on(WorkerId::new(index), || async { draw() }).unwrap();
-            completed(task.join_blocking())
+            task.join_blocking().unwrap()
         })
         .collect();
     // Two calls on one owner give two children.
@@ -957,7 +949,7 @@ fn a_kept_cancel_handle_of_a_factory_spawn_keeps_its_charge_until_it_drops() {
     let mut handle = runtime.handle().unwrap();
     let task = handle.spawn_on(WorkerId::new(0), || async {}).unwrap();
     let cancel = task.cancel_handle();
-    completed(task.join_blocking());
+    task.join_blocking().unwrap();
     drop((handle, runtime));
     assert!(budget.available() < start, "the kept cancel handle holds its charge");
     drop(cancel);
@@ -1062,10 +1054,11 @@ fn a_plan_that_the_allocator_refuses_gives_allocation() {
     }
 }
 
-/// Each refusal of the allocator before the first poll of the root of `block_on` gives the root
-/// back, unpolled, and keeps no memory and no charge. A refusal that drops the root fails.
+/// Each refusal of the allocator in the setup of `block_on` keeps no memory and no charge, and polls
+/// no root. So a root that its caller pinned runs in a later call. A second poll of the root after
+/// its end panics.
 #[test]
-fn a_block_on_that_the_allocator_refuses_gives_its_root_back() {
+fn a_block_on_that_the_allocator_refuses_does_not_poll_its_root() {
     use crate::table::tests::allocations::each_refusal;
 
     let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).unwrap());
@@ -1076,14 +1069,16 @@ fn a_block_on_that_the_allocator_refuses_gives_its_root_back() {
         .unwrap();
     // The blocking service of the runtime keeps its own charge.
     let before = budget.available();
-    let refusals = each_refusal(|| runtime.block_on(async { 7 }));
+    let mut root = core::pin::pin!(async { 7 });
+    let refusals = each_refusal(|| {
+        let output = runtime.block_on(root.as_mut())?;
+        assert_eq!(output, 7);
+        Ok(())
+    });
     assert!(!refusals.is_empty());
     for (error, held) in refusals {
-        assert_matches!(error, BlockOnError::Owner(..) | BlockOnError::Timers(..));
+        assert_matches!(error, BlockOnError::Owner(_) | BlockOnError::Timers(_));
         assert_eq!((held, budget.available()), (0, before));
-        let mut root = core::pin::pin!(error.into_root().expect("a setup refusal gives the root back"));
-        let polled = root.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-        assert_eq!(polled, Poll::Ready(7));
     }
 }
 
@@ -1104,8 +1099,8 @@ fn handles_share_one_limit_and_allocate_nothing() {
         let before = count();
         let first = runtime.handle().unwrap();
         let second = first.try_clone().unwrap();
-        assert_matches!(runtime.handle(), Err(HandleRefused::TooMany));
-        assert_matches!(second.try_clone(), Err(HandleRefused::TooMany));
+        assert_matches!(runtime.handle(), Err(HandleError::TooMany));
+        assert_matches!(second.try_clone(), Err(HandleError::TooMany));
         drop(first);
         let _last = second.try_clone().unwrap();
         assert_eq!(count(), before);
@@ -1138,24 +1133,24 @@ fn shutdown_releases_the_peers_and_tasks_of_a_failed_worker() {
     let runtime = builder.build().unwrap();
     let mut handle = runtime.handle().unwrap();
     let failed = handle.spawn_on(WorkerId::new(0), fail_worker).unwrap();
-    assert_matches!(failed.join_blocking(), TaskOutcome::OwnerFailed(_));
+    assert_matches!(failed.join_blocking(), Err(JoinError::OwnerFailed));
     #[cfg(feature = "movable")]
     {
         let task = handle.spawn_movable(pending::<()>()).unwrap();
         // The survivor must run the next task. The last failure must end the pending one.
         for _ in 0..2 {
-            let fail = handle
-                .spawn_movable(async { spawn_local(fail_worker()).unwrap() })
-                .unwrap();
-            assert_matches!(
-                completed(fail.join_blocking()).join_blocking(),
-                TaskOutcome::OwnerFailed(_)
-            );
+            let fail = handle.spawn_movable(async { spawn_local(fail_worker()) }).unwrap();
+            let failed = fail.join_blocking().unwrap().unwrap();
+            assert_matches!(failed.join_blocking(), Err(JoinError::OwnerFailed));
         }
-        assert_matches!(task.join_blocking(), TaskOutcome::Cancelled);
+        assert_matches!(task.join_blocking(), Err(JoinError::Cancelled));
         assert_eq!(handle.spawn_movable(async {}).unwrap_err().reason(), Reason::Closed);
         // Pool failure alone leaves the healthy local worker open.
-        completed(handle.spawn_on(WorkerId::new(1), || async {}).unwrap().join_blocking());
+        handle
+            .spawn_on(WorkerId::new(1), || async {})
+            .unwrap()
+            .join_blocking()
+            .unwrap();
     }
     let report = runtime.shutdown();
     assert_eq!(report.workers()[0].outcome(), &Outcome::Panicked);
@@ -1193,16 +1188,12 @@ fn shutdown_cancels_local_tasks_before_the_pool_drains() {
                 pending::<()>().await;
                 drop(resource);
             })
-            .unwrap()
         })
         .unwrap();
-    let local = completed(other.join_blocking());
+    let local = other.join_blocking().unwrap().unwrap();
     let report = runtime.shutdown();
-    assert_matches!(
-        completed(held.join_blocking()),
-        Err(mpsc::RecvTimeoutError::Disconnected)
-    );
-    assert_matches!(local.join_blocking(), TaskOutcome::Cancelled);
+    assert_matches!(held.join_blocking().unwrap(), Err(mpsc::RecvTimeoutError::Disconnected));
+    assert_matches!(local.join_blocking(), Err(JoinError::Cancelled));
     assert_eq!(report.workers().iter().map(WorkerShutdown::cancelled).sum::<u32>(), 1);
 }
 
@@ -1248,23 +1239,23 @@ fn workers_stay_until_the_last_local_poll_ends() {
         .unwrap();
     entered.recv_timeout(LIMIT).unwrap();
     let prior = handle.spawn_on(WorkerId::new(1), pending::<()>).unwrap();
-    prior.cancel_handle().cancel();
+    prior.cancel();
     let queued = handle
         .spawn_on(WorkerId::new(1), || -> core::future::Ready<()> {
             panic!("shutdown called a queued factory");
         })
         .unwrap();
     let stop = thread::spawn(move || runtime.shutdown());
-    assert_matches!(local.join_blocking(), TaskOutcome::Cancelled);
+    assert_matches!(local.join_blocking(), Err(JoinError::Cancelled));
     #[cfg(feature = "movable")]
-    assert_matches!(movable.join_blocking(), TaskOutcome::Cancelled);
+    assert_matches!(movable.join_blocking(), Err(JoinError::Cancelled));
     let early = local_exit.recv_timeout(Duration::from_millis(150));
     #[cfg(feature = "movable")]
     let pool = movable_exit.try_recv();
     release.send(()).unwrap();
-    completed(held.join_blocking());
-    assert_matches!(prior.join_blocking(), TaskOutcome::Cancelled);
-    assert_matches!(queued.join_blocking(), TaskOutcome::Cancelled);
+    held.join_blocking().unwrap();
+    assert_matches!(prior.join_blocking(), Err(JoinError::Cancelled));
+    assert_matches!(queued.join_blocking(), Err(JoinError::Cancelled));
     let report = stop.join().unwrap();
     assert_eq!(
         report.workers()[1].cancelled(),
@@ -1313,7 +1304,7 @@ fn a_nested_shutdown_sends_its_wakes_before_it_joins() {
         1
     );
     caller.join().unwrap();
-    assert_matches!(task.join_blocking(), TaskOutcome::Cancelled);
+    assert_matches!(task.join_blocking(), Err(JoinError::Cancelled));
 }
 
 /// A local driver completes a receive after its last task ends. The movable consumer
@@ -1372,9 +1363,9 @@ fn shutdown_drives_a_receive_for_a_poll_on_another_worker() {
         .unwrap();
     entered.recv_timeout(LIMIT).unwrap();
     let stop = thread::spawn(move || runtime.shutdown());
-    assert_matches!(provider.join_blocking(), TaskOutcome::Cancelled);
+    assert_matches!(provider.join_blocking(), Err(JoinError::Cancelled));
     peer.write_all(b"x").unwrap();
-    completed(consumer.join_blocking());
+    consumer.join_blocking().unwrap();
     let report = stop.join().unwrap();
     assert!(!report.expired());
     assert!(
@@ -1431,7 +1422,7 @@ fn a_shutdown_cancels_waiting_receives_and_returns_after_their_terminal_events()
         );
     }
     for task in tasks {
-        assert_matches!(task.join_blocking(), TaskOutcome::Cancelled);
+        assert_matches!(task.join_blocking(), Err(JoinError::Cancelled));
     }
 }
 
@@ -1464,7 +1455,7 @@ fn shutdown_with_a_forgotten_receive(builder: Builder) -> (Duration, Shutdown) {
         .unwrap();
     let _peer = listener.accept().unwrap();
     submit.recv().unwrap();
-    assert_matches!(task.join_blocking(), TaskOutcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
     assert!(taken(&log).is_empty());
     let start = std::time::Instant::now();
     let report = runtime.shutdown();
@@ -1545,9 +1536,7 @@ fn a_sleeping_worker_resets_a_detached_stream_at_the_grace_period(backend: Backe
             (start.elapsed(), lease.bytes().len())
         })
         .unwrap();
-    let TaskOutcome::Completed((elapsed, len)) = task.join_blocking() else {
-        panic!("the task did not complete");
-    };
+    let (elapsed, len) = task.join_blocking().unwrap();
     assert!(
         elapsed >= GRACE && len == 4096,
         "the release came {elapsed:?} after the close"
@@ -1603,7 +1592,7 @@ fn a_refused_send_queue_resets_a_detached_stream_before_its_drain_limit(backend:
             refused.reason()
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), TaskOutcome::Completed(driver::Reason::Budget));
+    assert_matches!(task.join_blocking(), Ok(driver::Reason::Budget));
     let report = runtime.shutdown();
     let [worker] = report.workers() else {
         panic!("the runtime has one worker");
@@ -1806,10 +1795,7 @@ fn the_monitor_of_an_idle_movable_pool_uses_no_cpu() {
     const MONITOR: &str = "rsasync-monitor";
     let runtime = Runtime::builder().movable_workers(2).build().unwrap();
     let handle = runtime.handle().unwrap();
-    assert_matches!(
-        handle.spawn_movable(async {}).unwrap().join_blocking(),
-        TaskOutcome::Completed(())
-    );
+    assert_matches!(handle.spawn_movable(async {}).unwrap().join_blocking(), Ok(()));
     // The monitor looks a few more times after the last return of a worker from its park, and it
     // can wait for a CPU on a busy host.
     let end = std::time::Instant::now() + Duration::from_secs(5);
@@ -1862,9 +1848,9 @@ fn a_local_task_and_a_movable_task_hand_typed_values_to_each_other() {
             replies
         })
         .unwrap();
-    assert_eq!(completed(client.join_blocking()), ["2", "42"]);
+    assert_eq!(client.join_blocking().unwrap(), ["2", "42"]);
     assert_eq!(
-        completed(server.join_blocking()),
+        server.join_blocking().unwrap(),
         2,
         "the end of the client closes the channel"
     );
@@ -1916,8 +1902,8 @@ fn a_shutdown_with_receives_in_both_modes_returns_one_report_of_each_worker() {
             "the stream of a cancelled task stayed open"
         );
     }
-    assert_matches!(local.join_blocking(), TaskOutcome::Cancelled);
-    assert_matches!(movable.join_blocking(), TaskOutcome::Cancelled);
+    assert_matches!(local.join_blocking(), Err(JoinError::Cancelled));
+    assert_matches!(movable.join_blocking(), Err(JoinError::Cancelled));
 }
 
 /// A full compute service refuses a job with its reason and gives the job back: its one thread
@@ -1927,7 +1913,7 @@ fn a_shutdown_with_receives_in_both_modes_returns_one_report_of_each_worker() {
 fn a_full_compute_service_refuses_a_job_with_its_reason_and_gives_it_back() {
     let runtime = Runtime::builder()
         .local_workers(1)
-        .compute(Some(blocking::Config::new().threads(1).jobs(1).stack(256 << 10)))
+        .compute(blocking::Config::new().threads(1).jobs(1).stack(256 << 10))
         .build()
         .unwrap();
     let handle = runtime.handle().unwrap();
@@ -1948,7 +1934,7 @@ fn a_full_compute_service_refuses_a_job_with_its_reason_and_gives_it_back() {
 fn a_shutdown_waits_for_the_running_compute_job_and_reports_the_jobs() {
     let runtime = Runtime::builder()
         .local_workers(1)
-        .compute(Some(blocking::Config::new().threads(1).jobs(2).stack(256 << 10)))
+        .compute(blocking::Config::new().threads(1).jobs(2).stack(256 << 10))
         .build()
         .unwrap();
     let handle = runtime.handle().unwrap();
@@ -1987,7 +1973,7 @@ fn a_shutdown_waits_for_the_running_compute_job_and_reports_the_jobs() {
 fn the_plan_counts_the_compute_threads_with_the_workers_and_reports_them() {
     let allowed = sys::affinity().unwrap();
     let cpus = allowed.len();
-    let compute = |threads| Some(blocking::Config::new().threads(threads).stack(256 << 10));
+    let compute = |threads| blocking::Config::new().threads(threads).stack(256 << 10);
     let failure = Runtime::builder()
         .local_workers(cpus - 1)
         .compute(compute(2))
@@ -2077,7 +2063,7 @@ fn movable_spawns_hold_few_copies_of_a_large_future_on_the_stack() {
     let handle = runtime.handle().unwrap();
     let future = large();
     let task = on_stack_of("Handle::spawn_movable", 4, move || handle.spawn_movable(*future).ok());
-    assert_matches!(task.unwrap().join_blocking(), TaskOutcome::Completed(()));
+    assert_matches!(task.unwrap().join_blocking(), Ok(()));
 
     let future = large();
     // The runtime lives until the join: its drop cancels a task that the worker did not poll yet.
@@ -2085,12 +2071,12 @@ fn movable_spawns_hold_few_copies_of_a_large_future_on_the_stack() {
         let task = runtime.block_on(async move { crate::task::spawn_movable(*future).ok() });
         (runtime, task.ok().flatten())
     });
-    assert_matches!(task.unwrap().join_blocking(), TaskOutcome::Completed(()));
+    assert_matches!(task.unwrap().join_blocking(), Ok(()));
 
     let future = large();
     let (_runtime, task) = on_stack_of("spawn_movable_spread", 4, move || {
         let task = runtime.block_on(async move { crate::task::spawn_movable_spread(*future).ok() });
         (runtime, task.ok().flatten())
     });
-    assert_matches!(task.unwrap().join_blocking(), TaskOutcome::Completed(()));
+    assert_matches!(task.unwrap().join_blocking(), Ok(()));
 }

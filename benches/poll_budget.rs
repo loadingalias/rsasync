@@ -86,7 +86,7 @@ fn delays(budget: &Budget, poll_budget: u32) -> Vec<f64> {
                 delays.push(sent.elapsed().as_secs_f64() * 1e6);
             }
             stop.set(true);
-            drop(looper.join().await);
+            drop(looper.await);
             delays
         }
     });

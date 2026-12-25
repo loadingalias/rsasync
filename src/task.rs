@@ -14,7 +14,7 @@
 //! use core::num::NonZeroU64;
 //!
 //! use rsasync::capacity::Budget;
-//! use rsasync::task::{LocalOwner, Outcome, Reason, spawn_local};
+//! use rsasync::task::{LocalOwner, Reason, spawn_local};
 //!
 //! let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
 //! let mut owner = LocalOwner::new(&budget, 1)?;
@@ -25,26 +25,18 @@
 //!     let refused = spawn_local(async { 3 }).unwrap_err();
 //!     assert_eq!(refused.reason(), Reason::NoSlot);
 //!     let _future = refused.into_inner();
-//!     match task.join().await {
-//!         Outcome::Completed(sum) => sum,
-//!         Outcome::Cancelled | Outcome::Panicked(_) | Outcome::OwnerFailed(_) => 0,
-//!     }
+//!     task.await
 //! });
-//! assert_eq!(sum, 4);
-//! # Ok::<(), rsasync::task::Refused>(())
+//! assert_eq!(sum?, 4);
+//! # Ok::<(), Box<dyn core::error::Error + Send + Sync>>(())
 //! ```
 //!
-//! # Outcomes
+//! # The output of a task
 //!
-//! | Outcome | When |
-//! | --- | --- |
-//! | [`Outcome::Completed`] | The future gave its output |
-//! | [`Outcome::Cancelled`] | A cancel was requested, or `block_on` ended: the owner dropped the future at a poll boundary |
-//! | [`Outcome::Panicked`] | A poll of the future, or the drop of the future, panicked: the owner dropped the future |
-//! | [`Outcome::OwnerFailed`] | The owner dropped the future with no outcome, because `block_on` ended with a panic |
-//!
-//! A drop of a [`JoinHandle`] does not cancel its task. The outcome of a task stays in the channel
-//! of its join handle, charged to the budget, until the join takes it or the handle drops.
+//! A [`JoinHandle`] is a future: it gives the output of its task, or a [`JoinError`] that tells why
+//! there is none. So `task.await?` takes the output. A drop of the handle does not cancel the task.
+//! The output stays in the channel of the handle, charged to the budget, until the handle gives it
+//! or drops.
 //!
 //! A cancel never drops a future during its poll: the owner drops it at the start of the next poll,
 //! or after the poll that is running ends. A [`CancelHandle`] works from each thread, and so does
@@ -103,7 +95,7 @@
 //! # Panics
 //!
 //! The owner contains each panic of the state of a task: a poll of its future, and the drop of its
-//! future or of an output that no join takes. That task ends with [`Outcome::Panicked`], and the
+//! future or of an output that no join takes. That task ends with [`JoinError::Panicked`], and the
 //! other tasks continue. A panic in the drop of one task does not stop the drop of the others, and
 //! each charge returns to the budget.
 //!
@@ -111,8 +103,8 @@
 //! new payload in the same way. If that drop panics too, its payload leaks: one allocation.
 //!
 //! A panic of the root future, or of a waker that the owner calls, ends `block_on` with that panic.
-//! Each live task then ends with [`Outcome::OwnerFailed`]. With `panic = "abort"`, each panic ends
-//! the process, and no task ends with [`Outcome::Panicked`].
+//! Each live task then ends with [`JoinError::OwnerFailed`]. With `panic = "abort"`, each panic ends
+//! the process, and no task ends with [`JoinError::Panicked`].
 //!
 //! A destructor of a task can use the owner again: it can spawn, wake, and cancel. At the end of
 //! `block_on`, and after a panic of the root, a spawn gives [`Reason::Closed`] and its future back.
@@ -124,6 +116,7 @@ use core::future::Future;
 use core::num::NonZeroU32;
 use core::pin::{Pin, pin};
 use core::ptr;
+use core::sync::SyncView;
 use core::task::{Context, Poll};
 
 use alloc::boxed::Box;
@@ -244,9 +237,11 @@ where
     pool::Pool::spawn(pool.as_deref(), future, Place::Spread)
 }
 
-/// A refusal to make an owner. A refusal keeps no charge and no memory.
+/// Why the task tables of an owner or of the movable pool were not made. It keeps no charge and no
+/// memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refused {
+#[non_exhaustive]
+pub enum Error {
     /// The number of slots is zero. An owner has at least one slot.
     Zero,
     /// The number of slots is larger than 2^16.
@@ -257,7 +252,7 @@ pub enum Refused {
     Allocation,
 }
 
-impl fmt::Display for Refused {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Zero => f.write_str("an owner cannot have zero task slots"),
@@ -268,7 +263,7 @@ impl fmt::Display for Refused {
     }
 }
 
-impl core::error::Error for Refused {
+impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Budget(exhausted) => Some(exhausted),
@@ -295,7 +290,7 @@ impl LocalOwner {
     /// before it allocates, and it charges each task to `budget` at its spawn.
     ///
     /// The number of slots is at least 1 and at most 2^16.
-    pub fn new(budget: &Budget, slots: u32) -> Result<Self, Refused> {
+    pub fn new(budget: &Budget, slots: u32) -> Result<Self, Error> {
         let home = slot::Home::new(
             crate::sync::thread::current(),
             #[cfg(local_io)]
@@ -303,7 +298,7 @@ impl LocalOwner {
         );
         let local = Local::new(budget, slots, home, 0)?;
         Ok(Self {
-            local: Rc::try_new(local).map_err(|_| Refused::Allocation)?,
+            local: Rc::try_new(local).map_err(|_| Error::Allocation)?,
         })
     }
 
@@ -332,7 +327,7 @@ impl LocalOwner {
     /// its output. Then it cancels each task that is still live, and it returns after they end.
     ///
     /// The thread parks when no task is ready. If `root` panics, each live task ends with
-    /// [`Outcome::OwnerFailed`], and the panic continues.
+    /// [`JoinError::OwnerFailed`], and the panic continues.
     pub fn block_on<F: Future>(&mut self, root: F) -> F::Output {
         let mut enter = Enter::new(&self.local);
         let Ok(output) = self.local.block_on(pin!(root), &mut owner::Thread);
@@ -385,30 +380,30 @@ fn current() -> Option<Rc<Local>> {
 ///
 /// # Errors
 ///
-/// [`TimerRefused`] gives the reason, and nothing changes.
-pub fn timer(deadline: Deadline) -> Result<Timer, TimerRefused> {
-    let local = current().ok_or(TimerRefused::NoOwner)?;
+/// [`TimerError`] gives the reason, and nothing changes.
+pub fn timer(deadline: Deadline) -> Result<Timer, TimerError> {
+    let local = current().ok_or(TimerError::NoOwner)?;
     // The turn of the timers holds the storage while it wakes: a waker that makes a timer then
     // gets the refusal of an owner with no storage.
-    let mut timers = local.timers.try_borrow_mut().map_err(|_| TimerRefused::NoTimers)?;
-    let (timers, clock) = timers.as_mut().ok_or(TimerRefused::NoTimers)?;
+    let mut timers = local.timers.try_borrow_mut().map_err(|_| TimerError::NoTimers)?;
+    let (timers, clock) = timers.as_mut().ok_or(TimerError::NoTimers)?;
     // The owner turns a storage only when a timer is due (`Local::fire_timers`), so its tick can be
     // old. A turn brings it to the clock, so the range of the deadline counts from now.
     // No mismatch: `use_timers` checked that the clock is on the domain of the storage.
     let made = match timers.insert(deadline) {
-        Err(crate::timer::Refused::Range) => {
+        Err(crate::timer::Reason::Range) => {
             timers.turn(clock.now(), 1).unwrap_or(false);
             timers.insert(deadline)
         }
         made => made,
     };
-    made.map_err(TimerRefused::Storage)
+    made.map_err(TimerError::Storage)
 }
 
 /// Why [`timer()`] made no timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum TimerRefused {
+pub enum TimerError {
     /// No `block_on` runs on this thread.
     NoOwner,
     /// The owner has no timer storage: give it one with [`LocalOwner::use_timers`]. A waker that
@@ -416,10 +411,10 @@ pub enum TimerRefused {
     NoTimers,
     /// The storage refused the timer: it is full, the deadline is after its range, or the deadline
     /// is on another clock domain.
-    Storage(timer::Refused),
+    Storage(timer::Reason),
 }
 
-impl fmt::Display for TimerRefused {
+impl fmt::Display for TimerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoOwner => f.write_str("no owner runs on this thread"),
@@ -429,7 +424,7 @@ impl fmt::Display for TimerRefused {
     }
 }
 
-impl core::error::Error for TimerRefused {
+impl core::error::Error for TimerError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Storage(refused) => Some(refused),
@@ -633,12 +628,12 @@ impl<'w> Polled<'_, 'w> {
 ///
 /// # Errors
 ///
-/// [`GeneratorRefused`] gives the reason.
+/// [`GeneratorError`] gives the reason.
 #[cfg(local_io)]
-pub fn generator(label: &[u8; 8]) -> Result<rscrypto::ChaCha20Rng, GeneratorRefused> {
-    let local = current().ok_or(GeneratorRefused::NoOwner)?;
+pub fn generator(label: &[u8; 8]) -> Result<rscrypto::ChaCha20Rng, GeneratorError> {
+    let local = current().ok_or(GeneratorError::NoOwner)?;
     let mut generator = local.generator.borrow_mut();
-    let (owner, next) = generator.as_mut().ok_or(GeneratorRefused::NoGenerator)?;
+    let (owner, next) = generator.as_mut().ok_or(GeneratorError::NoGenerator)?;
     let child = owner.child(label, *next);
     *next = next.checked_add(1).expect("an owner makes fewer than 2^64 generators");
     Ok(child)
@@ -648,7 +643,7 @@ pub fn generator(label: &[u8; 8]) -> Result<rscrypto::ChaCha20Rng, GeneratorRefu
 #[cfg(local_io)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum GeneratorRefused {
+pub enum GeneratorError {
     /// No owner runs on this thread.
     NoOwner,
     /// The owner of this thread has no generator: a [`LocalOwner`] has none.
@@ -656,7 +651,7 @@ pub enum GeneratorRefused {
 }
 
 #[cfg(local_io)]
-impl fmt::Display for GeneratorRefused {
+impl fmt::Display for GeneratorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NoOwner => "no owner runs on this thread",
@@ -666,10 +661,11 @@ impl fmt::Display for GeneratorRefused {
 }
 
 #[cfg(local_io)]
-impl core::error::Error for GeneratorRefused {}
+impl core::error::Error for GeneratorError {}
 
 /// Why a spawn is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reason {
     /// Each task slot of the owner is in use.
     NoSlot,
@@ -771,67 +767,90 @@ impl<F> Drop for WaitSpawn<F> {
 
 opaque!(impl<F> WaitSpawn<F>);
 
-/// How a task ended.
+/// What a task gives its handle.
+type Outcome<T> = Result<T, JoinError>;
+
+/// Why a task gave no output. Its messages show no part of the payload of a panic.
 #[derive(Debug)]
-pub enum Outcome<T> {
-    /// The future gave its output.
-    Completed(T),
+#[non_exhaustive]
+pub enum JoinError {
     /// A cancel was requested, or `block_on` ended: the owner dropped the future at a poll
     /// boundary.
     Cancelled,
-    /// A poll of the future panicked, and the owner dropped the future.
+    /// A poll or the drop of the future panicked, and the owner dropped the future.
     Panicked(Panic),
-    /// The owner dropped the future with no outcome, because its `block_on` ended with a panic.
-    OwnerFailed(OwnerFailure),
+    /// The owner failed and dropped the future: its `block_on` ended with a panic, or its driver
+    /// failed.
+    OwnerFailed,
 }
 
+impl JoinError {
+    /// The error of a task whose panic has `payload`.
+    fn panicked(payload: Box<dyn Any + Send>) -> Self {
+        Self::Panicked(Panic(SyncView::new(payload)))
+    }
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Cancelled => "the task was cancelled",
+            Self::Panicked(_) => "the task panicked",
+            Self::OwnerFailed => "the owner of the task failed",
+        })
+    }
+}
+
+impl core::error::Error for JoinError {}
+
 /// The payload of a panic that a task contained.
-pub struct Panic(Box<dyn Any + Send>);
+pub struct Panic(SyncView<Box<dyn Any + Send>>);
 
 impl Panic {
     /// Gives the payload of the panic, as `std::panic::catch_unwind` gives it.
     pub fn into_payload(self) -> Box<dyn Any + Send> {
-        self.0
+        self.0.into_inner()
     }
 }
 
-impl fmt::Debug for Panic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Panic(..)")
-    }
-}
+opaque!(impl Panic);
 
-/// The owner of a task failed before the task had an outcome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OwnerFailure;
-
-impl fmt::Display for OwnerFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the owner of the task failed")
-    }
-}
-
-impl core::error::Error for OwnerFailure {}
-
-/// The handle that observes the outcome of a task. Its drop does not cancel the task. It can move
+/// The handle of a task: a future that gives the output of the task, or a [`JoinError`]. A poll
+/// after that gives `Pending`. A drop of the handle does not cancel the task. The handle can move
 /// to another thread if the output can.
 pub struct JoinHandle<T> {
-    receiver: oneshot::Receiver<Outcome<T>>,
+    /// The channel of the outcome, until the handle gives it.
+    receiver: Option<oneshot::Receiver<Outcome<T>>>,
     cancel: CancelHandle,
 }
 
 impl<T> JoinHandle<T> {
-    /// Gives a future that waits for the outcome of the task.
-    pub fn join(self) -> Join<T> {
-        Join {
-            receiver: Some(self.receiver),
+    /// The handle of the task of `target`, whose outcome comes to `receiver`.
+    const fn new(receiver: oneshot::Receiver<Outcome<T>>, target: Target) -> Self {
+        Self {
+            receiver: Some(receiver),
+            cancel: CancelHandle(target),
         }
     }
 
-    /// Waits on this thread for the outcome of the task. Do not call it on the thread of the owner,
+    /// Waits on this thread for the output of the task. Do not call it on the thread of the owner,
     /// which then cannot poll the task.
-    pub fn join_blocking(mut self) -> Outcome<T> {
-        outcome(self.receiver.recv_blocking())
+    ///
+    /// # Errors
+    ///
+    /// The [`JoinError`] of the task, or `OwnerFailed` when a poll of the handle gave the output
+    /// before.
+    pub fn join_blocking(self) -> Result<T, JoinError> {
+        outcome(
+            self.receiver
+                .ok_or(Closed)
+                .and_then(|mut receiver| receiver.recv_blocking()),
+        )
+    }
+
+    /// Requests the cancel of the task, as [`CancelHandle::cancel`] does.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
     }
 
     /// Gives a handle that requests the cancel of the task.
@@ -840,22 +859,8 @@ impl<T> JoinHandle<T> {
     }
 }
 
-opaque!(impl<T> JoinHandle<T>);
-
-/// The outcome that a join received, or `OwnerFailed` if the task ended with none.
-fn outcome<T>(received: Result<Outcome<T>, Closed>) -> Outcome<T> {
-    received.unwrap_or(Outcome::OwnerFailed(OwnerFailure))
-}
-
-/// A waiting join, from [`JoinHandle::join`]. A poll after its outcome gives `Pending`.
-#[must_use = "a future does nothing unless you poll it"]
-pub struct Join<T> {
-    /// The channel of the outcome, until the join gives it.
-    receiver: Option<oneshot::Receiver<Outcome<T>>>,
-}
-
-impl<T> Future for Join<T> {
-    type Output = Outcome<T>;
+impl<T> Future for JoinHandle<T> {
+    type Output = Result<T, JoinError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -864,18 +869,23 @@ impl<T> Future for Join<T> {
         };
         let polled = receiver.poll_recv(cx);
         if polled.is_ready() {
-            // The charge of the outcome ends before the join gives it.
+            // The charge of the outcome ends before the handle gives it.
             this.receiver = None;
         }
         polled.map(outcome)
     }
 }
 
-opaque!(impl<T> Join<T>);
+opaque!(impl<T> JoinHandle<T>);
+
+/// The outcome that a handle received, or `OwnerFailed` if the task ended with none.
+fn outcome<T>(received: Result<Outcome<T>, Closed>) -> Outcome<T> {
+    received.unwrap_or(Err(JoinError::OwnerFailed))
+}
 
 /// The handle that requests the cancel of a task, from each thread. The owner drops the future at
-/// a poll boundary, and the outcome is [`Outcome::Cancelled`]. A cancel after the task ended does
-/// nothing.
+/// a poll boundary, and the task ends with [`JoinError::Cancelled`]. A cancel after the task ended
+/// does nothing.
 #[derive(Clone)]
 pub struct CancelHandle(Target);
 

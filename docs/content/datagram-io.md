@@ -69,7 +69,7 @@ A `Transmit` is one send:
   bytes as one datagram for each `size` bytes: GSO on Linux, USO on Windows. The last datagram can
   be shorter.
   Each datagram has the same metadata. macOS has no segmentation offload, so there each segment
-  size gives `Refused::NoSegmentation`.
+  size gives `SendError::NoSegmentation`.
 - `ecn`: the ECN codepoint (`Ect0`, `Ect1`, or `Ce`), or `None` for Not-ECT.
 - `source`: the local source address as a `ScopedIp`, or `None` to let the route choose it. The
   zone of an IPv6 source is the interface of the send, so a reply from a link-local address goes
@@ -144,13 +144,13 @@ To give the local address to a protocol that names a path by socket addresses, a
 
 ## Refusals
 
-A send that the kernel refuses for one of these reasons gives an `io::Error` with a `Refused`
-payload. Read it with `Refused::of(&error)`:
+A send that the kernel refuses for one of these reasons gives an `io::Error` with a `SendError`
+payload. Read it with `SendError::of(&error)`:
 
-| Refusal | Cause | What to do |
+| `SendError` | Cause | What to do |
 | --- | --- | --- |
-| `Refused::TooLarge` | The datagram is larger than the MTU, and the don't-fragment option is on (`EMSGSIZE`, `WSAEMSGSIZE` on Windows). On macOS, also a datagram that is larger than the send buffer of the socket, 9,216 bytes by default | Send smaller datagrams |
-| `Refused::NoSegmentation` | The path cannot segment the batch. On Linux, the device cannot (`EIO` on a send with a segment size). On Windows, the stack refuses the segment size (`WSAEINVAL` or `WSAEOPNOTSUPP`). macOS has no segmentation offload. No datagram of it was sent | Send the segments as separate datagrams, for example with `send_batch`, and use no segment size on this path again |
+| `SendError::TooLarge` | The datagram is larger than the MTU, and the don't-fragment option is on (`EMSGSIZE`, `WSAEMSGSIZE` on Windows). On macOS, also a datagram that is larger than the send buffer of the socket, 9,216 bytes by default | Send smaller datagrams |
+| `SendError::NoSegmentation` | The path cannot segment the batch. On Linux, the device cannot (`EIO` on a send with a segment size). On Windows, the stack refuses the segment size (`WSAEINVAL` or `WSAEOPNOTSUPP`). macOS has no segmentation offload. No datagram of it was sent | Send the segments as separate datagrams, for example with `send_batch`, and use no segment size on this path again |
 
 Each other failure is the `io::Error` of the system call. The crate never drops a datagram
 silently: a send reports what the kernel accepted, and a receive reports truncation.
@@ -223,7 +223,7 @@ this repository also lists it.
 ## macOS
 
 macOS has no segmentation offload and no coalesced receive. Thus `send` refuses each segment size
-with `Refused::NoSegmentation`, a received datagram has no segment size, and `set_gro` does not
+with `SendError::NoSegmentation`, a received datagram has no segment size, and `set_gro` does not
 exist. A batch is one `sendmsg` or `recvmsg` for each datagram.
 
 The `macos-private-batch` feature makes `send_batch` and `recv_batch` use one system call for the
@@ -261,7 +261,7 @@ time from `WSAIoctl`. A segment size (USO) is the control message `UDP_SEND_MSG_
 
 The ECN codepoint is `IP_ECN` or `IPV6_ECN` on send and on receive, after
 `configure`. A datagram larger than the buffer fills the buffer, and the receive reports
-`truncated`. A stack that refuses a segment size gives `Refused::NoSegmentation`. A batch is one
+`truncated`. A stack that refuses a segment size gives `SendError::NoSegmentation`. A batch is one
 `WSASendMsg` or `WSARecvMsg` for each datagram.
 
 Windows differs from Linux and macOS in these ways:
@@ -290,7 +290,7 @@ path whose two ends you control, for example loopback or a paired endpoint, with
    verdict.
 3. At your own deadline, call `probe.expired()`. The probe has no clock.
 
-When the send of step 1 gives `Refused::NoSegmentation`, the path has no segmentation offload: fall
+When the send of step 1 gives `SendError::NoSegmentation`, the path has no segmentation offload: fall
 back at once, with no receive. On macOS, the send of each probe gives it, with no system call, and
 macOS has no coalesced receive to turn on.
 
@@ -338,7 +338,7 @@ encoding of the control messages: `Control::encode` writes those of a `Transmit`
 address of a datagram message (`SOCKADDR_INET` on Windows), and `udp::Received::from_message` reads a
 received message from it. `udp::Ecn::from_bits` reads the codepoint of a traffic class. They need only
 `core`, except `Received`, so a completion backend, such as the io_uring driver of rsasync, builds its
-messages with them. `udp::Refused::of_send` adds the `Refused` payload to the error of such a send.
+messages with them. `udp::SendError::of_send` adds the `SendError` payload to the error of such a send.
 The calls need the `std` feature, which is on by default.
 
 ## Limits
@@ -357,7 +357,7 @@ The calls need the `std` feature, which is on by default.
   bytes) instead.
 - macOS and Windows have only 127.0.0.1 on loopback, so there the address tests use one IPv4
   address. They cannot tell a source address that a send sets from the one that the route chooses.
-- `Refused::NoSegmentation` from Linux comes from a device that cannot segment, for example one
+- `SendError::NoSegmentation` from Linux comes from a device that cannot segment, for example one
   with no checksum offload. No test host has such a device, so that path has no run evidence yet.
 - A path that loses offloaded datagrams, or that coalesces with no segment size, cannot be made
   on a test host. The `Probe` checks its verdict for each fault with built receives, and over

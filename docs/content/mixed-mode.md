@@ -32,7 +32,6 @@ in a task of either mode. A request can carry the sender of its reply:
 use rsasync::capacity::Budget;
 use rsasync::channel::{mpmc, oneshot};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::Outcome;
 
 let runtime = Runtime::builder().local_workers(1).movable_workers(1).build()?;
 let mut handle = runtime.handle()?;
@@ -51,8 +50,8 @@ let client = handle.spawn_on(WorkerId::new(0), move || async move {
     requests.send((21, reply)).await.ok()?;
     answer.recv().await.ok()
 })?;
-assert!(matches!(client.join_blocking(), Outcome::Completed(Some(42))));
-assert!(matches!(server.join_blocking(), Outcome::Completed(())));
+assert_eq!(client.join_blocking()?, Some(42));
+server.join_blocking()?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -112,7 +111,7 @@ handoff: a full channel gave the request back, and the same request then went th
 tcp: the local stream received 8 of the 11 bytes that the movable stream sent: "hello wo"
 tcp: the same buffer then received the rest: "rld"
 state: one Rc kept the 4 notes of the local task on worker 0
-cancel: the local task cancelled the movable task that waited: Cancelled
-handoff: the movable task found that the local task dropped its wait, and the reply came back
+cancel: the local task cancelled the movable task that waited: Err(Cancelled)
+handoff: the local task dropped 1 wait, and its reply came back to the movable task
 shutdown: 1 local and 1 movable task cancelled, 0 operations of debt, 0 compute jobs ran at the end, grace period expired: false
 ```

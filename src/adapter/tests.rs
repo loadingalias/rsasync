@@ -175,7 +175,7 @@ fn a_crate_of_the_tokio_io_traits_runs_with_no_change() {
 #[test]
 fn a_partial_read_keeps_no_receive_buffer_of_its_worker() {
     let slot = Layout::from_size_align(4096, 64).unwrap();
-    let one = |backend| native(backend).receive_buffers(Some(ReceiveBuffers::new(NonZeroU32::MIN, slot)));
+    let one = |backend| native(backend).receive_buffers(ReceiveBuffers::new(NonZeroU32::MIN, slot));
     each!(one, |mode, _backend| {
         let (mut peer, mut partial) = pair!(mode, TcpOptions::default());
         let (mut other_peer, mut other) = pair!(mode, TcpOptions::default());

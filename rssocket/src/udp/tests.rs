@@ -14,7 +14,7 @@ use tokio::net::UdpSocket;
 use super::set_gro;
 #[cfg(windows)]
 use super::set_uro;
-use super::{Ecn, Received, Refused, Transmit, configure, recv, recv_batch, send, send_batch, set_dont_fragment};
+use super::{Ecn, Received, SendError, Transmit, configure, recv, recv_batch, send, send_batch, set_dont_fragment};
 use crate::option::set;
 #[cfg(windows)]
 use crate::sys::IPPROTO_IP;
@@ -432,7 +432,7 @@ fn the_dont_fragment_option_refuses_a_datagram_above_the_mtu() {
             let (refused, sent) = above_the_mtu(&sender);
             let large = bytes(refused);
             let error = send_on(&sender, &datagram(destination, &large)).await.unwrap_err();
-            assert_eq!(Refused::of(&error), Some(Refused::TooLarge), "{family}");
+            assert_eq!(SendError::of(&error), Some(SendError::TooLarge), "{family}");
             assert_eq!(send_on(&sender, &datagram(destination, &bytes(sent))).await.unwrap(), 1);
 
             let plain = bind(family).await;
@@ -612,7 +612,7 @@ fn a_batch_reports_the_datagrams_before_a_refused_one() {
             .async_io(Interest::WRITABLE, || send_batch(sender.handle(), &transmits[sent..]))
             .await
             .unwrap_err();
-        assert_eq!(Refused::of(&refused), Some(Refused::TooLarge));
+        assert_eq!(SendError::of(&refused), Some(SendError::TooLarge));
 
         let mut buffer = [MaybeUninit::uninit(); 2048];
         for contents in &contents[..sent] {
@@ -644,7 +644,7 @@ fn a_segment_size_is_refused_and_sends_nothing() {
         };
         let probe = Probe::new(NonZeroU8::new(3).unwrap(), NonZeroU16::new(1000).unwrap());
         let refused = send(sender.handle(), &probe.transmit(Some(destination))).unwrap_err();
-        assert_eq!(Refused::of(&refused), Some(Refused::NoSegmentation));
+        assert_eq!(SendError::of(&refused), Some(SendError::NoSegmentation));
         let sent = sender
             .async_io(Interest::WRITABLE, || {
                 send_batch(sender.handle(), &[datagram(destination, &single), segmented])
@@ -653,7 +653,7 @@ fn a_segment_size_is_refused_and_sends_nothing() {
             .unwrap();
         assert_eq!(sent, 1);
         let refused = send_batch(sender.handle(), &[segmented]).unwrap_err();
-        assert_eq!(Refused::of(&refused), Some(Refused::NoSegmentation));
+        assert_eq!(SendError::of(&refused), Some(SendError::NoSegmentation));
 
         let mut buffer = [MaybeUninit::uninit(); 4096];
         let (bytes, _) = recv_on(&receiver, &mut buffer).await;

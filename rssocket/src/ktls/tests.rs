@@ -14,7 +14,7 @@ use std::vec::Vec;
 use tokio::io::Interest;
 
 use self::records::{FIRST, RECORDS, Traffic, keys, record};
-use super::{ContentType, Direction, Keys, Refused, Suite, Support, install, installed, probe, recv, send, sessions};
+use super::{ContentType, Direction, Error, Keys, Suite, Support, install, installed, probe, recv, send, sessions};
 
 mod records;
 
@@ -134,7 +134,7 @@ fn exchange(socket: &impl Socket, mut peer: TcpStream, suite: Suite, support: Su
             );
         }
         Err(error) => {
-            assert_eq!(Refused::of(&error), Some(Refused::NoKeyUpdate), "{error}");
+            assert_eq!(Error::of(&error), Some(Error::NoKeyUpdate), "{error}");
             assert!(!support.key_update.send, "the probe reported a send key update");
         }
     }
@@ -149,7 +149,7 @@ fn exchange(socket: &impl Socket, mut peer: TcpStream, suite: Suite, support: Su
     if support.key_update.receive {
         // After the KeyUpdate of the peer, the receive waits for its next keys.
         let expired = received(socket).expect_err("the receive waits for its next keys");
-        assert_eq!(Refused::of(&expired), Some(Refused::KeyExpired), "{expired}");
+        assert_eq!(Error::of(&expired), Some(Error::KeyExpired), "{expired}");
         install(fd, Direction::Receive, &next, 0).expect("the kernel takes the next receive keys");
         sealed = Traffic::new(&next, 0);
         peer.write_all(&sealed.seal(ContentType::APPLICATION_DATA, b"next"))
@@ -158,7 +158,7 @@ fn exchange(socket: &impl Socket, mut peer: TcpStream, suite: Suite, support: Su
         assert_eq!((got, &*bytes), (ContentType::APPLICATION_DATA, &b"next"[..]));
     } else {
         let error = install(fd, Direction::Receive, &next, 0).expect_err("the kernel takes no receive key update");
-        assert_eq!(Refused::of(&error), Some(Refused::NoKeyUpdate), "{error}");
+        assert_eq!(Error::of(&error), Some(Error::NoKeyUpdate), "{error}");
     }
 }
 
@@ -246,12 +246,12 @@ fn an_empty_record_before_an_alert_does_not_end_the_stream() {
 #[test]
 #[ignore = "needs a host with no tls module"]
 fn with_no_tls_module_each_call_refuses_and_the_socket_stays_plain() {
-    let no_module = |result: io::Result<()>| Refused::of(&result.expect_err("the call refuses"));
-    assert_eq!(no_module(probe().map(drop)), Some(Refused::NoModule));
-    assert_eq!(no_module(sessions().map(drop)), Some(Refused::NoModule));
+    let no_module = |result: io::Result<()>| Error::of(&result.expect_err("the call refuses"));
+    assert_eq!(no_module(probe().map(drop)), Some(Error::NoModule));
+    assert_eq!(no_module(sessions().map(drop)), Some(Error::NoModule));
     let (mut socket, mut peer) = pair();
     let install = install(socket.as_fd(), Direction::Send, &keys(Suite::Aes128Gcm, 0x11), FIRST);
-    assert_eq!(no_module(install), Some(Refused::NoModule));
+    assert_eq!(no_module(install), Some(Error::NoModule));
 
     socket.write_all(b"plain").expect("the socket sends");
     let mut bytes = [0; 5];

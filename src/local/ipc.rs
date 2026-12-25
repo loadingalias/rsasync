@@ -10,7 +10,7 @@ use std::path::Path;
 
 use super::{Each, Home, Homed, Operation, ReadHalf, Transmit, WriteHalf, call, submit};
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Cleanup, Closed, Driver, Peer, Refused, Regions, Shared, Stale};
+use crate::driver::{self, Cleanup, Closed, Driver, Peer, Reason, Refused, Regions, Shared, Stale};
 use crate::sync::Arc;
 
 /// A listening IPC socket at a path, whose home is the driver of the owner of this thread.
@@ -62,12 +62,10 @@ impl IpcListener {
     ///
     /// # Errors
     ///
-    /// A refusal, with the listener, when the driver has no room for the operation or when no
-    /// driver runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_ipc_listener)
-            .map_err(|refused| refused.map(|inner| Self { inner }))
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The listener then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        self.inner.close(Driver::close_ipc_listener)
     }
 }
 
@@ -189,11 +187,9 @@ impl IpcStream {
     ///
     /// # Errors
     ///
-    /// A refusal, with the stream, when the driver has no room for the operation or when no driver
-    /// runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_ipc)
-            .map_err(|refused| refused.map(|inner| Self { inner }))
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The stream then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        self.inner.close(Driver::close_ipc)
     }
 }

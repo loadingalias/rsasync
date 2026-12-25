@@ -19,10 +19,10 @@
 //!   early.
 //! - Range: a deadline is at most `2^36 - 1` ticks after the current tick of the storage, about
 //!   795 days at a resolution of 1 ms. [`Timers::latest`] gives the latest deadline that the
-//!   storage takes now. A later deadline refuses with [`Refused::Range`], and it never wraps.
+//!   storage takes now. A later deadline refuses with [`Reason::Range`], and it never wraps.
 //! - A past deadline: a deadline at or before the instant of the last turn is due at the next
 //!   turn.
-//! - Capacity: a full storage refuses with [`Refused::Full`]. A dropped timer frees its place.
+//! - Capacity: a full storage refuses with [`Reason::Full`]. A dropped timer frees its place.
 //! - Memory: the storage allocates one time, when it starts, and charges [`Timers::memory`] bytes
 //!   to a caller's budget before it allocates.
 //!
@@ -87,32 +87,32 @@ const NIL: u32 = u32::MAX;
 /// Why [`Timers::new`] made no storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Invalid {
+pub enum Error {
     /// The resolution is zero, or longer than `u64::MAX` nanoseconds.
     Resolution,
     /// The memory of the capacity is larger than the address space of the target.
     Capacity,
     /// The budget has less free capacity than [`Timers::memory`].
-    Exhausted(Exhausted),
+    Budget(Exhausted),
     /// The allocator did not give the memory of the timers.
     Allocation,
 }
 
-impl fmt::Display for Invalid {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Resolution => f.write_str("the timer resolution is zero or too long"),
             Self::Capacity => f.write_str("the memory of the timer capacity does not fit the target"),
-            Self::Exhausted(exhausted) => write!(f, "the memory of the timers: {exhausted}"),
+            Self::Budget(exhausted) => write!(f, "the memory of the timers: {exhausted}"),
             Self::Allocation => f.write_str("the allocator did not give the memory of the timers"),
         }
     }
 }
 
-impl core::error::Error for Invalid {
+impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Exhausted(exhausted) => Some(exhausted),
+            Self::Budget(exhausted) => Some(exhausted),
             Self::Resolution | Self::Capacity | Self::Allocation => None,
         }
     }
@@ -121,7 +121,7 @@ impl core::error::Error for Invalid {
 /// Why [`Timers::insert`] made no timer. A refusal changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Refused {
+pub enum Reason {
     /// Each place of the storage holds a timer.
     Full,
     /// The deadline is after [`Timers::latest`].
@@ -132,7 +132,7 @@ pub enum Refused {
     Domain,
 }
 
-impl fmt::Display for Refused {
+impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Full => "the timer storage is full",
@@ -143,7 +143,7 @@ impl fmt::Display for Refused {
     }
 }
 
-impl core::error::Error for Refused {}
+impl core::error::Error for Reason {}
 
 /// The storage of a timer closed before the timer expired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,18 +222,18 @@ impl Timers {
     ///
     /// # Errors
     ///
-    /// [`Invalid`] gives the reason, and nothing changes.
-    pub fn new(capacity: NonZeroU32, resolution: Duration, now: Instant, budget: &Budget) -> Result<Self, Invalid> {
+    /// [`Error`] gives the reason, and nothing changes.
+    pub fn new(capacity: NonZeroU32, resolution: Duration, now: Instant, budget: &Budget) -> Result<Self, Error> {
         let resolution = u64::try_from(resolution.as_nanos())
             .ok()
             .filter(|&nanos| nanos > 0)
-            .ok_or(Invalid::Resolution)?;
+            .ok_or(Error::Resolution)?;
         let memory = Self::memory(capacity);
         if isize::try_from(memory).is_err() {
-            return Err(Invalid::Capacity);
+            return Err(Error::Capacity);
         }
-        let charge = budget.reserve(memory).map_err(Invalid::Exhausted)?;
-        let refused = |_| Invalid::Allocation;
+        let charge = budget.reserve(memory).map_err(Error::Budget)?;
+        let refused = |_| Error::Allocation;
         let entries = items(capacity.get(), |_| Entry {
             state: AtomicU32::new(ARMED),
             waiter: Waiter::new(),
@@ -307,14 +307,14 @@ impl Timers {
     ///
     /// # Errors
     ///
-    /// [`Refused`] gives the reason, and nothing changes.
-    pub fn insert(&mut self, deadline: Deadline) -> Result<Timer, Refused> {
+    /// [`Reason`] gives the reason, and nothing changes.
+    pub fn insert(&mut self, deadline: Deadline) -> Result<Timer, Reason> {
         if self.closed {
-            return Err(Refused::Closed);
+            return Err(Reason::Closed);
         }
         let deadline = deadline.instant();
         if deadline.domain() != self.domain {
-            return Err(Refused::Domain);
+            return Err(Reason::Domain);
         }
         // Up, never down: a tick that starts before the deadline would fire early.
         let tick = deadline.as_nanos().div_ceil(self.resolution);
@@ -326,7 +326,7 @@ impl Timers {
             tick.min(self.now / self.resolution)
                 .clamp(self.wheel.elapsed(), self.latest_tick())
         } else if tick > self.latest_tick() {
-            return Err(Refused::Range);
+            return Err(Reason::Range);
         } else {
             tick
         };
@@ -334,7 +334,7 @@ impl Timers {
             Some(index) => index,
             None => {
                 self.reclaim();
-                self.wheel.alloc().ok_or(Refused::Full)?
+                self.wheel.alloc().ok_or(Reason::Full)?
             }
         };
         self.wheel.insert(index, tick);
@@ -405,7 +405,7 @@ impl Timers {
     }
 
     /// Closes the storage: each waiting timer gives [`Closed`] and wakes its consumer, and each
-    /// later insert refuses with [`Refused::Closed`].
+    /// later insert refuses with [`Reason::Closed`].
     pub fn close(&mut self) {
         self.closed = true;
         let entries = &self.shared.entries;

@@ -103,7 +103,7 @@ use core::task::{Context, Poll, Waker};
 
 use alloc::collections::VecDeque;
 
-use super::{Closed, Refused, ReserveError, SendError, TryRecvError, TrySendError};
+use super::{Closed, Error, ReserveError, SendError, TryRecvError, TrySendError};
 use crate::capacity::{Budget, Permit};
 use crate::sync::{Arc, Guard, Mutex, arc_size, try_arc};
 #[cfg(feature = "std")]
@@ -209,10 +209,10 @@ impl<T> Shared<T> {
 /// use core::num::NonZeroU64;
 ///
 /// use rsasync::capacity::Budget;
-/// use rsasync::channel::{Refused, TryRecvError, mpmc};
+/// use rsasync::channel::{Error, TryRecvError, mpmc};
 ///
 /// let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-/// assert_eq!(mpmc::channel::<u64>(&budget, 0).unwrap_err(), Refused::Zero);
+/// assert_eq!(mpmc::channel::<u64>(&budget, 0).unwrap_err(), Error::Zero);
 ///
 /// let (sender, first) = mpmc::channel(&budget, 4)?;
 /// let second = first.clone();
@@ -225,26 +225,26 @@ impl<T> Shared<T> {
 /// assert_eq!(first.try_recv(), Err(TryRecvError::Closed));
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
-pub fn channel<T>(budget: &Budget, capacity: u32) -> Result<(Sender<T>, Receiver<T>), Refused> {
+pub fn channel<T>(budget: &Budget, capacity: u32) -> Result<(Sender<T>, Receiver<T>), Error> {
     with_join(budget, capacity, Join::Last)
 }
 
 /// [`channel`], in which each waiting receive joins the others at `join`. With [`Join::First`], a value
 /// wakes the receiver that waited last, whose memory is the warmest.
-pub(crate) fn with_join<T>(budget: &Budget, capacity: u32, join: Join) -> Result<(Sender<T>, Receiver<T>), Refused> {
+pub(crate) fn with_join<T>(budget: &Budget, capacity: u32, join: Join) -> Result<(Sender<T>, Receiver<T>), Error> {
     if capacity == 0 {
-        return Err(Refused::Zero);
+        return Err(Error::Zero);
     }
-    let capacity = usize::try_from(capacity).map_err(|_| Refused::TooLarge)?;
-    let slots = capacity.checked_add(EXTRA).ok_or(Refused::TooLarge)?;
+    let capacity = usize::try_from(capacity).map_err(|_| Error::TooLarge)?;
+    let slots = capacity.checked_add(EXTRA).ok_or(Error::TooLarge)?;
     let size = Layout::array::<T>(slots)
         .ok()
         .and_then(|slots| slots.size().checked_add(arc_size::<Shared<T>>()))
         .and_then(|size| u64::try_from(size).ok())
-        .ok_or(Refused::TooLarge)?;
-    let charge = budget.reserve(size).map_err(Refused::Budget)?;
+        .ok_or(Error::TooLarge)?;
+    let charge = budget.reserve(size).map_err(Error::Budget)?;
     let mut values = VecDeque::new();
-    values.try_reserve_exact(slots).map_err(|_| Refused::Allocation)?;
+    values.try_reserve_exact(slots).map_err(|_| Error::Allocation)?;
     let shared = try_arc(Shared {
         state: Mutex::new(State {
             values,
@@ -260,7 +260,7 @@ pub(crate) fn with_join<T>(budget: &Budget, capacity: u32, join: Join) -> Result
         }),
         _charge: charge,
     })
-    .map_err(|_| Refused::Allocation)?;
+    .map_err(|_| Error::Allocation)?;
     Ok((Sender(Arc::clone(&shared)), Receiver(shared)))
 }
 

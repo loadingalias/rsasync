@@ -55,7 +55,7 @@ fn main() {
                         .await;
                     })
                     .expect("the owner has a slot");
-                    drop(task.join().await);
+                    drop(task.await);
                 }
             });
             start.elapsed().as_nanos() as f64 / f64::from(TASKS)

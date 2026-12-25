@@ -12,7 +12,7 @@ use std::process::Command;
 use super::{Home, Operation, PipeReader, PipeWriter, submit};
 #[cfg(unix)]
 use crate::driver::Signal;
-use crate::driver::{self, ChildOptions, Cleanup, Driver, Refused, Resource, SignalChildError, Wait};
+use crate::driver::{self, ChildOptions, Cleanup, Driver, Reason, Refused, Resource, SignalChildError, Wait};
 use crate::task::with_driver;
 
 /// A child process whose home is the driver of the owner of this thread.
@@ -178,29 +178,10 @@ impl Child {
     ///
     /// # Errors
     ///
-    /// A refusal, with the child, with the reason of [`Driver::close_child`], or
-    /// `Reason::NoDriver` when no driver runs on this thread.
-    #[expect(
-        clippy::result_large_err,
-        reason = "a refusal gives the caller its child back, so its end policy still applies at its drop"
-    )]
-    pub fn close(self) -> Result<(), Refused<Self>> {
-        let Self {
-            stdin,
-            stdout,
-            stderr,
-            inner,
-            _home,
-        } = self;
-        submit(inner, Driver::close_child).map_err(|refused| {
-            refused.map(|inner| Self {
-                stdin,
-                stdout,
-                stderr,
-                inner,
-                _home,
-            })
-        })
+    /// The reason of [`Driver::close_child`], or `Reason::NoDriver` when no driver runs on this
+    /// thread. The end policy then applies as at the drop of the child.
+    pub fn close(self) -> Result<(), Reason> {
+        submit(self.inner, Driver::close_child).map_err(|refused| refused.reason())
     }
 }
 

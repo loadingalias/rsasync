@@ -9,7 +9,7 @@ use std::task::Wake;
 
 #[cfg(feature = "std")]
 use super::LocalPool;
-use super::{Arena, Arm, Pool, PoolEmpty, PoolRefused};
+use super::{Arena, Arm, Pool, PoolEmpty, PoolError};
 use alloc::alloc::Global;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -78,7 +78,7 @@ unsafe impl Allocator for Recording {
     }
 }
 
-fn pool_in(budget: &Budget, record: &Arc<Record>) -> Result<Pool, PoolRefused> {
+fn pool_in(budget: &Budget, record: &Arc<Record>) -> Result<Pool, PoolError> {
     let recording = Recording(Arc::clone(record));
     Pool::new_in(budget, NonZeroU32::new(2).unwrap(), slot(), recording)
 }
@@ -128,7 +128,7 @@ fn the_pool_charges_each_byte_that_it_allocates() {
     let refused = Pool::new(&small, NonZeroU32::new(3).unwrap(), slot()).unwrap_err();
     assert_eq!(
         refused,
-        PoolRefused::Budget(Exhausted {
+        PoolError::Budget(Exhausted {
             requested: bytes,
             available: bytes - 1
         })
@@ -140,7 +140,7 @@ fn the_pool_charges_each_byte_that_it_allocates() {
 fn a_slot_size_of_zero_is_refused() {
     let budget = budget();
     let refused = Pool::new(&budget, NonZeroU32::new(1).unwrap(), Layout::new::<()>()).unwrap_err();
-    assert_eq!(refused, PoolRefused::Layout);
+    assert_eq!(refused, PoolError::Layout);
     assert_eq!(budget.available(), MIB);
 }
 
@@ -285,7 +285,7 @@ fn a_split_that_fills_its_slot_returns_that_slot_and_no_other() {
 fn a_pool_that_the_allocator_refuses_keeps_no_charge_and_no_memory() {
     let budget = budget();
     let record = Arc::new(Record::default());
-    let makes: [&dyn Fn() -> Result<Pool, PoolRefused>; 2] =
+    let makes: [&dyn Fn() -> Result<Pool, PoolError>; 2] =
         [&|| Pool::new(&budget, NonZeroU32::new(2).unwrap(), slot()), &|| {
             pool_in(&budget, &record)
         }];
@@ -297,7 +297,7 @@ fn a_pool_that_the_allocator_refuses_keeps_no_charge_and_no_memory() {
                 break;
             };
             let kept = held() - before;
-            assert_eq!((reason, kept, budget.available()), (PoolRefused::Allocation, 0, MIB));
+            assert_eq!((reason, kept, budget.available()), (PoolError::Allocation, 0, MIB));
             refused += 1;
             assert!(refused < 16, "a pool makes a few allocations");
         }
@@ -582,12 +582,12 @@ fn a_refused_charged_arena_is_dropped_at_once() {
         slot(),
         Charged::new(&budget, small, &drops),
     );
-    assert_eq!(refused.unwrap_err(), PoolRefused::Layout);
+    assert_eq!(refused.unwrap_err(), PoolError::Layout);
     // The arena takes the whole budget, so the charge of the pool fails.
     let tight = Budget::new(NonZeroU64::new(2 * 4096).unwrap());
     let arena = Charged::new(&tight, Layout::from_size_align(2 * 4096, 4096).unwrap(), &drops);
     let refused = Pool::with_arena(&tight, NonZeroU32::new(2).unwrap(), slot(), arena);
-    assert!(matches!(refused.unwrap_err(), PoolRefused::Budget(_)));
+    assert!(matches!(refused.unwrap_err(), PoolError::Budget(_)));
     assert_eq!(tight.available(), tight.bound());
     assert_eq!(drops.load(Ordering::Relaxed), 2);
     assert_eq!(budget.available(), budget.bound());

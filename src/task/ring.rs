@@ -23,7 +23,7 @@ use core::future::Future;
 use core::pin::{Pin, pin};
 use std::io;
 
-use super::Refused;
+use super::Error;
 use super::owner::{Awaited, Enter, Local, Park, Thread};
 use super::slot::Home;
 use crate::capacity::Budget;
@@ -41,7 +41,7 @@ pub(crate) struct RingOwner {
 
 impl RingOwner {
     /// Makes an owner with `slots` task slots, on this thread, whose home is `driver`.
-    pub(crate) fn new(budget: &Budget, slots: u32, driver: Driver) -> Result<Self, Refused> {
+    pub(crate) fn new(budget: &Budget, slots: u32, driver: Driver) -> Result<Self, Error> {
         let local = Local::new(
             budget,
             slots,
@@ -51,7 +51,7 @@ impl RingOwner {
         local.driver.replace(Some(driver));
         local.sends.set(true);
         Ok(Self {
-            local: Rc::try_new(local).map_err(|_| Refused::Allocation)?,
+            local: Rc::try_new(local).map_err(|_| Error::Allocation)?,
         })
     }
 
@@ -64,7 +64,7 @@ impl RingOwner {
         config: Config,
         blocking: Option<crate::blocking::Submitter>,
         buffers: Option<crate::runtime::ReceiveBuffers>,
-    ) -> Result<Self, Refused> {
+    ) -> Result<Self, Error> {
         let local = Local::new(budget, slots, Home::new(thread::current(), None), driver::MESSAGES)?;
         local.lazy.set(Some(super::owner::Lazy {
             config,
@@ -72,7 +72,7 @@ impl RingOwner {
             buffers: buffers.map(|buffers| (buffers, budget.clone())),
         }));
         Ok(Self {
-            local: Rc::try_new(local).map_err(|_| Refused::Allocation)?,
+            local: Rc::try_new(local).map_err(|_| Error::Allocation)?,
         })
     }
 

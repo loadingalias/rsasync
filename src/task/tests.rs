@@ -13,9 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::panic::catch_unwind;
 
-use super::{
-    CancelHandle, JoinHandle, LocalOwner, Outcome, OwnerFailure, Reason, Refused, spawn_local, spawn_local_waiting,
-};
+use super::{CancelHandle, Error, JoinError, JoinHandle, LocalOwner, Reason, spawn_local, spawn_local_waiting};
 use crate::capacity::Budget;
 use crate::channel::oneshot;
 
@@ -73,10 +71,10 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
 #[test]
 fn construction_refuses_with_a_typed_reason() {
     let budget = budget();
-    assert_eq!(LocalOwner::new(&budget, 0).unwrap_err(), Refused::Zero);
-    assert_eq!(LocalOwner::new(&budget, (1 << 16) + 1).unwrap_err(), Refused::TooLarge);
+    assert_eq!(LocalOwner::new(&budget, 0).unwrap_err(), Error::Zero);
+    assert_eq!(LocalOwner::new(&budget, (1 << 16) + 1).unwrap_err(), Error::TooLarge);
     let small = Budget::new(NonZeroU64::new(16).unwrap());
-    assert_matches!(LocalOwner::new(&small, 1).unwrap_err(), Refused::Budget(_));
+    assert_matches!(LocalOwner::new(&small, 1).unwrap_err(), Error::Budget(_));
 }
 
 #[test]
@@ -113,8 +111,8 @@ fn the_waiting_form_spawns_after_a_slot_frees() {
         // The first task ends, and its slot goes to the waiting spawn.
         sender.send(()).unwrap();
         let second = waiting.await.unwrap();
-        assert_matches!(first.join().await, Outcome::Completed(()));
-        assert_matches!(second.join().await, Outcome::Completed(2));
+        assert_matches!(first.await, Ok(()));
+        assert_matches!(second.await, Ok(2));
     });
 }
 
@@ -152,8 +150,8 @@ fn a_waiting_spawn_that_the_budget_refuses_passes_its_wake_on() {
         assert_matches!(polled, Poll::Ready(Err(refused)) if matches!(refused.reason(), Reason::Budget(_)));
         assert_eq!(next_wakes.get(), 1, "the refused spawn passes its wake to the next one");
         let second = next.await.unwrap();
-        assert_matches!(first.join().await, Outcome::Completed(()));
-        assert_matches!(second.join().await, Outcome::Completed(2));
+        assert_matches!(first.await, Ok(()));
+        assert_matches!(second.await, Ok(2));
     });
 }
 
@@ -230,7 +228,7 @@ fn a_cancel_from_another_thread_drops_the_future_at_a_poll_boundary() {
             cancel.cancel();
             cancel_done.send(()).unwrap();
         });
-        assert_matches!(task.join().await, Outcome::Cancelled);
+        assert_matches!(task.await, Err(JoinError::Cancelled));
         canceller.join().unwrap();
     });
     assert!(!dropped_in_poll.load(Ordering::SeqCst));
@@ -246,9 +244,7 @@ fn an_output_stays_charged_until_it_is_joined() {
         yield_once().await;
         // The task ended, and its output waits for the join, charged.
         assert!(budget.available() <= before - 4096);
-        let Outcome::Completed(bytes) = task.join().await else {
-            panic!("the task completes");
-        };
+        let bytes = task.await.unwrap();
         assert_eq!(bytes[0], 7);
         assert_eq!(budget.available(), before);
     });
@@ -269,11 +265,11 @@ fn each_outcome_is_reported() {
         })
         .unwrap();
         let cancelled = spawn_local(pending::<()>()).unwrap();
-        cancelled.cancel_handle().cancel();
+        cancelled.cancel();
         let panicked = spawn_local(async { panic!("the task panics") }).unwrap();
-        assert_matches!(completed.join().await, Outcome::Completed(2));
-        assert_matches!(cancelled.join().await, Outcome::Cancelled);
-        assert_matches!(panicked.join().await, Outcome::Panicked(_));
+        assert_matches!(completed.await, Ok(2));
+        assert_matches!(cancelled.await, Err(JoinError::Cancelled));
+        assert_matches!(panicked.await, Err(JoinError::Panicked(_)));
     });
 
     // The root panics while a task is live.
@@ -286,7 +282,7 @@ fn each_outcome_is_reported() {
     }));
     assert!(ended.is_err());
     let task = kept.take().unwrap();
-    assert_matches!(task.join_blocking(), Outcome::OwnerFailed(OwnerFailure));
+    assert_matches!(task.join_blocking(), Err(JoinError::OwnerFailed));
     // The owner runs again after the failure.
     assert_eq!(owner.block_on(async { 3 }), 3);
 }
@@ -303,7 +299,7 @@ fn a_stale_wake_after_slot_reuse_does_not_poll_the_new_task() {
             Poll::Ready(())
         }))
         .unwrap();
-        assert_matches!(first.join().await, Outcome::Completed(()));
+        assert_matches!(first.await, Ok(()));
         // The second task takes the one slot, with the next generation.
         let polls = Rc::new(Cell::new(0));
         let count = Rc::clone(&polls);
@@ -341,10 +337,9 @@ fn block_on_cancels_each_live_task_before_it_returns() {
             let _guard = guard;
             pending::<()>().await;
         })
-        .unwrap()
     });
     assert!(dropped.get());
-    assert_matches!(task.join_blocking(), Outcome::Cancelled);
+    assert_matches!(task.unwrap().join_blocking(), Err(JoinError::Cancelled));
 }
 
 #[test]
@@ -355,7 +350,7 @@ fn a_wake_from_another_thread_reaches_a_local_task() {
         let (sender, mut receiver) = oneshot::channel::<u32>(&budget).unwrap();
         let task = spawn_local(async move { receiver.recv().await.unwrap() }).unwrap();
         let other = std::thread::spawn(move || sender.send(5));
-        assert_matches!(task.join().await, Outcome::Completed(5));
+        assert_matches!(task.await, Ok(5));
         other.join().unwrap().unwrap();
     });
 }
@@ -400,16 +395,16 @@ fn a_destructor_that_enters_the_owner_again_does_not_deadlock() {
         // The future drops after its output, in the poll of its task.
         let victim = spawn_local(pending::<()>()).unwrap();
         let task = spawn_local(reenters(true, Some(victim.cancel_handle()))).unwrap();
-        assert_matches!(task.join().await, Outcome::Completed(()));
-        assert_matches!(victim.join().await, Outcome::Cancelled);
+        assert_matches!(task.await, Ok(()));
+        assert_matches!(victim.await, Err(JoinError::Cancelled));
 
         // The future drops at its cancel, at the start of its next poll.
         let victim = spawn_local(pending::<()>()).unwrap();
         let task = spawn_local(reenters(false, Some(victim.cancel_handle()))).unwrap();
         yield_once().await;
-        task.cancel_handle().cancel();
-        assert_matches!(task.join().await, Outcome::Cancelled);
-        assert_matches!(victim.join().await, Outcome::Cancelled);
+        task.cancel();
+        assert_matches!(task.await, Err(JoinError::Cancelled));
+        assert_matches!(victim.await, Err(JoinError::Cancelled));
 
         // The future drops at the cancel at the end of `block_on`.
         drop(spawn_local(reenters(false, None)).unwrap());
@@ -464,9 +459,9 @@ fn a_panic_in_the_drop_of_one_task_does_not_skip_the_others() {
         tasks
     });
     let [first, panicked, last] = tasks.map(JoinHandle::join_blocking);
-    assert_matches!(first, Outcome::Cancelled);
-    assert_matches!(panicked, Outcome::Panicked(_));
-    assert_matches!(last, Outcome::Cancelled);
+    assert_matches!(first, Err(JoinError::Cancelled));
+    assert_matches!(panicked, Err(JoinError::Panicked(_)));
+    assert_matches!(last, Err(JoinError::Cancelled));
     drop(panicked);
     assert_eq!(budget.available(), free);
 
@@ -490,7 +485,7 @@ fn a_panic_in_the_drop_of_one_task_does_not_skip_the_others() {
     std::panic::set_hook(hook);
     assert!(failed.is_err());
     for task in kept.take() {
-        assert_matches!(task.join_blocking(), Outcome::OwnerFailed(OwnerFailure));
+        assert_matches!(task.join_blocking(), Err(JoinError::OwnerFailed));
     }
     assert_eq!(budget.available(), free);
 }
@@ -499,9 +494,9 @@ fn a_panic_in_the_drop_of_one_task_does_not_skip_the_others() {
 fn the_debug_of_a_panic_holds_no_payload() {
     let budget = budget();
     let mut owner = LocalOwner::new(&budget, 1).unwrap();
-    let outcome = owner.block_on(async { spawn_local(async { panic!("secret 7f3a") }).unwrap().join().await });
+    let outcome = owner.block_on(async { spawn_local(async { panic!("secret 7f3a") }).unwrap().await });
     let debug = format!("{outcome:?}");
-    assert_matches!(outcome, Outcome::Panicked(_));
+    assert_matches!(outcome, Err(JoinError::Panicked(_)));
     assert!(!debug.contains("7f3a"), "{debug}");
 }
 
@@ -537,8 +532,8 @@ fn a_task_that_loops_on_ready_channel_operations_yields_at_its_budget() {
             })
             .unwrap();
             let second = spawn_local(async move { seen.set(Some(completed.get())) }).unwrap();
-            assert_matches!(looper.join().await, Outcome::Completed(()));
-            assert_matches!(second.join().await, Outcome::Completed(()));
+            assert_matches!(looper.await, Ok(()));
+            assert_matches!(second.await, Ok(()));
         }
     });
     assert_eq!(seen.get(), Some(BUDGET));
@@ -677,7 +672,7 @@ fn a_timer_never_fires_early_and_wakes_its_parked_owner() {
 /// the root future.
 struct MakesTimer {
     deadline: crate::time::Deadline,
-    made: std::sync::Mutex<Option<Result<(), super::TimerRefused>>>,
+    made: std::sync::Mutex<Option<Result<(), super::TimerError>>>,
     root: Waker,
 }
 
@@ -719,7 +714,7 @@ fn a_waker_that_makes_a_timer_while_the_owner_fires_its_timers_gets_a_refusal() 
         })
         .await
     });
-    assert_eq!(made, Err(super::TimerRefused::NoTimers));
+    assert_eq!(made, Err(super::TimerError::NoTimers));
 }
 
 /// A drop of a timer cancels it: its place is free for the next timer, and its deadline wakes no
@@ -758,8 +753,8 @@ fn a_cancelled_timer_frees_its_place_and_wakes_nothing() {
         // The storage has one place, and the cancel freed it.
         super::timer(soon(6)).unwrap().await.unwrap();
         assert_eq!(polls.get(), 1);
-        task.cancel_handle().cancel();
-        assert_matches!(task.join().await, Outcome::Cancelled);
+        task.cancel();
+        assert_matches!(task.await, Err(JoinError::Cancelled));
     });
 }
 
@@ -773,8 +768,8 @@ fn a_kept_waker_and_cancel_handle_keep_their_charge_until_they_drop() {
     let (waker, cancel) = owner.block_on(async {
         let task = spawn_local(poll_fn(|cx| Poll::Ready(cx.waker().clone()))).unwrap();
         let cancel = task.cancel_handle();
-        match task.join().await {
-            Outcome::Completed(waker) => (waker, cancel),
+        match task.await {
+            Ok(waker) => (waker, cancel),
             _ => panic!("the task completes"),
         }
     });
@@ -796,7 +791,7 @@ fn an_owner_or_a_spawn_that_the_allocator_refuses_keeps_no_charge_and_no_memory(
     let budget = budget();
     let refusals = each_refusal(|| LocalOwner::new(&budget, 2).map(drop));
     assert!(!refusals.is_empty());
-    assert!(refusals.iter().all(|refusal| *refusal == (Refused::Allocation, 0)));
+    assert!(refusals.iter().all(|refusal| *refusal == (Error::Allocation, 0)));
     assert_eq!(budget.available(), 1 << 20);
 
     let mut owner = LocalOwner::new(&budget, 2).unwrap();

@@ -491,7 +491,7 @@ A local and a movable stream and their halves have these calls. On a driver, giv
   open the next record in its exact size, and then install.
 - **For a key update**, send the KeyUpdate with `admit_record`, wait with `settled`, and install the
   next send keys with the sequence number 0. After a KeyUpdate of the peer, install the next receive
-  keys. Until then, each receive gives `ktls::Refused::KeyExpired`. Before Linux 6.14, the kernel
+  keys. Until then, each receive gives `ktls::Error::KeyExpired`. Before Linux 6.14, the kernel
   takes no next keys, and a KeyUpdate ends the connection. `ktls::probe()` tells.
 - **`recv` and `recv_selected`** take application data only, and so do the [adapters](io-traits.md).
   At another record they give `EIO`, and the record waits for `recv_record`.
@@ -761,7 +761,7 @@ use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::{SendLimits, TcpOptions};
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
-use rsasync::task::{self, Outcome};
+use rsasync::task;
 
 let runtime = Runtime::builder().build()?;
 runtime.block_on(async {
@@ -788,10 +788,7 @@ runtime.block_on(async {
     assert_eq!(&buffer.bytes()[..received?], b"hello");
 
     client.send_all(Lease::from(b"ping".to_vec()))?.await?.0?;
-    let Outcome::Completed(request) = request.join().await else {
-        return Err("the task ended with no output".into());
-    };
-    assert_eq!(request??.bytes(), b"ping");
+    assert_eq!(request.await???.bytes(), b"ping");
     Ok::<(), Box<dyn std::error::Error>>(())
 })??;
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -929,7 +926,9 @@ use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::TcpOptions;
 use rsasync::movable::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
-use rsasync::task::{self, Outcome};
+use rsasync::task;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 let runtime = Runtime::builder().movable_workers(2).build()?;
 runtime.block_on(async {
@@ -937,12 +936,13 @@ runtime.block_on(async {
     let address = listener.local_addr();
     // The listener and its stream go with the task to each worker that polls it.
     let server = task::spawn_movable(async move {
-        let (mut stream, _peer) = listener.accept().ok()?.await.ok()?.ok()?;
-        let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64))).ok()?.await.ok()?;
-        let (sent, _lease) = stream.send_all(Lease::from(buffer)).ok()?.await.ok()?;
-        stream.close().ok()?.await.ok()?;
-        Some((received.ok()?, sent.ok()?))
-    });
+        let (mut stream, _peer) = listener.accept()?.await??;
+        let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+        received?;
+        let (sent, _lease) = stream.send_all(Lease::from(buffer))?.await?;
+        stream.close()?.await?;
+        Ok::<_, Error>(sent?)
+    })?;
 
     let mut client = TcpStream::connect(address, TcpOptions::default())?.await??;
     let (sent, _lease) = client.send(Lease::from(b"ping".to_vec()))?.await?;
@@ -950,12 +950,8 @@ runtime.block_on(async {
     let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
     assert_eq!(&buffer.bytes()[..received?], b"ping");
     client.close()?.await?;
-
-    let Ok(server) = server else {
-        return Err("the runtime has no movable worker".into());
-    };
-    assert!(matches!(server.join().await, Outcome::Completed(Some((4, 4)))));
-    Ok::<(), Box<dyn std::error::Error>>(())
+    assert_eq!(server.await??, 4);
+    Ok::<(), Error>(())
 })??;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```

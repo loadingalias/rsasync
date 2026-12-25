@@ -48,7 +48,7 @@ use rsasync::movable;
 #[cfg(target_os = "windows")]
 use rsasync::runtime::WorkerId;
 use rsasync::runtime::{Handle, Placement, ReceiveBuffers, Runtime, Selection};
-use rsasync::task::{self, Outcome};
+use rsasync::task;
 
 use crate::client::send_all;
 use crate::value;
@@ -289,7 +289,7 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         let pools = ReceiveBuffers::new(slots, provided);
         #[cfg(unix)]
         let pools = plan.streams.as_ref().map_or(pools, |streams| streams.pools);
-        builder = builder.receive_buffers(Some(pools));
+        builder = builder.receive_buffers(pools);
     }
     #[cfg(feature = "waits")]
     crate::waits::start()?;
@@ -335,10 +335,9 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         let local = listening.recv().map_err(|_| "the listener did not start")??;
         writeln!(output, "listening on {local}").map_err(|error| format!("output: {error}"))?;
         drop(output);
-        return match acceptor.join_blocking() {
-            Outcome::Completed(result) => result,
-            other => Err(format!("the listener ended: {other:?}")),
-        };
+        return acceptor
+            .join_blocking()
+            .map_err(|error| format!("the listener: {error}"))?;
     }
     serve_local(&runtime, handle, (address, options), plan, output)
 }
@@ -392,7 +391,7 @@ fn serve_local(
         return burst(&runtime.handle().map_err(|error| format!("handle: {error:?}"))?, plan);
     }
     for member in group.into_tasks() {
-        if let Outcome::Completed(Err(error)) = member.join_blocking() {
+        if let Ok(Err(error)) = member.join_blocking() {
             return Err(error);
         }
     }
@@ -423,10 +422,9 @@ fn serve_local(
     if plan.bursts != Bursts::None {
         return burst(&handle, plan);
     }
-    match acceptor.join_blocking() {
-        Outcome::Completed(result) => result,
-        other => Err(format!("the listener ended: {other:?}")),
-    }
+    acceptor
+        .join_blocking()
+        .map_err(|error| format!("the listener: {error}"))?
 }
 
 /// Accepts each connection of a listener at `address` on this worker, whose address it gives

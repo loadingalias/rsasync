@@ -12,7 +12,7 @@ use std::path::Path;
 use super::{Operation, submit_any};
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
-    self, Alignment, Buffers, Length, OpenOptions, Owner, Refused, Regions, Single, SyncMode, Target, WriteMode,
+    self, Alignment, Buffers, Length, OpenOptions, Owner, Reason, Refused, Regions, Single, SyncMode, Target, WriteMode,
 };
 
 /// A file that moves with its task.
@@ -250,13 +250,10 @@ impl File {
     ///
     /// # Errors
     ///
-    /// A refusal, with the file, when the driver has no room for the operation or when no driver
-    /// runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, ()>, Refused<Self>> {
-        match submit_any(self.0, |driver, file| driver.close_plain_file(file).map(Single::from)) {
-            Ok(close) => Ok(Operation::single(close, |_, _| Some(()))),
-            Err(refused) => Err(refused.map(Self)),
-        }
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The file then closes as at its drop.
+    pub fn close(self) -> Result<Operation<'static, ()>, Reason> {
+        close(self.0)
     }
 }
 
@@ -296,13 +293,18 @@ impl Directory {
     /// # Errors
     ///
     /// As for [`File::close`].
-    pub fn close(self) -> Result<Operation<'static, ()>, Refused<Self>> {
-        match submit_any(self.0, |driver, directory| {
-            driver.close_plain_file(directory).map(Single::from)
-        }) {
-            Ok(close) => Ok(Operation::single(close, |_, _| Some(()))),
-            Err(refused) => Err(refused.map(Self)),
-        }
+    pub fn close(self) -> Result<Operation<'static, ()>, Reason> {
+        close(self.0)
+    }
+}
+
+/// Closes a file or a directory. After a refusal, the drop of `target` closes it.
+fn close(target: Target) -> Result<Operation<'static, ()>, Reason> {
+    match submit_any(target, |driver, target| {
+        driver.close_plain_file(target).map(Single::from)
+    }) {
+        Ok(close) => Ok(Operation::single(close, |_, _| Some(()))),
+        Err(refused) => Err(refused.reason()),
     }
 }
 

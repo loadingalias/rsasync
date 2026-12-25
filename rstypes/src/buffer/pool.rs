@@ -360,9 +360,10 @@ pub enum Arm {
     Returned,
 }
 
-/// A refusal to make a pool. A refusal keeps no charge and no memory.
+/// Why a call made no pool. It keeps no charge and no memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PoolRefused {
+#[non_exhaustive]
+pub enum PoolError {
     /// The slot size is zero, or the memory of the pool is too large for its allocations.
     Layout,
     /// The budget has fewer free units than the size of all of the slots.
@@ -371,7 +372,7 @@ pub enum PoolRefused {
     Allocation,
 }
 
-impl fmt::Display for PoolRefused {
+impl fmt::Display for PoolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Layout => f.write_str("the slots of the pool have no valid layout"),
@@ -381,7 +382,7 @@ impl fmt::Display for PoolRefused {
     }
 }
 
-impl core::error::Error for PoolRefused {
+impl core::error::Error for PoolError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Budget(exhausted) => Some(exhausted),
@@ -406,7 +407,7 @@ impl Pool {
     /// Makes a pool of `slots` slots, each with the size and the alignment of `slot`. It charges
     /// each allocation of the pool to `budget` before it allocates: all of the slots at their
     /// rounded size, their entries, and its shared state.
-    pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolRefused> {
+    pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolError> {
         Self::new_in(budget, slots, slot, Global)
     }
 
@@ -423,7 +424,7 @@ impl Pool {
         slots: NonZeroU32,
         slot: Layout,
         allocator: A,
-    ) -> Result<Self, PoolRefused> {
+    ) -> Result<Self, PoolError> {
         Self::make(budget, slots, slot, allocated(allocator), MOVES)
     }
 
@@ -434,14 +435,9 @@ impl Pool {
     ///
     /// # Errors
     ///
-    /// As for [`new`](Self::new), and [`PoolRefused::Layout`] for a block that is too small or
+    /// As for [`new`](Self::new), and [`PoolError::Layout`] for a block that is too small or
     /// that does not have the alignment of `slot`.
-    pub fn with_arena<A: Arena>(
-        budget: &Budget,
-        slots: NonZeroU32,
-        slot: Layout,
-        arena: A,
-    ) -> Result<Self, PoolRefused> {
+    pub fn with_arena<A: Arena>(budget: &Budget, slots: NonZeroU32, slot: Layout, arena: A) -> Result<Self, PoolError> {
         Self::make(budget, slots, slot, charged(arena), MOVES)
     }
 
@@ -458,17 +454,17 @@ impl Pool {
             expect(unused_variables, reason = "without `std`, no pool knows its thread")
         )]
         home: usize,
-    ) -> Result<Self, PoolRefused> {
+    ) -> Result<Self, PoolError> {
         let count = slots.get();
         if slot.size() == 0 {
-            return Err(PoolRefused::Layout);
+            return Err(PoolError::Layout);
         }
         // Each slot takes its rounded size, also the last slot. `repeat` adds no padding after its
         // last copy, so it gets the rounded layout.
         let (arena_layout, stride) = slot
             .pad_to_align()
             .repeat(count as usize)
-            .map_err(|_| PoolRefused::Layout)?;
+            .map_err(|_| PoolError::Layout)?;
         // The entries of the slots: a count and a link, 12 bytes for each slot.
         let entries = [
             Layout::array::<AtomicU64>(count as usize),
@@ -483,8 +479,8 @@ impl Pool {
             .and_then(|size| size.checked_add(owner_size))
             .and_then(|size| size.checked_add(size_of::<Shared>()))
             .and_then(|size| u64::try_from(size).ok())
-            .ok_or(PoolRefused::Layout)?;
-        let charge = budget.reserve(charge).map_err(PoolRefused::Budget)?;
+            .ok_or(PoolError::Layout)?;
+        let charge = budget.reserve(charge).map_err(PoolError::Budget)?;
 
         let counts = filled(count, |_| AtomicU64::new(0))?;
         // At first, each slot is free at the home, and the first slot comes first. No index is
@@ -511,7 +507,7 @@ impl Pool {
             _owner: owner,
             _charge: charge,
         })
-        .map_err(|_| PoolRefused::Allocation)?;
+        .map_err(|_| PoolError::Allocation)?;
         Ok(Self {
             shared: NonNull::from(Box::leak(shared)),
         })
@@ -705,12 +701,12 @@ impl Pool {
 }
 
 /// The owner of an arena that [`Pool::make`] keeps, or the refusal of the pool.
-type Owned = Result<Box<dyn Arena>, PoolRefused>;
+type Owned = Result<Box<dyn Arena>, PoolError>;
 
 /// The arena of `allocator` for [`Pool::make`]: the pool charges it.
 fn allocated<A: Allocator + Send + 'static>(allocator: A) -> (usize, bool, impl FnOnce(Layout) -> Owned) {
     (size_of::<Allocated<A>>(), true, move |layout| {
-        let block = allocator.allocate(layout).map_err(|_| PoolRefused::Allocation)?;
+        let block = allocator.allocate(layout).map_err(|_| PoolError::Allocation)?;
         // A refusal drops the owner, which gives the block back.
         let owner = Allocated {
             allocator,
@@ -719,7 +715,7 @@ fn allocated<A: Allocator + Send + 'static>(allocator: A) -> (usize, bool, impl 
         };
         Box::try_new(owner)
             .map(|owner| owner as Box<dyn Arena>)
-            .map_err(|_| PoolRefused::Allocation)
+            .map_err(|_| PoolError::Allocation)
     })
 }
 
@@ -728,20 +724,20 @@ fn charged<A: Arena>(arena: A) -> (usize, bool, impl FnOnce(Layout) -> Owned) {
     (size_of::<A>(), false, move |layout: Layout| {
         let memory = arena.memory();
         if memory.len() < layout.size() || !memory.addr().get().is_multiple_of(layout.align()) {
-            return Err(PoolRefused::Layout);
+            return Err(PoolError::Layout);
         }
         Box::try_new(arena)
             .map(|owner| owner as Box<dyn Arena>)
-            .map_err(|_| PoolRefused::Allocation)
+            .map_err(|_| PoolError::Allocation)
     })
 }
 
 /// `count` items that `make` gives for each index, or `Allocation` when the allocator refuses.
-fn filled<T>(count: u32, make: impl FnMut(u32) -> T) -> Result<Box<[T]>, PoolRefused> {
+fn filled<T>(count: u32, make: impl FnMut(u32) -> T) -> Result<Box<[T]>, PoolError> {
     let mut items = Vec::new();
     items
         .try_reserve_exact(count as usize)
-        .map_err(|_| PoolRefused::Allocation)?;
+        .map_err(|_| PoolError::Allocation)?;
     items.extend((0..count).map(make));
     Ok(items.into_boxed_slice())
 }
@@ -827,7 +823,7 @@ pub struct LocalPool {
 #[cfg(feature = "std")]
 impl LocalPool {
     /// Makes a pool of the current thread, as [`Pool::new`] does.
-    pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolRefused> {
+    pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolError> {
         Self::new_in(budget, slots, slot, Global)
     }
 
@@ -837,7 +833,7 @@ impl LocalPool {
         slots: NonZeroU32,
         slot: Layout,
         allocator: A,
-    ) -> Result<Self, PoolRefused> {
+    ) -> Result<Self, PoolError> {
         Ok(Self {
             pool: Pool::make(budget, slots, slot, allocated(allocator), crate::sync::thread())?,
             _home: PhantomData,
@@ -849,12 +845,7 @@ impl LocalPool {
     /// # Errors
     ///
     /// As for [`Pool::with_arena`].
-    pub fn with_arena<A: Arena>(
-        budget: &Budget,
-        slots: NonZeroU32,
-        slot: Layout,
-        arena: A,
-    ) -> Result<Self, PoolRefused> {
+    pub fn with_arena<A: Arena>(budget: &Budget, slots: NonZeroU32, slot: Layout, arena: A) -> Result<Self, PoolError> {
         Ok(Self {
             pool: Pool::make(budget, slots, slot, charged(arena), crate::sync::thread())?,
             _home: PhantomData,

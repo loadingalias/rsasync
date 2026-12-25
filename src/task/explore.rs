@@ -15,7 +15,7 @@ use core::task::{Poll, Waker};
 
 use alloc::rc::Rc;
 
-use super::{CancelHandle, LocalOwner, Outcome, spawn_local};
+use super::{CancelHandle, JoinError, LocalOwner, spawn_local};
 use crate::capacity::Budget;
 use crate::channel::oneshot;
 use crate::sync::Arc;
@@ -41,7 +41,7 @@ fn a_wake_from_another_thread_reaches_a_local_task() {
             let mut owner = LocalOwner::new(&budget, 1).unwrap();
             owner.block_on(async move {
                 let task = spawn_local(async move { receiver.recv().await.unwrap() }).unwrap();
-                matches!(task.join().await, Outcome::Completed(5))
+                matches!(task.await, Ok(5))
             })
         });
         sender.send(5).unwrap();
@@ -73,7 +73,7 @@ fn a_second_wake_from_another_thread_is_not_lost() {
                     }
                 }))
                 .unwrap();
-                matches!(task.join().await, Outcome::Completed(()))
+                matches!(task.await, Ok(()))
             })
         });
         let waker = loom::thread::spawn(move || {
@@ -126,10 +126,10 @@ fn a_cancel_from_another_thread_ends_the_task_at_a_poll_boundary() {
                 }))
                 .unwrap();
                 handle_sender.send(task.cancel_handle()).unwrap();
-                let outcome = task.join().await;
+                let outcome = task.await;
                 // The future dropped at a poll boundary, never during its poll.
                 assert!(!in_poll.get());
-                matches!(outcome, Outcome::Cancelled | Outcome::Completed(()))
+                matches!(outcome, Err(JoinError::Cancelled) | Ok(()))
             })
         });
         let canceller = loom::thread::spawn(move || handle_receiver.recv_blocking().unwrap().cancel());
@@ -156,7 +156,7 @@ fn a_stale_wake_from_another_thread_does_not_poll_a_reused_slot() {
                     Poll::Ready(())
                 }))
                 .unwrap();
-                assert_matches!(first.join().await, Outcome::Completed(()));
+                assert_matches!(first.await, Ok(()));
                 // The second task takes the one slot, with the next generation.
                 let _second = spawn_local(async move {
                     count.update(|count| count + 1);

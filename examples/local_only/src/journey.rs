@@ -12,7 +12,7 @@ use rsasync::buffer::{Backing, BufferMut as _, Lease};
 use rsasync::driver::{Datagram, Incomplete, OpenOptions, Stale, SyncMode, TcpOptions, UdpOptions, WriteMode};
 use rsasync::local::{File, IpcListener, IpcStream, TcpListener, TcpStream, UdpSocket, unlink};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::Outcome;
+use rsasync::task::JoinHandle;
 
 /// The state of the task: its notes, which only its worker uses. An `Rc` is not `Send`, and the task
 /// keeps it across each wait.
@@ -27,13 +27,11 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let path = directory.clone();
     let result = handle
         .spawn_on(WorkerId::new(0), move || task(path))
-        .map(|task| task.join_blocking());
+        .map(JoinHandle::join_blocking);
     // No other listener uses this private directory. Remove the socket and its lock together.
     let cleanup = std::fs::remove_dir_all(directory);
-    let notes = match result? {
-        Outcome::Completed(notes) => notes?,
-        other => return Err(format!("the task ended with {other:?}").into()),
-    };
+    // The spawn, the join and a step can each fail.
+    let notes = result???;
     cleanup?;
     for note in notes {
         writeln!(out, "{note}")?;

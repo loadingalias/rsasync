@@ -10,7 +10,7 @@ use super::*;
 use crate::clock::NativeClock;
 use crate::driver::TcpOptions;
 use crate::runtime::Runtime;
-use crate::task::{Outcome, spawn_movable, timer};
+use crate::task::{JoinError, spawn_movable, timer};
 use crate::time::{Deadline, Suspend};
 
 /// A consumer that keeps each event.
@@ -61,9 +61,7 @@ fn a_consumer_sees_the_events_of_each_task_operation_timer_and_runtime_with_thei
                 (me(), moved)
             })
             .unwrap();
-            let Outcome::Completed(child) = child.join().await else {
-                panic!("the child did not complete");
-            };
+            let child = child.await.unwrap();
             (me(), child)
         })
         .unwrap();
@@ -77,16 +75,14 @@ fn a_consumer_sees_the_events_of_each_task_operation_timer_and_runtime_with_thei
         })
         .unwrap();
     let cancelled = handle.spawn_movable(pending::<()>()).unwrap();
-    cancelled.cancel_handle().cancel();
+    cancelled.cancel();
     let panicked = handle.spawn_movable(async { panic!("a task that panics") }).unwrap();
-    let Outcome::Completed((parent, (child, moved))) = parent.join_blocking() else {
+    let Ok((parent, (child, moved))) = parent.join_blocking() else {
         panic!("the parent did not complete");
     };
-    let Outcome::Completed(local) = local.join_blocking() else {
-        panic!("the local task did not complete");
-    };
-    assert_matches!(cancelled.join_blocking(), Outcome::Cancelled);
-    assert_matches!(panicked.join_blocking(), Outcome::Panicked(_));
+    let local = local.join_blocking().unwrap();
+    assert_matches!(cancelled.join_blocking(), Err(JoinError::Cancelled));
+    assert_matches!(panicked.join_blocking(), Err(JoinError::Panicked(_)));
     drop(listener.accept().unwrap());
     drop(handle);
     drop(runtime.shutdown());

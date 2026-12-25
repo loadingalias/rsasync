@@ -21,9 +21,10 @@ pub mod spsc;
 #[cfg(test)]
 mod tests;
 
-/// A refusal to make a channel. A refusal keeps no charge and no memory.
+/// Why a call made no channel. It keeps no charge and no memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refused {
+#[non_exhaustive]
+pub enum Error {
     /// The capacity is zero. A channel has at least one slot: a capacity of zero is not a
     /// rendezvous and not an unbounded channel.
     Zero,
@@ -36,7 +37,7 @@ pub enum Refused {
     Allocation,
 }
 
-impl fmt::Display for Refused {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Zero => f.write_str("a channel cannot have a capacity of zero"),
@@ -47,7 +48,7 @@ impl fmt::Display for Refused {
     }
 }
 
-impl core::error::Error for Refused {
+impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Budget(exhausted) => Some(exhausted),

@@ -114,7 +114,7 @@ use super::gate::Gate;
 use super::late::{Late, Read};
 use super::owner::{End, Task, TaskCell, discard};
 use super::slot::{self, Shared as Home};
-use super::{CancelHandle, JoinHandle, Outcome, Reason, SpawnRefused, Target};
+use super::{Error, JoinHandle, Outcome, Reason, SpawnRefused, Target};
 use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot::{self, Staged};
 use crate::memory::init;
@@ -754,29 +754,15 @@ pub(crate) enum Turn {
     Ended,
 }
 
-/// Why the pool did not start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PoolRefused {
-    /// The budget has fewer free units than the tables of the pool.
-    Budget(crate::capacity::Exhausted),
-    /// The allocator did not give the memory of the tables.
-    Allocation,
-}
-
 impl Pool {
     /// A pool with `slots` task slots and one lane for each entry of `domains`, the cache domain of
     /// each worker. It charges its tables to `budget`, and each task at its spawn.
-    pub(crate) fn new(
-        budget: &Budget,
-        slots: u32,
-        domains: &[Option<u32>],
-        poll_budget: u32,
-    ) -> Result<Self, PoolRefused> {
+    pub(crate) fn new(budget: &Budget, slots: u32, domains: &[Option<u32>], poll_budget: u32) -> Result<Self, Error> {
         // Before the threads of the runtime start, and before any harvest: the first heavy barrier
         // of a harvest would wait for the registration of the process, which in a process of one
         // thread costs no grace period of the kernel (R537).
         super::gate::prepare();
-        let lanes = u32::try_from(domains.len()).map_err(|_| PoolRefused::Allocation)?;
+        let lanes = u32::try_from(domains.len()).map_err(|_| Error::Allocation)?;
         assert!(lanes > 0 && slots > 0, "a pool has a worker and a slot");
         let per_slot = size_of::<AtomicU64>() + 2 * size_of::<AtomicU32>();
         let shared_size = (per_slot as u64)
@@ -792,11 +778,11 @@ impl Pool {
                     .saturating_add(cells)
                     .saturating_add(size_of::<Self>() as u64),
             )
-            .map_err(PoolRefused::Budget)?;
+            .map_err(Error::Budget)?;
         let shared_charge = charge
             .split(shared_size)
             .expect("the charge of the pool holds its shared part");
-        let refused = |_: AllocError| PoolRefused::Allocation;
+        let refused = |_: AllocError| Error::Allocation;
         // The workers in the order of their domains, and the group of each one.
         let mut order = items(lanes, |lane| lane).map_err(refused)?;
         order.sort_by_key(|&lane| domains[lane as usize]);
@@ -1100,10 +1086,7 @@ impl Pool {
                 pool.shared.balance();
             }
         }
-        Ok(JoinHandle {
-            receiver,
-            cancel: CancelHandle(Target::Movable(identity)),
-        })
+        Ok(JoinHandle::new(receiver, Target::Movable(identity)))
     }
 
     /// Reserves a slot for a spawn.
@@ -1603,15 +1586,6 @@ pub(crate) fn serve<'a>(
         Turn::Idle => Poll::Pending,
         Turn::Ended => Poll::Ready(()),
     })
-}
-
-impl From<PoolRefused> for super::Refused {
-    fn from(refused: PoolRefused) -> Self {
-        match refused {
-            PoolRefused::Budget(exhausted) => Self::Budget(exhausted),
-            PoolRefused::Allocation => Self::Allocation,
-        }
-    }
 }
 
 impl core::fmt::Debug for Pool {

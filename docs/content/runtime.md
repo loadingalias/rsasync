@@ -14,14 +14,13 @@ Check [platform support](platform-support.md) before deployment. Inspect the [ca
 ## Start a runtime
 
 1. Call `Runtime::builder()`, and change the settings that you need.
-2. Call `build()`. It gives a `Runtime`, or a `StartFailure` that tells what failed.
+2. Call `build()`. It gives a `Runtime`, or a `StartError` that tells what failed.
 3. Read `runtime.report()` to see what each worker found and applied.
 4. Call `runtime.handle()` to get a `Handle`, which spawns on the workers.
 5. Call [`runtime.shutdown()`](#stop-a-runtime) to join the workers and inspect the report.
 
 ```rust
 use rsasync::runtime::{Placement, Runtime, Selection, WorkerId};
-use rsasync::task::Outcome;
 
 let runtime = Runtime::builder()
     .local_workers(4)
@@ -32,9 +31,8 @@ for (index, worker) in runtime.report().workers().iter().enumerate() {
 }
 
 let mut handle = runtime.handle()?;
-let task = handle
-    .spawn_on(WorkerId::new(1), || async { 2 + 2 })?;
-assert!(matches!(task.join_blocking(), Outcome::Completed(4)));
+let task = handle.spawn_on(WorkerId::new(1), || async { 2 + 2 })?;
+assert_eq!(task.join_blocking()?, 4);
 let report = runtime.shutdown();
 assert!(!report.expired());
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -99,7 +97,7 @@ no later worker starts.
 ## A failed start
 
 A failure at worker k stops and joins each worker before it, and joins worker k too. Then
-`build()` gives a `StartFailure`. No thread of the failed start remains, and nothing of it can be
+`build()` gives a `StartError`. No thread of the failed start remains, and nothing of it can be
 used again.
 
 - `cause()` gives the failure that ended the start.
@@ -139,7 +137,7 @@ match Runtime::builder().local_workers(4).build() {
 | `Plan(PlanError)` | The task slots are not from 1 to 2^16 (`TaskSlots`), the workers are more than `MAX_WORKERS` (`TooManyWorkers`), a strict placement falls back, or the workers and compute threads outnumber the CPUs. No worker started | Correct the setting. See [Placement](#placement) and [Share CPUs](#share-cpus) |
 | `Seed(io::Error)` | The kernel gave no seed. No worker started | Give a seed with `seed`, or start again |
 | `Allocation` | The allocator did not give the memory of the start: the default budget, the facts of the host, the plans, or the tables of the workers. No worker started | Start fewer workers, or start again when memory is free |
-| `Pool(Refused)` | The budget (`Refused::Budget`) or the allocator (`Refused::Allocation`) refused the tables of the movable pool. No worker started | Give a larger budget, or fewer movable workers or task slots |
+| `Pool(task::Error)` | The budget (`Error::Budget`) or the allocator (`Error::Allocation`) refused the tables of the movable pool. No worker started | Give a larger budget, or fewer movable workers or task slots |
 | `Monitor(io::Error)` | The system did not start the thread of the [pool monitor](#the-pool-monitor). No worker started | Raise the thread limit of the process, or start again |
 | `Blocking(blocking::Error)` | The blocking service did not start: a limit of its `Config` is 0 or too large, the budget refused it, or the system did not start a thread of `Config::started`. No worker started | Correct the `Config`, give a larger budget, or start fewer threads |
 | `Compute(blocking::Error)` | The compute service did not start, for the same reasons. No worker started | As for `Blocking` |
@@ -151,10 +149,10 @@ match Runtime::builder().local_workers(4).build() {
 | `Thread(io::Error)` | The system did not start the thread | Raise the thread limit of the process, or start fewer workers |
 | `Placement(io::Error)` | The system refused a strict placement | Use a CPU of the CPU set of the process, or `Selection::Permissive` |
 | `Driver(driver::Error)` | The driver did not start, for example at the descriptor limit | Raise `ulimit -n`, or give smaller driver limits |
-| `Owner(task::Refused)` | The task tables of the worker do not fit in the budget | Give a larger budget or fewer task slots |
-| `Inbox(channel::Refused)` | The local inbox or the worker's ready report does not fit in the budget | Increase the budget or decrease the number of task slots |
+| `Owner(task::Error)` | The task tables of the worker do not fit in the budget | Give a larger budget or fewer task slots |
+| `Inbox(channel::Error)` | The local inbox or the worker's ready report does not fit in the budget | Increase the budget or decrease the number of task slots |
 | `Timers(TimersError)` | The timers of the worker did not start | Give a valid timer capacity and resolution |
-| `Buffers(PoolRefused)` | The pool of the provided buffers of the worker does not fit in the budget, or the allocator refused it | Give a larger budget, or fewer or smaller buffers with `receive_buffers` |
+| `Buffers(buffer::PoolError)` | The pool of the provided buffers of the worker does not fit in the budget, or the allocator refused it | Give a larger budget, or fewer or smaller buffers with `receive_buffers` |
 | `Ended` | The thread of the worker ended with no report: it panicked | Report a defect |
 
 `Outcome::Failed(io::Error)` in a cleanup means that the teardown of the driver of that worker
@@ -194,18 +192,13 @@ can replace the driver that the owner waits in. These are the types of `rsasync:
 - [Signals from a task](signals.md#use-signals-from-a-task)
 
 `block_on` gives a `BlockOnError` when the owner gets no task tables (`Owner`) or no timers
-(`Timers`, `Time`), when its driver does not start (`Start`), or when its driver fails (`Driver`).
-The first three come before the first poll of `root`, and `into_root` gives `root` back, unpolled,
-so you can run it later. A driver failure during the call ends each live task with
-`Outcome::OwnerFailed`. A driver that does not start at the first operation fails the owner in the
+(`Timers`), when its driver does not start (`Start`), or when its driver fails (`Driver`).
+The first two come before the first poll of `root`. To run the root later, pin it, and give
+`root.as_mut()`. A driver failure during the call ends each live task with
+`JoinError::OwnerFailed`. A driver that does not start at the first operation fails the owner in the
 same way: that operation refuses with `Reason::NoDriver`, and `block_on` gives `Start` with the
 `driver::Error` of the start, also when `root` ended. For example, the limit of open files gives
 `Error::System` with `EMFILE`. A failure of the final teardown drops the output of `root`.
-
-The error holds the root, so `?` into `Box<dyn Error>` needs a root that is `'static`, such as an
-`async move` block that owns what it uses. An error type that is `Send`, such as
-`Box<dyn Error + Send + Sync>`, also needs a root that is `Send`. For each other root, match the
-error, or map it to its text: `map_err(|error| error.to_string())`.
 
 ## Spawn on a worker
 
@@ -229,19 +222,19 @@ inbox. A refusal keeps no reservation, and `SpawnRefused::into_inner` gives the 
 | `Closed` | The worker stopped | Spawn before the drop of the runtime |
 
 A cancel works before the worker calls the factory and after, and the task ends with
-`Outcome::Cancelled`. The worker reads the cancel before it calls the factory: if the cancel came
+`JoinError::Cancelled`. The worker reads the cancel before it calls the factory: if the cancel came
 first, the factory drops and the worker never calls it. A later cancel drops the future before its
 first poll. A factory that panics before the worker sees a cancel ends the task with
-`Outcome::Panicked`. A factory that waits in the inbox when its worker stops also ends with
-`Outcome::Cancelled`, and the worker does not call it.
+`JoinError::Panicked`. A factory that waits in the inbox when its worker stops also ends with
+`JoinError::Cancelled`, and the worker does not call it.
 
 A `Handle` can move to another thread or to a worker task.
 All handles share the routes to the local workers.
 Neither `runtime.handle()` nor `handle.try_clone()` allocates memory.
-Both return `HandleRefused::TooMany` at the limit, even with no local worker.
+Both return `HandleError::TooMany` at the limit, even with no local worker.
 Drop a handle to release one place.
 
-**Migration.** Remove any match arm for `HandleRefused::Allocation`. Keep the fallback for future variants.
+**Migration.** Remove any match arm for `HandleError::Allocation`. Keep the fallback for future variants.
 
 ## Spawn movable work
 
@@ -510,22 +503,20 @@ the owner of the thread, with `label` and the next index of that owner. So:
   It uses `getrandom(2)` on Linux, `getentropy(2)` on macOS and `ProcessPrng` on Windows.
 
 Derive the generators of the connections or other children of a task from its own generator with
-`ChaCha20Rng::child`. `generator` refuses with `GeneratorRefused::NoOwner` on a thread with no
+`ChaCha20Rng::child`. `generator` refuses with `GeneratorError::NoOwner` on a thread with no
 owner, and with `NoGenerator` on a `LocalOwner`, which has no generator.
 
 ```rust
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::{Outcome, generator};
+use rsasync::task::generator;
 
 let runtime = Runtime::builder().local_workers(2).seed([7; 32]).build()?;
 let mut handle = runtime.handle()?;
 let task = handle.spawn_on(WorkerId::new(1), || async {
     generator(b"example\0").map(|mut generator| generator.next_u64())
 })?;
-if let Outcome::Completed(draw) = task.join_blocking() {
-    // The same seed gives the first generator of worker 1 this value in each run.
-    println!("{}", draw?);
-}
+// The same seed gives the first generator of worker 1 this value in each run.
+println!("{}", task.join_blocking()??);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -546,7 +537,7 @@ call starts no thread for it.
   `handle.blocking()` gives `None`.
 
 CPU work that cannot yield goes to the [compute service](blocking-service.md#the-compute-service)
-(`compute(Some(config))`), whose threads the plan counts with the workers.
+(`compute(config)`), whose threads the plan counts with the workers.
 
 ## Run the examples
 
@@ -638,7 +629,7 @@ Call `runtime.shutdown()` to stop both modes and get one `Shutdown` report.
 To finish application work gracefully, signal and join those tasks before you call `shutdown()`.
 
 1. The runtime refuses new tasks with `Reason::Closed` and returns the future or factory.
-2. It closes each local inbox. Queued factories end with `Outcome::Cancelled` without running.
+2. It closes each local inbox. Queued factories end with `JoinError::Cancelled` without running.
 3. It requests cancellation in both modes. Workers drop cancelled futures at a poll boundary.
 4. Each worker continues to drive I/O while another worker still needs it.
    All workers share one deadline on the [runtime clock](clocks.md#the-clock-of-the-runtime).

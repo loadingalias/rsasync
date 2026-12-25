@@ -19,7 +19,7 @@
 //! assert!(worker.join().expect("the worker does not panic").is_ok());
 //! // The one value is taken, and no other can come.
 //! assert_eq!(receiver.recv_blocking(), Err(Closed));
-//! # Ok::<(), rsasync::channel::Refused>(())
+//! # Ok::<(), rsasync::channel::Error>(())
 //! ```
 //!
 //! # One reply after the other
@@ -95,7 +95,7 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use core::task::{Context, Poll, Waker};
 
-use super::{Closed, Refused, SendError, TryRecvError};
+use super::{Closed, Error, SendError, TryRecvError};
 use crate::capacity::{Budget, Permit};
 use crate::sync::{
     UnsafeCell,
@@ -260,9 +260,9 @@ opaque!(impl Staged);
 ///
 /// # Errors
 ///
-/// [`Refused::Budget`] when the budget has fewer free units than the size of the shared state, and
-/// [`Refused::Allocation`] when the allocator does not give it.
-pub fn channel<T>(budget: &Budget) -> Result<(Sender<T>, Receiver<T>), Refused> {
+/// [`Error::Budget`] when the budget has fewer free units than the size of the shared state, and
+/// [`Error::Allocation`] when the allocator does not give it.
+pub fn channel<T>(budget: &Budget) -> Result<(Sender<T>, Receiver<T>), Error> {
     let receiver = Receiver::new(budget)?;
     Ok((receiver.start(), receiver))
 }
@@ -348,10 +348,10 @@ impl<T> Receiver<T> {
     /// # Errors
     ///
     /// As for [`channel`].
-    pub fn new(budget: &Budget) -> Result<Self, Refused> {
-        let charge = u64::try_from(size::<T>()).map_err(|_| Refused::TooLarge)?;
-        let charge = budget.reserve(charge).map_err(Refused::Budget)?;
-        Self::with_charge(charge).map_err(|_| Refused::Allocation)
+    pub fn new(budget: &Budget) -> Result<Self, Error> {
+        let charge = u64::try_from(size::<T>()).map_err(|_| Error::TooLarge)?;
+        let charge = budget.reserve(charge).map_err(Error::Budget)?;
+        Self::with_charge(charge).map_err(|_| Error::Allocation)
     }
 
     fn with_charge(charge: Permit) -> Result<Self, AllocError> {

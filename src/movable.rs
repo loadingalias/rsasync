@@ -17,8 +17,8 @@
 //! Each call has the meaning of the call of [`rsasync::local`](crate::local) with the same name:
 //!
 //! - The call gives `Err(Refused)` before the wait, with what the caller gave.
-//!   [`Reason::NoDriver`](crate::driver::Reason::NoDriver) says that no driver runs on this thread
-//!   for the call. An accepted operation never refuses later.
+//!   [`Reason::NoDriver`] says that no driver runs on this thread for the call. An accepted
+//!   operation never refuses later.
 //! - The future gives the buffer back with each outcome. The driver keeps each buffer until the
 //!   terminal event of its operation.
 //! - A direction runs one operation at a time. A dropped receive leaves its bytes to the next
@@ -43,7 +43,9 @@
 //! use rsasync::driver::TcpOptions;
 //! use rsasync::movable::{TcpListener, TcpStream};
 //! use rsasync::runtime::Runtime;
-//! use rsasync::task::{self, Outcome};
+//! use rsasync::task;
+//!
+//! type Error = Box<dyn std::error::Error + Send + Sync>;
 //!
 //! let runtime = Runtime::builder().movable_workers(2).build()?;
 //! runtime.block_on(async {
@@ -51,12 +53,13 @@
 //!     let address = listener.local_addr();
 //!     // The listener and its stream go with the task to each worker that polls it.
 //!     let server = task::spawn_movable(async move {
-//!         let (mut stream, _peer) = listener.accept().ok()?.await.ok()?.ok()?;
-//!         let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64))).ok()?.await.ok()?;
-//!         let (sent, _lease) = stream.send_all(Lease::from(buffer)).ok()?.await.ok()?;
-//!         stream.close().ok()?.await.ok()?;
-//!         Some((received.ok()?, sent.ok()?))
-//!     });
+//!         let (mut stream, _peer) = listener.accept()?.await??;
+//!         let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+//!         received?;
+//!         let (sent, _lease) = stream.send_all(Lease::from(buffer))?.await?;
+//!         stream.close()?.await?;
+//!         Ok::<_, Error>(sent?)
+//!     })?;
 //!
 //!     let mut client = TcpStream::connect(address, TcpOptions::default())?.await??;
 //!     let (sent, _lease) = client.send(Lease::from(b"ping".to_vec()))?.await?;
@@ -64,14 +67,10 @@
 //!     let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
 //!     assert_eq!(&buffer.bytes()[..received?], b"ping");
 //!     client.close()?.await?;
-//!
-//!     let Ok(server) = server else {
-//!         return Err("the runtime has no movable worker".into());
-//!     };
-//!     assert!(matches!(server.join().await, Outcome::Completed(Some((4, 4)))));
-//!     Ok::<(), Box<dyn std::error::Error>>(())
+//!     assert_eq!(server.await??, 4);
+//!     Ok::<(), Error>(())
 //! })??;
-//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! # Ok::<(), Error>(())
 //! ```
 
 use core::fmt;
@@ -97,7 +96,8 @@ use crate::buffer::{Backing, Lease};
 #[cfg(unix)]
 use crate::driver::Signal;
 use crate::driver::{
-    self, Accepted, Closed, Direction, Ended, Held, PlainFd, QueueHandle, Refused, Regions, SendLimits, TcpOptions,
+    self, Accepted, CloseParts, Closed, Direction, Ended, Held, PlainFd, QueueHandle, Reason, Refused, Regions,
+    SendLimits, TcpOptions,
 };
 use crate::driver::{ChildOptions, MovableChild, Peer, PipeEnd, Room, SignalChildError, Stale, Wait};
 use crate::driver::{Kind, Single, Want};
@@ -172,15 +172,10 @@ impl TcpListener {
     ///
     /// # Errors
     ///
-    /// A refusal, with the listener, when the driver has no room for the operation or when no
-    /// driver runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self { socket, local, accepts } = self;
-        let parts = (socket, accepts, Direction::default(), None);
-        match submit_any(parts, Direction::close) {
-            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(refused.map(|(socket, accepts, _, _)| Self { socket, local, accepts })),
-        }
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The listener then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        close((self.socket, self.accepts, Direction::default(), None))
     }
 }
 
@@ -301,7 +296,7 @@ impl TcpStream {
         let mut receive = recv_selected(&self.socket, &mut self.read)?;
         Pin::new(&mut receive)
             .poll(cx)
-            .map_err(|Ended| Refused::new(driver::Reason::Resource, ()))
+            .map_err(|Ended| Refused::new(Reason::Resource, ()))
     }
 
     /// Polls a receive into the capacity of `buffer`, as
@@ -319,7 +314,7 @@ impl TcpStream {
     ) -> Poll<Result<driver::ReceivedBytes, Refused<()>>> {
         let socket = &self.socket;
         poll_kept(&mut self.read, Kind::Recv, cx, driver::received, |read| {
-            let taken = buffer.take().ok_or(Refused::new(driver::Reason::Buffers, ()))?;
+            let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
             submit_any(taken, |driver, taken| read.recv(driver, socket, taken))
                 .map_err(|refused| refused.map(|taken| *buffer = Some(taken)))
         })
@@ -382,11 +377,11 @@ impl TcpStream {
     ///
     /// # Errors
     ///
-    /// A refusal with `driver::Reason::Busy` for a stream that has a queue, `Reason::Budget` when the
+    /// A refusal with `Reason::Busy` for a stream that has a queue, `Reason::Budget` when the
     /// budget refuses the memory of the queue, or `Reason::NoDriver` when the thread has no owner.
     pub fn set_send_limits(&mut self, limits: SendLimits) -> Result<(), Refused<()>> {
         if self.queue.is_some() {
-            return Refused::err(driver::Reason::Busy, ());
+            return Refused::err(Reason::Busy, ());
         }
         self.queue = Some(QueueHandle::new(limits)?);
         Ok(())
@@ -517,24 +512,10 @@ impl TcpStream {
     ///
     /// # Errors
     ///
-    /// A refusal, with the stream, when the driver has no room for the operation or when no driver
-    /// runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self {
-            socket,
-            read,
-            write,
-            queue,
-        } = self;
-        match submit_any((socket, read, write, queue), Direction::close) {
-            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(refused.map(|(socket, read, write, queue)| Self {
-                socket,
-                read,
-                write,
-                queue,
-            })),
-        }
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The stream then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        close((self.socket, self.read, self.write, self.queue))
     }
 }
 
@@ -609,7 +590,7 @@ impl IpcListener {
             let next = self
                 .listening
                 .next()
-                .map_err(|_| Refused::new(driver::Reason::Allocation, ()))?;
+                .map_err(|_| Refused::new(Reason::Allocation, ()))?;
             self.socket = room.pipe(next);
         }
         let Self { socket, accepts, .. } = self;
@@ -624,23 +605,8 @@ impl IpcListener {
     /// # Errors
     ///
     /// As for [`TcpListener::close`].
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self {
-            socket,
-            accepts,
-            #[cfg(target_os = "windows")]
-            listening,
-        } = self;
-        let parts = (socket, accepts, Direction::default(), None);
-        match submit_any(parts, Direction::close) {
-            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(refused.map(|(socket, accepts, _, _)| Self {
-                socket,
-                accepts,
-                #[cfg(target_os = "windows")]
-                listening,
-            })),
-        }
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        close((self.socket, self.accepts, Direction::default(), None))
     }
 }
 
@@ -769,7 +735,7 @@ impl IpcStream {
     pub fn shutdown_write(&mut self) -> Result<Operation<'_, io::Result<()>>, Refused<()>> {
         cfg_select! {
             unix => shutdown_write(&self.socket, &mut self.write, None),
-            _ => Refused::err(driver::Reason::Unsupported, ()),
+            _ => Refused::err(Reason::Unsupported, ()),
         }
     }
 
@@ -806,31 +772,8 @@ impl IpcStream {
     /// # Errors
     ///
     /// As for [`TcpStream::close`].
-    #[cfg_attr(
-        target_os = "windows",
-        expect(
-            clippy::result_large_err,
-            reason = "a refusal gives the caller its whole stream back"
-        )
-    )]
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self {
-            socket,
-            read,
-            write,
-            #[cfg(target_os = "windows")]
-            user,
-        } = self;
-        match submit_any((socket, read, write, None), Direction::close) {
-            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(refused.map(|(socket, read, write, _)| Self {
-                socket,
-                read,
-                write,
-                #[cfg(target_os = "windows")]
-                user,
-            })),
-        }
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        close((self.socket, self.read, self.write, None))
     }
 }
 
@@ -888,12 +831,8 @@ impl PipeReader {
     /// # Errors
     ///
     /// As for [`TcpStream::close`].
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self { pipe, read } = self;
-        match submit_any((pipe, read, Direction::default(), None), Direction::close) {
-            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(refused.map(|(pipe, read, _, _)| Self { pipe, read })),
-        }
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        close((self.pipe, self.read, Direction::default(), None))
     }
 }
 
@@ -964,12 +903,8 @@ impl PipeWriter {
     /// # Errors
     ///
     /// As for [`TcpStream::close`].
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self { pipe, write } = self;
-        match submit_any((pipe, Direction::default(), write, None), Direction::close) {
-            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(refused.map(|(pipe, _, write, _)| Self { pipe, write })),
-        }
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        close((self.pipe, Direction::default(), self.write, None))
     }
 }
 
@@ -1001,7 +936,7 @@ type Rooms = [Option<Room>; 3];
 
 impl Child {
     /// The memory of a pipe end for each stream that `piped` names.
-    fn rooms(piped: [bool; 3]) -> Result<Rooms, driver::Reason> {
+    fn rooms(piped: [bool; 3]) -> Result<Rooms, Reason> {
         let [stdin, stdout, stderr] = piped.map(|piped| piped.then(Room::new).transpose());
         Ok([stdin?, stdout?, stderr?])
     }
@@ -1379,7 +1314,7 @@ fn poll_kept<T>(
     if polled.is_pending() {
         operation.keep();
     }
-    polled.map_err(|Ended| Refused::new(driver::Reason::Resource, ()))
+    polled.map_err(|Ended| Refused::new(Reason::Resource, ()))
 }
 
 /// Starts a send of `lease` on `socket` in its direction `write`, whose send queue is `queue`: one send
@@ -1421,11 +1356,20 @@ fn shutdown_write<'a>(
     Ok(Operation::borrowed(write, driver::shut))
 }
 
+/// Closes the resource of `parts`: the future gives its report. After a refusal, the drop of the
+/// parts closes it.
+fn close(parts: CloseParts) -> Result<Operation<'static, Closed>, Reason> {
+    match submit_any(parts, Direction::close) {
+        Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
+        Err(refused) => Err(refused.reason()),
+    }
+}
+
 /// Gives `value` back when the send queue `queue` holds no byte, and else refuses it with
-/// `driver::Reason::Busy`: the queue owns the write direction until it is empty.
+/// `Reason::Busy`: the queue owns the write direction until it is empty.
 fn unqueued<V>(queue: Option<&QueueHandle>, value: V) -> Result<V, Refused<V>> {
     match queue {
-        Some(queue) if queue.queued() => Refused::err(driver::Reason::Busy, value),
+        Some(queue) if queue.queued() => Refused::err(Reason::Busy, value),
         _ => Ok(value),
     }
 }
@@ -1438,7 +1382,7 @@ fn admit(
     lease: Lease,
 ) -> Result<u64, Refused<Lease>> {
     let Some(queue) = queue else {
-        return Refused::err(driver::Reason::Unsupported, lease);
+        return Refused::err(Reason::Unsupported, lease);
     };
     submit_any(lease, |driver, lease| queue.admit(driver, socket, write, lease))
 }
@@ -1452,7 +1396,7 @@ fn admit_file(
     range: driver::FileRange,
 ) -> Result<u64, Refused<driver::FileRange>> {
     let Some(queue) = queue else {
-        return Refused::err(driver::Reason::Unsupported, range);
+        return Refused::err(Reason::Unsupported, range);
     };
     submit_any(range, |driver, range| queue.admit_file(driver, socket, write, range))
 }

@@ -15,7 +15,7 @@ use rsasync::channel::{TrySendError, mpmc, oneshot};
 use rsasync::driver::TcpOptions;
 use rsasync::local::TcpListener;
 use rsasync::runtime::{Mode, Runtime, WorkerId};
-use rsasync::task::{self, CancelHandle, Outcome};
+use rsasync::task::{self, CancelHandle};
 
 /// An error that a task can give to another thread.
 type Error = Box<dyn core::error::Error + Send + Sync>;
@@ -35,7 +35,7 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Error> {
     let runtime = Runtime::builder()
         .local_workers(1)
         .movable_workers(2)
-        .compute(Some(blocking::Config::new().threads(1).jobs(8).stack(256 << 10)))
+        .compute(blocking::Config::new().threads(1).jobs(8).stack(256 << 10))
         .build()?;
     let report = runtime.report();
     let modes: Vec<Mode> = report.workers().iter().map(|worker| worker.mode()).collect();
@@ -56,13 +56,8 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Error> {
     let waiting = handle.spawn_movable(wait(never))?;
     let cancel = waiting.cancel_handle();
     let local = handle.spawn_on(WorkerId::new(0), move || local_task(requests, budget, cancel))?;
-    match local.join_blocking() {
-        Outcome::Completed(notes) => {
-            for note in notes? {
-                writeln!(out, "{note}")?;
-            }
-        }
-        other => return Err(format!("the local task ended with {other:?}").into()),
+    for note in local.join_blocking()?? {
+        writeln!(out, "{note}")?;
     }
     writeln!(
         out,
@@ -70,13 +65,11 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Error> {
         waiting.join_blocking()
     )?;
     // The end of the local task dropped its sender, so the movable task ends.
-    match server.join_blocking() {
-        Outcome::Completed(1) => writeln!(
-            out,
-            "handoff: the movable task found that the local task dropped its wait, and the reply came back"
-        )?,
-        other => return Err(format!("the movable task ended with {other:?}").into()),
-    }
+    writeln!(
+        out,
+        "handoff: the local task dropped {} wait, and its reply came back to the movable task",
+        server.join_blocking()?
+    )?;
 
     // A local task and a movable task that wait at the shutdown, which cancels them both.
     drop(handle.spawn_on(WorkerId::new(0), pending::<()>)?);
@@ -193,10 +186,7 @@ async fn tcp(notes: &Notes) -> Result<(), Error> {
         Ok::<_, Error>(sent)
     })?;
     let (mut stream, _peer) = listener.accept()?.await??;
-    let sent = match sender.join().await {
-        Outcome::Completed(sent) => sent?,
-        other => return Err(format!("the movable sender ended with {other:?}").into()),
-    };
+    let sent = sender.await??;
     let (received, mut buffer) = stream.recv(Backing::from(Vec::with_capacity(8)))?.await?;
     note(
         notes,
@@ -213,8 +203,7 @@ async fn tcp(notes: &Notes) -> Result<(), Error> {
         notes,
         format!("tcp: the same buffer then received the rest: {:?}", text(&buffer)),
     );
-    // The refusal of a close holds the local resource, so it cannot leave this worker. Its reason can.
-    stream.close().map_err(|refused| refused.reason())?.await?;
-    listener.close().map_err(|refused| refused.reason())?.await?;
+    stream.close()?.await?;
+    listener.close()?.await?;
     Ok(())
 }

@@ -7,7 +7,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
-use super::{Closed, Invalid, Outcome, Refused, Timer, Timers};
+use super::{Closed, Error, Outcome, Reason, Timer, Timers};
 use crate::capacity::Budget;
 use crate::time::{ClockDomain, Deadline, Instant, Suspend, TimeError};
 use crate::wait::tests::{Count, counter};
@@ -216,15 +216,15 @@ fn a_full_storage_refuses_and_a_dropped_timer_frees_its_place() {
     let mut timers = storage(2, MS, 0);
     let waiting = timers.insert(deadline(5 * MS)).unwrap();
     let mut expiring = timers.insert(deadline(MS)).unwrap();
-    assert_eq!(timers.insert(deadline(5 * MS)).unwrap_err(), Refused::Full);
+    assert_eq!(timers.insert(deadline(5 * MS)).unwrap_err(), Reason::Full);
     // A dropped timer that waits frees its place, with no turn.
     drop(waiting);
     let _replacement = timers.insert(deadline(5 * MS)).unwrap();
-    assert_eq!(timers.insert(deadline(5 * MS)).unwrap_err(), Refused::Full);
+    assert_eq!(timers.insert(deadline(5 * MS)).unwrap_err(), Reason::Full);
     // An expired timer keeps its place until it drops.
     assert!(!timers.turn(at(MS), ALL).unwrap());
     assert_eq!(poll(&mut expiring, Waker::noop()), Poll::Ready(Ok(())));
-    assert_eq!(timers.insert(deadline(5 * MS)).unwrap_err(), Refused::Full);
+    assert_eq!(timers.insert(deadline(5 * MS)).unwrap_err(), Reason::Full);
     drop(expiring);
     timers.insert(deadline(5 * MS)).unwrap();
 }
@@ -235,7 +235,7 @@ fn a_deadline_after_the_range_refuses_and_the_last_one_fires_on_time() {
     let mut timers = storage(2, MS, start);
     let latest = (start / MS + RANGE_TICKS) * MS;
     assert_eq!(timers.latest(), at(latest));
-    assert_eq!(timers.insert(deadline(latest + 1)).unwrap_err(), Refused::Range);
+    assert_eq!(timers.insert(deadline(latest + 1)).unwrap_err(), Reason::Range);
     // The last deadline is in the current slot of the top level, one turn of the ring ahead.
     let mut last = timers.insert(deadline(latest)).unwrap();
     assert!(!timers.turn(at(latest - 1), ALL).unwrap());
@@ -249,7 +249,7 @@ fn a_deadline_after_the_last_tick_of_the_domain_refuses_and_never_wraps() {
     let mut timers = storage(2, MS, u64::MAX - 10 * MS);
     let last_tick = u64::MAX / MS * MS;
     assert_eq!(timers.latest(), at(last_tick));
-    assert_eq!(timers.insert(deadline(last_tick + 1)).unwrap_err(), Refused::Range);
+    assert_eq!(timers.insert(deadline(last_tick + 1)).unwrap_err(), Reason::Range);
     let mut last = timers.insert(deadline(last_tick)).unwrap();
     assert!(!timers.turn(at(last_tick - 1), ALL).unwrap());
     assert_eq!(poll(&mut last, Waker::noop()), Poll::Pending);
@@ -271,7 +271,7 @@ fn close_ends_each_waiting_timer_and_cancel_tells_what_came_first() {
     timers.close();
     assert_eq!(woken.get(), 1);
     assert_eq!(poll(&mut closed, &waker), Poll::Ready(Err(Closed)));
-    assert_eq!(timers.insert(deadline(5 * MS)).unwrap_err(), Refused::Closed);
+    assert_eq!(timers.insert(deadline(5 * MS)).unwrap_err(), Reason::Closed);
     assert_eq!(expired.cancel(), Outcome::Expired);
     assert_eq!(closed.cancel(), Outcome::Closed);
 }
@@ -293,7 +293,7 @@ fn an_instant_of_another_domain_changes_nothing() {
     let mut timers = storage(1, MS, 0);
     assert_eq!(
         timers.insert(Deadline::at(Instant::new(other, MS))).unwrap_err(),
-        Refused::Domain
+        Reason::Domain
     );
     let mut timer = timers.insert(deadline(MS)).unwrap();
     assert_eq!(
@@ -319,7 +319,7 @@ fn the_storage_charges_its_memory_until_its_last_timer_drops() {
     let small = Budget::new(NonZeroU64::new(memory - 1).unwrap());
     assert_matches!(
         Timers::new(capacity, Duration::from_nanos(MS), at(0), &small),
-        Err(Invalid::Exhausted(_))
+        Err(Error::Budget(_))
     );
 }
 
@@ -335,7 +335,7 @@ fn a_storage_that_the_allocator_refuses_keeps_no_charge_and_no_memory() {
     let capacity = NonZeroU32::new(8).unwrap();
     let refusals = each_refusal(|| Timers::new(capacity, Duration::from_millis(1), at(0), &budget).map(drop));
     assert!(!refusals.is_empty());
-    assert!(refusals.iter().all(|refusal| *refusal == (Invalid::Allocation, 0)));
+    assert!(refusals.iter().all(|refusal| *refusal == (Error::Allocation, 0)));
     assert_eq!(budget.available(), before);
 }
 

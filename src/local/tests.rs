@@ -152,7 +152,7 @@ fn a_local_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(bac
     let buffers = ReceiveBuffers::new(core::num::NonZeroU32::new(4).unwrap(), slot);
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
-        .receive_buffers(Some(buffers))
+        .receive_buffers(buffers)
         .build()
         .unwrap();
     runtime
@@ -443,7 +443,7 @@ fn a_receive_that_another_task_awaits_wakes_that_task(backend: Backend) {
             yield_once().await;
             let (sent, _lease) = client.send(Lease::from(b"x".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 1);
-            let task::Outcome::Completed(Ok((received, bytes))) = waiter.join().await else {
+            let Ok(Ok((received, bytes))) = waiter.await else {
                 panic!("the task that awaits the receive completes");
             };
             assert_eq!((received.unwrap(), bytes.bytes()), (1, &b"x"[..]));
@@ -457,7 +457,7 @@ fn a_receive_that_another_task_awaits_wakes_that_task(backend: Backend) {
             yield_once().await;
             let (sent, _lease) = client.send(Lease::from(b"y".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 1);
-            let task::Outcome::Completed(Ok(Ok(bytes))) = waiter.join().await else {
+            let Ok(Ok(Ok(bytes))) = waiter.await else {
                 panic!("the task that awaits the selected receive completes");
             };
             assert_eq!(bytes.bytes(), b"y");
@@ -577,10 +577,10 @@ fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backe
                 assert_eq!(&response, b"response");
 
                 peer.write_all(b"request").unwrap();
-                let mut join = waiter.join();
+                let mut waiter = waiter;
                 let start = Instant::now();
                 let outcome = loop {
-                    if let Poll::Ready(outcome) = poll_fn(|cx| Poll::Ready(Pin::new(&mut join).poll(cx))).await {
+                    if let Poll::Ready(outcome) = poll_fn(|cx| Poll::Ready(Pin::new(&mut waiter).poll(cx))).await {
                         break outcome;
                     }
                     assert!(
@@ -589,9 +589,7 @@ fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backe
                     );
                     yield_once().await;
                 };
-                let task::Outcome::Completed(received) = outcome else {
-                    panic!("the task that waits in the receive completes");
-                };
+                let received = outcome.unwrap();
                 assert_eq!(received.unwrap().unwrap().bytes(), b"request");
                 assert_eq!(polls.get(), 2, "one poll waits, and one takes the bytes");
 
@@ -1052,9 +1050,9 @@ fn a_dropped_stream_closes_while_its_owner_runs(backend: Backend) {
         .unwrap();
 }
 
-/// A listener that drops while each operation slot of its driver is in use closes at its drop, so a
-/// plain listener binds its address at once.
-fn a_listener_that_drops_while_each_operation_slot_is_in_use_closes_at_its_drop(backend: Backend) {
+/// The close of a listener refuses while each operation slot of its driver is in use. The listener then
+/// closes as at its drop, so a plain listener binds its address at once.
+fn a_listener_whose_close_finds_no_free_slot_closes_as_at_its_drop(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend).operations(1))
         .build()
@@ -1074,12 +1072,10 @@ fn a_listener_that_drops_while_each_operation_slot_is_in_use_closes_at_its_drop(
                 .unwrap();
             // A receive that no datagram ends holds the one operation slot.
             let _receive = socket.recv_from(buffer()).unwrap();
-            let refused = TcpStream::connect(address, TcpOptions::default()).unwrap_err();
-            assert_eq!(refused.reason(), Reason::Operations, "each operation slot is in use");
-            drop(listener);
+            assert_eq!(listener.close().unwrap_err(), Reason::Operations);
             assert!(
                 std::net::TcpListener::bind(address).is_ok(),
-                "the listener closed at its drop"
+                "the refused close closed the listener"
             );
         })
         .unwrap();
@@ -1306,7 +1302,7 @@ fn a_group_start_that_the_budget_or_the_allocator_refuses_gives_a_typed_refusal(
             refused,
             None | Some(
                 GroupError::Allocation
-                    | GroupError::Channel(crate::channel::Refused::Allocation)
+                    | GroupError::Channel(crate::channel::Error::Allocation)
                     | GroupError::Spawn(_, task::Reason::Allocation)
             )
         );
@@ -1354,7 +1350,7 @@ fn a_group_that_worker_1_refuses_fails_only_after_the_listener_of_worker_0_close
     );
     releaser.join().unwrap();
     assert_matches!(failed, Err(GroupError::Spawn(worker, task::Reason::NoSlot)) if worker == WorkerId::new(1));
-    assert_matches!(blocker.join_blocking(), task::Outcome::Completed(()));
+    assert_matches!(blocker.join_blocking(), Ok(()));
     let rebind = handle
         .spawn_on(WorkerId::new(0), || async {
             TcpListener::bind(loopback(), TcpOptions::default())
@@ -1364,7 +1360,7 @@ fn a_group_that_worker_1_refuses_fails_only_after_the_listener_of_worker_0_close
         .unwrap();
     assert_matches!(
         rebind.join_blocking(),
-        task::Outcome::Completed(None),
+        Ok(None),
         "the listener of worker 0 holds its slot after the error"
     );
 }
@@ -1594,7 +1590,7 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
             }
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), task::Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
 }
 
 // `raise` of the C library.
@@ -1753,7 +1749,7 @@ backends! {
     a_stream_after_its_block_on_refuses_and_gives_its_buffer_back,
     a_receive_polled_outside_its_owner_ends_and_does_not_wait,
     a_dropped_stream_closes_while_its_owner_runs,
-    a_listener_that_drops_while_each_operation_slot_is_in_use_closes_at_its_drop,
+    a_listener_whose_close_finds_no_free_slot_closes_as_at_its_drop,
     a_listener_that_drops_in_a_turn_of_its_driver_closes_in_a_later_turn,
     a_socket_that_a_thread_local_value_keeps_drops_at_the_exit_of_the_thread,
     a_file_and_a_directory_run_their_operations_with_no_driver_argument,

@@ -50,15 +50,19 @@ pub(super) struct Start {
 /// The ready report and the driver's wake handle, or the failure that stopped startup.
 pub(super) type Ready = Result<(WorkerReport, Placer, WakeHandle), WorkerError>;
 
-/// The timer storage of an owner, and the native clock that pauses while the system is
-/// suspended, which drives it.
-pub(super) fn timers(
+/// Gives `owner` its timers, and the native clock that drives them. The clock pauses while the
+/// system is suspended.
+pub(super) fn use_timers(
+    owner: &mut RingOwner,
     budget: &Budget,
     (capacity, resolution): (NonZeroU32, Duration),
-) -> Result<(Timers, NativeClock), TimersError> {
+) -> Result<(), TimersError> {
     let clock = NativeClock::new(Suspend::Pauses).map_err(TimersError::Clock)?;
     let timers = Timers::new(capacity, resolution, clock.now(), budget).map_err(TimersError::Storage)?;
-    Ok((timers, clock))
+    owner
+        .use_timers(timers, clock)
+        .expect("the timers are on the domain of their own clock");
+    Ok(())
 }
 
 /// The body of the thread of a worker. It gives the cleanup outcome: what its end did, or the
@@ -129,7 +133,7 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
         budget,
         slots,
         driver,
-        timers: limits,
+        timers,
         generator,
         blocking,
         receive_buffers,
@@ -168,10 +172,7 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
     let report = driver.report();
     let wake = driver.wake_handle();
     let mut owner = RingOwner::new(&budget, slots, driver).map_err(WorkerError::Owner)?;
-    let (timers, clock) = timers(&budget, limits).map_err(WorkerError::Timers)?;
-    owner
-        .use_timers(timers, clock)
-        .expect("the timers are on the domain of their own clock");
+    use_timers(&mut owner, &budget, timers).map_err(WorkerError::Timers)?;
     owner.use_generator(generator);
     let report = WorkerReport {
         mode: match role {

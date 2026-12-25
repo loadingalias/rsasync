@@ -38,7 +38,7 @@ use rsasync::adapter::TcpAdapter;
 use rsasync::driver::TcpOptions;
 use rsasync::movable::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
-use rsasync::task::{Outcome, spawn_movable};
+use rsasync::task::spawn_movable;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy, split};
 
 let runtime = Runtime::builder().movable_workers(1).build()?;
@@ -58,7 +58,7 @@ runtime.block_on(async {
     let mut echoed = Vec::new();
     client.read_to_end(&mut echoed).await?;
     assert_eq!(echoed, b"ping");
-    assert!(matches!(echo.join().await, Outcome::Completed(Ok(()))));
+    echo.await??;
     Ok::<(), Box<dyn std::error::Error>>(())
 })??;
 # Ok::<(), Box<dyn std::error::Error>>(())

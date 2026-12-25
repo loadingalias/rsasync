@@ -11,7 +11,7 @@ use rsasync::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use rsasync::driver::TcpOptions;
 use rsasync::movable::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
-use rsasync::task::{self, Outcome};
+use rsasync::task::{self, JoinHandle};
 
 /// An error that a task can give to another thread.
 type Error = Box<dyn core::error::Error + Send + Sync>;
@@ -44,33 +44,22 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Error> {
     }
     // A failed echo ends the example here: the accept loop would wait for its connection forever.
     for echo in echoes {
-        match echo.join_blocking() {
-            Outcome::Completed(echoed) => echoed?,
-            other => return Err(format!("an echo task ended with {other:?}").into()),
-        }
+        echo.join_blocking()??;
     }
     writeln!(out, "pressure: {ECHOES} echo tasks each got their 4 KiB back in order")?;
     let summed = sums
         .into_iter()
-        .map(task::JoinHandle::join_blocking)
-        .filter(|summed| matches!(summed, Outcome::Completed(total) if *total == NUMBERS * (NUMBERS - 1) / 2))
+        .map(JoinHandle::join_blocking)
+        .filter(|summed| matches!(summed, Ok(total) if *total == NUMBERS * (NUMBERS - 1) / 2))
         .count();
     writeln!(
         out,
         "pressure: {summed} tasks that use the CPU each summed {NUMBERS} numbers"
     )?;
-    match server.join_blocking() {
-        Outcome::Completed(Ok(())) => {}
-        other => return Err(format!("the accept loop ended with {other:?}").into()),
-    }
+    server.join_blocking()??;
 
-    match handle.spawn_movable(tcp())?.join_blocking() {
-        Outcome::Completed(notes) => {
-            for note in notes? {
-                writeln!(out, "{note}")?;
-            }
-        }
-        other => return Err(format!("the TCP task ended with {other:?}").into()),
+    for note in handle.spawn_movable(tcp())?.join_blocking()?? {
+        writeln!(out, "{note}")?;
     }
 
     // A task whose receive waits for bytes that never come: the shutdown cancels it, and the drop
@@ -119,10 +108,7 @@ async fn serve(addressed: mpsc::Sender<SocketAddr>) -> Result<(), Error> {
     listener.close()?.await?;
     // A reply task ends after its peer closed the connection.
     for reply in replies {
-        match reply.join().await {
-            Outcome::Completed(replied) => replied?,
-            other => return Err(format!("a reply task ended with {other:?}").into()),
-        }
+        reply.await??;
     }
     Ok(())
 }

@@ -21,7 +21,7 @@ use std::panic::{catch_unwind, resume_unwind};
 
 use super::slot::{GENERATION_SHIFT, Home, RootRef, Shared, TaskRef};
 use super::waiting::List;
-use super::{CancelHandle, JoinHandle, Outcome, Panic, Reason, Refused, SpawnRefused, Target};
+use super::{Error, JoinError, JoinHandle, Outcome, Reason, SpawnRefused, Target};
 use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot::{self, Staged};
 use crate::clock::{NativeClock, Until};
@@ -226,10 +226,10 @@ where
         };
         // A panic of the drop of the future makes the task panicked, and its output drops.
         Poll::Ready(match catch_unwind(AssertUnwindSafe(|| future.set(None))) {
-            Ok(()) => self.stage(Outcome::Completed(output)),
+            Ok(()) => self.stage(Ok(output)),
             Err(payload) => {
                 discard(output);
-                self.stage(Outcome::Panicked(Panic(payload)))
+                self.stage(Err(JoinError::panicked(payload)))
             }
         })
     }
@@ -239,13 +239,13 @@ where
         // already keeps the payload of its poll.
         let dropped = catch_unwind(AssertUnwindSafe(|| self.as_mut().future().set(None)));
         let outcome = match (end, dropped) {
-            (End::Cancelled, Ok(())) => Outcome::Cancelled,
-            (End::Cancelled, Err(payload)) => Outcome::Panicked(Panic(payload)),
+            (End::Cancelled, Ok(())) => Err(JoinError::Cancelled),
+            (End::Cancelled, Err(payload)) => Err(JoinError::panicked(payload)),
             (End::Panicked(payload), dropped) => {
                 if let Err(second) = dropped {
                     discard(second);
                 }
-                Outcome::Panicked(Panic(payload))
+                Err(JoinError::panicked(payload))
             }
         };
         self.stage(outcome)
@@ -466,12 +466,12 @@ pub(super) struct Local {
 impl Local {
     /// Makes the tables of an owner with `slots` task slots, and an outbox with room for `outbox`
     /// homes: zero for a home that never has a ring.
-    pub(super) fn new(budget: &Budget, slots: u32, home: Home, outbox: usize) -> Result<Self, Refused> {
+    pub(super) fn new(budget: &Budget, slots: u32, home: Home, outbox: usize) -> Result<Self, Error> {
         if slots == 0 {
-            return Err(Refused::Zero);
+            return Err(Error::Zero);
         }
         if slots > MAX_SLOTS {
-            return Err(Refused::TooLarge);
+            return Err(Error::TooLarge);
         }
         // Each slot has a remote word, a link, a state, an entry, and a place in the free list.
         // The ready queue has a power of two of places. Each place in the outbox is one pointer.
@@ -487,8 +487,8 @@ impl Local {
             .and_then(|size| size.checked_add(arc_size::<Shared>() + arc_size::<Self>() + arc_size::<RootRef>()))
             .and_then(|size| size.checked_add(outbox * size_of::<usize>()))
             .and_then(|size| u64::try_from(size).ok())
-            .ok_or(Refused::TooLarge)?;
-        let mut charge = budget.reserve(size).map_err(Refused::Budget)?;
+            .ok_or(Error::TooLarge)?;
+        let mut charge = budget.reserve(size).map_err(Error::Budget)?;
         // The shared part, which a waker can keep after the owner drops, holds its own charge.
         let shared = (size_of::<AtomicU64>() + size_of::<AtomicU32>()) * slots as usize + arc_size::<Shared>();
         let shared_charge = charge
@@ -498,7 +498,7 @@ impl Local {
         let root_charge = charge
             .split(arc_size::<RootRef>() as u64)
             .expect("the charge of the owner holds its root waker");
-        let refused = |_| Refused::Allocation;
+        let refused = |_| Error::Allocation;
         let words = items(slots, |_| AtomicU64::new(0)).map_err(refused)?;
         let next = items(slots, |_| AtomicU32::new(0)).map_err(refused)?;
         let state = items(slots, |_| Cell::new(0)).map_err(refused)?;
@@ -597,10 +597,10 @@ impl Local {
             .ok_or(Reason::NoOwner)
             .and_then(|local| Ok((local, local.reserve::<F>()?)));
         match reserved {
-            Ok((local, ((sender, receiver), charge, memory))) => Ok(JoinHandle {
+            Ok((local, ((sender, receiver), charge, memory))) => Ok(JoinHandle::new(
                 receiver,
-                cancel: CancelHandle(Target::Local(local.place(future, sender, charge, memory))),
-            }),
+                Target::Local(local.place(future, sender, charge, memory)),
+            )),
             Err(reason) => SpawnRefused::err(reason, future),
         }
     }

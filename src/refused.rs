@@ -25,10 +25,6 @@ use core::sync::SyncView;
 ///     Ok(())
 /// }
 /// ```
-///
-/// The refusal of a local resource, for example of its close, cannot go to another thread. Its
-/// [`reason`](Self::reason) can, and it is an error too:
-/// `stream.close().map_err(|refused| refused.reason())?`.
 pub struct Refused<T, R> {
     reason: R,
     value: SyncView<T>,

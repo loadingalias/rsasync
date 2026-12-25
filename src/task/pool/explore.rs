@@ -16,7 +16,7 @@ use super::{IDLE_LOOKS, Look, Place, Pool, Turn, Wait};
 use crate::capacity::Budget;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU32, Ordering};
-use crate::task::{JoinHandle, Outcome, Reason, SpawnRefused};
+use crate::task::{JoinError, JoinHandle, Reason, SpawnRefused};
 
 fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 20).unwrap())
@@ -82,7 +82,7 @@ fn a_task_is_polled_by_one_worker_at_a_time_and_its_location_is_that_worker() {
         // A second poll that the two turns left runs here, as lane 0.
         WORKER.with(|worker| worker.set(0));
         pool.turn(0, &mut || 0, &|| 0);
-        assert!(matches!(handle.join_blocking(), Outcome::Completed(())));
+        assert!(matches!(handle.join_blocking(), Ok(())));
     });
 }
 
@@ -121,14 +121,14 @@ fn a_wake_of_a_scheduled_task_is_not_lost() {
         pool.turn(0, &mut || 0, &|| 0);
         other.join().unwrap();
         pool.turn(0, &mut || 0, &|| 0);
-        assert!(matches!(handle.join_blocking(), Outcome::Completed(())));
+        assert!(matches!(handle.join_blocking(), Ok(())));
     });
 }
 
 /// A pending task cannot finish on its own. Only shutdown can end it.
 fn check_shutdown<F>(spawn: Result<JoinHandle<()>, SpawnRefused<F>>) {
     match spawn {
-        Ok(handle) => assert!(matches!(handle.join_blocking(), Outcome::Cancelled)),
+        Ok(handle) => assert!(matches!(handle.join_blocking(), Err(JoinError::Cancelled))),
         Err(refused) => assert_eq!(refused.reason(), Reason::Closed),
     }
 }
@@ -193,16 +193,16 @@ fn a_cancel_from_another_thread_that_races_a_steal_ends_the_task_once_and_the_po
         let handle = Pool::spawn(Some(&pool), task, Place::Here).unwrap();
         let other = worker(&pool, 0);
         started.recv().unwrap();
-        handle.cancel_handle().cancel();
+        handle.cancel();
         pool.turn(1, &mut || 0, &|| 0);
         other.join().unwrap();
         // A turn after the cancel drops the future. A lost cancel leaves the task waiting, and its
         // join pending.
         pool.turn(0, &mut || 0, &|| 0);
-        let mut join = core::pin::pin!(handle.join());
+        let mut join = core::pin::pin!(handle);
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         assert!(
-            matches!(join.as_mut().poll(&mut cx), Poll::Ready(Outcome::Cancelled)),
+            matches!(join.as_mut().poll(&mut cx), Poll::Ready(Err(JoinError::Cancelled))),
             "the cancel was lost"
         );
         pool.close();

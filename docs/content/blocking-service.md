@@ -214,7 +214,7 @@ that a host can put its threads and its stack memory in its plan.
 
 ## The compute service
 
-A runtime starts a compute service only when you give `Builder::compute(Some(config))`. It is the
+A runtime starts a compute service only when you give `Builder::compute(config)`. It is the
 same bounded service with its own threads (`rsasync-compute`), and the runtime places it in its
 plan:
 
@@ -238,7 +238,7 @@ use rsasync::runtime::Runtime;
 
 let runtime = Runtime::builder()
     .local_workers(2)
-    .compute(Some(Config::new().threads(2).jobs(16)))
+    .compute(Config::new().threads(2).jobs(16))
     .build()?;
 let handle = runtime.handle()?;
 let compute = handle.compute().expect("the runtime has a compute service");

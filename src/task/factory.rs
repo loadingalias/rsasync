@@ -6,15 +6,15 @@
 //! the owner, the job calls the factory and puts its future in the reserved slot. A refusal before
 //! the job exists keeps no reservation and gives the factory back. A job that drops before it runs,
 //! such as a job in the inbox of an owner that stops, gives its reservation back, and its task ends
-//! with [`Outcome::Cancelled`]. Only an owner that closed drops such a job, so no waiting spawn of
+//! with [`JoinError::Cancelled`]. Only an owner that closed drops such a job, so no waiting spawn of
 //! the owner needs that slot.
 //!
 //! A cancel can come before the job runs. The job reads the request before it calls the factory: a
 //! cancel that came first drops the factory uncalled, and the task ends with
-//! [`Outcome::Cancelled`]. Else the cancel stores its request and then reads the slot of the task,
+//! [`JoinError::Cancelled`]. Else the cancel stores its request and then reads the slot of the task,
 //! and the job stores the slot and then reads the request. Both use `SeqCst`, so at least one of
 //! them sees the other, and the owner drops the future before its first poll. A factory that
-//! panics before it sees a cancel ends the task with [`Outcome::Panicked`].
+//! panics before it sees a cancel ends the task with [`JoinError::Panicked`].
 //!
 //! The cancel cell holds its own part of the charge, because a cancel handle can keep it after the
 //! task ends.
@@ -28,7 +28,7 @@ use std::panic::catch_unwind;
 
 use super::owner::{TaskMemory, discard, task_size};
 use super::slot::Shared;
-use super::{CancelHandle, JoinHandle, Outcome, Panic, Reason, SpawnRefused, Target};
+use super::{JoinError, JoinHandle, Outcome, Reason, SpawnRefused, Target};
 use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot;
 use crate::sync::{
@@ -132,11 +132,7 @@ impl Placer {
                 _charge: job_charge,
             },
         ));
-        let handle = JoinHandle {
-            receiver,
-            cancel: CancelHandle(Target::Remote(remote)),
-        };
-        Ok((job, handle))
+        Ok((job, JoinHandle::new(receiver, Target::Remote(remote))))
     }
 }
 
@@ -227,7 +223,7 @@ where
             Err(payload) => {
                 self.reserved = false;
                 local.release_slot();
-                if let Err(unjoined) = sender.send(Outcome::Panicked(Panic(payload))) {
+                if let Err(unjoined) = sender.send(Err(JoinError::panicked(payload))) {
                     discard(unjoined);
                 }
             }
@@ -246,7 +242,7 @@ impl<Fa, F: Future> Drop for Spawn<Fa, F> {
             self.remote.shared.release_slot();
         }
         if let Some(sender) = self.sender.take()
-            && let Err(unjoined) = sender.send(Outcome::Cancelled)
+            && let Err(unjoined) = sender.send(Err(JoinError::Cancelled))
         {
             discard(unjoined);
         }

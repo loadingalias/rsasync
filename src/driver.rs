@@ -210,7 +210,7 @@ pub(crate) use pipe::End as PipeEnd;
 pub(crate) use plain::recv_now;
 #[cfg(movable_io)]
 pub(crate) use plain::{
-    Direction, PlainFd, QueueHandle, adopt_stream as adopt_plain_stream, local_addr as plain_local_addr,
+    CloseParts, Direction, PlainFd, QueueHandle, adopt_stream as adopt_plain_stream, local_addr as plain_local_addr,
     options as plain_options, peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
     udp_socket as plain_udp_socket,
 };

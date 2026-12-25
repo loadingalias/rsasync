@@ -4,11 +4,10 @@
 //!
 //! ```
 //! use rsasync::runtime::Runtime;
-//! use rsasync::task::Outcome;
 //!
 //! let runtime = Runtime::builder().movable_workers(2).build()?;
 //! let task = runtime.handle()?.spawn_movable(async { 2 + 2 })?;
-//! assert!(matches!(task.join_blocking(), Outcome::Completed(4)));
+//! assert_eq!(task.join_blocking()?, 4);
 //! assert!(!runtime.shutdown().expired());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```

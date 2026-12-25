@@ -15,7 +15,7 @@ use rsasync::clock::NativeClock;
 use rsasync::driver::{ChildOptions, End, Escalation, Signal, Tree};
 use rsasync::local::{self, Child, PipeReader, PipeWriter};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::{Outcome, timer};
+use rsasync::task::timer;
 use rsasync::time::{Deadline, Suspend};
 
 /// One line of the input of a child: 16 bytes.
@@ -47,11 +47,7 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let task = handle.spawn_on(WorkerId::new(0), || async {
         supervise().await.map_err(|error| error.to_string())
     })?;
-    let lines = match task.join_blocking() {
-        Outcome::Completed(lines) => lines?,
-        other => return Err(format!("the task ended with {other:?}").into()),
-    };
-    for line in lines {
+    for line in task.join_blocking()?? {
         writeln!(out, "{line}")?;
     }
     let report = runtime.shutdown();

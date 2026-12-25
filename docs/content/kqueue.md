@@ -86,11 +86,11 @@ another process.
 
 macOS has no segmentation offload and no coalesced receive. A caller that checks each path with
 `udp::Probe` learns it at the first step on macOS: the send of the probe gives
-`Refused::NoSegmentation` ([validate segmentation offload](datagram-io.md#validate-segmentation-offload)).
+`udp::SendError::NoSegmentation` ([validate segmentation offload](datagram-io.md#validate-segmentation-offload)).
 That is the check of each other system too. On the driver:
 
 - `send_to` of a `Datagram` with a `segment_size` sends nothing, and its future gives
-  `udp::Refused::NoSegmentation`.
+  `udp::SendError::NoSegmentation`.
 - `send_batch` sends the datagrams before its first datagram with a segment size, and its report
   counts them. That datagram and the datagrams after it stay unsent. The next batch, which starts
   with that datagram, gives `NoSegmentation`. Send its contents as one datagram for each segment.

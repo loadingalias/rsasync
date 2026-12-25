@@ -7,7 +7,7 @@ use core::ptr::{self, NonNull};
 use std::io;
 
 use super::{Mapping, Region, Ring, Sqe, register, sys};
-use crate::buffer::{self, Pool, PoolRefused};
+use crate::buffer::{self, Pool, PoolError};
 use crate::capacity::{Budget, Permit};
 use crate::sync::{Arc, arc_size, try_arc};
 
@@ -56,28 +56,28 @@ impl FilePool {
     ///
     /// As for [`Pool::new`]. The slot alignment cannot exceed the page size.
     #[expect(unsafe_code, reason = "getpagesize reads no caller memory")]
-    pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolRefused> {
+    pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolError> {
         // SAFETY: getpagesize has no arguments or preconditions.
-        let page = usize::try_from(unsafe { sys::getpagesize() }).map_err(|_| PoolRefused::Layout)?;
+        let page = usize::try_from(unsafe { sys::getpagesize() }).map_err(|_| PoolError::Layout)?;
         if slot.size() == 0 || slot.align() > page {
-            return Err(PoolRefused::Layout);
+            return Err(PoolError::Layout);
         }
         let len = slot
             .pad_to_align()
             .repeat(slots.get() as usize)
             .and_then(|(layout, _)| layout.align_to(page))
-            .map_err(|_| PoolRefused::Layout)?
+            .map_err(|_| PoolError::Layout)?
             .pad_to_align()
             .size();
-        let size = len.checked_add(arc_size::<Pages>()).ok_or(PoolRefused::Layout)?;
-        let charge = budget.reserve(size as u64).map_err(PoolRefused::Budget)?;
+        let size = len.checked_add(arc_size::<Pages>()).ok_or(PoolError::Layout)?;
+        let charge = budget.reserve(size as u64).map_err(PoolError::Budget)?;
         let mapping =
-            Mapping::map(len, sys::MAP_ANONYMOUS | sys::MAP_SHARED, -1, 0).map_err(|_| PoolRefused::Allocation)?;
+            Mapping::map(len, sys::MAP_ANONYMOUS | sys::MAP_SHARED, -1, 0).map_err(|_| PoolError::Allocation)?;
         let pages = try_arc(Pages {
             mapping,
             _charge: charge,
         })
-        .map_err(|_| PoolRefused::Allocation)?;
+        .map_err(|_| PoolError::Allocation)?;
         let pool = Pool::with_arena(budget, slots, slot, Arena(Arc::clone(&pages)))?;
         Ok(Self { pool, pages })
     }

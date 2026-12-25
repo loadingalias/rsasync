@@ -20,7 +20,6 @@ use std::time::Instant;
 use rsasync::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use rsasync::driver::{Config, Datagram, Driver, OpenOptions, TcpOptions, UdpOptions, WriteMode};
 use rsasync::runtime::Runtime;
-use rsasync::task::Outcome;
 
 use crate::value;
 
@@ -66,16 +65,14 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), Error> {
         "direct" => direct(plan)?,
         "local" => {
             let runtime = Runtime::builder().build()?;
-            runtime
-                .block_on(local::rounds(plan))
-                .map_err(|error| error.to_string())??
+            runtime.block_on(local::rounds(plan))??
         }
         "movable" => {
             let runtime = Runtime::builder().movable_workers(1).build()?;
-            match runtime.handle()?.spawn_movable(movable::rounds(plan))?.join_blocking() {
-                Outcome::Completed(time) => time?,
-                other => return Err(format!("the task ended with {other:?}").into()),
-            }
+            runtime
+                .handle()?
+                .spawn_movable(movable::rounds(plan))?
+                .join_blocking()??
         }
         other => return Err(format!("--path: {other:?} is not direct, local, or movable").into()),
     };

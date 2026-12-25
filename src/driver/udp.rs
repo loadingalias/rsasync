@@ -127,7 +127,8 @@ impl AsMut<WriteHalf> for UdpSocket {
 }
 
 /// The options of a UDP socket, which [`Driver::bind_udp`] sets before the bind. `None` and
-/// `false` keep the value of the system.
+/// `false` keep the value of the system. A release can add an option, so end a literal with
+/// `..UdpOptions::default()`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UdpOptions {
     /// An IPv6 socket takes no IPv4 traffic (`IPV6_V6ONLY`).
@@ -142,7 +143,7 @@ pub struct UdpOptions {
     /// (`udp::configure`).
     pub metadata: bool,
     /// Refuse a datagram above the path MTU, which path MTU discovery needs
-    /// (`udp::set_dont_fragment`). Such a send gives `Refused::TooLarge`.
+    /// (`udp::set_dont_fragment`). Such a send gives `udp::SendError::TooLarge`.
     pub dont_fragment: bool,
     /// Deliver coalesced datagrams of one peer in one receive, with their segment size (GRO, and
     /// URO on Windows). macOS has no coalesced receive, so there the bind gives `Unsupported`
@@ -155,8 +156,8 @@ pub struct UdpOptions {
 const ENOTSUP: i32 = 45;
 
 /// The result of a send that the system refuses before its call, because the datagram has a
-/// segment size: macOS has no segmentation offload. `udp::Refused::of_send` gives
-/// `Refused::NoSegmentation` for it.
+/// segment size: macOS has no segmentation offload. `udp::SendError::of_send` gives
+/// `SendError::NoSegmentation` for it.
 #[cfg(target_vendor = "apple")]
 pub(super) const UNSEGMENTED: i32 = -ENOTSUP;
 
@@ -727,7 +728,7 @@ impl Driver {
 
     /// Sends `datagram`. The future gives the number of datagrams that went, all of them or none,
     /// and the datagram. The kernel reads its bytes in place. A refused send gives an error with
-    /// `udp::Refused`: `TooLarge` above the path MTU with the don't-fragment option,
+    /// `udp::SendError`: `TooLarge` above the path MTU with the don't-fragment option,
     /// or `NoSegmentation` when the path cannot segment it; then send its segments with
     /// [`Driver::send_batch`].
     ///
@@ -746,7 +747,7 @@ impl Driver {
     /// Sends the datagrams in order, each with its own metadata. The first error stops the batch.
     /// The future returns the count sent and the batch. Use [`Datagrams::advance`] to keep the rest.
     /// On macOS, a batch ends before its first datagram with a segment size, and a batch that
-    /// starts with one gives `udp::Refused::NoSegmentation`.
+    /// starts with one gives `udp::SendError::NoSegmentation`.
     ///
     /// # Errors
     ///
@@ -894,7 +895,7 @@ pub(crate) fn sent_datagram(result: i32, held: &mut Held) -> Option<(io::Result<
     };
     let sent = super::tcp::count(result)
         .map(|_| datagram.datagrams())
-        .map_err(|error| rssocket::udp::Refused::of_send(error, datagram.segment_size.is_some()));
+        .map_err(|error| rssocket::udp::SendError::of_send(error, datagram.segment_size.is_some()));
     Some((sent, datagram))
 }
 
@@ -912,7 +913,7 @@ pub(crate) fn sent_batch(result: i32, held: &mut Held) -> Option<(io::Result<usi
         .datagrams()
         .first()
         .is_some_and(|datagram| datagram.segment_size.is_some());
-    let sent = super::tcp::count(result).map_err(|error| rssocket::udp::Refused::of_send(error, segmented));
+    let sent = super::tcp::count(result).map_err(|error| rssocket::udp::SendError::of_send(error, segmented));
     Some((sent, datagrams))
 }
 

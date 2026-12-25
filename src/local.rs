@@ -185,13 +185,16 @@ impl<R> Homed<R> {
         }
     }
 
-    /// Closes the resource with `close`, whose future gets the report. A refusal gives the resource
-    /// back with its home, so its drop still closes it.
+    /// Closes the resource with `close`, whose future gets the report. After a refusal, the drop of
+    /// the resource closes it.
     fn close<T>(
         self,
         close: impl FnOnce(&mut Driver, R) -> Result<driver::Operation<'static, T>, Refused<R>>,
-    ) -> Result<Operation<'static, T>, Refused<Self>> {
-        self.end(close).map(Operation::home)
+    ) -> Result<Operation<'static, T>, Reason> {
+        match self.end(close) {
+            Ok(close) => Ok(Operation::home(close)),
+            Err(refused) => Err(refused.reason()),
+        }
     }
 
     /// Ends the resource with `end`, which takes it from the driver: a close, or a release of its

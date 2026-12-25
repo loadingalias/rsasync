@@ -87,7 +87,7 @@ fn each_channel_charges_each_byte_that_it_allocates() {
 #[cfg(feature = "std")]
 #[test]
 fn a_channel_that_the_allocator_refuses_keeps_no_charge_and_no_memory() {
-    use crate::channel::{Refused, mpmc, oneshot, spsc};
+    use crate::channel::{Error, mpmc, oneshot, spsc};
     use crate::table::tests::allocations::each_refusal;
 
     let budget = budget();
@@ -98,7 +98,7 @@ fn a_channel_that_the_allocator_refuses_keeps_no_charge_and_no_memory() {
     ];
     for refusals in refusals {
         assert!(!refusals.is_empty());
-        assert!(refusals.iter().all(|refusal| *refusal == (Refused::Allocation, 0)));
+        assert!(refusals.iter().all(|refusal| *refusal == (Error::Allocation, 0)));
     }
     assert_eq!(budget.available(), BOUND);
 }

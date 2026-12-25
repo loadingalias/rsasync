@@ -108,8 +108,8 @@ async fn deliver(id: OperationId, failure: Option<i32>) -> u32 {
         }
     })
     .unwrap();
-    match home.join().await {
-        crate::task::Outcome::Completed(result) => result,
+    match home.await {
+        Ok(result) => result,
         other => panic!("the completion control ended with {other:?}"),
     }
 }
@@ -177,7 +177,6 @@ macro_rules! surfaces {
         mod movable {
             use super::*;
             use crate::movable::{TcpListener, TcpStream};
-            use crate::task::Outcome;
 
             /// The task goes to the other worker, and the worker that it left stays blocked until
             /// the result drops: the operations that the task started there wait at their home.
@@ -208,7 +207,7 @@ macro_rules! surfaces {
                 let (joined, join) = std::sync::mpsc::channel();
                 thread::spawn(move || joined.send(task.join_blocking()));
                 match join.recv_timeout(Duration::from_secs(20)) {
-                    Ok(Outcome::Completed(output)) => output,
+                    Ok(Ok(output)) => output,
                     Ok(_) => panic!("the case did not complete"),
                     Err(_) => panic!("the case did not end in 20 s"),
                 }
@@ -681,7 +680,7 @@ surfaces! {
                 stream.settled(end).await.unwrap();
                 assert_eq!(Traffic::new(&keys, 0).open(&record(&mut peer)), data(b"next"));
             } else {
-                assert_eq!(ktls::Refused::of(&installed.unwrap_err()), Some(ktls::Refused::NoKeyUpdate));
+                assert_eq!(ktls::Error::of(&installed.unwrap_err()), Some(ktls::Error::NoKeyUpdate));
             }
 
             let flight = RECORDS.map(|(content_type, content)| sealed.seal(content_type, content));
@@ -692,12 +691,12 @@ surfaces! {
             if updates.receive {
                 peer.write_all(&Traffic::new(&keys, 0).seal(ContentType::APPLICATION_DATA, b"next")).unwrap();
                 let expired = stream.recv_record().await.unwrap().unwrap_err();
-                assert_eq!(ktls::Refused::of(&expired), Some(ktls::Refused::KeyExpired));
+                assert_eq!(ktls::Error::of(&expired), Some(ktls::Error::KeyExpired));
                 stream.install_receive_keys(&keys, 0).unwrap();
                 assert_eq!(next(&mut stream).await, Some(data(b"next")));
             } else {
                 let refused = stream.install_receive_keys(&keys, 0).unwrap_err();
-                assert_eq!(ktls::Refused::of(&refused), Some(ktls::Refused::NoKeyUpdate));
+                assert_eq!(ktls::Error::of(&refused), Some(ktls::Error::NoKeyUpdate));
             }
         });
     }

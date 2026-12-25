@@ -17,7 +17,7 @@ The crate is in development, and these calls are not in a published release yet.
 - **Linux on x86_64 or aarch64**, with glibc or musl. On other targets the module does not exist.
 - **The `tls` module of the kernel.** A process with no privilege cannot load it. Load it at boot,
   for example with a file in `/etc/modules-load.d/` that contains the line `tls`. Without it, each
-  call gives `Refused::NoModule`, and the socket stays plain.
+  call gives `Error::NoModule`, and the socket stays plain.
 - **One of three suites**: `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, or
   `TLS_CHACHA20_POLY1305_SHA256`, the TLS 1.3 suites of rustls.
 
@@ -34,7 +34,7 @@ The crate is in development, and these calls are not in a published release yet.
 5. Send and receive. A plain write sends application data. `send` and `recv` carry the content
    type, so an alert or a KeyUpdate is a record of its own.
 6. For a key update of the send direction, send the KeyUpdate record with `send`, then install the
-   next keys with a sequence number of 0. When `recv` gives `Refused::KeyExpired`, the peer sent a
+   next keys with a sequence number of 0. When `recv` gives `Error::KeyExpired`, the peer sent a
    KeyUpdate: install the next receive keys with a sequence number of 0, and receive again.
 
 `install` copies the keys into the kernel and clears its own copy before it returns. `Keys` stays
@@ -96,10 +96,10 @@ constants `ALERT` (21), `HANDSHAKE` (22), and `APPLICATION_DATA` (23).
 
 ## Refusals
 
-A refusal is the payload of the `io::Error`: `Refused::of(&error)` gives it, also for the raw
+A refusal is the payload of the `io::Error`: `Error::of(&error)` gives it, also for the raw
 `EKEYEXPIRED` of a plain read. A refused install leaves the direction as it was.
 
-| `Refused` | Cause | What to do |
+| `Error` | Cause | What to do |
 | --- | --- | --- |
 | `NoModule` | The kernel has no `tls` module | Load it at boot. Until then, keep each direction with your own record layer |
 | `Suite` | The kernel does not take this suite on this direction | Keep the direction with your own record layer |

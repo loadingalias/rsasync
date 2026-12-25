@@ -752,7 +752,6 @@ fn a_refused_port_association_returns_the_open_pipe_with_its_reason() {
 fn a_local_worker_gets_the_exit_code_after_the_child_receives_a_break() {
     use crate::local;
     use crate::runtime::{Runtime, WorkerId};
-    use crate::task::Outcome;
 
     const CASE: &str = "a_local_worker_gets_the_exit_code_after_the_child_receives_a_break";
     let runtime = Runtime::builder()
@@ -771,7 +770,7 @@ fn a_local_worker_gets_the_exit_code_after_the_child_receives_a_break() {
                 stream.recv().await.unwrap();
             })
             .unwrap();
-        assert_matches!(task.join_blocking(), Outcome::Completed(()));
+        assert_matches!(task.join_blocking(), Ok(()));
         std::process::exit(i32::from(code[0]));
     }
 
@@ -802,7 +801,7 @@ fn a_local_worker_gets_the_exit_code_after_the_child_receives_a_break() {
             child.wait().await.unwrap().unwrap().code()
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(Some(37)));
+    assert_matches!(task.join_blocking(), Ok(Some(37)));
 }
 
 /// A Ctrl-Break that the test sends to the process group of a child reaches the stream of the

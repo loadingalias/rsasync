@@ -33,7 +33,7 @@ println!("UDP receives: {:?}", report.datagram_receives());
 | Applied | `rearms_wake()` | Whether the driver registers its [wake descriptor](driver-only.md#drive-it-from-another-reactor) again after a wake. False before the first `as_fd()` call. |
 
 Check [UDP segmentation](datagram-io.md#validate-segmentation-offload) separately with `udp::Probe` on each path.
-On kqueue, the probe returns `Refused::NoSegmentation`.
+On kqueue, the probe returns `udp::SendError::NoSegmentation`.
 
 The kernel features include `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bundles` (6.10), `Bind` and `Listen`
 (6.11), `IncrementalBufferRings` and `AbsoluteTimer` (6.12), `RinglessMessages` (6.13), and

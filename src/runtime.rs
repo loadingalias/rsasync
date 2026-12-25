@@ -7,14 +7,16 @@
 //! worker binds its thread, then makes its driver, its tables, and its timers on that thread, so
 //! their memory is local to its node, and then reports that it is ready. The runtime is ready only
 //! after each worker is. A failure at worker k stops and joins each worker before it, and the
-//! [`StartFailure`] gives the cause and the cleanup outcome of each worker that started. No thread
+//! [`StartError`] gives the cause and the cleanup outcome of each worker that started. No thread
 //! of a failed start remains, and a failed start leaves nothing to reuse.
 //!
 //! ```no_run
 //! use std::rc::Rc;
 //!
 //! use rsasync::runtime::{Placement, Runtime, Selection, WorkerId};
-//! use rsasync::task::{Outcome, spawn_local};
+//! use rsasync::task::spawn_local;
+//!
+//! type Error = Box<dyn std::error::Error + Send + Sync>;
 //!
 //! let runtime = Runtime::builder()
 //!     .local_workers(4)
@@ -29,19 +31,14 @@
 //!         let local = spawn_local({
 //!             let shared = Rc::clone(&shared);
 //!             async move { *shared + 1 }
-//!         });
-//!         match local.ok()?.join().await {
-//!             Outcome::Completed(value) => Some(value + *shared),
-//!             _ => None,
-//!         }
+//!         })
+//!         .map_err(|refused| refused.reason())?;
+//!         Ok::<_, Error>(local.await? + *shared)
 //!     })?;
-//!     match task.join().await {
-//!         Outcome::Completed(sum) => Ok::<_, Box<dyn std::error::Error>>(sum),
-//!         _ => Err("the task did not complete".into()),
-//!     }
+//!     task.await?
 //! })??;
-//! assert_eq!(sum, Some(41));
-//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! assert_eq!(sum, 41);
+//! # Ok::<(), Error>(())
 //! ```
 //!
 //! # Placement
@@ -92,7 +89,7 @@ pub use rscrypto::ChaCha20Rng;
 pub use topology::{Host, Quota};
 
 use crate::blocking::{self, Service, Submitter};
-use crate::buffer::PoolRefused;
+use crate::buffer::PoolError;
 use crate::capacity::Budget;
 use crate::channel::{self, TrySendError, mpmc};
 use crate::clock::{self, NativeClock, Until};
@@ -349,9 +346,9 @@ impl Builder {
     /// when a job finds no idle thread. `None` starts no service: those calls then refuse with
     /// [`Reason::Blocking`](driver::Reason::Blocking).
     #[must_use]
-    pub fn blocking(self, config: Option<blocking::Config>) -> Self {
+    pub fn blocking(self, config: impl Into<Option<blocking::Config>>) -> Self {
         Self {
-            blocking: config,
+            blocking: config.into(),
             ..self
         }
     }
@@ -360,9 +357,9 @@ impl Builder {
     /// worker makes its pool at its start, and the budget charges it. `None` gives a worker no
     /// buffers: such a receive then refuses with [`Reason::Buffers`](driver::Reason::Buffers).
     #[must_use]
-    pub fn receive_buffers(self, buffers: Option<ReceiveBuffers>) -> Self {
+    pub fn receive_buffers(self, buffers: impl Into<Option<ReceiveBuffers>>) -> Self {
         Self {
-            receive_buffers: buffers,
+            receive_buffers: buffers.into(),
             ..self
         }
     }
@@ -375,9 +372,9 @@ impl Builder {
     /// gives the job back with its reason. The budget charges it. Its threads start as the blocking
     /// service's do. `None`, the default, starts no service.
     #[must_use]
-    pub fn compute(self, config: Option<blocking::Config>) -> Self {
+    pub fn compute(self, config: impl Into<Option<blocking::Config>>) -> Self {
         Self {
-            compute: config,
+            compute: config.into(),
             ..self
         }
     }
@@ -397,9 +394,9 @@ impl Builder {
     ///
     /// # Errors
     ///
-    /// [`StartFailure`] with the [`Cause`] and the cleanup outcome of each worker that started.
-    pub fn build(self) -> Result<Runtime, StartFailure> {
-        let fail = |cause| StartFailure {
+    /// [`StartError`] with the [`Cause`] and the cleanup outcome of each worker that started.
+    pub fn build(self) -> Result<Runtime, StartError> {
+        let fail = |cause| StartError {
             cause,
             cleanup: Vec::new(),
         };
@@ -466,13 +463,13 @@ impl Builder {
                 }));
                 let slots = self.task_slots.saturating_mul(movable);
                 let pool = Pool::new(&budget, slots, &domains, task::DEFAULT_POLL_BUDGET.get())
-                    .map_err(|refused| fail(Cause::Pool(refused.into())))?;
+                    .map_err(|error| fail(Cause::Pool(error)))?;
                 #[cfg(linux_kernel)]
                 let pool = {
                     let streams = ReadyQueue::streams(&drivers, movable);
                     let charge = budget
                         .reserve(ReadyQueue::size(streams))
-                        .map_err(|exhausted| fail(Cause::Pool(task::Refused::Budget(exhausted))))?;
+                        .map_err(|exhausted| fail(Cause::Pool(task::Error::Budget(exhausted))))?;
                     let queue = ReadyQueue::new(streams, movable, charge).map_err(|error| {
                         fail(Cause::Worker {
                             index: self.local_workers,
@@ -520,7 +517,7 @@ impl Builder {
                 for service in [compute, service].into_iter().flatten() {
                     let _teardown = service.teardown();
                 }
-                return Err(StartFailure { cause, cleanup });
+                return Err(StartError { cause, cleanup });
             }
         }
         let Started {
@@ -868,8 +865,8 @@ impl Runtime {
     ///
     /// # Errors
     ///
-    /// [`HandleRefused::TooMany`] when [`Builder::handles`] handles exist.
-    pub fn handle(&self) -> Result<Handle, HandleRefused> {
+    /// [`HandleError::TooMany`] when [`Builder::handles`] handles exist.
+    pub fn handle(&self) -> Result<Handle, HandleError> {
         Handle::new(
             &self.lifecycle,
             self.blocking.as_ref().map(Service::submitter),
@@ -895,15 +892,13 @@ impl Runtime {
     ///
     /// # Errors
     ///
-    /// [`BlockOnError`] when the owner gets no tables or timers, which gives `root` back, unpolled
-    /// ([`BlockOnError::into_root`]), or when its driver fails. A driver failure during the loop
-    /// ends each live task with [`OwnerFailed`](crate::task::Outcome::OwnerFailed). A failure of
-    /// the final teardown drops the output of `root`.
-    pub fn block_on<F: Future>(&self, mut root: F) -> Result<F::Output, BlockOnError<F>> {
-        let owner = match self.owner() {
-            Ok(owner) => owner,
-            Err(refusal) => return refusal.with(root),
-        };
+    /// [`BlockOnError`] when the owner gets no tables or timers, or when its driver fails. A refusal
+    /// of the tables or the timers comes before the first poll of `root`. To run the root later, pin
+    /// it, and give `root.as_mut()`. A driver failure during the loop ends each live task with
+    /// [`OwnerFailed`](crate::task::JoinError::OwnerFailed). A failure of the final teardown drops
+    /// the output of `root`.
+    pub fn block_on<F: Future>(&self, mut root: F) -> Result<F::Output, BlockOnError> {
+        let owner = self.owner()?;
         // The owner polls the root in its place, with no copy: `pin!` moves it, and in a debug
         // build that move holds two more copies of the root in this frame.
         // SAFETY: this call owns `root`, and it names it no more after this pin. So the root does
@@ -915,26 +910,20 @@ impl Runtime {
         let _restore = core::mem::DropGuard::new(task::use_pool(self.lifecycle.pool.clone()), |before| {
             task::use_pool(before);
         });
-        // Only a failure makes an error, which has the size of the root, in a call of its own.
-        match owner.block_on(root) {
-            Ok(output) => Ok(output),
-            Err(failure) => BlockOnError::failed(failure),
-        }
+        owner.block_on(root).map_err(|failure| match failure {
+            task::Failure::Start(error) => BlockOnError::Start(error),
+            task::Failure::Driver(error) => BlockOnError::Driver(error),
+        })
     }
 
-    /// Makes the owner of one call of `block_on`, with its timers and its generator. A refusal
-    /// holds no root.
-    fn owner(&self) -> Result<RingOwner, BlockOnError<()>> {
+    /// Makes the owner of one call of `block_on`, with its timers and its generator.
+    fn owner(&self) -> Result<RingOwner, BlockOnError> {
         let call = self.calls.get();
         self.calls.set(call.wrapping_add(1));
         let blocking = self.blocking.as_ref().map(Service::submitter);
         let mut owner = RingOwner::lazy(&self.budget, self.slots, self.driver, blocking, self.receive_buffers)
-            .map_err(|refused| BlockOnError::Owner(refused, ()))?;
-        let (timers, clock) =
-            worker::timers(&self.budget, self.timers).map_err(|error| BlockOnError::Timers(error, ()))?;
-        owner
-            .use_timers(timers, clock)
-            .map_err(|error| BlockOnError::Time(error, ()))?;
+            .map_err(BlockOnError::Owner)?;
+        worker::use_timers(&mut owner, &self.budget, self.timers).map_err(BlockOnError::Timers)?;
         owner.use_generator(self.generator.child(b"block_on", call));
         Ok(owner)
     }
@@ -955,7 +944,8 @@ impl Runtime {
     /// Stops the runtime and returns one [`Shutdown`] report for both modes.
     ///
     /// 1. The runtime refuses new tasks with [`Reason::Closed`](crate::task::Reason::Closed)
-    ///    and returns each future or factory. Queued factories end with [`Outcome::Cancelled`](crate::task::Outcome::Cancelled).
+    ///    and returns each future or factory. Queued factories end with
+    ///    [`JoinError::Cancelled`](task::JoinError::Cancelled).
     /// 2. It requests cancellation of all tasks. Each worker drops cancelled futures at a poll boundary.
     /// 3. Each worker keeps driving I/O for other workers until the shared [grace period](Builder::grace_period)
     ///    ends or all tasks and its operations finish.
@@ -1095,12 +1085,12 @@ impl Handle {
         lifecycle: &Arc<Lifecycle>,
         blocking: Option<Submitter>,
         compute: Option<Submitter>,
-    ) -> Result<Self, HandleRefused> {
+    ) -> Result<Self, HandleError> {
         // The count transfers no data. Only a handle that took a place gives it back.
         lifecycle
             .handles
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| free.checked_sub(1))
-            .map_err(|_| HandleRefused::TooMany)?;
+            .map_err(|_| HandleError::TooMany)?;
         Ok(Self {
             lifecycle: Arc::clone(lifecycle),
             blocking,
@@ -1120,9 +1110,8 @@ impl Handle {
     ///
     /// The spawn reserves a free slot of the worker and the charge of the task on this thread,
     /// before it sends the factory, so the worker spawns it with no wait. A panic of the factory
-    /// ends the task with [`Outcome::Panicked`](crate::task::Outcome::Panicked). A factory that the
-    /// worker did not call when it stopped ends with
-    /// [`Outcome::Cancelled`](crate::task::Outcome::Cancelled).
+    /// ends the task with [`JoinError::Panicked`](task::JoinError::Panicked). A factory that the worker
+    /// did not call when it stopped ends with [`JoinError::Cancelled`](task::JoinError::Cancelled).
     ///
     /// # Errors
     ///
@@ -1173,8 +1162,8 @@ impl Handle {
     ///
     /// # Errors
     ///
-    /// [`HandleRefused::TooMany`] when [`Builder::handles`] handles exist.
-    pub fn try_clone(&self) -> Result<Self, HandleRefused> {
+    /// [`HandleError::TooMany`] when [`Builder::handles`] handles exist.
+    pub fn try_clone(&self) -> Result<Self, HandleError> {
         Self::new(&self.lifecycle, self.blocking.clone(), self.compute.clone())
     }
 
@@ -1204,18 +1193,18 @@ impl fmt::Debug for Handle {
 /// Why the runtime gave no handle. Nothing changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum HandleRefused {
+pub enum HandleError {
     /// [`Builder::handles`] handles exist, so no other one can.
     TooMany,
 }
 
-impl fmt::Display for HandleRefused {
+impl fmt::Display for HandleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the runtime has reached its handle limit")
     }
 }
 
-impl core::error::Error for HandleRefused {}
+impl core::error::Error for HandleError {}
 
 /// What a start found and applied.
 #[derive(Debug)]
@@ -1310,12 +1299,12 @@ impl WorkerReport {
 
 /// A start that failed: its cause, and the cleanup outcome of each worker that started, by index.
 #[derive(Debug)]
-pub struct StartFailure {
+pub struct StartError {
     cause: Cause,
     cleanup: Vec<Cleanup>,
 }
 
-impl StartFailure {
+impl StartError {
     /// The failure that ended the start.
     #[must_use]
     pub const fn cause(&self) -> &Cause {
@@ -1329,7 +1318,7 @@ impl StartFailure {
     }
 }
 
-impl fmt::Display for StartFailure {
+impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "the runtime did not start: {}", self.cause)?;
         let failed = self
@@ -1344,7 +1333,7 @@ impl fmt::Display for StartFailure {
     }
 }
 
-impl core::error::Error for StartFailure {
+impl core::error::Error for StartError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.cause)
     }
@@ -1376,7 +1365,7 @@ pub enum Cause {
     Clock(clock::Unsupported),
     /// The movable pool did not start: the budget or the allocator refused its tables. No worker
     /// started.
-    Pool(task::Refused),
+    Pool(task::Error),
     /// The system did not start the monitor thread of the movable pool ([`Startup::monitor`]). No
     /// worker started.
     Monitor(io::Error),
@@ -1542,13 +1531,13 @@ pub enum WorkerError {
     /// Its driver did not start.
     Driver(driver::Error),
     /// Its task tables did not fit.
-    Owner(task::Refused),
+    Owner(task::Error),
     /// Its inbox, or the channel of its ready report, did not fit.
-    Inbox(channel::Refused),
+    Inbox(channel::Error),
     /// Its timers did not start.
     Timers(TimersError),
     /// The pool of its provided buffers did not fit ([`Builder::receive_buffers`]).
-    Buffers(PoolRefused),
+    Buffers(PoolError),
     /// Its thread ended with no report.
     Ended,
 }
@@ -1589,7 +1578,7 @@ pub enum TimersError {
     /// The system has no native clock that pauses while it is suspended.
     Clock(clock::Unsupported),
     /// The storage of the timers did not start.
-    Storage(timer::Invalid),
+    Storage(timer::Error),
 }
 
 impl fmt::Display for TimersError {
@@ -1652,16 +1641,14 @@ impl PartialEq for Outcome {
     }
 }
 
-/// Why [`Runtime::block_on`] failed. A refusal before the first poll holds the root, which
-/// [`BlockOnError::into_root`] gives back. The messages show no part of the root.
+/// Why [`Runtime::block_on`] failed.
+#[derive(Debug)]
 #[non_exhaustive]
-pub enum BlockOnError<F> {
-    /// The task tables of the owner did not fit.
-    Owner(task::Refused, F),
-    /// The timers of the owner did not start.
-    Timers(TimersError, F),
-    /// The timers of the owner are on another clock domain than its clock.
-    Time(crate::time::TimeError, F),
+pub enum BlockOnError {
+    /// The task tables of the owner did not fit. The root was not polled.
+    Owner(task::Error),
+    /// The timers of the owner did not start. The root was not polled.
+    Timers(TimersError),
     /// The driver of the owner did not start at the first operation that needed it, for example at
     /// the limit of open files.
     Start(driver::Error),
@@ -1669,69 +1656,22 @@ pub enum BlockOnError<F> {
     Driver(io::Error),
 }
 
-impl BlockOnError<()> {
-    /// The refusal of a call of `block_on` with `root`, which it gives back.
-    fn with<T, F>(self, root: F) -> Result<T, BlockOnError<F>> {
-        Err(match self {
-            Self::Owner(refused, ()) => BlockOnError::Owner(refused, root),
-            Self::Timers(error, ()) => BlockOnError::Timers(error, root),
-            Self::Time(error, ()) => BlockOnError::Time(error, root),
-            Self::Start(error) => BlockOnError::Start(error),
-            Self::Driver(error) => BlockOnError::Driver(error),
-        })
-    }
-}
-
-impl<F> BlockOnError<F> {
-    /// The failure of the owner of a call of `block_on`, as the result of that call.
-    fn failed<T>(failure: task::Failure) -> Result<T, Self> {
-        Err(match failure {
-            task::Failure::Start(error) => Self::Start(error),
-            task::Failure::Driver(error) => Self::Driver(error),
-        })
-    }
-
-    /// The root of a refusal before its first poll, or `None` after a failure of the driver or of
-    /// its start.
-    pub fn into_root(self) -> Option<F> {
-        match self {
-            Self::Owner(_, root) | Self::Timers(_, root) | Self::Time(_, root) => Some(root),
-            Self::Start(_) | Self::Driver(_) => None,
-        }
-    }
-}
-
-// Not derived: the root need not be `Debug`, and the message does not show it.
-impl<F> fmt::Debug for BlockOnError<F> {
+impl fmt::Display for BlockOnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Owner(refused, _) => f.debug_tuple("Owner").field(refused).finish_non_exhaustive(),
-            Self::Timers(error, _) => f.debug_tuple("Timers").field(error).finish_non_exhaustive(),
-            Self::Time(error, _) => f.debug_tuple("Time").field(error).finish_non_exhaustive(),
-            Self::Start(error) => f.debug_tuple("Start").field(error).finish(),
-            Self::Driver(error) => f.debug_tuple("Driver").field(error).finish(),
-        }
-    }
-}
-
-impl<F> fmt::Display for BlockOnError<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Owner(refused, _) => write!(f, "the task tables of the owner did not fit: {refused}"),
-            Self::Timers(error, _) => write!(f, "the timers of the owner did not start: {error}"),
-            Self::Time(error, _) => write!(f, "the timers of the owner did not start: {error}"),
+            Self::Owner(error) => write!(f, "the task tables of the owner did not fit: {error}"),
+            Self::Timers(error) => write!(f, "the timers of the owner did not start: {error}"),
             Self::Start(error) => write!(f, "the driver of the owner did not start: {error}"),
             Self::Driver(error) => write!(f, "the driver of the owner failed: {error}"),
         }
     }
 }
 
-impl<F> core::error::Error for BlockOnError<F> {
+impl core::error::Error for BlockOnError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Owner(refused, _) => Some(refused),
-            Self::Timers(error, _) => Some(error),
-            Self::Time(error, _) => Some(error),
+            Self::Owner(error) => Some(error),
+            Self::Timers(error) => Some(error),
             Self::Start(error) => Some(error),
             Self::Driver(error) => Some(error),
         }

@@ -50,7 +50,7 @@ Use `rsasync::movable` for the I/O of a movable task, and `rsasync::local` for t
 | `#[tokio::main]`, `Runtime::block_on` | `Runtime::builder().movable_workers(n).build()?`, `runtime.block_on(root)` | The root is a [local task](tasks.md#where-a-task-runs) of the calling thread, so it need not be `Send` |
 | `tokio::spawn(f)` | `task::spawn_movable(f)?`, and `task::spawn_movable_spread(f)?` in an accept loop | [A spawn can refuse](tasks.md#a-spawn-that-has-no-capacity), and it gives the future back |
 | `LocalSet`, `spawn_local(f)` | `task::spawn_local(f)?`, `handle.spawn_on(worker, factory)?` | Each worker and each `block_on` runs local tasks, with no set |
-| `handle.await`, `handle.abort()` | `handle.join().await`, `handle.cancel_handle().cancel()` | `join` gives an [`Outcome`](tasks.md#join-and-cancel): `Completed`, `Cancelled`, `Panicked`, or `OwnerFailed` |
+| `handle.await`, `handle.abort()` | `handle.await`, `handle.cancel()` | [`JoinError`](tasks.md#join-and-cancel) is an enum: `Cancelled`, `Panicked`, or `OwnerFailed` |
 | `spawn_blocking(job)` | `Submitter::submit(job)?` of the [blocking service](blocking-service.md) | The service has a limit of jobs |
 | `sleep`, `sleep_until`, `timeout` | [`task::timer(deadline)?`](timers.md#timers-of-a-task) | A deadline is an instant of a [`NativeClock`](clocks.md). A deadline after the [range](timers.md#resolution-coarsening-and-range) of the timers, 795 days by default, refuses. For a timeout, `select` the work and a timer |
 | `Semaphore` | [`Budget`](capacity.md): `acquire(n).await?`, or `reserve(n)?` with no wait | The permit owns its units, as an `OwnedSemaphorePermit` |

@@ -269,6 +269,7 @@ impl core::error::Error for Error {
 
 /// Why a submission is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reason {
     /// Each job slot is occupied. A later submission can succeed after a job returns.
     Full,
@@ -578,9 +579,9 @@ impl Service {
         }
         // A job wakes the thread that waited last, whose stack and cache are the warmest.
         let (sender, receiver) = mpmc::with_join(budget, jobs, Join::First).map_err(|refused| match refused {
-            channel::Refused::Zero | channel::Refused::TooLarge => Error::Config,
-            channel::Refused::Budget(exhausted) => Error::Budget(exhausted),
-            channel::Refused::Allocation => Error::Allocation,
+            channel::Error::Zero | channel::Error::TooLarge => Error::Config,
+            channel::Error::Budget(exhausted) => Error::Budget(exhausted),
+            channel::Error::Allocation => Error::Allocation,
         })?;
         let shared = try_arc(Shared {
             queue: sender,

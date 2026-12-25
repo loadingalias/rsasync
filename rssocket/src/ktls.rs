@@ -181,7 +181,8 @@ impl ContentType {
 /// Why the kernel refused a kTLS call, as the payload of its `io::Error`. A refused install leaves
 /// the direction as it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refused {
+#[non_exhaustive]
+pub enum Error {
     /// The kernel has no `tls` module (`ENOENT` at the install of the upper-layer protocol). A
     /// process with no privilege cannot load it. Load it at boot, for example with a file in
     /// `/etc/modules-load.d/` that names `tls`. The socket stays plain.
@@ -197,9 +198,9 @@ pub enum Refused {
     KeyExpired,
 }
 
-impl Refused {
+impl Error {
     /// The refusal that `error` carries, or `None` for each other error. The raw error
-    /// `EKEYEXPIRED` of a plain read is [`Refused::KeyExpired`] too.
+    /// `EKEYEXPIRED` of a plain read is [`Error::KeyExpired`] too.
     #[must_use]
     pub fn of(error: &io::Error) -> Option<Self> {
         if error.raw_os_error() == Some(EKEYEXPIRED) {
@@ -218,7 +219,7 @@ impl Refused {
     }
 }
 
-impl core::fmt::Display for Refused {
+impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::NoModule => "the kernel has no tls module; load it at boot",
@@ -229,7 +230,7 @@ impl core::fmt::Display for Refused {
     }
 }
 
-impl core::error::Error for Refused {}
+impl core::error::Error for Error {}
 
 /// Installs the record layer of `direction` of the connected TCP `socket` in the kernel, with
 /// `keys` and `sequence`, the sequence number of the next record of the direction. The first
@@ -243,7 +244,7 @@ impl core::error::Error for Refused {}
 ///
 /// # Errors
 ///
-/// [`Refused::NoModule`], [`Refused::Suite`], or [`Refused::NoKeyUpdate`] as the payload, or
+/// [`Error::NoModule`], [`Error::Suite`], or [`Error::NoKeyUpdate`] as the payload, or
 /// another error of `setsockopt`, for example `NotConnected`.
 pub fn install(socket: BorrowedFd<'_>, direction: Direction, keys: &Keys, sequence: u64) -> io::Result<()> {
     upper_layer(socket)?;
@@ -312,7 +313,7 @@ fn upper_layer(socket: BorrowedFd<'_>) -> io::Result<()> {
         // An earlier install gave the socket its protocol. Another protocol makes the install of
         // the keys fail.
         Some(EEXIST) => Ok(()),
-        Some(ENOENT) => Err(Refused::NoModule.error()),
+        Some(ENOENT) => Err(Error::NoModule.error()),
         _ => Err(error),
     })
 }
@@ -327,8 +328,8 @@ fn put<T: Default + option::Value>(socket: BorrowedFd<'_>, name: c_int, state: &
     unsafe { ptr::write_volatile(state, T::default()) };
     compiler_fence(Ordering::SeqCst);
     installed.map_err(|error| match error.raw_os_error() {
-        Some(EBUSY) => Refused::NoKeyUpdate.error(),
-        Some(EINVAL | ENOENT | EOPNOTSUPP) => Refused::Suite.error(),
+        Some(EBUSY) => Error::NoKeyUpdate.error(),
+        Some(EINVAL | ENOENT | EOPNOTSUPP) => Error::Suite.error(),
         _ => error,
     })
 }
@@ -378,7 +379,7 @@ pub fn send(socket: BorrowedFd<'_>, content_type: ContentType, bytes: &[u8]) -> 
 ///
 /// # Errors
 ///
-/// `WouldBlock` when no record is ready, [`Refused::KeyExpired`] as the payload after a KeyUpdate
+/// `WouldBlock` when no record is ready, [`Error::KeyExpired`] as the payload after a KeyUpdate
 /// of the peer, `InvalidData` when the receive direction has no kTLS, or another error of `recvmsg`,
 /// for example `EBADMSG` for a record that does not open.
 pub fn recv<'a>(
@@ -427,7 +428,7 @@ fn receive<'a>(
         }
         match io::Error::last_os_error() {
             error if error.raw_os_error() == Some(EINTR) => {}
-            error if error.raw_os_error() == Some(EKEYEXPIRED) => return Err(Refused::KeyExpired.error()),
+            error if error.raw_os_error() == Some(EKEYEXPIRED) => return Err(Error::KeyExpired.error()),
             error => return Err(error),
         }
     }
@@ -481,14 +482,14 @@ const PROBE_WAIT: Duration = Duration::from_secs(1);
 ///
 /// # Errors
 ///
-/// [`Refused::NoModule`] as the payload, or an error of a loopback connection.
+/// [`Error::NoModule`] as the payload, or an error of a loopback connection.
 pub fn probe() -> io::Result<Support> {
     let mut suites = [Directions::default(); 3];
     for (directions, suite) in suites.iter_mut().zip(Suite::ALL) {
         let (client, server) = loopback()?;
         let keys = probe_keys(suite);
-        directions.send = taken(install(client.as_fd(), Direction::Send, &keys, 0), Refused::Suite)?;
-        directions.receive = taken(install(server.as_fd(), Direction::Receive, &keys, 0), Refused::Suite)?;
+        directions.send = taken(install(client.as_fd(), Direction::Send, &keys, 0), Error::Suite)?;
+        directions.receive = taken(install(server.as_fd(), Direction::Receive, &keys, 0), Error::Suite)?;
     }
     let both = Suite::ALL
         .into_iter()
@@ -516,7 +517,7 @@ fn key_update(suite: Suite) -> io::Result<Directions> {
             "the KeyUpdate of the probe did not go whole",
         ));
     }
-    let send = taken(install(client.as_fd(), Direction::Send, &keys, 0), Refused::NoKeyUpdate)?;
+    let send = taken(install(client.as_fd(), Direction::Send, &keys, 0), Error::NoKeyUpdate)?;
     server.set_read_timeout(Some(PROBE_WAIT))?;
     let mut buffer = [MaybeUninit::uninit(); 8];
     match receive(server.as_fd(), &mut buffer, 0)? {
@@ -530,7 +531,7 @@ fn key_update(suite: Suite) -> io::Result<Directions> {
     }
     let receive = taken(
         install(server.as_fd(), Direction::Receive, &keys, 0),
-        Refused::NoKeyUpdate,
+        Error::NoKeyUpdate,
     )?;
     Ok(Directions { send, receive })
 }
@@ -562,10 +563,10 @@ const fn probe_keys(suite: Suite) -> Keys {
 }
 
 /// Whether the kernel took an install: `false` for `refusal`, and the error of each other failure.
-fn taken(result: io::Result<()>, refusal: Refused) -> io::Result<bool> {
+fn taken(result: io::Result<()>, refusal: Error) -> io::Result<bool> {
     match result {
         Ok(()) => Ok(true),
-        Err(error) if Refused::of(&error) == Some(refusal) => Ok(false),
+        Err(error) if Error::of(&error) == Some(refusal) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -588,12 +589,12 @@ pub struct Sessions {
 ///
 /// # Errors
 ///
-/// [`Refused::NoModule`] as the payload when the kernel has no `tls` module, `InvalidData` when a
+/// [`Error::NoModule`] as the payload when the kernel has no `tls` module, `InvalidData` when a
 /// count is missing, or another error of the read.
 pub fn sessions() -> io::Result<Sessions> {
     let text = match fs::read_to_string("/proc/net/tls_stat") {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Refused::NoModule.error()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Error::NoModule.error()),
         Err(error) => return Err(error),
     };
     let count = |name: &str| {

@@ -80,8 +80,8 @@ loop run the timers.
 - A drop of the timer cancels it. Its place is free for the next timer, and its deadline wakes no
   task.
 
-`timer` refuses with `TimerRefused`: `NoOwner` when no `block_on` runs on the thread, `NoTimers`
-when the owner has no storage, and `Storage` with the `Refused` value of the storage. A waker that
+`timer` refuses with `TimerError`: `NoOwner` when no `block_on` runs on the thread, `NoTimers`
+when the owner has no storage, and `Storage` with the `Reason` of the storage. A waker that
 calls `timer` while the owner fires its due timers also gets `NoTimers`. Make the timer in the task
 that the waker wakes.
 
@@ -139,7 +139,7 @@ The storage counts time in ticks of its resolution, which you give to `Timers::n
 - A deadline can be at most `2^36 - 1` ticks after the current tick of the storage. The current
   tick is the tick of the last turn, or an earlier tick when that turn stopped at its limit.
   `Timers::latest()` gives the latest deadline that `insert` takes now. A later deadline refuses
-  with `Refused::Range`. The storage never wraps a deadline into an earlier tick. The last tick of
+  with `Reason::Range`. The storage never wraps a deadline into an earlier tick. The last tick of
   the domain also ends the range.
 
 | Resolution | Range |
@@ -158,14 +158,14 @@ Each refusal changes nothing.
 
 | Operation | Result | Meaning |
 | --- | --- | --- |
-| `Timers::new` | `Invalid::Resolution` | The resolution is zero, or longer than `u64::MAX` nanoseconds |
-| `Timers::new` | `Invalid::Capacity` | The memory of the capacity is larger than the address space of the target |
-| `Timers::new` | `Invalid::Exhausted` | The budget has less free capacity than `Timers::memory(capacity)` |
-| `Timers::new` | `Invalid::Allocation` | The allocator did not give the memory of the timers |
-| `Timers::insert` | `Refused::Full` | Each place of the storage holds a timer |
-| `Timers::insert` | `Refused::Range` | The deadline is after `Timers::latest()` |
-| `Timers::insert` | `Refused::Closed` | The storage is closed |
-| `Timers::insert` | `Refused::Domain` | The deadline is on a different clock domain than the storage |
+| `Timers::new` | `Error::Resolution` | The resolution is zero, or longer than `u64::MAX` nanoseconds |
+| `Timers::new` | `Error::Capacity` | The memory of the capacity is larger than the address space of the target |
+| `Timers::new` | `Error::Budget` | The budget has less free capacity than `Timers::memory(capacity)` |
+| `Timers::new` | `Error::Allocation` | The allocator did not give the memory of the timers |
+| `Timers::insert` | `Reason::Full` | Each place of the storage holds a timer |
+| `Timers::insert` | `Reason::Range` | The deadline is after `Timers::latest()` |
+| `Timers::insert` | `Reason::Closed` | The storage is closed |
+| `Timers::insert` | `Reason::Domain` | The deadline is on a different clock domain than the storage |
 | `Timers::turn` | `Ok(true)` | More timers are due than the limit. Turn again before you sleep |
 | `Timers::turn` | `TimeError::DomainMismatch` | The instant is on a different clock domain than the storage |
 | `Timer` (await) | `Ok(())` | The timer expired |
@@ -181,7 +181,7 @@ A drop of a `Timer` also cancels it. `cancel` is for a caller that must know wha
 - The capacity is a `NonZeroU32`. Each `Timer` holds one place until it drops, also after it
   expires or after the storage closes.
 - A dropped timer frees its place at the next turn or insert of the home. An insert into a full
-  storage first frees the places of the dropped timers, so `Refused::Full` tells that `capacity`
+  storage first frees the places of the dropped timers, so `Reason::Full` tells that `capacity`
   timers were live when the insert ran.
 - The storage allocates one time, in `Timers::new`. It reserves `Timers::memory(capacity)` bytes
   from the budget before it allocates. On a 64-bit target such as aarch64 macOS, this is 56 bytes

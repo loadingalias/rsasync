@@ -230,7 +230,7 @@ Each extra pool costs one more shared state and can have idle slots while anothe
   allocates. The slots take the slot count times the rounded slot size, which is the slot size
   rounded up to its alignment. Each slot also has an entry of 12 bytes, and the pool has one shared
   state. Idle slots stay charged. The charge ends when the memory is freed, after the pool and each
-  of its slots drop. It refuses with a `PoolRefused` value: `Layout` for a slot size of zero or a
+  of its slots drop. It refuses with a `PoolError` value: `Layout` for a slot size of zero or a
   size that is too large, `Budget` when the budget has too few free units, and `Allocation` when
   the allocator gives no memory for one of its allocations. A refusal keeps no charge and no
   memory.

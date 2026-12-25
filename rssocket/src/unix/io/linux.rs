@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd};
 
 use super::{c_uint_len, header, name, region};
 use crate::sys::{self, EINTR, MSG_DONTWAIT, MmsgHdr, MsgHdr, SOL_UDP, UDP_GRO};
-use crate::udp::{BATCH, Received, Refused, Transmit};
+use crate::udp::{BATCH, Received, SendError, Transmit};
 use crate::{Control, SockAddrInet, option};
 
 /// Turns coalesced receive (GRO) on or off. A coalesced receive gives several datagrams of one
@@ -61,7 +61,7 @@ pub fn send_batch(socket: BorrowedFd<'_>, transmits: &[Transmit<'_>]) -> io::Res
         }
         match io::Error::last_os_error() {
             error if error.raw_os_error() == Some(EINTR) => {}
-            error => return Err(Refused::of_send(error, segmented)),
+            error => return Err(SendError::of_send(error, segmented)),
         }
     }
 }

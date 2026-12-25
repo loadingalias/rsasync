@@ -13,7 +13,7 @@ use rsasync::clock::NativeClock;
 use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::{Outcome, timer};
+use rsasync::task::timer;
 use rsasync::time::{Deadline, Suspend};
 
 /// Runs the task on worker 0, prints its lines, and stops the runtime with a report.
@@ -23,11 +23,7 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let task = handle.spawn_on(WorkerId::new(0), || async {
         steps().await.map_err(|error| error.to_string())
     })?;
-    let lines = match task.join_blocking() {
-        Outcome::Completed(lines) => lines?,
-        other => return Err(format!("the task ended with {other:?}").into()),
-    };
-    for line in lines {
+    for line in task.join_blocking()?? {
         writeln!(out, "{line}")?;
     }
     let report = runtime.shutdown();

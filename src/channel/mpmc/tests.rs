@@ -9,21 +9,21 @@ use core::task::{Poll, Waker};
 
 use super::{EXTRA, Receiver, channel, with_join};
 use crate::channel::tests::{BOUND, Counted, budget, counted, poll};
-use crate::channel::{Closed, Refused, ReserveError, SendError, TryRecvError, TrySendError};
+use crate::channel::{Closed, Error, ReserveError, SendError, TryRecvError, TrySendError};
 use crate::wait::list::Join;
 use crate::wait::tests::counter;
 
 #[test]
 fn construction_refuses_with_a_typed_reason_and_keeps_no_charge() {
     let budget = budget();
-    assert_eq!(channel::<u64>(&budget, 0).unwrap_err(), Refused::Zero);
+    assert_eq!(channel::<u64>(&budget, 0).unwrap_err(), Error::Zero);
     // These slots need more than half of the address space of a target with 32 bits.
     #[cfg(target_pointer_width = "32")]
     for slots in [1 << 28, u32::MAX] {
-        assert_eq!(channel::<u64>(&budget, slots).unwrap_err(), Refused::TooLarge);
+        assert_eq!(channel::<u64>(&budget, slots).unwrap_err(), Error::TooLarge);
     }
     // 2^17 slots of 8 bytes need all 2^20 units of the budget, and the shared state needs more.
-    assert_matches!(channel::<u64>(&budget, 1 << 17).unwrap_err(), Refused::Budget(_));
+    assert_matches!(channel::<u64>(&budget, 1 << 17).unwrap_err(), Error::Budget(_));
     assert_eq!(budget.available(), BOUND);
 }
 

@@ -1079,9 +1079,7 @@ fn incremental_streams_on_a_local_runtime_keep_whole_slots_on_other_backends() {
     let whole = ReceiveBuffers::new(NonZeroU32::new(2).unwrap(), Layout::new::<[u8; 64]>());
     let runtime = Runtime::builder()
         .local_workers(1)
-        .receive_buffers(Some(
-            whole.with_stream_regions(NonZeroU32::MIN, Layout::new::<[u8; 4096]>()),
-        ))
+        .receive_buffers(whole.with_stream_regions(NonZeroU32::MIN, Layout::new::<[u8; 4096]>()))
         .build()
         .unwrap();
     let worker = runtime.report().workers()[0].driver();
@@ -3887,7 +3885,7 @@ pub(in crate::driver) fn a_segmented_send_arrives_as_its_datagrams_and_a_coalesc
 }
 
 /// macOS has no segmentation offload. A send with a segment size gives
-/// `Refused::NoSegmentation` and sends nothing, and the bind of a socket with the GRO option gives
+/// `Reason::NoSegmentation` and sends nothing, and the bind of a socket with the GRO option gives
 /// `Unsupported`. A batch sends its datagrams before its first datagram with a segment size, and
 /// its report counts them: that datagram and each one after it stay unsent, and no part of them
 /// arrives. The next batch, which starts with that datagram, gives `NoSegmentation`. On IPv4 and
@@ -3897,7 +3895,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
     backend: Backend,
 ) {
     let mut driver = suite::driver(Config::new(), backend);
-    let no_segmentation = |error: std::io::Error| rssocket::udp::Refused::of(&error);
+    let no_segmentation = |error: std::io::Error| rssocket::udp::SendError::of(&error);
     for address in ["127.0.0.1:0", "[::1]:0"] {
         let gro = UdpOptions {
             gro: true,
@@ -3920,7 +3918,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
         let (sent, _) = drive(&mut driver, send).unwrap();
         assert_eq!(
             sent.map_err(no_segmentation).unwrap_err(),
-            Some(rssocket::udp::Refused::NoSegmentation)
+            Some(rssocket::udp::SendError::NoSegmentation)
         );
 
         let mut batch = Datagrams::with_capacity(3);
@@ -3935,7 +3933,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
         let (sent, rest) = drive(&mut driver, send).unwrap();
         assert_eq!(
             sent.map_err(no_segmentation).unwrap_err(),
-            Some(rssocket::udp::Refused::NoSegmentation)
+            Some(rssocket::udp::SendError::NoSegmentation)
         );
         assert_eq!(rest.len(), 2);
 
@@ -3960,7 +3958,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
 
 /// A batch that sends no datagram gives the error of its first datagram, read with the segment
 /// size of that datagram. On Linux, `EIO` on a send with a segment size means that the device
-/// cannot segment it, so the batch gives `Refused::NoSegmentation`. The control gives the `EIO` of
+/// cannot segment it, so the batch gives `Reason::NoSegmentation`. The control gives the `EIO` of
 /// the first datagram, because the loopback device segments each datagram.
 #[test]
 #[cfg(linux_kernel)]
@@ -3983,8 +3981,8 @@ fn a_batch_that_fails_at_its_first_segmented_datagram_gives_no_segmentation() {
     let (sent, rest) = drive(&mut driver, send).unwrap();
     let refused = sent.unwrap_err();
     assert_eq!(
-        rssocket::udp::Refused::of(&refused),
-        Some(rssocket::udp::Refused::NoSegmentation),
+        rssocket::udp::SendError::of(&refused),
+        Some(rssocket::udp::SendError::NoSegmentation),
         "{refused}"
     );
     assert_eq!(rest.len(), 2);
@@ -4924,12 +4922,12 @@ fn selected_udp_polls_return_the_worker_slot_and_the_datagram_facts() {
     use core::future::poll_fn;
 
     use crate::runtime::{ReceiveBuffers, Runtime};
-    use crate::task::{Outcome, with_driver};
+    use crate::task::with_driver;
 
     let slot = Layout::from_size_align(65536 + 192, 64).unwrap();
     let runtime = Runtime::builder()
         .movable_workers(1)
-        .receive_buffers(Some(ReceiveBuffers::new(NonZeroU32::MIN, slot)))
+        .receive_buffers(ReceiveBuffers::new(NonZeroU32::MIN, slot))
         .driver(Config::new().datagram_receives(Shot::Multi))
         .build()
         .unwrap();
@@ -4990,7 +4988,7 @@ fn selected_udp_polls_return_the_worker_slot_and_the_datagram_facts() {
         .unwrap()
         .spawn_movable(async move { exchange!(movable, 0) })
         .unwrap();
-    assert!(matches!(task.join_blocking(), Outcome::Completed(())));
+    assert!(matches!(task.join_blocking(), Ok(())));
 }
 
 /// A dropped receive leaves each datagram in order. An empty datagram can end the kernel

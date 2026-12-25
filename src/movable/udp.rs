@@ -13,7 +13,7 @@ use core::net::SocketAddr;
 use core::task::{Context, Poll};
 use std::io;
 
-use super::{Operation, poll_kept, submit_any};
+use super::{Operation, close, poll_kept, submit_any};
 use crate::buffer::Backing;
 use crate::driver::{self, Closed, Datagram, Datagrams, Direction, Kind, PlainFd, Reason, Refused, UdpOptions};
 use crate::udp::Received;
@@ -182,25 +182,10 @@ impl UdpSocket {
     ///
     /// # Errors
     ///
-    /// A refusal, with the socket, when the driver has no room for the operation or when no driver
-    /// runs on this thread.
-    #[expect(clippy::result_large_err, reason = "a refusal gives the caller its socket back")]
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self {
-            socket,
-            local,
-            read,
-            write,
-        } = self;
-        match submit_any((socket, read, write, None), Direction::close) {
-            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(refused.map(|(socket, read, write, _)| Self {
-                socket,
-                local,
-                read,
-                write,
-            })),
-        }
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The socket then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        close((self.socket, self.read, self.write, None))
     }
 }
 

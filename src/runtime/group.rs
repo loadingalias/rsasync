@@ -48,7 +48,7 @@ pub enum GroupError {
     /// The allocator did not give the memory of the list of the members, or of their tasks.
     Allocation,
     /// The budget of the runtime did not hold the channels that start a member.
-    Channel(channel::Refused),
+    Channel(channel::Error),
     /// The worker did not take the task of its member, for example with no free slot.
     Spawn(WorkerId, task::Reason),
     /// The driver of the worker refused the bind.
@@ -255,7 +255,7 @@ where
         room(workers as usize).map_err(|_| GroupError::Allocation)?,
         |tasks: Vec<JoinHandle<F::Output>>| {
             for task in &tasks {
-                task.cancel_handle().cancel();
+                task.cancel();
             }
         },
     );
@@ -301,10 +301,10 @@ where
     // A task ends after the drop of its member, which closes its socket. So when the error comes,
     // the address of each member is free again.
     for task in &tasks {
-        task.cancel_handle().cancel();
+        task.cancel();
     }
     for task in tasks {
-        let _outcome = task.join().await;
+        let _outcome = task.await;
     }
     Err(error)
 }

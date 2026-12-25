@@ -21,14 +21,14 @@ each task that needs it, use a once-cell (see [Once-cells](#once-cells)).
 
 ## Make a channel
 
-The MPMC and SPSC constructors give a `Sender` and a `Receiver`, or a refusal:
+The MPMC and SPSC constructors give a `Sender` and a `Receiver`, or a `channel::Error`:
 
 - The channel charges its slots and the whole allocation of its shared state to the `Budget` (see
   [Capacity](capacity.md)) before it allocates. The charge ends when each endpoint has dropped.
 - The capacity is the number of slots, from 1. The largest one of SPSC is 2^27. A capacity of zero is
-  a refusal, `Refused::Zero`. It does not make a rendezvous channel or an unbounded channel.
-- Other refusals are `Refused::TooLarge`, `Refused::Budget` with the `Exhausted` value of the
-  budget, and `Refused::Allocation` when the allocator gives no memory for one of the allocations
+  a refusal, `Error::Zero`. It does not make a rendezvous channel or an unbounded channel.
+- Other refusals are `Error::TooLarge`, `Error::Budget` with the `Exhausted` value of the
+  budget, and `Error::Allocation` when the allocator gives no memory for one of the allocations
   of the channel. A refusal keeps no charge and no memory.
 
 The channel does not examine its values. If a value holds memory, such as a `Vec`, put a `Permit`
@@ -247,7 +247,7 @@ example in a `Vec`, or give each worker its own channel.
 
 `rsasync::channel::oneshot` moves one value from one sender to one receiver, such as a reply, a
 join result, or a startup outcome. `oneshot::channel(&budget)` gives a `Sender` and a `Receiver`.
-It charges its shared state to the budget before it allocates. A refusal is `Refused::Budget`.
+It charges its shared state to the budget before it allocates. A refusal is `Error::Budget`.
 The charge ends when both endpoints have dropped.
 
 `Sender::send(value)` takes the sender, so it sends at most one value. It never waits: the channel

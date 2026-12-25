@@ -10,7 +10,8 @@ use std::path::Path;
 use super::{Homed, Operation, submit};
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
-    self, Alignment, Buffers, Cleanup, Driver, Length, OpenOptions, Refused, Regions, Shared, SyncMode, WriteMode,
+    self, Alignment, Buffers, Cleanup, Driver, Length, OpenOptions, Reason, Refused, Regions, Shared, SyncMode,
+    WriteMode,
 };
 use crate::sync::Arc;
 
@@ -246,12 +247,10 @@ impl File {
     ///
     /// # Errors
     ///
-    /// A refusal, with the file, when the driver has no room for the operation or when no driver
-    /// runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, ()>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_file)
-            .map_err(|refused| refused.map(|inner| Self { inner }))
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The file then closes as at its drop.
+    pub fn close(self) -> Result<Operation<'static, ()>, Reason> {
+        self.inner.close(Driver::close_file)
     }
 }
 
@@ -296,10 +295,8 @@ impl Directory {
     /// # Errors
     ///
     /// As for [`File::close`].
-    pub fn close(self) -> Result<Operation<'static, ()>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_directory)
-            .map_err(|refused| refused.map(|inner| Self { inner }))
+    pub fn close(self) -> Result<Operation<'static, ()>, Reason> {
+        self.inner.close(Driver::close_directory)
     }
 }
 

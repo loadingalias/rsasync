@@ -73,7 +73,7 @@ mod private {
     use std::os::fd::{AsRawFd as _, BorrowedFd};
 
     use crate::sys::{self, EINTR, IoVec, MSG_DONTWAIT, MSG_TRUNC, MsgHdr, MsgHdrX};
-    use crate::udp::{BATCH, Received, Refused, Transmit};
+    use crate::udp::{BATCH, Received, SendError, Transmit};
     use crate::unix::io::{c_uint_len, header, name, region};
     use crate::{Control, SockAddrInet};
 
@@ -96,7 +96,7 @@ mod private {
             return if transmits.is_empty() {
                 Ok(0)
             } else {
-                Err(io::Error::new(io::ErrorKind::Unsupported, Refused::NoSegmentation))
+                Err(io::Error::new(io::ErrorKind::Unsupported, SendError::NoSegmentation))
             };
         }
         let mut names = [SockAddrInet::EMPTY; BATCH];
@@ -125,7 +125,7 @@ mod private {
             }
             match io::Error::last_os_error() {
                 error if error.raw_os_error() == Some(EINTR) => {}
-                error => return Err(Refused::of_send(error, false)),
+                error => return Err(SendError::of_send(error, false)),
             }
         }
     }

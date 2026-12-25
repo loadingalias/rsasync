@@ -441,7 +441,7 @@ impl Flow {
             self.poll_socket(|cx, _| Poll::Ready(Ok(core::task::ready!(socket.poll_recv_selected_from(cx))??)))
                 .await?;
         }
-        socket.close().map_err(|err| err.to_string())?.await?;
+        socket.close()?.await?;
         Ok(())
     }
 
@@ -458,7 +458,7 @@ impl Flow {
             self.poll_socket(|cx, _| Poll::Ready(Ok(core::task::ready!(socket.poll_recv_selected_from(cx))??)))
                 .await?;
         }
-        socket.close().map_err(|err| err.to_string())?.await?;
+        socket.close()?.await?;
         Ok(())
     }
 }
@@ -519,7 +519,7 @@ fn receive(plan: Plan, peers: &str, mut trace: Option<Trace>) -> Result<()> {
         .budget(budget.clone())
         .driver(Config::new().backend(backend).datagram_receives(shot))
         .placement(Placement::Dedicated, selection)
-        .receive_buffers(Some(ReceiveBuffers::new(plan.slots, plan.slot)));
+        .receive_buffers(ReceiveBuffers::new(plan.slots, plan.slot));
     builder = if plan.mode.movable() {
         builder.movable_workers(workers)
     } else {
@@ -579,10 +579,7 @@ fn receive(plan: Plan, peers: &str, mut trace: Option<Trace>) -> Result<()> {
     writeln!(output, "{}", charged())?;
     let mut total = Counts::default();
     for task in tasks {
-        let task::Outcome::Completed(result) = task.join_blocking() else {
-            return Err("UDP task failed".into());
-        };
-        let sample = result?;
+        let sample = task.join_blocking()??;
         if let Some(trace) = sample.trace {
             trace.finish()?;
         }
