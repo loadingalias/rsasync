@@ -38,7 +38,8 @@ with no copy and no allocation.
 
 A `Backing` holds a writable region from any source in one type: a `Vec<u8>`, a `Box<[u8]>`, or
 memory that a library allocates. When the backing drops, it calls its one release hook, on the
-thread that drops it.
+thread that drops it. `Vec::try_from(backing)` gives the `Vec<u8>` back, with no copy and no
+allocation. A backing from another source, or a part of a split, comes back unchanged.
 
 ## The four facts of a buffer
 

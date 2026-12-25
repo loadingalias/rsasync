@@ -244,6 +244,8 @@ pub struct Release(Hook);
 /// What the drop of a backing does.
 #[derive(Debug)]
 enum Hook {
+    /// Frees the region, which is the whole heap block of a `Vec<u8>` with its pointer and its capacity.
+    Vec,
     /// Calls the hook of the caller, from [`Release::new`], with the region of the backing.
     Caller {
         data: *const (),
@@ -367,7 +369,7 @@ impl Backing {
     #[must_use]
     pub const fn lease_layout(&self) -> Option<Layout> {
         match self.release.0 {
-            Hook::Caller { .. } => Some(const { crate::sync::arc_layout::<Self>() }),
+            Hook::Vec | Hook::Caller { .. } => Some(const { crate::sync::arc_layout::<Self>() }),
             Hook::Shared(_) => None,
         }
     }
@@ -493,8 +495,8 @@ impl Shared {
         // SAFETY: the backing does not drop, so the read hook is the one owner of its count.
         match unsafe { ptr::read(&raw const backing.release.0) } {
             Hook::Shared(shared) => Ok(shared),
-            // The read hook of the caller is two plain values, so the backing keeps its hook.
-            Hook::Caller { .. } => Err(ManuallyDrop::into_inner(backing)),
+            // The other hooks are plain values, so the backing keeps its hook.
+            Hook::Vec | Hook::Caller { .. } => Err(ManuallyDrop::into_inner(backing)),
         }
     }
 }
@@ -509,35 +511,33 @@ impl Shared {
     }
 }
 
-/// Frees the heap block of a `Vec<u8>` that became a [`Backing`].
-///
-/// # Safety
-///
-/// `ptr` and `capacity` are from a `Vec<u8>` that nothing dropped, and nothing uses them after
-/// this call.
-#[expect(
-    unsafe_code,
-    reason = "the Vec form frees its block with the pointer and the capacity of that Vec"
-)]
-unsafe fn release_vec(_: *const (), ptr: NonNull<u8>, capacity: usize) {
-    // SAFETY: the caller gives the pointer and the capacity of a `Vec<u8>` that nothing dropped.
-    // The `Vec` documentation says that its reported capacity "can even be used to manually free
-    // the memory allocated by a `Vec`". A length of zero drops no element.
-    drop(unsafe { Vec::from_parts(ptr, 0, capacity) });
+impl From<Vec<u8>> for Backing {
+    fn from(vec: Vec<u8>) -> Self {
+        let (ptr, initialized, capacity) = vec.into_parts();
+        Self {
+            ptr,
+            capacity,
+            initialized,
+            allocation_size: capacity,
+            release: Release(Hook::Vec),
+        }
+    }
 }
 
-impl From<Vec<u8>> for Backing {
-    #[expect(
-        unsafe_code,
-        reason = "the backing takes the heap block of a Vec that it does not drop"
-    )]
-    fn from(vec: Vec<u8>) -> Self {
-        let (ptr, len, capacity) = vec.into_parts();
-        // SAFETY: the `Vec` owned `capacity` bytes at `ptr`, and the first `len` of them are
-        // initialized (the `Vec` documentation, "Guarantees"). `into_parts` gave them up, so only
-        // the backing uses them. `release_vec` frees them with the pointer and the capacity of that
-        // `Vec`, and the global allocator allows this on any thread.
-        unsafe { Self::from_raw_parts(ptr, capacity, len, capacity, Release::new(ptr::null(), release_vec)) }
+/// Gives the `Vec<u8>` of a backing back, with the same bytes and no allocation.
+impl TryFrom<Backing> for Vec<u8> {
+    /// The backing, unchanged: it does not have the whole heap block of a `Vec<u8>` or a `Box<[u8]>`.
+    type Error = Backing;
+
+    #[expect(unsafe_code, reason = "the heap block goes back to a Vec")]
+    fn try_from(backing: Backing) -> Result<Self, Backing> {
+        if !matches!(backing.release.0, Hook::Vec) {
+            return Err(backing);
+        }
+        let backing = ManuallyDrop::new(backing);
+        // SAFETY: the pointer and the capacity are those of a `Vec<u8>` (`Hook::Vec`), and the first
+        // `initialized` bytes are initialized. The backing does not drop, so this `Vec` is their one owner.
+        Ok(unsafe { Self::from_parts(backing.ptr, backing.initialized, backing.capacity) })
     }
 }
 
@@ -561,14 +561,18 @@ impl AsRef<[u8]> for Backing {
 }
 
 impl Drop for Backing {
-    #[expect(unsafe_code, reason = "the drop is the one call of the release hook")]
+    #[expect(unsafe_code, reason = "the drop is the one release of the region")]
     fn drop(&mut self) {
-        // A shared count drops with the field, after this call.
-        if let Hook::Caller { data, release } = self.release.0 {
+        match self.release.0 {
+            // SAFETY: the pointer and the capacity are those of a `Vec<u8>`, and nothing uses the block
+            // after this drop. A length of zero drops no element.
+            Hook::Vec => drop(unsafe { Vec::from_parts(self.ptr, 0, self.capacity) }),
             // SAFETY: `from_raw_parts` requires that a call of the hook with `ptr` and `capacity`
             // releases the region on any thread. This drop is the only call, and nothing uses the
             // region after it.
-            unsafe { release(data, self.ptr, self.capacity) };
+            Hook::Caller { data, release } => unsafe { release(data, self.ptr, self.capacity) },
+            // The count drops with the field, after this call.
+            Hook::Shared(_) => {}
         }
     }
 }

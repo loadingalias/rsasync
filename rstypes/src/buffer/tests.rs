@@ -103,6 +103,30 @@ fn the_address_and_the_length_stay_the_same_after_moves() {
 }
 
 #[test]
+fn a_backing_gives_back_the_whole_block_of_a_vec_and_nothing_else() {
+    let mut vec = Vec::with_capacity(64);
+    vec.extend_from_slice(b"secret");
+    let (address, capacity) = (vec.as_ptr(), vec.capacity());
+    let mut backing = Backing::from(vec);
+    backing.truncate(3);
+    let vec = Vec::<u8>::try_from(backing).unwrap();
+    assert_eq!((facts(&vec), &vec[..]), ((address, 3, capacity), &b"sec"[..]));
+    let boxed = Vec::<u8>::try_from(Backing::from(Box::<[u8]>::from(&b"boxed"[..]))).unwrap();
+    assert_eq!((boxed.capacity(), &boxed[..]), (5, &b"boxed"[..]));
+
+    // A part of the block, and memory of a library, come back. Each one then releases its region one time.
+    let (head, tail) = Backing::from(boxed).split_prefix(2).unwrap();
+    for (part, bytes) in [(head, &b"bo"[..]), (tail, b"xed")] {
+        assert_eq!(Vec::<u8>::try_from(part).unwrap_err().bytes(), bytes);
+    }
+    let releases = Arc::default();
+    let page = Vec::<u8>::try_from(page(&releases)).unwrap_err();
+    assert_eq!(releases.count.load(Ordering::Relaxed), 0);
+    drop(page);
+    assert_eq!(releases.count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn a_loan_exposes_exactly_its_filled_extent() {
     let mut vec = Vec::with_capacity(64);
     vec.extend_from_slice(b"head");
