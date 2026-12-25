@@ -28,6 +28,7 @@
 //! | `ktls` | Let the Linux kernel seal and open the TLS records of a TCP stream |
 //! | `adapter` | Give a TCP stream or a file to a crate that needs the I/O traits of `futures-io` or Tokio |
 //! | `hook` | Take the events of the runtime, for example for traces and metrics |
+//! | `replay` | Run a test again from its seed, with simulated time and a simulated network |
 //!
 //! A spawn, an operation, or a job that cannot start gives your value back in a [`Refused`], with the reason.
 //!
@@ -45,6 +46,7 @@
 //! | `movable` | `movable`, the movable workers of `runtime`, and the movable tasks of `task`. It turns on `local` |
 //! | `ktls` | `ktls`, and the kernel TLS calls of the TCP streams, on Linux. It turns on `driver` |
 //! | `hook` | `hook` |
+//! | `replay` | `replay`, on Linux and macOS, for tests |
 //! | `futures-io`, `tokio-io` | `adapter`, with the traits of that crate |
 //!
 //! `driver` needs Linux, Android, macOS, iOS, or Windows on x86_64 or AArch64. `runtime`, `local`, and
@@ -161,6 +163,8 @@ pub mod local;
 /// The I/O types of a movable task, on Linux, macOS, and Windows.
 #[cfg(movable_io)]
 pub mod movable;
+#[cfg(replay_io)]
+pub mod replay;
 /// Local workers and `block_on` on one lifecycle, on Linux, macOS, and Windows.
 #[cfg(local_io)]
 pub mod runtime;

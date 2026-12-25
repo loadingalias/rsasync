@@ -145,7 +145,7 @@ impl RingOwner {
         #[cfg(feature = "movable")]
         drop(lane);
         drop(active);
-        let drain = *lifecycle.drain.wait();
+        let drain = *crate::sync::wait(&lifecycle.drain);
         let cancelled = self.local.cancelled.get();
         let mut driver = self.local.driver.take().expect("a worker starts with its driver");
         let needed = |driver: &Driver| driver.busy() || lifecycle.done.get().is_none();

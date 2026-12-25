@@ -37,6 +37,7 @@ On Linux or macOS with one CPU, use the [driver example](docs/content/driver-onl
    ```
 
 3. [Start a runtime](docs/content/runtime.md#start-a-runtime), or [port a Tokio application](docs/content/tokio-port.md).
+4. [Test your application](docs/content/testing.md) with simulated time and a simulated network. A failure comes back from its seed.
 
 The API can change during alpha development. Applications supply HTTP and handle TLS handshakes.
 

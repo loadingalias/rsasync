@@ -484,12 +484,31 @@ impl Job for SendFile {
         let len = u32::try_from(self.range.len).map_or(STEP_BYTES_MAX, |len| len.min(STEP_BYTES_MAX));
         // SAFETY: the home keeps the socket open until this job ended.
         let socket = unsafe { BorrowedFd::borrow_raw(self.socket) };
+        #[cfg(replay_io)]
+        let send_file = if crate::sync::replaying() { send_copy } else { send_file };
         match send_file(socket, self.range.file.as_fd(), offset, len) {
             Ok(0) => -ENODATA,
             Ok(sent) => sent,
             Err(EAGAIN | EINTR) => 0,
             Err(errno) => -errno,
         }
+    }
+}
+
+/// As [`send_file`], for a socket in the memory of a replay, which takes its bytes from a buffer.
+#[cfg(replay_io)]
+fn send_copy(socket: BorrowedFd<'_>, file: BorrowedFd<'_>, offset: i64, len: u32) -> Result<i32, i32> {
+    use std::os::fd::AsRawFd as _;
+
+    let mut bytes = [0; 4096];
+    let len = len.min(4096);
+    let read = Sqe::read(file.as_raw_fd(), bytes.as_mut_ptr(), len).at(offset.cast_unsigned());
+    match super::poller::run_file(&read) {
+        0 => Ok(0),
+        read => match u32::try_from(read) {
+            Ok(read) => super::poller::call(&Sqe::send(socket.as_raw_fd(), bytes.as_ptr(), read), None),
+            Err(_) => Err(-read),
+        },
     }
 }
 

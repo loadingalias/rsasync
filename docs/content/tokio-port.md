@@ -190,7 +190,7 @@ ended
 | `interval` | `task::timer` in a loop. Add the period to the last deadline, not to the current time |
 | `select!`, `join!` | The `select` above, and [`core::future::join!`](unstable-features.md), which needs a nightly feature |
 | `block_in_place` | The [blocking service](blocking-service.md) |
-| `time::pause`, `time::advance` | Nothing yet for the timers of a task. The example waits for the real expiration in one test |
+| `time::pause`, `time::advance` | [`replay::run(seed, test)`](testing.md) on Linux and macOS: its time jumps over each wait. The example waits for the real expiration in one test |
 
 ## Check the port
 

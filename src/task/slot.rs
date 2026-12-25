@@ -102,7 +102,7 @@ use crate::driver;
 use crate::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-    thread,
+    thread, unpark,
 };
 
 /// In a slot word of the pool: the task has one entry in a ready queue.
@@ -293,12 +293,12 @@ impl Shared {
                 home.interrupt();
             }
         }) {
-            Read::Empty => self.home.thread.unpark(),
+            Read::Empty => unpark(&self.home.thread),
             // A detached home has no owner that waits.
             Read::Value(()) | Read::Detached => {}
         }
         #[cfg(not(local_io))]
-        self.home.thread.unpark();
+        unpark(&self.home.thread);
     }
 
     /// Whether the remote-ready list has a slot. Only the owner calls it, before it parks: a push

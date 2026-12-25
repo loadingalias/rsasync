@@ -20,11 +20,11 @@ They take owned buffers, and the traits cost [copies](#copies).
 | `tokio-io` | `tokio::io::AsyncRead` and `tokio::io::AsyncWrite` | `tokio` with no feature, so with no runtime, and `pin-project-lite` |
 
 Both features are off by default. The adapters exist on the [Linux, macOS, and Windows targets](platform-support.md#native-operations) of the runtime.
+[Add the crate](../../README.md#add-it-to-your-project) to your project. Then select the feature. This example also uses the helpers of Tokio:
 
-```toml
-[dependencies]
-rsasync = { path = "../rsasync", features = ["tokio-io"] }
-tokio = { version = "1.51.6", default-features = false, features = ["io-util"] }
+```sh
+cargo add rsasync --features tokio-io
+cargo add tokio --no-default-features --features io-util
 ```
 
 ## Give a stream to a crate

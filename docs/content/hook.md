@@ -4,12 +4,11 @@
 or a telemetry library. The consumer makes its own spans and metrics from them. The runtime has no
 dependency on a telemetry library.
 
-Enable the `hook` feature in a runtime build. It is off by default.
-For an application next to this checkout, add this dependency to its manifest.
+[Add the crate](../../README.md#add-it-to-your-project) to your project. Then select the feature `hook`, which is off
+by default:
 
-```toml
-[dependencies]
-rsasync = { path = "../rsasync", features = ["hook"] }
+```sh
+cargo add rsasync --features hook
 ```
 
 ## Install a consumer

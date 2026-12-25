@@ -118,6 +118,9 @@ reads each one back, with the value of the kernel.
 | `reuse_port` | `SO_REUSEPORT` | Sockets of one user can bind the same address, and the kernel spreads the connections between them |
 | `close` | `SO_LINGER` | `Close::Reset`: each later close of the stream, also at a drop, resets the connection. `Close::Orderly`: a close gives the peer the end of the stream. `options` gives `None` for a linger with a time other than 0, which the runtime never sets. See [A close that resets](#a-close-that-resets) |
 
+An accepted stream takes `no_delay` and `keepalive` from its listener on Linux and macOS, so set them there and
+save a call for each stream. Set `close` on each stream: on macOS, a stream does not take it from its listener.
+
 Linux takes a buffer size of at most `net.core.wmem_max` (send) or `net.core.rmem_max`
 (receive), and it doubles the value for its own bookkeeping. So `options` gives twice the value
 that you set, when that value is not above the limit. macOS and Windows keep the value.

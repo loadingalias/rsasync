@@ -3,6 +3,7 @@
 [Loom](https://docs.rs/loom/0.7.3/loom/) runs production Rust under different thread schedules and memory orderings.
 Use it for lost wakes, double releases and races on shared cells.
 Use the [design models](design-models.md) for protocol rules and [native tests](platform-support.md) for operating system behavior.
+To test an application, use a [replay](testing.md).
 
 ## Run the tests
 

@@ -8,7 +8,7 @@ fn main() {
     if matches!(os.as_str(), "linux" | "android") {
         println!("cargo::rustc-cfg=linux_kernel");
     }
-    println!("cargo::rustc-check-cfg=cfg(io_driver, ktls_io, local_io, movable_io, adapter_io)");
+    println!("cargo::rustc-check-cfg=cfg(io_driver, ktls_io, local_io, movable_io, adapter_io, replay_io)");
     if !cfg!(feature = "driver")
         || !matches!(os.as_str(), "linux" | "android" | "macos" | "ios" | "windows")
         || !matches!(arch.as_str(), "x86_64" | "aarch64")
@@ -26,6 +26,13 @@ fn main() {
         }
         if cfg!(any(feature = "futures-io", feature = "tokio-io")) {
             println!("cargo::rustc-cfg=adapter_io");
+        }
+        // Loom replaces the threads that a replay orders.
+        if cfg!(feature = "replay")
+            && matches!(os.as_str(), "linux" | "macos")
+            && std::env::var_os("CARGO_CFG_LOOM").is_none()
+        {
+            println!("cargo::rustc-cfg=replay_io");
         }
     }
 }

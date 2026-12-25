@@ -80,7 +80,7 @@ mod pipe;
 #[cfg(movable_io)]
 mod plain;
 #[cfg(unix)]
-mod poller;
+pub(crate) mod poller;
 #[cfg(linux_kernel)]
 mod probe;
 mod process;
@@ -101,6 +101,8 @@ mod suite;
 #[cfg(linux_kernel)]
 mod sys;
 mod tcp;
+#[cfg(replay_io)]
+pub(crate) use tcp::new_socket;
 #[cfg(test)]
 #[cfg(not(loom))]
 pub(crate) mod tests;
@@ -2532,8 +2534,8 @@ impl Driver {
     #[cfg(linux_kernel)]
     fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
         // io_uring and epoll are the backends of Linux. Android denies io_uring to apps, so the
-        // driver starts no ring there.
-        let rings = cfg!(not(target_os = "android"));
+        // driver starts no ring there. A replay has only the readiness backend.
+        let rings = cfg!(not(target_os = "android")) && !crate::sync::replaying();
         if config.backend.is_some_and(|backend| {
             !matches!(backend, Backend::Epoll) && !(rings && matches!(backend, Backend::IoUring))
         }) {

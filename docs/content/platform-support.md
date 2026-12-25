@@ -21,7 +21,8 @@ The [file system table](files.md#file-systems) gives the results for space alloc
 | Windows x86_64 and ARM64 | [Registered I/O](iocp.md#registered-io) | Driver only. Outbound TCP and UDP with a destination address per datagram. |
 
 For a socket you already own, use [datagram I/O](datagram-io.md).
-The [I/O trait adapters](io-traits.md) for TCP streams and files are optional features on Linux, macOS and Windows.
+The [I/O trait adapters](io-traits.md) for TCP streams and files and the [event hook](hook.md) are optional features on Linux, macOS and Windows.
+A [replay](testing.md) of a test runs on Linux and macOS, over readiness and sockets in memory.
 Linux also supports [kernel TLS](kernel-tls.md) and [packet steering](packet-steering.md) through optional features.
 
 ## Evidence today

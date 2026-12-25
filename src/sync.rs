@@ -20,9 +20,9 @@
 
 #[cfg(feature = "std")]
 use core::task::Poll;
-#[cfg(all(not(all(test, loom)), feature = "std"))]
+#[cfg(feature = "std")]
 use core::time::Duration;
-#[cfg(all(not(all(test, loom)), feature = "std"))]
+#[cfg(feature = "std")]
 use std::time::Instant;
 
 #[cfg(all(test, loom, feature = "std"))]
@@ -108,8 +108,8 @@ pub(crate) fn thread_waker() -> core::task::Waker {
 
     static VTABLE: RawWakerVTable = RawWakerVTable::new(
         |data| RawWaker::new(Thread::clone(&handle(data)).into_raw(), &VTABLE),
-        |data| ManuallyDrop::into_inner(handle(data)).unpark(),
-        |data| handle(data).unpark(),
+        |data| unpark(&ManuallyDrop::into_inner(handle(data))),
+        |data| unpark(&handle(data)),
         |data| drop(ManuallyDrop::into_inner(handle(data))),
     );
     // SAFETY: each function of the table is safe on each thread, and each waker drops its handle once.
@@ -117,29 +117,25 @@ pub(crate) fn thread_waker() -> core::task::Waker {
 }
 
 /// Runs `look` until it is ready, for at most about the time that a park and its wake take. So a short
-/// wait makes no call of the system.
-#[cfg(all(not(all(test, loom)), feature = "std"))]
+/// wait makes no call of the system. It looks one time in a model, which has no clock, and in a replay, where
+/// no other thread runs.
+#[cfg(feature = "std")]
 pub(crate) fn spin<R>(mut look: impl FnMut() -> Poll<R>) -> Poll<R> {
     const LONGEST: Duration = Duration::from_micros(5);
     /// 80 to 360 ns. More looks take the cache lines from the thread that the wait is for, and fewer looks
     /// see its change later (R806).
     const HINTS: u32 = 8;
+    let once = cfg!(all(test, loom)) || replaying();
     let mut start = None;
     loop {
         let result = look();
-        if result.is_ready() || start.get_or_insert_with(Instant::now).elapsed() > LONGEST {
+        if result.is_ready() || once || start.get_or_insert_with(Instant::now).elapsed() > LONGEST {
             return result;
         }
         for _ in 0..HINTS {
             hint::spin_loop();
         }
     }
-}
-
-/// See the native form. A model has no clock, so it looks one time.
-#[cfg(all(test, loom, feature = "std"))]
-pub(crate) fn spin<R>(mut look: impl FnMut() -> Poll<R>) -> Poll<R> {
-    look()
 }
 
 /// See the native form. The handle of a loom thread has no raw form.
@@ -149,11 +145,80 @@ pub(crate) fn thread_waker() -> core::task::Waker {
 
     impl alloc::task::Wake for Unpark {
         fn wake(self: alloc::sync::Arc<Self>) {
-            self.0.unpark();
+            unpark(&self.0);
         }
     }
 
     alloc::sync::Arc::new(Unpark(thread::current())).into()
+}
+
+/// Parks this thread until an [`unpark`], or for `timeout` at most. A model has no timed park.
+#[cfg(feature = "std")]
+pub(crate) fn park(timeout: Option<Duration>) {
+    #[cfg(replay_io)]
+    if crate::replay::park(timeout) {
+        return;
+    }
+    match timeout {
+        #[cfg(not(all(test, loom)))]
+        Some(timeout) => thread::park_timeout(timeout),
+        _ => thread::park(),
+    }
+}
+
+/// Ends the [`park`] of `thread`, or its next one.
+#[cfg(feature = "std")]
+pub(crate) fn unpark(thread: &thread::Thread) {
+    #[cfg(replay_io)]
+    if crate::replay::unpark(thread) {
+        return;
+    }
+    thread.unpark();
+}
+
+/// Starts a thread, which is a part of the replay of this one.
+#[cfg(feature = "std")]
+pub(crate) fn spawn<T: Send + 'static>(
+    builder: thread::Builder,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<thread::JoinHandle<T>> {
+    cfg_select! {
+        replay_io => crate::replay::spawn(builder, body),
+        _ => builder.spawn(body),
+    }
+}
+
+/// Waits for the end of `thread`.
+#[cfg(feature = "std")]
+pub(crate) fn join<T>(thread: thread::JoinHandle<T>) -> std::thread::Result<T> {
+    #[cfg(replay_io)]
+    crate::replay::ended(thread.thread());
+    thread.join()
+}
+
+/// Waits for the value of `cell`.
+#[cfg(local_io)]
+pub(crate) fn wait<T>(cell: &std::sync::OnceLock<T>) -> &T {
+    #[cfg(replay_io)]
+    crate::replay::until(|| cell.get().is_some());
+    cell.wait()
+}
+
+cfg_select! {
+    replay_io => {
+        /// Whether this thread is a part of a replay.
+        #[inline]
+        pub(crate) fn replaying() -> bool {
+            crate::replay::now().is_some()
+        }
+    }
+    _ => {
+        /// See the form of a replay.
+        #[cfg(feature = "std")]
+        pub(crate) const fn replaying() -> bool {
+            false
+        }
+    }
 }
 
 /// `thread_local!` for values with a constant start. The native form reads each value with no check

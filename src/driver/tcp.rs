@@ -5209,7 +5209,7 @@ pub(super) use super::iocp::{bind_now, local_address, new_socket, peer_address};
 /// at an exec.
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "the C library gives a new descriptor")]
-pub(super) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<Handle> {
+pub(crate) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<Handle> {
     #[cfg(linux_kernel)]
     let kind = kind | sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC;
     // SAFETY: the call takes no pointer.
@@ -5221,12 +5221,17 @@ pub(super) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<Handle> {
     #[cfg(target_vendor = "apple")]
     let fd = super::poller::prepare(fd).map_err(io::Error::from_raw_os_error)?;
     // SAFETY: the C library gave a new descriptor that nothing else owns.
-    Ok(unsafe { Handle::from_raw_fd(fd) })
+    let socket = unsafe { Handle::from_raw_fd(fd) };
+    #[cfg(replay_io)]
+    let socket = crate::replay::open(socket, family, kind);
+    Ok(socket)
 }
 
 /// Sets `SO_LINGER` of `socket` for `close`: off for an orderly close, and on with a time of 0
 /// for a reset.
 fn set_close(socket: Borrowed<'_>, close: Close) -> io::Result<()> {
+    #[cfg(replay_io)]
+    crate::replay::set_reset(socket, close == Close::Reset);
     let linger = Linger {
         l_onoff: (close == Close::Reset).into(),
         l_linger: 0,
@@ -5270,12 +5275,20 @@ pub(super) fn adoptable(fd: &Handle) -> bool {
 /// The local address of `socket`, and its length.
 #[cfg(unix)]
 pub(super) fn local_address(socket: impl std::os::fd::AsFd) -> Option<(SockAddrStorage, u32)> {
+    #[cfg(replay_io)]
+    if let Some(address) = crate::replay::local_address(socket.as_fd()) {
+        return Some(SockAddrStorage::new(address));
+    }
     address(socket, sys::getsockname)
 }
 
 /// The address of the peer of `socket`, and its length, or `None` when the socket has no peer.
 #[cfg(unix)]
 pub(super) fn peer_address(socket: impl std::os::fd::AsFd) -> Option<(SockAddrStorage, u32)> {
+    #[cfg(replay_io)]
+    if let Some(address) = crate::replay::peer_address(socket.as_fd()) {
+        return Some(SockAddrStorage::new(address));
+    }
     address(socket, sys::getpeername)
 }
 
@@ -5299,15 +5312,11 @@ fn address(
 /// Binds `socket` to the address of `len` bytes in `address`, and with `listen` listens on it,
 /// with system calls.
 #[cfg(unix)]
-#[expect(unsafe_code, reason = "the call reads the address, which lives during the call")]
 pub(super) fn bind_now(socket: Borrowed<'_>, address: &SockAddrStorage, len: u32, listen: bool) -> io::Result<()> {
-    // SAFETY: `address` holds an address of `len` bytes during the call.
-    if unsafe { sys::bind(socket.as_raw_fd(), ptr::from_ref(address).cast(), len) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call takes no pointer.
-    if listen && unsafe { sys::listen(socket.as_raw_fd(), BACKLOG) } < 0 {
-        return Err(io::Error::last_os_error());
+    let bind = Sqe::bind(socket.as_raw_fd(), ptr::from_ref(address).cast(), len);
+    let listen = listen.then(|| Sqe::listen(socket.as_raw_fd(), BACKLOG.cast_unsigned()));
+    for call in [Some(bind), listen].into_iter().flatten() {
+        super::poller::call(&call, None).map_err(io::Error::from_raw_os_error)?;
     }
     Ok(())
 }

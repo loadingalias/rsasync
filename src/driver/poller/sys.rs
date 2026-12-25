@@ -90,6 +90,8 @@ pub(super) const F_SETFD: c_int = 2;
 pub(in crate::driver) const F_SETFL: c_int = 4;
 #[cfg(target_vendor = "apple")]
 pub(super) const FD_CLOEXEC: c_int = 1;
+#[cfg(all(target_vendor = "apple", replay_io))]
+pub(super) const F_DUPFD_CLOEXEC: c_int = 67;
 #[cfg(target_vendor = "apple")]
 pub(in crate::driver) const O_NONBLOCK: c_int = 0x4;
 
@@ -287,11 +289,11 @@ pub(super) const EINTR: i32 = 4;
 /// No process has the ID: a registration of the exit of a process that ended.
 #[cfg(target_vendor = "apple")]
 pub(super) const ESRCH: i32 = 3;
-pub(super) const EINVAL: i32 = 22;
+pub(crate) const EINVAL: i32 = 22;
 #[cfg(linux_kernel)]
-pub(super) const EAGAIN: i32 = 11;
+pub(crate) const EAGAIN: i32 = 11;
 #[cfg(target_vendor = "apple")]
-pub(super) const EAGAIN: i32 = 35;
+pub(crate) const EAGAIN: i32 = 35;
 #[cfg(linux_kernel)]
 pub(super) const ENOBUFS: i32 = 105;
 #[cfg(target_vendor = "apple")]
@@ -301,9 +303,9 @@ pub(super) const ENOBUFS: i32 = 55;
 #[cfg(target_vendor = "apple")]
 pub(super) const ENOMEM: i32 = 12;
 #[cfg(linux_kernel)]
-pub(super) const EINPROGRESS: i32 = 115;
+pub(crate) const EINPROGRESS: i32 = 115;
 #[cfg(target_vendor = "apple")]
-pub(super) const EINPROGRESS: i32 = 36;
+pub(crate) const EINPROGRESS: i32 = 36;
 /// A file system with no such command of `fcntl` gives `ENOTTY`. The job gives `ENOTSUP` for it,
 /// which `std::io` reads as `Unsupported`. A range above the largest offset gives `EFBIG`.
 #[cfg(target_vendor = "apple")]

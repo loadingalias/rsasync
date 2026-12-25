@@ -30,12 +30,14 @@ mod kqueue;
 mod notices;
 #[cfg(target_vendor = "apple")]
 mod pieces;
-pub(super) mod sys;
+pub(crate) mod sys;
 
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_short};
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
+#[cfg(replay_io)]
+use std::os::fd::{FromRawFd as _, OwnedFd};
 
 #[cfg(linux_kernel)]
 use epoll::{Event, OneShots, Selector, Timer};
@@ -46,8 +48,8 @@ pub(super) use pieces::{Mark, send_file};
 
 use rssocket::option;
 #[cfg(linux_kernel)]
-use rssocket::sys::MmsgHdr;
-use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr, SOL_SOCKET};
+use rssocket::sys::{IoVec, MmsgHdr};
+use rssocket::sys::{MSG_DONTWAIT, MsgHdr, SOL_SOCKET};
 #[cfg(target_vendor = "apple")]
 use sys::{PollFd, poll};
 
@@ -96,12 +98,15 @@ const RETRY_US_MAX: u64 = 10_000;
 /// The `poll` bits of the events that a selector reports (`include/uapi/asm-generic/poll.h` of
 /// Linux, and `sys/poll.h` of the macOS SDK, which has no `POLLRDHUP`). They are the event bits of
 /// epoll, and the kqueue selector reports its filters with them.
-pub(super) const POLLIN: u32 = 0x1;
+pub(crate) const POLLIN: u32 = 0x1;
 const POLLPRI: u32 = 0x2;
-const POLLOUT: u32 = 0x4;
-pub(super) const POLLERR: u32 = 0x8;
-pub(super) const POLLHUP: u32 = 0x10;
-pub(super) const POLLRDHUP: u32 = 0x2000;
+pub(crate) const POLLOUT: u32 = 0x4;
+pub(crate) const POLLERR: u32 = 0x8;
+pub(crate) const POLLHUP: u32 = 0x10;
+/// The descriptor is not open, which only a `poll` reports.
+#[cfg(replay_io)]
+pub(crate) const POLLNVAL: u32 = 0x20;
+pub(crate) const POLLRDHUP: u32 = 0x2000;
 
 /// The bit of a poll of the exit of the process whose ID is the descriptor of the entry, which is
 /// no `poll` bit of either system. The kqueue selector waits for the exit event of the process
@@ -169,12 +174,24 @@ impl Registrar {
     ///
     /// The error of the registration. Nothing changed then.
     pub(crate) fn add(&self, fd: BorrowedFd<'_>, token: Token) -> io::Result<()> {
+        #[cfg(replay_io)]
+        if crate::replay::watch(
+            self.selector.fd(),
+            fd.as_raw_fd(),
+            token.data(),
+            READABLE | WRITABLE,
+            false,
+        ) {
+            return Ok(());
+        }
         self.selector.add(fd.as_raw_fd(), token.data())
     }
 
     /// Ends the registration of `fd`, before its close. The poller then reports no event of it,
     /// also when another descriptor still refers to its file.
     pub(crate) fn delete(&self, fd: BorrowedFd<'_>) {
+        #[cfg(replay_io)]
+        crate::replay::unwatch(self.selector.fd(), fd.as_raw_fd(), None);
         self.selector.delete(fd.as_raw_fd());
     }
 }
@@ -475,6 +492,10 @@ impl Poller {
             return;
         }
         let data = ONE_SHOT | u64::from(index);
+        #[cfg(replay_io)]
+        if crate::replay::watch(self.selector.fd(), slot.sqe.fd, data, events, true) {
+            return;
+        }
         #[cfg(target_vendor = "apple")]
         let armed = if events & ELAPSED != 0 {
             self.selector.delay(slot.sqe.fd, slot.sqe.off, data)
@@ -589,19 +610,37 @@ impl Poller {
                     next = after;
                 }
             }
-            _ => self.one_shots.disarm(&self.selector, slot.sqe.fd, interest(&slot)),
+            _ => {
+                #[cfg(replay_io)]
+                crate::replay::unwatch(self.selector.fd(), slot.sqe.fd, Some(ONE_SHOT | u64::from(index)));
+                self.one_shots.disarm(&self.selector, slot.sqe.fd, interest(&slot));
+            }
         }
     }
 
     /// Waits for events at most for `timeout`, or until `until` when it is given, or with no limit,
     /// and runs the entries that they make ready. Gives whether a wake came.
     fn poll(&mut self, timeout: Option<core::time::Duration>, until: Option<crate::clock::Until>) -> io::Result<bool> {
+        let mut woke = false;
+        // A replay waits here. The selector then has only the events of the system.
+        #[cfg(replay_io)]
+        let (timeout, until) = match crate::replay::poll(
+            self.selector.fd(),
+            until.map_or(timeout, |until| Some(until.remaining())),
+        ) {
+            Some(events) => {
+                for (data, events) in events {
+                    woke |= self.happened(data, events);
+                }
+                (Some(core::time::Duration::ZERO), None)
+            }
+            None => (timeout, until),
+        };
         let count = match until {
             Some(until) => self.timer.wait(&self.selector, &mut self.events, until)?,
             None => self.selector.wait(&mut self.events, timeout)?,
         };
         self.queues.full = count == self.events.len();
-        let mut woke = false;
         for event in 0..count {
             for (data, events) in self
                 .one_shots
@@ -814,7 +853,8 @@ impl Poller {
     /// A nonblocking connect: the first call starts it, and the write edge after `EINPROGRESS`
     /// gives its result in `SO_ERROR`.
     fn connect(&mut self, index: u32, slot: Slot) -> Step {
-        if slot.connecting {
+        // A socket in the memory of a replay gives the result to the second call.
+        if slot.connecting && !crate::sync::replaying() {
             let error: io::Result<c_int> = option::get(socket(&slot.sqe), SOL_SOCKET, sys::SO_ERROR);
             return Step::Done(error.map_or_else(|error| super::tcp::errno(&error), |error| -error), 0);
         }
@@ -1028,7 +1068,7 @@ const fn interest(slot: &Slot) -> u32 {
 
 /// The pointer of the address `value` of an entry, with the provenance that the driver exposed
 /// when it made the entry.
-fn pointer<T>(value: u64) -> *mut T {
+pub(crate) fn pointer<T>(value: u64) -> *mut T {
     core::ptr::with_exposed_provenance_mut(usize::try_from(value).unwrap_or(0))
 }
 
@@ -1078,6 +1118,10 @@ fn socket(sqe: &Sqe) -> BorrowedFd<'_> {
 #[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the kernel reads the messages that the headers name")]
 unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
+    #[cfg(replay_io)]
+    if crate::sync::replaying() {
+        return each(batch, flags, |header| Sqe::send_message(fd, header));
+    }
     let len = u32::try_from(batch.len()).unwrap_or(u32::MAX);
     // SAFETY: the caller's contract, and the array has `len` headers.
     let count = unsafe { rssocket::sys::sendmmsg(fd, batch.as_mut_ptr(), len, flags | MSG_DONTWAIT) };
@@ -1093,6 +1137,10 @@ unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Resul
 #[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the kernel writes the messages that the headers name")]
 unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
+    #[cfg(replay_io)]
+    if crate::sync::replaying() {
+        return each(batch, flags, |header| Sqe::recv_message(fd, header, 0));
+    }
     let len = u32::try_from(batch.len()).unwrap_or(u32::MAX);
     // SAFETY: the caller's contract, and the array has `len` headers.
     let count =
@@ -1109,45 +1157,81 @@ struct MmsgHdr {
     msg_len: u32,
 }
 
-/// Sends the datagrams of `batch` in order, with no wait: one `sendmsg` for each, as `sendmmsg` of
-/// Linux does. Gives the number that went, or the error of the first one. An error after the
-/// first stops the batch, and the next call sends the rest again.
+/// Sends the datagrams of `batch` in order, with no wait: one `sendmsg` for each ([`each`]).
 ///
 /// # Safety
 ///
 /// Each header of `batch` names memory that the driver keeps until the completions of the batch.
 #[cfg(target_vendor = "apple")]
-#[expect(unsafe_code, reason = "the kernel reads the messages that the headers name")]
+#[expect(unsafe_code, reason = "the headers name the memory of the calls")]
 unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
-    for (sent, message) in batch.iter_mut().enumerate() {
-        // SAFETY: the caller's contract.
-        match counted(unsafe { rssocket::sys::sendmsg(fd, &raw const message.msg_hdr, flags | MSG_DONTWAIT) }) {
+    each(batch, flags, |header| Sqe::send_message(fd, header))
+}
+
+/// Receives datagrams into the headers of `batch`, with no wait: one `recvmsg` for each ([`each`]).
+///
+/// # Safety
+///
+/// Each header of `batch` names memory that the driver keeps until the completions of the batch.
+#[cfg(target_vendor = "apple")]
+#[expect(unsafe_code, reason = "the headers name the memory of the calls")]
+unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
+    each(batch, flags, |header| Sqe::recv_message(fd, header, 0))
+}
+
+/// Makes the call of `entry` with `flags` for each message of `batch`, as `sendmmsg` and `recvmmsg` of
+/// Linux do. Gives the number that went or came, or the error of the first one. An error after the
+/// first stops the batch, and the next call starts with that message.
+#[cfg(any(target_vendor = "apple", replay_io))]
+fn each(batch: &mut [MmsgHdr], flags: c_int, entry: impl Fn(*mut MsgHdr) -> Sqe) -> Result<usize, i32> {
+    for (done, message) in batch.iter_mut().enumerate() {
+        match call(
+            &entry(&raw mut message.msg_hdr).with_rw_flags(flags.cast_unsigned()),
+            None,
+        ) {
             Ok(len) => message.msg_len = len.cast_unsigned(),
-            Err(errno) if sent == 0 => return Err(errno),
-            Err(_) => return Ok(sent),
+            Err(errno) if done == 0 => return Err(errno),
+            Err(_) => return Ok(done),
         }
     }
     Ok(batch.len())
 }
 
-/// Receives datagrams into the headers of `batch`, with no wait: one `recvmsg` for each, as
-/// `recvmmsg` of Linux does. Gives the number that came, or the error of the first receive.
-///
-/// # Safety
-///
-/// Each header of `batch` names memory that the driver keeps until the completions of the batch.
-#[cfg(target_vendor = "apple")]
-#[expect(unsafe_code, reason = "the kernel writes the messages that the headers name")]
-unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
-    for (received, message) in batch.iter_mut().enumerate() {
-        // SAFETY: the caller's contract.
-        match counted(unsafe { rssocket::sys::recvmsg(fd, &raw mut message.msg_hdr, flags | MSG_DONTWAIT) }) {
-            Ok(len) => message.msg_len = len.cast_unsigned(),
-            Err(errno) if received == 0 => return Err(errno),
-            Err(_) => return Ok(received),
-        }
+/// Asks the system with no wait, in one call, for the `poll` bits of each descriptor of `fds`: `POLLIN`
+/// for one that a read can use, and `POLLNVAL` for one that is not open.
+#[cfg(replay_io)]
+#[expect(
+    unsafe_code,
+    reason = "the call reads and writes one array that lives during the call"
+)]
+pub(crate) fn look(fds: impl Iterator<Item = RawFd>) -> Vec<u32> {
+    let one = |fd| PollFd {
+        fd,
+        events: 1,
+        revents: 0,
+    };
+    let mut fds: Vec<PollFd> = fds.map(one).collect();
+    // SAFETY: the array has its length in entries.
+    unsafe { poll(fds.as_mut_ptr(), fds.len().try_into().unwrap_or(0), 0) };
+    fds.iter().map(|one| u32::from(one.revents.cast_unsigned())).collect()
+}
+
+/// A duplicate of `fd` with a number of at least `floor`, which closes at an exec.
+#[cfg(replay_io)]
+#[expect(unsafe_code, reason = "the C library returns a new descriptor")]
+pub(crate) fn duplicate(fd: BorrowedFd<'_>, floor: RawFd) -> io::Result<OwnedFd> {
+    #[cfg(linux_kernel)]
+    use super::sys::{F_DUPFD_CLOEXEC, fcntl};
+    #[cfg(target_vendor = "apple")]
+    use sys::{F_DUPFD_CLOEXEC, fcntl};
+
+    // SAFETY: the command takes one `int` argument.
+    let fd = unsafe { fcntl(fd.as_raw_fd(), F_DUPFD_CLOEXEC, floor) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
-    Ok(batch.len())
+    // SAFETY: the C library returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Runs the stream send `sqe` in the call of its caller, with no wait. Gives the count, or the error
@@ -1173,15 +1257,6 @@ pub(super) fn send_now(sqe: &Sqe) -> Option<Result<i32, i32>> {
 // A send or receive in its caller has a constant opcode and no selected buffer.
 #[inline(always)]
 pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i32> {
-    // One region that fits a piece is one call already.
-    #[cfg(target_vendor = "apple")]
-    if let Some(piece) = sqe.piece()
-        && (sqe.opcode != ring::IORING_OP_SEND || sqe.len > u32::from(piece.get()))
-    {
-        // SAFETY: the driver keeps the memory that the entry names until its completion, and
-        // nothing writes it meanwhile.
-        return unsafe { pieces::send(sqe, piece) };
-    }
     let fd = sqe.fd;
     // The memory of the entry, and the region of a read or a receive: the selected buffer, at
     // most the length of the entry when it names one. The length of a message entry is its count
@@ -1192,6 +1267,28 @@ pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i3
         Some((address, len, _)) => (pointer(address), len.min(sqe.len) as usize),
         None => (memory, sqe.len as usize),
     };
+    if let (ring::IORING_OP_RECVMSG, Some((address, capacity, _))) = (sqe.opcode, buffer) {
+        // SAFETY: the entry names a message header with one region. The poller writes that region as
+        // the kernel writes the region of a selected buffer: at most the length of the region and of
+        // the buffer.
+        let vector = unsafe { &mut *(*memory.cast::<MsgHdr>()).msg_iov };
+        vector.iov_base = pointer(address);
+        vector.iov_len = vector.iov_len.min(capacity as usize);
+    }
+    #[cfg(replay_io)]
+    // SAFETY: the driver keeps the memory that the entry names until its completion.
+    if let Some(result) = unsafe { crate::replay::call(sqe, region.cast(), len) } {
+        return result;
+    }
+    // One region that fits a piece is one call already.
+    #[cfg(target_vendor = "apple")]
+    if let Some(piece) = sqe.piece()
+        && (sqe.opcode != ring::IORING_OP_SEND || sqe.len > u32::from(piece.get()))
+    {
+        // SAFETY: the driver keeps the memory that the entry names until its completion, and
+        // nothing writes it meanwhile.
+        return unsafe { pieces::send(sqe, piece) };
+    }
     let count = c_int::try_from(sqe.len).unwrap_or(c_int::MAX);
     let size = u32::try_from(sqe.off).unwrap_or(0);
     let flags = sqe.rw_flags.cast_signed() | MSG_DONTWAIT;
@@ -1221,17 +1318,7 @@ pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i3
             ring::IORING_OP_RECV => counted(sys::recv(fd, region, len, flags)),
             ring::IORING_OP_SEND => counted(sys::send(fd, memory, len, flags)),
             ring::IORING_OP_SENDMSG => counted(rssocket::sys::sendmsg(fd, memory.cast(), flags)),
-            ring::IORING_OP_RECVMSG => {
-                let header = memory.cast::<MsgHdr>();
-                if let Some((address, capacity, _)) = buffer {
-                    // The poller writes the region of the message as the kernel writes the region
-                    // of a selected buffer: at most the length of the region and of the buffer.
-                    let vector: *mut IoVec = (*header).msg_iov;
-                    (*vector).iov_base = pointer(address);
-                    (*vector).iov_len = (*vector).iov_len.min(capacity as usize);
-                }
-                counted(rssocket::sys::recvmsg(fd, header, flags))
-            }
+            ring::IORING_OP_RECVMSG => counted(rssocket::sys::recvmsg(fd, memory.cast(), flags)),
             #[cfg(linux_kernel)]
             ring::IORING_OP_ACCEPT => status(sys::accept4(fd, memory, pointer(sqe.off), sqe.rw_flags.cast_signed())),
             #[cfg(target_vendor = "apple")]

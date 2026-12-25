@@ -117,10 +117,12 @@ use super::slot::{self, Shared as Home};
 use super::{Error, JoinHandle, Outcome, Reason, SpawnRefused, Target};
 use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot::{self, Staged};
+#[cfg(local_io)]
+use crate::clock::NativeClock;
 use crate::memory::init;
 use crate::memory::{items, room};
 use crate::sync::atomic::{self, AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use crate::sync::{Arc, arc_size, thread, thread_waker, try_arc};
+use crate::sync::{Arc, arc_size, park, thread, thread_waker, try_arc, unpark};
 
 /// The link that ends a list of slots.
 const END: u32 = u32::MAX;
@@ -150,7 +152,7 @@ const FULL_LOOKS: u32 = 3;
 /// The interval of the looks of the monitor while a worker runs. A task that stays at the head of
 /// the queue of a busy worker from one look to the next goes to a parked worker, so it waits at
 /// most two of them.
-#[cfg(all(not(all(test, loom)), local_io))]
+#[cfg(local_io)]
 const INTERVAL: core::time::Duration = core::time::Duration::from_millis(1);
 /// The intervals in a row in which no worker came back from its park, after which the monitor
 /// waits with no deadline until a worker runs again. Fewer let a light load that parks each worker
@@ -322,13 +324,13 @@ impl Lane {
             .store(self.runs.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
     }
 
-    /// Adds a turn of `polls` polls in `time` to the mean time of a poll, with a weight of 1/8.
+    /// Adds a turn of `polls` polls in `nanos` nanoseconds to the mean time of a poll, with a weight of 1/8.
     #[cfg(local_io)]
-    fn measure(&self, polls: u32, time: core::time::Duration) {
-        if let Some(time) = time.checked_div(polls) {
+    fn measure(&self, polls: u32, nanos: u64) {
+        if let Some(time) = nanos.checked_div(polls.into()) {
             // Ordering: `Relaxed`: a hint, which only this worker writes.
             let mean = self.poll_time.load(Ordering::Relaxed);
-            let time = u32::try_from(time.as_nanos()).unwrap_or(u32::MAX);
+            let time = u32::try_from(time).unwrap_or(u32::MAX);
             self.poll_time.store(mean - mean / 8 + time / 8, Ordering::Relaxed);
         }
     }
@@ -691,7 +693,7 @@ impl Shared {
         if self.idle.load(Ordering::Relaxed) && self.idle.swap(false, Ordering::Relaxed) {
             // The unpark of a thread is a system call at once, not a message of the outbox: the
             // worker of this thread can hold it in a long poll before its next drive.
-            let _ = self.monitor.with(|monitor| monitor.unpark());
+            let _ = self.monitor.with(|monitor| unpark(monitor));
         }
     }
 }
@@ -1173,7 +1175,7 @@ impl Pool {
         // Each worker looks again, also one that parked while the tasks of a worker that failed
         // wait for a thief. The monitor ends.
         self.shared.wake_all();
-        let _ = self.shared.monitor.with(|monitor| monitor.unpark());
+        let _ = self.shared.monitor.with(|monitor| unpark(monitor));
     }
 
     /// Give a failed worker's queue to thieves. The last failed worker must cancel
@@ -1211,7 +1213,7 @@ impl Pool {
                 self.run(lane, slot);
             } else if !self.ended() {
                 // A concurrent admission or wake still has to publish its entry or release its slot.
-                thread::park();
+                park(None);
             }
         }
         shared.cleanup.cancel();
@@ -1257,30 +1259,23 @@ impl Pool {
     /// deadline, and the first worker that comes back from its park wakes it. It polls no task and
     /// turns no driver.
     #[cfg(local_io)]
-    pub(crate) fn monitor(&self) {
+    pub(crate) fn monitor(&self, clock: NativeClock) {
         let mut quiet = 0;
         let mut look = Look::Busy;
-        let start = std::time::Instant::now();
         loop {
             match look {
-                // The verification form has no timed park, and its models run no monitor loop.
-                #[cfg(all(unix, not(all(test, loom))))]
-                Look::Busy => thread::park_timeout(INTERVAL),
                 // A timed park of Windows ends at the resolution of the system timer, about
                 // 15.6 ms, and a sleep ends at a high-resolution timer. An unpark in the sleep
                 // leaves its token, so the next park returns at once, and a close waits at most
                 // one interval.
                 #[cfg(all(target_os = "windows", not(all(test, loom))))]
                 Look::Busy => thread::sleep(INTERVAL),
-                _ => thread::park(),
+                look => park((look == Look::Busy).then_some(INTERVAL)),
             }
             if self.closed() {
                 return;
             }
-            look = self.look(
-                &mut quiet,
-                u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
+            look = self.look(&mut quiet, clock.now().as_nanos());
         }
     }
 
@@ -1487,6 +1482,8 @@ impl Pool {
 
     /// Polls the task in `slot`, or drops it at this poll boundary if a cancel was requested.
     fn run(&self, lane: u32, slot: u32) {
+        #[cfg(replay_io)]
+        crate::replay::step();
         let shared = &*self.shared;
         let word = &shared.words[slot as usize];
         let cancel = slot::poll_start(word);
@@ -1556,20 +1553,22 @@ impl Pool {
 }
 
 /// The root future of worker `lane` of `pool`: it runs the turns of the worker until the pool
-/// closed and no task remains. `start` gives the random start of each steal.
+/// closed and no task remains. `clock` measures the polls, and `start` gives the random start of each
+/// steal.
 #[cfg(local_io)]
 pub(crate) fn serve<'a>(
     pool: &'a Pool,
     lane: u32,
+    clock: NativeClock,
     mut start: impl FnMut() -> u32 + 'a,
 ) -> impl Future<Output = ()> + 'a {
     // The polls since the start of the last measured turn.
     let mut polls = 0;
     core::future::poll_fn(move |cx| {
-        let began = (polls == 0).then(std::time::Instant::now);
+        let began = (polls == 0).then(|| clock.now().as_nanos());
         let (turn, polled) = pool.turn(lane, &mut start);
         if let Some(began) = began {
-            pool.shared.lanes[lane as usize].measure(polled, began.elapsed());
+            pool.shared.lanes[lane as usize].measure(polled, clock.now().as_nanos().saturating_sub(began));
         }
         polls += polled;
         if polls >= SAMPLE_POLLS {

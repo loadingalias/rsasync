@@ -7,7 +7,7 @@ use std::io;
 use rscrypto::ChaCha20Rng;
 
 use super::placement::{CpuSet, Fallback, Placed, Selection};
-use super::{Active, Lifecycle, Mode, ReceiveBuffers, TimersError, WorkerError, WorkerReport, sys};
+use super::{Active, Lifecycle, Mode, ReceiveBuffers, WorkerError, WorkerReport, sys};
 use crate::blocking::Submitter;
 use crate::capacity::Budget;
 use crate::channel::{mpmc, oneshot};
@@ -17,8 +17,7 @@ use crate::sync::Arc;
 #[cfg(feature = "movable")]
 use crate::task;
 use crate::task::{Ended, Failure, Job, Placer, RingOwner};
-use crate::time::Suspend;
-use crate::timer::Timers;
+use crate::timer::{self, Timers};
 
 /// What a worker runs.
 pub(super) enum Role {
@@ -38,6 +37,8 @@ pub(super) struct Start {
     pub(super) slots: u32,
     pub(super) driver: Config,
     pub(super) timers: (NonZeroU32, Duration),
+    /// The clock of the timers and of the pool.
+    pub(super) clock: NativeClock,
     pub(super) generator: ChaCha20Rng,
     /// The blocking service of the runtime, which the driver uses.
     pub(super) blocking: Option<Submitter>,
@@ -50,15 +51,14 @@ pub(super) struct Start {
 /// The ready report and the driver's wake handle, or the failure that stopped startup.
 pub(super) type Ready = Result<(WorkerReport, Placer, WakeHandle), WorkerError>;
 
-/// Gives `owner` its timers, and the native clock that drives them. The clock pauses while the
-/// system is suspended.
+/// Gives `owner` its timers, which `clock` drives.
 pub(super) fn use_timers(
     owner: &mut RingOwner,
     budget: &Budget,
     (capacity, resolution): (NonZeroU32, Duration),
-) -> Result<(), TimersError> {
-    let clock = NativeClock::new(Suspend::Pauses).map_err(TimersError::Clock)?;
-    let timers = Timers::new(capacity, resolution, clock.now(), budget).map_err(TimersError::Storage)?;
+    clock: NativeClock,
+) -> Result<(), timer::Error> {
+    let timers = Timers::new(capacity, resolution, clock.now(), budget)?;
     owner
         .use_timers(timers, clock)
         .expect("the timers are on the domain of their own clock");
@@ -75,6 +75,8 @@ pub(super) fn run(
 ) -> io::Result<Ended> {
     hook!(set_worker(super::WorkerId(start.index)));
     let budget = start.budget.clone();
+    #[cfg(feature = "movable")]
+    let clock = start.clock;
     #[cfg(feature = "movable")]
     let mut steal = start.generator.child(b"steal\0\0\0", 0);
     let prepared = prepare(start, &role);
@@ -102,7 +104,7 @@ pub(super) fn run(
     }
     // Wait after releasing all tasks and the driver, including on failure or unwind.
     let _exit = core::mem::DropGuard::new(&lifecycle, |state| {
-        state.done.wait();
+        crate::sync::wait(&state.done);
     });
     let served = match (role, active) {
         (Role::Local(inbox), active) => owner.serve(active, async move {
@@ -114,7 +116,7 @@ pub(super) fn run(
         #[cfg(feature = "movable")]
         (Role::Movable(lane), active) => {
             let pool = lifecycle.pool.as_ref().expect("a movable worker has a pool");
-            owner.serve(active, task::serve_pool(pool, lane, || steal.next_u32()))
+            owner.serve(active, task::serve_pool(pool, lane, clock, || steal.next_u32()))
         }
     };
     served.map_err(|failure| match failure {
@@ -134,6 +136,7 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
         slots,
         driver,
         timers,
+        clock,
         generator,
         blocking,
         receive_buffers,
@@ -172,7 +175,7 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
     let report = driver.report();
     let wake = driver.wake_handle();
     let mut owner = RingOwner::new(&budget, slots, driver).map_err(WorkerError::Owner)?;
-    use_timers(&mut owner, &budget, timers).map_err(WorkerError::Timers)?;
+    use_timers(&mut owner, &budget, timers, clock).map_err(WorkerError::Timers)?;
     owner.use_generator(generator);
     let report = WorkerReport {
         mode: match role {

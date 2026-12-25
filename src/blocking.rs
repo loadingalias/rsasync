@@ -470,10 +470,8 @@ impl Shared {
             return Ok(());
         }
         let serving = Arc::clone(shared);
-        let thread = thread::Builder::new()
-            .name(shared.name.into())
-            .stack_size(shared.stack)
-            .spawn(move || serve(&serving))?;
+        let builder = thread::Builder::new().name(shared.name.into()).stack_size(shared.stack);
+        let thread = crate::sync::spawn(builder, move || serve(&serving))?;
         // The room of each thread was reserved at the start of the service, so no push allocates.
         pool.threads.push(thread);
         if start == Start::Idle {
@@ -649,7 +647,7 @@ impl Service {
         };
         for thread in threads {
             // A thread catches each panic of a job, so its join gives its counts.
-            if let Ok(counts) = thread.join() {
+            if let Ok(counts) = crate::sync::join(thread) {
                 report.running += counts.running;
                 report.dropped += counts.dropped;
                 report.started += counts.started;
@@ -887,7 +885,12 @@ impl<R> Waiter<R> {
         let alarm = alarm::Alarm::new(clock.domain().suspend(), deadline.as_nanos())
             .map_err(|error| WaitError::Timer(error.kind()))?;
         let alarm = std::sync::Arc::try_new(alarm).map_err(|_| WaitError::Timer(io::ErrorKind::OutOfMemory))?;
-        let waker = core::task::Waker::from(std::sync::Arc::clone(&alarm));
+        // The alarm is a timer of the system, which has no part in a replay.
+        let waker = if crate::sync::replaying() {
+            crate::sync::thread_waker()
+        } else {
+            std::sync::Arc::clone(&alarm).into()
+        };
         let cx = Context::from_waker(&waker);
         loop {
             if let Poll::Ready(received) = self.reply.poll_recv(&cx) {
@@ -896,6 +899,10 @@ impl<R> Waiter<R> {
             if clock.now().compare(deadline).is_ok_and(core::cmp::Ordering::is_ge) {
                 self.reply.unwait();
                 return Err(WaitError::Expired);
+            }
+            #[cfg(replay_io)]
+            if crate::replay::park(deadline.duration_since(clock.now()).ok()) {
+                continue;
             }
             alarm.wait();
         }

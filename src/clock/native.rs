@@ -394,6 +394,10 @@ cfg_select! {
                     reason = "clock_gettime fails only for a clock that the system does not know, and `Source::new` checked the clock with clock_getres; the caller has no recovery path"
                 )]
                 pub(super) fn now(self) -> u64 {
+                    #[cfg(replay_io)]
+                    if let Some(now) = crate::replay::now() {
+                        return now;
+                    }
                     let mut tp = Timespec { tv_sec: 0, tv_nsec: 0 };
                     // SAFETY: `tp` is a valid `timespec` for the call to write.
                     let result = unsafe { clock_gettime(self.0, &raw mut tp) };

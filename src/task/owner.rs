@@ -30,7 +30,7 @@ use crate::memory::{init, items, room};
 use crate::sync::{
     Arc, arc_size,
     atomic::{AtomicU32, AtomicU64},
-    thread, try_arc,
+    park, try_arc,
 };
 use crate::time::TimeError;
 use crate::timer::Timers;
@@ -329,12 +329,7 @@ impl Park for Thread {
 
     fn park(&mut self, local: &Local, until: Option<Until>, awaited: Awaited) -> Result<(), Self::Error> {
         if !local.woken(awaited) {
-            match until {
-                // The verification form has no timed park, and its models make no timer.
-                #[cfg(not(all(test, loom)))]
-                Some(until) => thread::park_timeout(until.remaining()),
-                _ => thread::park(),
-            }
+            park(until.map(Until::remaining));
         }
         Ok(())
     }
@@ -771,6 +766,8 @@ impl Local {
     /// Polls the queued task in `slot`, or drops it at this poll boundary if a cancel was
     /// requested.
     fn poll_slot(&self, slot: u32) {
+        #[cfg(replay_io)]
+        crate::replay::step();
         let (Some(state), Some(cell)) = (self.state.get(slot as usize), self.entries.get(slot as usize)) else {
             return;
         };
@@ -877,6 +874,8 @@ impl Local {
     fn settle<P: Park>(&self, home: &mut P, awaited: Awaited) -> Result<(), P::Error> {
         let (due, until) = self.fire_timers();
         if due || self.woken(awaited) {
+            #[cfg(replay_io)]
+            crate::replay::step();
             return home.drive(self);
         }
         home.park(self, until, awaited)

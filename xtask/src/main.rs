@@ -82,12 +82,12 @@ const LOOM_PACKAGES: &[&str] = &["--package", "rstypes", "--package", "rsasync"]
 /// The compiler flags of the exploration build.
 const LOOM_FLAGS: &str = "--cfg loom -C debug-assertions";
 
-/// The selection of the whole workspace, with the adapters and the kernel TLS of rsasync. An example
-/// turns on each other feature of rsasync that is off by default.
+/// The selection of the whole workspace, with the adapters, the kernel TLS, and the replay of rsasync.
+/// An example turns on each other feature of rsasync that is off by default.
 const WORKSPACE: &[&str] = &[
     "--workspace",
     "--features",
-    "rsasync/futures-io,rsasync/tokio-io,rsasync/ktls",
+    "rsasync/futures-io,rsasync/tokio-io,rsasync/ktls,rsasync/replay",
 ];
 
 /// The keywords of a TLC configuration file.
@@ -280,6 +280,7 @@ impl Repo {
             ("clippy local tests", &tests("local")),
             ("clippy movable tests", &tests("movable")),
             ("clippy ktls tests", &tests("ktls")),
+            ("clippy replay tests", &tests("replay")),
             ("clippy futures-io tests", &tests("futures-io")),
             ("clippy tokio-io tests", &tests("tokio-io")),
             ("clippy driver only", &["--package", "driver_only"]),

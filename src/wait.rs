@@ -58,7 +58,7 @@ use crate::sync::{
     hint,
 };
 #[cfg(feature = "std")]
-use crate::sync::{spin, thread, thread_waker};
+use crate::sync::{park, spin, thread_waker};
 
 /// The owner changes the cell.
 const REGISTERING: usize = 0b01;
@@ -218,7 +218,7 @@ pub(crate) fn block<R>(mut step: impl FnMut(Option<&Waker>) -> Poll<R>) -> R {
             return result;
         }
         // A wake can come before the park: the park then returns at once.
-        thread::park();
+        park(None);
     }
 }
 

@@ -80,7 +80,6 @@ use core::pin::Pin;
 use core::time::Duration;
 use std::io;
 use std::sync::OnceLock;
-use std::thread::JoinHandle as Thread;
 
 #[cfg(unix)]
 pub use group::{Group, GroupError};
@@ -98,7 +97,8 @@ use crate::driver::ReadyQueue;
 use crate::driver::{self, Config, WakeHandle};
 use crate::memory::room;
 use crate::sync::atomic::{AtomicU32, Ordering};
-use crate::sync::{Arc, try_arc};
+use crate::sync::thread::{self, JoinHandle as Thread};
+use crate::sync::{self, Arc, try_arc};
 #[cfg(feature = "movable")]
 use crate::task::Pool;
 use crate::task::{self, Drain, Ended, Job, JoinHandle, Placer, RingOwner, SpawnRefused};
@@ -412,7 +412,7 @@ impl Builder {
             None => Budget::try_new(NonZeroU64::new(DEFAULT_BUDGET).expect("the default is not zero"))
                 .map_err(|_| fail(Cause::Allocation))?,
         };
-        // The clock of the grace period of the shutdown.
+        // The clock of the timers, of the pool, and of the grace period of the shutdown.
         let clock = NativeClock::new(Suspend::Pauses).map_err(|error| fail(Cause::Clock(error)))?;
         // The drain limit of a stream that closes with a pending zero-copy release is the grace
         // period, on the same clock, so the runtime adds no setting.
@@ -464,8 +464,11 @@ impl Builder {
                 let slots = self.task_slots.saturating_mul(movable);
                 let pool = Pool::new(&budget, slots, &domains, task::DEFAULT_POLL_BUDGET.get())
                     .map_err(|error| fail(Cause::Pool(error)))?;
+                // The queue watches sockets of the kernel, and a replay has none.
                 #[cfg(linux_kernel)]
-                let pool = {
+                let pool = if sync::replaying() {
+                    pool
+                } else {
                     let sockets = ReadyQueue::sockets(&drivers, movable);
                     let charge = budget
                         .reserve(ReadyQueue::size(sockets))
@@ -491,7 +494,7 @@ impl Builder {
         // that comes back from its park can wake it.
         #[cfg(feature = "movable")]
         let monitor = match &lifecycle.pool {
-            Some(pool) if pool.lanes() > 1 => Some(Monitor::start(pool).map_err(fail)?),
+            Some(pool) if pool.lanes() > 1 => Some(Monitor::start(pool, clock).map_err(fail)?),
             _ => None,
         };
         for ((index, plan), shared) in (0_u32..).zip(plans).zip(shared) {
@@ -503,6 +506,7 @@ impl Builder {
                 slots: self.task_slots,
                 driver: drivers,
                 timers: self.timers,
+                clock,
                 generator: generator.child(b"worker\0\0", u64::from(index)),
                 blocking: submitter.clone(),
                 receive_buffers: self.receive_buffers,
@@ -710,9 +714,8 @@ impl Started {
         };
         let (ready, mut ready_wait) =
             channel::oneshot::channel(budget).map_err(|refused| failed(WorkerError::Inbox(refused)))?;
-        let thread = std::thread::Builder::new()
-            .name(name)
-            .spawn(move || worker::run(start, lifecycle, role, ready))
+        let builder = thread::Builder::new().name(name);
+        let thread = sync::spawn(builder, move || worker::run(start, lifecycle, role, ready))
             .map_err(|error| failed(WorkerError::Thread(error)))?;
         match ready_wait.recv_blocking() {
             Ok(Ok((report, placer, wake))) => {
@@ -766,7 +769,7 @@ fn join(index: u32, thread: Thread<io::Result<Ended>>) -> Cleanup {
 
 /// Joins `thread`, and gives its outcome and what its end did.
 fn finish(thread: Thread<io::Result<Ended>>) -> (Outcome, Ended) {
-    match thread.join() {
+    match sync::join(thread) {
         Ok(Ok(ended)) => (Outcome::Joined, ended),
         Ok(Err(error)) => (Outcome::Failed(error), Ended::default()),
         Err(_payload) => (Outcome::Panicked, Ended::default()),
@@ -796,7 +799,7 @@ pub struct Runtime {
     compute: Option<Service>,
     /// The grace period of [`Runtime::shutdown`].
     grace: Duration,
-    /// The clock that measures the grace period.
+    /// The clock of the timers and of the grace period.
     clock: NativeClock,
     /// The monitor of the movable pool, which the drop joins after the workers.
     #[cfg(feature = "movable")]
@@ -808,22 +811,17 @@ pub struct Runtime {
 #[cfg(feature = "movable")]
 struct Monitor {
     pool: Arc<Pool>,
-    /// The thread, until the drop joins it. It is of the `sync` shims, as the thread that the pool
-    /// wakes.
-    thread: Option<crate::sync::thread::JoinHandle<()>>,
+    /// The thread, until the drop joins it.
+    thread: Option<Thread<()>>,
 }
 
 #[cfg(feature = "movable")]
 impl Monitor {
     /// Starts the monitor of `pool`, and gives the pool its thread.
-    fn start(pool: &Arc<Pool>) -> Result<Self, Cause> {
-        let thread = crate::sync::thread::Builder::new()
-            .name(alloc::string::String::from("rsasync-monitor"))
-            .spawn({
-                let pool = Arc::clone(pool);
-                move || pool.monitor()
-            })
-            .map_err(Cause::Monitor)?;
+    fn start(pool: &Arc<Pool>, clock: NativeClock) -> Result<Self, Cause> {
+        let own = Arc::clone(pool);
+        let builder = thread::Builder::new().name("rsasync-monitor".into());
+        let thread = sync::spawn(builder, move || own.monitor(clock)).map_err(Cause::Monitor)?;
         let handle = try_arc(thread.thread().clone());
         let monitor = Self {
             pool: Arc::clone(pool),
@@ -842,7 +840,7 @@ impl Drop for Monitor {
         if let Some(thread) = self.thread.take() {
             // The monitor polls no task, so the close ends it. A panic of it is a defect, which
             // the panic hook of the process reports.
-            let _ended = thread.join();
+            let _ended = sync::join(thread);
         }
     }
 }
@@ -923,7 +921,7 @@ impl Runtime {
         let blocking = self.blocking.as_ref().map(Service::submitter);
         let mut owner = RingOwner::lazy(&self.budget, self.slots, self.driver, blocking, self.receive_buffers)
             .map_err(BlockOnError::Owner)?;
-        worker::use_timers(&mut owner, &self.budget, self.timers).map_err(BlockOnError::Timers)?;
+        worker::use_timers(&mut owner, &self.budget, self.timers, self.clock).map_err(BlockOnError::Timers)?;
         owner.use_generator(self.generator.child(b"block_on", call));
         Ok(owner)
     }
@@ -975,7 +973,7 @@ impl Runtime {
         self.close(drain);
         if self.workers.len() > 1 {
             // The last owner can end while a peer waits in an otherwise idle driver.
-            self.lifecycle.done.wait();
+            sync::wait(&self.lifecycle.done);
             for worker in &self.workers {
                 worker.wake.wake();
             }
@@ -1535,7 +1533,7 @@ pub enum WorkerError {
     /// Its inbox, or the channel of its ready report, did not fit.
     Inbox(channel::Error),
     /// Its timers did not start.
-    Timers(TimersError),
+    Timers(timer::Error),
     /// The pool of its provided buffers did not fit ([`Builder::receive_buffers`]).
     Buffers(PoolError),
     /// Its thread ended with no report.
@@ -1567,34 +1565,6 @@ impl core::error::Error for WorkerError {
             Self::Timers(error) => Some(error),
             Self::Buffers(refused) => Some(refused),
             Self::Ended => None,
-        }
-    }
-}
-
-/// Why the timers of an owner did not start.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum TimersError {
-    /// The system has no native clock that pauses while it is suspended.
-    Clock(clock::Unsupported),
-    /// The storage of the timers did not start.
-    Storage(timer::Error),
-}
-
-impl fmt::Display for TimersError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Clock(error) => write!(f, "no native clock: {error}"),
-            Self::Storage(error) => write!(f, "the timer storage did not start: {error}"),
-        }
-    }
-}
-
-impl core::error::Error for TimersError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Clock(error) => Some(error),
-            Self::Storage(error) => Some(error),
         }
     }
 }
@@ -1648,7 +1618,7 @@ pub enum BlockOnError {
     /// The task tables of the owner did not fit. The root was not polled.
     Owner(task::Error),
     /// The timers of the owner did not start. The root was not polled.
-    Timers(TimersError),
+    Timers(timer::Error),
     /// The driver of the owner did not start at the first operation that needed it, for example at
     /// the limit of open files.
     Start(driver::Error),

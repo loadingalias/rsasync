@@ -165,6 +165,6 @@ A failed call changes nothing and gives a `ControlError`:
 
 - Injection changes delivery. The kernel still performs the operation. An injected failure cannot undo a write.
   The driver closes a descriptor from an accept or open when a failure replaces its successful result.
-- Native tests check the actual kernel and backend. The control cannot select a task or advance time.
+- Native tests check the actual kernel and backend. The control cannot select a task or advance time: a [replay](testing.md) does.
 - A hold that you never end keeps its operation running until `teardown`. While the held
   completions fill the completion room, the driver takes no other completion from the backend.

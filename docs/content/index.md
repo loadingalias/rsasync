@@ -27,8 +27,9 @@ Check [platform support](platform-support.md) and [nightly Rust requirements](un
 | Sockets you own | [Datagrams](datagram-io.md), [packet steering](packet-steering.md), [kernel TLS](kernel-tls.md) |
 | Backends | [Linux io_uring](platform-support.md#the-io_uring-driver-on-linux), [epoll](epoll.md), [macOS kqueue](kqueue.md), [Windows IOCP and IoRing](iocp.md) |
 
-## Inspect behavior
+## Test and inspect
 
+- [Test your application](testing.md) with simulated time and a simulated network, and repeat a failure from its seed.
 - [Observe runtime events](hook.md) or [control completion delivery](controlled-delivery.md).
 - Check [thread races with Loom](concurrency-exploration.md) and [protocols with TLA+](design-models.md).
 - [Find tests with special host requirements](platform-support.md#tests-that-need-a-host-setup).
