@@ -42,12 +42,14 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Error> {
     for _ in 0..SUMS {
         sums.push(handle.spawn_movable(sum())?);
     }
-    let echoed = echoes
-        .into_iter()
-        .map(task::JoinHandle::join_blocking)
-        .filter(|echoed| matches!(echoed, Outcome::Completed(Ok(()))))
-        .count();
-    writeln!(out, "pressure: {echoed} echo tasks each got their 4 KiB back in order")?;
+    // A failed echo ends the example here: the accept loop would wait for its connection forever.
+    for echo in echoes {
+        match echo.join_blocking() {
+            Outcome::Completed(echoed) => echoed?,
+            other => return Err(format!("an echo task ended with {other:?}").into()),
+        }
+    }
+    writeln!(out, "pressure: {ECHOES} echo tasks each got their 4 KiB back in order")?;
     let summed = sums
         .into_iter()
         .map(task::JoinHandle::join_blocking)
