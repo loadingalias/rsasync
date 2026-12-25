@@ -21,7 +21,7 @@ use rsasync::channel::mpmc::{self, Receiver};
 use rsasync::clock::NativeClock;
 use rsasync::movable::{TcpListener, TcpStream};
 use rsasync::task;
-use rsasync::time::{Deadline, Suspend};
+use rsasync::time::Suspend;
 
 use connection::Connection;
 use db::Db;
@@ -44,21 +44,19 @@ pub(crate) async fn run<T>(
     grace: Duration,
 ) -> Result<T, Error> {
     let bytes = Budget::try_new(BYTES_MAX)?;
-    let clock = NativeClock::new(Suspend::Pauses)?;
-    let db = Arc::new(Db::new(bytes.clone(), clock));
+    let db = Arc::new(Db::new(bytes.clone(), NativeClock::new(Suspend::Pauses)?));
     let connections = Budget::try_new(CONNECTIONS_MAX)?;
     // No task sends on this channel. The drop of `running` ends the wait of each receiver.
     let (running, stopped) = mpmc::channel(&bytes, 1)?;
 
-    let work = select(db.purge(), accept_all(listener, &db, clock, &connections, &stopped));
+    let work = select(db.purge(), accept_all(listener, &db, &connections, &stopped));
     let ended = match select(shutdown, work).await {
         First::Left(ended) => ended,
         First::Right(First::Left(Err(error)) | First::Right(Err(error))) => Err(error),
     };
     drop(running);
     // Each connection holds one permit, so all permits are free when the last one ended.
-    let grace = task::timer(Deadline::at(clock.now().checked_add(grace)?))?;
-    select(connections.acquire(CONNECTIONS_MAX.get()), grace).await;
+    select(connections.acquire(CONNECTIONS_MAX.get()), task::sleep(grace)?).await;
     ended
 }
 
@@ -66,13 +64,12 @@ pub(crate) async fn run<T>(
 async fn accept_all(
     mut listener: TcpListener,
     db: &Arc<Db>,
-    clock: NativeClock,
     connections: &Budget,
     stopped: &Receiver<()>,
 ) -> Result<!, Error> {
     loop {
         let permit = connections.acquire(1).await?;
-        let stream = accept(&mut listener, clock).await?;
+        let stream = accept(&mut listener).await?;
         let (db, stopped) = (Arc::clone(db), stopped.clone());
         let task = task::spawn_movable_spread(async move {
             if let Err(error) = serve(stream, &db, &stopped).await {
@@ -94,13 +91,13 @@ fn report(error: &dyn Display) {
 
 /// The next connection. After an accept that failed, it waits 1 second, and then twice as long after
 /// each further one.
-async fn accept(listener: &mut TcpListener, clock: NativeClock) -> Result<TcpStream, Error> {
+async fn accept(listener: &mut TcpListener) -> Result<TcpStream, Error> {
     let mut wait = Duration::from_secs(1);
     loop {
         match listener.accept()?.await? {
             Ok((stream, _)) => return Ok(stream),
             Err(error) if wait > ACCEPT_WAIT_MAX => return Err(error.into()),
-            Err(_) => task::timer(Deadline::at(clock.now().checked_add(wait)?))?.await?,
+            Err(_) => task::sleep(wait)?.await?,
         }
         wait *= 2;
     }

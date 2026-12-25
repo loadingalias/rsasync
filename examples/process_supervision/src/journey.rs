@@ -11,12 +11,10 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, ExitStatus, Stdio};
 
 use rsasync::buffer::{Backing, Buffer as _, Lease};
-use rsasync::clock::NativeClock;
 use rsasync::driver::{ChildOptions, End, Escalation, Signal, Tree};
 use rsasync::local::{self, Child, PipeReader, PipeWriter};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::timer;
-use rsasync::time::{Deadline, Suspend};
+use rsasync::task::sleep;
 
 /// One line of the input of a child: 16 bytes.
 const LINE: &[u8] = b"0123456789abcde\n";
@@ -105,9 +103,8 @@ async fn supervise() -> Result<Vec<String>, Box<dyn Error>> {
         "interrupt: kill -s INT sent SIGINT to this process, and the stream reported it",
     ));
 
-    let clock = NativeClock::new(Suspend::Pauses)?;
     for (name, mut child) in children {
-        lines.push(stop(&mut child, &clock, name).await?);
+        lines.push(stop(&mut child, name).await?);
         child.close()?;
     }
     Ok(lines)
@@ -165,10 +162,9 @@ async fn drain(mut output: PipeReader, capacity: usize) -> Result<Backing, Box<d
 
 /// Sends `SIGTERM` to the tree of `child`, and waits for its exit until the deadline. At the
 /// deadline, it kills the tree and waits for that exit. Gives the line of the outcome.
-async fn stop(child: &mut Child, clock: &NativeClock, name: &str) -> Result<String, Box<dyn Error>> {
+async fn stop(child: &mut Child, name: &str) -> Result<String, Box<dyn Error>> {
     child.signal_tree(Signal::TERMINATE)?;
-    let deadline = Deadline::at(clock.now().checked_add(STOP_DEADLINE)?);
-    match select(child.wait(), timer(deadline)?).await {
+    match select(child.wait(), sleep(STOP_DEADLINE)?).await {
         First::Left(status) => Ok(format!(
             "stop: the child that {name} SIGTERM ended by signal {} before the deadline of {STOP_DEADLINE:?}",
             signal(status??)?

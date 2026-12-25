@@ -52,7 +52,7 @@ Use `rsasync::movable` for the I/O of a movable task, and `rsasync::local` for t
 | `LocalSet`, `spawn_local(f)` | `task::spawn_local(f)?`, `handle.spawn_on(worker, factory)?` | Each worker and each `block_on` runs local tasks, with no set |
 | `handle.await`, `handle.abort()` | `handle.await`, `handle.cancel()` | [`JoinError`](tasks.md#join-and-cancel) is an enum: `Cancelled`, `Panicked`, or `OwnerFailed` |
 | `spawn_blocking(job)` | `Submitter::submit(job)?` of the [blocking service](blocking-service.md) | The service has a limit of jobs |
-| `sleep`, `sleep_until`, `timeout` | [`task::timer(deadline)?`](timers.md#timers-of-a-task) | A deadline is an instant of a [`NativeClock`](clocks.md). A deadline after the [range](timers.md#resolution-coarsening-and-range) of the timers, 795 days by default, refuses. For a timeout, `select` the work and a timer |
+| `sleep`, `sleep_until`, `timeout` | [`task::sleep(time)?`, `task::timer(deadline)?`](timers.md#timers-of-a-task) | A deadline is an instant of a [`NativeClock`](clocks.md). A wait after the [range](timers.md#resolution-coarsening-and-range) of the timers, 795 days by default, refuses. For a timeout, `select` the work and a sleep |
 | `Semaphore` | [`Budget`](capacity.md): `acquire(n).await?`, or `reserve(n)?` with no wait | The permit owns its units, as an `OwnedSemaphorePermit` |
 | `mpsc::channel(n)` | [`mpmc::channel(&budget, n)?` or `spsc::channel(&budget, n)?`](channels.md) | The channel charges its memory to a budget |
 | `oneshot::channel()` | [`oneshot::channel(&budget)?`](channels.md#one-shot) | `receiver.recv().await` gives the value |
@@ -163,15 +163,14 @@ The port uses the channel close and the permits that it already has:
 // No task sends on this channel. The drop of `running` ends the wait of each receiver.
 let (running, stopped) = mpmc::channel(&bytes, 1)?;
 
-let work = select(db.purge(), accept_all(listener, &db, clock, &connections, &stopped));
+let work = select(db.purge(), accept_all(listener, &db, &connections, &stopped));
 let ended = match select(shutdown, work).await {
     First::Left(ended) => ended,
     First::Right(First::Left(Err(error)) | First::Right(Err(error))) => Err(error),
 };
 drop(running);
 // Each connection holds one permit, so all permits are free when the last one ended.
-let grace = task::timer(Deadline::at(clock.now().checked_add(grace)?))?;
-select(connections.acquire(CONNECTIONS_MAX.get()), grace).await;
+select(connections.acquire(CONNECTIONS_MAX.get()), task::sleep(grace)?).await;
 ended
 ```
 

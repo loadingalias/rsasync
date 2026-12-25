@@ -9,12 +9,10 @@ use core::time::Duration;
 use std::io::Write;
 
 use rsasync::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
-use rsasync::clock::NativeClock;
 use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::timer;
-use rsasync::time::{Deadline, Suspend};
+use rsasync::task::sleep;
 
 /// Runs the task on worker 0, prints its lines, and stops the runtime with a report.
 pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
@@ -115,10 +113,8 @@ async fn steps() -> Result<Vec<String>, Box<dyn Error>> {
     // A select abandons a receive that gets no data: its future drops, and the stream gives the
     // bytes that come later to the next receive.
     {
-        let clock = NativeClock::new(Suspend::Pauses)?;
-        let deadline = clock.now().checked_add(Duration::from_millis(20))?;
         let receive = server.recv(Backing::from(Vec::with_capacity(16)))?;
-        match select(timer(Deadline::at(deadline))?, receive).await {
+        match select(sleep(Duration::from_millis(20))?, receive).await {
             First::Left(fired) => {
                 fired?;
                 lines.push(String::from(

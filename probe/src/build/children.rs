@@ -20,8 +20,8 @@ use rsasync::clock::NativeClock;
 use rsasync::driver::{Call, ChildOptions, Config, Driver, End};
 use rsasync::local::{Child, PipeReader, PipeWriter};
 use rsasync::runtime::DEFAULT_BUDGET;
-use rsasync::task::{JoinHandle, spawn_local, timer};
-use rsasync::time::{Deadline, Suspend};
+use rsasync::task::{JoinHandle, sleep, spawn_local};
+use rsasync::time::Suspend;
 
 use super::{Result, builder, nanos, root, yield_once};
 
@@ -653,7 +653,7 @@ pub(super) fn measure(config: Config, count: u32, drains: u32) -> Result<()> {
         runtime
             .block_on(async {
                 let mut work = pin!(supervise(count, drains, clock, &budget));
-                let mut limit = pin!(timer(Deadline::at(clock.now().checked_add(TIMEOUT)?))?);
+                let mut limit = pin!(sleep(TIMEOUT)?);
                 poll_fn(|cx| {
                     if let Poll::Ready(done) = work.as_mut().poll(cx) {
                         return Poll::Ready(done);

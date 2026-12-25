@@ -62,6 +62,9 @@ the storage yourself:
    refuses with `TimeError::DomainMismatch` when the clock is not on the domain of the storage. A
    storage that the owner had before closes, and each of its timers gives `Closed`.
 3. In a task or in the root future, call `rsasync::task::timer(deadline)`, and await the `Timer`.
+   `rsasync::task::sleep(time)` gives a `Timer` that is ready `time` from now.
+
+The [runtime](runtime.md) does steps 1 and 2 for each of its owners.
 
 Each turn of the owner fires at most 64 due timers, and the owner waits at most until the next
 timer is due: a thread home parks with a timeout, and a home with an io_uring driver waits in its
@@ -80,7 +83,7 @@ loop run the timers.
 - A drop of the timer cancels it. Its place is free for the next timer, and its deadline wakes no
   task.
 
-`timer` refuses with `TimerError`: `NoOwner` when no `block_on` runs on the thread, `NoTimers`
+`timer` and `sleep` refuse with `TimerError`: `NoOwner` when no `block_on` runs on the thread, `NoTimers`
 when the owner has no storage, and `Storage` with the `Reason` of the storage. A waker that
 calls `timer` while the owner fires its due timers also gets `NoTimers`. Make the timer in the task
 that the waker wakes.

@@ -666,6 +666,13 @@ fn a_timer_never_fires_early_and_wakes_its_parked_owner() {
     for late in owner.block_on(wake_for_timers(clock, resolution, Rc::default())) {
         assert!(late < core::time::Duration::from_secs(1), "{late:?}");
     }
+
+    // A sleep counts from its call, and its end can be no instant of the clock.
+    let start = clock.now();
+    owner.block_on(async { super::sleep(resolution).unwrap().await.unwrap() });
+    assert!(clock.now().duration_since(start).unwrap() >= resolution);
+    let forever = owner.block_on(async { super::sleep(core::time::Duration::MAX).map(drop) });
+    assert_eq!(forever, Err(super::TimerError::Storage(crate::timer::Reason::Range)));
 }
 
 /// A waker that makes a timer when a timer wakes it, and keeps what `timer` gave. Then it wakes

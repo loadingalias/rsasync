@@ -58,8 +58,9 @@
 //! # Timers
 //!
 //! [`LocalOwner::use_timers`] gives the owner a [`Timers`] storage and the native clock of its
-//! domain. In a task or in the root future, [`timer()`] then makes a [`Timer`] in that storage. Each
-//! turn of the owner fires at most 64 due timers. A timer never fires before its deadline.
+//! domain. In a task or in the root future, [`timer()`] then makes a [`Timer`] in that storage for a
+//! deadline, and [`sleep()`] makes one for a time from now. Each turn of the owner fires at most 64 due
+//! timers. A timer never fires before its deadline.
 //!
 //! The owner parks at most until the next turn of the storage that has work: the start of the tick
 //! of the next timer, or an earlier turn. That instant is at most the deadline of the timer and
@@ -118,6 +119,7 @@ use core::pin::{Pin, pin};
 use core::ptr;
 use core::sync::SyncView;
 use core::task::{Context, Poll};
+use core::time::Duration;
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -382,16 +384,38 @@ fn current() -> Option<Rc<Local>> {
 ///
 /// [`TimerError`] gives the reason, and nothing changes.
 pub fn timer(deadline: Deadline) -> Result<Timer, TimerError> {
+    make_timer(|_| Ok(deadline))
+}
+
+/// Makes a timer that expires `time` from now, on the clock of the timers of this owner. Else it is as
+/// [`timer()`]. A loop with a period drifts with it: use a deadline there.
+///
+/// # Errors
+///
+/// As for [`timer()`].
+pub fn sleep(time: Duration) -> Result<Timer, TimerError> {
+    make_timer(|clock| {
+        clock
+            .now()
+            .checked_add(time)
+            .map(Deadline::at)
+            .map_err(|_| timer::Reason::Range)
+    })
+}
+
+/// Makes a timer at the deadline that `deadline` gives for the clock of the timers.
+fn make_timer(deadline: impl FnOnce(&NativeClock) -> Result<Deadline, timer::Reason>) -> Result<Timer, TimerError> {
     let local = current().ok_or(TimerError::NoOwner)?;
     // The turn of the timers holds the storage while it wakes: a waker that makes a timer then
     // gets the refusal of an owner with no storage.
     let mut timers = local.timers.try_borrow_mut().map_err(|_| TimerError::NoTimers)?;
     let (timers, clock) = timers.as_mut().ok_or(TimerError::NoTimers)?;
+    let deadline = deadline(clock).map_err(TimerError::Storage)?;
     // The owner turns a storage only when a timer is due (`Local::fire_timers`), so its tick can be
     // old. A turn brings it to the clock, so the range of the deadline counts from now.
     // No mismatch: `use_timers` checked that the clock is on the domain of the storage.
     let made = match timers.insert(deadline) {
-        Err(crate::timer::Reason::Range) => {
+        Err(timer::Reason::Range) => {
             timers.turn(clock.now(), 1).unwrap_or(false);
             timers.insert(deadline)
         }
@@ -400,7 +424,7 @@ pub fn timer(deadline: Deadline) -> Result<Timer, TimerError> {
     made.map_err(TimerError::Storage)
 }
 
-/// Why [`timer()`] made no timer.
+/// Why [`timer()`] or [`sleep()`] made no timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TimerError {
