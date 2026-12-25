@@ -3298,6 +3298,8 @@ impl Driver {
         while self.busy() {
             self.take_requests();
             self.poll_jobs();
+            // The status of a child can come after its exit event.
+            self.poll_again();
             #[cfg(unix)]
             self.send_files();
             // A pipe operation between its poll and its call has no entry in the kernel, and its

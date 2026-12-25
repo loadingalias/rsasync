@@ -194,14 +194,16 @@
 //!     `a_child_that_ends_before_its_registration_has_its_exit_reported_once` and
 //!     `an_ignored_sigchld_ends_the_wait_with_echild`.
 //!   - A status that a tracer holds, on Linux:
-//!     `a_child_whose_status_a_tracer_holds_does_not_make_the_driver_spin`.
+//!     `a_child_whose_status_a_tracer_holds_does_not_make_the_driver_spin` and
+//!     `a_teardown_reaps_a_killed_child_whose_status_comes_late`.
 //!   - Signal and kill: `a_kill_ends_the_child_and_a_signal_after_the_reap_refuses`, and through an
 //!     adopted descriptor:
 //!     `a_signal_and_a_kill_through_an_adopted_descriptor_reach_the_child_and_a_kill_after_the_reap_refuses`.
 //!   - Process tree: `a_tree_kill_ends_a_grandchild_and_a_tree_signal_after_the_reap_refuses`, and
 //!     a tree that the caller made:
 //!     `a_tree_that_the_caller_made_ends_with_its_grandchild_and_a_child_with_no_group_is_refused`.
-//!   - End policy: `the_kill_policy_close_kills_and_reaps_the_child`, and
+//!   - End policy: `the_kill_policy_close_kills_and_reaps_the_child`,
+//!     `a_teardown_kills_and_reaps_a_child_of_the_kill_policy`, and
 //!     `the_keep_policy_leaves_a_closed_and_a_dropped_child_running_and_teardown_counts_them`
 //!     (`law`).
 //! - Signal
@@ -750,6 +752,10 @@ mod operation {
         process::tests => waiting_receives_of_256_children_hold_no_kernel_worker_and_each_output_arrives_in_order,
         #[cfg(unix)]
         process::tests => the_kill_policy_close_kills_and_reaps_the_child,
+        #[cfg(unix)]
+        process::tests => a_teardown_kills_and_reaps_a_child_of_the_kill_policy,
+        #[cfg(linux_kernel)]
+        process::tests => a_teardown_reaps_a_killed_child_whose_status_comes_late,
         #[cfg(unix)]
         process::tests => a_child_that_ends_before_its_registration_has_its_exit_reported_once,
         #[cfg(unix)]
