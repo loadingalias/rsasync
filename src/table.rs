@@ -120,7 +120,9 @@ pub(crate) enum Shape {
     /// A send result is final for its direction, even when it promises a release notice.
     #[cfg(linux_kernel)]
     ZeroCopy,
-    /// The reserved slot for a buffer release has no kernel cancellation target.
+    /// The reserved slot for a buffer release has no kernel cancellation target. It is also the
+    /// identity in the kernel of a zero-copy send of a movable send queue, for its result and its
+    /// notice.
     #[cfg(linux_kernel)]
     Notice,
 }
@@ -427,6 +429,9 @@ impl<T> Table<T> {
     /// only after both events. A stale or duplicate notice has no release slot.
     #[cfg(linux_kernel)]
     pub(crate) fn take_notice(&mut self, send: OpId) -> Option<OpId> {
+        if self.releases_at(send) {
+            return Some(send);
+        }
         if !self.awaits_notice(send) {
             return None;
         }
@@ -439,6 +444,12 @@ impl<T> Table<T> {
         // Another slot here would give its payload to the release of this send.
         assert!(loan.is_some(), "a notice names its live release slot");
         loan
+    }
+
+    /// Whether `id` names a live release slot.
+    #[cfg(linux_kernel)]
+    pub(crate) fn releases_at(&self, id: OpId) -> bool {
+        self.release(id.index()) == Some(id)
     }
 
     /// The identity of the release slot at `index`, which stays live from its reservation to its
@@ -492,7 +503,11 @@ impl<T> Table<T> {
                 }
             }
             Request::Cancel(cause) => {
-                if self.runs(id) {
+                let live = self.runs(id);
+                // The close of a movable stream names the last release slot of its send queue.
+                #[cfg(linux_kernel)]
+                let live = live || self.releases_at(id);
+                if live {
                     on(Taken::Cancel(id, cause));
                 }
             }

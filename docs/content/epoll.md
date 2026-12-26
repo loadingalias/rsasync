@@ -116,6 +116,7 @@ The [native tests](platform-support.md#the-io_uring-driver-on-linux) cover TCP a
 1. Check `driver.report().probed().contains(Feature::ZeroCopySend)`.
    The driver tests `SO_ZEROCOPY` on new IPv4 TCP and UDP sockets. It also enables the option on each socket before use.
 2. Request a [TCP](tcp.md#request-a-zero-copy-send) or [UDP](udp.md#request-a-zero-copy-send) send through the driver or a local task.
+   A [movable stream](tcp.md#send-in-order-through-a-queue) copies on epoll.
    For TCP, use a stream the driver connected or accepted. An adopted stream can have a send history the driver cannot count.
    A zero-copy request returns `Reason::Unsupported` for an adopted stream or a socket that refuses the option.
    Recover the payload with `into_inner()` and use `send`, `send_vectored` or `send_to`.

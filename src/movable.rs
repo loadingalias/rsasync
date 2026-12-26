@@ -372,7 +372,9 @@ impl TcpStream {
     /// Gives the write direction a send queue of `limits`, as
     /// [`local::TcpStream::set_send_limits`](crate::local::TcpStream::set_send_limits) does,
     /// charged to the budget of the runtime. The regions go in order while the task moves: one
-    /// drain at a time sends them, at the worker where an admission started it.
+    /// drain at a time sends them, at the worker where an admission started it. The releases of the
+    /// zero-copy sends ([`SendLimits::zero_copy_bytes_min`]) wait at one worker. While one waits, a
+    /// drain at another worker copies.
     ///
     /// # Errors
     ///
@@ -382,7 +384,10 @@ impl TcpStream {
         if self.queue.is_some() {
             return Refused::err(Reason::Busy, ());
         }
-        self.queue = Some(QueueHandle::new(limits)?);
+        let queue = QueueHandle::new(limits)?;
+        #[cfg(linux_kernel)]
+        queue.lend(&self.socket);
+        self.queue = Some(queue);
         Ok(())
     }
 

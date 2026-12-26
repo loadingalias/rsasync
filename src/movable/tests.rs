@@ -549,6 +549,77 @@ fn a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once(back
     assert_eq!(crate::driver::tests::taken(&log), ["released"; 3]);
 }
 
+/// The home of a zero-copy send sleeps when another worker drops the stream. The drop wakes it, and
+/// it resets the connection one grace period later, while the peer reads no byte. On epoll, the
+/// queue copies, so nothing waits for the peer.
+#[cfg(linux_kernel)]
+fn a_drop_on_another_worker_resets_a_stream_with_a_pending_release_at_the_grace_period(backend: Backend) {
+    use crate::driver::tests::{Log, host, recorded, taken};
+    use crate::runtime::WorkerShutdown;
+
+    const GRACE: Duration = Duration::from_millis(300);
+    const FILL: usize = 64 << 10;
+    const LARGE: usize = 8192;
+    let lends = backend == Backend::IoUring;
+    let runtime = Runtime::builder()
+        .movable_workers(2)
+        .driver(Config::new().backend(backend))
+        .grace_period(GRACE)
+        .build()
+        .unwrap();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let small = TcpOptions {
+                receive_buffer: Some(1),
+                ..TcpOptions::default()
+            };
+            let large = TcpOptions {
+                send_buffer: Some(256 << 10),
+                ..TcpOptions::default()
+            };
+            let bind = TcpListener::bind(SocketAddr::new(host(), 0), small).unwrap();
+            let mut listener = bind.await.unwrap().unwrap();
+            let connect = TcpStream::connect(listener.local_addr(), large).unwrap();
+            let (_peer, _) = listener.accept().unwrap().await.unwrap().unwrap();
+            let mut stream = connect.await.unwrap().unwrap();
+            // The kernel moves these bytes slowly to a peer that reads none.
+            let fill = stream.send(Lease::from(alloc::vec![0; FILL])).unwrap();
+            assert_eq!(fill.await.unwrap().0.unwrap(), FILL, "the send buffer is too small");
+            stream
+                .set_send_limits(SendLimits {
+                    zero_copy_bytes_min: core::num::NonZeroUsize::new(LARGE),
+                    ..SendLimits::default()
+                })
+                .unwrap();
+            let log = Log::default();
+            let mut region = WriteLoan::new(recorded(&log, LARGE));
+            assert_eq!(region.fill_from(&[1; LARGE]), LARGE);
+            let end = stream.admit(Lease::from(region.into_inner())).unwrap();
+            stream.settled(end).await.unwrap();
+            drop(leave().await);
+            let start = Instant::now();
+            drop(stream);
+            while taken(&log).is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(20), "the region did not drop");
+                wake_after(Duration::from_millis(10)).await;
+            }
+            start.elapsed()
+        })
+        .unwrap();
+    let elapsed = task.join_blocking().unwrap();
+    assert_eq!(
+        elapsed >= GRACE,
+        lends,
+        "the region dropped {elapsed:?} after the stream"
+    );
+    let report = runtime.shutdown();
+    for count in [WorkerShutdown::detached, WorkerShutdown::resets] {
+        assert_eq!(report.workers().iter().map(count).sum::<u32>(), u32::from(lends));
+    }
+}
+
 /// R411: a worker counts itself parked only while its home waits. So one wake from a thread that
 /// is no worker, for a task in the list of a worker that runs a local task, goes to the worker
 /// that waits, and that one takes the task. The task leaves its worker eight times, with one wake
@@ -2658,6 +2729,7 @@ backends! {
     a_preallocation_waits_for_a_write_of_another_home_and_holds_back_the_next_write,
     ;
     linux:
+    a_drop_on_another_worker_resets_a_stream_with_a_pending_release_at_the_grace_period,
     an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held,
     a_stream_with_no_room_in_the_readiness_queue_receives_through_an_operation,
     a_stream_goes_on_in_another_runtime_after_the_end_of_its_readiness_queue,

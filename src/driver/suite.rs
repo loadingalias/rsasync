@@ -413,6 +413,12 @@ mod law {
             tests => the_send_queue_sends_the_rest_of_a_large_region_that_went_in_part,
             tests => the_send_queue_uses_no_zero_copy_send_while_half_of_the_operation_slots_are_in_use,
             tests => the_send_queue_of_a_stream_to_a_loopback_address_uses_no_zero_copy_send,
+            #[cfg(movable_io)]
+            tests::lent => a_movable_queue_drops_a_large_region_at_its_release_and_not_at_its_send_result,
+            #[cfg(movable_io)]
+            tests::lent => a_movable_close_at_another_home_leaves_the_peer_each_byte_that_the_kernel_took,
+            #[cfg(movable_io)]
+            tests::lent => a_send_queue_copies_a_region_whose_zero_copy_send_the_kernel_refuses,
         }
     }
 

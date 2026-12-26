@@ -10,6 +10,8 @@ use core::task::{Context, Poll};
 use core::time::Duration;
 use std::io;
 
+#[cfg(movable_io)]
+use super::plain::Lent;
 use super::tcp::{self, Regions};
 use super::udp::{Datagram, fill_send, sent_datagram};
 use super::{
@@ -25,6 +27,9 @@ use crate::uring::{Ring, Sqe};
 
 /// Linux 6.1, include/uapi/asm-generic/socket.h.
 const SO_ZEROCOPY: i32 = 60;
+/// Linux 6.1, include/uapi/asm-generic/errno-base.h and errno.h.
+const ENOMEM: i32 = 12;
+const EOPNOTSUPP: i32 = 95;
 
 /// Only a socket with a known counter can use the error queue for buffer release.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -96,18 +101,16 @@ impl Form {
 
     /// The entry of the send of `payload` on `fd`.
     pub(in crate::driver) fn entry(self, fd: i32, payload: &mut Payload) -> Sqe {
-        let scalar = |bytes: &[u8]| Sqe::send_zc(fd, bytes.as_ptr(), u32::try_from(bytes.len()).unwrap_or(u32::MAX));
-        let entry = match payload {
-            Payload::Regions(regions) if self == Self::Message => return Sqe::send_message_zc(fd, regions.message()),
-            Payload::Regions(regions) => scalar(regions.leases()[0].bytes()),
+        match payload {
+            Payload::Regions(regions) => self.regions(fd, regions),
             Payload::SendTo { message, datagram } if self == Self::EmptyDatagram => {
-                return Sqe::send_message(fd, message.send(datagram));
+                Sqe::send_message(fd, message.send(datagram))
             }
             Payload::SendTo { message, datagram } if self == Self::Message => {
-                return Sqe::send_message_zc(fd, message.send(datagram));
+                Sqe::send_message_zc(fd, message.send(datagram))
             }
             Payload::SendTo { message, datagram } => {
-                let entry = scalar(datagram.contents.bytes());
+                let entry = self.bytes(fd, datagram.contents.bytes());
                 match datagram.destination {
                     Some(destination) => {
                         let (name, len) = message.name(destination);
@@ -116,15 +119,36 @@ impl Form {
                     None => entry,
                 }
             }
-            Payload::Lease(lease) => scalar(lease.bytes()),
-            _ => return Sqe::nop(),
-        };
+            Payload::Lease(lease) => self.bytes(fd, lease.bytes()),
+            _ => Sqe::nop(),
+        }
+    }
+
+    /// The entry of the send of `regions` on `fd`: of the first one only, unless the form is a
+    /// message.
+    pub(super) fn regions(self, fd: i32, regions: &mut Regions) -> Sqe {
+        if self == Self::Message {
+            Sqe::send_message_zc(fd, regions.message())
+        } else {
+            self.bytes(fd, regions.leases()[0].bytes())
+        }
+    }
+
+    fn bytes(self, fd: i32, bytes: &[u8]) -> Sqe {
+        let entry = Sqe::send_zc(fd, bytes.as_ptr(), u32::try_from(bytes.len()).unwrap_or(u32::MAX));
         if self == Self::Registered {
             entry.fixed_send()
         } else {
             entry
         }
     }
+}
+
+/// Whether the kernel refused a zero-copy send with `result` and took no byte: the pinned pages or
+/// the notices of the process are at a limit (`RLIMIT_MEMLOCK`, `optmem_max`), or the socket has
+/// kernel TLS. A send queue copies from then on.
+pub(super) const fn refused(result: i32) -> bool {
+    matches!(result.saturating_neg(), ENOMEM | tcp::ENOBUFS | EOPNOTSUPP)
 }
 
 /// How the kernel used a send buffer. Only a release notice reports the copy flag.
@@ -395,6 +419,21 @@ pub(in crate::driver) fn notified(
     copied: bool,
 ) {
     let tag = *table.resources(loan).expect("the send reserved the release slot");
+    let usage = if copied { SendUsage::Copied } else { SendUsage::ZeroCopy };
+    #[cfg(movable_io)]
+    if tag.lent() {
+        shared.entries[loan.index() as usize].update(loan, |slot| {
+            if let Some(Held {
+                copied: bytes,
+                payload: Payload::Lent(lent),
+                ..
+            }) = slot
+            {
+                lent.notified(*bytes, copied);
+            }
+        });
+        return released(shared, table, loan, usage);
+    }
     let socket = tag
         .resource
         .and_then(|resource| resources.get(resource))
@@ -405,16 +444,12 @@ pub(in crate::driver) fn notified(
         bytes = slot.as_ref().map_or(0, |slot| slot.copied);
     });
     socket.directions.released(bytes, copied);
-    released(
-        shared,
-        table,
-        loan,
-        if copied { SendUsage::Copied } else { SendUsage::ZeroCopy },
-    );
+    released(shared, table, loan, usage);
     tcp::after(resources, pending, tag.resource);
 }
 
-fn released(shared: &Shared, table: &mut Table<Tag>, loan: OpId, usage: SendUsage) {
+/// Ends the release slot `loan` of a send with `usage`.
+pub(super) fn released(shared: &Shared, table: &mut Table<Tag>, loan: OpId, usage: SendUsage) {
     let slot = &shared.entries[loan.index() as usize];
     let result = usage.code();
     match table.complete(loan.user_data(), Event { result, more: false }) {
@@ -422,6 +457,50 @@ fn released(shared: &Shared, table: &mut Table<Tag>, loan: OpId, usage: SendUsag
         // No caller waits for the payload, so its charge returns here.
         Outcome::Abandoned(_) => drop(slot.reclaim(loan)),
         _ => {}
+    }
+}
+
+/// A socket that waits for its last notice with no owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Orphan {
+    /// A socket of the driver.
+    Driver(Resource),
+    /// A movable stream, by the last release slot of its send queue. The peer acknowledges its bytes
+    /// last, so no earlier slot waits for the peer when this one ended.
+    #[cfg(movable_io)]
+    Movable(OpId),
+}
+
+/// How a closed stream waits for its peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Detachment {
+    Waits,
+    /// A notice came since the last drain limit.
+    Released,
+    /// A reset ended the wait.
+    Reset,
+}
+
+impl Detachment {
+    /// A notice came: the stream gets a new drain limit.
+    pub(super) const fn released(&mut self) {
+        if matches!(self, Self::Waits) {
+            *self = Self::Released;
+        }
+    }
+
+    /// Whether a notice came since the last call.
+    pub(super) const fn take_released(&mut self) -> bool {
+        let released = matches!(self, Self::Released);
+        if released {
+            *self = Self::Waits;
+        }
+        released
+    }
+
+    /// Marks the reset. Gives `false` after the first one.
+    pub(super) const fn reset(&mut self) -> bool {
+        !matches!(core::mem::replace(self, Self::Reset), Self::Reset)
     }
 }
 
@@ -434,7 +513,7 @@ pub(super) struct Detached {
     clock: Option<NativeClock>,
     /// Each entry keeps its close order across renewals. Only the deadline moves.
     /// A deadline beyond the last instant of the clock is None.
-    waiting: VecDeque<(Resource, Option<Deadline>, u64)>,
+    waiting: VecDeque<(Orphan, Option<Deadline>, u64)>,
     order: u64,
     /// The closes that detached a stream.
     pub(super) drains: u32,
@@ -462,22 +541,106 @@ impl Detached {
 }
 
 impl Driver {
-    /// The close of the stream `resource` returns while its release notices wait. Half-close it on
+    /// The close of the stream `orphan` returns while its release notices wait. Half-close it on
     /// `fd`, so that the peer reads each byte and then the end of the stream, and give it its
     /// drain limit. With no clock or no memory for its entry, reset it now.
-    pub(super) fn detach(&mut self, resource: Resource, fd: i32) {
+    pub(super) fn detach(&mut self, orphan: Orphan, fd: i32) {
         half_close(fd);
         self.detached.count();
-        if !self.schedule_drain(resource) {
-            self.reset(resource);
+        if !self.schedule_drain(orphan) {
+            self.reset(orphan);
+        }
+    }
+
+    /// Detaches the closed movable stream whose send queue has the last release slot `loan`.
+    #[cfg(movable_io)]
+    pub(super) fn detach_lent(&mut self, loan: OpId) {
+        if let Some((fd, true)) = self.leave(loan) {
+            self.detach(Orphan::Movable(loan), fd);
+        }
+    }
+
+    /// Marks the movable stream whose send queue has the release slot `loan` as closed. Gives its
+    /// socket, and whether this is the first mark.
+    #[cfg(movable_io)]
+    fn leave(&self, loan: OpId) -> Option<(i32, bool)> {
+        self.lent_queue(loan, |lent| {
+            lent.detachment(|fd, detachment| {
+                let open = detachment.is_none();
+                detachment.get_or_insert(Detachment::Waits);
+                (fd, open)
+            })
+        })
+    }
+
+    /// What `look` gives for the release slot `loan` of a movable send queue, while its notice
+    /// waits.
+    #[cfg(movable_io)]
+    fn lent_queue<T>(&self, loan: OpId, look: impl FnOnce(&Lent) -> Option<T>) -> Option<T> {
+        let mut found = None;
+        if self.table.releases_at(loan) {
+            self.hold(loan, |held| {
+                if let Payload::Lent(lent) = &held.payload {
+                    found = look(lent);
+                }
+            });
+        }
+        found
+    }
+
+    /// Applies `change` to the state of the closed movable stream with the release slot `loan`.
+    #[cfg(movable_io)]
+    fn detachment(&self, loan: OpId, change: impl FnOnce(&mut Detachment) -> bool) -> bool {
+        self.lent_queue(loan, |lent| {
+            lent.detachment(|_, detachment| detachment.as_mut().map(change))?
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether `orphan` waits for its peer. A socket that ended or that a reset ended does not.
+    fn draining(&self, orphan: Orphan) -> bool {
+        match orphan {
+            Orphan::Driver(resource) => self.resources.draining(resource),
+            #[cfg(movable_io)]
+            Orphan::Movable(loan) => self.detachment(loan, |detachment| *detachment != Detachment::Reset),
+        }
+    }
+
+    /// Whether a release notice of `orphan` came since the last call.
+    fn take_released(&mut self, orphan: Orphan) -> bool {
+        match orphan {
+            Orphan::Driver(resource) => self
+                .resources
+                .get(resource)
+                .is_some_and(|owned| owned.directions.take_released()),
+            #[cfg(movable_io)]
+            Orphan::Movable(loan) => self.detachment(loan, Detachment::take_released),
+        }
+    }
+
+    /// The UDP socket that `orphan` is. Its close waits for the notices.
+    fn udp(&self, orphan: Orphan) -> Option<Resource> {
+        match orphan {
+            Orphan::Driver(resource) => self
+                .resources
+                .slot(resource)
+                .is_some_and(|owned| owned.medium == Medium::Udp)
+                .then_some(resource),
+            #[cfg(movable_io)]
+            Orphan::Movable(_) => None,
         }
     }
 
     /// A single deadline per socket. Failure applies the limit immediately.
-    pub(super) fn schedule_drain(&mut self, resource: Resource) -> bool {
-        let Self {
-            detached, resources, ..
-        } = self;
+    pub(super) fn schedule_drain(&mut self, orphan: Orphan) -> bool {
+        // A full list first drops the streams that ended, so it has at most one entry for each
+        // resource slot.
+        if self.detached.waiting.len() == self.detached.waiting.capacity() {
+            let mut waiting = core::mem::take(&mut self.detached.waiting);
+            waiting.retain(|&(orphan, ..)| self.draining(orphan));
+            self.detached.waiting = waiting;
+        }
+        let detached = &mut self.detached;
         if detached.clock.is_none() {
             detached.clock = NativeClock::new(detached.suspend).ok();
         }
@@ -487,11 +650,6 @@ impl Driver {
         // A limit after the last instant of the clock never comes: only budget pressure and
         // teardown reset then.
         let limit = clock.now().checked_add(detached.limit).ok().map(Deadline::at);
-        // A full list first drops the streams that ended, so it has at most one entry for each
-        // resource slot.
-        if detached.waiting.len() == detached.waiting.capacity() {
-            detached.waiting.retain(|&(waiting, ..)| resources.draining(waiting));
-        }
         if detached.waiting.try_reserve(1).is_err() {
             return false;
         }
@@ -499,7 +657,7 @@ impl Driver {
             return false;
         };
         detached.order = order;
-        detached.waiting.push_back((resource, limit, order));
+        detached.waiting.push_back((orphan, limit, order));
         true
     }
 
@@ -518,31 +676,40 @@ impl Driver {
                 .detached
                 .waiting
                 .iter()
-                .filter(|&&(resource, ..)| {
-                    self.resources
-                        .slot(resource)
-                        .is_some_and(|owned| owned.medium == Medium::Stream && owned.directions.draining())
-                })
+                .filter(|&&(orphan, ..)| self.udp(orphan).is_none() && self.draining(orphan))
                 .min_by_key(|&&(_, _, order)| order);
-            let Some(&(resource, ..)) = oldest else {
+            let Some(&(orphan, ..)) = oldest else {
                 break;
             };
-            room = room.saturating_add(self.pending_bytes(resource));
-            self.reset(resource);
+            room = room.saturating_add(self.pending_bytes(orphan));
+            self.reset(orphan);
         }
     }
 
-    /// The bytes of the payloads of `resource` that wait for a release notice. It reads each
+    /// The bytes of the payloads of `orphan` that wait for a release notice. It reads each
     /// operation slot, on the refusal path only.
-    fn pending_bytes(&self, resource: Resource) -> u64 {
+    fn pending_bytes(&self, orphan: Orphan) -> u64 {
+        #[cfg(movable_io)]
+        let queue = match orphan {
+            Orphan::Driver(_) => None,
+            Orphan::Movable(loan) => self.lent_queue(loan, |lent| Some(Arc::clone(lent.queue()))),
+        };
         let mut bytes = 0_u64;
         for (loan, tag) in self.table.releases() {
-            if tag.resource == Some(resource) {
-                self.shared.entries[loan.index() as usize].update(loan, |held| {
-                    let len = held.as_ref().map_or(0, |held| held.payload.sent_len());
-                    bytes = bytes.saturating_add(len as u64);
-                });
-            }
+            self.hold(loan, |held| {
+                let waits = match (orphan, &held.payload) {
+                    #[cfg(movable_io)]
+                    (Orphan::Movable(_), Payload::Lent(lent)) => {
+                        queue.as_ref().is_some_and(|queue| Arc::ptr_eq(queue, lent.queue()))
+                    }
+                    (Orphan::Driver(resource), _) => tag.resource == Some(resource),
+                    #[cfg(movable_io)]
+                    _ => false,
+                };
+                if waits {
+                    bytes = bytes.saturating_add(held.payload.sent_len() as u64);
+                }
+            });
         }
         bytes
     }
@@ -567,8 +734,8 @@ impl Driver {
     #[inline(never)]
     fn drain_each_detached(&mut self) -> Option<Deadline> {
         let now = self.detached.clock?.now();
-        while let Some(&(resource, deadline, order)) = self.detached.waiting.front() {
-            let waits = self.resources.draining(resource);
+        while let Some(&(orphan, deadline, order)) = self.detached.waiting.front() {
+            let waits = self.draining(orphan);
             // An instant of the clock of the limit always compares.
             if waits && !deadline.is_some_and(|deadline| deadline.is_reached(now).unwrap_or(true)) {
                 return deadline;
@@ -577,24 +744,14 @@ impl Driver {
             if !waits {
                 continue;
             }
-            if self
-                .resources
-                .slot(resource)
-                .is_some_and(|owned| owned.medium == Medium::Udp)
-            {
+            if let Some(resource) = self.udp(orphan) {
                 self.end_udp_wait(resource);
-                continue;
-            }
-            let released = self
-                .resources
-                .get(resource)
-                .is_some_and(|owned| owned.directions.take_released());
-            if released {
+            } else if self.take_released(orphan) {
                 // The new limit is the latest one, and the place of the old entry holds it.
                 let limit = now.checked_add(self.detached.limit).ok().map(Deadline::at);
-                self.detached.waiting.push_back((resource, limit, order));
+                self.detached.waiting.push_back((orphan, limit, order));
             } else {
-                self.reset(resource);
+                self.reset(orphan);
             }
         }
         None
@@ -613,18 +770,37 @@ impl Driver {
             if owned.directions.detach() {
                 self.detached.count();
             }
-            self.reset(resource);
+            self.reset(Orphan::Driver(resource));
+        }
+        #[cfg(movable_io)]
+        for index in 0..self.shared.entries.len() {
+            let loan = u32::try_from(index).ok().and_then(|index| self.table.release(index));
+            if let Some(loan) = loan
+                && let Some((_, open)) = self.leave(loan)
+            {
+                if open {
+                    self.detached.count();
+                }
+                self.reset(Orphan::Movable(loan));
+            }
         }
     }
 
-    /// Ends the wait of the detached stream `resource` for its peer, one time. `connect` with
+    /// Ends the wait of the detached stream `orphan` for its peer, one time. `connect` with
     /// `AF_UNSPEC` purges its send queue, and its release notices then come with no peer. A reset
     /// is not a release: each notice is still the terminal event of its buffer.
-    pub(super) fn reset(&mut self, resource: Resource) {
-        if let Some(owned) = self.resources.get(resource)
-            && let Some(fd) = owned.number()
-            && owned.directions.reset()
-        {
+    pub(super) fn reset(&mut self, orphan: Orphan) {
+        let socket = match orphan {
+            Orphan::Driver(resource) => self
+                .resources
+                .get(resource)
+                .and_then(|owned| owned.number().filter(|_| owned.directions.reset())),
+            #[cfg(movable_io)]
+            Orphan::Movable(loan) => self.lent_queue(loan, |lent| {
+                lent.detachment(|fd, detachment| detachment.as_mut()?.reset().then_some(fd))?
+            }),
+        };
+        if let Some(fd) = socket {
             disconnect(fd);
             self.detached.resets = self.detached.resets.saturating_add(1);
         }

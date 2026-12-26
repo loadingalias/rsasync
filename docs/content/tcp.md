@@ -358,7 +358,9 @@ half-close the stream and wait for the end of the stream of the peer before the 
 | Fact | Detail |
 | --- | --- |
 | Setting | `SendLimits::zero_copy_bytes_min`, for one stream. The default is `None` for copy sends only. |
-| Where it applies | The stream belongs to a driver or to a local task. The driver reports `Feature::ZeroCopySend` and the TCP peer has no loopback address. On epoll, the driver must also know the send counter and enable `SO_ZEROCOPY`. |
+| Where it applies | The driver reports `Feature::ZeroCopySend` and the TCP peer has no loopback address. On epoll, the stream belongs to a driver or to a local task. The driver must also know its send counter and enable `SO_ZEROCOPY`. |
+| Movable stream | It needs io_uring. Its releases wait at one worker. A send that another worker starts before the last release copies |
+| Refusal of the kernel | The queue copies that region and each later one. Without `CAP_IPC_LOCK`, the kernel refuses when the locked memory of the user passes `RLIMIT_MEMLOCK` (8 MiB by default) |
 | Smaller regions | A gather stops before the next large region. Below the threshold, it uses a copy send |
 | Operation slots | Each zero-copy send holds two slots until release. The queue uses copy sends when half or more of the slots are in use |
 | Memory | A gathered zero-copy send charges one array of leases to the queue budget until release. A budget or allocation refusal selects a copy send |
