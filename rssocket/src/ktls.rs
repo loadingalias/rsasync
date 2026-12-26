@@ -20,8 +20,8 @@
 //! A process with no privilege cannot load the `tls` module of the kernel. Load it at boot, for
 //! example with a file in `/etc/modules-load.d/` that names `tls`.
 //!
-//! The kernel seals the records, an exception of the dependency contract of the family. So the
-//! module needs the `ktls` feature, which is off by default.
+//! The module needs the `ktls` feature, which is off by default, because the kernel does the
+//! cryptography of the records.
 //!
 //! Two connected sockets of one process, each with the keys of the other, exchange records:
 //!
@@ -80,8 +80,8 @@ use crate::{Control, option};
 #[cfg(test)]
 mod tests;
 
-/// A TLS 1.3 cipher suite that rustls negotiates. The kernel can also take a CCM suite, which no
-/// binding of the family uses.
+/// A TLS 1.3 cipher suite that rustls negotiates. The kernel can also take a CCM suite, which this
+/// type omits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Suite {
     /// `TLS_AES_128_GCM_SHA256`.

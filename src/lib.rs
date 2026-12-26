@@ -1,6 +1,7 @@
 //! A dual async runtime. A local task stays on one worker, an idle worker can take a movable task, and
-//! both share one budget and one shutdown. The I/O is completion I/O on owned buffers. This crate is in
-//! development.
+//! both share one budget and one shutdown. The I/O is completion I/O on owned buffers.
+//!
+//! Do not use it in production. Each minor version before 1.0 can change the API.
 //!
 //! ```
 //! use rsasync::runtime::Runtime;

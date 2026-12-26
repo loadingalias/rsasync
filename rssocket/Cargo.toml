@@ -1,7 +1,7 @@
 [package]
 name = "rssocket"
 version = "0.1.0"
-description = "Kernel calls on a socket that the caller owns, for any runtime: datagram I/O with segmentation offload, ECN, packet information, and truncation, and the socket declarations that the runtime family shares."
+description = "Kernel calls on a socket that the caller owns, for any runtime: datagram I/O with segmentation offload, ECN, packet information, and truncation, socket options, AF_XDP, and kernel TLS."
 repository = "https://github.com/loadingalias/rsasync"
 keywords = ["socket", "udp", "gso", "af-xdp", "ktls"]
 categories = ["network-programming", "os", "no-std"]
@@ -26,9 +26,8 @@ xdp = ["bpf", "dep:rstypes"]
 # `sendmsg_x` and `recvmsg_x`. It has no effect on another target, so iOS never builds them.
 macos-private-batch = ["std"]
 # On Linux, kernel TLS (kTLS) on a TCP socket that the caller owns: the install of the TLS 1.3
-# record layer, the sends and receives of a record type, and the report. The kernel then seals and
-# opens the records, an exception of the dependency contract of the family, so the feature is off by
-# default, and the feature graph of a build shows its absence. It has no effect on another target.
+# record layer, the sends and receives of a record type, and the report. The feature is off by default,
+# because the kernel then does the cryptography of the records. It has no effect on another target.
 ktls = ["std"]
 
 [target.'cfg(target_os = "linux")'.dependencies]

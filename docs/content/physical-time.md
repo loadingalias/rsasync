@@ -204,9 +204,8 @@ Prerequisites:
   and `ChaCha20Rng`, and it builds rscrypto. An application on another runtime takes
   `default-features = false, features = ["ntp"]`, which has no driver. A `MeasuredClock` that reads
   the model file needs only `std`.
-- A generator for the nonces: `rsasync::clock::ChaCha20Rng`, on Linux and macOS. It is the
-  generator of rscrypto, the only source of random values of the family. In a task of the runtime,
-  take one from `rsasync::task::generator`.
+- A generator for the nonces: `rsasync::clock::ChaCha20Rng`, on Linux and macOS. In a task of the
+  runtime, take one from `rsasync::task::generator`.
 
 ```rust,no_run
 use std::fs::File;

@@ -1,13 +1,13 @@
-//! The kernel calls on a socket that the caller owns, and the system declarations that the
-//! runtime family shares, so each declaration exists once. The calls start no task and no thread,
-//! and they work on a socket of any runtime or of no runtime, for example a Tokio socket.
+//! The kernel calls on a socket that the caller owns, and the system declarations that these calls
+//! and rsasync share. The calls start no task and no thread, and they work on a socket of any
+//! runtime or of no runtime, for example a Tokio socket.
 //!
 //! - `udp` sends and receives datagrams with no wait, with segmentation offload, ECN, packet
 //!   information, and truncation.
 //! - `bpf`, with the `bpf` feature on Linux, attaches a packet program to a socket group or an interface.
 //! - `xdp`, with the `xdp` feature on Linux, sends and receives the packets of one queue of an
 //!   interface in frames that the process shares with the kernel (`AF_XDP`). Its buffers and its
-//!   budget are those of `buffer` and `capacity`, which the family shares.
+//!   budget are those of `rstypes::buffer` and `rstypes::capacity`.
 //! - `ktls`, with the `ktls` feature on Linux, installs the TLS 1.3 record layer of a TCP socket in
 //!   the kernel, and sends and receives records of a content type.
 //! - `SockAddrStorage`, `SockAddrInet`, `SockAddrIn`, and `SockAddrIn6` are the socket addresses
@@ -21,8 +21,7 @@
 //! feature, which is on by default.
 //!
 //! The `ktls` feature, which is off by default, adds `ktls` on Linux: kernel TLS on a TCP socket
-//! that the caller owns. The kernel then seals and opens the TLS records, an exception of the
-//! dependency contract of the family, so a build has it only by selection.
+//! that the caller owns. The kernel then does the cryptography of the TLS records.
 //!
 //! The `macos-private-batch` feature, which is off by default, makes `udp::send_batch` and
 //! `udp::recv_batch` of macOS use one call for the batch: the private system calls `sendmsg_x` and

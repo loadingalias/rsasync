@@ -34,8 +34,8 @@ local = ["driver", "dep:rscrypto", "rstypes/poll-budget"]
 # build has no pool and no movable code.
 movable = ["local"]
 # Kernel TLS on the TCP streams, on Linux: `rsasync::ktls` and the record calls of the streams. The
-# kernel then seals and opens the records, an exception of the dependency contract of the family, so
-# the feature is off by default. It has no effect on another target.
+# feature is off by default, because the kernel then does the cryptography of the records. It has no
+# effect on another target.
 ktls = ["driver", "rssocket?/ktls"]
 # Whole packets of a network interface on Linux: the AF_XDP sockets of `rsasync::xdp`, and the packet
 # programs of `rsasync::bpf`. It has no effect on another target.

@@ -5,7 +5,7 @@
 rssocket makes kernel calls on a socket that the caller owns, with no runtime. Its `udp` module
 sends and receives datagrams with segmentation offload, ECN, packet information, and truncation,
 on a socket of any runtime. Its `option` module reads and sets a socket option by the type of its
-value. The crate also holds the socket declarations that the runtime family shares.
+value. The crate also holds the socket declarations of rsasync.
 
 Three optional features add calls on Linux. `bpf` attaches a packet program to a reuse-port group or to an XDP interface. `xdp`
 sends and receives whole packets of an interface in frames that the process and the kernel share (`AF_XDP`). `ktls` moves the
