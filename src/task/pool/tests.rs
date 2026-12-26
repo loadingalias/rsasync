@@ -13,12 +13,9 @@ use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 use super::{PARKED, Place, Pool, Target, Turn};
-#[cfg(unix)]
 use crate::buffer::Backing;
 use crate::capacity::Budget;
-#[cfg(unix)]
-use crate::driver::TcpOptions;
-use crate::driver::{Backend, Config};
+use crate::driver::{Backend, Config, TcpOptions};
 use crate::runtime::{Outcome, Runtime};
 use crate::task::{JoinError, JoinHandle, POOL, Reason, spawn_local, spawn_movable, spawn_movable_spread};
 
@@ -357,7 +354,7 @@ async fn marker(ran: Arc<AtomicBool>) {
 
 /// A local task makes a movable task ready on its worker, and the next local task of the same turn
 /// holds that worker. The other worker is idle, so the movable task runs during the hold, not after
-/// it (R425, case i).
+/// it.
 #[test]
 fn a_movable_task_that_a_local_task_makes_ready_runs_while_the_next_local_task_holds_the_worker() {
     for &backend in BACKENDS {
@@ -386,8 +383,7 @@ fn a_movable_task_that_a_local_task_makes_ready_runs_while_the_next_local_task_h
 }
 
 /// A movable task makes another movable task ready on its worker, and then holds that worker in the
-/// same poll. The other worker is idle, so the ready task runs during the hold, not after it
-/// (R425, case ii).
+/// same poll. The other worker is idle, so the ready task runs during the hold, not after it.
 #[test]
 fn a_movable_task_that_a_poll_makes_ready_runs_while_that_poll_holds_the_worker() {
     for &backend in BACKENDS {
@@ -427,7 +423,7 @@ fn wait_idle(pool: &Pool, backend: Backend) {
 
 /// The pool was idle long enough that its monitor waits with no deadline. Then a spawn from another
 /// thread wakes a worker, which makes a movable task ready and holds its thread in the same poll.
-/// The worker that came back woke the monitor, so the ready task runs during the hold (R425).
+/// The worker that came back woke the monitor, so the ready task runs during the hold.
 #[test]
 fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_that_poll_holds_the_worker() {
     for &backend in BACKENDS {
@@ -463,11 +459,8 @@ fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_tha
 /// The pool was idle long enough that its monitor waits with no deadline. Then a receive on the
 /// driver of a worker ends the park of that worker, with no wake from another thread, and its task
 /// makes a movable task ready and holds that worker. The worker that came back woke the monitor, so
-/// the ready task runs on the other worker during the hold (R427: before it, the worker that
-/// watched last left its park, and no worker watched). The movable stream of the case needs the
-/// movable I/O types, which Windows does not have yet (R538).
+/// the ready task runs on the other worker during the hold.
 #[test]
-#[cfg(unix)]
 fn a_movable_task_that_a_poll_makes_ready_after_a_completion_of_its_worker_runs_while_that_poll_holds_the_worker() {
     for &backend in BACKENDS {
         let runtime = pair(backend);
@@ -543,7 +536,7 @@ fn two_movable_tasks_that_a_poll_makes_ready_run_on_parked_workers_while_that_po
     }
 }
 
-/// R426: a movable task spawns 64 tasks one at a time, as an accept loop does: after each spawn, it
+/// A movable task spawns 64 tasks one at a time, as an accept loop does: after each spawn, it
 /// waits until that task made its first poll. Before each spawn, the three other workers of the
 /// pool are parked. A spread spawn gives each first poll to a parked worker, also when the worker of
 /// the spawn is idle before that worker wakes, so the first polls run on at least three workers. A

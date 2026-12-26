@@ -331,7 +331,7 @@ pub(crate) enum Issuers {
     /// worker and `block_on`.
     Owner,
     /// Each thread, one at a time: a movable worker, whose driver a parked worker harvests while
-    /// the worker runs a long poll (R537). The kernel posts a completion while the owner runs.
+    /// the worker runs a long poll. The kernel posts a completion while the owner runs.
     #[cfg(movable_io)]
     Any,
 }
@@ -2584,7 +2584,7 @@ pub struct Driver {
     /// operation.
     #[cfg(movable_io)]
     following: Vec<OpId>,
-    /// The readiness queue of the pool of this worker, and its lane (R432).
+    /// The readiness queue of the pool of this worker, and its lane.
     #[cfg(all(movable_io, linux_kernel))]
     ready: Option<(Arc<ReadyQueue>, u32)>,
     /// The pipe operations whose next entry the home pushes after the harvest, on a ring that waits
@@ -3133,7 +3133,7 @@ impl Driver {
     fn settle(&mut self) -> io::Result<(bool, Option<crate::time::Deadline>)> {
         // Clear the wake descriptor, then look: each look below sees the work that came before the
         // clear, and later work wakes the descriptor again. A look before the clear lost the wake
-        // of a signal (R220) and of a buffer that came back between the two.
+        // of a signal and of a buffer that came back between the two.
         #[cfg(linux_kernel)]
         if self.watched.get() {
             if let Some(error) = self.wake_failed.take() {
@@ -4115,8 +4115,8 @@ impl Driver {
     /// Whether IOCP keeps the running operation `id` of `tag` at the cancel of its consumer: a
     /// send of a stream socket. `CancelIoEx` of such a send in the kernel aborts the connection,
     /// and its packet gives no count. So the send ends at its packet with its exact count, and
-    /// only a close cancels it (the decision of the user of 2026-11-19). The cancel leaves no
-    /// mark, so the cancel of a later close still reaches the kernel.
+    /// only a close cancels it. The cancel leaves no mark, so the cancel of a later close still
+    /// reaches the kernel.
     #[cfg(target_os = "windows")]
     fn keeps_send(
         &self,

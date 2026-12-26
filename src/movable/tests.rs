@@ -86,7 +86,7 @@ fn client(addressed: &mpsc::Receiver<SocketAddr>) -> net::TcpStream {
 pub(crate) struct Blocked(#[expect(dead_code, reason = "the drop of the sender ends the block")] mpsc::Sender<()>);
 
 /// Blocks the thread of the local task that calls it until the drop of the sender of `blocked`,
-/// in a use of the driver of its worker: no other worker harvests that driver meanwhile (R537), so
+/// in a use of the driver of its worker: no other worker harvests that driver meanwhile, so
 /// each operation there waits for its home.
 fn hold_home(blocked: &mpsc::Receiver<()>) {
     // The drop of the sender ends the wait, with an error.
@@ -101,7 +101,7 @@ fn hold_home(blocked: &mpsc::Receiver<()>) {
 /// after its movable tasks: it starts a thread and then blocks the worker, in a use of its driver
 /// ([`hold_home`]). The thread wakes the movable task. The wake comes from no worker, so it queues
 /// the task at its last worker, which is blocked, and it wakes one parked worker. The blocked
-/// worker does not wait in its home, so it is not parked (R411), and the other worker takes the
+/// worker does not wait in its home, so it is not parked, and the other worker takes the
 /// task.
 pub(crate) async fn leave() -> Blocked {
     let from = thread::current().id();
@@ -152,7 +152,7 @@ async fn elsewhere<F: Future + Unpin>(home: ThreadId, mut future: F) -> (F::Outp
     }
 }
 
-/// R402: the home of an operation is the worker that started it. The task goes to the other
+/// The home of an operation is the worker that started it. The task goes to the other
 /// worker while its receive runs. The home has no task then, and it still completes the receive.
 /// The task takes the result on the other worker.
 fn a_task_that_another_worker_takes_during_its_receive_gets_the_bytes_on_that_worker(backend: Backend) {
@@ -193,7 +193,7 @@ fn raw(fd: &OwnedFd) -> u64 {
     }
 }
 
-/// R422: a movable task adopts a connected socket of the standard library while the test keeps a
+/// A movable task adopts a connected socket of the standard library while the test keeps a
 /// second handle of it, as the conformance suite of rsnetwork does. The receive starts at one
 /// worker and ends on the other one. On Linux and macOS, the adoption sets `O_NONBLOCK`, which the
 /// second handle shares: its peek after the receive finds no bytes and does not wait, and a send to
@@ -434,7 +434,7 @@ fn a_refused_drain_returns_the_lease_and_keeps_the_send_queue_storage() {
     assert_eq!(byte, [7]);
 }
 
-/// R421, through the movable API on io_uring: the peer reads nothing, and the stream admits
+/// Through the movable API on io_uring: the peer reads nothing, and the stream admits
 /// distinct regions while its queue has room, the first on one worker and the rest after another
 /// worker took the task. The kernel takes only a prefix. Then the task makes no call on the stream
 /// while the peer reads again: the peer reads each admitted byte once and in order, the accepted
@@ -620,7 +620,7 @@ fn a_drop_on_another_worker_resets_a_stream_with_a_pending_release_at_the_grace_
     }
 }
 
-/// R411: a worker counts itself parked only while its home waits. So one wake from a thread that
+/// A worker counts itself parked only while its home waits. So one wake from a thread that
 /// is no worker, for a task in the list of a worker that runs a local task, goes to the worker
 /// that waits, and that one takes the task. The task leaves its worker eight times, with one wake
 /// each time. A pool that counts a worker parked while it runs a local task gives a part of these
@@ -642,7 +642,7 @@ fn a_wake_from_no_worker_goes_to_the_worker_that_waits_and_not_to_one_that_runs_
     assert_matches!(task.join_blocking(), Ok(()));
 }
 
-/// R402: a cancel on another worker reaches the home of the operation, which ends it. The peer
+/// A cancel on another worker reaches the home of the operation, which ends it. The peer
 /// sends nothing, so only the cancel ends the receive.
 fn a_cancel_on_another_worker_ends_the_receive_at_its_home(backend: Backend) {
     let runtime = runtime(backend);
@@ -671,7 +671,7 @@ fn a_cancel_on_another_worker_ends_the_receive_at_its_home(backend: Backend) {
     assert_matches!(task.join_blocking(), Ok((Some(ECANCELED), 0, true)));
 }
 
-/// R402: a close on another worker cancels the receive at its home, ends after it, and closes the
+/// A close on another worker cancels the receive at its home, ends after it, and closes the
 /// socket, so the peer reads the end of the stream. The receive has no future: the stream keeps
 /// it.
 #[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
@@ -699,7 +699,7 @@ fn a_close_on_another_worker_ends_the_receive_at_its_home_and_closes_the_socket(
     );
 }
 
-/// R414: a dropped selected receive with no cancel runs on at its home. The next selected receive
+/// A dropped selected receive with no cancel runs on at its home. The next selected receive
 /// starts on the other worker and takes it over: it has the identity of the first receive, so the
 /// two calls submit one receive. It gives the bytes that the peer sends after the drop. A cancel
 /// at the drop would end the receive before the bytes come.
@@ -738,7 +738,7 @@ fn a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_futu
     assert!(elsewhere, "the other worker took the result");
 }
 
-/// R424: a task waits in the poll form of a selected receive of a stream that it shares, and it
+/// A task waits in the poll form of a selected receive of a stream that it shares, and it
 /// locks the stream only in each poll. While it waits, another task admits a region to the send
 /// queue of the same stream, and the peer reads it. The bytes of the peer then wake the task that
 /// waits, which takes them in its second poll: the stream kept the receive and its waiter. A poll
@@ -923,7 +923,7 @@ fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backe
 
 /// A local task holds the home of a receive in one poll of 100 ms, and the other worker is parked.
 /// The parked worker harvests the driver of the busy one, so the receive ends within 20 ms after
-/// its bytes come (R537).
+/// its bytes come.
 fn a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread(backend: Backend) {
     let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
@@ -958,7 +958,7 @@ fn a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread(backend: 
 
 /// The other worker turns the driver of a worker that holds its thread, and takes slots of its pool. The
 /// busy worker drops slots of that pool meanwhile. Each receive gives its own bytes. A pool that is
-/// local to the busy worker fails here, because only its own thread can use it (R550).
+/// local to the busy worker fails here, because only its own thread can use it.
 fn selected_receives_end_with_their_bytes_while_their_home_drops_buffers(backend: Backend) {
     let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
@@ -1001,7 +1001,7 @@ fn selected_receives_end_with_their_bytes_while_their_home_drops_buffers(backend
 /// A task runs 200 polls of 500 us in one turn of its worker, and it uses the driver in each poll. The
 /// other worker is parked, and it gets the bytes of another stream within 20 ms after they come. The
 /// first receive of that stream ran at the busy worker. On Linux, the event that started the busy
-/// task woke the one worker that read the readiness queue (R432).
+/// task woke the one worker that read the readiness queue.
 fn a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_worker(backend: Backend) {
     /// The exchanges before the long turn. Both workers wait before each one, and its short polls
     /// bring the mean time of a poll far below the limit of the wake rule. So the reader runs the
@@ -1514,7 +1514,7 @@ fn the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_pee
     assert_matches!(server.join_blocking(), Ok(bytes) if bytes == b"after");
 }
 
-/// R412: each call of the movable IPC types runs while its task moves, with the outcome of the
+/// Each call of the movable IPC types runs while its task moves, with the outcome of the
 /// local types. The accept and the receive start at one worker and end on the other one, while the
 /// peer of the standard library connects and sends only after the task moved.
 fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
@@ -1632,7 +1632,7 @@ fn movable_pipes_refuse_synchronous_handles_before_the_first_operation() {
         .unwrap();
 }
 
-/// R412: each call of the movable pipe ends runs while its task moves, with the outcome of the
+/// Each call of the movable pipe ends runs while its task moves, with the outcome of the
 /// local types. The receive and the send start at one worker and end on the other one: the test
 /// thread writes the bytes of the receive, and reads the bytes of the send, only after the task
 /// moved. The send has more bytes than a pipe holds, so it waits for the reader. Its count
@@ -1714,7 +1714,7 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     assert!(all.len() == 1 << 20 && all.iter().all(|&byte| byte == 8));
 }
 
-/// R543: on IOCP, when the port of a worker cannot wait for the event of a send on a socket of
+/// On IOCP, when the port of a worker cannot wait for the event of a send on a socket of
 /// the port of the other worker, it keeps the send and looks at its event at each turn. The send
 /// waits while the peer reads nothing, the worker runs its timers meanwhile, and the send then ends
 /// with each byte, with no abort of the connection: the next send works.
@@ -1770,7 +1770,7 @@ fn a_send_whose_event_the_port_cannot_wait_for_ends_with_its_count_and_no_abort(
     assert!(body.iter().all(|&byte| byte == 7));
 }
 
-/// The gap of rsnetwork N319, on a movable task: as
+/// On a movable task: as
 /// `a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls`, and the receive that
 /// waits ends after the task moved to the other worker.
 fn a_movable_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend: Backend) {
@@ -1811,7 +1811,7 @@ fn a_movable_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend:
     assert!(matches!(task.join_blocking(), Ok(())));
 }
 
-/// R412: each call of a movable UDP socket runs while its task moves, with the outcome of the local
+/// Each call of a movable UDP socket runs while its task moves, with the outcome of the local
 /// type. The receive starts at one worker and ends on the other one, with the source of the
 /// datagram, while the peer of the standard library sends only after the task moved. A send, a
 /// batch, and the halves then run on the other worker, and a datagram longer than its buffer gives
@@ -1955,7 +1955,7 @@ async fn within<F: Future + Unpin>(mut future: F) -> F::Output {
     }
 }
 
-/// R412 and R541: each call of a movable file and directory runs while its task moves, with the
+/// Each call of a movable file and directory runs while its task moves, with the
 /// outcome of the local types. A write starts at the worker of the open and ends on the other
 /// worker. The home test: while the worker of the open stays blocked, a write and a read of the
 /// file on the other worker end, because each operation runs at the driver of the worker that
@@ -2110,7 +2110,7 @@ fn the_close_of_a_movable_file_waits_for_the_operations_of_each_home(backend: Ba
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
-/// R541: on macOS and Windows, a preallocation runs alone on its movable file. It waits for a write
+/// On macOS and Windows, a preallocation runs alone on its movable file. It waits for a write
 /// that runs at another home, and a write that starts after it waits until it ends. The worker of
 /// the first write stays blocked, so that write runs until the block ends, while the preallocation
 /// and the second write wait on the other worker, which turns its driver.
@@ -2255,7 +2255,7 @@ fn a_movable_pipe_budget_refusal_preserves_the_running_child(backend: Backend) {
     assert_eq!(budget.available(), budget.bound());
 }
 
-/// R412: each call of a movable child runs while its task moves, with the outcome of the local
+/// Each call of a movable child runs while its task moves, with the outcome of the local
 /// type. The home of each child is the worker that spawns it. The wait starts there and gives the
 /// status on the other worker, while the pipe ends of the child move with the task. Each kill
 /// runs on the other worker while the home is blocked, so it needs no turn of the home.
@@ -2314,7 +2314,7 @@ fn a_movable_child_runs_each_call_while_its_task_moves(backend: Backend) {
     assert_matches!(task.join_blocking(), Ok(()));
 }
 
-/// R412: a movable task adopts a child that it started, on Linux the process descriptor of one,
+/// A movable task adopts a child that it started, on Linux the process descriptor of one,
 /// and on Windows the process handle of one, and each one gives its status on the other worker. A
 /// close of a child with `End::Kill` kills it at its home, which then reaps it, also while the task
 /// runs on the other worker.
@@ -2422,7 +2422,7 @@ async fn signal_reports_elsewhere(signal: Signal, receiving: impl FnOnce()) -> b
     elsewhere(home, receive).await.0.is_ok()
 }
 
-/// R412: a signal stream of a movable task reports on the other worker, while the worker that
+/// A signal stream of a movable task reports on the other worker, while the worker that
 /// registered it is its home. The wait starts at that worker, the task moves, and the test thread
 /// raises the signal only then: its handler writes the wake descriptor of the home, and the turn of
 /// the home wakes the task. `SIGWINCH` ends no process by default.
@@ -2443,7 +2443,7 @@ fn a_movable_signal_stream_reports_on_the_other_worker(backend: Backend) {
     assert_matches!(task.join_blocking(), Ok(true));
 }
 
-/// R539: a signal stream of a movable task reports a console control event on the other worker,
+/// A signal stream of a movable task reports a console control event on the other worker,
 /// while the worker that registered it is its home. A console control event reaches each process of
 /// a process group, so the stream is in a child that leads a group of its own: the test binary
 /// again, which runs the movable task and ends with 0 when its stream reported the Ctrl-Break.

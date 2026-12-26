@@ -1118,7 +1118,7 @@ unsafe fn release_aligned(data: *const (), ptr: core::ptr::NonNull<u8>, capacity
 /// On Windows, a dropped write that returns pending keeps its lease until its packet. A write
 /// with no cache inside the length of the file goes to the device, so its call returns pending.
 /// While the control holds its packet, turns of the driver release nothing. The release comes
-/// after the packet in the release record (R203).
+/// after the packet in the release record.
 #[cfg(target_os = "windows")]
 pub(in crate::driver) fn a_dropped_write_that_returns_pending_keeps_its_lease_until_its_packet(backend: Backend) {
     const LEN: usize = 1 << 16;
@@ -1572,7 +1572,7 @@ fn file_syncs(backend: Backend, expected: Result<(), io::ErrorKind>) {
     worker_syncs(driver.report().backend(), &scratch, expected);
 }
 
-/// R512. Pass the mount path to each worker. Only the test thread has `VOLUME`.
+/// Pass the mount path to each worker. Only the test thread has `VOLUME`.
 #[cfg(movable_io)]
 fn worker_syncs(backend: crate::driver::Backend, scratch: &Scratch, expected: Result<(), io::ErrorKind>) {
     use crate::runtime::{Runtime, WorkerId};
@@ -1621,7 +1621,7 @@ fn worker_syncs(backend: crate::driver::Backend, scratch: &Scratch, expected: Re
     }
 }
 
-/// R533: many syncs of one file that start together each end with `Ok`, in two flushes: the
+/// Many syncs of one file that start together each end with `Ok`, in two flushes: the
 /// first, and one that serves each sync that waited for it.
 pub(in crate::driver) fn syncs_that_start_together_each_end(backend: Backend) {
     let scratch = Scratch::new("together");
@@ -1634,7 +1634,7 @@ pub(in crate::driver) fn syncs_that_start_together_each_end(backend: Backend) {
     }
 }
 
-/// R533: a sync that starts while a flush of its file runs waits for the next flush, so it covers
+/// A sync that starts while a flush of its file runs waits for the next flush, so it covers
 /// each write that ended before it started. A group commit that gives it the result of the flush
 /// that ran at its start ends it in the turn that ends that flush, and fails.
 pub(in crate::driver) fn a_sync_that_starts_during_a_flush_waits_for_the_next_one(backend: Backend) {

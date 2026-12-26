@@ -143,13 +143,14 @@
 //!   - Half-close: `a_half_close_ends_the_peer_receive_at_the_sent_count_and_local_receives_go_on`
 //!     and `a_half_close_on_a_failed_write_direction_sends_no_end_of_stream`.
 //!   - Zero-copy sends and their release notices have the ownership cases above.
+//!   - A listener group for each worker, in `local::tests`:
+//!     `a_tcp_group_of_four_workers_accepts_connections_on_each_worker`.
 //! - The timed wait of a loop that owns the driver:
 //!   `a_timed_wait_with_no_work_ends_at_its_deadline_on_its_clock`,
 //!   `a_timed_wait_whose_deadline_passed_does_not_block`,
 //!   `a_completion_ends_a_timed_wait_before_its_deadline`,
 //!   `a_wake_ends_a_timed_wait_before_its_deadline`, and, on Linux and macOS,
 //!   `signals_do_not_delay_the_deadline_of_a_timed_wait`.
-//!   - A listener group for each worker: no case before the local workers of R307.
 //! - IPC stream
 //!   - Bind with mode 0600: `the_socket_file_of_an_ipc_listener_has_mode_0600_when_its_bind_ends`.
 //!   - Bind on an existing path:

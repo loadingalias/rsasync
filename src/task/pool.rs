@@ -49,12 +49,12 @@
 //! of that worker takes its list, no other worker steals from that list or counts it as work in a
 //! search (`GIVEN`): the worker of the spawn is idle when its task ends its poll, and it would take
 //! the task back before the woken worker runs. So the first poll, and the first operations of the
-//! task, run at the driver of that worker (R426).
+//! task, run at the driver of that worker.
 //!
 //! # The readiness queue
 //!
 //! On Linux, the workers share one queue with the readiness events of the movable sockets
-//! (`driver::ReadyQueue`, R432). Only the worker that holds the seat reads it (`Pool::sit`). A worker
+//! (`driver::ReadyQueue`). Only the worker that holds the seat reads it (`Pool::sit`). A worker
 //! with work asks for the seat at each drive and looks with no wait. A worker that parks waits in the
 //! queue when it gets the seat, and else in its own driver. The holder leaves the seat before it wakes
 //! the tasks of its events, so another worker can read the queue while those tasks run. Each worker
@@ -74,7 +74,7 @@
 //! a queue whose head stayed since the last look while it held a task made that task wait a whole
 //! interval, and the monitor wakes a parked worker at once, which steals it. A task that came after
 //! the last look stays with its worker, which can run it next. So a ready task waits at most two
-//! intervals for a busy worker while a worker is parked (R425, R427). When no worker came back from
+//! intervals for a busy worker while a worker is parked. When no worker came back from
 //! its park for `IDLE_LOOKS` intervals, the monitor marks the pool idle and waits with no deadline,
 //! and the first worker that comes back ends the mark and wakes it.
 //!
@@ -83,12 +83,12 @@
 //! Only a worker turns its driver, so a completion of its ring or poller waits while that worker
 //! holds its thread in a long poll or a long turn. The monitor also counts the drives of each worker:
 //! the driver of a worker that ran for `STALE` with no drive waited that long. A call that a poll
-//! makes to its driver takes no completion, so it does not count (R432). The monitor then gives the
+//! makes to its driver takes no completion, so it does not count. The monitor then gives the
 //! lane of the driver to the first worker that drives or parks, and it wakes a parked worker for it.
 //! That worker turns the driver under its gate (`Pool::harvest`), when the busy worker does not use
 //! it. While the worker does not drive, each look gives its driver to a harvest again. Each
 //! completion of the turn wakes its movable task into the queue of the harvester, and a local task
-//! of the busy worker through the remote word of its owner (R537).
+//! of the busy worker through the remote word of its owner.
 //!
 //! # Admission and close
 //!
@@ -139,14 +139,14 @@ const TURN_TASKS: u32 = deque::CAPACITY;
 const SAMPLE_POLLS: u32 = 13;
 /// The nanoseconds of queued work, for each worker that runs, above which a worker wakes a parked
 /// one (`Shared::share`). A lower value costs more CPU for each request, and a higher one raises
-/// p99 (R432).
+/// p99.
 const WAKE_WORK: u32 = 20_000;
 /// The nanoseconds of work that one look at the readiness queue takes at most, by the mean time of a
-/// poll. Without this limit, one worker took 64 polls of 50 µs, and the last one waited for 3 ms (R432).
+/// poll. Without this limit, one worker took 64 polls of 50 µs, and the last one waited for 3 ms.
 #[cfg(any(all(movable_io, linux_kernel), all(test, loom)))]
 const LOOK_WORK: u32 = 10 * WAKE_WORK;
 /// The full looks in a row at the readiness queue after which its reader wakes a parked worker. Two
-/// gave the same p99 with more CPU for each request, and four gave a higher p99 (R432).
+/// gave the same p99 with more CPU for each request, and four gave a higher p99.
 #[cfg(any(all(movable_io, linux_kernel), all(test, loom)))]
 const FULL_LOOKS: u32 = 3;
 /// The interval of the looks of the monitor while a worker runs. A task that stays at the head of
@@ -156,7 +156,7 @@ const FULL_LOOKS: u32 = 3;
 const INTERVAL: core::time::Duration = core::time::Duration::from_millis(1);
 /// The intervals in a row in which no worker came back from its park, after which the monitor
 /// waits with no deadline until a worker runs again. Fewer let a light load that parks each worker
-/// between its requests pay a wake of the monitor for each request (R425).
+/// between its requests pay a wake of the monitor for each request.
 const IDLE_LOOKS: u32 = 4;
 /// The nanoseconds in which a worker runs and does not drive, after which the monitor wants its
 /// driver harvested: one interval of the looks.
@@ -302,7 +302,7 @@ struct Lane {
 impl Lane {
     /// Whether a steal takes the one task of this worker: the worker did not take the head of its
     /// queue since the last look of the monitor. Else the newest task stays with its worker, where
-    /// its memory is, and a task behind a long poll still moves (R427). From two tasks, the older
+    /// its memory is, and a task behind a long poll still moves. From two tasks, the older
     /// half holds the head, so a steal moves a stuck head with no look.
     fn stuck(&self) -> bool {
         // Ordering: `Relaxed`: both are hints, and the steal reads the queue again.
@@ -649,7 +649,7 @@ impl Shared {
 
     /// Whether worker `lane`, which has no task, reads the readiness queue before it steals. A
     /// thief shares one batch of events with its victim while the next events wait, so the pool
-    /// took fewer events than came (R432). After a look with no event, and for a task that the
+    /// took fewer events than came. After a look with no event, and for a task that the
     /// monitor found, the worker steals.
     fn reads_first(&self, lane: u32) -> bool {
         // Ordering: `Relaxed`: hints.
@@ -757,7 +757,7 @@ impl Pool {
     pub(crate) fn new(budget: &Budget, slots: u32, domains: &[Option<u32>], poll_budget: u32) -> Result<Self, Error> {
         // Before the threads of the runtime start, and before any harvest: the first heavy barrier
         // of a harvest would wait for the registration of the process, which in a process of one
-        // thread costs no grace period of the kernel (R537).
+        // thread costs no grace period of the kernel.
         super::gate::prepare();
         let lanes = u32::try_from(domains.len()).map_err(|_| Error::Allocation)?;
         assert!(lanes > 0 && slots > 0, "a pool has a worker and a slot");

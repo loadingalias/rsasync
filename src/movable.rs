@@ -1316,7 +1316,7 @@ fn poll_kept<T>(
 type Start = fn(&mut Direction, &mut driver::Driver, &PlainFd, Backing) -> Result<(), Refused<Backing>>;
 
 /// The calls of a receive that gives `T`: the start of its operation, the output of that operation,
-/// and on Linux the call of the socket of a receive that waits for readiness (R429).
+/// and on Linux the call of the socket of a receive that waits for readiness.
 struct Receive<T> {
     start: Start,
     output: fn(i32, &mut Held) -> Option<T>,
@@ -1470,7 +1470,7 @@ enum Place<'a, T> {
     Owned(Direction),
     Single(Single),
     /// A receive that waits for readiness, with no operation: it calls the socket on the thread
-    /// that polls it (R429). It keeps its direction, so no other operation starts there.
+    /// that polls it. It keeps its direction, so no other operation starts there.
     #[cfg(linux_kernel)]
     Ready {
         direction: &'a mut Direction,
@@ -1579,7 +1579,7 @@ impl<T> Operation<'static, T> {
     }
 }
 
-/// Polls a receive that waits for readiness (R429): it takes the mark of readable data and calls
+/// Polls a receive that waits for readiness: it takes the mark of readable data and calls
 /// the socket on this thread, until the call gives data, the end of the stream, or an error. A
 /// cancel ends it with `ECANCELED`, and the kernel never held its buffer.
 #[cfg(linux_kernel)]

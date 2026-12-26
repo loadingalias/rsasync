@@ -1791,7 +1791,7 @@ fn a_plan_with_more_workers_than_cpus_refuses_unless_the_builder_allows_oversubs
 }
 
 /// The monitor of an idle movable pool waits with no deadline: after the last task ended, its CPU
-/// time stops growing, and then it does not grow in 100 ms (R427).
+/// time stops growing, and then it does not grow in 100 ms.
 #[test]
 #[cfg(all(unix, feature = "movable"))]
 fn the_monitor_of_an_idle_movable_pool_uses_no_cpu() {

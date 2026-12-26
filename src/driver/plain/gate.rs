@@ -1,4 +1,4 @@
-//! The gate of a movable file on macOS and Windows (R541). A preallocation there is more than one
+//! The gate of a movable file on macOS and Windows. A preallocation there is more than one
 //! call (`file::Op::Alone`), so it runs alone on its file: it starts when each other operation of
 //! the file ended, at each home, and each later operation waits until it ends. Each operation
 //! passes the gate at its home before its submission or its job, and leaves it at its terminal

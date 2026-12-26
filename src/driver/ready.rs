@@ -1,4 +1,4 @@
-//! The readiness queue that the workers of a movable pool share on Linux (R432): one epoll instance
+//! The readiness queue that the workers of a movable pool share on Linux: one epoll instance
 //! with the sockets of the pool, and with the ring, or the poller, of each worker.
 //!
 //! # Sockets

@@ -352,9 +352,8 @@ fn standard(file: sys::Handle) -> Result<sys::FileStandardInfo, i32> {
 }
 
 /// The file system whose flush of a directory makes its creates, renames, and unlinks durable:
-/// NTFS. MS-FSA 2.1.5.7 (Appendix A, note 80) states it for NTFS only, and a power-loss test of
-/// R511 on Windows Server 2025 kept each name that a flush of its directory made durable (selected
-/// on 2026-11-26, the user).
+/// NTFS. MS-FSA 2.1.5.7 (Appendix A, note 80) states it for NTFS only, and a power-loss test on
+/// Windows Server 2025 kept each name that a flush of its directory made durable.
 const NAMESPACE: &[u16] = &[b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16];
 
 /// The UTF-16 units of the name of a file system that [`namespace`] reads (`MAX_PATH + 1`).

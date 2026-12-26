@@ -1498,8 +1498,8 @@ fn synced(fd: RawFd, written: i32, durable: bool, command: c_int) -> Result<i32,
 }
 
 /// The file systems of macOS whose sync of a directory makes its creates, renames, and unlinks
-/// durable: APFS and HFS+, which journal them (selected on 2026-11-26, the user). No source states
-/// it for another file system, such as exFAT, where `F_FULLFSYNC` of a directory also succeeds.
+/// durable: APFS and HFS+, which journal them. No source states it for another file system, such as
+/// exFAT, where `F_FULLFSYNC` of a directory also succeeds.
 #[cfg(target_vendor = "apple")]
 const NAMESPACES: [&[u8]; 2] = [b"apfs", b"hfs"];
 

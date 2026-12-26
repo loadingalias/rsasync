@@ -155,7 +155,7 @@ pub(crate) struct Descriptor {
     #[cfg(target_vendor = "apple")]
     mark: super::poller::Mark,
     /// The place of a socket in the readiness queue of a movable pool, from its first receive on a
-    /// worker of the pool (R432).
+    /// worker of the pool.
     #[cfg(linux_kernel)]
     registration: std::sync::OnceLock<super::ready::Registration>,
     /// The socket came from the user, who can hold another descriptor of it.
@@ -766,7 +766,7 @@ impl Chain {
     }
 }
 
-/// The send queue of the write direction of a movable stream (R421), which each worker reads.
+/// The send queue of the write direction of a movable stream, which each worker reads.
 /// A worker admits a region or a part under its lock. One drain at a time sends them: one
 /// operation with no future ([`Kind::Queued`]) at the home where an admission started it. After each
 /// send of the kernel, the end of the send takes what waits next, and the operation goes again, at
@@ -1371,7 +1371,7 @@ impl Direction {
     }
 
     /// Whether a receive of `fd` calls the socket with no wait and waits for its readiness, with no
-    /// operation: an idle read direction of a socket in the readiness queue of a pool (R432).
+    /// operation: an idle read direction of a socket in the readiness queue of a pool.
     #[cfg(linux_kernel)]
     #[inline]
     pub(crate) fn waits_ready(&self, driver: &Driver, fd: &PlainFd) -> bool {
@@ -1381,7 +1381,7 @@ impl Direction {
     /// Starts a send of `lease` on `socket`, with `driver` as its home: one send of the kernel
     /// ([`Kind::Send`]), or each byte of the lease ([`Kind::SendAll`]). A stream that takes each
     /// byte of an idle direction with no wait ends the send in this call: it gives the output of
-    /// the send, and the driver records no operation (R429). A part of the bytes ends a
+    /// the send, and the driver records no operation. A part of the bytes ends a
     /// [`Kind::Send`] at once too, as an operation, so that a drop of its future owes that count as
     /// a short send does. The operation of a [`Kind::SendAll`] sends the rest. An error of the
     /// stream ends each kind in the same way: a second call can give another error.
@@ -1866,7 +1866,7 @@ fn step(held: &mut Held, kind: Kind, polls: bool, cx: &Context<'_>, copied: &mut
     )
 }
 
-/// Receives into `loan` from the stream `fd` with no wait, on this thread (R429). Gives the output of
+/// Receives into `loan` from the stream `fd` with no wait, on this thread. Gives the output of
 /// the receive, or `None` when no data waits.
 #[cfg(linux_kernel)]
 #[inline]

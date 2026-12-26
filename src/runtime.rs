@@ -1053,7 +1053,7 @@ impl Drop for Runtime {
         // A backstop: the teardown of each worker comes at once.
         self.close(Drain::Now);
         for (index, worker) in (0..).zip(core::mem::take(&mut self.workers)) {
-            // The drop is a backstop: the shutdown of R305 reports these outcomes.
+            // `Runtime::shutdown` reports these outcomes.
             let _outcome = join(index, worker.thread);
         }
         // After the workers, whose tasks and drivers submit to them.

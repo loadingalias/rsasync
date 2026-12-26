@@ -1,5 +1,5 @@
 //! The named risk: a harvest uses the value while its owner uses it, also while the owner
-//! withdraws the value before its end (R537).
+//! withdraws the value before its end.
 
 use loom::cell::UnsafeCell;
 

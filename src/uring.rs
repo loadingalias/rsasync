@@ -7,7 +7,7 @@
 //! `IORING_ENTER_GETEVENTS`. `IORING_SETUP_TASKRUN_FLAG` makes the kernel show such work in the ring
 //! flags: see [`Ring::needs_enter`]. A ring of a movable worker has none of these flags
 //! ([`Issuers::Any`]): the kernel posts a completion while the owner runs, and a parked worker can
-//! turn the ring under the gate of the pool while its owner runs a long poll (R537). [`Ring`] is not
+//! turn the ring under the gate of the pool while its owner runs a long poll. [`Ring`] is not
 //! `Send`: only that gate gives it to another thread, one at a time.
 //!
 //! The kernel reads and writes the head, tail, and flag words of the mapping while the ring exists.

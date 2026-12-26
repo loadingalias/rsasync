@@ -123,7 +123,7 @@ pub(crate) fn thread_waker() -> core::task::Waker {
 pub(crate) fn spin<R>(mut look: impl FnMut() -> Poll<R>) -> Poll<R> {
     const LONGEST: Duration = Duration::from_micros(5);
     /// 80 to 360 ns. More looks take the cache lines from the thread that the wait is for, and fewer looks
-    /// see its change later (R806).
+    /// see its change later.
     const HINTS: u32 = 8;
     let once = cfg!(all(test, loom)) || replaying();
     let mut start = None;

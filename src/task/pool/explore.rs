@@ -1,10 +1,10 @@
 //! The named risks: a worker steals a task while another worker polls it, or the location of a
 //! task is not the worker that polls it; a close that races a spawn leaves the task uncancelled, or
 //! the pool does not end; a cancel from another thread that races the turns of two workers is lost;
-//! the monitor waits with no deadline while a worker runs, and no worker wakes it (R427); a balance
+//! the monitor waits with no deadline while a worker runs, and no worker wakes it; a balance
 //! that races the return of a worker from its park leaves its mark with no worker on its way, so no
-//! later balance wakes a parked worker (R428); each worker waits, and none of them reads the
-//! readiness queue (R432); a wake of a scheduled task publishes nothing, and the poll that follows misses
+//! later balance wakes a parked worker; each worker waits, and none of them reads the
+//! readiness queue; a wake of a scheduled task publishes nothing, and the poll that follows misses
 //! its event.
 
 use core::cell::Cell;

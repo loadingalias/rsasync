@@ -144,7 +144,7 @@ fn the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection(backend:
     assert_eq!(next.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 }
 
-/// R419, through the local API on io_uring: the peer reads nothing, the stream admits distinct
+/// Through the local API on io_uring: the peer reads nothing, the stream admits distinct
 /// regions while its queue has room, and the kernel takes only a prefix. Then the task makes no
 /// call on the stream while the peer reads again: the peer reads each admitted byte once and in
 /// order, and the accepted prefix is the admitted length.
@@ -221,7 +221,7 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backe
         .unwrap();
 }
 
-/// R328: a send of the send queue keeps its lease until the kernel took its last byte, also as the
+/// A send of the send queue keeps its lease until the kernel took its last byte, also as the
 /// send of the record on io_uring. The lease is the one slot of a pool, and the peer reads nothing,
 /// so the kernel takes only a prefix: while the send runs, the pool has no free slot. After the
 /// peer reads each byte, the slot is free again, and the peer read the bytes of the lease in order.
@@ -476,7 +476,7 @@ fn a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte(backe
         .unwrap();
 }
 
-/// R424: a task waits in the poll form of a selected receive of a stream that it shares, and it
+/// A task waits in the poll form of a selected receive of a stream that it shares, and it
 /// borrows the stream only in each poll. While it waits, the root admits a region to the send queue
 /// of the same stream, and the peer reads it. The bytes of the peer then wake the task, which takes
 /// them in its second poll: the stream kept the receive and its waiter, and the admission did not
@@ -550,11 +550,11 @@ fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backe
     }
 }
 
-/// The gap of rsnetwork N319: a task that owns a UDP socket across its polls, as a QUIC driver
-/// does, keeps a receive and a batch send in flight on it and borrows it only in each poll. The
-/// socket keeps the receive while the send runs, each datagram of the batch reaches a receive, and
-/// the batch comes back for the next send. A poll form that ends its receive at `Pending` has no
-/// buffer for its next poll and refuses.
+/// A task that owns a UDP socket across its polls, as a QUIC driver does, keeps a receive and a
+/// batch send in flight on it and borrows it only in each poll. The socket keeps the receive while
+/// the send runs, each datagram of the batch reaches a receive, and the batch comes back for the
+/// next send. A poll form that ends its receive at `Pending` has no buffer for its next poll and
+/// refuses.
 fn a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))

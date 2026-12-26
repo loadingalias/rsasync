@@ -110,9 +110,8 @@ use crate::sync::{Arc, Guard, Mutex, arc_size, try_arc};
 use crate::wait::block;
 use crate::wait::list::{Join, List, Node, attempt, serve};
 
-/// The most values above the capacity: each is for a receiver that waits (module docs). In the cell of
-/// R806 with 4 senders, 4 receivers, and one slot, 4 take 0.4 times the time of none, and 16 save no
-/// more.
+/// The most values above the capacity: each is for a receiver that waits (module docs). With
+/// 4 senders, 4 receivers, and one slot, 4 take 0.4 times the time of none, and 16 save no more.
 const EXTRA: usize = 4;
 
 struct Shared<T> {

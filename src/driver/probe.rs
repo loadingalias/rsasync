@@ -42,8 +42,8 @@
 //!
 //! The probe does not test that path, because the only ring poll of an eventfd is the poll of the
 //! wake descriptor in `Driver::wait`, and no signal of the kernel has to reach a host through it:
-//! each writer that wakes a host reactor writes the wake descriptor itself. R531 measured the
-//! path on Linux 7.0.14 with a second `eventfd` that only the ring polled: the first wake reached
+//! each writer that wakes a host reactor writes the wake descriptor itself. A test of the
+//! path on Linux 7.0.14 had a second `eventfd` that only the ring polled: the first wake reached
 //! the wake descriptor 11 ms late, and the second one never. A ring operation that polls a
 //! caller's descriptor or another eventfd makes this path matter, and the probe must then test
 //! it.

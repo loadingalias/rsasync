@@ -1,6 +1,6 @@
 //! The use of a value by its owner thread, and its harvest by another thread while the owner does
 //! not use it: the driver of a movable worker, which a parked worker turns while that worker runs
-//! a long poll (R537).
+//! a long poll.
 //!
 //! The owner pays no read-modify-write and no fence of the CPU for a use on Linux. Only the owner
 //! writes the use flag: it sets the flag, makes a light barrier, and loads the claim. A harvester

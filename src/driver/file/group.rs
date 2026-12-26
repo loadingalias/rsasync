@@ -1,4 +1,4 @@
-//! The group commit of the syncs of a file (R533): a sync that starts while a flush of its file
+//! The group commit of the syncs of a file: a sync that starts while a flush of its file
 //! runs waits for the next flush, and that one flush serves each sync that waits. So each sync
 //! covers each write that ended before it started, and the count of flushes is at most the count
 //! of batches.

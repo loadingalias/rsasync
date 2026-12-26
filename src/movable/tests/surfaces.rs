@@ -1,4 +1,4 @@
-//! R413: the close cases of the driver suites (`driver::suite`) through the stream types of a task,
+//! The close cases of the driver suites (`driver::suite`) through the stream types of a task,
 //! written once and run on two surfaces, on each backend: the local types in the root of
 //! `block_on`, and the movable types in a movable task. Both surfaces have the same calls, so one
 //! body serves both, as Tokio runs one test body on each scheduler. On the movable surface, the task

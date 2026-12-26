@@ -1,8 +1,8 @@
 //! The named risks: an operation that runs alone on a movable file runs beside another operation of
-//! the file, and a change of the gate that lets an operation pass wakes no home that waits for it
-//! (R541). An operation touches the data of its file while it is in the gate: it writes when it
-//! runs alone, and it reads when it runs shared, so loom reports two operations that overlap as a
-//! data race. After the join, an operation that waits polls again only when a wake reached it.
+//! the file, and a change of the gate that lets an operation pass wakes no home that waits for it.
+//! An operation touches the data of its file while it is in the gate: it writes when it runs alone,
+//! and it reads when it runs shared, so loom reports two operations that overlap as a data race.
+//! After the join, an operation that waits polls again only when a wake reached it.
 
 use alloc::sync::Arc as StdArc;
 use core::num::NonZeroU64;

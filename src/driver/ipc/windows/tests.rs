@@ -136,7 +136,7 @@ const WAITING: usize = 1 << 20;
 /// at its packet with each byte. The reader then reads exactly those bytes, followed by the bytes of
 /// a next write, and a receive on the IPC stream works. A close of a write that waits, whose future
 /// dropped, ends and reports the count that the write owes. Each outcome is a fact of the system, so
-/// the case prints it (R542).
+/// the case prints it.
 pub(in crate::driver) fn a_cancel_of_a_named_pipe_write_in_the_kernel_gives_its_exact_count(backend: Backend) {
     let path = pipe("cancel-write");
     let mut driver = suite::driver(Config::new(), backend);
@@ -218,7 +218,7 @@ fn cancel_a_waiting_write<W: AsMut<WriteHalf> + ?Sized>(
         Poll::Ready(output) => output.unwrap(),
         Poll::Pending => drive(driver, send).unwrap(),
     };
-    std::println!("R542 {what}: the cancel ended the write before a read: {ended}; the result: {result:?}");
+    std::println!("{what}: the cancel ended the write before a read: {ended}; the result: {result:?}");
     assert_eq!(lease.initialized(), WAITING);
     let went = match result {
         Ok(count) => count,
@@ -238,7 +238,7 @@ fn owed(sent: SendCount, mut peer: fs::File, what: &str) {
     let mut read = Vec::new();
     peer.read_to_end(&mut read).unwrap();
     std::println!(
-        "R542 {what}: the close of a dropped write reported {sent:?}, and the reader read {} bytes",
+        "{what}: the close of a dropped write reported {sent:?}, and the reader read {} bytes",
         read.len()
     );
     match sent {

@@ -1,6 +1,6 @@
 //! The loads are the CPU time of one completion, in nanoseconds, and its bytes, with the sleep, the
-//! look, and the gather, and the completions that a gather takes. The measurements of R334 on two
-//! hosts gave the first six of them.
+//! look, and the gather, and the completions that a gather takes. Measurements on two hosts
+//! gave the first six of them.
 
 use core::time::Duration;
 
@@ -42,7 +42,7 @@ fn run(choice: &mut Choice, load: Load, percent: &[u64], epochs: usize, best: Wa
     used_best.count()
 }
 
-/// R334: after each change of the load, an owner finds the wait whose work costs the least CPU
+/// After each change of the load, an owner finds the wait whose work costs the least CPU
 /// time, and uses it for all but a small part of its work. A wait that stays from an earlier load
 /// costs up to twice the CPU time of the correct one.
 #[test]
@@ -73,7 +73,7 @@ fn the_owner_uses_the_wait_whose_work_costs_the_least() {
     }
 }
 
-/// R804: the epochs of one load do not cost the same. The percentages are seven epochs in a row of
+/// The epochs of one load do not cost the same. The percentages are seven epochs in a row of
 /// [`READS`]. An owner that left its gather after each such change slept for half of its time, and a
 /// sleep costs 17% more.
 #[test]
@@ -84,7 +84,7 @@ fn the_owner_keeps_its_gather_while_the_cost_of_an_epoch_varies() {
     assert!(in_gather >= 9_800, "{in_gather} of 10,000 epochs");
 }
 
-/// R804: a gather holds back the reads of a drive for at most an eighth of them. It holds back a
+/// A gather holds back the reads of a drive for at most an eighth of them. It holds back a
 /// request of a connection beside them for the 5 µs of each gather, but for one in 1,024 completions.
 #[test]
 fn a_gather_waits_for_an_eighth_of_the_reads_and_not_beside_requests() {
@@ -110,8 +110,8 @@ fn a_gather_waits_for_an_eighth_of_the_reads_and_not_beside_requests() {
     assert_eq!(idle.gather_until(32), short, "a request in 1,024 completions");
 }
 
-/// The limit of a file wait follows the prediction of the `menu` governor of Linux. The sleeps are the
-/// means of R804 on an i7ie.2xlarge. At a depth of 32, each timer only costs CPU time. At a depth of
+/// The limit of a file wait follows the prediction of the `menu` governor of Linux. The sleeps are
+/// means that an i7ie.2xlarge gave. At a depth of 32, each timer only costs CPU time. At a depth of
 /// 1, a wait with no timer reached C6 and gave a p99 of 340 µs, not 95 µs.
 #[test]
 fn the_file_limit_applies_only_while_the_sleeps_are_long() {

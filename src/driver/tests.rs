@@ -535,7 +535,7 @@ fn a_turn_enters_the_kernel_for_deferred_work_with_nothing_to_submit() {
     assert_matches!(block_on(future), Ok((Ok(1), _)));
 }
 
-/// R334: the kernel adds deferred work before it sets the flag of that work. When a driver runs the
+/// The kernel adds deferred work before it sets the flag of that work. When a driver runs the
 /// work between the two, the flag stays with no work. The loop "turn again while work remains" then
 /// still comes to its wait. It used a whole CPU until the next work.
 #[test]
@@ -969,7 +969,7 @@ fn the_probe_finds_the_eventfd_defect_on_the_kernels_that_have_it() {
     }
 }
 
-/// R530: a ring registers its wake descriptor at its first use, so the kernel signalled nothing
+/// A ring registers its wake descriptor at its first use, so the kernel signalled nothing
 /// for the work that came before. The descriptor is readable at that first use, and the turn of
 /// the reactor then takes that work. Here, the bytes of the receive come before the first use.
 #[test]
@@ -986,7 +986,7 @@ fn the_wake_descriptor_is_readable_at_its_first_use_for_the_work_that_came_befor
     assert_eq!((count.unwrap(), bytes.bytes()), (5, &b"early"[..]));
 }
 
-/// R531: each wake of another thread writes the wake descriptor itself, so it reaches the reactor
+/// Each wake of another thread writes the wake descriptor itself, so it reaches the reactor
 /// of a host at once, with no flag, also after a turn took a wake before it. A second descriptor
 /// that only the ring polls does not do this: the kernel defers the signal of the wake descriptor
 /// for that poll, and on Linux 7.0.14 it gave the first wake 11 ms late and the second one never.
@@ -1015,7 +1015,7 @@ fn each_wake_of_another_thread_makes_the_wake_descriptor_of_a_ring_readable() {
     }
 }
 
-/// R531: a host that uses the wake descriptor can also wait in the driver. The kernel then
+/// A host that uses the wake descriptor can also wait in the driver. The kernel then
 /// signals the descriptor that the wait polls, so a wait can end one time more for a completion.
 /// The waits do not spin: after a completion, a loop waits a few times in 100 ms with no work. A
 /// wake descriptor that no turn clears ends thousands of waits in that time.
@@ -1040,7 +1040,7 @@ fn the_waits_of_a_ring_whose_host_uses_the_wake_descriptor_do_not_spin() {
     assert!(waits <= 8, "the wait returned {waits} times in 100 ms");
 }
 
-/// R334: the owner of a ring changes how it waits with the cost of its work. After each amount of
+/// The owner of a ring changes how it waits with the cost of its work. After each amount of
 /// work, a wake of another thread ends its wait, and a wait with no work uses no CPU time: the
 /// owner of an idle server leaves its CPU to other work.
 #[test]
@@ -4233,7 +4233,7 @@ pub(in crate::driver) fn a_stream_that_nobody_reads_stops_no_other_receive(backe
     assert_eq!(drive(&mut driver, receive).unwrap().unwrap().bytes(), b"other");
 }
 
-/// R418: a selected receive that finds no free buffer, and a budget with no room, waits until a buffer
+/// A selected receive that finds no free buffer, and a budget with no room, waits until a buffer
 /// returns, with no `ENOBUFS`. Four streams hold each slot of a pool of 4, a fifth stream with data
 /// waits, and the drop of one held buffer on another thread, while the driver waits, ends the wait: the
 /// fifth receive gives its data.
@@ -4524,7 +4524,7 @@ pub(in crate::driver) fn the_send_queue_sends_each_admitted_region_once_in_order
     turn_a_while(&mut driver);
     let paused = accepted(&mut driver, &stream);
     // The loopback buffers of Windows take each of the 16 MiB, so only the other backends show a
-    // short send here; R512 measures the prefix on IOCP.
+    // short send here.
     #[cfg(unix)]
     assert!(paused > 0 && paused < end, "the kernel took {paused} of {end} bytes");
     #[cfg(target_os = "windows")]
@@ -5439,7 +5439,7 @@ fn deadline_after(clock: crate::clock::NativeClock, time: core::time::Duration) 
 /// A deadline that no case reaches: a wait that ends there fails its test at the time limit.
 const NEVER: core::time::Duration = core::time::Duration::from_secs(600);
 
-/// R532: a timed wait with no work ends at its deadline, never before it, on each clock: a ring
+/// A timed wait with no work ends at its deadline, never before it, on each clock: a ring
 /// wait returns after one entry, so an absolute timeout in the wrong unit ends it early. The case
 /// prints the lateness of 500 waits of 2 to 2.9 ms on each clock, the evidence of the bound on a
 /// quiet host. A timer on the wrong clock needs a suspend to show: the clocks differ only by the
@@ -5472,7 +5472,7 @@ pub(in crate::driver) fn a_timed_wait_with_no_work_ends_at_its_deadline_on_its_c
     }
 }
 
-/// R530: a deadline that passed gives no block, also with no work that could end a wait. A
+/// A deadline that passed gives no block, also with no work that could end a wait. A
 /// deadline of another clock refuses, and does not wait.
 pub(in crate::driver) fn a_timed_wait_whose_deadline_passed_does_not_block(backend: Backend) {
     let mut driver = suite::driver(Config::new(), backend);
@@ -5487,7 +5487,7 @@ pub(in crate::driver) fn a_timed_wait_whose_deadline_passed_does_not_block(backe
     assert_eq!(refused.kind(), ErrorKind::InvalidInput);
 }
 
-/// R530: a completion ends a timed wait before its deadline. The receive waits in the kernel
+/// A completion ends a timed wait before its deadline. The receive waits in the kernel
 /// when the peer sends.
 pub(in crate::driver) fn a_completion_ends_a_timed_wait_before_its_deadline(backend: Backend) {
     let mut driver = suite::driver(Config::new(), backend);
@@ -5515,7 +5515,7 @@ pub(in crate::driver) fn a_completion_ends_a_timed_wait_before_its_deadline(back
     drop(sender.join().unwrap());
 }
 
-/// R530: a wake from another thread ends a timed wait before its deadline, also when the wake
+/// A wake from another thread ends a timed wait before its deadline, also when the wake
 /// comes before the wait.
 pub(in crate::driver) fn a_wake_ends_a_timed_wait_before_its_deadline(backend: Backend) {
     let mut driver = suite::driver(Config::new(), backend);
@@ -5530,7 +5530,7 @@ pub(in crate::driver) fn a_wake_ends_a_timed_wait_before_its_deadline(backend: B
     waker.join().unwrap();
 }
 
-/// R530: handled signals that come faster than the time of a wait do not keep the loop past its
+/// Handled signals that come faster than the time of a wait do not keep the loop past its
 /// deadline. Each signal ends the wait in the kernel, and the next wait takes only the time that
 /// is left. A wait that takes its whole time again at each signal ends only after the last signal.
 #[cfg(unix)]

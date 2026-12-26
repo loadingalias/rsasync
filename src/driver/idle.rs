@@ -282,7 +282,7 @@ const SLEEP_MIN: Duration = Duration::from_micros(5);
 /// Sleeps of at most this time have a standard deviation of at most 20 µs.
 const SLEEP_EVEN: Duration = Duration::from_micros(40);
 /// The waits that the driver does not measure after one that did not sleep. A read of cached data ends in
-/// the call that submits it, and the two reads of the clock were 7% of its time (R706).
+/// the call that submits it, and the two reads of the clock were 7% of its time.
 const UNMEASURED: u8 = 15;
 
 /// Whether a wait for a file operation needs [`FILE_WAIT`]. The timer of that limit costs CPU time, so

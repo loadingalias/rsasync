@@ -128,7 +128,7 @@ Measure spawn, exit to resume, CPU per child, threads, other child polls and mem
 Require equal thread counts for one and 1,024 waiting children and zero unrelated wait polls at each exit.
 Allow 4 KiB per child in the supervisor after the fixed capacity charge. Report child processes separately.
 
-Preserve the method in Subrosa `174cf0e`. Include the 8 MiB root thread in the start time.
+Include the 8 MiB root thread in the start time.
 The median of 201 empty starts must be at most 500 µs.
 Use the median of 15 means of 2,000 yields and the median of 2,001 empty compute jobs. Each limit is 20 µs.
 For 2,001 job returns, sort wake times and use index 1,980 from zero. Require at most 50 µs.

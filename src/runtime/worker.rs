@@ -167,7 +167,7 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
     if let Some(buffers) = receive_buffers {
         match role {
             Role::Local(_) => buffers.provide(&mut driver, &budget, LocalPool::new)?,
-            // Another worker can turn this driver while a task of this worker drops a slot (R537).
+            // Another worker can turn this driver while a task of this worker drops a slot.
             #[cfg(feature = "movable")]
             Role::Movable(_) => ReceiveBuffers {
                 streams: None,

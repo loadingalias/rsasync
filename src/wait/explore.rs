@@ -127,12 +127,12 @@ fn a_publication_that_races_a_cancel_reaches_another_waiter() {
     });
 }
 
-/// The named risk of the readiness mark of a stream (R429): data that comes while the consumer
+/// The named risk of the readiness mark of a stream: data that comes while the consumer
 /// takes the mark, calls, and finds no data is lost, and the consumer waits with data in the
 /// socket and with no wake. The stream starts marked, as a new stream does. The data flag stands
 /// for the socket: only the consumer clears it, after it read it set, because loom 0.7 has no rule
-/// for the atomicity of a read-modify-write (the working log of R407). For the same reason the
-/// verdict reads no loom atomic after the join: the waker counts in a `std` atomic.
+/// for the atomicity of a read-modify-write. For the same reason the verdict reads no loom atomic
+/// after the join: the waker counts in a `std` atomic.
 #[test]
 fn data_that_races_a_take_and_a_failed_call_is_not_lost() {
     /// The wakes that reached the consumer.
@@ -179,7 +179,7 @@ fn data_that_races_a_take_and_a_failed_call_is_not_lost() {
     });
 }
 
-/// The named risk of a slot of the readiness queue (R432): a worker publishes an event of a closed
+/// The named risk of a slot of the readiness queue: a worker publishes an event of a closed
 /// stream while the slot goes to the next stream, and that stream takes the event for its own.
 #[test]
 fn a_publication_for_the_last_owner_of_a_mark_changes_nothing_for_the_next_owner() {

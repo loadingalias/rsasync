@@ -223,7 +223,7 @@ pub(crate) fn block<R>(mut step: impl FnMut(Option<&Waker>) -> Poll<R>) -> R {
 }
 
 /// A readiness mark and the waiter of its consumer: a slot of the readiness queue of a movable pool,
-/// which one socket after the other owns (R432). One word holds the generation of the owner, the bit
+/// which one socket after the other owns. One word holds the generation of the owner, the bit
 /// of an end, and the count of the publications. A publisher changes it with one compare-exchange
 /// that checks the generation, so an event of an earlier owner changes nothing and wakes nobody.
 ///
