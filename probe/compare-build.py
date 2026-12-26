@@ -134,7 +134,8 @@ def compare(records):
         upper = fmean(memory) + build["common"]["margin"](memory)
         cells[count] = dict(spawn=ratio(plain, "spawn_ns"), cpu=ratio(plain, build["cpu_counter"](identity)),
                             exit_to_resume=ratio(exits, "exit_ns"), uncharged_upper_bytes_per_child=upper,
-                            memory_pass=upper <= 4096,
+                            # The first launch touches whole pages, whoever launches. Its cost does not grow with the count.
+                            memory_pass=upper * count <= max(4096 * count, 64 << 10),
                             threads=[candidate["threads"] for candidate, _ in plain])
     threads = cells[1]["threads"] + cells[1024]["threads"]
     return dict(profile=identity, cells=cells, equal_threads=len(set(threads)) == 1)

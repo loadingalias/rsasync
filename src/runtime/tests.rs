@@ -1041,6 +1041,58 @@ fn a_start_that_the_allocator_refuses_gives_allocation() {
     }
 }
 
+/// In a control group with 64 MiB of memory, the default budget refuses work before the kernel kills
+/// the process, and a start refuses a budget above the limit. The child of this test runs in the group.
+#[test]
+#[cfg(linux_kernel)]
+#[ignore = "makes a control group, which needs root and a writable cgroup2 file system"]
+fn the_default_budget_refuses_work_below_the_memory_limit_of_a_control_group() {
+    const NAME: &str = "runtime::tests::the_default_budget_refuses_work_below_the_memory_limit_of_a_control_group";
+    const CHILD: &str = "RSASYNC_SMALL_GROUP_CHILD";
+    const LIMIT: u64 = 64 << 20;
+    if std::env::var_os(CHILD).is_some() {
+        let above = Budget::new(NonZeroU64::new(LIMIT + 1).unwrap());
+        let failure = Runtime::builder().budget(above).build().unwrap_err();
+        assert_matches!(
+            failure.cause(),
+            Cause::Plan(PlanError::BudgetAboveMemory { budget, memory: LIMIT }) if *budget == LIMIT + 1
+        );
+        let runtime = Runtime::builder().task_slots(4096).build().unwrap();
+        // Without a refusal, the tasks write 256 MiB.
+        let refused = runtime.block_on(async {
+            let mut tasks = Vec::new();
+            while tasks.len() < 4096 {
+                let task = spawn_local(async {
+                    let written = [1_u8; 64 << 10];
+                    pending::<()>().await;
+                    core::hint::black_box(&written);
+                });
+                match task {
+                    Ok(task) => tasks.push(task),
+                    Err(refused) => return Some(refused.reason()),
+                }
+                yield_now().await;
+            }
+            None
+        });
+        assert_matches!(refused, Ok(Some(Reason::Budget(_))));
+        return;
+    }
+    let group = std::path::PathBuf::from(alloc::format!("/sys/fs/cgroup/rsasync-test-{}", std::process::id()));
+    std::fs::create_dir(&group).expect("root makes a control group");
+    let _remove = core::mem::DropGuard::new(&group, |group| drop(std::fs::remove_dir(group)));
+    std::fs::write(group.join("memory.max"), alloc::format!("{LIMIT}")).unwrap();
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", "echo $$ > \"$0/cgroup.procs\" && exec \"$@\""])
+        .arg(&group)
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--ignored"])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+}
+
 /// Each refusal of the allocator in the plans of `Dedicated`, with and without network CPUs, and of
 /// `Domain` gives `Cause::Allocation`, and keeps no memory.
 #[test]

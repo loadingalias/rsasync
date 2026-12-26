@@ -2,6 +2,7 @@
 
 `rsasync::capacity` counts the units that the runtime, the libraries, and the application reserve, for example bytes of memory.
 The application makes one `Budget` and gives a clone to each of them, so all charges come from one total.
+In a container, [size it from the memory limit](runtime.md#stay-below-the-memory-limit).
 
 ## Reserve units
 

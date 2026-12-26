@@ -1,6 +1,6 @@
 //! The facts of a Linux host: the CPU set of the process (`sched_getaffinity`),
-//! `/sys/devices/system`, the CPU limit of the cgroup, and the interrupts of the network devices
-//! (`/sys/class/net` and `/proc/irq`).
+//! `/sys/devices/system`, the CPU and memory limits of the cgroup, and the interrupts of the network
+//! devices (`/sys/class/net` and `/proc/irq`).
 //!
 //! Each read is one small file, and the discovery reads the file of a core, a cache domain, or a
 //! node one time, not one time for each of its CPUs.
@@ -24,7 +24,7 @@ const READ_LIMIT: u64 = 64 << 10;
 /// The most cache indexes of one CPU that the discovery reads.
 const CACHE_INDEXES: u32 = 16;
 
-/// The most levels of the cgroup tree that the discovery reads for the CPU limit.
+/// The most levels of the cgroup tree that the discovery reads for a limit.
 const CGROUP_DEPTH: usize = 64;
 
 /// The most bytes of a path of `/sys` that the discovery makes, with its 0 byte. The longest, the
@@ -168,37 +168,62 @@ fn fires(buffer: &mut Vec<u8>, irq: u32, cpus: &mut Option<CpuSet>) -> Result<()
 
 /// The smallest CPU limit on the cgroup v2 path of the process.
 fn quota(buffer: &mut Vec<u8>) -> Result<Quota, AllocError> {
+    let mut quota = Quota::Unknown;
+    limits(buffer, &["/cpu.max"], |limit| {
+        let mut fields = limit.split_whitespace().map(str::parse::<u64>);
+        let millis = match (fields.next(), fields.next()) {
+            (Some(Ok(max)), Some(Ok(period))) => max.checked_mul(1000).and_then(|max| max.checked_div(period)),
+            _ => None,
+        };
+        quota = match (quota, millis) {
+            (Quota::Millis(smallest), Some(millis)) => Quota::Millis(smallest.min(millis)),
+            (_, Some(millis)) => Quota::Millis(millis),
+            (Quota::Unknown, None) => Quota::None,
+            (quota, None) => quota,
+        };
+    })?;
+    Ok(quota)
+}
+
+/// The smallest of the physical memory and each `memory.max` and `memory.high` on the cgroup v2 path
+/// of the process, in bytes.
+pub(in crate::runtime) fn memory_limit() -> Result<Option<u64>, AllocError> {
+    let mut buffer = Vec::new();
+    // The first line is `MemTotal:`, in KiB.
+    let mut smallest = read(&mut buffer, "/proc/meminfo")?
+        .and_then(|text| text.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(1024));
+    // A level with no limit has the text `max`.
+    limits(&mut buffer, &["/memory.max", "/memory.high"], |limit| {
+        smallest = smallest.into_iter().chain(limit.parse().ok()).min();
+    })?;
+    Ok(smallest)
+}
+
+/// Gives `each` the text of each of `files` at each level of the cgroup v2 path of the process that
+/// has it.
+fn limits(buffer: &mut Vec<u8>, files: &[&str], mut each: impl FnMut(&str)) -> Result<(), AllocError> {
     const ROOT: &str = "/sys/fs/cgroup";
-    const LIMIT: &str = "/cpu.max";
     let Some(group) =
         read(buffer, "/proc/self/cgroup")?.and_then(|groups| groups.lines().find_map(|line| line.strip_prefix("0::")))
     else {
-        return Ok(Quota::Unknown);
+        return Ok(());
     };
     let group = group.trim_end_matches('/');
     // The directory only gets shorter, so the room for its longest path holds each path.
     let mut directory = String::new();
     directory
-        .try_reserve_exact(ROOT.len() + group.len() + LIMIT.len())
+        .try_reserve_exact(ROOT.len() + group.len() + files.iter().map(|file| file.len()).sum::<usize>())
         .map_err(|_| AllocError)?;
     directory.push_str(ROOT);
     directory.push_str(group);
-    let mut smallest = None;
-    let mut read_any = false;
     for _ in 0..CGROUP_DEPTH {
         let len = directory.len();
-        directory.push_str(LIMIT);
-        let limit = read(buffer, &directory)?;
-        directory.truncate(len);
-        if let Some(limit) = limit {
-            read_any = true;
-            let mut fields = limit.split_whitespace();
-            if let (Some(max), Some(period)) = (fields.next(), fields.next())
-                && let (Ok(max), Ok(period)) = (max.parse::<u64>(), period.parse::<u64>())
-                && let Some(millis) = max.checked_mul(1000).and_then(|max| max.checked_div(period))
-            {
-                smallest = Some(smallest.map_or(millis, |smallest: u64| smallest.min(millis)));
+        for file in files {
+            directory.push_str(file);
+            if let Some(limit) = read(buffer, &directory)? {
+                each(limit);
             }
+            directory.truncate(len);
         }
         if directory == ROOT {
             break;
@@ -208,11 +233,7 @@ fn quota(buffer: &mut Vec<u8>) -> Result<Quota, AllocError> {
             None => break,
         }
     }
-    Ok(match (smallest, read_any) {
-        (Some(millis), _) => Quota::Millis(millis),
-        (None, true) => Quota::None,
-        (None, false) => Quota::Unknown,
-    })
+    Ok(())
 }
 
 /// The trimmed text of the file at `path`, or `None` if it is missing, larger than `READ_LIMIT`,

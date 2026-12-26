@@ -118,14 +118,14 @@ class Evidence(unittest.TestCase):
     def test_only_kernel_exits_use_traced_records_and_each_pair_has_one_vote(self):
         report = comparison["compare"](build_records())
         self.assertFalse(report["equal_threads"])
-        for cell in report["cells"].values():
+        for count, cell in report["cells"].items():
             self.assertEqual(cell["cpu"]["outcome"], "pass")
             self.assertAlmostEqual(cell["exit_to_resume"]["r"], 0.5)
             self.assertEqual(cell["exit_to_resume"]["outcome"], "loss")
             self.assertEqual(cell["spawn"]["outcome"], "inconclusive")
             self.assertAlmostEqual(cell["spawn"]["r"], 1)
             self.assertAlmostEqual(cell["spawn"]["high"], 1.5840594373)
-            self.assertFalse(cell["memory_pass"])
+            self.assertEqual(cell["memory_pass"], count == 1)
 
     def test_windows_cpu_uses_cycles_even_when_the_time_counter_advances(self):
         rows = []

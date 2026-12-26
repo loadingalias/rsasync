@@ -75,7 +75,7 @@ The errors of `rsasync::runtime`, on Linux (see [Runtime](runtime.md)).
 | Error | When | Recovery |
 | --- | --- | --- |
 | `StartError` | `Builder::build` failed. `cause()` gives a `Cause`, and `cleanup()` the `Outcome` of each worker that started. `Cause::Blocking` says that the blocking service did not start | See [A failed start](runtime.md#a-failed-start) |
-| `PlanError` | A setting is invalid, or a strict placement falls back | See [Placement](runtime.md#placement) |
+| `PlanError` | A setting is invalid, a strict placement falls back, or the plan needs more CPUs or memory than the process has | See [Placement](runtime.md#placement), [Share CPUs](runtime.md#share-cpus) and [Stay below the memory limit](runtime.md#stay-below-the-memory-limit) |
 | `BlockOnError` | `Runtime::block_on` got no task tables (`Owner`) or timers (`Timers`), and polled no root. Or its driver did not start (`Start`, with the `driver::Error`) or failed (`Driver`) | See [Run the calling thread with block_on](runtime.md#run-the-calling-thread-with-block_on) |
 | `GroupError` | `Handle::tcp_group` or `Handle::udp_group` started no group: `Budget`, `Allocation`, or `Channel` for the state of the start, or `Spawn`, `Refused`, `Bind`, or `Ended` with the worker | See [Bind one socket on each worker](runtime.md#bind-one-socket-on-each-worker). Each member that bound closed |
 | `HandleError::TooMany` | `Builder::handles` handles exist | Drop a handle, or give a larger limit |

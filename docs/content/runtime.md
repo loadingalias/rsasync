@@ -51,7 +51,7 @@ Each setting has a default:
 | `local_workers(n)` | 0 | The local workers. With no worker, the runtime gives only `block_on` |
 | `movable_workers(n)` | 0 | The movable workers, which poll the tasks of one pool. See [Spawn movable work](#spawn-movable-work). The local and the movable workers together are at most `MAX_WORKERS` (4096). Two or more also start the [pool monitor](#the-pool-monitor) |
 | `task_slots(n)` | 1024 (`DEFAULT_TASK_SLOTS`) | The task slots of each owner: each worker, and each call of `block_on`. From 1 to 2^16. The pool has this number of slots for each movable worker |
-| `budget(budget)` | 256 MiB (`DEFAULT_BUDGET`) | The [budget](capacity.md) that each owner charges its tables, its timers, and each task to |
+| `budget(budget)` | 256 MiB (`DEFAULT_BUDGET`), at most half of the [memory limit](#stay-below-the-memory-limit) | The [budget](capacity.md) that each owner charges its tables, its timers, and each task to |
 | `driver(config)` | `Config::new()` | The limits and the requirements of the driver of each owner |
 | `timers(capacity, resolution)` | 1024 timers (`DEFAULT_TIMERS`), 1 ms (`DEFAULT_TIMER_RESOLUTION`) | The [timers](timers.md) of each owner, on the native clock that pauses while the system is suspended |
 | `placement(placement, selection)` | `Domain`, `Permissive` | Where the workers run. See [Placement](#placement) |
@@ -87,7 +87,7 @@ The call fails above the open file limit, which is often 1,024 (`ulimit -n`). Ra
 `build()` does these steps, in this order:
 
 1. It validates the settings, and it reads the facts of the host: the CPU set of the process,
-   `/sys/devices/system`, and the CPU limit of the cgroup.
+   `/sys/devices/system`, and the CPU and memory limits of the cgroup.
 2. It resolves the placement of each worker. A strict placement that falls back refuses here.
 3. It reads the seed from the kernel with `getrandom(2)`, unless `seed` or `generator` gives one.
 4. It makes the blocking service, unless `blocking(None)` turns it off, and starts the threads of
@@ -145,7 +145,7 @@ fn main() {
 
 | `Cause` | When | Recovery |
 | --- | --- | --- |
-| `Plan(PlanError)` | The task slots are not from 1 to 2^16 (`TaskSlots`), the workers are more than `MAX_WORKERS` (`TooManyWorkers`), a strict placement falls back, or the workers and compute threads outnumber the CPUs. No worker started | Correct the setting. See [Placement](#placement) and [Share CPUs](#share-cpus) |
+| `Plan(PlanError)` | The task slots are not from 1 to 2^16 (`TaskSlots`), the workers are more than `MAX_WORKERS` (`TooManyWorkers`), a strict placement falls back, the workers and compute threads outnumber the CPUs, or the budget is above the memory limit (`BudgetAboveMemory`). No worker started | Correct the setting. See [Placement](#placement), [Share CPUs](#share-cpus) and [Stay below the memory limit](#stay-below-the-memory-limit) |
 | `Seed(io::Error)` | The kernel gave no seed. No worker started | Give a seed with `seed`, or start again |
 | `Allocation` | The allocator did not give the memory of the start: the default budget, the facts of the host, the plans, or the tables of the workers. No worker started | Start fewer workers, or start again when memory is free |
 | `Pool(task::Error)` | The budget (`Error::Budget`) or the allocator (`Error::Allocation`) refused the tables of the movable pool. No worker started | Give a larger budget, or fewer movable workers or task slots |
@@ -473,6 +473,39 @@ gives the CPUs of worker `i` that another worker of the runtime can also run on.
 no other worker runs there. An unpinned worker can run on each CPU of the process, so two unpinned
 workers share each CPU. Two workers of one cache domain share the CPUs of that domain. A shared CPU
 is a fact of the plan, not of the load: the workers then compete only when both are busy.
+
+### Stay below the memory limit
+
+Linux kills a process that needs more memory than its container has. So the budget stays below that limit:
+
+- `memory_limit()` gives the smallest of the physical memory and each `memory.max` and `memory.high` on the
+  cgroup v2 path of the process. macOS and Windows give `None`.
+- The default budget is at most half of this limit.
+- `build()` refuses a budget above the limit with `PlanError::BudgetAboveMemory { budget, memory }`,
+  before a worker starts. It reads the limit one time.
+
+When the budget is used, a spawn or an operation refuses with its reason, and a task can
+[wait for free units](capacity.md#wait-for-free-units).
+
+The budget does not count the heap of your application, the socket buffers of the kernel and the touched
+stacks. Leave room for them when you give a budget:
+
+```rust
+use core::num::NonZeroU64;
+
+use rsasync::capacity::Budget;
+use rsasync::runtime::{Runtime, memory_limit};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Three quarters of the memory of the container, or 1 GiB where the system gives no limit.
+    let bytes = memory_limit().map_or(1 << 30, |limit| limit / 4 * 3);
+    let budget = Budget::new(NonZeroU64::new(bytes).ok_or("the limit is 0")?);
+    // Give a clone to each library and cache, so all charges come from one total.
+    let runtime = Runtime::builder().budget(budget.clone()).build()?;
+    drop(runtime.shutdown());
+    Ok(())
+}
+```
 
 ### Read the placement report
 

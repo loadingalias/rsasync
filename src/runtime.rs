@@ -108,7 +108,8 @@ use worker::Role;
 
 /// The task slots of each owner that [`Builder::task_slots`] did not change.
 pub const DEFAULT_TASK_SLOTS: u32 = 1024;
-/// The bytes of the budget that [`Builder::budget`] did not change: 256 MiB.
+/// The most bytes of the budget that [`Builder::budget`] did not change: 256 MiB. It is at most half
+/// of the [`memory_limit`].
 pub const DEFAULT_BUDGET: u64 = 256 << 20;
 /// The timers of each owner that [`Builder::timers`] did not change.
 pub const DEFAULT_TIMERS: u32 = 1024;
@@ -131,6 +132,17 @@ pub const DEFAULT_RECEIVE_BUFFERS: ReceiveBuffers = ReceiveBuffers {
 };
 /// The most workers of one runtime: its local and its movable workers together.
 pub const MAX_WORKERS: u32 = placement::MAX_CPUS;
+
+/// The memory that this process can use, in bytes. On Linux, it is the smallest of the physical memory
+/// and each `memory.max` and `memory.high` on the cgroup v2 path of the process, such as the limit of
+/// its container. `None` if the system did not say, as on macOS and Windows.
+///
+/// Size a budget that you share with the runtime from it. Leave room for the memory that no budget
+/// charges: the heap of the application, the buffers of the kernel and the touched stacks.
+#[must_use]
+pub fn memory_limit() -> Option<u64> {
+    topology::memory_limit().ok().flatten()
+}
 
 /// The settings of a runtime, from [`Runtime::builder`].
 pub struct Builder {
@@ -211,7 +223,7 @@ impl ReceiveBuffers {
 }
 
 impl Builder {
-    /// No local worker, no movable worker, [`DEFAULT_TASK_SLOTS`], a budget of [`DEFAULT_BUDGET`] bytes, the driver of
+    /// No local worker, no movable worker, [`DEFAULT_TASK_SLOTS`], [`DEFAULT_BUDGET`], the driver of
     /// [`Config::new`], [`DEFAULT_TIMERS`] at [`DEFAULT_TIMER_RESOLUTION`], `Domain` placement that
     /// is permissive, a seed from the operating system, [`DEFAULT_HANDLES`], a blocking service of
     /// [`blocking::Config::new`], no compute service, [`DEFAULT_GRACE`], and
@@ -274,7 +286,9 @@ impl Builder {
         }
     }
 
-    /// The budget that each owner charges its tables, its timers, and each task to.
+    /// The budget that each owner charges its tables, its timers, and each task to. A start refuses a
+    /// budget above the [`memory_limit`] with [`PlanError::BudgetAboveMemory`]: such a budget accepts
+    /// work until the kernel kills the process.
     #[must_use]
     pub fn budget(self, budget: Budget) -> Self {
         Self {
@@ -413,9 +427,16 @@ impl Builder {
         if workers > MAX_WORKERS {
             return Err(fail(Cause::Plan(PlanError::TooManyWorkers)));
         }
+        let memory = topology::memory_limit()
+            .map_err(|_| fail(Cause::Allocation))?
+            .unwrap_or(u64::MAX);
         let budget = match self.budget {
+            Some(budget) if budget.bound() > memory => {
+                let budget = budget.bound();
+                return Err(fail(Cause::Plan(PlanError::BudgetAboveMemory { budget, memory })));
+            }
             Some(budget) => budget,
-            None => Budget::try_new(NonZeroU64::new(DEFAULT_BUDGET).expect("the default is not zero"))
+            None => Budget::try_new(NonZeroU64::new(DEFAULT_BUDGET.min(memory / 2)).unwrap_or(NonZeroU64::MIN))
                 .map_err(|_| fail(Cause::Allocation))?,
         };
         // The clock of the timers, of the pool, and of the grace period of the shutdown.

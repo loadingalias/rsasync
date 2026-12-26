@@ -126,7 +126,8 @@ No matching public record exists. Measure the same command on the calling thread
 Hold capacity constant for 1, 64 and 1,024 children. Drain both pipes. Retain each buffer until terminal completion.
 Measure spawn, exit to resume, CPU per child, threads, other child polls and memory after drain.
 Require equal thread counts for one and 1,024 waiting children and zero unrelated wait polls at each exit.
-Allow 4 KiB per child in the supervisor after the fixed capacity charge. Report child processes separately.
+After the capacity charge, allow the supervisor 4 KiB per child, and at least 64 KiB in total. Report child processes separately.
+The first launch touches up to four pages of 16 KiB on macOS, also with no supervisor. This cost does not grow with the count.
 
 Include the 8 MiB root thread in the start time.
 The median of 201 empty starts must be at most 500 µs.
@@ -183,7 +184,7 @@ It rejects changes in thread count, available thread identities or the charge at
 
 Read `idle_delta_bytes` in each entry of `batches`. It gives resident bytes after that drain minus the **first** warm reading.
 Keep negative values. Report the first increase and each later change. A stable charge alone cannot establish physical release.
-These batches share a process. Use fresh processes for the 4 KiB check.
+These batches share a process. Use fresh processes for the memory check.
 
 ### Compare a complete set of child records
 
@@ -208,7 +209,7 @@ A conflict invalidates the comparison. Keep the original record and report the c
 Each process contributes its arithmetic mean per child. The [common method](#common-method) gives the interval on the 12 paired ratios.
 The report gives mean times in nanoseconds. Windows CPU uses `candidate_cycles` and `floor_cycles` per child.
 Divide the floor by the candidate within each pair. The same 0.97 lower bound applies to CPU on every platform.
-Use the untraced pairs for spawn, supervisor CPU, thread counts and the 4 KiB memory check.
+Use the untraced pairs for spawn, supervisor CPU, thread counts and the memory check.
 Use the exit pairs for kernel exit to resume against one driver event cycle. Exclude the final write from this interval.
 Check the thread and memory results separately. A passing ratio alone cannot qualify a backend.
 

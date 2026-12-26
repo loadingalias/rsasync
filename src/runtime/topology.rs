@@ -19,7 +19,7 @@ use crate::memory::push;
 mod linux;
 
 #[cfg(linux_kernel)]
-pub(super) use linux::discover;
+pub(super) use linux::{discover, memory_limit};
 
 /// The CPU limit of the cgroup of the process (`cpu.max` of cgroup v2), the smallest on its path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +203,13 @@ fn labelled(labels: &[Option<u32>], label: u32) -> CpuSet {
         set.insert(cpu);
     }
     set
+}
+
+/// The runtime does not read the memory of the host.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[expect(clippy::unnecessary_wraps, reason = "the reader of Linux allocates")]
+pub(super) const fn memory_limit() -> Result<Option<u64>, AllocError> {
+    Ok(None)
 }
 
 /// Reads the facts of this host: the online CPUs, which `std` counts (`sysctl` on macOS, and the

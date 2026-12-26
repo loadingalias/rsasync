@@ -49,7 +49,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let index = std::fs::read_to_string(format!("/sys/class/net/{interface}/ifindex"))?;
     let index: NonZeroU32 = index.trim().parse()?;
 
-    let mut socket = Socket::bind(&Budget::new(NonZeroU64::MAX), index, 0, Options::default())?;
+    // The default options take 8 MiB of frames and their tables.
+    let budget = Budget::new(NonZeroU64::new(16 << 20).ok_or("no budget")?);
+    let mut socket = Socket::bind(&budget, index, 0, Options::default())?;
     println!("mode: {:?}", socket.mode());
 
     // The program gives the packets of queue 0 to the socket at index 0.

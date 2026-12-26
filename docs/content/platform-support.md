@@ -27,8 +27,9 @@ Linux also supports [kernel TLS](kernel-tls.md), [packet steering](packet-steeri
 
 ## Evidence today
 
-`74ba3c6` passed on each host except Windows ARM64, which waits for the next CI run.
-The Loom run used `23d5823`. The later change is outside the modules that Loom tests.
+`74ba3c6` passed on each host. The later change of the [memory limit](runtime.md#stay-below-the-memory-limit) passed on
+Linux 7.0 x86_64 (`20261226T224259Z-18498`) and 6.1 ARM64 (`20261226T224259Z-18522`), each with 169 doctests, and on macOS.
+The Loom run used `23d5823`. The later changes are outside the modules that Loom tests.
 The counts exclude [tests with additional host requirements](#tests-that-need-a-host-setup).
 
 | Host | Run | Passed |
@@ -39,7 +40,7 @@ The counts exclude [tests with additional host requirements](#tests-that-need-a-
 | Linux ARM64, `6.1.0-59` (Debian 12) | `20261226T210827Z-58238` | 1,320 tests, 168 doctests. On musl, 1,320 tests |
 | macOS 27.2 ARM64 | Local | 665 tests, 162 doctests, 86 [Loom tests](concurrency-exploration.md) |
 | Windows Server 2025 x86_64 | `20261226T210823Z-58354` | 642 tests, 75 doctests |
-| Windows 11 ARM64 | [CI at `23d5823`](https://github.com/loadingalias/rsasync/actions/runs/52007752092/job/160802638753) | 640 tests, 75 doctests |
+| Windows 11 ARM64 | [CI at `fd93671`](https://github.com/loadingalias/rsasync/actions/runs/52017030217/job/160832364640), the same code | 642 tests, 75 doctests |
 | WebAssembly in Wasmtime 51.0.0 | Local | 117 tests |
 
 ### Tests that need a host setup
@@ -50,7 +51,7 @@ Use a disposable host for changes to users, devices, the clock or kernel setting
 | Host | Identity checks | File systems | Other requirements |
 | --- | --- | --- | --- |
 | macOS | 6 need root to change the peer or file owner | 3 attach APFS, HFS+ and exFAT images | None |
-| Linux | 15 need root to change the peer or file owner | 4 mount ramfs or loop devices with ext4, XFS or exFAT | 6 need `fe80::1` on loopback, 5 create control groups, 2 need disabled io_uring and 1 steps the clock |
+| Linux | 15 need root to change the peer or file owner | 4 mount ramfs or loop devices with ext4, XFS or exFAT | 6 need `fe80::1` on loopback, 6 create control groups, 2 need disabled io_uring and 1 steps the clock |
 | Windows | 4 need a second account and its password | 3 attach NTFS, ReFS and exFAT virtual disks | 3 need `fe80::1` on loopback |
 
 Select one group at a time. For example, on macOS, run the disk images in sequence.

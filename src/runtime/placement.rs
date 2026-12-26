@@ -289,6 +289,14 @@ pub enum PlanError {
         /// The CPUs.
         cpus: u32,
     },
+    /// The budget is larger than the [memory that the process can use](super::memory_limit). Give a
+    /// smaller budget, or raise the limit.
+    BudgetAboveMemory {
+        /// The bound of the budget, in bytes.
+        budget: u64,
+        /// The memory, in bytes.
+        memory: u64,
+    },
     /// `Exact` names a CPU that is not below [`MAX_CPUS`].
     NoSuchCpu(u32),
     /// The selection is strict, and the plan of this worker falls back.
@@ -311,6 +319,12 @@ impl fmt::Display for PlanError {
                 write!(
                     f,
                     "{threads} workers and other busy threads outnumber the {cpus} CPUs of the process"
+                )
+            }
+            Self::BudgetAboveMemory { budget, memory } => {
+                write!(
+                    f,
+                    "a budget of {budget} bytes is above the {memory} bytes of memory of the process"
                 )
             }
             Self::NoSuchCpu(cpu) => write!(f, "CPU {cpu} is not below {MAX_CPUS}"),
