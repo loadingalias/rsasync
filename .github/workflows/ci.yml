@@ -172,8 +172,8 @@ jobs:
       - name: Install Wasmtime
         shell: bash
         env:
-          WASMTIME_VERSION: 50.0.1
-          WASMTIME_SHA256: 685466455dd42a14774a86c36c8f2e45cbb9bd6d92a850139315df60a75498a5
+          WASMTIME_VERSION: 51.0.0
+          WASMTIME_SHA256: a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32
         run: |
           set -euo pipefail
           name="wasmtime-v$WASMTIME_VERSION-x86_64-linux"

@@ -213,8 +213,7 @@ that races a poll on another thread, and a drop on another thread that races the
 place, in each thread order within the preemption bound (see
 [Explore concurrent code](concurrency-exploration.md)).
 
-The tests of the timers also pass without `std` on `wasm32-wasip1`, in Wasmtime 50.0.1 on an
-aarch64 macOS host:
+The tests of the timers also pass without `std` on `wasm32-wasip1`, in Wasmtime:
 
 ```sh
 cargo xtask test -p rsasync --target wasm32-wasip1 --no-default-features -E 'test(/^timer::/)'
