@@ -77,9 +77,6 @@ minimum=10
 [ "$seconds" -ge "$minimum" ] || { echo "GUARD_WINDOW needs at least $minimum seconds" >&2; exit 1; }
 cells="${GUARD_CELLS:-10000:100000:4 1000:100000:1}"
 order="${GUARD_ORDER:?the order of the trees in each cell}"
-# `GUARD_FEATURES=waits` builds each tree with the ready waits of `probe/src/waits.rs`, which the
-# server prints each second: its log keeps the last line.
-features="${GUARD_FEATURES:+--features $GUARD_FEATURES}"
 # The CPUs of the server. Its workers pin to the first of them. `0-3,12` gives the threads of the
 # runtime that are not workers, such as the monitor of the pool, a CPU of their own.
 server_cpus="${GUARD_SERVER_CPUS:-0-3}"
@@ -213,7 +210,7 @@ for tree in $trees; do
         continue
     fi
     git -C "$repo" archive "$commit" | on "rm -rf ~/t-$name && mkdir ~/t-$name && tar -C ~/t-$name -xf -"
-    on "cd ~/t-$name && $debug RUSTFLAGS='$flags' cargo build --quiet --release --locked -p probe $features" &
+    on "cd ~/t-$name && $debug RUSTFLAGS='$flags' cargo build --quiet --release --locked -p probe" &
     builds="$builds $!"
 done
 for build in $builds; do wait "$build"; done
@@ -277,7 +274,7 @@ for tree in $trees; do
     flags=""
     [ "$perf" = calls ] && flags="-C force-frame-pointers=yes"
     on "cd ~/t-$name && lld=\$(rustc --print sysroot)/lib/rustlib/\$(rustc -vV | sed -n 's/^host: //p')/bin/gcc-ld \
-        && $debug RUSTFLAGS='$flags' cargo rustc --quiet --release --locked -p probe --bin probe $features -- -C link-arg=-fuse-ld=lld -C link-arg=-B\$lld \
+        && $debug RUSTFLAGS='$flags' cargo rustc --quiet --release --locked -p probe --bin probe -- -C link-arg=-fuse-ld=lld -C link-arg=-B\$lld \
             -C link-arg=-Wl,--symbol-ordering-file=\$HOME/t-$name/order.txt -C link-arg=-Wl,--no-warn-symbol-ordering \
         && cp target/release/probe ~/bin/$name && echo $name $commit ordered \$(wc -l < order.txt) symbols \$(sha256sum ~/bin/$name)"
 done | tee -a "$evidence/binaries.txt"

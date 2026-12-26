@@ -1,6 +1,5 @@
 //! The early probe of rsasync: TCP request/response on local workers against a baseline server,
-//! and file operations on a driver that its own loop drives: reads at a queue depth, and durable
-//! writes at queue depth 1.
+//! and file reads at a queue depth on a driver that its own loop drives.
 //!
 //! `probe server` runs an echo server on local workers, one reuse-port listener on each worker.
 //! With movable workers, it gives them bursts of CPU work, of loopback TCP work, or of both, for
@@ -16,22 +15,19 @@
 //! probe server --workers 1 --port 7000 --completions 64 --movable 8 --bursts both
 //! probe client --target 10.0.0.2:7000 --connections 1000 --rate 200000 --workers 15 \
 //!     --warmup 10 --window 60 --seed 1 --slice 20
-//! probe file --path /mnt/probe/data --op read --block 4096 --size 4294967296 --count 40000 \
-//!     --seed 1 --drive turn --depth 32
+//! probe file --path /mnt/probe/data --block 4096 --size 4294967296 --count 40000 --seed 1 --depth 32
 //! ```
 //!
 //! `probe file` prints one JSON line: the latency at the 50th, 99th, and 99.9th percentiles, the
-//! turns, waits, and voluntary context switches of all of the operations, and the CPU time of the
-//! process. `probe/run-file.sh` compares it with fio at queue depth 1 on one host, and
-//! `probe/run-roofline.sh` compares its reads with fio and `t/io_uring` at each queue depth.
+//! turns, waits, and voluntary context switches of all of the reads, and the CPU time of the
+//! process. `probe/run-roofline.sh` compares it with fio and `t/io_uring` at each queue depth.
 //!
-//! `--fixed` registers both the file and the buffer pool for random reads or writes.
+//! `--fixed` registers both the file and the buffer pool.
 //! With `--pool plain|registered`, supply a file of 4096-byte blocks. Each block repeats its
 //! starting byte offset as a little-endian u64. The probe checks every word, including 512
 //! warmup reads on a separate pool. `--files` selects the descriptor table independently.
-//! A refused registration fails the run. `probe/file.py` runs both settings at each depth.
+//! A refused registration fails the run.
 //!
-//! `probe time` checks measured physical time against a PTP hardware clock (`probe/run-time.sh`).
 //! `probe build` measures one build root and the children that it supervises.
 //! `probe udp` sends scheduled loopback bursts or verifies each received segment (`probe/udp.py`).
 //! `probe send` sends one payload size to a `probe sink` on another host with a copy send or a
@@ -81,12 +77,6 @@ mod time;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod udp;
-#[cfg(all(
-    feature = "waits",
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-mod waits;
 
 /// Runs one probe on a supported target.
 #[cfg(all(
@@ -107,15 +97,13 @@ fn main() -> Result<(), String> {
         Some((command, rest)) if command == "sink" => send::sink(rest).map_err(|error| error.to_string()),
         #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "file" => file::run(&file::Plan::parse(rest)?),
-        #[cfg(target_os = "linux")]
-        Some((command, rest)) if command == "time" => time::run(rest),
         _ => Err(
             "usage: probe build | probe server --workers N --port P --completions N [--accepts single|multi] \
                   [--receives pool|single|multi] [--record] [--movable N --bursts none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND|saturate \
                   --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] [--bytes 16..4096] [--per-stream N|--connect-burst N] | \
-                  probe file --path FILE --op read|write --block BYTES --size BYTES \
-                  --count N --seed N --drive turn|spin [--depth N] [--host-idle | --polled | --polled-on CPU] [--fixed | --pool plain|registered] \
-                  [--files plain|registered] | probe time publish|read|check | probe udp send|receive | \
+                  probe file --path FILE --block BYTES --size BYTES \
+                  --count N --seed N [--depth N] [--host-idle | --polled | --polled-on CPU] [--fixed | --pool plain|registered] \
+                  [--files plain|registered] | probe udp send|receive | \
                   probe send --target ADDRESS [--backend io_uring|epoll] --protocol tcp|udp --mode copy|plain|registered --bytes N \
                   [--segment BYTES] --warmup SECONDS --window SECONDS | probe sink --port P"
                 .to_owned(),

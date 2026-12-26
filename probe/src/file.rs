@@ -1,7 +1,7 @@
-//! `probe file`: random reads at a queue depth, or durable writes of one block at queue depth 1,
-//! on a direct-I/O file, from a loop that owns its driver, as `driver-only.md` shows. It prints one
-//! JSON line, with the turns, waits, and voluntary context switches of all of the operations, and
-//! the CPU time of the process and the elapsed time of the run.
+//! `probe file`: random reads at a queue depth on a direct-I/O file, from a loop that owns its
+//! driver, as `driver-only.md` shows. It prints one JSON line, with the turns, waits, and voluntary
+//! context switches of all of the reads, and the CPU time of the process and the elapsed time of
+//! the run.
 
 use core::alloc::Layout;
 use core::future::Future;
@@ -16,44 +16,23 @@ use std::sync::Arc;
 use std::task::Wake;
 use std::time::Instant;
 
-use rsasync::buffer::{Buffer as _, BufferMut as _, Lease, Pool, WriteLoan};
+use rsasync::buffer::{Buffer as _, BufferMut as _, Pool};
 use rsasync::capacity::Budget;
-use rsasync::driver::{
-    Backend, Cache, Config, Driver, File, FilePool, FileWait, Files, OpenOptions, Polling, WriteMode,
-};
+use rsasync::driver::{Backend, Cache, Config, Driver, File, FilePool, FileWait, Files, OpenOptions, Polling};
 
 use crate::histogram::Histogram;
 use crate::value;
-
-/// The operation of each request.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Read,
-    /// A write with `WriteMode::DataSync`.
-    Write,
-}
-
-/// How the loop drives the driver until an operation ends.
-#[derive(Clone, Copy)]
-enum Drive {
-    /// Submit pending work in the wait and take completions in the next turn.
-    Turn,
-    /// Poll and turn, and never wait.
-    Spin,
-}
 
 /// The arguments of one run.
 #[derive(Clone)]
 pub(crate) struct Plan {
     path: PathBuf,
-    kind: Kind,
     block: usize,
     /// The bytes of the file that the offsets cover.
     size: u64,
     count: u64,
     seed: u64,
-    drive: Drive,
-    /// The operations in flight at one time. Writes run at depth 1.
+    /// The reads in flight at one time.
     depth: NonZeroU32,
     files: Files,
     file_wait: FileWait,
@@ -94,27 +73,13 @@ fn file_wait(arguments: &[String]) -> Result<FileWait, String> {
 }
 
 impl Plan {
-    /// Parses `--path P --op read|write --block BYTES --size BYTES --count N --seed N
-    /// --drive turn|spin`, and `--depth N` for reads (1 when absent).
+    /// Parses `--path P --block BYTES --size BYTES --count N --seed N`, and `--depth N` (1 when absent).
     pub(crate) fn parse(arguments: &[String]) -> Result<Self, String> {
-        let kind = match value::<String>(arguments, "op")?.as_str() {
-            "read" => Kind::Read,
-            "write" => Kind::Write,
-            other => return Err(format!("--op: {other:?} is not read or write")),
-        };
-        let drive = match value::<String>(arguments, "drive")?.as_str() {
-            "turn" => Drive::Turn,
-            "spin" => Drive::Spin,
-            other => return Err(format!("--drive: {other:?} is not turn or spin")),
-        };
         let depth = if arguments.iter().any(|argument| argument == "--depth") {
             value(arguments, "depth")?
         } else {
             NonZeroU32::MIN
         };
-        if kind == Kind::Write && depth != NonZeroU32::MIN {
-            return Err("--depth: a write runs at depth 1".to_owned());
-        }
         let block = value::<core::num::NonZeroUsize>(arguments, "block")?.get();
         let budget = (u64::from(depth.get()) + 4)
             .checked_mul(block as u64)
@@ -127,12 +92,11 @@ impl Plan {
         if fixed && (pool.is_some() || files.is_some()) {
             return Err("--fixed already registers the buffer and file".to_owned());
         }
-        if pool.is_some() && (kind != Kind::Read || block != 4096) {
+        if pool.is_some() && block != 4096 {
             return Err("--pool needs 4096-byte reads of the offset fixture".to_owned());
         }
         Ok(Self {
             path: value(arguments, "path")?,
-            kind,
             block,
             budget,
             files: if fixed {
@@ -146,37 +110,20 @@ impl Plan {
             size: value(arguments, "size")?,
             count: value::<NonZeroU64>(arguments, "count")?.get(),
             seed: value(arguments, "seed")?,
-            drive,
             depth,
         })
     }
 }
 
-/// The work of the loop for the operations of a run.
+/// The work of the loop for the reads of a run.
 #[derive(Default)]
 struct Counts {
     turns: u64,
     waits: u64,
 }
 
-impl Drive {
-    fn turn(self, driver: &mut Driver) -> Result<bool, String> {
-        match self {
-            Self::Turn => driver.turn_before_wait(),
-            Self::Spin => driver.turn(),
-        }
-        .map(|turn| turn.more())
-        .map_err(|error| format!("turn: {error}"))
-    }
-}
-
-/// Polls `future` and drives `driver` in the form of `drive`, until the future gives its output.
-fn run_to_end<F: Future>(
-    driver: &mut Driver,
-    future: F,
-    drive: Drive,
-    counts: &mut Counts,
-) -> Result<F::Output, String> {
+/// Polls `future` and drives `driver` until the future gives its output.
+fn run_to_end<F: Future>(driver: &mut Driver, future: F, counts: &mut Counts) -> Result<F::Output, String> {
     let mut future = pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
     // With only one operation, a pending file call on this ring has already queued its entry.
@@ -185,7 +132,7 @@ fn run_to_end<F: Future>(
         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
             return Ok(output);
         }
-        if !more && matches!(drive, Drive::Turn) {
+        if !more {
             counts.waits += 1;
             driver.wait().map_err(|error| format!("wait: {error}"))?;
         }
@@ -277,7 +224,7 @@ impl Offsets {
     }
 }
 
-/// Gives an error unless the operation at `offset` moved one whole block of `plan`.
+/// Gives an error unless the read at `offset` moved one whole block of `plan`.
 fn whole(count: io::Result<usize>, offset: u64, plan: &Plan) -> Result<(), String> {
     let count = count.map_err(|error| format!("at {offset}: {error}"))?;
     if count == plan.block {
@@ -297,11 +244,10 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     if driver.report().files() != plan.files {
         return Err("the ring refused the file table".to_owned());
     }
-    let options = OpenOptions::new().write(plan.kind == Kind::Write).cache(Cache::Direct);
     let open = driver
-        .open_file(&plan.path, options)
+        .open_file(&plan.path, OpenOptions::new().cache(Cache::Direct))
         .map_err(|refused| format!("open: {refused}"))?;
-    let file = run_to_end(&mut driver, open, Drive::Turn, &mut Counts::default())?
+    let file = run_to_end(&mut driver, open, &mut Counts::default())?
         .map_err(|ended| format!("open: {ended}"))?
         .map_err(|error| format!("open: {error}"))?;
     let polls = matches!(plan.file_wait, FileWait::Polled | FileWait::PolledOn { .. });
@@ -328,7 +274,7 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     }
     sample(&mut driver, &file, plan, &mut latency, &mut output)?;
     let close = driver.close_file(file).map_err(|refused| format!("close: {refused}"))?;
-    run_to_end(&mut driver, close, Drive::Turn, &mut Counts::default())?.map_err(|ended| format!("close: {ended}"))?;
+    run_to_end(&mut driver, close, &mut Counts::default())?.map_err(|ended| format!("close: {ended}"))?;
     io::stdout()
         .lock()
         .write_all(&output)
@@ -383,13 +329,9 @@ fn sample(
     };
 
     let mut counts = Counts::default();
-    let work = match plan.kind {
-        Kind::Read => read,
-        Kind::Write => write,
-    };
     let (cpu_before, switches_before) = usage()?;
     let started = Instant::now();
-    work(driver, file, &mut pool, plan, &mut offsets, latency, &mut counts)?;
+    read(driver, file, &mut pool, plan, &mut offsets, latency, &mut counts)?;
     let elapsed = nanos(started);
     let (cpu, switches) = usage()?;
     let cpu = cpu.checked_sub(cpu_before).ok_or("CPU time went back")?;
@@ -416,19 +358,11 @@ fn sample(
     let files = plan.files;
     writeln!(
         output,
-        "{{\"op\":\"{}\",\"block\":{},\"drive\":\"{}\",\"depth\":{},\"count\":{},\"latency_ns\":{{\"p50\":{},\
+        "{{\"block\":{},\"depth\":{},\"count\":{},\"latency_ns\":{{\"p50\":{},\
          \"p99\":{},\"p999\":{},\"max\":{}}},\"turns\":{},\"waits\":{},\"switches\":{switches},\"cpu_ns\":{cpu},\
          \"elapsed_ns\":{elapsed},\"files\":\"{files:?}\",\"mapped_bytes\":{mapped},\"pinned_bytes\":{pinned},\
          \"charged_bytes\":{charged},\"setup_ns\":{setup},\"registration_ns\":{registration},\"teardown_ns\":{teardown}{memory}}}",
-        match plan.kind {
-            Kind::Read => "read",
-            Kind::Write => "write",
-        },
         plan.block,
-        match plan.drive {
-            Drive::Turn => "turn",
-            Drive::Spin => "spin",
-        },
         plan.depth,
         latency.total(),
         latency.percentile(1, 2),
@@ -489,8 +423,7 @@ fn read(
             let read = driver
                 .read_at(file, buffer, offset)
                 .map_err(|refused| format!("read: {refused}"))?;
-            let (count, returned) =
-                run_to_end(driver, read, plan.drive, counts)?.map_err(|ended| format!("read: {ended}"))?;
+            let (count, returned) = run_to_end(driver, read, counts)?.map_err(|ended| format!("read: {ended}"))?;
             whole(count, offset, plan)?;
             latency.record(nanos(start));
             buffer = returned;
@@ -563,67 +496,15 @@ fn read(
             idle = false;
             continue;
         }
-        if idle && matches!(plan.drive, Drive::Turn) {
+        if idle {
             counts.waits += 1;
             driver.wait().map_err(|error| format!("wait: {error}"))?;
         }
         counts.turns += 1;
-        idle = !plan.drive.turn(driver)?;
-    }
-    Ok(())
-}
-
-/// Runs `plan.count` durable writes on `file`, one at a time.
-fn write(
-    driver: &mut Driver,
-    file: &File,
-    pool: &mut Pool,
-    plan: &Plan,
-    offsets: &mut Offsets,
-    latency: &mut Histogram,
-    counts: &mut Counts,
-) -> Result<(), String> {
-    // Reuse the aligned page. Only the lease of the current write can share it.
-    struct Page(Arc<rsasync::buffer::Backing>);
-
-    impl AsRef<[u8]> for Page {
-        fn as_ref(&self) -> &[u8] {
-            self.0.bytes()
-        }
-    }
-
-    let mut loan = WriteLoan::new(pool.acquire().map_err(|error| format!("acquire: {error}"))?);
-    let mut bytes = vec![0; plan.block];
-    let mut key = [0; 32];
-    key[..8].copy_from_slice(&plan.seed.to_le_bytes());
-    rsasync::runtime::ChaCha20Rng::from_seed(key).fill_bytes(&mut bytes);
-    loan.fill_from(&bytes);
-    let mut page = Arc::new(loan.into_inner());
-    let epoch = Instant::now();
-    for _ in 0..plan.count {
-        let offset = offsets.next();
-        let start = Instant::now();
-        // As in fio's small_content_scramble, stamp the first line of each sector
-        // with the time and one of its eight lines with the file offset.
-        let stamp = start.duration_since(epoch);
-        let nanos_in_second = u64::from(stamp.subsec_nanos()).to_le_bytes();
-        let line = usize::from(nanos_in_second[0] % 8) * 64;
-        let bytes = Arc::get_mut(&mut page).ok_or("write still owns the page")?.bytes_mut();
-        for (i, sector) in bytes.as_chunks_mut::<512>().0.iter_mut().enumerate() {
-            sector[line..line + 8].copy_from_slice(&(offset + i as u64 * 512).to_le_bytes());
-            sector[48..56].copy_from_slice(&stamp.as_secs().to_le_bytes());
-            sector[56..64].copy_from_slice(&nanos_in_second);
-        }
-        let lease =
-            Lease::from_owner(Page(page.clone()), page.allocation_size()).map_err(|_| "write lease allocation")?;
-        let write = driver
-            .write_at(file, lease, offset, WriteMode::DataSync)
-            .map_err(|refused| format!("write: {refused}"))?;
-        let (count, returned) =
-            run_to_end(driver, write, plan.drive, counts)?.map_err(|ended| format!("write: {ended}"))?;
-        drop(returned);
-        latency.record(nanos(start));
-        whole(count, offset, plan)?;
+        idle = !driver
+            .turn_before_wait()
+            .map_err(|error| format!("turn: {error}"))?
+            .more();
     }
     Ok(())
 }

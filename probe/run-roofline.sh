@@ -15,9 +15,8 @@
 # - `tio`: `t/io_uring` of fio, a minimal loop with fixed buffers, a registered file, and a
 #   registered ring, which waits for one completion. `tiobatch` submits and waits for a quarter of
 #   the depth, as the tool does by default, so it shows the CPU that a batch saves.
-# - `turn`: `probe file --drive turn`, the loop of driver-only.md. `host` uses FileWait::Host.
+# - `turn`: `probe file`, the loop of driver-only.md. `host` uses FileWait::Host.
 #   `fixed` also registers the file and buffers. PROBE_QOS limits CPU wake latency in µs for all cases.
-# - `bounded` runs the R230 driver. `before` runs the same driver without the 250 µs bound.
 #
 # No case polls the device or runs a kernel thread that polls the ring.
 #
@@ -42,11 +41,11 @@ target="${PROBE_TARGET:?set PROBE_TARGET to the target of the run}"
 host="$(~/dev-machines/dev-machine nodes rsasync "$target" --live | sed -n 's/^1=//p')"
 [ -n "$host" ] || { echo "the target has no live node" >&2; exit 1; }
 
-bash probe/build-file.sh "$host" ${PROBE_CASES:-fio fioplain tio tiobatch turn}
-
 # A command over SSH has no login shell, so the script gets the path of the toolchain here.
 ~/dev-machines/ssh-bin/ssh "ubuntu@$host" \
-    "PATH=\$HOME/.cargo/bin:\$PATH CPU=${PROBE_CPU:-1} SECONDS_EACH=${PROBE_SECONDS:-40} \
+    "cd ~/rsasync && PATH=\$HOME/.cargo/bin:\$PATH RUSTUP_AUTO_INSTALL=0 cargo build --quiet --release --locked -p probe"
+~/dev-machines/ssh-bin/ssh "ubuntu@$host" \
+    "CPU=${PROBE_CPU:-1} SECONDS_EACH=${PROBE_SECONDS:-40} \
      ROUNDS=${PROBE_ROUNDS:-3} CASES='${PROBE_CASES:-fio fioplain tio tiobatch turn}' \
      DEPTHS='${PROBE_DEPTHS:-1 32 128}' QOS='${PROBE_QOS:-}' bash -s" <<'EOF'
 set -euo pipefail
@@ -231,13 +230,12 @@ run() {
             batch=$((depth / 4))
             set -- "${tio[@]}" -s"$batch" -c"$batch" "$file"
             ;;
-        turn | host | bounded | before | fixed)
-            local tree="$case" options=()
-            if [ "$tree" = turn ]; then tree=rsasync; fi
-            if [ "$tree" = host ]; then tree=rsasync; options=(--host-idle); fi
-            if [ "$tree" = fixed ]; then tree=rsasync; options=(--host-idle --fixed); fi
-            set -- taskset -c "$CPU" "$HOME/target-$tree/release/probe" file --path "$file" --op read \
-                --block 4096 --size "$size" --count "$count" --seed "$RANDOM" --drive turn --depth "$depth" "${options[@]}"
+        turn | host | fixed)
+            local options=()
+            if [ "$case" != turn ]; then options=(--host-idle); fi
+            if [ "$case" = fixed ]; then options+=(--fixed); fi
+            set -- taskset -c "$CPU" "$HOME/rsasync/target/release/probe" file --path "$file" \
+                --block 4096 --size "$size" --count "$count" --seed "$RANDOM" --depth "$depth" "${options[@]}"
             ;;
         *) echo "unknown case $case" >&2; return 1 ;;
     esac

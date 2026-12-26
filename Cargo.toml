@@ -126,11 +126,6 @@ name = "udp_send"
 harness = false
 required-features = ["local"]
 
-[[bench]]
-name = "durability"
-harness = false
-required-features = ["driver"]
-
 [lints]
 workspace = true
 

@@ -6,14 +6,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# The TCP and build probes run on all three systems. Files and time need Linux.
+# The TCP and build probes run on all three systems. Files need Linux.
 [target.'cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 rsasync = { path = ".." }
-
-# The ready waits of the tasks of the server, from the instrumentation hook (`probe/src/waits.rs`).
-# A guard session selects it with `GUARD_FEATURES=waits`.
-[features]
-waits = ["rsasync/hook"]
 
 [lints]
 workspace = true

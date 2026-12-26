@@ -93,8 +93,8 @@ for cell in $cells; do
             ;;
         file)
             out="cg/$name/file-r$rate"
-            run="$callgrind $probe file --path ~/cg-file --op read --block 4096 --size 1073741824 \
-                    --count \$(($rate * window)) --seed 1 --drive turn --depth 1 > file.\$window.json
+            run="$callgrind $probe file --path ~/cg-file --block 4096 --size 1073741824 \
+                    --count \$(($rate * window)) --seed 1 --depth 1 > file.\$window.json
                 echo \"{\\\"requests\\\": \$(($rate * window)), \\\"achieved\\\": $rate}\" > client.\$window.json"
             ;;
         *)

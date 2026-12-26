@@ -1,6 +1,6 @@
 //! The cost of a read of measured physical time, and of a raw mark, against their floor: one read
 //! of `CLOCK_MONOTONIC_RAW`. With a model file, a publisher must write it, so the read measures the
-//! model and not the fallback to the kernel (`probe/run-time.sh`).
+//! model and not the fallback to the kernel.
 //!
 //! Run it on a quiet host: `cargo bench --locked --bench measured_read -- [<model file> <writer>]`.
 
