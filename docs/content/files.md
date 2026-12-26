@@ -249,11 +249,11 @@ default as follows:
 
 | Host | p50 | p99 | CPU for each read |
 | --- | --- | --- | --- |
-| i7ie.2xlarge | 84.5 to 75.8 µs | 96.8 to 85.0 µs | 5.9 to 75.8 µs |
-| c8gd.4xlarge | 65.3 to 64.0 µs | 76.3 to 74.8 µs | 2.4 to 67.2 µs |
+| i7ie.2xlarge | 84.0 to 75.3 µs | 94.2 to 82.9 µs | 5.8 to 75.1 µs |
+| c8gd.4xlarge | 65.3 to 63.5 µs | 76.3 to 74.8 µs | 2.4 to 66.7 µs |
 
-At depth 32 the device sets the time: p50 stayed equal, and p99 fell by 8% and 0%.
-`PolledOn` stayed within 4% of the default in each of these cells.
+At depth 32 the device sets the time: p50 stayed equal, and p99 fell by 7% and 0%.
+`PolledOn` stayed within 5% of the default in each of these cells.
 
 ## Length and space
 
