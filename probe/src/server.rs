@@ -13,9 +13,8 @@
 //! one multishot receive for each stream. The default, `--receives pool`, is the receive into a
 //! buffer of the task.
 //!
-//! `--record --stream-slots N` compares single, multi and regions with N slots of 64 KiB.
-//! Each task finishes the echo before its next receive. `--retain 64|4096` holds the last 16
-//! bytes of every 32nd reply per stream. `--audit` counts slot use outside timing runs.
+//! `--record` listens on loopback, and gives the charged bytes of the runtime for each byte of its
+//! standard input (`probe/record.py`).
 //!
 //! With `--movable N`, the runtime also has N movable workers, and `--bursts` gives them work in
 //! bursts of 100 ms, with 100 ms between two bursts: tasks that use the CPU, tasks that send
@@ -52,9 +51,6 @@ use rsasync::task;
 use crate::client::send_all;
 use crate::value;
 
-#[cfg(unix)]
-mod streams;
-
 /// The bytes of each receive buffer.
 const BUFFER: usize = 16 << 10;
 /// The connections of each worker: 10,000 connections on 2 workers, with room.
@@ -76,7 +72,6 @@ enum Receive {
     Pool,
     /// `recv_selected` into a provided buffer, with the form of the submissions.
     Selected(Shot),
-    Regions,
 }
 
 /// The work that the movable workers get in bursts.
@@ -125,8 +120,6 @@ pub(crate) struct Plan {
     /// The recorder reads the shared charge of the runtime and its buffer pool.
     #[cfg(unix)]
     meter: Option<Budget>,
-    #[cfg(unix)]
-    streams: Option<streams::Plan>,
 }
 
 impl Plan {
@@ -151,8 +144,7 @@ impl Plan {
                 "pool" => Receive::Pool,
                 "single" => Receive::Selected(Shot::Single),
                 "multi" => Receive::Selected(Shot::Multi),
-                "regions" => Receive::Regions,
-                other => return Err(format!("--receives: {other:?} is not pool, single, multi or regions")),
+                other => return Err(format!("--receives: {other:?} is not pool, single or multi")),
             }
         } else {
             Receive::Pool
@@ -215,12 +207,6 @@ impl Plan {
         }
         let backend = crate::linux_backend(arguments)?;
         let workers = value(arguments, "workers")?;
-        if given("--stream-slots") && (!cfg!(unix) || !given("--record") || receive == Receive::Pool) {
-            return Err("--stream-slots needs --record and selected receives on Unix".into());
-        }
-        if !given("--stream-slots") && (given("--retain") || given("--audit") || receive == Receive::Regions) {
-            return Err("use --stream-slots for --retain, --audit or --receives regions".into());
-        }
         #[cfg(unix)]
         let meter = if given("--record") {
             if workers != 1 || movable != 0 || echo != Echo::Local || bursts != Bursts::None {
@@ -246,10 +232,6 @@ impl Plan {
             backend,
             #[cfg(unix)]
             meter,
-            #[cfg(unix)]
-            streams: given("--stream-slots")
-                .then(|| streams::Plan::parse(arguments, receive))
-                .transpose()?,
         })
     }
 }
@@ -258,7 +240,7 @@ impl Plan {
 pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     let slots = CONNECTIONS + 16;
     let shot = match plan.receive {
-        Receive::Pool | Receive::Regions => Shot::Single,
+        Receive::Pool => Shot::Single,
         Receive::Selected(shot) => shot,
     };
     let provided = core::alloc::Layout::from_size_align(PROVIDED_BYTES, 64).map_err(|error| error.to_string())?;
@@ -285,12 +267,9 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     }
     if plan.receive != Receive::Pool {
         let slots = NonZeroU32::new(PROVIDED).ok_or("slots")?;
-        let pools = ReceiveBuffers::new(slots, provided);
-        #[cfg(unix)]
-        let pools = plan.streams.as_ref().map_or(pools, |streams| streams.pools);
-        builder = builder.receive_buffers(pools);
+        builder = builder.receive_buffers(ReceiveBuffers::new(slots, provided));
     }
-    #[cfg(feature = "waits")]
+    #[cfg(all(feature = "waits", target_os = "linux"))]
     crate::waits::start()?;
     let runtime = builder.build().map_err(|failure| format!("start: {failure:?}"))?;
     let mut output = std::io::stdout().lock();
@@ -299,23 +278,15 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     for (index, worker) in runtime.report().workers().iter().enumerate() {
         writeln!(
             output,
-            "worker {index}: {:?}, {:?} on {:?}, files {:?}, receives {:?}, accepts {:?}, regions {}",
+            "worker {index}: {:?}, {:?} on {:?}, files {:?}, receives {:?}, accepts {:?}",
             worker.mode(),
             worker.placement().applied(),
             worker.driver().backend(),
             worker.driver().files(),
             worker.driver().receives(),
-            worker.driver().accepts(),
-            worker.driver().incremental_streams()
+            worker.driver().accepts()
         )
         .map_err(|error| format!("output: {error}"))?;
-        #[cfg(unix)]
-        if plan.streams.is_some()
-            && (worker.driver().incremental_streams() != (plan.receive == Receive::Regions)
-                || worker.driver().receives() != shot)
-        {
-            return Err(format!("worker {index} cannot run the requested stream mode"));
-        }
         if worker.driver().accepts() != plan.accepts {
             return Err(format!("worker {index} cannot run the requested accept mode"));
         }
@@ -353,7 +324,6 @@ fn serve_local(
 ) -> Result<(), String> {
     let kind = Serve::of(plan);
     let budget = plan.meter.clone();
-    let streams = plan.streams.clone();
     let address = if budget.is_some() {
         SocketAddr::from((Ipv4Addr::LOCALHOST, plan.port))
     } else {
@@ -363,7 +333,7 @@ fn serve_local(
         .block_on(async move {
             handle
                 .tcp_group(address, options, move |_, listener| {
-                    serve(listener, kind, budget.clone(), streams.clone())
+                    serve(listener, kind, budget.clone())
                 })
                 .await
         })
@@ -376,12 +346,7 @@ fn serve_local(
         let mut input = std::io::stdin().lock();
         let mut command = [0];
         while input.read(&mut command).map_err(|error| error.to_string())? != 0 {
-            if command[0] == b'!' {
-                let streams = plan.streams.as_ref().ok_or("no stream recorder")?;
-                writeln!(output, "{}", streams.report()?).map_err(|error| error.to_string())?;
-            } else {
-                writeln!(output, "{}", budget.bound() - budget.available()).map_err(|error| error.to_string())?;
-            }
+            writeln!(output, "{}", budget.bound() - budget.available()).map_err(|error| error.to_string())?;
         }
         return Ok(());
     }
@@ -501,12 +466,7 @@ async fn adopted(fd: std::os::windows::io::OwnedSocket, budget: Budget, kind: Se
 /// Accepts each connection of `listener`, and spawns its echo task on this worker, served as `kind`
 /// gives. A plain echo task takes the connection as a movable stream with a pool of one buffer.
 #[cfg(unix)]
-async fn serve(
-    mut listener: TcpListener,
-    kind: Serve,
-    budget: Option<Budget>,
-    streams: Option<streams::Plan>,
-) -> Result<(), String> {
+async fn serve(mut listener: TcpListener, kind: Serve, budget: Option<Budget>) -> Result<(), String> {
     let budget = match budget {
         Some(shared) => shared,
         None => Budget::new(NonZeroU64::new(256 << 20).ok_or("budget")?),
@@ -525,14 +485,7 @@ async fn serve(
             .map_err(|error| format!("accept: {error}"))?;
         // A refused spawn gives the future back, and its drop closes the stream.
         match kind {
-            Serve::Selected => {
-                if let Some(streams) = &streams {
-                    task::spawn_local(streams.clone().echo(stream))
-                        .map_err(|error| format!("spawn: {:?}", error.reason()))?;
-                } else {
-                    drop(task::spawn_local(echo_selected(stream)));
-                }
-            }
+            Serve::Selected => drop(task::spawn_local(echo_selected(stream))),
             Serve::Pool => drop(task::spawn_local(echo(
                 stream,
                 pool.clone().ok_or("missing echo pool")?,
@@ -565,7 +518,7 @@ impl Serve {
         match (plan.echo, plan.receive) {
             (Echo::Plain, _) => Self::Plain,
             (_, Receive::Pool) => Self::Pool,
-            (_, Receive::Selected(_) | Receive::Regions) => Self::Selected,
+            (_, Receive::Selected(_)) => Self::Selected,
         }
     }
 }

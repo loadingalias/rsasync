@@ -8,7 +8,6 @@ use core::num::{NonZeroU32, NonZeroU64};
 use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
-use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::net::UdpSocket;
 use std::os::fd::AsFd as _;
@@ -97,40 +96,8 @@ fn address(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
-/// One flow per trace. The verified burst order gives the same index on both sides.
-struct Trace {
-    file: File,
-    ns: Vec<[u8; 8]>,
-}
-
-impl Trace {
-    fn open(path: &str, offer: Offer, stamps: usize) -> Result<Self> {
-        const MAX_BURSTS: u64 = 2_000_000;
-        let count = offer.rate * offer.window;
-        if count > MAX_BURSTS || offer.burst == Burst::Separate {
-            return Err("trace at most 2000000 measured bursts with --burst 1 or gro".into());
-        }
-        let len = usize::try_from(count)? * stamps;
-        let mut ns = Vec::new();
-        ns.try_reserve_exact(len)?;
-        // Touch each page before the run. A page fault during a burst can change the tail.
-        ns.resize(len, [0xff; 8]);
-        core::hint::black_box(&ns);
-        ns.clear();
-        Ok(Self {
-            file: File::create_new(path)?,
-            ns,
-        })
-    }
-
-    fn finish(mut self) -> Result<()> {
-        self.file.write_all(self.ns.as_flattened())?;
-        Ok(())
-    }
-}
-
 /// The recorder pairs this socket with one receiver. Both use the host monotonic clock.
-fn send(offer: Offer, mut trace: Option<Trace>) -> Result<()> {
+fn send(offer: Offer) -> Result<()> {
     let socket = UdpSocket::bind(address(0))?;
     let mut output = io::stdout().lock();
     writeln!(output, "{}", socket.local_addr()?.port())?;
@@ -168,7 +135,6 @@ fn send(offer: Offer, mut trace: Option<Trace>) -> Result<()> {
             ecn: Some(Ecn::Ect0),
             source: None,
         };
-        let before = trace.as_ref().map(|_| offer.now());
         let sent = if offer.burst == Burst::Separate {
             let batch: [_; BURST] = core::array::from_fn(|i| Transmit {
                 contents: &payload[i * SEGMENT..(i + 1) * SEGMENT],
@@ -178,15 +144,11 @@ fn send(offer: Offer, mut trace: Option<Trace>) -> Result<()> {
         } else {
             udp::send(socket.as_fd(), &tx)?
         };
-        let returned = offer.now();
+        let lag = offer.now() - due;
         if sent as u64 != offer.segments() {
             return Err(format!("burst {burst} sent only {sent} datagrams").into());
         }
         if burst >= warm {
-            let lag = returned - due;
-            if let (Some(trace), Some(before)) = (&mut trace, before) {
-                trace.ns.extend([before.to_le_bytes(), returned.to_le_bytes()]);
-            }
             if 2 * (burst - warm) < offer.rate * offer.window {
                 early.record(lag);
             } else {
@@ -194,16 +156,12 @@ fn send(offer: Offer, mut trace: Option<Trace>) -> Result<()> {
             }
         }
     }
-    if let Some(trace) = trace {
-        trace.finish()?;
-    }
     writeln!(
         output,
-        r#"{{"sent":{},"lag_p99_ns_by_half":[{},{}],"lag_max_ns":{}}}"#,
+        r#"{{"sent":{},"lag_p99_ns_by_half":[{},{}]}}"#,
         offer.bursts() * offer.segments(),
         early.percentile(99, 100),
-        late.percentile(99, 100),
-        early.max().max(late.max())
+        late.percentile(99, 100)
     )?;
     Ok(())
 }
@@ -293,7 +251,6 @@ struct Counts {
     latency: Histogram,
     ended: u64,
     stalls: u64,
-    trace: Option<Trace>,
 }
 
 struct Flow {
@@ -352,14 +309,6 @@ impl Flow {
             }
         }
         let end = offer.now();
-        if let Some(trace) = &mut self.counts.trace {
-            if n as u64 != offer.segments() {
-                return Err("UDP trace needs one complete burst per receive".into());
-            }
-            if first >= offer.warmup * offer.rate * offer.segments() {
-                trace.ns.push(end.to_le_bytes());
-            }
-        }
         // A coalesced receive can straddle two offers and the end of warmup.
         let mut index = first;
         let limit = first + n as u64;
@@ -491,7 +440,7 @@ async fn bounded(mut flow: Flow, run: impl AsyncFnOnce(&mut Flow) -> Result<()>)
     Ok(flow.counts)
 }
 
-fn receive(plan: Plan, peers: &str, mut trace: Option<Trace>) -> Result<()> {
+fn receive(plan: Plan, peers: &str) -> Result<()> {
     let ports = peers
         .split(',')
         .take(9)
@@ -499,9 +448,6 @@ fn receive(plan: Plan, peers: &str, mut trace: Option<Trace>) -> Result<()> {
         .collect::<core::result::Result<Vec<_>, _>>()?;
     if !matches!(ports.len(), 1 | 8) || ports.contains(&0) {
         return Err("use one or eight nonzero UDP peer ports".into());
-    }
-    if trace.is_some() && ports.len() != 1 {
-        return Err("trace one UDP flow at a time".into());
     }
     let workers = u32::try_from(ports.len())?;
     let shot = if plan.mode.multishot() {
@@ -551,10 +497,7 @@ fn receive(plan: Plan, peers: &str, mut trace: Option<Trace>) -> Result<()> {
             plan,
             peer: address(port),
             start,
-            counts: Counts {
-                trace: trace.take(),
-                ..Counts::default()
-            },
+            counts: Counts::default(),
             ready,
             budget: budget.clone(),
         };
@@ -580,9 +523,6 @@ fn receive(plan: Plan, peers: &str, mut trace: Option<Trace>) -> Result<()> {
     let mut total = Counts::default();
     for task in tasks {
         let sample = task.join_blocking()??;
-        if let Some(trace) = sample.trace {
-            trace.finish()?;
-        }
         total.verified += sample.verified;
         total.latency.merge(&sample.latency);
         total.stalls += sample.stalls;
@@ -619,15 +559,9 @@ fn receive(plan: Plan, peers: &str, mut trace: Option<Trace>) -> Result<()> {
 pub(crate) fn run(args: &[String]) -> Result<()> {
     let (role, args) = args.split_first().ok_or("use udp send or udp receive")?;
     let offer = Offer::parse(args)?;
-    let trace = |stamps| {
-        args.iter()
-            .any(|v| v == "--trace")
-            .then(|| Trace::open(&value::<String>(args, "trace")?, offer, stamps))
-            .transpose()
-    };
     match role.as_str() {
-        "send" => send(offer, trace(2)?),
-        "receive" => receive(Plan::parse(offer, args)?, &value::<String>(args, "peers")?, trace(1)?),
+        "send" => send(offer),
+        "receive" => receive(Plan::parse(offer, args)?, &value::<String>(args, "peers")?),
         _ => Err("use udp send or udp receive".into()),
     }
 }

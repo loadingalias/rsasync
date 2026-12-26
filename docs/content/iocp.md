@@ -74,9 +74,6 @@ Only the entry for that request ends the use of its buffer.
 Winsock cannot cancel one RIO request. A receive can still take bytes after you drop its future.
 Close ends the socket and waits for each outstanding entry. A forgotten future cannot release the slot early.
 
-Run `cargo run --locked --release -p probe -- rio` on Windows to compare both paths on loopback.
-It checks each numbered echo and reports the mean send and receive times in nanoseconds per batch.
-Receive time includes submission and the wait after the send completes.
 On Windows Server 2025 x64 loopback, RIO reduced median exchange time by 6.6% for TCP and 12.8% for UDP.
 The TCP send alone took 4.7% longer. This test had one exchange in flight.
 Measure your workload before you select RIO.

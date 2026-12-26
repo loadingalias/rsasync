@@ -416,19 +416,8 @@ Only the exit comparison uses these records. Keep the normal spawn, CPU and memo
 ## R615 — UDP receive modes
 
 Use a quiet Linux host with io_uring and perf. Reserve separate physical cores for the recorder, each generator and each worker.
-Set the host receive buffer limit to at least 4 MiB on the ephemeral host. Each socket requests 4 MiB.
-For one worker, preview the host from a clean detached worktree with Bash 5.
-
-```sh
-bash probe/run-udp-keepalive.sh --qualify aws-linux-x64
-```
-
-After approval, append `--execute` before any comparison options. Use `aws-linux-arm64-bench` for ARM64.
-The launcher runs the UDP tests and the comparison below. It uses one SSH session for idle updates during measurement.
-The recorder checks the session after each observation and both shutdown timers before and after the series.
-Keep the original shared-core results separate. Stop expansion on a loss or an invalid observation.
-
-For a direct run without the host manager, use a new output path for each setting.
+Set the host receive buffer limit to at least 4 MiB. Each socket requests 4 MiB.
+A login to the host changes the p99.9, so let no tool log in during the series. Use a new output path for each setting.
 
 ```sh
 cargo build --locked --release -p probe
@@ -445,7 +434,7 @@ python3 -u -I probe/udp.py "$revision" target/udp.json
    Use one pilot p99 interval per burst to estimate the sustainable rate. Round down to whole bursts per second.
    Verify that rate for a full window on each path. This calibration gives no saturation claim.
 4. Schedule 90% of the lower verified rate. Check both paths at 125% of that offer, rounded up.
-   Count RECVMSG submissions at the scheduled offer in separate runs. Keep tracing off for the 12 timing pairs.
+   Count RECVMSG submissions at the scheduled offer in separate runs, outside the 12 timing pairs.
    One more run per path samples user and kernel instructions by function on the receiver CPU. It counts nothing else.
 5. Use five seconds of warmup and 30 seconds of scheduled work for each process.
    Use seed 615 before the pairs. Use seeds 616 through 627 for the pairs. Reverse the order each time.
@@ -462,124 +451,6 @@ Use `--stall MICROS:EVERY` for movable worker stalls, with the interval in segme
 Use `--burst 1` or `--burst 32` for separate datagrams. Set both payload sizes with `--payload` in bytes.
 Use `--slots` for both slot counts and `--equal-memory` to match total slot bytes across paths.
 Keep each setting, worker count, load and architecture separate.
-
-### Diagnose UDP latency at a fixed offer
-
-Use the same Linux setup and release build. Use a verified offer from a completed comparison.
-For example, the first x64 comparison used 24,079 bursts per second.
-
-```sh
-mkdir -p benchmark_results
-python3 -u -I probe/udp.py "$revision" benchmark_results/udp-latency.json --trace-rate 24079
-```
-
-1. Use one worker and one complete burst per receive. Choose `--burst gro` (default) or `--burst 1`.
-   Each observation can trace up to two million measured bursts, including the 125% headroom check.
-2. Check headroom on each path. Run multishot, linked batches, linked batches and multishot at the fixed rate.
-   Keep all six observations separate from [qualification](#common-method). A trace changes the work and memory cost.
-3. Keep the JSON and each numbered pair of `.send` and `.receive` files together.
-   Each file stores little-endian 64-bit monotonic timestamps in nanoseconds, in verified burst order after warmup.
-   Each burst has two send timestamps and one verification timestamp. A split burst or a missing timestamp invalidates the trace.
-4. Read `latency.mean_ns` for the full window and `latency.tail_mean_ns` for the bursts at the p99.9 rank and above.
-   `before_send` measures the delay from the scheduled time to the send call.
-   `inside_send` ends when the call returns or verification finishes, whichever comes first.
-   `after_send` measures the remaining time to verification. It includes any queue, worker and verification time after return.
-   The sender and receiver can run at the same time. These intervals cannot identify which thread caused an overlap.
-
-### Match UDP verification gaps to the receiver
-
-Use the [fixed offer](#diagnose-udp-latency-at-a-fixed-offer) with one local worker and at least three physical cores.
-Linux must allow `sudo -n perf` and the scheduler and io_uring tracepoints.
-Use `--trace-receiver separate` to keep the worker, sender and recorder on separate cores.
-Keep all six observations outside [qualification](#common-method).
-
-```sh
-mkdir -p benchmark_results
-python3 -u -I probe/udp.py "$revision" benchmark_results/udp-switches.json --trace-rate 24079 --trace-receiver separate
-```
-
-1. Check both modes at 125% of the offer. Trace both modes at the fixed offer in both orders.
-   The recorder waits up to ten seconds for [perf to enable events](https://man7.org/linux/man-pages/man1/perf-record.1.html).
-   Check that `kernel_enabled_ns` precedes `bound.start_ns` in every trace.
-   Save the numbered `.events` files with the sender and receiver timestamps.
-   Each line gives the thread ID, CPU, monotonic time in seconds with nine decimal places and event name.
-2. Record every [switch](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/sched.h) on the worker CPU. Keep wake events from all CPUs.
-   Use the names and IDs in the switch record. The event header can give `-1` at thread exit.
-   The next switch must start with that incoming thread ID. Stop on a broken sequence or a different switch CPU.
-   Compare `decoded_counts` from `.events` with `perf_stats` from [perf report](https://man7.org/linux/man-pages/man1/perf-report.1.html).
-   Require agreement with `binary_counts` from the independent [record reader](https://github.com/torvalds/linux/blob/v7.0/tools/perf/Documentation/perf.data-file-format.txt).
-   Keep repeated lines. A count difference invalidates the trace.
-3. Count one [completion](https://github.com/torvalds/linux/blob/v7.0/include/trace/events/io_uring.h) per verified burst, including warmup.
-   Filter by worker and result size. Multishot includes the 192 reserved bytes.
-   Check the independent kernel count in `counts.io_uring:io_uring_complete`. It uses the same filter with `perf stat`.
-   Keep the numbered `.cqe` file in recording order. Each little-endian record holds monotonic nanoseconds and `user_data` (64 bits each).
-   The signed result and unsigned completion flags follow (32 bits each). The file excludes ring and request addresses.
-   Require each timestamp to match the corresponding completion in `.events`.
-   Match measured completions in order between send entry and verification. Stop on missing, extra, lost or mistimed events.
-4. Read `latency.gaps` for intervals longer than 500 µs between successive verifications.
-   Split each interval at the next burst's completion. A completion before the interval leaves zero time before completion.
-   Separate gaps where the send returned by the next scheduled offer.
-5. Read `latency.tail_after_send_ns` for total time after send return in the slowest bursts.
-   Each burst counts its own wait. Several bursts can wait through the same gap.
-6. Check each gap's `runnable_by_thread_ns` and the slowest bursts' `latency.tail_runnable_by_thread_ns`.
-   Each sum must equal the corresponding `runnable` time before and after completion combined.
-   Each key gives the thread ID and name at switch out. Thread ID zero identifies the idle thread.
-
-The recorder clips each scheduler interval to the time under study.
-An overlap shows which thread the guest scheduled. Interrupts or host pauses can take time within that interval.
-
-| Field | Worker state |
-| --- | --- |
-| `scheduled` | The guest scheduler has the worker on CPU. Interrupts and host pauses can take time here. |
-| `before_waking` | The worker left the CPU and the wake request has yet to start. |
-| `waking` | The worker is off CPU between `sched_waking` and `sched_wakeup`. |
-| `runnable` | The worker can run and waits for the switch back to it. |
-| `off_without_wake` | The worker left the CPU and returned without a wake event. |
-
-To compare recorder placement, use `--trace-receiver` without a value and a new output path.
-This adds two headroom checks per mode and four controls without kernel tracing, for 14 observations.
-The worker and sender keep their cores. Multishot shares the sender core with the recorder first. Linked batches use the separate core first.
-Compare `latency.peak_send` with the memory sample interval from `sample_start_ns` through `sample_end_ns`.
-
-### Isolate the UDP recorder
-
-An older [perf recorder](https://github.com/torvalds/linux/commit/022c64992af554cfd8c564bff86100fb5ed98678) can write the end of one batch again.
-Both readers then report the same extra samples. Use a numbered source before comparing SSH sessions.
-
-1. Use a clean detached worktree. Inspect the plan with `bash probe/run-udp-keepalive.sh --isolate`.
-2. Get approval for one ephemeral `aws-linux-x64` host, standard setup and the recorder build.
-   Both launch modes use Ubuntu perf and install `linux-tools-aws` if necessary.
-   They use `build-essential`, `bison`, `flex`, `pkg-config`, `libelf-dev`, `libtraceevent-dev` and `zlib1g-dev`.
-   The guest checks the [perf 7.0.0 archive](https://cdn.kernel.org/pub/linux/kernel/tools/perf/v7.0.0/sha256sums.asc) and builds a temporary recorder with the upstream fix.
-   This build omits the hardware event tables. It records kernel tracepoints. Ubuntu perf counts hardware events and reads the recordings.
-   For a manual receiver trace, select the corrected recorder with `--perf-record /absolute/path/to/perf`.
-3. Run `bash probe/run-udp-keepalive.sh --isolate --execute`. Keep the normal host manager updates.
-   On a separate core, the probe verifies 1,048,576 consecutive `lseek` results per recorder.
-4. Inspect `benchmark_results/recorder.json`, `recorder-build` and both pairs of `.seeks` and `.events` files.
-   Each `.seeks` record holds unsigned monotonic nanoseconds and a signed return value in file order (little-endian, 64 bits each).
-   A repeated offset must have its original timestamp. A missing result or a reader count difference invalidates the check.
-   Require zero repeats with the corrected recorder. Report whether the system recorder reproduced the fault.
-5. Check collection and teardown. Confirm removal with `~/dev-machines/dev-machine status auto aws-linux-x64`.
-
-### Compare SSH keepalives during UDP receives
-
-Use one approved ephemeral `aws-linux-x64` host and the [receiver procedure](#match-udp-verification-gaps-to-the-receiver).
-Keep all 12 observations outside qualification. The launcher needs Bash 5 and the local host manager.
-
-1. Start in a clean detached worktree. Run `bash probe/run-udp-keepalive.sh` to inspect the host plan.
-2. After [isolation](#isolate-the-udp-recorder), get separate approval for the host, standard setup and the same recorder build.
-   Run `bash probe/run-udp-keepalive.sh --execute`. The manager retains its idle timer, lease and teardown.
-   Each local update request permits one guest write. The guest exits on closed input or after 45 seconds without a request.
-3. Check both receive modes at 30,099 bursts/s with each method. Read the fixed-rate traces at 24,079 bursts/s separately.
-   Fresh sessions bracket the persistent session. Each method runs multishot then linked batches, then the reverse order.
-   The worker, sender and recorder keep separate cores.
-4. Check `benchmark_results/updates` against `udp.json`. Each line gives the method, shell PID, request index and wall times before and after the command.
-   Subtract `realtime_offset_ns` after conversion to nanoseconds. The recorder rejects clock offset changes of 1 ms or more.
-   Require one complete update per window. A persistent session must start before measurement and keep the same PID.
-   Check `logins` for SSH session times and process IDs on the guest monotonic clock.
-5. Count bursts due from 500 ms before each update start until 500 ms after it.
-   Report exposure, bursts at or above 84.480 µs, latency percentiles and runnable waits by thread. Retain all bursts.
-6. Check the collection and teardown results. Confirm removal with `~/dev-machines/dev-machine status auto aws-linux-x64`.
 
 ## R603 — Zero-copy send on a network path
 
@@ -614,95 +485,6 @@ python3 -I probe/send.py send.jsonl
    Use `PROBE_TARGET=aws-pair-x64` for the x64 pair. An empty `PROBE_TCP_BYTES`, `PROBE_UDP_BYTES`, `PROBE_GSO_BYTES` or `PROBE_GATHER` omits those settings.
 
 Check the report with twelve synthetic trials before a campaign. `probe sink` and `probe send --mode copy` also run on macOS.
-
-## R627 — Stream buffer calibration
-
-Use one quiet four-CPU Linux ARM64 host with native io_uring and incremental buffer rings.
-Build the exact revision. Keep the output path unique.
-
-```sh
-cargo build --locked --release -p probe
-python3 -I probe/streams.py "$revision" target/streams.json
-```
-
-Reserve CPU 0 for control, CPU 1 for the local server and CPUs 2 and 3 for the generator.
-Use 1,024 TCP connections and 1,536 slots of 64 KiB including one whole slot in incremental mode.
-Verify each 64-byte and 4 KiB reply by worker, connection, scheduled instant and contents.
-Each echo sends the selected lease through completion. The next receive starts after the send.
-The server makes no application payload copy. The kernel can still copy bytes.
-
-1. Test whole single, incremental single and whole multishot receives. Require the active mode.
-   Split the last 16 bytes of reply 32 across receives. Hold those bytes until reply 64.
-   Repeat on each stream every 32 replies. Check that close releases the views.
-2. Count ownership separately with `--audit`. Track each aligned slot through its last application reference.
-   Count a return when all regions have reached the caller and all those references end.
-   This counts slots eligible for reuse. It excludes empty receives and the time to refill the kernel ring.
-   Record the remaining suffix separately. Count receive submissions and completions with `ENOBUFS` on server threads.
-   Count instructions on the server CPU. Include connect, 4 seconds at 20,000 requests per second, one loaded sample and drain.
-3. Disable the audit and counters. Release each reply immediately. Use fresh processes and seed 627.
-   Offer 56,000 requests per second and check 125% headroom at 70,000. Check 80,000 separately.
-   Use 5 seconds of warmup and 30 seconds of traffic. Apply the [recorder checks](#recorder-check) to every offer.
-   Stop at the first invalid observation. Preserve it. These offers cannot establish saturation or choose a default.
-
-Use `python3 -I probe/streams.py target/debug/probe` for the whole-slot ownership check on macOS or Linux.
-Use `python3 -I probe/test_record.py target/debug/probe` to check the client against missing, partial, corrupt and replayed replies.
-
-### Capacity and paired trials
-
-Use a quiet Linux host with four separate cores. Use a unique file for each size and retention policy.
-The recorder chooses the first hardware thread of each core for control, the server and two client workers.
-Keep the other hardware threads idle. Use the calibration build command above.
-
-```sh
-python3 -u -I probe/streams.py "$revision" target/retained-64.json 64 retain
-```
-
-1. Select `64` or `4096` and `immediate` or `retain`. Keep the same slot count, ownership checks and separate diagnostics.
-2. Measure capacity with `--rate saturate`. Keep one request outstanding per stream. Send the next request after the full verified reply.
-   Require all replies through EOF and at least 95% of one server CPU over the traffic duration.
-   Record a null offer. Use only the independent numeric schedule for latency.
-3. For each whole-slot mode, take 70% of the lower capacity in requests per second. Round down to an integer.
-   Check the generator at 125% of that offer, rounded up, on each affected mode. Stop on an invalid observation.
-4. Follow the [common method](#common-method) at saturation and at each numeric offer.
-   Use fresh processes, five seconds of warmup and a 30-second window.
-   Use seed 627 for calibration and 628 through 639 for trials. Reverse the mode order each round.
-   Share an incremental observation across references only at the same setting and offer.
-5. Count server task time and instructions on its CPU over connect, traffic, one loaded sample and drain.
-   Divide by all verified replies in that interval. Use window completions for throughput.
-   Take the loaded memory sample halfway through the window. Keep each raw counter and the socket queues.
-
-To compare pool sizes, append the numeric offer of the matching single-receive comparison.
-Keep the request size, retention policy and architecture. Use a new output file.
-Measure the peak number of live slots in a separate four-second audit with the full pool.
-Use the smallest power-of-two ring that covers this peak. Add one whole slot to this count.
-Compare this pool with the full incremental pool. Check headroom again on the same host before the 12 pairs.
-The peak describes this trace. Retaining a view for longer can exhaust the smaller pool.
-
-Read a complete file with `python3 -I probe/compare-streams.py < target/retained-64.json`.
-The candidate uses incremental slots or, for pool sizing, the smaller incremental pool.
-The PSS ratios use changes from the warm sample. The upper endpoints give uncharged bytes per connection.
-If any PSS change is zero or negative, keep the signed changes. The log ratio is undefined.
-Mark that metric inconclusive. It cannot pass the no-loss check. Keep every pair for the other metrics.
-Keep the output with its input. A metric win alone cannot qualify a default change.
-
-## R706 — Safe API against the driver
-
-Compare the safe API with direct use of the driver on one quiet io_uring host. `probe facade` runs one operation of the
-examples in each round: a TCP send and its receive, a datagram and its receive, or a read of a file in the page cache.
-The reference `direct` is a loop that drives its own driver. The candidate `local` is a root of `block_on`, and the
-candidate `movable` is a task of one movable worker. Each path has the same payload, buffers, checks and CPU.
-
-```sh
-cargo build --release --locked -p probe && TMPDIR=$PWD/target python3 -I probe/facade.py > facade.jsonl
-```
-
-`TMPDIR` puts the file on a disk file system. io_uring runs a read of tmpfs on another thread of the kernel.
-
-1. Count the kernel entries of a round. A candidate must have no more than `direct`.
-2. Count the user instructions of a round at 4 KiB and at 32 KiB. A copy adds at least 896 instructions, and a path
-   that adds more than 448 has one. On x86-64, a setting of glibc keeps its copies out of `rep movsb`, which is one instruction.
-3. Compare the time of a round at 4 KiB in 12 trials with fresh processes. Use each of the six orders two times.
-   Require the lower bound of 0.97 of the common method.
 
 ## Recorder check
 
