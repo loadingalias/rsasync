@@ -26,8 +26,7 @@
 # c8g.4xlarge reach its packet limit at 1.5 million requests/s of 64 bytes (R618).
 #
 # With `PROBE_BURST`, each connection serves one request of 16 bytes and closes, and this many connections start
-# at one instant. The servers `single` and `multi` then compare the two accept modes of `rsasync` (R626). Give a
-# multiple of 15 bursts as the connections.
+# at one instant. Give a multiple of 15 bursts as the connections.
 #
 # Each of the 12 rounds (`PROBE_ROUNDS`) runs each case with a new server, and each second round turns
 # the order around. A window is 4 s (`PROBE_WINDOW`) after 1 s of warm-up (`PROBE_WARMUP`). Its JSON
@@ -234,10 +233,7 @@ done
 start_server() {
     local command probe=rsasync/target/release/probe tokio=tokio-echo/target/release/tokio-echo
     case "$1" in
-        rsasync | single | multi)
-            command="taskset -c $server_cpus $probe server --workers $((${server_cpus#0-} + 1)) --port $port --completions 64 --receives multi"
-            [ "$1" = rsasync ] || command+=" --backend io_uring --accepts $1"
-            ;;
+        rsasync) command="taskset -c $server_cpus $probe server --workers $((${server_cpus#0-} + 1)) --port $port --completions 64 --receives multi" ;;
         tokio) command="taskset -c $server_cpus $tokio $((${server_cpus#0-} + 1)) $port" ;;
         movable) command="$probe server --workers 0 --movable $cpus --echo movable --port $port --completions 64${2:+ --stall $2:1}" ;;
         tokio-mt) command="$tokio $cpus $port ${2:-0}" ;;
@@ -358,7 +354,7 @@ for load, servers in loads.items():
               f"p99 {p99:.0f} µs, p99.9 {tail:.0f} µs, idle {median(lambda window: window['server_idle']):.1%}, "
               f"held back {sum(window['held_back'] + window['client_held_back'] for window in windows.values())}, "
               f"PSS {median(lambda window: window['pss_kib']):.0f} KiB, TCP {median(lambda window: window['tcp_pages']):.0f} pages")
-    for ours, rival in (('rsasync', 'tokio'), ('movable', 'tokio-mt'), ('multi', 'single')):
+    for ours, rival in (('rsasync', 'tokio'), ('movable', 'tokio-mt')):
         own, theirs = servers.get(ours, {}), servers.get(rival, {})
         rounds = own.keys() & theirs.keys()
         for name, cost in costs.items() if rounds else ():

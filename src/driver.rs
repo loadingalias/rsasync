@@ -279,7 +279,6 @@ pub struct Config {
     poll_thread: Option<std::os::fd::RawFd>,
     receives: Shot,
     datagram_receives: Shot,
-    accepts: Shot,
     /// The threads that can turn a ring of the driver.
     #[cfg(linux_kernel)]
     issuers: Issuers,
@@ -358,7 +357,6 @@ impl Config {
             poll_thread: None,
             receives: Shot::Multi,
             datagram_receives: Shot::Single,
-            accepts: Shot::Single,
             #[cfg(linux_kernel)]
             issuers: Issuers::Owner,
             #[cfg(linux_kernel)]
@@ -521,16 +519,6 @@ impl Config {
             datagram_receives,
             ..self
         }
-    }
-
-    /// Selects how a local TCP listener accepts connections. The default is [`Shot::Single`].
-    /// On an owner io_uring driver, [`Shot::Multi`] can drain the backlog after a single accept.
-    /// One listener at a time uses the driver's queue of one descriptor per completion slot
-    /// plus one for the final result. Other listeners keep using single accepts.
-    /// Check [`Report::accepts`] for the mode in use.
-    #[must_use]
-    pub const fn accepts(self, accepts: Shot) -> Self {
-        Self { accepts, ..self }
     }
 
     /// The resources, such as descriptors, that the driver can own at one time: at most 2^28. On
@@ -1709,8 +1697,6 @@ struct Resources {
     shelf: tcp::Shelf,
     #[cfg(linux_kernel)]
     regions: Option<Box<StreamRegions>>,
-    #[cfg(linux_kernel)]
-    accepts: tcp::Accepts,
     /// The listeners of the groups that steer their connections.
     #[cfg(all(linux_kernel, local_io))]
     steered: Vec<steer::Steered>,
@@ -1756,8 +1742,6 @@ impl Resources {
             shelf: tcp::Shelf::default(),
             #[cfg(linux_kernel)]
             regions: None,
-            #[cfg(linux_kernel)]
-            accepts: tcp::Accepts::default(),
             #[cfg(all(linux_kernel, local_io))]
             steered: Vec::new(),
             in_flight: 0,
@@ -2041,7 +2025,6 @@ impl Resources {
             .filter(|slot| resource.driver == self.driver && slot.generation == resource.generation() && slot.used())?;
         #[cfg(linux_kernel)]
         {
-            self.accepts.release(resource);
             #[cfg(local_io)]
             self.steered.retain(|steered| steered.listener != resource);
             slot.zero_copy = zero_copy::Socket::Fresh;
@@ -2762,11 +2745,6 @@ impl Driver {
             None
         };
         let own_thread = polled.is_some() && config.poll_thread().is_some_and(|thread| thread.of.is_none());
-        let accepts = if native && config.accepts == Shot::Multi {
-            ring.accept_limit(&wake).map_err(Error::System)?
-        } else {
-            0
-        };
         let fd = ring.fd();
         let mut driver = Self::assemble(config, selection, probed, Queue::Ring(ring), wake)?;
         driver.idle = idle;
@@ -2779,10 +2757,6 @@ impl Driver {
         if registered {
             driver.resources.files = Some(fd);
             driver.report.files = Files::Registered;
-        }
-        if accepts > 0 {
-            driver.resources.accepts.reserve(accepts).map_err(refused)?;
-            driver.report.accepts = Shot::Multi;
         }
         Ok(driver)
     }
@@ -4496,10 +4470,6 @@ impl Driver {
     #[inline(always)]
     fn complete_receive(&mut self, resource: Resource, cqe: &Cqe) {
         let more = cqe.event().more;
-        #[cfg(linux_kernel)]
-        if self.resources.accepts.owns(resource) {
-            return self.complete_accept(resource, cqe.res, more);
-        }
         // Only a receive that selects a buffer finds the kernel ring empty. A send or an accept
         // that the kernel refuses with `ENOBUFS` must not grow the ring.
         if cqe.res == -tcp::ENOBUFS
@@ -4541,26 +4511,6 @@ impl Driver {
         owned.directions.take_reader().wake();
         if !more {
             self.resources.in_flight -= 1;
-        }
-    }
-
-    /// Applies a completion of the accepts of the listener `resource`, with no operation slot.
-    #[cfg(linux_kernel)]
-    fn complete_accept(&mut self, resource: Resource, result: i32, more: bool) {
-        self.resources.accepts.complete(if result >= 0 {
-            // SAFETY: each successful accept on this native listener transfers one new descriptor.
-            #[expect(unsafe_code, reason = "the listener takes ownership of the accepted descriptor")]
-            Ok(unsafe { owned(result) })
-        } else {
-            Err(result)
-        });
-        if !more {
-            self.resources.in_flight -= 1;
-            if let Some(listener) = self.resources.get(resource)
-                && listener.directions.accepted_burst()
-            {
-                self.pending.push(resource);
-            }
         }
     }
 
@@ -4797,12 +4747,6 @@ fn finish(
                     // An accept always has its address, and the drop closes the descriptor.
                     return;
                 };
-                #[cfg(linux_kernel)]
-                if cqe.flags & crate::uring::sys::IORING_CQE_F_SOCK_NONEMPTY != 0
-                    && let Some(listener) = tag.resource
-                {
-                    resources.accepts.hint(listener, peer, *peer_len);
-                }
                 match tag.resource {
                     Some(listener) if !abandoned => match resources.accept(listener, fd) {
                         Ok(stream) => held.accepted = Some(stream),

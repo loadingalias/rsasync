@@ -28,7 +28,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Resolved | `route(call)` | How the driver runs [each operation](#routes). |
 | Resolved | `durability()` | `Fsync` on Linux, `FullFsync` on macOS or `FlushFileBuffers` on Windows. Check the [durability level](files.md#durability) and [file system](files.md#file-systems). |
 | Resolved | `receives()` | [Selected stream receives](driver-only.md#one-multishot-receive-for-each-stream). The io_uring default is `Shot::Multi`. Other backends use `Shot::Single`. |
-| Resolved | `accepts()` | [Local TCP accepts](tcp.md#accept-a-burst-of-connections) use `Shot::Single` by default. With `Shot::Multi`, a backlog can trigger a nonwaiting burst on io_uring. |
 | Resolved | `incremental_streams()` | Whether the driver registered a separate [incremental stream pool](driver-only.md#use-incremental-stream-buffers). These receives use `Shot::Single`. |
 | Resolved | `datagram_receives()` | [Selected UDP receives](udp.md#select-a-buffer-on-arrival) on driver and local sockets. The default is `Shot::Single`. Only io_uring supports `Shot::Multi`. Movable sockets always use single receives. |
 | Applied | `files()` | `Files::Registered` if the driver registered its [file table](driver-only.md#registered-files). Otherwise, `Files::Plain`. |

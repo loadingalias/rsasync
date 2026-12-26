@@ -9,7 +9,7 @@
 //! The same client measures each server, so a ratio of two servers comes from one method.
 //!
 //! ```sh
-//! probe server --workers 4 --port 7000 --completions 64 --accepts multi
+//! probe server --workers 4 --port 7000 --completions 64
 //! probe client --target 10.0.0.2:7000 --connections 1024 --rate 1000 --workers 8 \
 //!     --warmup 5 --window 30 --seed 1 --connect-burst 32
 //! probe server --workers 1 --port 7000 --completions 64 --movable 8 --bursts both
@@ -98,7 +98,7 @@ fn main() -> Result<(), String> {
         #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "file" => file::run(&file::Plan::parse(rest)?),
         _ => Err(
-            "usage: probe build | probe server --workers N --port P --completions N [--accepts single|multi] \
+            "usage: probe build | probe server --workers N --port P --completions N \
                   [--receives pool|single|multi] [--record] [--movable N --bursts none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND|saturate \
                   --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] [--bytes 16..4096] [--per-stream N|--connect-burst N] | \
                   probe file --path FILE --block BYTES --size BYTES \

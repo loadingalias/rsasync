@@ -305,13 +305,13 @@ pub enum Files {
     Registered,
 }
 
-/// How the driver submits selected receives and TCP accepts.
+/// How the driver submits selected receives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Shot {
-    /// One submission per operation. This is the default for UDP and TCP accepts.
+    /// One submission per operation. This is the default for UDP.
     Single,
-    /// A single submission can produce several results. See [`Config::accepts`](super::Config::accepts)
-    /// and [`Config::datagram_receives`](super::Config::datagram_receives) for TCP accepts and UDP.
+    /// A single submission can produce several results. See
+    /// [`Config::datagram_receives`](super::Config::datagram_receives) for UDP.
     /// On io_uring, the first selected receive on a stream arms it, and it stays
     /// armed in the read direction of the stream. The kernel takes a provided buffer for each
     /// arrival of bytes, and each filled buffer goes to the receive that waits, or stays in the
@@ -338,7 +338,6 @@ pub struct Report {
     pub(super) files: Files,
     pub(super) receives: Shot,
     pub(super) datagram_receives: Shot,
-    pub(super) accepts: Shot,
     incremental_streams: bool,
     pub(super) helper_threads: u32,
     #[cfg(target_os = "windows")]
@@ -357,7 +356,6 @@ impl Report {
             files: Files::Plain,
             receives: Shot::Single,
             datagram_receives: Shot::Single,
-            accepts: Shot::Single,
             incremental_streams: false,
             helper_threads: 0,
             #[cfg(target_os = "windows")]
@@ -379,12 +377,6 @@ impl Report {
     #[must_use]
     pub const fn incremental_streams(&self) -> bool {
         self.incremental_streams
-    }
-
-    /// The TCP accept mode. [`Shot::Multi`] drains a burst only when the kernel signals a backlog.
-    #[must_use]
-    pub const fn accepts(&self) -> Shot {
-        self.accepts
     }
 
     /// The selected UDP receive mode for driver and local sockets. Movable sockets use single receives.
@@ -555,7 +547,6 @@ impl fmt::Debug for Report {
             .field("receives", &self.receives)
             .field("incremental_streams", &self.incremental_streams)
             .field("datagram_receives", &self.datagram_receives)
-            .field("accepts", &self.accepts)
             .finish()
     }
 }

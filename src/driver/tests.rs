@@ -2021,81 +2021,24 @@ pub(in crate::driver) fn an_explicit_cancel_of_a_send_gives_its_progress_and_kee
     );
 }
 
-/// Eight completion slots can hold eight MORE results. The ninth descriptor arrives with the
-/// terminal result. A full resource table and an abandoned accept must preserve all nine.
-#[cfg(linux_kernel)]
-#[test]
-fn multishot_accept_preserves_every_peer_at_the_bound_and_closes_unclaimed_connections() {
-    const BURST: usize = 9;
-    let mut driver = driver(
-        Config::new()
-            .backend(super::Backend::IoUring)
-            .accepts(Shot::Multi)
-            .submissions(4)
-            .operations(4)
-            .resources(2)
-            .completions_per_turn(1),
-    );
-    let multi = linux_release() >= (6, 10);
-    assert_eq!(
-        driver.report().accepts(),
-        if multi { Shot::Multi } else { Shot::Single }
-    );
-    for address in ["127.0.0.1:0", "[::1]:0"] {
-        let mut listener = listen(&mut driver, address);
-        let local = listener.local_addr();
-        let connect = || std::net::TcpStream::connect(local).unwrap();
-        let clients: Vec<_> = (0..BURST + 4).map(|_| connect()).collect();
-        let first = driver.accept(&mut listener).unwrap();
-        let (held, peer) = drive(&mut driver, first).unwrap().unwrap();
-        assert_eq!(peer, clients[0].local_addr().unwrap());
+/// A server at its limit of resources loses no connection: the accept gives `OutOfMemory`, and the
+/// listener keeps the connection for the accept that follows a close.
+pub(in crate::driver) fn a_full_driver_keeps_the_connection_for_the_accept_after_a_close(backend: Backend) {
+    let mut driver = suite::driver(Config::new().resources(2), backend);
+    let mut listener = listen(&mut driver, "127.0.0.1:0");
+    let _first = std::net::TcpStream::connect(listener.local_addr()).unwrap();
+    let accept = driver.accept(&mut listener).unwrap();
+    let (held, _) = drive(&mut driver, accept).unwrap().unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr()).unwrap();
+    let full = driver.accept(&mut listener).unwrap();
+    let refused = drive(&mut driver, full).unwrap().unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::OutOfMemory);
 
-        let pending = driver.accept(&mut listener).unwrap();
-        driver.turn().unwrap();
-        drop(pending);
-        let full = driver.accept(&mut listener).unwrap();
-        assert_eq!(
-            drive(&mut driver, full).unwrap().unwrap_err().kind(),
-            ErrorKind::OutOfMemory
-        );
-        let close = driver.close(held).unwrap();
-        drive(&mut driver, close).unwrap();
-        for (index, client) in clients.iter().enumerate().skip(1) {
-            let next = driver.accept(&mut listener).unwrap();
-            if multi && index <= BURST + 1 {
-                assert_eq!(
-                    driver.queue.unsubmitted(),
-                    u32::from(index > BURST),
-                    "every accepted connection must remain at the bound"
-                );
-            }
-            let (stream, peer) = drive(&mut driver, next).unwrap().unwrap();
-            assert_eq!(
-                peer,
-                client.local_addr().unwrap(),
-                "every accepted connection must remain at the bound"
-            );
-            let close = driver.close(stream).unwrap();
-            drive(&mut driver, close).unwrap();
-        }
-
-        // Leave both the abandoned result and the rest of a shorter burst to listener close.
-        let mut peers = [connect(), connect(), connect(), connect()];
-        let first = driver.accept(&mut listener).unwrap();
-        let (stream, _) = drive(&mut driver, first).unwrap().unwrap();
-        let close = driver.close(stream).unwrap();
-        drive(&mut driver, close).unwrap();
-        let next = driver.accept(&mut listener).unwrap();
-        drive_until_completed(&mut driver);
-        drop(next);
-        let close = driver.close_listener(listener).unwrap();
-        drive(&mut driver, close).unwrap();
-        let end = if multi { peers.len() } else { 2 };
-        for peer in &mut peers[1..end] {
-            peer.set_read_timeout(Some(WAIT_MAX)).unwrap();
-            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-        }
-    }
+    let close = driver.close(held).unwrap();
+    drive(&mut driver, close).unwrap();
+    let accept = driver.accept(&mut listener).unwrap();
+    let (_stream, peer) = drive(&mut driver, accept).unwrap().unwrap();
+    assert_eq!(peer, client.local_addr().unwrap());
 }
 
 /// An accept whose future drops after the kernel accepted a connection leaves it with the

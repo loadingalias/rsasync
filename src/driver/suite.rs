@@ -67,7 +67,7 @@
 //! | Terminal-event row | Case, or the reason that no case applies |
 //! | --- | --- |
 //! | io_uring, single-completion request | `a_forgotten_future_releases_its_buffer_only_after_the_terminal_completion` |
-//! | io_uring, multishot request | `uring::table_tests::a_multishot_operation_releases_at_its_last_completion` checks release. `driver::tests` checks accept and TCP and UDP receives. |
+//! | io_uring, multishot request | `uring::table_tests::a_multishot_operation_releases_at_its_last_completion` checks release. `driver::tests` checks TCP and UDP receives. |
 //! | io_uring, zero-copy send | `driver::tests`: `zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_lease_at_its_notice` and `zero_copy_udp_releases_each_lease_at_its_notice_and_close_waits_for_the_last`. For the close of a stream with pending notices, `a_close_with_pending_notices_returns_and_the_peer_reads_each_byte_then_the_end` and `the_drain_limit_resets_a_detached_stream_and_its_notices_release_the_leases` |
 //! | epoll, `MSG_ZEROCOPY` send | `law::zero_copy::epoll` checks send results, release notices, close, pressure and reset. `poller::notices` checks wrapping ranges. |
 //! | IOCP, initiating call returns `STATUS_PENDING` | `law::iocp` and `law::controlled` run `a_dropped_accept_leaves_its_connection_to_the_next_accept`, `a_cancelled_receive_keeps_its_buffer_until_its_packet` and `a_dropped_write_that_returns_pending_keeps_its_lease_until_its_packet` |
@@ -483,6 +483,7 @@ mod law {
         process::tests => a_dropped_wait_and_child_leave_no_zombie_after_the_exit,
         // An abandoned accept.
         tests => a_dropped_accept_leaves_its_connection_to_the_next_accept,
+        tests => a_full_driver_keeps_the_connection_for_the_accept_after_a_close,
         // A late completion: it comes after the end of the interest in it.
         #[cfg(unix)]
         tests => a_dropped_connect_that_completes_closes_its_connection,
