@@ -3,10 +3,11 @@
 `rssocket::udp` sends and receives UDP datagrams on a socket that you own, with no wait, and with
 no scheduler, driver, or runtime. It works on a socket of Tokio, of another runtime, or of your own
 event loop. Each call is one system call. The `rssocket` crate holds the kernel calls on a socket
-that you own, which the rsasync runtime and the networking family share. Its `udp` module takes the
-place of quinn-udp. With its `driver` feature, which is on by default, rsasync gives this module as
-`rsasync::udp`, so a user of rsasync adds no dependency. The io_uring driver of rsasync gives
-the same datagrams, metadata, and control messages as operations: see [UDP on the driver](udp.md).
+that you own, which the rsasync runtime and the networking family share. In `0.1.0-alpha.2`, its
+name was `rsnetwork-udp`. Its `udp` module takes the place of quinn-udp. With its `driver` feature,
+which is on by default, rsasync gives this module as `rsasync::udp`, so a user of rsasync adds no
+dependency. The io_uring driver of rsasync gives the same datagrams, metadata, and control messages
+as operations: see [UDP on the driver](udp.md).
 The `ktls` module of `rssocket` moves the record layer of a TLS connection into the kernel: see
 [Kernel TLS on any socket](kernel-tls.md#use-kernel-tls-on-any-socket).
 For a reuse-port group or XDP, see [Route packets on Linux](packet-steering.md), and for whole packets of an
@@ -373,27 +374,3 @@ The calls need the `std` feature, which is on by default.
 - A path that loses offloaded datagrams, or that coalesces with no segment size, cannot be made
   on a test host. The `Probe` checks its verdict for each fault with built receives, and over
   loopback it checks a healthy path. The faults on a real path have no run evidence.
-
-## Migrate to receives into uninitialized memory
-
-On 2026-12-09, `recv` and `recv_batch` changed from initialized buffers (`&mut [u8]`) to buffers
-with no initialized byte. Change each receive:
-
-| Before | Now |
-| --- | --- |
-| `let mut buffer = [0; 1500];` | `let mut buffer = [MaybeUninit::uninit(); 1500];` |
-| `let received = recv(socket, &mut buffer)?;`, then `&buffer[..received.len]` | `let (bytes, received) = recv(socket, &mut buffer)?;`, then `bytes` |
-| `recv_batch(socket, &mut buffers, &mut received)`, with `buffers` of `&mut [u8]` | `recv_batch(socket, &mut buffers, each)`, with `buffers` of `&mut [MaybeUninit<u8>]`, and `each` a closure that takes the bytes and the `Received` of each datagram |
-| A pool region that you filled with zeros before each receive | Give `recv` the spare capacity of the region, for example in `WriteLoan::fill_with`, and remove the fill |
-
-## Migrate from rsnetwork-udp
-
-Before 2026-12-03, the crate had the name `rsnetwork-udp`, and its datagram calls and types were at
-its root. The calls and their behavior did not change. Change each path:
-
-| Before | Now |
-| --- | --- |
-| `rsnetwork-udp` in `Cargo.toml` | `rssocket` |
-| `rsnetwork_udp::send`, and each other datagram call and type | `rssocket::udp::send` |
-| `rsnetwork_udp::sys`, `rsnetwork_udp::Control`, and the socket addresses | `rssocket::sys`, `rssocket::Control`, and `rssocket::SockAddrStorage` |
-| `rsasync::datagram` | `rsasync::udp` |

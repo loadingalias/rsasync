@@ -600,8 +600,8 @@ checker time:
 All 19 known-bad variants violate their named property, and all 12 witnesses reach their named
 target. The remote word and its lists make about three times the states. A sample of `Slots3` on
 that Mac found 8,650,784 distinct states at depth 19 in 10 minutes, with a queue of 3,003,238 that
-still grew, so the full search needs more than the one hour of a large profile. The user set its
-limit to three hours on a host with 64 GiB (2026-12-02: "Longer run").
+still grew, so the full search needs more than the one hour of a large profile. Its limit is three
+hours on a host with 64 GiB.
 
 `Slots3` passes on one EC2 m8g.4xlarge (16 vCPUs, 64 GiB) of the target
 `aws-linux-arm64-ubuntu2604-memory`: Ubuntu 26.04, Linux 7.0.0-1018-aws, aarch64, dev-machines run

@@ -245,8 +245,6 @@ Neither `runtime.handle()` nor `handle.try_clone()` allocates memory.
 Both return `HandleError::TooMany` at the limit, even with no local worker.
 Drop a handle to release one place.
 
-**Migration.** Remove any match arm for `HandleError::Allocation`. Keep the fallback for future variants.
-
 ## Spawn movable work
 
 `movable_workers(n)` starts `n` movable workers after the local workers, so their `WorkerId`s follow

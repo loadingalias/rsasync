@@ -640,7 +640,7 @@ resets of 2026-11-07, and a reset purges every pending notice of the connection.
 
 ## Decision of 2026-11-19 (R524)
 
-**An explicit cancel of a running send on IOCP waits for its packet (the user, 2026-11-19).**
+**An explicit cancel of a running send on IOCP waits for its packet.**
 `CancelIoEx` of a send that runs in the kernel aborts the connection. So the cancel of a consumer
 for such a send has no step in the model: the home takes the request and changes nothing. The send
 ends at its packet with its exact count. The cancel of a close still aborts it. `NoExplicitAbort`

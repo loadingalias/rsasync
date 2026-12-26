@@ -122,75 +122,12 @@ A refused registration leaves the driver on plain descriptors.
 Use `Driver::provide` for whole slots. The submission modes alone do not show whether a pool exists.
 Use `Driver::provide_with_regions` to supply both pools. The probe shows kernel support. `incremental_streams()` confirms registration.
 
-## Reports on three systems
+## Reports on two kernels
 
-An earlier run on Debian 12, `6.1.0-54-cloud-arm64`, recorded this report before the file and receive modes appeared.
-Each optional feature took its fallback route.
+These are the reports of the default driver, with no optional Cargo feature. Both hosts select io_uring.
+Each call that the table does not name has `Route::Ring`.
 
-```text
-Report {
-    requested: None,
-    backend: IoUring,
-    fallback: None,
-    required: {},
-    probed: {},
-    routes: {
-        Bind: SystemCall,
-        BindUdp: SystemCall,
-        SetFileLen: BlockingService,
-        WaitChild: Poll,
-        FileData: Ring,
-        SyncDirectory: Ring,
-        File: Ring,
-    },
-    helper_threads: 0,
-    rearms_wake: false,
-}
-```
-
-That run came before the calls `PunchHole` and `SyncFile`, which this revision also lists. Each one
-takes `Route::Ring` on io_uring, as the calls that they came from do.
-
-On Ubuntu 26.04, `7.0.0-1016-aws`, the earlier probes found these features.
-
-```text
-probed: {ChildWait, Truncate, Bundles, Bind, Listen, IncrementalBufferRings, RinglessMessages, ZeroCopyReceive}
-```
-
-There, each call has `Route::Ring`, and `rearms_wake` is `true`. That run came before the probe of
-`AbsoluteTimer`. On `7.0.0-1021-aws`, on 2026-12-14, the probes found each feature of the list
-above, `PipeNowait`, and `AbsoluteTimer`.
-
-On Windows Server 2025, build 10.0.26100.33822, the permissive selection runs IoRing, and the report
-gives the routes of [IoRing files](iocp.md#ioring-files):
-
-```text
-Report {
-    requested: None,
-    backend: IoRing,
-    fallback: None,
-    required: {},
-    probed: {},
-    routes: {
-        Bind: SystemCall,
-        BindUdp: SystemCall,
-        SetFileLen: BlockingService,
-        WaitChild: Poll,
-        FileData: Ring,
-        PunchHole: BlockingService,
-        SyncFile: Ring,
-        SyncDirectory: Unsupported,
-        File: BlockingService,
-    },
-    helper_threads: 0,
-    rearms_wake: false,
-}
-```
-
-A Windows report of this revision gives `WaitChild: Port` and `PipeData: Port`.
-
-These reports come from earlier revisions. A report of this revision also lists `PipeData`, after
-`WaitChild`: `Poll` on Linux 6.1, and `Ring` on Linux 7.0, whose probes also find `PipeNowait`.
-It also prints `durability` after
-`routes`, for example `durability: Fsync` on Linux, and the `files` and `receives` of the driver. On
-Windows, `SyncDirectory` is `BlockingService` in this revision.
+| Host | `probed()` | `route(call)` |
+| --- | --- | --- |
+| Debian 12, Linux 6.1 | `ZeroCopySend` | `Bind` and `BindUdp`: `SystemCall`. `SetFileLen` and `SendFile`: `BlockingService`. `WaitChild` and `PipeData`: `Poll` |
+| Ubuntu 26.04, Linux 7.0 | Each feature except `NvmeCommands` | `SendFile`: `BlockingService` |

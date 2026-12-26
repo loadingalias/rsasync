@@ -27,31 +27,19 @@ Linux also supports [kernel TLS](kernel-tls.md), [packet steering](packet-steeri
 
 ## Evidence today
 
-Each result applies to the listed revision and target. The counts exclude [tests with additional host requirements](#tests-that-need-a-host-setup).
+`2f3a943` passed on each host except Windows ARM64, which waits for the next CI run.
+The counts exclude [tests with additional host requirements](#tests-that-need-a-host-setup).
 
-| Host | Revision and run | Passed |
+| Host | Run | Passed |
 | --- | --- | --- |
-| Linux x86_64, `7.0.0-1021-aws` | `eec32bd`, `20261223T095241Z-1507` | 1,128 tests and 67 doctests on glibc |
-| Linux x86_64, `6.1.0-59` (Debian 12) | `eec32bd`, `20261223T094435Z-78481` | 1,128 tests on glibc |
-| Linux x86_64 | [`0ef4032`, CI](https://github.com/loadingalias/rsasync/actions/runs/51257428505/job/158331139665) | 1,121 tests on musl |
-| Linux ARM64, `7.0.0-1021-aws` | `eec32bd`, `20261223T095241Z-1513` | 1,128 tests and 67 doctests on glibc |
-| Linux ARM64, `6.1.0-59` (Debian 12) | `eec32bd`, `20261223T094435Z-78501` | 1,128 tests on glibc |
-| macOS ARM64 | `eec32bd`, local run | 588 tests and 67 doctests |
-| Windows 11 ARM64 | [`0ef4032`, CI](https://github.com/loadingalias/rsasync/actions/runs/51257428505/job/158331139115) | 580 tests and 67 doctests |
-| Windows Server 2025 x86_64 | `eec32bd`, `20261223T095239Z-1520` | 584 tests and 67 doctests |
-
-The Linux x86_64, Linux ARM64 and Windows Server runs of `eec32bd` tested its code before the commit.
-
-On Linux ARM64, the [driver example](driver-only.md#run-the-example) matched the documented output with and without zero-copy support.
-An earlier ARM64 run (`0e7979b`, `20261221T031637Z-95966`) passed 88 [Loom tests](concurrency-exploration.md).
-The 77 Loom tests of `rsasync` passed again at `eec32bd` on macOS ARM64.
-
-The [TCP close tests](tcp.md#close) at `0e7979b` checked the count against the bytes that the peer read.
-They covered both completion orders on io_uring, epoll, kqueue, IOCP and the Windows IoRing backend.
-Both Windows runs passed all eight Registered I/O tests.
-
-See the [earlier host, kernel and volume results](https://github.com/loadingalias/rsasync/blob/0e7979b658819cd588fa26b3ec09ae3276aced33/docs/content/platform-support.md#native-operations) for individual runs.
-Before December 3, 2026, tests used the name `rsnetwork-udp` for `rssocket`.
+| Linux x86_64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261226T022202Z-29431` | 1,274 tests on glibc and on musl, 167 doctests |
+| Linux x86_64, `6.1.0-59` (Debian 12) | `20261226T022208Z-29883` | 1,274 tests, 167 doctests |
+| Linux ARM64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261226T022204Z-29645` | 1,274 tests, 167 doctests |
+| Linux ARM64, `6.1.0-59` (Debian 12) | `20261226T022211Z-30081` | 1,274 tests, 167 doctests |
+| macOS 27.2 ARM64 | Local | 650 tests, 161 doctests, 86 [Loom tests](concurrency-exploration.md) |
+| Windows Server 2025 x86_64 | `20261226T022212Z-30405` | 623 tests, 74 doctests |
+| Windows 11 ARM64 | [CI at `0ef4032`](https://github.com/loadingalias/rsasync/actions/runs/51257428505/job/158331139115) | 580 tests, 67 doctests |
+| WebAssembly in Wasmtime 50.0.1 | Local | 116 tests |
 
 ### Tests that need a host setup
 
@@ -92,7 +80,6 @@ Set `Config::new().backend(Backend::IoUring)` to make startup fail instead.
 With `kernel.io_uring_disabled=2`, both architectures and both C libraries passed these checks on Linux `7.0.0-1021-aws`.
 
 [Zero-copy sends on epoll](epoll.md#zero-copy-sends) remain experimental.
-The driver and local worker tests passed on both architectures with glibc and Linux `7.0.0-1021-aws` at `79edce9`.
 Use copy sends for adopted TCP sockets. No measurement establishes a size threshold for epoll.
 
 ### Linux CI
@@ -105,16 +92,7 @@ cargo xtask test
 cargo xtask test --target x86_64-unknown-linux-musl
 ```
 
-## The runtime on Linux
-
-[Local and movable tasks](mixed-mode.md) ran on io_uring and epoll on these glibc hosts.
-
-| Distribution | Architecture | Kernel | Instance |
-| --- | --- | --- | --- |
-| Debian 12 | x86_64 | `6.1.0-56-cloud-amd64` | c8i.4xlarge, 8 cores with SMT |
-| Debian 12 | aarch64 | `6.1.0-56-cloud-arm64` | c8g.4xlarge, 16 cores |
-| Ubuntu 26.04 | x86_64 | `7.0.0-1018-aws` | c8i.4xlarge, 8 cores with SMT |
-| Ubuntu 26.04 | aarch64 | `7.0.0-1018-aws` | c8g.4xlarge, 16 cores |
+## Worker placement on Linux
 
 The placement tests use supplied topology data for multiple NUMA nodes and cache domains.
 `Host::network_interrupts` detected one virtio interrupt in an ARM64 Linux VM.
@@ -215,6 +193,6 @@ cargo build --locked -p rstypes -p rsasync --lib --target wasm32-unknown-unknown
 cargo xtask test -p rstypes -p rsasync --target wasm32-wasip1 --no-default-features
 ```
 
-CI runs the second command on x86_64 Linux. Wasmtime 50.0.1 passed 121 tests at `fad87e8`.
+CI runs the second command on x86_64 Linux.
 The test harness uses the WASI standard library. Both libraries build without `std`.
 The `wasm32-unknown-unknown` target has build evidence only.
