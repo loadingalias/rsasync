@@ -357,7 +357,8 @@ impl Repo {
         }
         step(
             "doctest",
-            self.cargo(&["test", "--locked", "--doc", "--quiet"]).args(WORKSPACE),
+            self.cargo(&["test", "--locked", "--doc", "--quiet", "--no-fail-fast"])
+                .args(WORKSPACE),
         )
     }
 

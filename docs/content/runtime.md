@@ -70,16 +70,17 @@ If you expect many simultaneous opens, call `prepare_descriptors` before you sta
 Count files, sockets, pipes and process descriptors across the whole process. Include both ends of a connection if you own both.
 
 ```rust
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
     #[cfg(target_os = "linux")]
-    rsasync::driver::prepare_descriptors(core::num::NonZeroU32::new(2048).unwrap())?;
-    Ok(())
+    if let Err(error) = rsasync::driver::prepare_descriptors(core::num::NonZeroU32::new(2048).unwrap()) {
+        eprintln!("the table grows on demand: {error}");
+    }
 }
 ```
 
 The call closes both temporary descriptors. It reserves no file and leaves the file limit unchanged.
 Linux can round the table up and keep its memory after shutdown. Use the default growth on demand for small loads.
-If the call fails, check the open file limit or continue with growth on demand.
+The call fails above the open file limit, which is often 1,024 (`ulimit -n`). Raise the limit, or continue with growth on demand.
 
 ## How a start works
 
