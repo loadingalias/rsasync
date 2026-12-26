@@ -289,6 +289,8 @@ Each extra pool costs one more shared state and can have idle slots while anothe
   returns on another thread takes the return stack, as for a `Pool`. A `LocalPool` is not `Send`,
   but its slots are. Use a `Pool` for an owner that moves to other threads, for example a
   connection on a work-stealing runtime. `Driver::provide` takes a `LocalPool`.
+  `LocalPool::from(pool)` gives it a `Pool` that you made on another thread. Each slot of that pool
+  returns with a compare-exchange, also on the thread of the driver.
 
 ```rust
 use core::alloc::Layout;

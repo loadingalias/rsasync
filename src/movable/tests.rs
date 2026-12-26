@@ -942,6 +942,48 @@ fn a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread(backend: 
     );
 }
 
+/// The other worker turns the driver of a worker that holds its thread, and takes slots of its pool. The
+/// busy worker drops slots of that pool meanwhile. Each receive gives its own bytes. A pool that is
+/// local to the busy worker fails here, because only its own thread can use it (R550).
+fn selected_receives_end_with_their_bytes_while_their_home_drops_buffers(backend: Backend) {
+    let runtime = runtime(backend);
+    let (address, addressed) = mpsc::channel();
+    let (holding, held) = mpsc::channel();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let (_listener, mut stream) = accepted(address).await;
+            let mut receive = stream.recv_selected().unwrap();
+            let (drops, dropped) = mpsc::channel();
+            let holder = task::spawn_local(async move {
+                holding.send(()).unwrap();
+                dropped.iter().for_each(drop::<Backing>);
+            });
+            let mut received = Vec::new();
+            loop {
+                let bytes = receive.await.unwrap().unwrap();
+                received.extend_from_slice(bytes.bytes());
+                drops.send(bytes).unwrap();
+                if received.len() == 8 {
+                    break;
+                }
+                receive = stream.recv_selected().unwrap();
+            }
+            drop(drops);
+            holder.unwrap().await.unwrap();
+            received
+        })
+        .unwrap();
+    let mut client = client(&addressed);
+    held.recv().unwrap();
+    for byte in b"abcdefgh" {
+        client.write_all(&[*byte]).unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(task.join_blocking().unwrap(), b"abcdefgh");
+}
+
 /// A task runs 200 polls of 500 us in one turn of its worker, and it uses the driver in each poll. The
 /// other worker is parked, and it gets the bytes of another stream within 20 ms after they come. The
 /// first receive of that stream ran at the busy worker. On Linux, the event that started the busy
@@ -2642,6 +2684,7 @@ backends! {
     the_home_of_a_movable_send_of_each_byte_sends_the_rest_also_after_its_drop,
     a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction,
     a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread,
+    selected_receives_end_with_their_bytes_while_their_home_drops_buffers,
     a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_worker,
     the_receive_after_the_last_bytes_gives_the_end_that_came_with_them,
     a_movable_task_that_loops_on_operations_that_end_at_once_yields_its_worker,

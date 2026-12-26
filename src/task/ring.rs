@@ -26,6 +26,7 @@ use std::io;
 use super::Error;
 use super::owner::{Awaited, Enter, Local, Park, Thread};
 use super::slot::Home;
+use crate::buffer::LocalPool;
 use crate::capacity::Budget;
 use crate::clock::{NativeClock, Until};
 use crate::driver::{self, Config, Driver};
@@ -598,10 +599,12 @@ impl Local {
         let started = Driver::new(config).and_then(|mut driver| {
             // The budget charges the pool, and a refusal fails the owner as its driver would.
             if let Some((buffers, budget)) = buffers {
-                buffers.provide(&mut driver, &budget).map_err(|error| match error {
-                    crate::runtime::WorkerError::Driver(error) => error,
-                    other => driver::Error::System(io::Error::other(other)),
-                })?;
+                buffers
+                    .provide(&mut driver, &budget, LocalPool::new)
+                    .map_err(|error| match error {
+                        crate::runtime::WorkerError::Driver(error) => error,
+                        other => driver::Error::System(io::Error::other(other)),
+                    })?;
             }
             Ok(driver)
         });

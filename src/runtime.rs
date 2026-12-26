@@ -88,7 +88,7 @@ pub use rscrypto::ChaCha20Rng;
 pub use topology::{Host, Quota};
 
 use crate::blocking::{self, Service, Submitter};
-use crate::buffer::PoolError;
+use crate::buffer::{LocalPool, PoolError};
 use crate::capacity::Budget;
 use crate::channel::{self, TrySendError, mpmc};
 use crate::clock::{self, NativeClock, Until};
@@ -185,9 +185,14 @@ impl ReceiveBuffers {
         }
     }
 
-    /// Charge both pools before registering either one.
-    pub(crate) fn provide(self, driver: &mut driver::Driver, budget: &Budget) -> Result<(), WorkerError> {
-        let pool = |slots, slot| crate::buffer::LocalPool::new(budget, slots, slot).map_err(WorkerError::Buffers);
+    /// Charge both pools of `make` before registering either one.
+    pub(crate) fn provide(
+        self,
+        driver: &mut driver::Driver,
+        budget: &Budget,
+        make: fn(&Budget, NonZeroU32, Layout) -> Result<LocalPool, PoolError>,
+    ) -> Result<(), WorkerError> {
+        let pool = |slots, slot| make(budget, slots, slot).map_err(WorkerError::Buffers);
         let whole = pool(self.slots, self.slot)?;
         let result = if let Some((slots, slot)) = self.streams
             && driver

@@ -855,19 +855,42 @@ impl LocalPool {
     /// Gives a free slot as an exclusive backing, as [`Pool::acquire`] does.
     #[inline]
     pub fn acquire(&mut self) -> Result<Backing, PoolEmpty> {
-        self.pool.acquire()
+        self.home().acquire()
     }
 
     /// Asks the next return of a slot to wake `waker` one time, as [`Pool::arm`] does.
     #[inline]
     pub fn arm(&mut self, waker: &Waker) -> Arm {
-        self.pool.arm(waker)
+        self.home().arm(waker)
     }
 
     /// Ends the wait of [`arm`](Self::arm), as [`Pool::disarm`] does.
     #[inline]
     pub fn disarm(&mut self) {
-        self.pool.disarm();
+        self.home().disarm();
+    }
+
+    /// The pool, at its home. A use on another thread races with a return on the home thread.
+    #[inline(always)]
+    fn home(&mut self) -> &mut Pool {
+        // The type is not `Send`, so only unsafe code can break this. A check in debug builds is enough.
+        debug_assert!(
+            [MOVES, crate::sync::thread()].contains(&self.pool.shared().home),
+            "a local pool stays on its thread"
+        );
+        &mut self.pool
+    }
+}
+
+/// Each slot returns as those of a [`Pool`] do, also on this thread. Unsafe code can thus let another
+/// thread use the pool while a slot returns here, as a runtime does that turns the driver of a busy worker.
+#[cfg(feature = "std")]
+impl From<Pool> for LocalPool {
+    fn from(pool: Pool) -> Self {
+        Self {
+            pool,
+            _home: PhantomData,
+        }
     }
 }
 

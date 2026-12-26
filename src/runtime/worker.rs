@@ -9,6 +9,9 @@ use rscrypto::ChaCha20Rng;
 use super::placement::{CpuSet, Fallback, Placed, Selection};
 use super::{Active, Lifecycle, Mode, ReceiveBuffers, WorkerError, WorkerReport, sys};
 use crate::blocking::Submitter;
+use crate::buffer::LocalPool;
+#[cfg(feature = "movable")]
+use crate::buffer::Pool;
 use crate::capacity::Budget;
 use crate::channel::{mpmc, oneshot};
 use crate::clock::NativeClock;
@@ -162,15 +165,18 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
         driver.use_blocking(submitter);
     }
     if let Some(buffers) = receive_buffers {
-        let buffers = match role {
-            Role::Local(_) => buffers,
+        match role {
+            Role::Local(_) => buffers.provide(&mut driver, &budget, LocalPool::new)?,
+            // Another worker can turn this driver while a task of this worker drops a slot (R537).
             #[cfg(feature = "movable")]
             Role::Movable(_) => ReceiveBuffers {
                 streams: None,
                 ..buffers
-            },
-        };
-        buffers.provide(&mut driver, &budget)?;
+            }
+            .provide(&mut driver, &budget, |budget, slots, slot| {
+                Pool::new(budget, slots, slot).map(LocalPool::from)
+            })?,
+        }
     }
     let report = driver.report();
     let wake = driver.wake_handle();
