@@ -10,13 +10,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::FileTypeExt as _;
 
-use super::file::{Op, Target};
-use super::{Completion, Driver, Feature, Held, Operation, Payload, Queue, Reason, Refused, WriteMode, out_of_memory};
+use super::file::{self, Op, Target};
+use super::polled::has_poll_queue;
+use super::{Completion, Device, Driver, Feature, Held, Operation, Payload, Reason, Refused, WriteMode, out_of_memory};
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
 use crate::ioctl::{Request, ioctl};
 use crate::memory::put;
@@ -71,6 +72,7 @@ const _: () = assert!(size_of::<Call>() == 80);
 #[derive(Debug, Clone)]
 pub struct Namespace {
     device: Arc<OwnedFd>,
+    poll_queue: bool,
     id: u32,
     endurance_group: u16,
     block_shift: u8,
@@ -181,6 +183,19 @@ fn ended(result: i32) -> io::Result<()> {
     }
 }
 
+/// The block device of the generic character device `device`, such as `nvme0n1` for `ng0n1`.
+fn block_device(device: &OwnedFd) -> Option<Device> {
+    let [major, minor] = file::stat(device).ok()?.rdev;
+    let path = fs::read_link(alloc::format!("/sys/dev/char/{major}:{minor}")).ok()?;
+    let name = path.file_name()?.to_str()?.strip_prefix("ng")?;
+    let number = fs::read_to_string(alloc::format!("/sys/class/block/nvme{name}/dev")).ok()?;
+    let (major, minor) = number.trim_end().split_once(':')?;
+    Some(Device {
+        major: major.parse().ok()?,
+        minor: minor.parse().ok()?,
+    })
+}
+
 /// The bytes of a number at `at` in the data of a device.
 fn number<const N: usize>(data: &[u8], at: usize) -> io::Result<[u8; N]> {
     let bytes = data.get(at..).and_then(<[u8]>::first_chunk);
@@ -202,8 +217,10 @@ impl Namespace {
         let device = Arc::try_new(OwnedFd::from(device)).map_err(out_of_memory)?;
         // SAFETY: the request takes no argument.
         let id = unsafe { ioctl(device.as_raw_fd(), ID) };
+        let poll_queue = block_device(&device).is_some_and(has_poll_queue);
         let mut namespace = Self {
             device,
+            poll_queue,
             id: u32::try_from(id).map_err(|_| io::Error::last_os_error())?,
             endurance_group: 0,
             block_shift: 0,
@@ -231,6 +248,13 @@ impl Namespace {
     #[must_use]
     pub const fn block_bytes(&self) -> usize {
         1 << self.block_shift
+    }
+
+    /// Whether the device has a poll queue. A driver that polls ([`FileWait`](super::FileWait)) then ends
+    /// the reads and the writes with a poll.
+    #[must_use]
+    pub const fn poll_queue(&self) -> bool {
+        self.poll_queue
     }
 
     /// Reads the facts of the controller. The call waits for the device.
@@ -560,13 +584,19 @@ impl Driver {
         if !self.report.probed().contains(Feature::NvmeCommands) {
             return Refused::err(Reason::Unsupported, value);
         }
+        // Linux 6.1 ends a flush, which moves no data, only with an interrupt.
+        let polls = namespace.poll_queue && command.data_len > 0 && self.polled_room();
         let fd = Arc::clone(&namespace.device);
         let device = fd.as_raw_fd();
-        let id = self.open_counted(&Target::Path, Op::Plain, 1, value, |value, held| {
+        let id = self.open_counted(&Target::Path, Op::Plain, u32::from(!polls), value, |value, held| {
             let lease = fill(value, held);
             put(&mut held.payload, Payload::Descriptor { _fd: fd, lease });
         })?;
-        if let Queue::Ring(ring) = &mut self.queue {
+        let ring = match &mut self.resources.polled {
+            Some(polled) if polls => Some(&mut polled.ring),
+            _ => self.queue.ring(),
+        };
+        if let Some(ring) = ring {
             // SAFETY: the resources of `id` hold the descriptor and the memory of the command until its
             // terminal event.
             let pushed = unsafe { ring.push_command(device, command, id.user_data()) };

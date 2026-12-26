@@ -42,6 +42,8 @@ use rssocket::sys::IoVec as Region;
 // of the port on Windows.
 #[cfg(target_os = "windows")]
 use super::iocp::sys::{self, WsaBuf as Region};
+#[cfg(linux_kernel)]
+use super::polled::Polling;
 #[cfg(unix)]
 use super::poller;
 #[cfg(target_vendor = "apple")]
@@ -862,6 +864,11 @@ pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, reso
             #[cfg(not(movable_io))]
             let Owner::Driver = owner;
             #[cfg(linux_kernel)]
+            let polling = match &mut resources.polled {
+                Some(polled) if direct => polled.polling(&fd),
+                _ => Polling::Off,
+            };
+            #[cfg(linux_kernel)]
             let accepted = resources.adopt(fd, Medium::File);
             #[cfg(target_vendor = "apple")]
             let accepted = {
@@ -873,6 +880,10 @@ pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, reso
             };
             match accepted {
                 Ok(resource) => {
+                    #[cfg(linux_kernel)]
+                    {
+                        resources.slots[resource.index() as usize].polling = polling;
+                    }
                     held.accepted = Some(resource);
                     if let Payload::Open(opening) = &mut held.payload {
                         opening.alignment = alignment;
@@ -943,12 +954,12 @@ pub(super) fn ended(resources: &mut Resources, pending: &mut Vec<Resource>, reso
     }
 }
 
-/// The alignment of direct I/O of the open file `fd`. It keeps the attributes that the kernel
-/// has, so it never waits for a remote server.
+/// The attributes that the kernel has of the open file `fd`, with its alignment of direct I/O. It
+/// never waits for a remote server.
 #[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the call writes only the structure")]
-fn alignment(fd: &OwnedFd) -> Result<Alignment, io::ErrorKind> {
-    let mut stat = sys::Statx::default();
+pub(super) fn stat(fd: &OwnedFd) -> Result<Stat, io::ErrorKind> {
+    let mut stat = Stat::default();
     // SAFETY: the path is an empty C string, the flags name the descriptor itself, and the call
     // writes only `stat`, which is a `struct statx`.
     let result = unsafe {
@@ -957,13 +968,30 @@ fn alignment(fd: &OwnedFd) -> Result<Alignment, io::ErrorKind> {
             fd.as_raw_fd(),
             EMPTY.as_ptr(),
             sys::AT_EMPTY_PATH | sys::AT_STATX_DONT_SYNC,
-            sys::STATX_DIOALIGN,
+            sys::STATX_TYPE | sys::STATX_DIOALIGN,
             &raw mut stat,
         )
     };
     if result < 0 {
         return Err(io::Error::last_os_error().kind());
     }
+    Ok(stat)
+}
+
+/// The block device of the bytes of the open file `fd`: the file itself, or the device of its file
+/// system.
+#[cfg(linux_kernel)]
+pub(super) fn data_device(fd: &OwnedFd) -> Result<Device, io::ErrorKind> {
+    let stat = stat(fd)?;
+    let block = stat.mode & sys::S_IFMT == sys::S_IFBLK;
+    let [major, minor] = if block { stat.rdev } else { stat.dev };
+    Ok(Device { major, minor })
+}
+
+/// The alignment of direct I/O of the open file `fd`.
+#[cfg(linux_kernel)]
+fn alignment(fd: &OwnedFd) -> Result<Alignment, io::ErrorKind> {
+    let stat = stat(fd)?;
     if stat.mask & sys::STATX_DIOALIGN == 0 {
         return Ok(PAGE);
     }
@@ -1118,9 +1146,9 @@ fn device_of(result: i32, held: &mut Held) -> Option<io::Result<Device>> {
         return None;
     };
     #[cfg(linux_kernel)]
-    let device = Device {
-        major: stat.dev_major,
-        minor: stat.dev_minor,
+    let device = {
+        let [major, minor] = stat.dev;
+        Device { major, minor }
     };
     // `major` and `minor` of `<sys/types.h>` on macOS.
     #[cfg(target_vendor = "apple")]
@@ -1276,6 +1304,8 @@ impl alloc::task::Wake for DriverWaker {
 impl Driver {
     /// Pins one pool on this ring. Local reads and writes can use any part of a slot.
     /// Movable files, vectored I/O and other rings still use ordinary buffers.
+    /// A driver that polls ([`FileWait::Polled`](super::FileWait::Polled)) pins the pool only for the
+    /// transfers that end with a poll.
     ///
     /// # Errors
     ///
@@ -1286,7 +1316,7 @@ impl Driver {
         &mut self,
         pool: super::FilePool,
     ) -> Result<crate::buffer::Pool, Refused<super::FilePool>> {
-        let Some(ring) = self.queue.ring() else {
+        let Some(ring) = self.file_ring() else {
             return Refused::err(Reason::Unsupported, pool);
         };
         if ring.fixed.is_some() {
@@ -1307,7 +1337,7 @@ impl Driver {
         if self.busy() {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
-        self.queue.ring().ok_or(io::ErrorKind::Unsupported)?.unregister_pool()
+        self.file_ring().ok_or(io::ErrorKind::Unsupported)?.unregister_pool()
     }
 
     /// Gives the driver the blocking service of `submitter`, for the operations that the kernel
@@ -1604,6 +1634,16 @@ impl Driver {
     pub fn file_device<'a>(&mut self, file: &'a File) -> Result<Operation<'a, io::Result<Device>>, Refused<()>> {
         let completion = self.begin_len(&file.target())?;
         Ok(Operation::new(completion, device_of))
+    }
+
+    /// How the reads and the writes of `file` end, which the driver found at the open. A file of another
+    /// driver gives [`Polling::Off`].
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub fn file_polling(&mut self, file: &File) -> Polling {
+        self.resources
+            .get(file.resource)
+            .map_or(Polling::Off, |owned| owned.polling)
     }
 
     /// Starts the inspection of the length of `file`.
@@ -2106,6 +2146,8 @@ impl Driver {
         start: impl FnOnce(P, i32, &mut Held) -> Sqe,
     ) -> Result<OpId, Refused<P>> {
         let mut place = None;
+        #[cfg(linux_kernel)]
+        let mut polled = false;
         let fd = match file {
             Target::Path => Some(CWD),
             Target::Resource(resource, _) => self
@@ -2116,6 +2158,7 @@ impl Driver {
                     place = owned.place(*resource);
                     #[cfg(linux_kernel)]
                     {
+                        polled = owned.polling == Polling::On && op.call() == Call::FileData;
                         owned.number()
                     }
                     #[cfg(target_vendor = "apple")]
@@ -2140,12 +2183,21 @@ impl Driver {
         if self.report.route(op.call()) == Route::BlockingService {
             return self.start_file_job(file, op, value, start);
         }
+        let entries = cfg_select! {
+            linux_kernel => u32::from(!(polled && self.polled_room())),
+            _ => 1,
+        };
         #[cfg(target_os = "windows")]
         let resource = file.resource();
         #[cfg(target_os = "windows")]
         let waits = resource.is_some_and(|resource| self.waits(resource, op));
         let mut sqe = Sqe::nop();
-        let id = self.open_counted(file, op, 1, value, |value, held| sqe = start(value, fd, held))?;
+        let id = self.open_counted(file, op, entries, value, |value, held| sqe = start(value, fd, held))?;
+        #[cfg(linux_kernel)]
+        if entries == 0 {
+            self.push_polled(id, sqe);
+            return Ok(id);
+        }
         // An operation on the port or the ring waits while an operation runs alone on its file.
         #[cfg(all(movable_io, target_os = "windows"))]
         let waits = match self.pass_gate(id, op) {
@@ -2180,6 +2232,27 @@ impl Driver {
             self.push_made(id, sqe);
         }
         Ok(id)
+    }
+
+    /// Whether the polled ring has room for a transfer. Without room, the main ring takes it.
+    #[cfg(linux_kernel)]
+    pub(super) fn polled_room(&mut self) -> bool {
+        self.resources
+            .polled
+            .as_mut()
+            .is_some_and(|polled| polled.ring.make_room())
+    }
+
+    /// Gives the entry `sqe` of the transfer `id` to the polled ring, which has room for it. That ring
+    /// has no table of the open files.
+    #[cfg(linux_kernel)]
+    #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
+    #[inline(never)]
+    fn push_polled(&mut self, id: OpId, sqe: Sqe) {
+        let ring = &mut self.resources.polled.as_mut().expect("the driver polls").ring;
+        let sqe = sqe.file_buffer(ring.file_region()).with_user_data(id.user_data());
+        // SAFETY: as in `start_file`.
+        unsafe { ring.push(sqe) }.expect("the polled ring has room for the entry");
     }
 
     /// A duplicate of the descriptor of the file `resource`, for a job, or `None` when the driver

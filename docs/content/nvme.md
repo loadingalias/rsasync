@@ -69,6 +69,8 @@ The device file gives access to each block of the namespace, also to the blocks 
 - Nothing cancels it. The driver keeps the buffer of a dropped or forgotten future until the device ends
   the command, and a dropped write still changes the blocks.
 - A buffer from a [registered file pool](files.md#registered-file-buffers) saves the kernel the pin of its pages.
+- With [polled I/O](files.md#polled-io), a read or a write ends with a poll when `namespace.poll_queue()` is true. A
+  flush ends with an interrupt.
 - It counts a reference to the device. Open one `Namespace` for each worker.
 
 ## Place data

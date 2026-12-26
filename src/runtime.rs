@@ -423,16 +423,39 @@ impl Builder {
         // The drain limit of a stream that closes with a pending zero-copy release is the grace
         // period, on the same clock, so the runtime adds no setting.
         #[cfg(linux_kernel)]
-        let drivers = self.driver.drain_limit(self.grace, Suspend::Pauses);
+        let mut drivers = self.driver.drain_limit(self.grace, Suspend::Pauses);
         #[cfg(not(linux_kernel))]
         let drivers = self.driver;
-        let host = topology::discover().map_err(|_| fail(Cause::Allocation))?;
+        // One kernel thread polls for the drivers of all workers.
+        #[cfg(linux_kernel)]
+        let poll_thread = drivers.start_poll_thread().map_err(|error| {
+            fail(Cause::Worker {
+                index: 0,
+                error: WorkerError::Driver(error),
+            })
+        })?;
+        let polled: Option<u32> = cfg_select! {
+            linux_kernel => poll_thread
+                .as_ref()
+                .and_then(|_| drivers.poll_thread())
+                .map(|thread| thread.cpu),
+            _ => None,
+        };
+        let mut host = topology::discover().map_err(|_| fail(Cause::Allocation))?;
         // The compute threads run their jobs on the CPUs of the workers.
         let compute_threads = self.compute.map_or(0, blocking::Config::thread_count);
-        let threads = workers.saturating_add(compute_threads);
+        let threads = workers
+            .saturating_add(compute_threads)
+            .saturating_add(u32::from(polled.is_some()));
         placement::check(threads, &host, self.oversubscription).map_err(|error| fail(Cause::Plan(error)))?;
+        // The plan binds no worker to the CPU that polls.
+        let allowed = host.allowed.clone();
+        if let (Some(allowed), Some(cpu)) = (&mut host.allowed, polled) {
+            allowed.remove(cpu);
+        }
         let plans = placement::resolve(&self.placement, self.selection, workers, &host).map_err(fail)?;
-        let shared = placement::shared(&plans, &host, compute_threads).map_err(|_| fail(Cause::Allocation))?;
+        host.allowed = allowed;
+        let shared = placement::shared(&plans, &host, compute_threads, polled).map_err(|_| fail(Cause::Allocation))?;
         let generator = match self.generator {
             Some(generator) => generator,
             None => entropy::generator().map_err(|error| fail(Cause::Seed(error)))?,
@@ -556,6 +579,8 @@ impl Builder {
                 host,
                 workers: reports.into_boxed_slice(),
                 compute_threads,
+                #[cfg(linux_kernel)]
+                polled,
                 #[cfg(feature = "movable")]
                 monitor: monitor.is_some(),
                 #[cfg(not(feature = "movable"))]
@@ -563,6 +588,8 @@ impl Builder {
             },
             #[cfg(feature = "movable")]
             monitor,
+            #[cfg(linux_kernel)]
+            _poll_thread: poll_thread,
         })
     }
 }
@@ -810,6 +837,9 @@ pub struct Runtime {
     /// The monitor of the movable pool, which the drop joins after the workers.
     #[cfg(feature = "movable")]
     monitor: Option<Monitor>,
+    /// The ring that `driver` names for its kernel thread.
+    #[cfg(linux_kernel)]
+    _poll_thread: Option<std::os::fd::OwnedFd>,
 }
 
 /// The monitor thread of the movable pool ([`Pool::monitor`]). Its drop closes the pool, which ends
@@ -1216,6 +1246,8 @@ pub struct Startup {
     host: Host,
     workers: Box<[WorkerReport]>,
     compute_threads: u32,
+    #[cfg(linux_kernel)]
+    polled: Option<u32>,
     monitor: bool,
 }
 
@@ -1238,6 +1270,15 @@ impl Startup {
     #[must_use]
     pub const fn compute_threads(&self) -> u32 {
         self.compute_threads
+    }
+
+    /// The CPU of the kernel thread that polls for the workers
+    /// ([`FileWait::PolledOn`](driver::FileWait::PolledOn)), or `None` with no such thread. The plan counts
+    /// the thread ([`Builder::oversubscription`]) and binds no worker to that CPU.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn polled_cpu(&self) -> Option<u32> {
+        self.polled
     }
 
     /// Whether the runtime runs the monitor of its movable pool: one more thread, named

@@ -35,7 +35,7 @@ use core::{
     ffi::{c_long, c_void},
     marker::PhantomData,
     ptr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, Ordering, fence},
     time::Duration,
 };
 use std::io;
@@ -96,6 +96,16 @@ pub(crate) enum SetupError {
     Failed(io::Error),
 }
 
+#[cfg(linux_kernel)]
+impl From<io::Error> for SetupError {
+    fn from(error: io::Error) -> Self {
+        match error.raw_os_error() {
+            Some(sys::EPERM | sys::ENOSYS) => Self::Refused(error),
+            _ => Self::Failed(error),
+        }
+    }
+}
+
 /// The size of the entries of a ring. Its value is a shift of the index of an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(linux_kernel)]
@@ -104,6 +114,45 @@ pub(crate) enum Entries {
     Narrow,
     /// 128 bytes for a submission, and 32 for a completion, which an NVMe command needs.
     Wide,
+}
+
+/// The kernel thread of a polled ring ([`Ring::polled`]): it takes the pushed entries, and asks the
+/// devices until each operation ended.
+#[derive(Debug, Clone, Copy)]
+#[cfg(linux_kernel)]
+pub(crate) struct Thread {
+    pub(crate) cpu: u32,
+    /// The time with no work after which the thread sleeps, in whole milliseconds, and at least 1.
+    pub(crate) idle: Duration,
+    /// The ring whose thread the new ring shares, or `None` for a new thread.
+    pub(crate) of: Option<RawFd>,
+}
+
+#[cfg(linux_kernel)]
+impl Thread {
+    /// Starts the thread for the rings that name the new descriptor in `of`. It ends with the last
+    /// descriptor and the last of these rings.
+    #[cfg(local_io)]
+    pub(crate) fn start(self) -> Result<OwnedFd, SetupError> {
+        Ok(setup(1, &mut self.params(1))?)
+    }
+
+    fn params(self, completions: u32) -> sys::Params {
+        let shared = self.of.map_or(0, |_| sys::IORING_SETUP_ATTACH_WQ);
+        sys::Params {
+            cq_entries: completions,
+            flags: sys::IORING_SETUP_IOPOLL
+                | sys::IORING_SETUP_SQPOLL
+                | sys::IORING_SETUP_SQ_AFF
+                | sys::IORING_SETUP_CQSIZE
+                | shared,
+            sq_thread_cpu: self.cpu,
+            // The kernel takes 0 for its default of 1 s.
+            sq_thread_idle: u32::try_from(self.idle.as_millis()).unwrap_or(u32::MAX).max(1),
+            wq_fd: self.of.map_or(0, i32::cast_unsigned),
+            ..sys::Params::default()
+        }
+    }
 }
 
 /// Each entry of the submission queue waits for the kernel.
@@ -723,8 +772,7 @@ pub(crate) struct Ring {
     sq_flags: usize,
     /// The tail after the last pushed entry. The kernel sees it at the next submit.
     sq_pushed: u32,
-    /// The head at the last submit. The kernel takes entries only there, because no kernel thread
-    /// polls the queue.
+    /// The head at the last submit. Without a kernel thread, the kernel takes entries only there.
     sq_taken: u32,
     cq_mask: u32,
     /// Byte offsets in `rings`.
@@ -738,6 +786,8 @@ pub(crate) struct Ring {
     /// The clock of the absolute timeouts of the waits (`IORING_REGISTER_CLOCK`), or `None` before
     /// the probe and on a kernel with no absolute timeout, before Linux 6.12.
     clock: Option<crate::time::Suspend>,
+    /// A kernel thread takes the entries of this polled ring, and asks the devices.
+    thread: bool,
     /// Only the thread that made the ring submits to it.
     _home: PhantomData<*const ()>,
 }
@@ -752,27 +802,49 @@ impl Ring {
         issuers: Issuers,
         entries: Entries,
     ) -> Result<Self, SetupError> {
-        let mut params = sys::Params {
+        let params = sys::Params {
             cq_entries: completions,
             flags: match issuers {
                 Issuers::Owner => FLAGS,
                 #[cfg(feature = "movable")]
                 Issuers::Any => sys::IORING_SETUP_CQSIZE,
-            } | match entries {
-                Entries::Narrow => 0,
-                Entries::Wide => sys::IORING_SETUP_SQE128 | sys::IORING_SETUP_CQE32,
             },
             ..sys::Params::default()
         };
-        let fd = setup(submissions, &mut params).map_err(|error| match error.raw_os_error() {
-            Some(sys::EPERM | sys::ENOSYS) => SetupError::Refused(error),
-            _ => SetupError::Failed(error),
-        })?;
+        Ok(Self::start(submissions, params, entries)?)
+    }
+
+    /// Creates a ring for the direct reads and writes and the NVMe commands of devices with a poll
+    /// queue (`IORING_SETUP_IOPOLL`). No interrupt ends them: only [`poll`](Self::poll) of the owner,
+    /// or `thread`, finds that they ended. The kernel refuses each other operation there.
+    pub(crate) fn polled(
+        submissions: u32,
+        completions: u32,
+        entries: Entries,
+        thread: Option<Thread>,
+    ) -> io::Result<Self> {
+        let params = match thread {
+            Some(thread) => thread.params(completions),
+            None => sys::Params {
+                cq_entries: completions,
+                flags: FLAGS | sys::IORING_SETUP_IOPOLL,
+                ..sys::Params::default()
+            },
+        };
+        Self::start(submissions, params, entries)
+    }
+
+    fn start(submissions: u32, mut params: sys::Params, entries: Entries) -> io::Result<Self> {
+        params.flags |= match entries {
+            Entries::Narrow => 0,
+            Entries::Wide => sys::IORING_SETUP_SQE128 | sys::IORING_SETUP_CQE32,
+        };
+        let fd = setup(submissions, &mut params)?;
         // The mapping below needs both rings in one mapping, and each operation needs its
         // completion. Each kernel that accepts `IORING_SETUP_CQSIZE` (5.5) gives both.
         let needed = sys::IORING_FEAT_SINGLE_MMAP | sys::IORING_FEAT_NODROP;
         if params.features & needed != needed {
-            return Err(SetupError::Failed(io::ErrorKind::Unsupported.into()));
+            return Err(io::ErrorKind::Unsupported.into());
         }
         let (sq, cq) = (&params.sq_off, &params.cq_off);
         let word = size_of::<u32>();
@@ -788,9 +860,9 @@ impl Ring {
         ]
         .into_iter()
         .fold(0, usize::max);
-        let rings = Mapping::new(&fd, len, sys::IORING_OFF_SQ_RING).map_err(SetupError::Failed)?;
+        let rings = Mapping::new(&fd, len, sys::IORING_OFF_SQ_RING)?;
         let sqes = span(0, params.sq_entries, size_of::<Sqe>() << entries as u32);
-        let sqes = Mapping::new(&fd, sqes, sys::IORING_OFF_SQES).map_err(SetupError::Failed)?;
+        let sqes = Mapping::new(&fd, sqes, sys::IORING_OFF_SQES)?;
         let ring = Self {
             rings,
             sqes,
@@ -812,6 +884,7 @@ impl Ring {
             cq_given: 0,
             cq_seen: 0,
             clock: None,
+            thread: params.flags & sys::IORING_SETUP_SQPOLL != 0,
             _home: PhantomData,
         };
         // Queue position `i` names entry `i` for the life of the ring, so a push only moves the
@@ -905,16 +978,65 @@ impl Ring {
     /// kernel takes the entries, runs the deferred task work of the ring, and returns when `wait`
     /// completions are ready. Gives the number of entries that the kernel took.
     pub(crate) fn submit(&mut self, wait: u32) -> io::Result<u32> {
-        self.enter(|fd, to_submit| enter(fd, to_submit, wait, sys::IORING_ENTER_GETEVENTS))
+        self.enter(|ring, to_submit| enter(ring.fd(), to_submit, wait, sys::IORING_ENTER_GETEVENTS))
+    }
+
+    /// Gives the kernel the pushed entries of a [`polled`](Self::polled) ring, and asks each device
+    /// one time whether an operation ended. A kernel thread does both by itself, so the call then
+    /// enters the kernel only to wake a thread that sleeps.
+    pub(crate) fn poll(&mut self) -> io::Result<u32> {
+        if !self.thread {
+            return self.submit(0);
+        }
+        self.enter(|ring, to_submit| {
+            // The thread sets its flag before it looks at the tail for the last time. With this
+            // fence, one of the two sees the store of the other.
+            fence(Ordering::SeqCst);
+            match ring.word(ring.sq_flags).load(Ordering::Relaxed) & sys::IORING_SQ_NEED_WAKEUP {
+                0 => Ok(0),
+                _ => enter(ring.fd(), to_submit, 0, sys::IORING_ENTER_SQ_WAKEUP),
+            }
+        })
+    }
+
+    /// Whether the queue of a [`polled`](Self::polled) ring has room for an entry.
+    pub(crate) fn make_room(&mut self) -> bool {
+        self.room() > 0 || self.poll().is_ok() && self.room() > 0
+    }
+
+    /// Whether the kernel polls for the direct transfers of the file `fd`. This ring is
+    /// [`polled`](Self::polled), with no kernel thread and no other entry.
+    #[expect(unsafe_code, reason = "a transfer of no bytes names no memory")]
+    pub(crate) fn polls(&mut self, fd: RawFd) -> bool {
+        // The kernel refuses one of the two for a direction that the file does not have, and both for
+        // a file with no poll. A transfer of no bytes changes nothing, and it ends in this submit.
+        [Sqe::read(fd, ptr::null_mut(), 0), Sqe::write(fd, ptr::null(), 0)]
+            .into_iter()
+            .any(|entry| {
+                // SAFETY: the entry names no memory.
+                let pushed = unsafe { self.push(entry.at(0)) }.is_ok();
+                pushed && self.submit(0).is_ok() && self.completions().last().is_some_and(|cqe| cqe.res == 0)
+            })
+    }
+
+    /// The operations of a [`polled`](Self::polled) ring whose completion the owner did not take.
+    /// Each entry there gives one completion.
+    pub(crate) const fn running(&self) -> u32 {
+        self.sq_pushed.wrapping_sub(self.cq_given)
+    }
+
+    /// Whether an operation runs whose end only a [`poll`](Self::poll) finds.
+    pub(crate) const fn needs_poll(&self) -> bool {
+        !self.thread && self.running() > 0
     }
 
     /// Shows the kernel each pushed entry and each free completion entry, calls `enter` with the
-    /// descriptor and the number of the entries to take, and reads which entries the kernel took.
+    /// ring and the number of the entries to take, and reads which entries the kernel took.
     #[inline(always)]
-    fn enter(&mut self, enter: impl FnOnce(RawFd, u32) -> io::Result<u32>) -> io::Result<u32> {
+    fn enter(&mut self, enter: impl FnOnce(&Self, u32) -> io::Result<u32>) -> io::Result<u32> {
         self.word(self.sq_tail).store(self.sq_pushed, Ordering::Release);
         self.free_given();
-        let entered = enter(self.fd(), self.unsubmitted());
+        let entered = enter(self, self.unsubmitted());
         // The acquire keeps the copy of an entry by the kernel before its next write.
         self.sq_taken = self.word(self.sq_head).load(Ordering::Acquire);
         entered
@@ -1005,7 +1127,7 @@ impl Ring {
     /// `flags` for the meaning of `timeout`, and a minimum time of `min_wait_usec`.
     fn enter_until(&mut self, wait: u32, timeout: Duration, flags: u32, min_wait_usec: u32) -> io::Result<u32> {
         let ts = timeout.into();
-        match self.enter(|fd, to_submit| enter_timeout(fd, to_submit, wait, &ts, flags, min_wait_usec)) {
+        match self.enter(|ring, to_submit| enter_timeout(ring.fd(), to_submit, wait, &ts, flags, min_wait_usec)) {
             Err(error) if error.raw_os_error() == Some(sys::ETIME) => Ok(0),
             entered => entered,
         }

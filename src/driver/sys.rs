@@ -82,8 +82,9 @@ pub(super) const AT_EMPTY_PATH: c_int = 0x1000;
 /// A `statx` that keeps the attributes that the kernel has, with no call to a remote server.
 pub(super) const AT_STATX_DONT_SYNC: c_int = 0x4000;
 
-/// The fields of `statx` (`include/uapi/linux/stat.h`): the length, and the alignment of direct
-/// I/O (Linux 6.1).
+/// The fields of `statx` (`include/uapi/linux/stat.h`): the type of the file, the length, and the
+/// alignment of direct I/O (Linux 6.1).
+pub(super) const STATX_TYPE: c_uint = 0x1;
 pub(super) const STATX_SIZE: c_uint = 0x200;
 pub(super) const STATX_DIOALIGN: c_uint = 0x2000;
 
@@ -92,11 +93,14 @@ pub(super) const STATX_DIOALIGN: c_uint = 0x2000;
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Statx {
     pub(super) mask: u32,
-    _before_size: [u32; 9],
+    _before_mode: [u32; 6],
+    pub(super) mode: u16,
+    _before_size: [u16; 5],
     pub(super) size: u64,
-    _before_device: [u64; 11],
-    pub(super) dev_major: u32,
-    pub(super) dev_minor: u32,
+    _before_device: [u64; 10],
+    /// The major and the minor number: of a device file, and of the file system.
+    pub(super) rdev: [u32; 2],
+    pub(super) dev: [u32; 2],
     _mount: u64,
     pub(super) dio_mem_align: u32,
     pub(super) dio_offset_align: u32,
@@ -105,11 +109,17 @@ pub(crate) struct Statx {
 
 const _: () = {
     assert!(size_of::<Statx>() == 256);
+    assert!(core::mem::offset_of!(Statx, mode) == 28);
     assert!(core::mem::offset_of!(Statx, size) == 40);
-    assert!(core::mem::offset_of!(Statx, dev_major) == 136);
+    assert!(core::mem::offset_of!(Statx, rdev) == 128);
+    assert!(core::mem::offset_of!(Statx, dev) == 136);
     assert!(core::mem::offset_of!(Statx, dio_mem_align) == 152);
     assert!(core::mem::offset_of!(Statx, dio_offset_align) == 156);
 };
+
+/// The type in the mode of a file, and a block device (`include/uapi/linux/stat.h`).
+pub(super) const S_IFMT: u16 = 0o170_000;
+pub(super) const S_IFBLK: u16 = 0o060_000;
 
 #[cfg(target_arch = "x86_64")]
 pub(super) const SYS_STATX: c_long = 332;

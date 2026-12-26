@@ -213,8 +213,47 @@ This includes a read after an initialized prefix and a write from a lease view.
 Other rings, movable files and vectored operations use ordinary I/O.
 A dropped future keeps its slot until the [terminal event](#dropped-forgotten-and-cancelled-operations).
 The registration, the pool and each live slot keep the pages charged. Dropping the pool alone leaves the pin in place.
+A driver that [polls](#polled-io) uses the registration only for the reads and writes that end with a poll.
 Call [`Driver::teardown`](driver-only.md#end-the-driver) before dropping a busy driver.
 Otherwise, a local waker can keep the ring open and the pages charged after the driver drops.
+
+## Polled I/O
+
+On Linux, an io_uring driver can ask an NVMe device whether a direct read or write ended, in place of a wait for
+its interrupt. This removes the interrupt and the wake, but a CPU is busy while an operation runs. So it is opt-in.
+Use it when a storage engine owns its device and its CPUs.
+
+1. Give the device poll queues. Add `nvme.poll_queues=2` to the command line of the kernel, and start the host again.
+   Then `cat /sys/block/nvme1n1/queue/io_poll` prints `1`.
+2. Select who polls, with `Config::file_wait`, for a driver that one thread owns:
+   - `FileWait::Polled`: the thread of the driver. Its wait does not sleep while such an operation runs. Use it when
+     each worker has a CPU of its own.
+   - `FileWait::PolledOn { cpu, idle }`: one kernel thread on `cpu`, which all workers of a runtime share. The workers
+     make no system call for these operations, and they can sleep. The kernel thread uses its whole CPU until `idle`
+     after the last operation. The runtime [counts this thread](runtime.md#share-cpus) in its plan.
+3. Open the file with [`Cache::Direct`](#direct-io). Then check `file.polling()`, or `driver.file_polling(&file)` in a
+   loop of your own.
+
+| `Polling` | How the reads and the writes of the file end |
+| --- | --- |
+| `On` | With a poll. |
+| `NoPollQueue` | With an interrupt, because the device has no poll queue. Do step 1. |
+| `FileSystem` | With an interrupt, because the file system cannot poll. Use ext4, XFS, or the block device itself. |
+| `Off` | With an interrupt, because the file uses the page cache or its driver does not poll. [epoll](epoll.md), a movable worker and a movable file never poll. |
+
+[NVMe commands](nvme.md#rules-for-a-command) can poll too. Each other operation of the driver, such as a sync or a
+receive, ends as before.
+
+Measure your device before you give it a CPU. For random 4 KiB reads at depth 1 on Linux 7.0, `Polled` changed the
+default as follows:
+
+| Host | p50 | p99 | CPU for each read |
+| --- | --- | --- | --- |
+| i7ie.2xlarge | 84.5 to 75.8 µs | 96.8 to 85.0 µs | 5.9 to 75.8 µs |
+| c8gd.4xlarge | 65.3 to 64.0 µs | 76.3 to 74.8 µs | 2.4 to 67.2 µs |
+
+At depth 32 the device sets the time: p50 stayed equal, and p99 fell by 8% and 0%.
+`PolledOn` stayed within 4% of the default in each of these cells.
 
 ## Length and space
 

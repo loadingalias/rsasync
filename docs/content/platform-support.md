@@ -60,6 +60,8 @@ cargo xtask test --run-ignored ignored-only -E 'test(driver::file::tests::on_)' 
 
 The optional [packet steering](packet-steering.md) and [AF_XDP](af-xdp.md) tests need root. Run each one in its own network namespace.
 The [NVMe](nvme.md) tests need root and a namespace that they overwrite, which `RSASYNC_NVME=ng1n1` names. One of them needs Flexible Data Placement.
+The two [polled I/O](files.md#polled-io) tests need root and a block device with a poll queue, which `RSASYNC_POLLED=nullb0` names. They overwrite it.
+`sudo modprobe null_blk memory_backed=1 gb=1` makes such a device in memory.
 On Linux, load the module of [kernel TLS](kernel-tls.md) before the default run: `sudo modprobe tls`.
 The refusal test of kernel TLS needs an unprivileged process with the `tls` module absent at run time.
 A test outside the selected group counts as skipped.

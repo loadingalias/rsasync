@@ -340,6 +340,7 @@ pub struct Report {
     pub(super) datagram_receives: Shot,
     pub(super) accepts: Shot,
     incremental_streams: bool,
+    pub(super) helper_threads: u32,
     #[cfg(target_os = "windows")]
     pub(super) registered: bool,
 }
@@ -358,6 +359,7 @@ impl Report {
             datagram_receives: Shot::Single,
             accepts: Shot::Single,
             incremental_streams: false,
+            helper_threads: 0,
             #[cfg(target_os = "windows")]
             registered: false,
         }
@@ -500,12 +502,13 @@ impl Report {
         }
     }
 
-    /// The threads that the driver starts: none, on each backend. A call on
+    /// The threads that the driver started: none, or on Linux the kernel thread of
+    /// `FileWait::PolledOn`, unless a runtime started it for its workers. A call on
     /// [`Route::BlockingService`] runs on a thread of the service that
     /// [`Driver::use_blocking`](super::Driver::use_blocking) gives, which the caller owns.
     #[must_use]
     pub const fn helper_threads(&self) -> u32 {
-        0
+        self.helper_threads
     }
 
     /// Whether the driver registers its wake descriptor again in each turn that takes a wake. It

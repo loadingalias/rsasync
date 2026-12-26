@@ -9,6 +9,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
+use core::time::Duration;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +18,9 @@ use std::time::Instant;
 
 use rsasync::buffer::{Buffer as _, BufferMut as _, Lease, Pool, WriteLoan};
 use rsasync::capacity::Budget;
-use rsasync::driver::{Backend, Cache, Config, Driver, File, FilePool, FileWait, Files, OpenOptions, WriteMode};
+use rsasync::driver::{
+    Backend, Cache, Config, Driver, File, FilePool, FileWait, Files, OpenOptions, Polling, WriteMode,
+};
 
 use crate::histogram::Histogram;
 use crate::value;
@@ -74,6 +77,22 @@ fn registration(arguments: &[String], name: &str) -> Result<Option<Files>, Strin
     }
 }
 
+fn file_wait(arguments: &[String]) -> Result<FileWait, String> {
+    let has = |name: &str| arguments.iter().any(|argument| argument == name);
+    Ok(if has("--host-idle") {
+        FileWait::Host
+    } else if has("--polled") {
+        FileWait::Polled
+    } else if has("--polled-on") {
+        FileWait::PolledOn {
+            cpu: value(arguments, "polled-on")?,
+            idle: Duration::from_millis(1),
+        }
+    } else {
+        FileWait::Bounded
+    })
+}
+
 impl Plan {
     /// Parses `--path P --op read|write --block BYTES --size BYTES --count N --seed N
     /// --drive turn|spin`, and `--depth N` for reads (1 when absent).
@@ -122,11 +141,7 @@ impl Plan {
                 files.unwrap_or_default()
             },
             pool: if fixed { Some(Files::Registered) } else { pool },
-            file_wait: if arguments.iter().any(|arg| arg == "--host-idle") {
-                FileWait::Host
-            } else {
-                FileWait::Bounded
-            },
+            file_wait: file_wait(arguments)?,
             check_offsets: pool.is_some(),
             size: value(arguments, "size")?,
             count: value::<NonZeroU64>(arguments, "count")?.get(),
@@ -289,6 +304,11 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     let file = run_to_end(&mut driver, open, Drive::Turn, &mut Counts::default())?
         .map_err(|ended| format!("open: {ended}"))?
         .map_err(|error| format!("open: {error}"))?;
+    let polls = matches!(plan.file_wait, FileWait::Polled | FileWait::PolledOn { .. });
+    let polling = driver.file_polling(&file);
+    if polls && polling != Polling::On {
+        return Err(format!("no poll ends the operations: {polling:?}"));
+    }
     if plan.files == Files::Registered && !registered_file().map_err(|error| format!("fdinfo: {error}"))? {
         return Err("the ring refused the file descriptor".to_owned());
     }

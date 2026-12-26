@@ -7,12 +7,13 @@ use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::mem;
 use core::num::{NonZeroU32, NonZeroU64};
+use core::time::Duration;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 
 use super::super::tests::{Log, drive, driver, hold, note, numbered, posted, recorded, taken};
-use super::super::{Config, Delivery, Driver, Feature, FilePool, Reason, WriteMode};
+use super::super::{Config, Delivery, Driver, Feature, FilePool, FileWait, Reason, WriteMode, sys};
 use super::{Namespace, Status};
 use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::capacity::Budget;
@@ -20,6 +21,10 @@ use crate::capacity::Budget;
 /// The blocks of the tests, which start away from both ends of the namespace.
 const FIRST: u64 = 1000;
 const COUNT: usize = 8;
+
+/// Memory for direct I/O on the block device. The page cache can hold bytes from before a command.
+#[repr(align(4096))]
+struct Direct([u8; COUNT * 4096]);
 
 /// The namespace, and the name of its block device.
 fn namespace() -> (Namespace, String) {
@@ -32,8 +37,18 @@ fn namespace() -> (Namespace, String) {
     (Namespace::new(device).unwrap(), name.replacen("ng", "nvme", 1))
 }
 
-fn commands() -> Config {
-    Config::new().require(Feature::NvmeCommands)
+/// The ways in which a command ends: with an interrupt, or with a poll when the device has a poll queue.
+const MODES: [FileWait; 3] = [
+    FileWait::Bounded,
+    FileWait::Polled,
+    FileWait::PolledOn {
+        cpu: 0,
+        idle: Duration::from_millis(1),
+    },
+];
+
+fn commands(mode: FileWait) -> Config {
+    Config::new().require(Feature::NvmeCommands).file_wait(mode)
 }
 
 fn write(driver: &mut Driver, namespace: &Namespace, bytes: Vec<u8>, placement: Option<u16>) {
@@ -52,43 +67,51 @@ fn a_command_moves_exactly_the_blocks_that_it_names() {
     let (namespace, name) = namespace();
     let block = namespace.block_bytes();
     let (len, offset) = (COUNT * block, FIRST * block as u64);
-    let mut driver = driver(commands());
-
-    write(&mut driver, &namespace, numbered(1, len), None);
-    let flush = driver.nvme_flush(&namespace).unwrap();
-    drive(&mut driver, flush).unwrap().unwrap();
-    let device = format!("/dev/{name}");
-    let mut seen = alloc::vec![0; len];
-    File::open(&device).unwrap().read_exact_at(&mut seen, offset).unwrap();
-    assert!(seen == numbered(1, len), "the device has other bytes");
-
-    let blocks = File::options().write(true).open(&device).unwrap();
-    blocks.write_all_at(&numbered(2, len), offset).unwrap();
-    blocks.sync_all().unwrap();
-    let mut buffer = Vec::with_capacity(4 + len);
-    buffer.extend(b"kept");
-    let slot = Layout::from_size_align(len, 4096).unwrap();
-    let pool = FilePool::new(&Budget::new(NonZeroU64::MAX), NonZeroU32::MIN, slot).unwrap();
-    let mut pool = driver.register_file_pool(pool).unwrap();
-    for buffer in [Backing::from(buffer), pool.acquire().unwrap()] {
-        let kept = buffer.initialized();
-        let read = driver.nvme_read(&namespace, buffer, FIRST).unwrap();
-        let (result, buffer) = drive(&mut driver, read).unwrap();
-        result.unwrap();
-        assert_eq!(&buffer.bytes()[..kept], &b"kept"[..kept]);
-        assert!(buffer.bytes()[kept..] == numbered(2, len), "the read gave other bytes");
-    }
-
-    for len in [0, block - 1, block + 1, (1 << 16) * block + block] {
-        let read = driver.nvme_read(&namespace, Backing::from(Vec::with_capacity(len)), FIRST);
-        assert_eq!(read.unwrap_err().reason(), Reason::Alignment, "{len} bytes");
-    }
-    let read = driver
-        .nvme_read(&namespace, Backing::from(Vec::with_capacity(block)), namespace.blocks())
+    let blocks = File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(sys::O_DIRECT)
+        .open(format!("/dev/{name}"))
         .unwrap();
-    let outside = drive(&mut driver, read).unwrap().0.unwrap_err();
-    // The status "LBA out of range".
-    assert_eq!(outside.downcast::<Status>().unwrap().0 & 0x7FF, 0x80);
+    let mut memory = Direct([0; _]);
+    let seen = &mut memory.0[..len];
+    let polls = fs::read_to_string(format!("/sys/class/block/{name}/queue/io_poll")).unwrap();
+    assert_eq!(namespace.poll_queue(), polls == "1\n");
+    for mode in MODES {
+        let mut driver = driver(commands(mode));
+        write(&mut driver, &namespace, numbered(1, len), None);
+        let flush = driver.nvme_flush(&namespace).unwrap();
+        drive(&mut driver, flush).unwrap().unwrap();
+        blocks.read_exact_at(seen, offset).unwrap();
+        assert!(*seen == numbered(1, len), "the device has other bytes");
+
+        seen.copy_from_slice(&numbered(2, len));
+        blocks.write_all_at(seen, offset).unwrap();
+        let mut buffer = Vec::with_capacity(4 + len);
+        buffer.extend(b"kept");
+        let slot = Layout::from_size_align(len, 4096).unwrap();
+        let pool = FilePool::new(&Budget::new(NonZeroU64::MAX), NonZeroU32::MIN, slot).unwrap();
+        let mut pool = driver.register_file_pool(pool).unwrap();
+        for buffer in [Backing::from(buffer), pool.acquire().unwrap()] {
+            let kept = buffer.initialized();
+            let read = driver.nvme_read(&namespace, buffer, FIRST).unwrap();
+            let (result, buffer) = drive(&mut driver, read).unwrap();
+            result.unwrap();
+            assert_eq!(&buffer.bytes()[..kept], &b"kept"[..kept]);
+            assert!(buffer.bytes()[kept..] == numbered(2, len), "the read gave other bytes");
+        }
+
+        for len in [0, block - 1, block + 1, (1 << 16) * block + block] {
+            let read = driver.nvme_read(&namespace, Backing::from(Vec::with_capacity(len)), FIRST);
+            assert_eq!(read.unwrap_err().reason(), Reason::Alignment, "{len} bytes");
+        }
+        let read = driver
+            .nvme_read(&namespace, Backing::from(Vec::with_capacity(block)), namespace.blocks())
+            .unwrap();
+        let outside = drive(&mut driver, read).unwrap().0.unwrap_err();
+        // The status "LBA out of range".
+        assert_eq!(outside.downcast::<Status>().unwrap().0 & 0x7FF, 0x80);
+    }
     let mut other = super::super::tests::driver(Config::new());
     assert_eq!(other.nvme_flush(&namespace).unwrap_err().reason(), Reason::Unsupported);
 }
@@ -100,9 +123,9 @@ fn a_command_moves_exactly_the_blocks_that_it_names() {
 #[expect(clippy::mem_forget, reason = "the test forgets a future")]
 fn an_abandoned_read_keeps_its_buffer_until_its_completion() {
     let (namespace, _) = namespace();
-    for forgotten in [false, true] {
+    for (mode, forgotten) in MODES.into_iter().flat_map(|mode| [(mode, false), (mode, true)]) {
         let log = Log::default();
-        let mut driver = driver(commands().delivery(Delivery::Controlled));
+        let mut driver = driver(commands(mode).delivery(Delivery::Controlled));
         let buffer = recorded(&log, COUNT * namespace.block_bytes());
         let read = driver.nvme_read(&namespace, buffer, FIRST).unwrap();
         let id = hold(&mut driver, &read);
@@ -160,7 +183,7 @@ fn the_facts_of_a_device_agree_with_the_kernel() {
 #[ignore = "overwrites an NVMe namespace with Flexible Data Placement, which only root can do"]
 fn a_write_fills_the_reclaim_unit_of_its_placement_identifier() {
     let (namespace, _) = namespace();
-    let mut driver = driver(commands());
+    let mut driver = driver(commands(FileWait::Bounded));
     let len = COUNT * namespace.block_bytes();
     let before = namespace.placement().unwrap().unwrap();
     std::println!("{before:?}");

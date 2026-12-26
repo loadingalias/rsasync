@@ -69,6 +69,13 @@ impl File {
         self.inner.resource.alignment()
     }
 
+    /// How the reads and the writes of the file end, as [`Driver::file_polling`] gives it.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub fn polling(&self) -> driver::Polling {
+        super::call(|driver| Ok(driver.file_polling(&self.inner.resource))).unwrap_or_default()
+    }
+
     /// `range` of the bytes of the file, for the send queue of a stream
     /// ([`TcpStream::admit_file`](super::TcpStream::admit_file)), as [`Driver::file_range`] gives
     /// it. The range keeps the descriptor open, also after the close of the file.

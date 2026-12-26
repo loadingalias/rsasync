@@ -114,7 +114,7 @@ fn main() -> Result<(), String> {
                   [--receives pool|single|multi] [--record] [--movable N --bursts none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND|saturate \
                   --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] [--bytes 16..4096] [--per-stream N|--connect-burst N] | \
                   probe file --path FILE --op read|write --block BYTES --size BYTES \
-                  --count N --seed N --drive turn|spin [--depth N] [--host-idle] [--fixed | --pool plain|registered] \
+                  --count N --seed N --drive turn|spin [--depth N] [--host-idle | --polled | --polled-on CPU] [--fixed | --pool plain|registered] \
                   [--files plain|registered] | probe time publish|read|check | probe udp send|receive | \
                   probe send --target ADDRESS [--backend io_uring|epoll] --protocol tcp|udp --mode copy|plain|registered --bytes N \
                   [--segment BYTES] --warmup SECONDS --window SECONDS | probe sink --port P"

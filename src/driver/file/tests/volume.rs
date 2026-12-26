@@ -60,7 +60,7 @@ pub(super) struct Volume {
     /// The directory of the volume: its image and its mount point.
     base: PathBuf,
     mount: PathBuf,
-    /// The loop device of the image.
+    /// The block device of the volume.
     #[cfg(linux_kernel)]
     device: String,
 }
@@ -108,8 +108,7 @@ fn run<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(program: &str, args: I) -> St
 
 #[cfg(linux_kernel)]
 impl Volume {
-    /// A new volume of `file_system` on a loop device. ext4 commits its journal only each 600 s,
-    /// so only a sync commits it while a test runs.
+    /// A new volume of `file_system` on a loop device.
     pub(super) fn new(file_system: FileSystem) -> Self {
         let (base, mount) = Self::base(file_system);
         let image = base.join("image");
@@ -119,6 +118,18 @@ impl Volume {
         let device = run("losetup", [OsStr::new("--find"), "--show".as_ref(), image.as_ref()])
             .trim()
             .to_owned();
+        Self::format(file_system, base, mount, device)
+    }
+
+    /// A new volume of `file_system` on the block device `device`, which it overwrites.
+    pub(super) fn on(file_system: FileSystem, device: String) -> Self {
+        let (base, mount) = Self::base(file_system);
+        Self::format(file_system, base, mount, device)
+    }
+
+    /// Makes the file system. ext4 commits its journal only each 600 s, so only a sync commits it while a
+    /// test runs.
+    fn format(file_system: FileSystem, base: PathBuf, mount: PathBuf, device: String) -> Self {
         match file_system {
             FileSystem::Ext4 => run("mkfs.ext4", ["-q", "-F", &device]),
             FileSystem::Xfs => run("mkfs.xfs", ["-q", "-f", &device]),
@@ -161,6 +172,7 @@ impl Volume {
 impl Drop for Volume {
     fn drop(&mut self) {
         drop(Command::new("umount").arg(&self.mount).output());
+        // Another device than a loop device refuses this.
         drop(Command::new("losetup").args(["-d", &self.device]).output());
         drop(fs::remove_dir_all(&self.base));
     }

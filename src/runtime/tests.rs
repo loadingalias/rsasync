@@ -24,6 +24,8 @@ use crate::channel::oneshot;
 use crate::driver::tests::pipe;
 use crate::driver::tests::{Log, recorded, taken};
 use crate::driver::{Backend, Config};
+#[cfg(linux_kernel)]
+use crate::driver::{Cache, FileWait, OpenOptions, Polling};
 #[cfg(unix)]
 use crate::task::yield_now;
 use crate::task::{JoinError, Reason, generator, spawn_local, with_driver};
@@ -1992,6 +1994,48 @@ fn the_plan_counts_the_compute_threads_with_the_workers_and_reports_them() {
             "a compute thread can run on each CPU of the worker"
         );
     }
+}
+
+/// The workers of a runtime share one kernel thread that polls. The plan counts it as one busy thread,
+/// and it binds no worker to its CPU.
+#[test]
+#[cfg(linux_kernel)]
+fn the_plan_counts_the_one_kernel_thread_that_polls_and_binds_no_worker_to_its_cpu() {
+    let allowed = sys::affinity().unwrap();
+    let cpus = allowed.len();
+    let cpu = allowed.iter().next().unwrap();
+    let polled = Config::new().file_wait(FileWait::PolledOn {
+        cpu,
+        idle: Duration::from_millis(1),
+    });
+    let builder = || {
+        Runtime::builder()
+            .placement(Placement::Dedicated, Selection::Strict)
+            .driver(polled)
+    };
+    let runtime = builder().local_workers(cpus - 1).build().unwrap();
+    let report = runtime.report();
+    assert_eq!(
+        (report.polled_cpu(), report.host().allowed()),
+        (Some(cpu), Some(&allowed))
+    );
+    for worker in report.workers() {
+        assert!(!worker.placement().resolved().unwrap().contains(cpu), "{worker:?}");
+    }
+    let threads = runtime.block_on(async {
+        let direct = OpenOptions::new().cache(Cache::Direct);
+        let file = crate::local::file::File::open(&std::env::current_exe().unwrap(), direct).unwrap();
+        assert_ne!(file.await.unwrap().unwrap().polling(), Polling::Off);
+        let threads = threads().into_iter().filter(|(_, name)| name.starts_with("iou-sqp"));
+        threads.count()
+    });
+    assert_eq!(threads.unwrap(), 1);
+    // Last, because the kernel thread of the refused build can outlive the call.
+    let failure = builder().local_workers(cpus).build().unwrap_err();
+    assert_matches!(
+        failure.cause(),
+        Cause::Plan(PlanError::Oversubscribed { threads, .. }) if *threads == cpus + 1
+    );
 }
 
 /// The size of the future of the stack test.

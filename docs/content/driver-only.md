@@ -240,6 +240,8 @@ The 99.9th percentile fell from 96.60 to 95.06 µs. All three runs used the same
 The loop submitted each read in the wait and reused its buffer after completion.
 These figures apply to random 4 KiB direct reads at depth one on local NVMe, XFS and Linux 7.0.0-1021-aws.
 
+To remove the wake of direct reads and writes, use [polled I/O](files.md#polled-io).
+
 To inspect the idle states and their wake latencies in microseconds, run this command.
 
 ```sh

@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Resolved | `incremental_streams()` | Whether the driver registered a separate [incremental stream pool](driver-only.md#use-incremental-stream-buffers). These receives use `Shot::Single`. |
 | Resolved | `datagram_receives()` | [Selected UDP receives](udp.md#select-a-buffer-on-arrival) on driver and local sockets. The default is `Shot::Single`. Only io_uring supports `Shot::Multi`. Movable sockets always use single receives. |
 | Applied | `files()` | `Files::Registered` if the driver registered its [file table](driver-only.md#registered-files). Otherwise, `Files::Plain`. |
-| Applied | `helper_threads()` | Zero. A call on `Route::BlockingService` uses a thread from your service. |
+| Applied | `helper_threads()` | One for a driver of your own with `FileWait::PolledOn` ([polled I/O](files.md#polled-io)). Otherwise, zero. A call on `Route::BlockingService` uses a thread from your service. |
 | Applied | `rearms_wake()` | Whether the driver registers its [wake descriptor](driver-only.md#drive-it-from-another-reactor) again after a wake. False before the first `as_fd()` call. |
 
 Check [UDP segmentation](datagram-io.md#validate-segmentation-offload) separately with `udp::Probe` on each path.
@@ -116,6 +116,7 @@ fn main() {
 ## Accelerations
 
 The default io_uring driver uses plain descriptors and starts no submission poller.
+Request a poller for direct reads and writes with [polled I/O](files.md#polled-io).
 Request a file table with `Config::files(Files::Registered)`. Check `report.files()` after startup.
 A refused registration leaves the driver on plain descriptors.
 

@@ -304,7 +304,7 @@ pub(super) struct FileLimit {
 impl FileLimit {
     pub(super) fn new(queue: &Queue, wait: FileWait) -> Self {
         Self {
-            possible: matches!(queue, Queue::Ring(_)) && wait == FileWait::Bounded && sleeps_deep(),
+            possible: matches!(queue, Queue::Ring(_)) && wait != FileWait::Host && sleeps_deep(),
             long: u8::MAX,
             unmeasured: 0,
         }

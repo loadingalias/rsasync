@@ -84,6 +84,8 @@ pub mod nvme;
 mod pipe;
 #[cfg(movable_io)]
 mod plain;
+#[cfg(linux_kernel)]
+mod polled;
 #[cfg(unix)]
 pub(crate) mod poller;
 #[cfg(linux_kernel)]
@@ -158,7 +160,7 @@ use crate::table::{
 };
 use crate::uring::{BufferRing, Cqe, Sqe};
 #[cfg(linux_kernel)]
-use crate::uring::{Entries, Ring, SetupError};
+use crate::uring::{Entries, Ring, SetupError, Thread};
 use queue::Queue;
 
 #[cfg(linux_kernel)]
@@ -174,6 +176,8 @@ pub use file::{Alignment, Buffers, Cache, Directory, File, Incomplete, Length, O
 pub use ipc::Sid;
 pub use ipc::{IpcListener, IpcStream, Peer, Stale};
 pub use pipe::{PipeReader, PipeWriter};
+#[cfg(linux_kernel)]
+pub use polled::Polling;
 pub use process::{Child, ChildOptions, End, SignalChildError, Tree, Wait};
 #[cfg(unix)]
 pub use range::FileRange;
@@ -270,6 +274,9 @@ pub struct Config {
     files: Files,
     #[cfg(linux_kernel)]
     file_wait: FileWait,
+    /// The ring whose kernel thread the polled ring shares: a runtime starts one for its workers.
+    #[cfg(linux_kernel)]
+    poll_thread: Option<std::os::fd::RawFd>,
     receives: Shot,
     datagram_receives: Shot,
     accepts: Shot,
@@ -281,7 +288,15 @@ pub struct Config {
     drain: (core::time::Duration, crate::time::Suspend),
 }
 
-/// The wake latency policy while a file operation runs on io_uring.
+/// What ends the wait for a file operation on io_uring: an interrupt of the device, or a poll of it.
+///
+/// A poll costs no interrupt and no wake, but a CPU is busy while an operation runs. It needs an NVMe
+/// device with poll queues. So it is opt-in: measure its gain on your device.
+///
+/// The two polled modes are for a driver that one thread owns, such as that of a local worker. They
+/// apply to the reads and the writes of its files with [`Cache::Direct`] and of its [`nvme`]
+/// namespaces. Each other operation ends with an interrupt. [`Driver::file_polling`] tells whether the
+/// operations of a file end with a poll.
 #[cfg(linux_kernel)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileWait {
@@ -292,6 +307,20 @@ pub enum FileWait {
     /// Let the host control wake latency. The driver sets no timer for a file operation.
     /// Use this on CPUs with a host latency limit.
     Host,
+    /// The thread of the driver polls. While such a read or write runs, a wait of the driver never
+    /// sleeps, and [`Turn::more`] is true. Use it when the thread has a CPU of its own.
+    Polled,
+    /// A kernel thread takes the reads and the writes and polls, so the thread of the driver makes no
+    /// system call for them and can sleep. The kernel thread uses its whole CPU while one runs.
+    /// Then it sleeps after `idle`, in whole milliseconds.
+    ///
+    /// The workers of a runtime share one kernel thread. A driver of its own starts its own one.
+    PolledOn {
+        /// The CPU of the kernel thread. Give it to no worker.
+        cpu: u32,
+        /// How long the kernel thread still polls after the last operation: at least 1 ms.
+        idle: core::time::Duration,
+    },
 }
 
 /// The threads that can turn a ring of a driver.
@@ -325,6 +354,8 @@ impl Config {
             files: Files::Plain,
             #[cfg(linux_kernel)]
             file_wait: FileWait::Bounded,
+            #[cfg(linux_kernel)]
+            poll_thread: None,
             receives: Shot::Multi,
             datagram_receives: Shot::Single,
             accepts: Shot::Single,
@@ -430,12 +461,44 @@ impl Config {
         Self { files, ..self }
     }
 
-    /// Selects the wake latency policy for file operations on io_uring.
-    /// The default is [`FileWait::Bounded`]. Neither mode changes host settings or caller deadlines.
+    /// Selects how the driver waits for file operations on io_uring.
+    /// The default is [`FileWait::Bounded`]. No mode changes host settings or caller deadlines.
     #[cfg(linux_kernel)]
     #[must_use]
     pub const fn file_wait(self, file_wait: FileWait) -> Self {
         Self { file_wait, ..self }
+    }
+
+    /// The kernel thread of [`FileWait::PolledOn`], or `None` for another mode.
+    #[cfg(linux_kernel)]
+    pub(crate) const fn poll_thread(&self) -> Option<Thread> {
+        match self.file_wait {
+            FileWait::PolledOn { cpu, idle } => Some(Thread {
+                cpu,
+                idle,
+                of: self.poll_thread,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Starts the kernel thread of [`FileWait::PolledOn`], which the drivers of this value then share
+    /// while the descriptor lives. Gives `None` for another mode, and for drivers with no ring.
+    #[cfg(all(linux_kernel, local_io))]
+    pub(crate) fn start_poll_thread(&mut self) -> Result<Option<OwnedFd>, Error> {
+        let thread = match self.poll_thread() {
+            Some(thread) if rings() && self.backend != Some(Backend::Epoll) => thread,
+            _ => return Ok(None),
+        };
+        match thread.start() {
+            Ok(ring) => {
+                self.poll_thread = Some(ring.as_raw_fd());
+                Ok(Some(ring))
+            }
+            // Each driver finds the same refusal. It then runs epoll, or it gives the error.
+            Err(SetupError::Refused(_)) => Ok(None),
+            Err(SetupError::Failed(error)) => Err(start_error(error)),
+        }
     }
 
     /// Selects how the driver receives into whole stream buffers. On io_uring, [`Shot::Multi`]
@@ -512,7 +575,8 @@ pub enum Error {
     /// [`Report::fallback`]. [`Config::backend`] also refuses with this error, of the kind
     /// `Unsupported`, a backend that the system does not have.
     Refused(io::Error),
-    /// A limit of [`Config`] is 0 or above what the kernel takes.
+    /// A limit of [`Config`] is 0 or above what the kernel takes, or no kernel thread can run on the CPU
+    /// that it names.
     Config,
     /// Another failure of the system, for example no memory.
     System(io::Error),
@@ -524,7 +588,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(error) => write!(f, "the system refuses the required backend: {error}"),
-            Self::Config => f.write_str("a limit of the driver configuration is 0 or too large"),
+            Self::Config => f.write_str("a limit of the driver configuration is 0 or too large, or its CPU is offline"),
             Self::System(error) => write!(f, "the driver did not start: {error}"),
             Self::Unsupported(missing) => write!(f, "the kernel has no required feature of {missing:?}"),
         }
@@ -642,6 +706,13 @@ pub(crate) fn out_of_memory(_: AllocError) -> io::Error {
 /// The error of a driver to which the allocator gave no memory.
 fn refused(error: AllocError) -> Error {
     Error::System(out_of_memory(error))
+}
+
+/// Whether a driver of this process can start a ring. Android denies io_uring to apps, and a replay has
+/// only the readiness backend.
+#[cfg(linux_kernel)]
+fn rings() -> bool {
+    cfg!(not(target_os = "android")) && !crate::sync::replaying()
 }
 
 /// The error of a backend that did not start: each backend refuses a limit with `InvalidInput`.
@@ -1441,6 +1512,9 @@ struct Owned {
     /// The descriptor is in the place of this slot in the file table of the ring.
     #[cfg(linux_kernel)]
     registered: bool,
+    /// How the reads and the writes of the file end. Only a slot of a file is read.
+    #[cfg(linux_kernel)]
+    polling: Polling,
     /// State of SO_ZEROCOPY on the current epoll socket.
     #[cfg(linux_kernel)]
     zero_copy: zero_copy::Socket,
@@ -1585,6 +1659,9 @@ struct Resources {
     /// ([`Route::Poll`] of [`Call::PipeData`]).
     #[cfg(linux_kernel)]
     pipes_poll: bool,
+    /// The ring that polls for the direct reads and writes.
+    #[cfg(linux_kernel)]
+    polled: Option<Box<polled::Polled>>,
     /// The free slots that spawns keep for the pipe ends of their children.
     reserved: u32,
     /// The registrations in the poller, on the epoll and kqueue backends, or the associations with
@@ -1637,6 +1714,8 @@ impl Resources {
             files: None,
             #[cfg(linux_kernel)]
             pipes_poll: false,
+            #[cfg(linux_kernel)]
+            polled: None,
             reserved: 0,
             registrar,
             fail_registration: false,
@@ -2480,6 +2559,9 @@ pub struct Driver {
     consumers: home::Consumers,
     /// The state of [`Delivery::Controlled`].
     control: Option<control::Controlled>,
+    /// The driver has a control or a polled ring. The steps of a turn read only this flag, so the two cost
+    /// nothing in another driver.
+    indirect: bool,
 }
 
 impl fmt::Debug for Driver {
@@ -2527,6 +2609,7 @@ impl Driver {
         let mut driver = Self::start_backend(config, completions)?;
         if config.delivery == Delivery::Controlled {
             driver.control = Some(control::Controlled::new(config.operations, completions).map_err(refused)?);
+            driver.indirect = true;
         }
         Ok(driver)
     }
@@ -2582,9 +2665,8 @@ impl Driver {
     /// or epoll where the kernel refuses io_uring, and epoll on Android.
     #[cfg(linux_kernel)]
     fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
-        // io_uring and epoll are the backends of Linux. Android denies io_uring to apps, so the
-        // driver starts no ring there. A replay has only the readiness backend.
-        let rings = cfg!(not(target_os = "android")) && !crate::sync::replaying();
+        // io_uring and epoll are the backends of Linux.
+        let rings = rings();
         if config.backend.is_some_and(|backend| {
             !matches!(backend, Backend::Epoll) && !(rings && matches!(backend, Backend::IoUring))
         }) {
@@ -2634,7 +2716,14 @@ impl Driver {
         // open, names the plain descriptors.
         let registered = config.files == Files::Registered && ring.register_files(config.resources).is_ok();
         let native = config.issuers == Issuers::Owner && config.delivery == Delivery::Native;
-        let idle = if native { idle::Idle::new(&ring) } else { None };
+        let polled = polled::Polled::new(&config, completions, entries, &wake)?;
+        // The CPU time of the polls would hide what a sleep costs.
+        let idle = if native && polled.is_none() {
+            idle::Idle::new(&ring)
+        } else {
+            None
+        };
+        let own_thread = polled.is_some() && config.poll_thread().is_some_and(|thread| thread.of.is_none());
         let accepts = if native && config.accepts == Shot::Multi {
             ring.accept_limit(&wake).map_err(Error::System)?
         } else {
@@ -2643,6 +2732,9 @@ impl Driver {
         let fd = ring.fd();
         let mut driver = Self::assemble(config, selection, probed, Queue::Ring(ring), wake)?;
         driver.idle = idle;
+        driver.indirect = polled.is_some();
+        driver.resources.polled = polled;
+        driver.report.helper_threads = u32::from(own_thread);
         driver.resources.pipes_poll = !probed.contains(Feature::PipeNowait);
         driver.report.receives = config.receives;
         driver.report.datagram_receives = config.datagram_receives;
@@ -2758,6 +2850,7 @@ impl Driver {
             #[cfg(local_io)]
             consumers: home::Consumers::new(config.operations).map_err(refused)?,
             control: None,
+            indirect: false,
         })
     }
 
@@ -2929,14 +3022,11 @@ impl Driver {
     /// at `enter`.
     fn turn_with(&mut self, enter: Enter) -> io::Result<Turn> {
         self.begin_turn();
-        let mut more = false;
         let now = enter == Enter::Now;
-        if now && (self.queue.unsubmitted() > 0 || self.queue.needs_enter()) {
-            match self.queue.submit(0) {
-                Ok(_) => {}
-                Err(error) if retryable(&error) => more = true,
-                Err(error) => return Err(error),
-            }
+        let mut more = now && self.enter_now()?;
+        #[cfg(linux_kernel)]
+        if self.indirect && now {
+            more |= self.poll_devices()?;
         }
         let completed = self.harvest(self.completions_per_turn);
         let (left, _deadline) = self.settle()?;
@@ -2949,6 +3039,16 @@ impl Driver {
             #[cfg(linux_kernel)]
             deadline: _deadline,
         })
+    }
+
+    /// Enters the kernel for the pushed entries and for its deferred work, when there are any. Gives whether
+    /// work remains for the next turn.
+    #[inline(always)]
+    fn enter_now(&mut self) -> io::Result<bool> {
+        if self.queue.unsubmitted() > 0 || self.queue.needs_enter() {
+            return again(self.queue.submit(0));
+        }
+        Ok(false)
     }
 
     /// One turn of an owner that has nothing ready. It does the work that the last harvest and the
@@ -3029,9 +3129,7 @@ impl Driver {
             linux_kernel => self.drain_detached(),
             _ => None,
         };
-        more |= self.queue.ready()
-            || !self.shared.requests.is_empty()
-            || self.control.as_ref().is_some_and(control::Controlled::due);
+        more |= self.queue.ready() || !self.shared.requests.is_empty() || self.indirect && self.due();
         // A drop that this turn ran, for example of a buffer, can record a close. The owner turns
         // again before it waits, so the close needs no wake.
         #[cfg(local_io)]
@@ -3171,8 +3269,7 @@ impl Driver {
     /// The start of a wait. Gives `false` when the next turn has work, so the caller does not wait.
     #[inline(always)]
     fn starts_wait(&mut self) -> io::Result<bool> {
-        // A completion that the control keeps for the next turn is ready.
-        if self.control.as_ref().is_some_and(control::Controlled::due) {
+        if self.indirect && !self.sleeps()? {
             return Ok(false);
         }
         // A wait in the ring ends only at a completion, so a request or a wake from another
@@ -3191,6 +3288,45 @@ impl Driver {
             }
         }
         Ok(true)
+    }
+
+    /// Whether a driver with a control or a polled ring can sleep now.
+    #[inline(never)]
+    fn sleeps(&mut self) -> io::Result<bool> {
+        #[cfg(linux_kernel)]
+        if self.poll_devices()? {
+            // No wait enters the ring now.
+            self.enter_now()?;
+            return Ok(false);
+        }
+        Ok(!self.due())
+    }
+
+    /// Gives the pushed transfers of the polled ring to the kernel, and asks the devices one time. Gives
+    /// whether the owner must ask again before it sleeps, because no interrupt ends a transfer.
+    #[cfg(linux_kernel)]
+    #[inline(never)]
+    fn poll_devices(&mut self) -> io::Result<bool> {
+        match &mut self.resources.polled {
+            Some(polled) if polled.ring.running() > 0 => Ok(again(polled.ring.poll())? || polled.ring.needs_poll()),
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether the next turn gives a completion that is not in `queue`: one that the control keeps, or one
+    /// of the polled ring.
+    #[inline(never)]
+    fn due(&self) -> bool {
+        #[cfg(linux_kernel)]
+        if self
+            .resources
+            .polled
+            .as_ref()
+            .is_some_and(|polled| polled.ring.ready_len() > 0)
+        {
+            return true;
+        }
+        self.control.as_ref().is_some_and(control::Controlled::due)
     }
 
     /// Asks the ring to poll the wake descriptor, for its next wait.
@@ -3362,7 +3498,7 @@ impl Driver {
         }
         self.take_requests();
         #[cfg(linux_kernel)]
-        if let Some(ring) = self.queue.ring() {
+        if let Some(ring) = self.file_ring() {
             ring.unregister_pool()?;
         }
         Ok(Teardown {
@@ -3373,6 +3509,15 @@ impl Driver {
             #[cfg(linux_kernel)]
             resets: self.detached.resets,
         })
+    }
+
+    /// The ring of the registered file pool ([`Driver::register_file_pool`]).
+    #[cfg(linux_kernel)]
+    fn file_ring(&mut self) -> Option<&mut Ring> {
+        match &mut self.resources.polled {
+            Some(polled) => Some(&mut polled.ring),
+            None => self.queue.ring(),
+        }
     }
 
     /// Whether the job of a spawn runs.
@@ -3960,9 +4105,10 @@ impl Driver {
     #[inline(always)]
     fn harvest(&mut self, limit: u32) -> u32 {
         // The turn before a wait finds no completion, so it pays no setup of the harvest.
-        let ready = match &self.control {
-            None => self.queue.ready_len().min(limit),
-            Some(_) => limit,
+        let ready = if self.indirect {
+            limit
+        } else {
+            self.queue.ready_len().min(limit)
         };
         if ready == 0 { 0 } else { self.harvest_ready(ready) }
     }
@@ -4023,6 +4169,9 @@ impl Driver {
                         .completions()
                         .filter(|cqe| !pipe_step(cqe, table, resources, shared, stepping)),
                 );
+                if let Some(polled) = &mut self.resources.polled {
+                    control.take(core::iter::from_fn(|| polled.next()));
+                }
             }
             #[cfg(not(linux_kernel))]
             control.take(self.queue.completions());
@@ -4038,7 +4187,12 @@ impl Driver {
     #[inline(always)]
     fn next_completion(&mut self) -> Option<Cqe> {
         match &mut self.control {
-            None => self.queue.completions().next(),
+            None => {
+                let next = self.queue.completions().next();
+                #[cfg(linux_kernel)]
+                let next = next.or_else(|| self.resources.polled.as_mut()?.next());
+                next
+            }
             Some(control) => control.give(),
         }
     }
@@ -4682,10 +4836,12 @@ impl Drop for Driver {
         }
         let busy = self.busy();
         #[cfg(linux_kernel)]
-        if let Some(ring) = self.queue.ring() {
+        let idle = self.resources.file_operations == 0 && !self.table.has_releases();
+        #[cfg(linux_kernel)]
+        if let Some(ring) = self.file_ring() {
             // Linux can wait for a fixed operation during removal. A release slot stays live
             // from admission through the last kernel reference, including after a failed send.
-            if ring.fixed.is_some() && self.resources.file_operations == 0 && !self.table.has_releases() {
+            if ring.fixed.is_some() && idle {
                 drop(ring.unregister_pool());
             }
             #[cfg(local_io)]
@@ -4778,6 +4934,15 @@ unsafe fn push_now(ring: &mut Queue, entry: &Sqe) -> io::Result<()> {
 fn rearm(ring: &Ring, wake: &fs::File) -> io::Result<()> {
     ring.unregister_eventfd()?;
     ring.register_eventfd(wake.as_raw_fd())
+}
+
+/// Whether a kernel entry of a turn left work for the next turn ([`retryable`]).
+fn again(entered: io::Result<u32>) -> io::Result<bool> {
+    match entered {
+        Ok(_) => Ok(false),
+        Err(error) if retryable(&error) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// A failure of the kernel entry that leaves the work for the next turn: an interrupt, or a full

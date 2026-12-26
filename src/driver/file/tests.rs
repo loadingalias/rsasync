@@ -1,6 +1,8 @@
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::future::Future as _;
+#[cfg(linux_kernel)]
+use core::mem;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::pin::Pin;
 #[cfg(linux_kernel)]
@@ -25,6 +27,8 @@ use crate::blocking::{self, Service};
 use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::Budget;
 use crate::driver::Regions;
+#[cfg(linux_kernel)]
+use crate::driver::{Device, FileWait, Polling};
 use volume::{FileSystem, Volume};
 
 mod volume;
@@ -1294,8 +1298,6 @@ fn an_nvme_report_that_the_allocator_refuses_keeps_no_memory() {
 #[cfg(linux_kernel)]
 #[test]
 fn only_the_default_file_wait_wakes_periodically_during_a_read() {
-    use crate::driver::FileWait;
-
     let deep = (0..10).any(|state| {
         fs::read_to_string(alloc::format!(
             "/sys/devices/system/cpu/cpu0/cpuidle/state{state}/residency"
@@ -1307,9 +1309,11 @@ fn only_the_default_file_wait_wakes_periodically_during_a_read() {
         let path = scratch.join("data");
         fs::write(&path, b"data").expect("the test writes its file");
         let config = Config::new().delivery(Delivery::Controlled);
-        let mut driver = driver(match mode {
-            FileWait::Bounded => config,
-            FileWait::Host => config.file_wait(mode),
+        // The first mode is the default.
+        let mut driver = driver(if mode == FileWait::Host {
+            config.file_wait(mode)
+        } else {
+            config
         });
         let wait_during = |driver: &mut Driver, operation: &str| {
             if deep && mode == FileWait::Bounded {
@@ -1350,6 +1354,150 @@ fn only_the_default_file_wait_wakes_periodically_during_a_read() {
         assert_eq!(read.expect("the read works"), 4);
         let slept = sleeps_of_a_wait(&mut driver, u64::MAX, Duration::from_millis(50));
         assert!(slept <= 3, "the wait slept {slept} times with no file operation");
+    }
+}
+
+/// The modes of a driver that polls.
+#[cfg(linux_kernel)]
+const POLLED: [FileWait; 2] = [
+    FileWait::Polled,
+    FileWait::PolledOn {
+        cpu: 0,
+        idle: Duration::from_millis(1),
+    },
+];
+
+/// The block device of the tests that poll. The poll queue of `null_blk` ends a command only when
+/// something polls for it.
+#[cfg(linux_kernel)]
+fn polled_device() -> PathBuf {
+    let name = std::env::var("RSASYNC_POLLED").expect("RSASYNC_POLLED names the device");
+    Path::new("/dev").join(name)
+}
+
+/// Writes and reads blocks of the direct file `path` in each mode that polls. `polling` gives how its
+/// transfers end on the device of the file.
+#[cfg(linux_kernel)]
+fn polled_transfers(path: &Path, polling: fn(Device) -> Polling) {
+    for mode in POLLED {
+        let mut driver = driver(Config::new().file_wait(mode));
+        let options = writable().read(true).cache(Cache::Direct);
+        let file = open(&mut driver, path, options);
+        let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+        let mut pool = driver.register_file_pool(file_pool(&budget, 3)).unwrap();
+        let mut plain = file_pool(&budget, 2).into_plain();
+        let block = |mut loan: WriteLoan<Backing>, start| {
+            loan.fill_from(&numbered(start, 4096));
+            Lease::from(loan.into_inner())
+        };
+
+        let first = block(WriteLoan::new(pool.acquire().unwrap()), 1);
+        let first = driver.write_at(&file, first, 0, WriteMode::Plain).unwrap();
+        let regions = [2, 3].map(|start| block(WriteLoan::new(plain.acquire().unwrap()), start));
+        let regions = Regions::from(Vec::from(regions));
+        let second = driver
+            .write_vectored_at(&file, regions, 4096, WriteMode::DataSync)
+            .unwrap();
+        assert_eq!(drive(&mut driver, first).unwrap().0.unwrap(), 4096);
+        assert_eq!(drive(&mut driver, second).unwrap().0.unwrap(), 8192);
+
+        let reads = [(0, 1), (4096, 2), (8192, 3)].map(|(offset, start)| {
+            let read = driver.read_at(&file, pool.acquire().unwrap(), offset).unwrap();
+            (read, start)
+        });
+        for (read, start) in reads {
+            let (count, buffer) = drive(&mut driver, read).unwrap();
+            assert_eq!(count.unwrap(), 4096);
+            assert_eq!(buffer.bytes(), numbered(start, 4096));
+        }
+        let device = driver.file_device(&file).unwrap();
+        let device = drive(&mut driver, device).unwrap().unwrap();
+        let ends = (driver.file_polling(&file), device);
+        assert_eq!(ends, (polling(device), device), "{mode:?} on {}", path.display());
+    }
+}
+
+/// On a device with no poll queue, such as the disk of a test host, a driver that polls moves the bytes
+/// with interrupts, and the file tells why. A driver that does not poll says so.
+#[cfg(linux_kernel)]
+#[test]
+fn a_file_on_a_device_with_no_poll_queue_uses_interrupts_and_tells_why() {
+    let scratch = Scratch::new("polled");
+    let path = scratch.join("data");
+    polled_transfers(&path, |device| {
+        let block = alloc::format!("/sys/dev/block/{}:{}", device.major, device.minor);
+        let polls = ["queue/io_poll", "../queue/io_poll"]
+            .iter()
+            .find_map(|file| fs::read_to_string(Path::new(&block).join(file)).ok());
+        match polls.as_deref() {
+            Some("1\n") => Polling::On,
+            Some(_) => Polling::NoPollQueue,
+            // Only a file system in memory or on other file systems has no block device.
+            None => Polling::FileSystem,
+        }
+    });
+    let direct = OpenOptions::new().cache(Cache::Direct);
+    let mut interrupts = driver(Config::new());
+    let file = open(&mut interrupts, &path, direct);
+    assert_eq!(interrupts.file_polling(&file), Polling::Off);
+}
+
+/// On a device with a poll queue, the transfers of the device itself and of ext4 and XFS end with a poll.
+/// exFAT has no poll, so its transfers end with interrupts.
+#[cfg(linux_kernel)]
+#[test]
+#[ignore = "overwrites a block device with a poll queue, which only root can do"]
+fn polled_transfers_move_their_bytes_on_each_file_system() {
+    let device = polled_device();
+    polled_transfers(&device, |_| Polling::On);
+    for (file_system, polling) in [
+        (FileSystem::Ext4, (|_| Polling::On) as fn(Device) -> Polling),
+        (FileSystem::Xfs, |_| Polling::On),
+        (FileSystem::ExFat, |_| Polling::FileSystem),
+    ] {
+        let volume = Volume::on(file_system, device.to_str().unwrap().into());
+        polled_transfers(&volume.path().join("data"), polling);
+    }
+}
+
+/// The buffer of a dropped or forgotten transfer returns only after a poll found its end, and a teardown
+/// polls until then.
+#[cfg(linux_kernel)]
+#[test]
+#[ignore = "needs a block device with a poll queue, which only root can open"]
+#[expect(clippy::mem_forget, reason = "the test forgets futures")]
+fn an_abandoned_polled_read_keeps_its_buffer_until_its_completion() {
+    let options = OpenOptions::new().cache(Cache::Direct);
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    for mode in POLLED {
+        for forgotten in [false, true] {
+            let mut driver = driver(Config::new().file_wait(mode).delivery(Delivery::Controlled));
+            let file = open(&mut driver, &polled_device(), options);
+            let mut pool = driver.register_file_pool(file_pool(&budget, 1)).unwrap();
+            let read = driver.read_at(&file, pool.acquire().unwrap(), 0).unwrap();
+            let id = hold(&mut driver, &read);
+            if forgotten {
+                mem::forget(read);
+            } else {
+                drop(read);
+            }
+            assert_eq!(posted(&mut driver, id).unwrap(), 4096);
+            pool.acquire().unwrap_err();
+            if forgotten {
+                driver.teardown().unwrap();
+            } else {
+                while driver.turn().unwrap().more() {}
+            }
+            pool.acquire().unwrap();
+        }
+        let mut driver = driver(Config::new().file_wait(mode));
+        let file = open(&mut driver, &polled_device(), options);
+        let mut pool = driver.register_file_pool(file_pool(&budget, 2)).unwrap();
+        for offset in [0, 4096] {
+            mem::forget(driver.read_at(&file, pool.acquire().unwrap(), offset).unwrap());
+        }
+        assert_eq!(driver.teardown().unwrap().cancelled(), 2);
+        let _both = [pool.acquire().unwrap(), pool.acquire().unwrap()];
     }
 }
 

@@ -434,7 +434,7 @@ system refuses then fails its start with `WorkerError::Placement`.
 | --- | --- |
 | `OneDomain` | `Domain` on a host with one cache domain: it binds nothing |
 | `NoTopology` | The host gave no CPU set, or no cache or node facts |
-| `NotAllowed(cpu)` | `Exact` names a CPU that is not in the CPU set of the process |
+| `NotAllowed(cpu)` | `Exact` names a CPU that is not in the CPU set of the process, or the CPU of the kernel thread of [polled I/O](files.md#polled-io) |
 | `Refused(code)` | The system refused the binding, with this error code |
 
 `Dedicated` and `Exact` refuse with `PlanError::TooFewCpus` when there are fewer CPUs than workers.
@@ -464,6 +464,8 @@ that wait to the latency of each of its tasks, so a sharing of CPUs is always yo
   not count the [pool monitor](#the-pool-monitor) or the threads of the blocking service.
 - `oversubscription(Oversubscription::Allow)` starts such a plan. The kernel then divides the time
   of the CPUs among the workers.
+- The kernel thread of `FileWait::PolledOn` ([polled I/O](files.md#polled-io)) counts as one more thread. No placement
+  binds a worker to its CPU, which `runtime.report().polled_cpu()` gives.
 - A host that gives no CPU set, such as macOS or Windows, gives no count, so no plan refuses there.
 
 `runtime.report().workers()[i].mode()` gives `Mode::Local` or `Mode::Movable`, and `shared()`

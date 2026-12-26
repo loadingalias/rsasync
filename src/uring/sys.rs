@@ -31,7 +31,20 @@ pub(super) const ETIME: i32 = 62;
 /// `EAGAIN` (`include/uapi/asm-generic/errno-base.h`): the call would wait.
 pub(super) const EAGAIN: i32 = 11;
 
+/// The kernel finds the completions of the ring only when it asks the device, in an enter or in
+/// the thread of the ring.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_IOPOLL: u32 = 1 << 0;
+/// A kernel thread takes the entries and asks the device.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_SQPOLL: u32 = 1 << 1;
+/// That thread runs on the CPU of `sq_thread_cpu`.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_SQ_AFF: u32 = 1 << 2;
 pub(super) const IORING_SETUP_CQSIZE: u32 = 1 << 3;
+/// The ring uses the thread of the ring `wq_fd`.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_ATTACH_WQ: u32 = 1 << 5;
 pub(super) const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
 /// The submission entries have 128 bytes, and the completion entries 32.
 #[cfg(linux_kernel)]
@@ -48,9 +61,14 @@ pub(super) const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
 /// The minimum time of a wait, Linux 6.12.
 pub(super) const IORING_FEAT_MIN_TIMEOUT: u32 = 1 << 15;
 
+/// The thread of the ring sleeps, and only an enter with [`IORING_ENTER_SQ_WAKEUP`] wakes it.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
 pub(super) const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 pub(super) const IORING_SQ_TASKRUN: u32 = 1 << 2;
 pub(super) const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+#[cfg(linux_kernel)]
+pub(super) const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
 /// The argument of the call is an `io_uring_getevents_arg`, Linux 5.11.
 pub(super) const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
 /// The timeout of the argument is an instant of the clock of the ring, Linux 6.12.
