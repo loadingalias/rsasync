@@ -40,18 +40,14 @@ fn a_movable_send_releases_outside_the_lock_and_wakes_a_racing_wait() {
         let mut regions = core::mem::replace(&mut state.spare, Regions::with_capacity(0));
         drop(state);
         regions.push(Lease::from_owner(Owner(Arc::clone(&queue)), 1).unwrap());
-        let front = Front {
-            regions,
-            #[cfg(unix)]
-            part: None,
-        };
+        let front = Front::new(regions, limits);
         let home = Arc::clone(&queue.0);
         let done = loom::thread::spawn(move || {
             let mut held = Held {
                 payload: Payload::Queued { front, queue: home },
                 ..Held::default()
             };
-            assert!(!drained(&mut held, 1));
+            assert!(!drained(&mut held, 1, drop));
         });
         let (count, waker) = counter();
         let cx = Context::from_waker(&waker);

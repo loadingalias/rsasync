@@ -190,21 +190,27 @@ unsafe extern "C" {
 }
 
 /// Runs `f` while a new descriptor of this process gets a number below `limit`.
-#[expect(unsafe_code, reason = "each call names one valid `rlimit`")]
 #[cfg(unix)]
 fn with_descriptor_limit<R>(limit: u64, f: impl FnOnce() -> R) -> R {
+    with_limit(RLIMIT_NOFILE, limit, f)
+}
+
+/// Runs `f` while the soft limit of `resource` for this process is `limit`.
+#[expect(unsafe_code, reason = "each call names one valid `rlimit`")]
+#[cfg(unix)]
+pub(crate) fn with_limit<R>(resource: c_int, limit: u64, f: impl FnOnce() -> R) -> R {
     let mut before = Limit { current: 0, max: 0 };
     // SAFETY: `before` is one writable `rlimit`.
-    assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &raw mut before) }, 0);
+    assert_eq!(unsafe { getrlimit(resource, &raw mut before) }, 0);
     let lowered = Limit {
         current: limit,
         max: before.max,
     };
     // SAFETY: `lowered` is one readable `rlimit`.
-    assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &raw const lowered) }, 0);
+    assert_eq!(unsafe { setrlimit(resource, &raw const lowered) }, 0);
     let result = f();
     // SAFETY: `before` is one readable `rlimit`.
-    assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &raw const before) }, 0);
+    assert_eq!(unsafe { setrlimit(resource, &raw const before) }, 0);
     result
 }
 

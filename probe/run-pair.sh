@@ -18,11 +18,16 @@
 # wait behind a long poll (R432). This script builds the Tokio server outside the repository with the
 # same compiler and profile. A request has 1,024 bytes, or 16 to 4096 with `PROBE_BYTES`.
 #
-# With `saturate` in place of the rate, a case has two windows on one server, and it needs `PROBE_BYTES`.
-# In the first, each connection always has one request outstanding, which gives the rate at saturation.
-# The second offers 70% of the rate that the first round found. The server sets the limit only when its CPUs
+# With `saturate` in place of the rate, a case has two windows on one server, and it needs `PROBE_BYTES`
+# or `PROBE_BURST`. In the first, each connection always has one request outstanding, which gives the rate at
+# saturation. The second offers 70% of the lowest rate that a round before the first found for the cases with
+# as many connections and the same handler. The server sets the limit only when its CPUs
 # have no idle time (`server_idle`) and the network holds no packet back (`held_back`). Use two CPUs: four of a
 # c8g.4xlarge reach its packet limit at 1.5 million requests/s of 64 bytes (R618).
+#
+# With `PROBE_BURST`, each connection serves one request of 16 bytes and closes, and this many connections start
+# at one instant. The servers `single` and `multi` then compare the two accept modes of `rsasync` (R626). Give a
+# multiple of 15 bursts as the connections.
 #
 # Each of the 12 rounds (`PROBE_ROUNDS`) runs each case with a new server, and each second round turns
 # the order around. A window is 4 s (`PROBE_WINDOW`) after 1 s of warm-up (`PROBE_WARMUP`). Its JSON
@@ -70,8 +75,8 @@ address="$(on "$server" "ip -4 -o addr show scope global | awk '!/tailscale/ { s
 echo "server address: $address"
 cpus="$(on "$server" nproc)"
 # The client closes first, so each closed connection keeps its local port for 60 s (TIME_WAIT).
-# A new connection can take such a port, and the range has room for each run of 10,000.
-on "$client" 'sudo sysctl -q -w net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="1024 65535"'
+# A new connection can take such a port after 1 ms, and the range has room for each run of 10,000.
+on "$client" 'sudo sysctl -q -w net.ipv4.tcp_tw_reuse=1 net.ipv4.tcp_tw_reuse_delay=1 net.ipv4.ip_local_port_range="1024 65535"'
 
 echo "== build"
 on "$server" "cd ~/rsasync && $build_env cargo build --quiet --release --locked -p probe"
@@ -162,7 +167,7 @@ Prints one JSON object with the counts of this host in the window of <seconds> f
 epoch. Both hosts follow one NTP source, so one instant starts the window on both. With a process, it adds the counts of
 that server. With a command, it starts the command <lead> seconds before the window, and adds the JSON line of the command.
 """
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 
 instant, seconds, first, *command = float(sys.argv[1]), float(sys.argv[2]), *sys.argv[3:]
 tick = os.sysconf('SC_CLK_TCK')
@@ -217,7 +222,9 @@ else:
     cpus = [f'cpu{cpu}' for cpu in os.sched_getaffinity(int(first))]
     counts |= {'host_cpu_s': round((later - now) * os.cpu_count() - idled['cpu'], 3), 'server_cpu_s': round(used, 2),
                'server_idle': round(sum(idled[cpu] for cpu in cpus) / len(cpus) / (later - now), 3),
-               'switches': switches, 'held_back': held_back() - held}
+               'switches': switches, 'held_back': held_back() - held,
+               'pss_kib': int(re.search(r'Pss: +(\d+)', open(f'/proc/{first}/smaps_rollup').read())[1]),
+               'tcp_pages': int(re.search(r'TCP:.* mem (\d+)', open('/proc/net/sockstat').read())[1])}
 print(json.dumps(counts))
 EOF
 done
@@ -227,7 +234,10 @@ done
 start_server() {
     local command probe=rsasync/target/release/probe tokio=tokio-echo/target/release/tokio-echo
     case "$1" in
-        rsasync) command="taskset -c $server_cpus $probe server --workers $((${server_cpus#0-} + 1)) --port $port --completions 64 --receives multi" ;;
+        rsasync | single | multi)
+            command="taskset -c $server_cpus $probe server --workers $((${server_cpus#0-} + 1)) --port $port --completions 64 --receives multi"
+            [ "$1" = rsasync ] || command+=" --backend io_uring --accepts $1"
+            ;;
         tokio) command="taskset -c $server_cpus $tokio $((${server_cpus#0-} + 1)) $port" ;;
         movable) command="$probe server --workers 0 --movable $cpus --echo movable --port $port --completions 64${2:+ --stall $2:1}" ;;
         tokio-mt) command="$tokio $cpus $port ${2:-0}" ;;
@@ -242,7 +252,7 @@ start_server() {
 # `$4` s. Its schedule starts 3 s after the client starts.
 client_command() {
     echo "rsasync/target/release/probe client --target $address:$port --connections $1 --rate $2 \
-        --workers $client_workers --warmup $3 --window $4 --seed 1 ${bytes:+--bytes $bytes}"
+        --workers $client_workers --warmup $3 --window $4 --seed 1 ${bytes:+--bytes $bytes} ${PROBE_BURST:+--connect-burst $PROBE_BURST}"
 }
 
 # One window of the server `$1`, process `$5`, with `$2` connections at rate `$3` and a handler of `$4`
@@ -301,17 +311,23 @@ if [ -n "${PROBE_PROFILE:-}" ]; then
     exit
 fi
 declare -A rates
-for round in $(seq "${PROBE_ROUNDS:-12}"); do
+for round in $(seq 0 "${PROBE_ROUNDS:-12}"); do
     for case in $cases; do
         IFS=: read -r kind connections rate handler <<<"$case"
+        [ "$round" != 0 ] || [ "$rate" = saturate ] || continue
         pid="$(start_server "$kind" "$handler")"
         if [ "$rate" != saturate ]; then
             measure "$kind" "$connections" "$rate" "$handler" "$pid" "$rate/s" || true
             continue
         fi
         measure "$kind" "$connections" saturate "$handler" "$pid" saturation || continue
-        rates[$case]="${rates[$case]:-$(jq '.achieved * 0.7 | floor' "$files/window")}"
-        measure "$kind" "$connections" "${rates[$case]}" "$handler" "$pid" "70% of saturation" || true
+        load="$connections:$handler"
+        if [ "$round" = 0 ]; then
+            found="$(jq '.achieved * 0.7 | floor' "$files/window")"
+            [ "${rates[$load]:-$found}" -lt "$found" ] || rates[$load]="$found"
+            continue
+        fi
+        measure "$kind" "$connections" "${rates[$load]}" "$handler" "$pid" "${rates[$load]}/s, 70% of the lowest saturation" || true
     done
     cases="$(tr ' ' '\n' <<<"$cases" | tail -r | paste -sd' ' -)"
 done
@@ -320,6 +336,8 @@ import json, math, statistics, sys
 loads = {}
 for line in open(sys.argv[1]):
     window = json.loads(line)
+    if window['round'] == 0:
+        continue
     if window['requests'] != window['scheduled']:
         sys.exit(f'a window has missing replies: {line}')
     load = f"{window['connections']} connections at {window['load']}, handler {window['handler_us']} µs"
@@ -338,8 +356,9 @@ for load, servers in loads.items():
         cpu, p99, tail = map(median, costs.values())
         print(f"{name}: {median(lambda window: window['achieved']):.0f} requests/s, {1e6 / cpu:.0f} for each core, host CPU {cpu:.2f} µs, "
               f"p99 {p99:.0f} µs, p99.9 {tail:.0f} µs, idle {median(lambda window: window['server_idle']):.1%}, "
-              f"held back {sum(window['held_back'] + window['client_held_back'] for window in windows.values())}")
-    for ours, rival in (('rsasync', 'tokio'), ('movable', 'tokio-mt')):
+              f"held back {sum(window['held_back'] + window['client_held_back'] for window in windows.values())}, "
+              f"PSS {median(lambda window: window['pss_kib']):.0f} KiB, TCP {median(lambda window: window['tcp_pages']):.0f} pages")
+    for ours, rival in (('rsasync', 'tokio'), ('movable', 'tokio-mt'), ('multi', 'single')):
         own, theirs = servers.get(ours, {}), servers.get(rival, {})
         rounds = own.keys() & theirs.keys()
         for name, cost in costs.items() if rounds else ():

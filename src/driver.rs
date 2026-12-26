@@ -791,6 +791,24 @@ pub(crate) struct Held {
     pub(crate) payload: Payload,
 }
 
+impl Held {
+    /// The identity in the kernel of the operation `id` of these resources: a zero-copy send of a
+    /// movable send queue has that of its release slot.
+    #[cfg_attr(
+        not(all(movable_io, linux_kernel)),
+        expect(clippy::unused_self, reason = "only a movable queue on Linux has another identity")
+    )]
+    fn target(&self, id: OpId) -> OpId {
+        cfg_select! {
+            all(movable_io, linux_kernel) => match &self.payload {
+                Payload::Queued { front, .. } => front.loan.unwrap_or(id),
+                _ => id,
+            },
+            _ => id,
+        }
+    }
+}
+
 #[cfg(all(movable_io, linux_kernel))]
 impl Held {
     /// The resources of a receive that no driver records.
@@ -828,6 +846,9 @@ pub(crate) enum Payload {
         leases: Vec<Lease>,
         _charge: crate::capacity::Permit,
     },
+    /// The regions of a zero-copy send of a movable send queue, until its release notice.
+    #[cfg(all(movable_io, linux_kernel))]
+    Lent(plain::Lent),
     /// The step of a part of the send queue of a stream of the driver that goes alone.
     #[cfg(unix)]
     Part(range::PartSend),
@@ -934,6 +955,8 @@ impl Payload {
             Self::Sent(len) => *len,
             #[cfg(linux_kernel)]
             Self::Gather { leases, .. } => leases.iter().map(Lease::initialized).sum(),
+            #[cfg(all(movable_io, linux_kernel))]
+            Self::Lent(lent) => lent.leases.iter().map(Lease::initialized).sum(),
             _ => 0,
         }
     }
@@ -1122,6 +1145,12 @@ impl Tag {
             release: release.index(),
             ..self
         }
+    }
+
+    /// Whether the operation is a zero-copy send of a movable send queue ([`plain::Lent`]).
+    #[cfg(all(movable_io, linux_kernel))]
+    const fn lent(&self) -> bool {
+        self.form.is_some() && self.resource.is_none()
     }
 
     /// Remember the group through resubmission and completion, even after cancellation.
@@ -3480,8 +3509,12 @@ impl Driver {
                 _ => {}
             }
             // A send of each byte between two of its sends ends at its next start.
-            self.hold(id, |held| held.cancelled = true);
-            push_cancel(&mut self.queue, id)?;
+            let mut target = id;
+            self.hold(id, |held| {
+                held.cancelled = true;
+                target = held.target(id);
+            });
+            push_cancel(&mut self.queue, target)?;
             cancelled = cancelled.saturating_add(1);
         }
         while self.busy() {
@@ -3821,7 +3854,9 @@ impl Driver {
         match tag.kind {
             Kind::File(_) => self.hold(id, plain::file_ended),
             // A cancel between submissions has no kernel event to finish the drain.
-            Kind::Queued if tag.resource.is_none() => self.hold(id, |held| assert!(!plain::drained(held, result))),
+            Kind::Queued if tag.resource.is_none() => {
+                self.hold(id, |held| assert!(!plain::drained(held, result, drop)));
+            }
             _ => {}
         }
         #[cfg(linux_kernel)]
@@ -4017,6 +4052,11 @@ impl Driver {
         if tag.kind.runs_alone() {
             return;
         }
+        #[cfg(all(movable_io, linux_kernel))]
+        if tag.lent() {
+            self.detach_lent(id);
+            return;
+        }
         // The cancel of the exit of a child is a kill by its end policy, and no cancel of the
         // kernel: the operation ends when the child ends.
         if let Kind::Exit(child) = tag.kind {
@@ -4049,16 +4089,17 @@ impl Driver {
         if cause == Cause::Consumer && self.keeps_send(tag, id) {
             return;
         }
-        let mut first = false;
+        let (mut first, mut target) = (false, id);
         if let Some(slot) = self.shared.entries.get(id.index() as usize) {
             slot.update(id, |held| {
                 if let Some(held) = held {
                     first = !held.cancelled;
                     held.cancelled = true;
+                    target = held.target(id);
                 }
             });
         }
-        if first && push_cancel(&mut self.queue, id).is_err() {
+        if first && push_cancel(&mut self.queue, target).is_err() {
             // The queue stays full: the next turn takes the request again.
             if let Some(slot) = self.shared.entries.get(id.index() as usize) {
                 slot.update(id, |held| {
@@ -4314,6 +4355,11 @@ impl Driver {
     /// ([`Tag::before_table`]), and gives its result to `event`. Gives `false` when the operation
     /// runs on: the table does not see that completion.
     fn read_completion(&mut self, id: OpId, tag: Tag, cqe: &Cqe, event: &mut Event) -> bool {
+        #[cfg(all(movable_io, linux_kernel))]
+        if tag.lent() {
+            self.lent(id, *event);
+            return false;
+        }
         // The poll of a file range ended, and its job follows. A record goes at the end of its poll.
         #[cfg(unix)]
         if tag.kind == Kind::Queued && self.table.runs(id) && self.polled(id, event) {
@@ -4329,6 +4375,13 @@ impl Driver {
         };
         #[cfg(linux_kernel)]
         if tag.form.is_some() {
+            if tag.kind == Kind::Queued
+                && zero_copy::refused(event.result)
+                && let Some(owned) = tag.resource.and_then(|resource| self.resources.get(resource))
+            {
+                event.result = 0;
+                owned.directions.stop_zero_copy();
+            }
             zero_copy::completed(&self.shared, &mut self.table, &mut self.resources, id, tag, *event);
         }
         match tag.kind {
@@ -4373,7 +4426,7 @@ impl Driver {
                 slot.update(id, |held| {
                     if let Some(held) = held {
                         again = if tag.kind == Kind::Queued {
-                            plain::drained(held, event.result)
+                            plain::drained(held, event.result, drop)
                         } else {
                             tcp::sent_part(held, event)
                         };

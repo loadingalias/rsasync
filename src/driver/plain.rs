@@ -37,8 +37,12 @@
 //! earlier operation in its chain, and its consumer takes that one over.
 
 use alloc::boxed::Box;
+#[cfg(linux_kernel)]
+use alloc::vec::Vec;
 use core::mem::{self, MaybeUninit};
 use core::net::SocketAddr;
+#[cfg(linux_kernel)]
+use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll, ready};
 use std::io;
@@ -59,6 +63,8 @@ use super::iocp::sys;
 use super::range::{FileRange, Part, PartSend, Parts};
 use super::tcp::{self, Accepted, Directions, Regions, SendLimits, SendProgress, TcpOptions, Want};
 use super::udp::{Datagram, Datagrams};
+#[cfg(linux_kernel)]
+use super::zero_copy::{self, Detachment, Form, SendUsage};
 use super::{
     Completion, Consumer, Driver, ECANCELED, Handle, Held, Kind, Medium, Payload, Reason, Refused, Shared, Tag, Target,
     borrow, number,
@@ -68,6 +74,8 @@ use crate::capacity::Permit;
 use crate::completion::Gone;
 use crate::sync::{Arc, Mutex};
 use crate::table::{Cause, OpId};
+#[cfg(linux_kernel)]
+use crate::table::{Event, Outcome, Shape};
 use crate::uring::Sqe;
 use crate::wait::Waiter;
 
@@ -791,10 +799,106 @@ struct QueueState {
     closing: bool,
     /// Only the write half can wait. Close takes the stream and replaces that waiter.
     waker: Option<core::task::Waker>,
+    /// The zero-copy sends, when the limits select them.
+    #[cfg(linux_kernel)]
+    loans: Option<Loans>,
     _charge: Permit,
 }
 
+/// The zero-copy sends of a [`Queue`] on io_uring. The kernel knows each one by its release slot
+/// ([`Lent`]), for its result and for its notice. So the drain stays one operation, and its next
+/// send needs no slot: without one, it copies. The notices of a queue wait at one home. A drain at
+/// another home copies until they came.
+#[cfg(linux_kernel)]
+#[derive(Debug)]
+pub(super) struct Loans {
+    /// The socket, which stays open until the last notice.
+    socket: PlainFd,
+    /// The sends whose notices did not come.
+    waiting: u32,
+    /// The home of those sends, and the slot of the last one that took bytes. The peer acknowledges
+    /// them last.
+    last: Option<(Arc<Shared>, OpId)>,
+    /// The bytes that the kernel released: with no copy, and with its copy flag.
+    released: [u64; 2],
+    /// The stream closed before its last notice.
+    detachment: Option<Detachment>,
+}
+
+/// The release slot of a zero-copy send of a [`Queue`].
+#[cfg(linux_kernel)]
+#[derive(Debug)]
+pub(crate) struct Lent {
+    /// The regions that the kernel took.
+    pub(super) leases: Vec<Lease>,
+    /// The drain, which goes on at the result of the send.
+    drain: OpId,
+    /// The queue, which holds the socket.
+    queue: Arc<Queue>,
+    _charge: Permit,
+}
+
+#[cfg(linux_kernel)]
+impl Lent {
+    /// The release slot of the next send of `front`, which `drain` sends for `queue`. `None` when
+    /// the budget or the allocator refuses the room for its regions.
+    fn new(front: &Front, queue: &Arc<Queue>, drain: OpId) -> Option<Self> {
+        let regions = front.regions.leases().len();
+        let charge = charge(core::alloc::Layout::array::<Lease>(regions).ok()?.size()).ok()?;
+        let mut leases = Vec::new();
+        leases.try_reserve_exact(regions).ok()?;
+        Some(Self {
+            leases,
+            drain,
+            queue: Arc::clone(queue),
+            _charge: charge,
+        })
+    }
+
+    /// The queue of the send.
+    pub(super) const fn queue(&self) -> &Arc<Queue> {
+        &self.queue
+    }
+
+    /// Applies `look` to the socket of the queue and to the state of its closed stream.
+    pub(super) fn detachment<T>(&self, look: impl FnOnce(i32, &mut Option<Detachment>) -> T) -> Option<T> {
+        let mut state = self.queue.lock();
+        let loans = state.loans.as_mut()?;
+        Some(look(loans.socket.as_raw_fd(), &mut loans.detachment))
+    }
+
+    /// The notice of this send came, for `bytes` bytes, with the copy flag of the kernel.
+    pub(super) fn notified(&self, bytes: usize, copied: bool) {
+        if let Some(loans) = &mut self.queue.lock().loans {
+            loans.released[usize::from(copied)] += bytes as u64;
+            loans.waiting -= 1;
+            if loans.waiting == 0 {
+                loans.last = None;
+            }
+            if let Some(detachment) = &mut loans.detachment {
+                detachment.released();
+            }
+        }
+    }
+}
+
 impl QueueState {
+    /// The stream is gone, and no drain runs. When a notice waits, its home ends the connection as
+    /// it ends a stream of the driver ([`Driver::detach_lent`]).
+    #[cfg(linux_kernel)]
+    fn detach(&self) {
+        if self.closing
+            && self.drain.is_none()
+            && let Some(Loans {
+                last: Some((home, last)),
+                ..
+            }) = &self.loans
+        {
+            home.requests.post(*last, super::Request::Cancel(Cause::Close));
+            home.wake();
+        }
+    }
+
     /// Whether the queue can admit bytes now, for a stream whose write direction is `write`, or the
     /// reason of the refusal.
     fn admits(&self, write: &Direction) -> Result<(), Reason> {
@@ -823,12 +927,36 @@ pub(crate) struct Front {
     /// The next step of a part. There is no region then.
     #[cfg(unix)]
     pub(super) part: Option<PartSend>,
+    /// The fewest bytes of a zero-copy send ([`SendLimits::zero_copy_bytes_min`]).
+    #[cfg(linux_kernel)]
+    large: Option<NonZeroUsize>,
+    /// The release slot of the zero-copy send that runs.
+    #[cfg(linux_kernel)]
+    pub(super) loan: Option<OpId>,
 }
 
 impl Front {
-    /// Takes away the first `sent` bytes, which went. Gives the number of the regions and the parts
-    /// that went in full, and the number of the bytes that a file held.
-    fn advance(&mut self, sent: usize) -> (usize, u64) {
+    /// The regions of a drain of a queue with `limits`.
+    #[cfg_attr(
+        not(linux_kernel),
+        expect(unused_variables, reason = "only Linux has a zero-copy send")
+    )]
+    fn new(regions: Regions, limits: SendLimits) -> Self {
+        Self {
+            regions,
+            #[cfg(unix)]
+            part: None,
+            #[cfg(linux_kernel)]
+            large: limits.zero_copy_bytes_min,
+            #[cfg(linux_kernel)]
+            loan: None,
+        }
+    }
+
+    /// Takes away the first `sent` bytes, which went, and gives each of their regions to `keep`.
+    /// Gives the number of the regions and the parts that went in full, and the number of the bytes
+    /// that a file held.
+    fn advance(&mut self, sent: usize, keep: impl FnMut(Lease)) -> (usize, u64) {
         #[cfg(unix)]
         if let Some(send) = self.part.take() {
             let (in_file, rest) = send.sent(sent);
@@ -836,7 +964,7 @@ impl Front {
             return (usize::from(self.part.is_none()), in_file);
         }
         let before = self.regions.leases().len();
-        self.regions.advance(sent);
+        self.regions.take_prefix(sent, keep);
         (before - self.regions.leases().len(), 0)
     }
 
@@ -864,6 +992,15 @@ impl Front {
 impl Queue {
     fn lock(&self) -> impl core::ops::DerefMut<Target = QueueState> + '_ {
         self.0.lock()
+    }
+
+    /// Whether a drain at `home` can start a zero-copy send: no notice waits at another home.
+    #[cfg(linux_kernel)]
+    fn lends(&self, home: &Arc<Shared>) -> bool {
+        self.lock()
+            .loans
+            .as_ref()
+            .is_some_and(|loans| loans.last.as_ref().is_none_or(|(last, _)| Arc::ptr_eq(last, home)))
     }
 
     fn poll<T>(&self, cx: &Context<'_>, ready: impl Fn(&QueueState) -> Option<T>) -> Poll<T> {
@@ -927,10 +1064,29 @@ impl QueueHandle {
             drain: None,
             closing: false,
             waker: None,
+            #[cfg(linux_kernel)]
+            loans: None,
             _charge: charge,
         };
         let queue = crate::sync::try_arc(Queue(Mutex::new(state))).map_err(|_| refuse(Reason::Allocation))?;
         Ok(Self(queue))
+    }
+
+    /// Lets the queue of `socket` select zero-copy sends, as its limits say. The kernel copies such
+    /// a send to a peer on a loopback address, so that stream keeps copy sends.
+    #[cfg(linux_kernel)]
+    pub(crate) fn lend(&self, socket: &PlainFd) {
+        let mut state = self.0.lock();
+        let state = &mut *state;
+        let large = &mut state.limits.zero_copy_bytes_min;
+        *large = large.filter(|_| peer_addr(socket).is_ok_and(|peer| !peer.ip().to_canonical().is_loopback()));
+        state.loans = large.map(|_| Loans {
+            socket: PlainFd::clone(socket),
+            waiting: 0,
+            last: None,
+            released: [0; 2],
+            detachment: None,
+        });
     }
 
     /// Admits `lease` to the send queue of the stream `socket`, whose write direction is `write`.
@@ -962,14 +1118,10 @@ impl QueueHandle {
             // Only the write half admits, and no drain runs. Starting one can process
             // other operations and drop their leases, so release the lock first.
             let mut regions = mem::replace(&mut state.spare, Regions::with_capacity(0));
+            let limits = state.limits;
             drop(state);
             regions.push(lease);
-            let front = Front {
-                regions,
-                #[cfg(unix)]
-                part: None,
-            };
-            let started = driver.start_drain(socket, (front, Arc::clone(queue)));
+            let started = driver.start_drain(socket, (Front::new(regions, limits), Arc::clone(queue)));
             state = queue.lock();
             match started {
                 Ok(drain) => state.drain = Some(drain),
@@ -1045,10 +1197,11 @@ impl QueueHandle {
             state.parts.push(end - len, part);
         } else {
             let regions = mem::replace(&mut state.spare, Regions::with_capacity(0));
+            let limits = state.limits;
             drop(state);
             let front = Front {
-                regions,
                 part: Some(PartSend::new(part)),
+                ..Front::new(regions, limits)
             };
             let started = driver.start_drain(socket, (front, Arc::clone(queue)));
             state = queue.lock();
@@ -1056,7 +1209,7 @@ impl QueueHandle {
                 Ok(drain) => state.drain = Some(drain),
                 Err(refused) => {
                     let reason = refused.reason();
-                    let (Front { regions, part }, _) = refused.into_inner();
+                    let (Front { regions, part, .. }, _) = refused.into_inner();
                     state.spare = regions;
                     let part = part.map(PartSend::into_part);
                     return Refused::err(reason, part.expect("a refused drain keeps the part it received"));
@@ -1070,10 +1223,14 @@ impl QueueHandle {
     /// The progress of the send queue.
     pub(crate) fn accepted(&self) -> Accepted {
         let state = self.0.lock();
+        let [zero_copy_bytes, copied_bytes] = cfg_select! {
+            linux_kernel => state.loans.as_ref().map_or([0; 2], |loans| loans.released),
+            _ => [0; 2],
+        };
         Accepted {
             bytes: state.progress.accepted,
-            zero_copy_bytes: 0,
-            copied_bytes: 0,
+            zero_copy_bytes,
+            copied_bytes,
             error: state.error.map(io::Error::from_raw_os_error),
         }
     }
@@ -1095,18 +1252,21 @@ impl QueueHandle {
 impl Drop for QueueHandle {
     fn drop(&mut self) {
         self.0.close();
+        #[cfg(linux_kernel)]
+        self.0.lock().detach();
     }
 }
 
 /// Applies one completion to the movable send queue. The drain keeps the unsent prefix
-/// ahead of later admissions. At close or failure it releases all remaining leases.
-pub(super) fn drained(held: &mut Held, result: i32) -> bool {
+/// ahead of later admissions, and gives each region that went to `keep`. At close or failure it
+/// releases all remaining leases.
+pub(super) fn drained(held: &mut Held, result: i32, keep: impl FnMut(Lease)) -> bool {
     let Payload::Queued { front, queue } = &mut held.payload else {
         return false;
     };
     // Only this operation owns its front. The destructor of a lease or a file can read the queue.
     let sent = usize::try_from(result).unwrap_or(0);
-    let (ended, in_file) = front.advance(sent);
+    let (ended, in_file) = front.advance(sent, keep);
     let mut state = queue.lock();
     state.progress.regions -= ended;
     state.progress.accepted += sent as u64;
@@ -1132,6 +1292,8 @@ pub(super) fn drained(held: &mut Held, result: i32) -> bool {
         } else {
             state.spare = regions;
         }
+        #[cfg(linux_kernel)]
+        state.detach();
     }
     let waker = state.waker.take();
     drop(state);
@@ -1675,10 +1837,19 @@ fn step(held: &mut Held, kind: Kind, polls: bool, cx: &Context<'_>, copied: &mut
         return Step::Wait;
     }
     if kind == Kind::Close {
-        held.closed = Some(match &chain {
+        let closed = match &chain {
             Some(chain) => chain.flow.closed(),
             None => Directions::default().closed(),
-        });
+        };
+        #[cfg(linux_kernel)]
+        let closed = tcp::Closed {
+            pending_releases: chain
+                .as_ref()
+                .and_then(|chain| chain.queue.as_ref()?.0.lock().loans.as_ref().map(|loans| loans.waiting))
+                .unwrap_or(0),
+            ..closed
+        };
+        held.closed = Some(closed);
         // The descriptor closes here: each operation of the resource ended and dropped its hold.
         // The data and the connections that no operation took drop with the chain.
         held.plain = None;
@@ -1828,7 +1999,111 @@ impl Driver {
                 self.complete_now(id, result);
                 true
             }
+            #[cfg(linux_kernel)]
+            Step::Submit(fd, _) if kind == Kind::Queued && self.room(1) && self.lend(id, fd) => true,
             Step::Submit(fd, path) => self.submit_entry(id, kind, fd, path, None),
+        }
+    }
+
+    /// Submits the next send of the drain `id` on `fd` as a zero-copy send, when its queue selects
+    /// one and the driver has a ring, more than half of its operation slots, and the memory of the
+    /// release. The caller made room for the entry. Else it gives `false` and changes nothing.
+    #[cfg(linux_kernel)]
+    #[expect(unsafe_code, reason = "the kernel uses the regions until the release notice")]
+    fn lend(&mut self, id: OpId, fd: i32) -> bool {
+        let Some(ring) = self.queue.as_ring() else {
+            return false;
+        };
+        let able = self.report.probed().contains(super::Feature::ZeroCopySend) && self.table.mostly_free();
+        let mut lent = None;
+        self.hold(id, |held| {
+            if let Payload::Queued { front, queue } = &held.payload
+                && able
+                && front.large.is_some_and(|min| front.regions.total() >= min.get())
+                && queue.lends(&self.shared)
+            {
+                let form = match front.regions.leases() {
+                    [one] => Form::scalar(one.bytes(), Some(ring)),
+                    _ => Form::Message,
+                };
+                lent = Lent::new(front, queue, id).map(|lent| (lent, form));
+            }
+        });
+        let Some((lent, form)) = lent else {
+            return false;
+        };
+        let tag = Tag {
+            form: Some(form),
+            ..Tag::new(None, Kind::Queued)
+        };
+        let Some(loan) = self.table.begin(tag, Shape::Notice) else {
+            return false;
+        };
+        self.shared.entries[loan.index() as usize].start(loan).fill().payload = Payload::Lent(lent);
+        // No future owns the release.
+        let _live = self.table.end_interest(loan);
+        let mut entry = Sqe::nop();
+        self.hold(id, |held| {
+            if let Payload::Queued { front, .. } = &mut held.payload {
+                front.loan = Some(loan);
+                entry = form.regions(fd, &mut front.regions);
+            }
+        });
+        // SAFETY: the drain keeps the regions and their message until the result of the send, and
+        // then the release slot keeps those that went until the notice. The slot holds the queue,
+        // and that holds the socket. The caller made room.
+        unsafe { self.push_made(loan, entry) };
+        true
+    }
+
+    /// Applies the result of the zero-copy send with the release slot `loan`: the regions that went
+    /// stay in that slot until the notice, and the drain goes on.
+    #[cfg(linux_kernel)]
+    pub(super) fn lent(&mut self, loan: OpId, event: Event) {
+        let (mut drain, mut again) = (loan, false);
+        let refused = zero_copy::refused(event.result);
+        let result = if refused { 0 } else { event.result };
+        self.hold(loan, |slot| {
+            let Payload::Lent(lent) = &mut slot.payload else {
+                return;
+            };
+            slot.copied = usize::try_from(result).unwrap_or(0);
+            drain = lent.drain;
+            let mut state = lent.queue.lock();
+            if refused {
+                state.limits.zero_copy_bytes_min = None;
+            }
+            if let Some(loans) = state.loans.as_mut().filter(|_| event.more) {
+                loans.waiting += 1;
+                // The notice of a send that took no byte, such as a cancelled one, waits for no peer.
+                if result > 0 {
+                    loans.last = Some((Arc::clone(&self.shared), loan));
+                }
+            }
+            let large = state.limits.zero_copy_bytes_min;
+            drop(state);
+            self.hold(drain, |held| {
+                if let Payload::Queued { front, .. } = &mut held.payload {
+                    (front.loan, front.large) = (None, large);
+                }
+                again = drained(held, result, |lease| lent.leases.push(lease));
+            });
+        });
+        if !event.more {
+            zero_copy::released(&self.shared, &mut self.table, loan, SendUsage::NoNotice);
+        }
+        if again {
+            // At most one entry for each operation, so the capacity of the list holds it.
+            self.following.push(drain);
+        } else if let Outcome::Abandoned(ended) = self.table.complete(drain.user_data(), Event { result, more: false })
+        {
+            hook!(emit(crate::hook::Event::Complete {
+                operation: super::OperationId {
+                    driver: self.shared.driver,
+                    op: drain
+                }
+            }));
+            self.claimed(drain, ended);
         }
     }
 

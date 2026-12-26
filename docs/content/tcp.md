@@ -72,6 +72,10 @@ Single accept is the default. To request multishot, use
 Pass the configuration to `Driver::new` or `Runtime::builder().driver(...)`.
 Read [`Report::accepts()`](capability-report.md) to check the mode.
 
+Measure your workload before you select multishot. Between two hosts on Linux 7.0, each connection carried one
+request of 16 bytes. Both modes used the same CPU for each connection, also in bursts of 32. At saturation, the
+99th percentile of multishot was 8% higher, and its server used 9% to 13% more memory.
+
 A local io_uring driver first accepts one connection. If Linux reports more waiting connections,
 the next accept can drain a burst without waiting for a new arrival.
 The driver reads the peer address of each connection with `getpeername` at delivery.
@@ -354,7 +358,9 @@ half-close the stream and wait for the end of the stream of the peer before the 
 | Fact | Detail |
 | --- | --- |
 | Setting | `SendLimits::zero_copy_bytes_min`, for one stream. The default is `None` for copy sends only. |
-| Where it applies | The stream belongs to a driver or to a local task. The driver reports `Feature::ZeroCopySend` and the TCP peer has no loopback address. On epoll, the driver must also know the send counter and enable `SO_ZEROCOPY`. |
+| Where it applies | The driver reports `Feature::ZeroCopySend` and the TCP peer has no loopback address. On epoll, the stream belongs to a driver or to a local task. The driver must also know its send counter and enable `SO_ZEROCOPY`. |
+| Movable stream | It needs io_uring. Its releases wait at one worker. A send that another worker starts before the last release copies |
+| Refusal of the kernel | The queue copies that region and each later one. Without `CAP_IPC_LOCK`, the kernel refuses when the locked memory of the user passes `RLIMIT_MEMLOCK` (8 MiB by default) |
 | Smaller regions | A gather stops before the next large region. Below the threshold, it uses a copy send |
 | Operation slots | Each zero-copy send holds two slots until release. The queue uses copy sends when half or more of the slots are in use |
 | Memory | A gathered zero-copy send charges one array of leases to the queue budget until release. A budget or allocation refusal selects a copy send |

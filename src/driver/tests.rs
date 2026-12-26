@@ -55,6 +55,9 @@ use crate::capacity::{Budget, Permit};
 #[cfg(linux_kernel)]
 use crate::uring::Ring;
 
+#[cfg(all(movable_io, linux_kernel))]
+pub(in crate::driver) mod lent;
+
 /// `struct pollfd` and `poll` of macOS (`sys/poll.h` of the macOS 27.2 SDK), with `nfds_t` an
 /// `unsigned int`: the reactor of a host in `wait_readable`.
 #[cfg(target_vendor = "apple")]
@@ -3602,7 +3605,7 @@ pub(in crate::driver) fn pressure_resets_the_oldest_stream_after_its_deadline_re
 /// An address of this host that is not a loopback address: the source of its default route. The
 /// connect of a UDP socket sends no packet.
 #[cfg(linux_kernel)]
-fn host() -> IpAddr {
+pub(crate) fn host() -> IpAddr {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("the test host binds UDP");
     socket
         .connect("192.0.2.1:9")

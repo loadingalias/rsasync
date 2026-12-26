@@ -32,6 +32,8 @@ use super::range::{FileRange, Part, PartSend, Parts};
 #[cfg(unix)]
 use super::udp::EMPTY_HEADER;
 use super::udp::{self, Arrivals, Batch};
+#[cfg(linux_kernel)]
+use super::zero_copy::{Detachment, Orphan};
 use super::{
     Borrowed, Call, Completion, Driver, ECANCELED, Handle, Held, Kind, Medium, Operation, Payload, Reason, Refused,
     Resource, Resources, Route, Shot, Tag, borrow, number, share,
@@ -806,9 +808,9 @@ fn failure(result: i32) -> Option<NonZeroI32> {
 /// What a close did, after each operation of its socket ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Closed {
-    sent: SendCount,
+    pub(super) sent: SendCount,
     #[cfg(linux_kernel)]
-    pending_releases: u32,
+    pub(super) pending_releases: u32,
 }
 
 impl Closed {
@@ -861,12 +863,13 @@ pub struct SendLimits {
     /// CPU for each byte than a copy send between two hosts, on ARM64 and on x64. At 8,192 bytes and
     /// below it used more.
     ///
-    /// The queue selects the send only on Linux with `Feature::ZeroCopySend`, on a stream of a driver
-    /// or of a local task, and only for a TCP peer with no loopback address: the kernel copies on the
-    /// loopback device. Each such send holds two operation slots until its release, so the queue
-    /// selects it only while more than half of the slots are free
+    /// The queue selects the send only on Linux with `Feature::ZeroCopySend`, and only for a TCP peer
+    /// with no loopback address: the kernel copies on the loopback device. The queue of a movable
+    /// stream also needs io_uring. Each such send holds two operation slots until its release, so the
+    /// queue selects it only while more than half of the slots are free
     /// ([`Config::operations`](super::Config::operations)). A gather of small regions uses one charged
-    /// array of leases until its notice. A refusal selects a copy send.
+    /// array of leases until its notice. A refusal selects a copy send. After the kernel refused such
+    /// a send, for example above the limit of locked memory (`RLIMIT_MEMLOCK`), the queue copies.
     ///
     /// The setting changes what a close gives. The kernel sends the bytes of a copy send after the
     /// close, also after the end of the process. The driver owns the region of a zero-copy send until
@@ -1477,10 +1480,9 @@ enum Closing {
     #[cfg(local_io)]
     Dropped,
     /// No one: the close gave its report, and the descriptor waits for the last release notice of
-    /// the socket. `reset` says that a reset ended the wait for the peer. `released` says that a
-    /// release notice came since the last drain limit of the stream.
+    /// the socket.
     #[cfg(linux_kernel)]
-    Detached { reset: bool, released: bool },
+    Detached(Detachment),
 }
 
 #[cfg(linux_kernel)]
@@ -1488,8 +1490,15 @@ impl Directions {
     pub(super) const fn draining(&self) -> bool {
         matches!(
             self.closing,
-            Some(Closing::Detached { reset: false, .. } | Closing::Udp(_))
+            Some(Closing::Detached(Detachment::Waits | Detachment::Released) | Closing::Udp(_))
         )
+    }
+
+    /// Each later send of the send queue copies.
+    pub(super) const fn stop_zero_copy(&mut self) {
+        if let Some(limits) = &mut self.head.limits {
+            limits.zero_copy_bytes_min = None;
+        }
     }
 
     /// Teardown closes an open stream that waits for a release notice, with no report. Gives
@@ -1497,10 +1506,7 @@ impl Directions {
     pub(super) const fn detach(&mut self) -> bool {
         let open = self.closing.is_none();
         if open {
-            self.closing = Some(Closing::Detached {
-                reset: false,
-                released: false,
-            });
+            self.closing = Some(Closing::Detached(Detachment::Waits));
         }
         open
     }
@@ -1511,29 +1517,25 @@ impl Directions {
         if let Some(queue) = &mut self.queue {
             queue.released[usize::from(copied)] += bytes as u64;
         }
-        if let Some(Closing::Detached { released, .. }) = &mut self.closing {
-            *released = true;
+        if let Some(Closing::Detached(detachment)) = &mut self.closing {
+            detachment.released();
         }
     }
 
     /// Whether a release notice came since the last call, for a detached stream.
     pub(super) const fn take_released(&mut self) -> bool {
         match &mut self.closing {
-            Some(Closing::Detached { released, .. }) => core::mem::replace(released, false),
+            Some(Closing::Detached(detachment)) => detachment.take_released(),
             _ => false,
         }
     }
 
     /// Marks a detached stream reset, one time. Gives `false` for each other stream.
     pub(super) const fn reset(&mut self) -> bool {
-        let first = matches!(self.closing, Some(Closing::Detached { reset: false, .. }));
-        if first {
-            self.closing = Some(Closing::Detached {
-                reset: true,
-                released: false,
-            });
+        match &mut self.closing {
+            Some(Closing::Detached(detachment)) => detachment.reset(),
+            _ => false,
         }
-        first
     }
 }
 
@@ -1704,8 +1706,8 @@ impl Directions {
             }
         };
         let takes = free && self.closing.is_none() && zero_copy.is_none_or(|tag| tag.form.is_none());
-        if takes && let Some(limits) = &mut self.head.limits {
-            limits.zero_copy_bytes_min = None;
+        if takes {
+            self.stop_zero_copy();
         }
         takes
     }
@@ -4828,10 +4830,10 @@ impl Driver {
                 && let Closing::Future(id) = closing
             {
                 owned.directions.closing = Some(Closing::Udp(id));
-                if !self.schedule_drain(resource) {
+                if !self.schedule_drain(Orphan::Driver(resource)) {
                     self.end_udp_wait(resource);
                 }
-            } else if owned.medium == Medium::Stream && !matches!(closing, Closing::Detached { .. }) {
+            } else if owned.medium == Medium::Stream && !matches!(closing, Closing::Detached(_)) {
                 let closed = Closed {
                     pending_releases: owned.running,
                     ..closed
@@ -4841,13 +4843,10 @@ impl Driver {
                     // The close releases the data that no receive took.
                     owned.directions.unshelve(shelf);
                     owned.directions.kept = None;
-                    owned.directions.closing = Some(Closing::Detached {
-                        reset: false,
-                        released: false,
-                    });
+                    owned.directions.closing = Some(Closing::Detached(Detachment::Waits));
                 }
                 if let Some(fd) = fd {
-                    self.detach(resource, fd);
+                    self.detach(Orphan::Driver(resource), fd);
                 }
                 self.report_close(closing, closed);
             }
@@ -4868,10 +4867,7 @@ impl Driver {
                 pending_releases: owned.running,
                 ..owned.directions.closed()
             };
-            owned.directions.closing = Some(Closing::Detached {
-                reset: false,
-                released: false,
-            });
+            owned.directions.closing = Some(Closing::Detached(Detachment::Waits));
             self.publish_close(id, closed);
         }
     }
