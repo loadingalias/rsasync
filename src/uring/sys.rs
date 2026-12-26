@@ -33,6 +33,11 @@ pub(super) const EAGAIN: i32 = 11;
 
 pub(super) const IORING_SETUP_CQSIZE: u32 = 1 << 3;
 pub(super) const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
+/// The submission entries have 128 bytes, and the completion entries 32.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_SQE128: u32 = 1 << 10;
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_CQE32: u32 = 1 << 11;
 pub(super) const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 pub(super) const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 
@@ -110,6 +115,14 @@ pub(crate) const IORING_OP_SHUTDOWN: u8 = 34;
 pub(crate) const IORING_OP_SEND: u8 = 26;
 pub(crate) const IORING_OP_RECV: u8 = 27;
 pub(crate) const IORING_OP_MSG_RING: u8 = 40;
+#[cfg(linux_kernel)]
+pub(super) const IORING_OP_URING_CMD: u8 = 46;
+/// `NVME_URING_CMD_IO`: `_IOWR('N', 0x80, struct nvme_uring_cmd)`.
+#[cfg(linux_kernel)]
+pub(super) const NVME_URING_CMD_IO: u64 = 0xC048_4E80;
+/// The command names a registered buffer, in `rw_flags`.
+#[cfg(linux_kernel)]
+pub(super) const IORING_URING_CMD_FIXED: u32 = 1 << 0;
 #[cfg(linux_kernel)]
 pub(crate) const IORING_OP_SEND_ZC: u8 = 47;
 #[cfg(linux_kernel)]
@@ -265,6 +278,42 @@ pub(crate) struct Sqe {
     pub(crate) addr3: u64,
     pub(crate) pad2: u64,
 }
+
+/// `struct nvme_uring_cmd` (`include/uapi/linux/nvme_ioctl.h`), 72 bytes, from byte
+/// [`NVME_COMMAND_AT`] of an entry of 128 bytes. Two command words are one field here. Each target is
+/// little-endian, so the first word is the low half.
+#[cfg(linux_kernel)]
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct NvmeCommand {
+    pub(crate) opcode: u8,
+    pub(crate) flags: u8,
+    pub(crate) rsvd1: u16,
+    pub(crate) nsid: u32,
+    pub(crate) cdw2: u64,
+    pub(crate) metadata: u64,
+    pub(crate) addr: u64,
+    pub(crate) metadata_len: u32,
+    pub(crate) data_len: u32,
+    pub(crate) cdw10: u64,
+    pub(crate) cdw12: u64,
+    pub(crate) cdw14: u64,
+    pub(crate) timeout_ms: u32,
+    pub(crate) rsvd2: u32,
+}
+
+/// The offset of `cmd` in `struct io_uring_sqe`.
+#[cfg(linux_kernel)]
+pub(super) const NVME_COMMAND_AT: usize = 48;
+
+#[cfg(linux_kernel)]
+const _: () = {
+    assert!(NVME_COMMAND_AT + size_of::<NvmeCommand>() <= 2 * size_of::<Sqe>());
+    assert!(size_of::<NvmeCommand>() == 72);
+    assert!(offset_of!(NvmeCommand, addr) == 24);
+    assert!(offset_of!(NvmeCommand, cdw10) == 40);
+    assert!(offset_of!(NvmeCommand, timeout_ms) == 64);
+};
 
 /// `struct io_uring_rsrc_register`, the argument of `IORING_REGISTER_FILES2`.
 #[repr(C)]

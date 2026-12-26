@@ -72,7 +72,7 @@ pub(crate) enum Form {
 
 impl Form {
     pub(super) fn scalar(bytes: &[u8], ring: Option<&Ring>) -> Self {
-        if ring.is_some_and(|ring| ring.registered(bytes)) {
+        if ring.is_some_and(|ring| ring.registered(bytes.as_ptr().addr() as u64, bytes.len() as u64)) {
             Self::Registered
         } else {
             Self::Plain

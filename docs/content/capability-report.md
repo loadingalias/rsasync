@@ -44,6 +44,7 @@ The kernel features include `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bundles`
 the deadline (see [Wait until a deadline](driver-only.md#wait-until-a-deadline)).
 `PipeNowait` is no operation of the ring: a read of an empty pipe with `RWF_NOWAIT` ends with
 `EAGAIN`, so the ring waits on a pipe with a poll of its own. Linux 6.1 refuses the flag.
+Only a driver that requires `NvmeCommands` has it, for [NVMe commands](nvme.md).
 
 Check `report.probed().contains(Feature::ZeroCopySend)` before you request a zero-copy send.
 On [epoll](epoll.md#zero-copy-sends), the experimental probe checks the socket option for TCP and UDP.

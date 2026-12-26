@@ -3,7 +3,7 @@ use core::sync::atomic::Ordering;
 use std::thread;
 use std::vec::Vec;
 
-use super::{Cqe, Ring, SetupError, Sqe, enter, sys};
+use super::{Cqe, Entries, Ring, SetupError, Sqe, enter, sys};
 
 const ENTRIES: u32 = 8;
 
@@ -12,7 +12,7 @@ const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
 
 fn ring() -> Ring {
-    Ring::new(ENTRIES, 2 * ENTRIES, crate::driver::Issuers::Owner).unwrap()
+    Ring::new(ENTRIES, 2 * ENTRIES, crate::driver::Issuers::Owner, Entries::Narrow).unwrap()
 }
 
 /// Sets the flag of deferred work, as the kernel does after it added work. The owner of the ring can
@@ -150,7 +150,7 @@ fn zero_copy_send_requires_a_copy_report_on_the_release_notice() {
 /// refuses a ring with no entries with `EINVAL`.
 #[test]
 fn an_invalid_ring_is_a_failure_and_not_a_refusal() {
-    let result = Ring::new(0, 0, crate::driver::Issuers::Owner);
+    let result = Ring::new(0, 0, crate::driver::Issuers::Owner, Entries::Narrow);
     assert_matches!(&result, Err(SetupError::Failed(error)) if error.raw_os_error() == Some(EINVAL));
 }
 
@@ -161,6 +161,24 @@ fn an_invalid_ring_is_a_failure_and_not_a_refusal() {
 fn a_disabled_kernel_refuses_creation() {
     let setting = std::fs::read_to_string("/proc/sys/kernel/io_uring_disabled").unwrap();
     assert_eq!(setting.trim(), "2", "run this test with kernel.io_uring_disabled=2");
-    let result = Ring::new(ENTRIES, 2 * ENTRIES, crate::driver::Issuers::Owner);
+    let result = Ring::new(ENTRIES, 2 * ENTRIES, crate::driver::Issuers::Owner, Entries::Narrow);
     assert_matches!(&result, Err(SetupError::Refused(error)) if error.raw_os_error() == Some(sys::EPERM));
+}
+
+/// A ring for NVMe commands also carries each other operation: it gives each completion in the order of
+/// its entries, also after both queues wrapped.
+#[test]
+#[expect(unsafe_code, reason = "a no-op names no memory")]
+fn a_ring_with_wide_entries_keeps_the_order_of_its_operations() {
+    let mut ring = Ring::new(ENTRIES, 2 * ENTRIES, crate::driver::Issuers::Owner, Entries::Wide).unwrap();
+    for round in 0..5 {
+        let pushed: Vec<u64> = (7 * round..7 * round + 7).collect();
+        for &user_data in &pushed {
+            // SAFETY: a no-op names no memory.
+            unsafe { ring.push(Sqe::nop().with_user_data(user_data)) }.unwrap();
+        }
+        ring.submit_all(7).unwrap();
+        let completed: Vec<u64> = ring.completions().map(|cqe| cqe.user_data).collect();
+        assert_eq!(completed, pushed);
+    }
 }

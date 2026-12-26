@@ -5,7 +5,7 @@ use std::io::{Write as _, pipe};
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::vec::Vec;
 
-use super::{Ring, Sqe};
+use super::{Entries, Ring, Sqe};
 use crate::table::tests::{ECANCELED, ENOENT, Log, Recorded, apply, budget};
 use crate::table::{CONTROL, Cause, OpId, Request, Shape, Table, Taken};
 
@@ -25,7 +25,8 @@ struct Driver {
 impl Driver {
     fn new(slots: u32) -> Self {
         Self {
-            ring: Ring::new(8, 16, crate::driver::Issuers::Owner).expect("the test host allows io_uring"),
+            ring: Ring::new(8, 16, crate::driver::Issuers::Owner, Entries::Narrow)
+                .expect("the test host allows io_uring"),
             table: Table::new(slots).expect("the allocator gives the table"),
             log: Log::default(),
         }

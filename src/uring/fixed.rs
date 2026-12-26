@@ -89,8 +89,9 @@ impl Ring {
         Some(start..start.checked_add(memory.len() as u64)?)
     }
 
-    pub(crate) fn registered(&self, bytes: &[u8]) -> bool {
-        covers(self.file_region(), bytes.as_ptr().addr() as u64, bytes.len() as u64)
+    /// Whether the `len` bytes at the address `start` are in the registered pool.
+    pub(crate) fn registered(&self, start: u64, len: u64) -> bool {
+        covers(self.file_region(), start, len)
     }
 
     #[expect(unsafe_code, reason = "the ring retains the registered mapping")]

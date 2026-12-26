@@ -79,6 +79,8 @@ mod registered;
 #[cfg(target_os = "windows")]
 pub use registered::Registered;
 mod ipc;
+#[cfg(linux_kernel)]
+pub mod nvme;
 mod pipe;
 #[cfg(movable_io)]
 mod plain;
@@ -155,7 +157,7 @@ use crate::table::{
 };
 use crate::uring::{BufferRing, Cqe, Sqe};
 #[cfg(linux_kernel)]
-use crate::uring::{Ring, SetupError};
+use crate::uring::{Entries, Ring, SetupError};
 use queue::Queue;
 
 #[cfg(linux_kernel)]
@@ -757,9 +759,13 @@ pub(crate) enum Payload {
     /// The step of a part of the send queue of a stream of the driver that goes alone.
     #[cfg(unix)]
     Part(range::PartSend),
-    /// The descriptor of a wait for readiness, which stays open until the wait ended.
+    /// The descriptor of a wait for readiness or of an NVMe command, which stays open until its end,
+    /// and the lease of a write command.
     #[cfg(unix)]
-    Descriptor { _fd: alloc::sync::Arc<OwnedFd> },
+    Descriptor {
+        _fd: alloc::sync::Arc<OwnedFd>,
+        lease: Option<Lease>,
+    },
     /// What the drain of the send queue of a movable stream sends now, and that queue. The end of
     /// each send of the drain updates both ([`plain::drained`]).
     #[cfg(movable_io)]
@@ -864,6 +870,8 @@ impl Payload {
     fn take_lease(&mut self) -> Option<Lease> {
         match self {
             Self::Lease(lease) => Some(mem::replace(lease, Lease::from(&[][..]))),
+            #[cfg(unix)]
+            Self::Descriptor { lease, .. } => lease.take(),
             _ => None,
         }
     }
@@ -1128,7 +1136,8 @@ pub enum Reason {
     /// write end for a reader.
     Direction,
     /// The operation does not apply to this resource: for example a half-close of a pipe, or a
-    /// record with a content type on a stream with no send keys in the kernel.
+    /// record with a content type on a stream with no send keys in the kernel. Or the driver does not
+    /// have the [`Feature`] that the operation needs.
     Unsupported,
     /// The buffer, the length, or the offset of a direct-I/O operation does not have the
     /// [`Alignment`] of its file.
@@ -2534,10 +2543,15 @@ impl Driver {
             backend: Backend::IoUring,
             fallback: None,
         };
+        let entries = if config.required.contains(Feature::NvmeCommands) {
+            Entries::Wide
+        } else {
+            Entries::Narrow
+        };
         let ring = match config.backend {
             Some(Backend::Epoll) => None,
             _ if !rings => None,
-            requested => match Ring::new(config.submissions, completions, config.issuers) {
+            requested => match Ring::new(config.submissions, completions, config.issuers, entries) {
                 Ok(ring) => Some(ring),
                 // The permissive selection runs epoll where the kernel refuses io_uring.
                 Err(SetupError::Refused(error)) if requested.is_none() => {

@@ -56,6 +56,8 @@ use rssocket::sys::{IoVec as Region, MsgHdr as Message};
 use rssocket::sys::{WsaBuf as Region, WsaMsg as Message};
 
 pub(crate) use buffers::{BufferRing, Group, REGIONS};
+#[cfg(linux_kernel)]
+pub(crate) use sys::NvmeCommand;
 pub(crate) use sys::{Cqe, Sqe};
 
 use crate::table::Event;
@@ -94,6 +96,16 @@ pub(crate) enum SetupError {
     Failed(io::Error),
 }
 
+/// The size of the entries of a ring. Its value is a shift of the index of an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(linux_kernel)]
+pub(crate) enum Entries {
+    /// 64 bytes for a submission, and 16 for a completion.
+    Narrow,
+    /// 128 bytes for a submission, and 32 for a completion, which an NVMe command needs.
+    Wide,
+}
+
 /// Each entry of the submission queue waits for the kernel.
 #[derive(Debug)]
 #[cfg(linux_kernel)]
@@ -128,6 +140,8 @@ pub(crate) struct Features {
     /// `IORING_ENTER_ABS_TIMER` and `IORING_REGISTER_CLOCK`: a timed wait ends at an instant of
     /// the clock of its deadline (Linux 6.12).
     pub(crate) absolute_timer: bool,
+    /// The ring has [`Entries::Wide`].
+    pub(crate) nvme_commands: bool,
 }
 
 // Each address of an entry exposes its provenance: the poller and IOCP backends make the pointer
@@ -696,6 +710,7 @@ pub(crate) struct Ring {
     /// The submission entries.
     sqes: Mapping,
     fd: OwnedFd,
+    entries: Entries,
     /// The file pool of this ring. Drop its share after the descriptor.
     pub(crate) fixed: Option<crate::sync::Arc<FilePages>>,
     /// `IORING_FEAT_*` of the kernel.
@@ -729,15 +744,23 @@ pub(crate) struct Ring {
 
 #[cfg(linux_kernel)]
 impl Ring {
-    /// Creates a ring with `submissions` submission entries and `completions` completion entries,
-    /// for `issuers`. The kernel rounds each up to a power of two.
-    pub(crate) fn new(submissions: u32, completions: u32, issuers: Issuers) -> Result<Self, SetupError> {
+    /// Creates a ring with `submissions` submission entries and `completions` completion entries of
+    /// the size `entries`, for `issuers`. The kernel rounds each number up to a power of two.
+    pub(crate) fn new(
+        submissions: u32,
+        completions: u32,
+        issuers: Issuers,
+        entries: Entries,
+    ) -> Result<Self, SetupError> {
         let mut params = sys::Params {
             cq_entries: completions,
             flags: match issuers {
                 Issuers::Owner => FLAGS,
                 #[cfg(feature = "movable")]
                 Issuers::Any => sys::IORING_SETUP_CQSIZE,
+            } | match entries {
+                Entries::Narrow => 0,
+                Entries::Wide => sys::IORING_SETUP_SQE128 | sys::IORING_SETUP_CQE32,
             },
             ..sys::Params::default()
         };
@@ -761,17 +784,18 @@ impl Ring {
             span(sq.array, params.sq_entries, word),
             span(cq.head, 1, word),
             span(cq.tail, 1, word),
-            span(cq.cqes, params.cq_entries, size_of::<Cqe>()),
+            span(cq.cqes, params.cq_entries, size_of::<Cqe>() << entries as u32),
         ]
         .into_iter()
         .fold(0, usize::max);
         let rings = Mapping::new(&fd, len, sys::IORING_OFF_SQ_RING).map_err(SetupError::Failed)?;
-        let sqes = Mapping::new(&fd, span(0, params.sq_entries, size_of::<Sqe>()), sys::IORING_OFF_SQES)
-            .map_err(SetupError::Failed)?;
+        let sqes = span(0, params.sq_entries, size_of::<Sqe>() << entries as u32);
+        let sqes = Mapping::new(&fd, sqes, sys::IORING_OFF_SQES).map_err(SetupError::Failed)?;
         let ring = Self {
             rings,
             sqes,
             fd,
+            entries,
             fixed: None,
             features: params.features,
             sq_mask: params.sq_entries.wrapping_sub(1),
@@ -828,8 +852,52 @@ impl Ring {
         // SAFETY: `index` is less than the number of entries in `sqes`. The entry is free: the
         // kernel copied each entry before `sq_taken` before it released that head, and it reads no
         // entry after the published tail.
-        unsafe { self.sqes.base().cast::<Sqe>().add(index).write(entry) };
+        unsafe {
+            self.sqes
+                .base()
+                .cast::<Sqe>()
+                .add(index << self.entries as u32)
+                .write(entry)
+        };
         self.sq_pushed = self.sq_pushed.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Copies an NVMe command for the generic character device `fd`, as [`push`](Self::push) copies an
+    /// entry.
+    ///
+    /// # Safety
+    ///
+    /// As for [`push`](Self::push), for the memory that `command` names.
+    #[expect(unsafe_code, reason = "the kernel uses the memory that the command names")]
+    pub(crate) unsafe fn push_command(&mut self, fd: RawFd, command: NvmeCommand, user_data: u64) -> Result<(), Full> {
+        assert!(
+            self.entries == Entries::Wide,
+            "a narrow entry has no room for a command"
+        );
+        let index = 2 * (self.sq_pushed & self.sq_mask) as usize;
+        let fixed = self.registered(command.addr, u64::from(command.data_len));
+        let entry = Sqe {
+            opcode: sys::IORING_OP_URING_CMD,
+            fd,
+            off: sys::NVME_URING_CMD_IO,
+            rw_flags: if fixed { sys::IORING_URING_CMD_FIXED } else { 0 },
+            user_data,
+            ..Sqe::default()
+        };
+        // SAFETY: the caller gives the same promise.
+        unsafe { self.push(entry) }?;
+        // SAFETY: this is the entry of 128 bytes that `push` just wrote, and the kernel does not read it
+        // before the next submit. It has room for the command at this aligned offset.
+        unsafe {
+            self.sqes
+                .base()
+                .cast::<Sqe>()
+                .add(index)
+                .byte_add(sys::NVME_COMMAND_AT)
+                .cast()
+                .write(command)
+        };
         Ok(())
     }
 
@@ -1090,6 +1158,7 @@ impl Ring {
                 && self.probe_send_zc(wake)?,
             pipe_nowait: probe_pipe_nowait(),
             absolute_timer: self.register_clock(crate::time::Suspend::Pauses),
+            nvme_commands: self.entries == Entries::Wide,
         })
     }
 
@@ -1213,7 +1282,14 @@ impl Ring {
         // from the 8-aligned offset `cqes`. The kernel wrote the entry before it released the tail
         // that `Completions` acquired, and it does not write the entry again before the head
         // passes it.
-        unsafe { self.rings.base().add(self.cqes).cast::<Cqe>().add(index).read() }
+        unsafe {
+            self.rings
+                .base()
+                .add(self.cqes)
+                .cast::<Cqe>()
+                .add(index << self.entries as u32)
+                .read()
+        }
     }
 }
 

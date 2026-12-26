@@ -516,9 +516,9 @@ Each witness profile must reach its target.
 The model does not cover these items. Each one is outside the task, or a later task owns it.
 
 - Datagrams: the receive metadata and the truncation rule. Multishot receive, provided buffer
-  rings, and bundles. Positional file operations. A movable receive that waits for readiness
-  (R429, R432): its mark has the loom model of `src/wait/explore.rs`, and the seat of the readiness
-  queue has that of `src/task/pool/explore.rs`.
+  rings, and bundles. Positional file operations and NVMe commands, which end with one completion.
+  A movable receive that waits for readiness (R429, R432): its mark has the loom model of
+  `src/wait/explore.rs`, and the seat of the readiness queue has that of `src/task/pool/explore.rs`.
 - The frames of an `AF_XDP` socket (R607), which no driver runs. `tests/xdp.rs` checks who owns them.
 - The Windows IoRing, Registered I/O, and blocking-service rows of the terminal-event table have
   no profile of their own, and epoll and kqueue run under the io_uring profiles (the backend

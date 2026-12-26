@@ -112,7 +112,7 @@ impl Driver {
         let fd = Arc::clone(&readiness.0);
         let raw = fd.as_raw_fd();
         let id = self.open(Tag::new(None, Kind::Other), 1, (), |(), held| {
-            held.payload = Payload::Descriptor { _fd: fd };
+            held.payload = Payload::Descriptor { _fd: fd, lease: None };
         })?;
         #[expect(unsafe_code, reason = "the entry names no memory")]
         // SAFETY: the operation keeps the descriptor open until its terminal event.

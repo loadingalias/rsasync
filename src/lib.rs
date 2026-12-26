@@ -227,6 +227,7 @@ mod guides {
         "controlled-delivery" "driver-only" "epoll" "files" "iocp" "ipc-streams" "mixed-mode" "physical-time"
         "pipes" "processes" "runtime" "service" "shared-types" "signals" "tasks" "tcp" "timers" "udp"
         #[cfg(target_os = "macos")] "kqueue"
+        #[cfg(target_os = "linux")] "nvme"
         #[cfg(feature = "hook")] "hook"
         #[cfg(feature = "tokio-io")] "io-traits"
         #[cfg(all(feature = "ktls", target_os = "linux"))] "kernel-tls"

@@ -60,7 +60,7 @@ use std::os::fd::AsRawFd as _;
 use super::sys;
 use crate::clock::NativeClock;
 use crate::time::{Instant, Suspend};
-use crate::uring::{Ring, SetupError, Sqe};
+use crate::uring::{Entries, Ring, SetupError, Sqe};
 
 /// The time for the first deferred signal. Each kernel gives it, but with `cd305ee3633a` only after
 /// a grace period, which has no fixed bound.
@@ -84,7 +84,7 @@ pub(super) fn defect() -> bool {
     if let Some(defect) = DEFECT.get() {
         return *defect;
     }
-    let probed = Ring::new(4, 8, crate::driver::Issuers::Owner)
+    let probed = Ring::new(4, 8, crate::driver::Issuers::Owner, Entries::Narrow)
         .map_err(|error| match error {
             SetupError::Refused(error) | SetupError::Failed(error) => error,
         })

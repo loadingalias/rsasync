@@ -2056,7 +2056,7 @@ impl Driver {
     /// Records the file operation `op` of `file`, as [`Driver::open`] records an operation, and
     /// counts it until its terminal event ([`ended`]). The caller found that this driver owns the
     /// file.
-    fn open_counted<P>(
+    pub(super) fn open_counted<P>(
         &mut self,
         file: &Target,
         op: Op,

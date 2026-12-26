@@ -71,10 +71,13 @@ pub enum Feature {
     /// Both zero-copy send opcodes with copy reports on io_uring, or TCP and UDP
     /// `SO_ZEROCOPY` on epoll. A particular socket can still refuse the option.
     ZeroCopySend,
+    /// The commands of `driver::nvme` on io_uring. The entries of their ring use two times the memory,
+    /// so only a driver that requires this feature has it ([`Config::require`](super::Config::require)).
+    NvmeCommands,
 }
 
 /// Each feature, in the order of the bits of [`Features`].
-const ALL: [Feature; 11] = [
+const ALL: [Feature; 12] = [
     Feature::ChildWait,
     Feature::Truncate,
     Feature::Bundles,
@@ -86,6 +89,7 @@ const ALL: [Feature; 11] = [
     Feature::PipeNowait,
     Feature::AbsoluteTimer,
     Feature::ZeroCopySend,
+    Feature::NvmeCommands,
 ];
 
 impl Feature {
@@ -154,6 +158,7 @@ impl Features {
             probed.pipe_nowait,
             probed.absolute_timer,
             probed.zero_copy_send,
+            probed.nvme_commands,
         ];
         ALL.into_iter()
             .zip(found)
