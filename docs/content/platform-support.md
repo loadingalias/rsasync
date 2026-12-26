@@ -27,18 +27,18 @@ Linux also supports [kernel TLS](kernel-tls.md), [packet steering](packet-steeri
 
 ## Evidence today
 
-`64acaf6` passed on each host except Windows ARM64, which waits for the next CI run.
+`723d9d6` passed on each host except Windows ARM64, which waits for the next CI run.
 The counts exclude [tests with additional host requirements](#tests-that-need-a-host-setup).
 
 | Host | Run | Passed |
 | --- | --- | --- |
-| Linux x86_64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261226T080645Z-11148` | 1,299 tests on glibc and on musl, 168 doctests |
-| Linux x86_64, `6.1.0-59` (Debian 12) | `20261226T080645Z-11300` | 1,299 tests, 168 doctests |
-| Linux ARM64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261226T080645Z-11226` | 1,299 tests, 168 doctests |
-| Linux ARM64, `6.1.0-59` (Debian 12) | `20261226T080648Z-11570` | 1,299 tests, 168 doctests |
-| macOS 27.2 ARM64 | Local | 660 tests, 162 doctests. At `2f3a943`, 86 [Loom tests](concurrency-exploration.md) |
-| Windows Server 2025 x86_64 | `20261226T080646Z-11802` | 634 tests, 75 doctests |
-| Windows 11 ARM64 | [CI at `290be62`](https://github.com/loadingalias/rsasync/actions/runs/51906656943/job/160482185543) | 634 tests, 75 doctests |
+| Linux x86_64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261226T132442Z-20490` | 1,309 tests, 168 doctests. On musl, 1,309 tests (`20261226T132837Z-75444`) |
+| Linux x86_64, `6.1.0-59` (Debian 12) | `20261226T130907Z-4522` | 1,309 tests, 168 doctests |
+| Linux ARM64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261226T130934Z-6906` | 1,309 tests, 168 doctests |
+| Linux ARM64, `6.1.0-59` (Debian 12) | `20261226T132442Z-20496` | 1,309 tests, 168 doctests. On musl, 1,309 tests (`20261226T133623Z-30095`) |
+| macOS 27.2 ARM64 | Local | 660 tests, 162 doctests. At `f616cc5`, 86 [Loom tests](concurrency-exploration.md) |
+| Windows Server 2025 x86_64 | `20261226T132332Z-14970` | 634 tests, 75 doctests |
+| Windows 11 ARM64 | [CI at `f616cc5`](https://github.com/loadingalias/rsasync/actions/runs/51941334103/job/160592389337) | 634 tests, 75 doctests |
 | WebAssembly in Wasmtime 51.0.0 | Local | 117 tests |
 
 ### Tests that need a host setup
@@ -58,7 +58,7 @@ Select one group at a time. For example, on macOS, run the disk images in sequen
 cargo xtask test --run-ignored ignored-only -E 'test(driver::file::tests::on_)' -j 1 --no-fail-fast
 ```
 
-The optional [packet steering](packet-steering.md) and [AF_XDP](af-xdp.md) tests need root. Run each one in its own network namespace.
+The optional [packet steering](packet-steering.md) and [AF_XDP](af-xdp.md) tests need root. Run each one in its own network namespace with the loopback interface up.
 The [NVMe](nvme.md) tests need root and a namespace that they overwrite, which `RSASYNC_NVME=ng1n1` names. One of them needs Flexible Data Placement.
 The two [polled I/O](files.md#polled-io) tests need root and a block device with a poll queue, which `RSASYNC_POLLED=nullb0` names. They overwrite it.
 `sudo modprobe null_blk memory_backed=1 gb=1` makes such a device in memory.
