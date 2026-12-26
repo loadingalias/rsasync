@@ -30,15 +30,15 @@ On Linux or macOS with one CPU, use the [driver example](docs/content/driver-onl
 ## Add it to your project
 
 1. Pin the `channel` of [`rust-toolchain.toml`](rust-toolchain.toml) in your project. The crate uses [unstable features](docs/content/unstable-features.md) of this nightly.
-2. Add the crate from its repository:
+2. Add the crate:
 
    ```sh
-   cargo add rsasync --git https://github.com/loadingalias/rsasync
+   cargo add rsasync
    ```
 
 3. [Write a TCP service](docs/content/service.md), or [port a Tokio application](docs/content/tokio-port.md).
 4. [Test your application](docs/content/testing.md) with simulated time and a simulated network. A failure comes back from its seed.
 
-The API can change during alpha development. Applications supply HTTP and handle TLS handshakes.
+Each minor version before 1.0 can change the API. Applications supply HTTP and handle TLS handshakes.
 
 [All guides](docs/content/index.md) · [Apache License 2.0](LICENSE)

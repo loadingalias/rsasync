@@ -108,7 +108,7 @@ lets a value go between the families with no conversion.
 3. Merge the change only when each of these uses passes.
 
 A release that contains the change has a new version of `rstypes`. This path covers only
-`rstypes`. The other APIs of rsasync can change in each alpha.
+`rstypes`. Each minor version of rsasync before 1.0 can change its other APIs.
 
 ## Build without `std`
 

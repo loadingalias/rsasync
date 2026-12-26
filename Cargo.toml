@@ -1,8 +1,10 @@
 [package]
 name = "rsasync"
-version = "0.1.0-alpha.3"
-description = "A dual async runtime (in development): thread-per-core and work-stealing tasks, completion I/O on owned buffers, bounded channels, permits, and time."
+version = "0.1.0"
+description = "A dual async runtime: thread-per-core and work-stealing tasks, completion I/O on owned buffers, bounded channels, permits, and time."
 repository = "https://github.com/loadingalias/rsasync"
+keywords = ["async", "runtime", "io-uring", "iocp", "kqueue"]
+categories = ["asynchronous", "concurrency", "network-programming"]
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -53,13 +55,13 @@ tokio-io = ["local", "dep:tokio"]
 
 [dependencies]
 # The shared types. Users reach them through this crate and never name it.
-rstypes = { path = "rstypes", version = "=0.1.0-alpha.3", default-features = false }
+rstypes = { path = "rstypes", version = "0.1.0", default-features = false }
 
 # The kernel calls on a socket that the caller owns, which the runtime family shares: the datagram
 # calls of `rsasync::udp`, and the socket declarations of the driver. Only the targets of the driver
 # use it.
 [target.'cfg(all(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "windows"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-rssocket = { path = "rssocket", version = "=0.1.0-alpha.3", optional = true }
+rssocket = { path = "rssocket", version = "0.1.0", optional = true }
 
 # The seeded generator of the runtime and the nonces of the NTP publisher: the family's only
 # source of random values. This feature alone has no dependency. The runtime reads the seed from

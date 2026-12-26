@@ -11,7 +11,7 @@ Three optional features add calls on Linux. `bpf` attaches a packet program to a
 sends and receives whole packets of an interface in frames that the process and the kernel share (`AF_XDP`). `ktls` moves the
 TLS records of a TCP socket into the kernel.
 
-rssocket is in development. Each release can change the API.
+Each minor version before 1.0 can change the API.
 
 rssocket is a crate of [rsasync](https://github.com/loadingalias/rsasync).
 

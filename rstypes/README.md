@@ -6,7 +6,7 @@ rstypes holds the types that rsasync shares with networking and applications: ow
 capacity, and time. It has no scheduler and no driver. An application uses these types through
 rsasync.
 
-rstypes is in development. Each release can change the API.
+Each minor version before 1.0 can change the API.
 
 rstypes is a crate of [rsasync](https://github.com/loadingalias/rsasync).
 

@@ -1,8 +1,10 @@
 [package]
 name = "rssocket"
-version = "0.1.0-alpha.3"
+version = "0.1.0"
 description = "Kernel calls on a socket that the caller owns, for any runtime: datagram I/O with segmentation offload, ECN, packet information, and truncation, and the socket declarations that the runtime family shares."
 repository = "https://github.com/loadingalias/rsasync"
+keywords = ["socket", "udp", "gso", "af-xdp", "ktls"]
+categories = ["network-programming", "os", "no-std"]
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -30,7 +32,7 @@ macos-private-batch = ["std"]
 ktls = ["std"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rstypes = { path = "../rstypes", version = "=0.1.0-alpha.3", default-features = false, optional = true }
+rstypes = { path = "../rstypes", version = "0.1.0", default-features = false, optional = true }
 
 # The tests of datagram I/O through a socket that Tokio owns.
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "windows"))'.dev-dependencies]

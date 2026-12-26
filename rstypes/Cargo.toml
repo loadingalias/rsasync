@@ -2,9 +2,11 @@
 name = "rstypes"
 # Its own version: it changes only when a shared type changes, so different
 # runtime and networking releases can use the same types.
-version = "0.1.0-alpha.3"
+version = "0.1.0"
 description = "The types that rsasync shares with networking and applications: owned buffers, capacity, and time. It has no scheduler and no driver."
 repository = "https://github.com/loadingalias/rsasync"
+keywords = ["async", "buffer", "budget", "deadline", "no-std"]
+categories = ["memory-management", "date-and-time", "no-std"]
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
