@@ -282,6 +282,10 @@ for tree in $trees; do
         && cp target/release/probe ~/bin/$name && echo $name $commit ordered \$(wc -l < order.txt) symbols \$(sha256sum ~/bin/$name)"
 done | tee -a "$evidence/binaries.txt"
 
+# On a VM, the hardware counters count each process on the CPUs of the server. `dev-machine` logs in each
+# 30 s, and one login there raised the user instructions of a window by up to 19% (R643). So each process
+# of the host moves beside perf, and its children inherit that. Only `taskset` gives the other CPUs.
+on 'for pid in $(ps --ppid 2 -p 2 --deselect -o pid=); do sudo taskset -apc 12-15 $pid; done > /dev/null 2>&1 || true'
 for cell in $cells; do
     IFS=: read -r connections rate workers micros every per <<<"$cell"
     stall="${micros:+$micros:$every}"
