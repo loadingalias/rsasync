@@ -2,8 +2,8 @@
 window, against the windows of the tree `base` (and of `baseA` for a tree of the aligned layout).
 Each window also gives the kernel instructions, the context switches, and the system calls
 (`raw_syscalls:sys_enter`) of each request when `GUARD_EVENTS` counts them.
-`probe/run-guard.sh` links each tree with its hot functions first, so the verdict compares code, not
-where the link put it.
+`probe/run-guard.sh` links each tree with its hot functions first. Their order alone still moves the
+user cycles of one tree by 3% to 4% (R643), so a smaller loss of cycles can come from the link.
 
 The work of a request is its user instructions: one session gives them within 1% between windows,
 and a restart of one binary does not change them. Its cycles change by up to 17% between windows

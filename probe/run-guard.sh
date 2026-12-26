@@ -28,9 +28,10 @@
 # them (2026-11-30). `GUARD_SAMPLE` replaces the event of the profile, for example
 # `l1i_cache_refill:u` for the refills of each symbol.
 #
-# Each tree links its hot functions first, so the guard compares code and not where the link puts
-# it: one tree moved 3.4% between four layouts of its link (R418). A third field `plain` keeps the
-# link as it is, and `aligned` puts each function at 64 bytes, for a study of the layout.
+# Each tree links its hot functions first, in the order of their profile. Their order alone still
+# moves the user cycles of one tree by 3% to 4% (R643), so a smaller loss of cycles can come from the
+# link. A third field `plain` keeps the link as it is, and `aligned` puts each function at 64 bytes,
+# for a study of the layout.
 # `probe/compare-guard.py` gives the numbers. For --r429, use GUARD_EVENTS=instructions:u,instructions:k
 # and GUARD_TREES='local:<rev> movable:<rev> tokio:-'. Repeat 'local movable tokio tokio movable local'
 # twice in GUARD_ORDER. Each comparison then covers eight windows without multiplexing on c8g.
