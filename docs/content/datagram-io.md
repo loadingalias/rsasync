@@ -369,7 +369,7 @@ The calls need the `std` feature, which is on by default.
 - macOS and Windows have only 127.0.0.1 on loopback, so there the address tests use one IPv4
   address. They cannot tell a source address that a send sets from the one that the route chooses.
 - `SendError::NoSegmentation` from Linux comes from a device that cannot segment, for example one
-  with no checksum offload. No test host has such a device, so that path has no run evidence yet.
+  with no checksum offload. No test host has such a device, so that path has no run evidence.
 - A path that loses offloaded datagrams, or that coalesces with no segment size, cannot be made
   on a test host. The `Probe` checks its verdict for each fault with built receives, and over
   loopback it checks a healthy path. The faults on a real path have no run evidence.

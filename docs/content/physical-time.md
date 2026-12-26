@@ -394,7 +394,7 @@ Amazon Time Sync Service:
 On EC2 c8g.4xlarge, Ubuntu 26.04, Linux 7.0.0-1016-aws, aarch64, with chrony synchronized to the
 same service, a reading had a bound of 1.111 ms and `ReadingSource::SystemClock`.
 
-On macOS, a reading has an unknown bound. No Windows run has occurred yet.
+On macOS and Windows, a reading has an unknown bound.
 
 ### Measured physical time
 

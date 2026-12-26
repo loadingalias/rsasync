@@ -551,6 +551,8 @@ The model does not cover these items. Each one is outside the task, or a later t
 - One accept at a time; concurrent accepts on one listener are not modeled. An accept has no
   explicit cancellation, and only a receive is forgotten (a forgotten send is the same as a
   dropped send).
+- The driver submits each accept as a single request. The model also allows a multishot accept,
+  which only adds behaviors.
 - One consumer task. Close happens when the task ends; an explicit close while the task uses the
   other resource is not modeled. The model requires workers to stay until the task ends.
   The [runtime tests](../task-lifecycle/README.md#worker-exit-in-the-runtime) check this order across workers.

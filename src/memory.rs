@@ -35,7 +35,7 @@ pub(crate) fn put<T>(place: &mut T, value: T) {
     not(local_io),
     expect(
         dead_code,
-        reason = "the start of the runtime uses it, and the runtime is on Linux and macOS only"
+        reason = "only the start of the runtime uses it, and this build has no runtime"
     )
 )]
 pub(crate) fn push<T>(items: &mut Vec<T>, item: T) -> Result<(), AllocError> {

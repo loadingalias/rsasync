@@ -215,7 +215,7 @@ The same rules apply to driver, local and movable children.
 A pipe failure can occur after the child starts. Keep the child and handle its other streams.
 Wait for its status or end it according to your policy. A second launch can repeat work.
 
-To migrate from `Option<T>`, use `child.stdout.take().transpose()?` for an optional output.
+For an optional output, use `child.stdout.take().transpose()?`.
 For a required output, use `child.stdout.take().ok_or("missing stdout")??`.
 Handle the error before you leave the scope if you need the child's status.
 

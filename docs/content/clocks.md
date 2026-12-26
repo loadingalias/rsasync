@@ -199,8 +199,9 @@ the latest read that another thread published before it.
 | --- | --- | --- |
 | Linux, x86_64, glibc | EC2 c8i.4xlarge, Ubuntu 26.04, Linux 7.0.0-1016-aws | Both clocks pass. `clock_getres` reports 1 ns for each clock |
 | Linux, aarch64, glibc | EC2 c8g.4xlarge, Ubuntu 26.04, Linux 7.0.0-1016-aws | Both clocks pass. `clock_getres` reports 1 ns for each clock |
-| macOS, aarch64 | This Mac, Apple M1 Pro, Darwin 27.2.0 | Both clocks pass. `clock_getres` reports 42 ns for each clock |
-| Windows | No run yet. The clocks build for the two Windows targets | |
+| macOS, aarch64 | Apple M1 Pro, Darwin 27.2.0 | Both clocks pass. `clock_getres` reports 42 ns for each clock |
+| Windows, x86_64 | EC2 c8i.2xlarge, Windows Server 2025 | Both clocks pass. The unit of each count is 100 ns |
+| Windows, aarch64 | CI runner, Windows 11 | Both clocks pass. The unit of each count is 100 ns |
 
 ### Raw marks
 
