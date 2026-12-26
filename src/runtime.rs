@@ -7,14 +7,16 @@
 //! worker binds its thread, then makes its driver, its tables, and its timers on that thread, so
 //! their memory is local to its node, and then reports that it is ready. The runtime is ready only
 //! after each worker is. A failure at worker k stops and joins each worker before it, and the
-//! [`StartFailure`] gives the cause and the cleanup outcome of each worker that started. No thread
+//! [`StartError`] gives the cause and the cleanup outcome of each worker that started. No thread
 //! of a failed start remains, and a failed start leaves nothing to reuse.
 //!
 //! ```no_run
 //! use std::rc::Rc;
 //!
 //! use rsasync::runtime::{Placement, Runtime, Selection, WorkerId};
-//! use rsasync::task::{Outcome, spawn_local};
+//! use rsasync::task::spawn_local;
+//!
+//! type Error = Box<dyn std::error::Error + Send + Sync>;
 //!
 //! let runtime = Runtime::builder()
 //!     .local_workers(4)
@@ -29,19 +31,14 @@
 //!         let local = spawn_local({
 //!             let shared = Rc::clone(&shared);
 //!             async move { *shared + 1 }
-//!         });
-//!         match local.ok()?.join().await {
-//!             Outcome::Completed(value) => Some(value + *shared),
-//!             _ => None,
-//!         }
+//!         })
+//!         .map_err(|refused| refused.reason())?;
+//!         Ok::<_, Error>(local.await? + *shared)
 //!     })?;
-//!     match task.join().await {
-//!         Outcome::Completed(sum) => Ok::<_, Box<dyn std::error::Error>>(sum),
-//!         _ => Err("the task did not complete".into()),
-//!     }
+//!     task.await?
 //! })??;
-//! assert_eq!(sum, Some(41));
-//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! assert_eq!(sum, 41);
+//! # Ok::<(), Error>(())
 //! ```
 //!
 //! # Placement
@@ -80,10 +77,9 @@ use core::fmt;
 use core::future::Future;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::io;
-use std::thread::JoinHandle as Thread;
+use std::sync::OnceLock;
 
 #[cfg(unix)]
 pub use group::{Group, GroupError};
@@ -92,19 +88,23 @@ pub use rscrypto::ChaCha20Rng;
 pub use topology::{Host, Quota};
 
 use crate::blocking::{self, Service, Submitter};
-use crate::buffer::PoolRefused;
+use crate::buffer::{LocalPool, PoolError};
 use crate::capacity::Budget;
-use crate::channel::{self, TrySendError, mpsc};
+use crate::channel::{self, TrySendError, mpmc};
 use crate::clock::{self, NativeClock, Until};
-use crate::driver::{self, Config, DroppedSent};
+#[cfg(all(feature = "movable", linux_kernel))]
+use crate::driver::ReadyQueue;
+use crate::driver::{self, Config, WakeHandle};
 use crate::memory::room;
-use crate::sync::{Arc, try_arc};
+use crate::sync::atomic::{AtomicU32, Ordering};
+use crate::sync::thread::{self, JoinHandle as Thread};
+use crate::sync::{self, Arc, try_arc};
 #[cfg(feature = "movable")]
 use crate::task::Pool;
-use crate::task::{self, Drain, Ended, JoinHandle, Placer, RingOwner, SpawnRefused};
+use crate::task::{self, Drain, Ended, Job, JoinHandle, Placer, RingOwner, SpawnRefused};
 use crate::time::Suspend;
 use crate::timer;
-use worker::Message;
+use worker::Role;
 
 /// The task slots of each owner that [`Builder::task_slots`] did not change.
 pub const DEFAULT_TASK_SLOTS: u32 = 1024;
@@ -123,6 +123,7 @@ pub const DEFAULT_GRACE: Duration = Duration::from_secs(5);
 /// of 4096 bytes, 512 KiB, which the budget charges.
 pub const DEFAULT_RECEIVE_BUFFERS: ReceiveBuffers = ReceiveBuffers {
     slots: NonZeroU32::new(128).expect("the default is not zero"),
+    streams: None,
     slot: match Layout::from_size_align(4096, 64) {
         Ok(slot) => slot,
         Err(_) => panic!("the default slot has a layout"),
@@ -153,23 +154,59 @@ pub struct Builder {
 /// The provided buffers of each worker ([`Builder::receive_buffers`]): a pool of `slots` buffers
 /// with the size and the alignment of `slot`. A receive into a selected buffer, such as
 /// [`local::TcpStream::recv_selected`](crate::local::TcpStream::recv_selected), takes one when its
-/// bytes come, so a receive that waits holds no buffer.
+/// bytes come, so a receive that waits holds no buffer. When each one is in use, the budget of the
+/// runtime pays for further ones, each until it drops ([`driver::Driver::provide`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReceiveBuffers {
     slots: NonZeroU32,
     slot: Layout,
+    streams: Option<(NonZeroU32, Layout)>,
 }
 
 impl ReceiveBuffers {
     /// `slots` buffers of the size and the alignment of `slot`.
     #[must_use]
     pub const fn new(slots: NonZeroU32, slot: Layout) -> Self {
-        Self { slots, slot }
+        Self {
+            slots,
+            slot,
+            streams: None,
+        }
     }
 
-    /// The pool of these buffers, charged to `budget`.
-    pub(crate) fn pool(self, budget: &Budget) -> Result<crate::buffer::LocalPool, PoolRefused> {
-        crate::buffer::LocalPool::new(budget, self.slots, self.slot)
+    /// Adds a charged pool for incremental receives on local io_uring stream sockets.
+    /// The original pool still supplies whole slots for datagrams and pipes. Each stream receive
+    /// uses one submission. Other backends and movable workers keep only the original pool.
+    /// Check [`driver::Report::incremental_streams`] on each worker.
+    #[must_use]
+    pub const fn with_stream_regions(self, slots: NonZeroU32, slot: Layout) -> Self {
+        Self {
+            streams: Some((slots, slot)),
+            ..self
+        }
+    }
+
+    /// Charge both pools of `make` before registering either one.
+    pub(crate) fn provide(
+        self,
+        driver: &mut driver::Driver,
+        budget: &Budget,
+        make: fn(&Budget, NonZeroU32, Layout) -> Result<LocalPool, PoolError>,
+    ) -> Result<(), WorkerError> {
+        let pool = |slots, slot| make(budget, slots, slot).map_err(WorkerError::Buffers);
+        let whole = pool(self.slots, self.slot)?;
+        let result = if let Some((slots, slot)) = self.streams
+            && driver
+                .report()
+                .probed()
+                .contains(driver::Feature::IncrementalBufferRings)
+            && driver.control().is_none()
+        {
+            driver.provide_with_regions(whole, pool(slots, slot)?)
+        } else {
+            driver.provide(whole)
+        };
+        result.map_err(|error| WorkerError::Driver(driver::Error::System(error)))
     }
 }
 
@@ -315,9 +352,9 @@ impl Builder {
     /// when a job finds no idle thread. `None` starts no service: those calls then refuse with
     /// [`Reason::Blocking`](driver::Reason::Blocking).
     #[must_use]
-    pub fn blocking(self, config: Option<blocking::Config>) -> Self {
+    pub fn blocking(self, config: impl Into<Option<blocking::Config>>) -> Self {
         Self {
-            blocking: config,
+            blocking: config.into(),
             ..self
         }
     }
@@ -326,9 +363,9 @@ impl Builder {
     /// worker makes its pool at its start, and the budget charges it. `None` gives a worker no
     /// buffers: such a receive then refuses with [`Reason::Buffers`](driver::Reason::Buffers).
     #[must_use]
-    pub fn receive_buffers(self, buffers: Option<ReceiveBuffers>) -> Self {
+    pub fn receive_buffers(self, buffers: impl Into<Option<ReceiveBuffers>>) -> Self {
         Self {
-            receive_buffers: buffers,
+            receive_buffers: buffers.into(),
             ..self
         }
     }
@@ -341,9 +378,9 @@ impl Builder {
     /// gives the job back with its reason. The budget charges it. Its threads start as the blocking
     /// service's do. `None`, the default, starts no service.
     #[must_use]
-    pub fn compute(self, config: Option<blocking::Config>) -> Self {
+    pub fn compute(self, config: impl Into<Option<blocking::Config>>) -> Self {
         Self {
-            compute: config,
+            compute: config.into(),
             ..self
         }
     }
@@ -363,9 +400,9 @@ impl Builder {
     ///
     /// # Errors
     ///
-    /// [`StartFailure`] with the [`Cause`] and the cleanup outcome of each worker that started.
-    pub fn build(self) -> Result<Runtime, StartFailure> {
-        let fail = |cause| StartFailure {
+    /// [`StartError`] with the [`Cause`] and the cleanup outcome of each worker that started.
+    pub fn build(self) -> Result<Runtime, StartError> {
+        let fail = |cause| StartError {
             cause,
             cleanup: Vec::new(),
         };
@@ -381,20 +418,50 @@ impl Builder {
             None => Budget::try_new(NonZeroU64::new(DEFAULT_BUDGET).expect("the default is not zero"))
                 .map_err(|_| fail(Cause::Allocation))?,
         };
-        // The clock of the grace period of the shutdown.
+        // The clock of the timers, of the pool, and of the grace period of the shutdown.
         let clock = NativeClock::new(Suspend::Pauses).map_err(|error| fail(Cause::Clock(error)))?;
-        let host = topology::discover().map_err(|_| fail(Cause::Allocation))?;
+        // The drain limit of a stream that closes with a pending zero-copy release is the grace
+        // period, on the same clock, so the runtime adds no setting.
+        #[cfg(linux_kernel)]
+        let mut drivers = self.driver.drain_limit(self.grace, Suspend::Pauses);
+        #[cfg(not(linux_kernel))]
+        let drivers = self.driver;
+        // One kernel thread polls for the drivers of all workers.
+        #[cfg(linux_kernel)]
+        let poll_thread = drivers.start_poll_thread().map_err(|error| {
+            fail(Cause::Worker {
+                index: 0,
+                error: WorkerError::Driver(error),
+            })
+        })?;
+        let polled: Option<u32> = cfg_select! {
+            linux_kernel => poll_thread
+                .as_ref()
+                .and_then(|_| drivers.poll_thread())
+                .map(|thread| thread.cpu),
+            _ => None,
+        };
+        let mut host = topology::discover().map_err(|_| fail(Cause::Allocation))?;
         // The compute threads run their jobs on the CPUs of the workers.
         let compute_threads = self.compute.map_or(0, blocking::Config::thread_count);
-        let threads = workers.saturating_add(compute_threads);
+        let threads = workers
+            .saturating_add(compute_threads)
+            .saturating_add(u32::from(polled.is_some()));
         placement::check(threads, &host, self.oversubscription).map_err(|error| fail(Cause::Plan(error)))?;
+        // The plan binds no worker to the CPU that polls.
+        let allowed = host.allowed.clone();
+        if let (Some(allowed), Some(cpu)) = (&mut host.allowed, polled) {
+            allowed.remove(cpu);
+        }
         let plans = placement::resolve(&self.placement, self.selection, workers, &host).map_err(fail)?;
-        let shared = placement::shared(&plans, &host, compute_threads).map_err(|_| fail(Cause::Allocation))?;
+        host.allowed = allowed;
+        let shared = placement::shared(&plans, &host, compute_threads, polled).map_err(|_| fail(Cause::Allocation))?;
         let generator = match self.generator {
             Some(generator) => generator,
             None => entropy::generator().map_err(|error| fail(Cause::Seed(error)))?,
         };
-        let mut started = Started::with_capacity(plans.len()).ok_or_else(|| fail(Cause::Allocation))?;
+        let mut started =
+            Started::new(plans.len(), self.local_workers as usize).map_err(|_| fail(Cause::Allocation))?;
         let service = self
             .blocking
             .map(|config| Service::new(&budget, config))
@@ -413,7 +480,6 @@ impl Builder {
             }
             started => started.transpose().ok().flatten(),
         };
-        let closed = try_arc(AtomicBool::new(false)).map_err(|_| fail(Cause::Allocation))?;
         // The pool, with the cache domain of each movable worker for the order of its steals.
         #[cfg(feature = "movable")]
         let pool = match self.movable_workers {
@@ -426,44 +492,57 @@ impl Builder {
                 }));
                 let slots = self.task_slots.saturating_mul(movable);
                 let pool = Pool::new(&budget, slots, &domains, task::DEFAULT_POLL_BUDGET.get())
-                    .map_err(|refused| fail(Cause::Pool(refused.into())))?;
+                    .map_err(|error| fail(Cause::Pool(error)))?;
+                // The queue watches sockets of the kernel, and a replay has none.
+                #[cfg(linux_kernel)]
+                let pool = if sync::replaying() {
+                    pool
+                } else {
+                    let sockets = ReadyQueue::sockets(&drivers, movable);
+                    let charge = budget
+                        .reserve(ReadyQueue::size(sockets))
+                        .map_err(|exhausted| fail(Cause::Pool(task::Error::Budget(exhausted))))?;
+                    let queue = ReadyQueue::new(sockets, movable, charge).map_err(|error| {
+                        fail(Cause::Worker {
+                            index: self.local_workers,
+                            error: WorkerError::Driver(driver::Error::System(error)),
+                        })
+                    })?;
+                    pool.with_ready(queue).map_err(|_| fail(Cause::Allocation))?
+                };
                 Some(try_arc(pool).map_err(|_| fail(Cause::Allocation))?)
             }
         };
+        let lifecycle = try_arc(Lifecycle::new(
+            self.handles,
+            #[cfg(feature = "movable")]
+            pool,
+        ))
+        .map_err(|_| fail(Cause::Allocation))?;
         // The monitor of a pool with two or more workers. It starts before them, so each worker
         // that comes back from its park can wake it.
         #[cfg(feature = "movable")]
-        let monitor = match &pool {
-            Some(pool) if pool.lanes() > 1 => Some(Monitor::start(pool).map_err(fail)?),
+        let monitor = match &lifecycle.pool {
+            Some(pool) if pool.lanes() > 1 => Some(Monitor::start(pool, clock).map_err(fail)?),
             _ => None,
         };
         for ((index, plan), shared) in (0_u32..).zip(plans).zip(shared) {
-            let role = match index.checked_sub(self.local_workers) {
-                #[cfg(feature = "movable")]
-                Some(lane) => worker::Role::Movable(lane),
-                _ => worker::Role::Local,
-            };
             let start = worker::Start {
-                role,
-                #[cfg(feature = "movable")]
-                pool: pool.clone(),
                 index,
                 plan,
                 selection: self.selection,
                 budget: budget.clone(),
                 slots: self.task_slots,
-                driver: self.driver,
+                driver: drivers,
                 timers: self.timers,
+                clock,
                 generator: generator.child(b"worker\0\0", u64::from(index)),
                 blocking: submitter.clone(),
                 receive_buffers: self.receive_buffers,
                 shared,
             };
-            if let Err((cause, failed)) = started.start(start, self.handles) {
-                #[cfg(feature = "movable")]
-                if let Some(pool) = &pool {
-                    pool.close();
-                }
+            if let Err((cause, failed)) = started.start(start, self.local_workers, Arc::clone(&lifecycle)) {
+                lifecycle.close(Drain::Now);
                 let mut cleanup = started.stop();
                 cleanup.extend(failed);
                 // No thread of the start remains, also no thread of a service. The return drops the
@@ -471,37 +550,27 @@ impl Builder {
                 for service in [compute, service].into_iter().flatten() {
                     let _teardown = service.teardown();
                 }
-                return Err(StartFailure { cause, cleanup });
+                return Err(StartError { cause, cleanup });
             }
         }
         let Started {
             workers,
             routes,
-            stops,
             reports,
-            sent,
             ..
         } = started;
+        assert!(lifecycle.routes.set(routes.into_boxed_slice()).is_ok());
         hook!(emit(crate::hook::Event::Started));
         Ok(Runtime {
             workers: workers.into_boxed_slice(),
-            sent: sent.into_boxed_slice(),
-            handle: Handle {
-                routes: routes.into_boxed_slice(),
-                blocking: submitter,
-                compute: compute.as_ref().map(Service::submitter),
-                closed,
-                #[cfg(feature = "movable")]
-                pool,
-            },
-            stops: stops.into_boxed_slice(),
+            lifecycle,
             blocking: service,
             compute,
             grace: self.grace,
             clock,
             budget,
             slots: self.task_slots,
-            driver: self.driver,
+            driver: drivers,
             receive_buffers: self.receive_buffers,
             timers: self.timers,
             generator,
@@ -510,6 +579,8 @@ impl Builder {
                 host,
                 workers: reports.into_boxed_slice(),
                 compute_threads,
+                #[cfg(linux_kernel)]
+                polled,
                 #[cfg(feature = "movable")]
                 monitor: monitor.is_some(),
                 #[cfg(not(feature = "movable"))]
@@ -517,6 +588,8 @@ impl Builder {
             },
             #[cfg(feature = "movable")]
             monitor,
+            #[cfg(linux_kernel)]
+            _poll_thread: poll_thread,
         })
     }
 }
@@ -540,65 +613,147 @@ impl fmt::Debug for Builder {
     }
 }
 
-/// The workers that started, during [`Builder::build`], and the room of the cleanup outcomes of a
-/// failed start. Each table has room for each worker, so no push of the start allocates.
+/// One admission gate and one drain deadline. Count workers so task polls and
+/// completions need no shared counter.
+pub(crate) struct Lifecycle {
+    routes: OnceLock<Box<[Route]>>,
+    handles: AtomicU32,
+    #[cfg(feature = "movable")]
+    pool: Option<Arc<Pool>>,
+    pub(crate) drain: OnceLock<Drain>,
+    active: AtomicU32,
+    pub(crate) done: OnceLock<()>,
+}
+
+impl Lifecycle {
+    fn new(handles: u32, #[cfg(feature = "movable")] pool: Option<Arc<Pool>>) -> Self {
+        Self {
+            routes: OnceLock::new(),
+            handles: AtomicU32::new(handles),
+            #[cfg(feature = "movable")]
+            pool,
+            drain: OnceLock::new(),
+            // Startup holds one place until close, even if every ready worker fails.
+            active: AtomicU32::new(1),
+            done: OnceLock::new(),
+        }
+    }
+
+    fn routes(&self) -> &[Route] {
+        self.routes
+            .get()
+            .expect("startup publishes all routes before the first handle")
+    }
+
+    fn close(&self, drain: Drain) {
+        self.drain.set(drain).expect("the runtime closes once");
+        #[cfg(feature = "movable")]
+        if let Some(pool) = &self.pool {
+            pool.close();
+        }
+        self.leave();
+    }
+
+    /// In mixed mode the pool's closed bit stops both modes. Check the deadline first
+    /// so a pool failure alone leaves local workers open.
+    pub(crate) fn closed(&self) -> bool {
+        let closing = self.drain.get().is_some();
+        #[cfg(feature = "movable")]
+        if let Some(pool) = &self.pool {
+            return closing && pool.closed();
+        }
+        closing
+    }
+
+    fn leave(&self) {
+        // Each release publishes the end of one owner's tasks to the last owner.
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.done.set(()).expect("only the last owner signals");
+        }
+    }
+}
+
+/// Register before the ready report. Failure and unwind release the same place after
+/// the owner drops its tasks. A worker that never starts has no place to release.
+pub(crate) struct Active<'a>(&'a Arc<Lifecycle>);
+
+impl<'a> Active<'a> {
+    fn new(lifecycle: &'a Arc<Lifecycle>) -> Self {
+        // The ready report orders this count before close. MAX_WORKERS bounds it.
+        lifecycle.active.fetch_add(1, Ordering::Relaxed);
+        Self(lifecycle)
+    }
+
+    pub(crate) fn lifecycle(&self) -> Arc<Lifecycle> {
+        Arc::clone(self.0)
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
+/// The shutdown thread uses the driver's wake handle both to end its wait and to read
+/// the count of bytes that dropped sends transferred since shutdown started.
+struct Worker {
+    thread: Thread<io::Result<Ended>>,
+    wake: WakeHandle,
+    mark: u64,
+}
+
+/// Startup reserves room for the cleanup report before it creates any thread.
 struct Started {
-    workers: Vec<Thread<io::Result<Ended>>>,
-    /// The routes of the local workers.
+    workers: Vec<Worker>,
     routes: Vec<Route>,
-    /// The inbox of each movable worker, which gets only its stop.
-    stops: Vec<mpsc::Sender<Message>>,
     reports: Vec<WorkerReport>,
-    /// The count of the dropped sends of the driver of each worker, in the order of `workers`.
-    sent: Vec<DroppedSent>,
     cleanup: Vec<Cleanup>,
 }
 
 impl Started {
-    /// The tables of `workers` workers, or `None` if the allocator did not give them.
-    fn with_capacity(workers: usize) -> Option<Self> {
-        fn table<T>(workers: usize) -> Option<Vec<T>> {
-            let mut table = Vec::new();
-            table.try_reserve_exact(workers).ok()?;
-            Some(table)
-        }
-        Some(Self {
-            workers: table(workers)?,
-            routes: table(workers)?,
-            stops: table(workers)?,
-            reports: table(workers)?,
-            sent: table(workers)?,
-            cleanup: table(workers)?,
+    fn new(workers: usize, locals: usize) -> Result<Self, core::alloc::AllocError> {
+        Ok(Self {
+            workers: room(workers)?,
+            routes: room(locals)?,
+            reports: room(workers)?,
+            cleanup: room(workers)?,
         })
     }
 
     /// Starts the worker of `start`, and waits until it is ready. A failure gives the cause and,
     /// if its thread started, its cleanup outcome.
-    fn start(&mut self, start: worker::Start, handles: u32) -> Result<(), (Cause, Option<Cleanup>)> {
+    fn start(
+        &mut self,
+        start: worker::Start,
+        locals: u32,
+        lifecycle: Arc<Lifecycle>,
+    ) -> Result<(), (Cause, Option<Cleanup>)> {
         let index = start.index;
-        let movable = !matches!(start.role, worker::Role::Local);
         let failed = |error| (Cause::Worker { index, error }, None);
-        let budget = start.budget.clone();
-        // A place for each slot, and one for the stop.
-        let (sender, inbox) = mpsc::channel(&budget, start.slots.saturating_add(1), handles.saturating_add(1))
-            .map_err(|refused| failed(WorkerError::Inbox(refused)))?;
+        let budget = &start.budget;
+        let (role, sender, name) = match index.checked_sub(locals) {
+            #[cfg(feature = "movable")]
+            Some(lane) => (Role::Movable(lane), None, alloc::format!("rsasync-movable-{lane}")),
+            _ => {
+                let (sender, inbox) =
+                    mpmc::channel(budget, start.slots).map_err(|refused| failed(WorkerError::Inbox(refused)))?;
+                (
+                    Role::Local(inbox),
+                    Some(sender),
+                    alloc::format!("rsasync-local-{index}"),
+                )
+            }
+        };
         let (ready, mut ready_wait) =
-            channel::oneshot::channel(&budget).map_err(|refused| failed(WorkerError::Inbox(refused)))?;
-        let thread = std::thread::Builder::new()
-            .name(match start.role {
-                worker::Role::Local => alloc::format!("rsasync-local-{index}"),
-                #[cfg(feature = "movable")]
-                worker::Role::Movable(lane) => alloc::format!("rsasync-movable-{lane}"),
-            })
-            .spawn(move || worker::run(start, inbox, ready))
+            channel::oneshot::channel(budget).map_err(|refused| failed(WorkerError::Inbox(refused)))?;
+        let builder = thread::Builder::new().name(name);
+        let thread = sync::spawn(builder, move || worker::run(start, lifecycle, role, ready))
             .map_err(|error| failed(WorkerError::Thread(error)))?;
         match ready_wait.recv_blocking() {
-            Ok(Ok((report, placer, sent))) => {
-                self.workers.push(thread);
-                self.sent.push(sent);
-                if movable {
-                    self.stops.push(sender);
-                } else {
+            Ok(Ok((report, placer, wake))) => {
+                self.workers.push(Worker { thread, wake, mark: 0 });
+                if let Some(sender) = sender {
                     self.routes.push(Route { sender, placer });
                 }
                 self.reports.push(report);
@@ -619,27 +774,21 @@ impl Started {
     /// Stops each worker that started, and joins it. Gives the outcome of each, with room for the
     /// outcome of the worker that failed.
     fn stop(&mut self) -> Vec<Cleanup> {
-        stop(&mut self.routes, &mut self.stops, Drain::Now);
+        stop(&self.routes);
         let mut cleanup = core::mem::take(&mut self.cleanup);
-        for (index, thread) in (0..).zip(self.workers.drain(..)) {
-            cleanup.push(join(index, thread));
+        for (index, worker) in (0..).zip(self.workers.drain(..)) {
+            cleanup.push(join(index, worker.thread));
         }
         cleanup
     }
 }
 
-/// Sends the stop with `drain` to each worker: the operations of the worker can end by themselves
-/// until the end of the drain. Each inbox has a place for it. The caller closes the movable pool
-/// first, which cancels each of its tasks.
-fn stop(routes: &mut [Route], stops: &mut [mpsc::Sender<Message>], drain: Drain) {
-    for sender in routes.iter_mut().map(|route| &mut route.sender).chain(stops) {
-        // A worker whose driver failed ended, and its inbox is closed.
-        let sent = sender.try_send(Message::Stop(drain));
-        assert!(
-            !matches!(sent, Err(TrySendError::Full(_))),
-            "the inbox of a worker has a place for the stop"
-        );
+/// Close each local inbox after the last accepted claim.
+fn stop(routes: &[Route]) {
+    for route in routes {
+        route.sender.close();
     }
+    task::settle_wakes();
 }
 
 /// Joins the thread of worker `index`, and gives its cleanup outcome.
@@ -653,27 +802,20 @@ fn join(index: u32, thread: Thread<io::Result<Ended>>) -> Cleanup {
 
 /// Joins `thread`, and gives its outcome and what its end did.
 fn finish(thread: Thread<io::Result<Ended>>) -> (Outcome, Ended) {
-    match thread.join() {
+    match sync::join(thread) {
         Ok(Ok(ended)) => (Outcome::Joined, ended),
         Ok(Err(error)) => (Outcome::Failed(error), Ended::default()),
         Err(_payload) => (Outcome::Panicked, Ended::default()),
     }
 }
 
-/// A started runtime: its local workers, and [`Runtime::block_on`].
+/// A runtime with local workers, movable workers and [`Runtime::block_on`].
 ///
-/// [`Runtime::shutdown`] stops it with a report. A drop is a backstop with no grace period: it
-/// closes the inbox of each worker, which ends each factory spawn that waits there with
-/// [`Outcome::Cancelled`](crate::task::Outcome::Cancelled), cancels each task of the worker, tears
-/// its driver down, and joins its thread. A drop waits for each task to end, so a task that never
-/// returns from its poll stops the drop.
+/// [`Runtime::shutdown`] stops it with a report. Drop uses zero grace and gives no
+/// report. Both wait for every task and the terminal event of each operation.
 pub struct Runtime {
-    workers: Box<[Thread<io::Result<Ended>>]>,
-    /// The count of the dropped sends of the driver of each worker, in the order of `workers`.
-    sent: Box<[DroppedSent]>,
-    handle: Handle,
-    /// The inbox of each movable worker, which gets only its stop.
-    stops: Box<[mpsc::Sender<Message>]>,
+    workers: Box<[Worker]>,
+    lifecycle: Arc<Lifecycle>,
     budget: Budget,
     slots: u32,
     driver: Config,
@@ -690,11 +832,14 @@ pub struct Runtime {
     compute: Option<Service>,
     /// The grace period of [`Runtime::shutdown`].
     grace: Duration,
-    /// The clock that measures the grace period.
+    /// The clock of the timers and of the grace period.
     clock: NativeClock,
     /// The monitor of the movable pool, which the drop joins after the workers.
     #[cfg(feature = "movable")]
     monitor: Option<Monitor>,
+    /// The ring that `driver` names for its kernel thread.
+    #[cfg(linux_kernel)]
+    _poll_thread: Option<std::os::fd::OwnedFd>,
 }
 
 /// The monitor thread of the movable pool ([`Pool::monitor`]). Its drop closes the pool, which ends
@@ -702,22 +847,17 @@ pub struct Runtime {
 #[cfg(feature = "movable")]
 struct Monitor {
     pool: Arc<Pool>,
-    /// The thread, until the drop joins it. It is of the `sync` shims, as the thread that the pool
-    /// wakes.
-    thread: Option<crate::sync::thread::JoinHandle<()>>,
+    /// The thread, until the drop joins it.
+    thread: Option<Thread<()>>,
 }
 
 #[cfg(feature = "movable")]
 impl Monitor {
     /// Starts the monitor of `pool`, and gives the pool its thread.
-    fn start(pool: &Arc<Pool>) -> Result<Self, Cause> {
-        let thread = crate::sync::thread::Builder::new()
-            .name(alloc::string::String::from("rsasync-monitor"))
-            .spawn({
-                let pool = Arc::clone(pool);
-                move || pool.monitor()
-            })
-            .map_err(Cause::Monitor)?;
+    fn start(pool: &Arc<Pool>, clock: NativeClock) -> Result<Self, Cause> {
+        let own = Arc::clone(pool);
+        let builder = thread::Builder::new().name("rsasync-monitor".into());
+        let thread = sync::spawn(builder, move || own.monitor(clock)).map_err(Cause::Monitor)?;
         let handle = try_arc(thread.thread().clone());
         let monitor = Self {
             pool: Arc::clone(pool),
@@ -736,7 +876,7 @@ impl Drop for Monitor {
         if let Some(thread) = self.thread.take() {
             // The monitor polls no task, so the close ends it. A panic of it is a defect, which
             // the panic hook of the process reports.
-            let _ended = thread.join();
+            let _ended = sync::join(thread);
         }
     }
 }
@@ -759,10 +899,13 @@ impl Runtime {
     ///
     /// # Errors
     ///
-    /// [`HandleRefused`] when [`Builder::handles`] handles exist, or when the allocator refuses
-    /// the memory of the handle.
-    pub fn handle(&self) -> Result<Handle, HandleRefused> {
-        self.handle.try_clone()
+    /// [`HandleError::TooMany`] when [`Builder::handles`] handles exist.
+    pub fn handle(&self) -> Result<Handle, HandleError> {
+        Handle::new(
+            &self.lifecycle,
+            self.blocking.as_ref().map(Service::submitter),
+            self.compute.as_ref().map(Service::submitter),
+        )
     }
 
     /// Makes the calling thread a local owner for the call, and polls `root` there until it gives
@@ -783,15 +926,13 @@ impl Runtime {
     ///
     /// # Errors
     ///
-    /// [`BlockOnError`] when the owner gets no tables or timers, which gives `root` back, unpolled
-    /// ([`BlockOnError::into_root`]), or when its driver fails. A driver failure during the loop
-    /// ends each live task with [`OwnerFailed`](crate::task::Outcome::OwnerFailed). A failure of
-    /// the final teardown drops the output of `root`.
-    pub fn block_on<F: Future>(&self, mut root: F) -> Result<F::Output, BlockOnError<F>> {
-        let owner = match self.owner() {
-            Ok(owner) => owner,
-            Err(refusal) => return refusal.with(root),
-        };
+    /// [`BlockOnError`] when the owner gets no tables or timers, or when its driver fails. A refusal
+    /// of the tables or the timers comes before the first poll of `root`. To run the root later, pin
+    /// it, and give `root.as_mut()`. A driver failure during the loop ends each live task with
+    /// [`OwnerFailed`](crate::task::JoinError::OwnerFailed). A failure of the final teardown drops
+    /// the output of `root`.
+    pub fn block_on<F: Future>(&self, mut root: F) -> Result<F::Output, BlockOnError> {
+        let owner = self.owner()?;
         // The owner polls the root in its place, with no copy: `pin!` moves it, and in a debug
         // build that move holds two more copies of the root in this frame.
         // SAFETY: this call owns `root`, and it names it no more after this pin. So the root does
@@ -800,29 +941,23 @@ impl Runtime {
         let root = unsafe { Pin::new_unchecked(&mut root) };
         // The pool of the thread comes back also when the root panics.
         #[cfg(feature = "movable")]
-        let _restore = core::mem::DropGuard::new(task::use_pool(self.handle.pool.clone()), |before| {
+        let _restore = core::mem::DropGuard::new(task::use_pool(self.lifecycle.pool.clone()), |before| {
             task::use_pool(before);
         });
-        // Only a failure makes an error, which has the size of the root, in a call of its own.
-        match owner.block_on(root) {
-            Ok(output) => Ok(output),
-            Err(failure) => BlockOnError::failed(failure),
-        }
+        owner.block_on(root).map_err(|failure| match failure {
+            task::Failure::Start(error) => BlockOnError::Start(error),
+            task::Failure::Driver(error) => BlockOnError::Driver(error),
+        })
     }
 
-    /// Makes the owner of one call of `block_on`, with its timers and its generator. A refusal
-    /// holds no root.
-    fn owner(&self) -> Result<RingOwner, BlockOnError<()>> {
+    /// Makes the owner of one call of `block_on`, with its timers and its generator.
+    fn owner(&self) -> Result<RingOwner, BlockOnError> {
         let call = self.calls.get();
         self.calls.set(call.wrapping_add(1));
         let blocking = self.blocking.as_ref().map(Service::submitter);
         let mut owner = RingOwner::lazy(&self.budget, self.slots, self.driver, blocking, self.receive_buffers)
-            .map_err(|refused| BlockOnError::Owner(refused, ()))?;
-        let (timers, clock) =
-            worker::timers(&self.budget, self.timers).map_err(|error| BlockOnError::Timers(error, ()))?;
-        owner
-            .use_timers(timers, clock)
-            .map_err(|error| BlockOnError::Time(error, ()))?;
+            .map_err(BlockOnError::Owner)?;
+        worker::use_timers(&mut owner, &self.budget, self.timers, self.clock).map_err(BlockOnError::Timers)?;
         owner.use_generator(self.generator.child(b"block_on", call));
         Ok(owner)
     }
@@ -831,38 +966,30 @@ impl Runtime {
 impl Runtime {
     /// The stop of the runtime: each spawn refuses from now, the pool cancels each of its tasks, and
     /// each worker stops with `drain`.
-    fn close(&mut self, drain: Drain) {
-        hook!({
-            if !self.handle.closed.load(Ordering::Relaxed) {
-                crate::hook::emit(crate::hook::Event::Stopping);
-            }
-        });
-        self.handle.closed.store(true, Ordering::Release);
-        #[cfg(feature = "movable")]
-        if let Some(pool) = &self.handle.pool {
-            pool.close();
+    fn close(&self, drain: Drain) {
+        if self.lifecycle.closed() {
+            return;
         }
-        stop(&mut self.handle.routes, &mut self.stops, drain);
+        hook!(emit(crate::hook::Event::Stopping));
+        self.lifecycle.close(drain);
+        stop(self.lifecycle.routes());
     }
 
-    /// Stops the runtime in one bounded, reported lifecycle, and gives its [`Shutdown`] report.
+    /// Stops the runtime and returns one [`Shutdown`] report for both modes.
     ///
-    /// 1. Each spawn refuses from now on, with `Reason::Closed`, and gives its future back.
-    /// 2. Each worker closes its inbox, and each factory that waits there ends with
-    ///    `Outcome::Cancelled`.
-    /// 3. Each task is cancelled at once: its future drops at its next poll, and the drop closes
-    ///    its resources, which cancels their operations. A task that never returns from its poll
-    ///    stops the shutdown.
-    /// 4. Until the end of the grace period ([`Builder::grace_period`]), each operation can end by
-    ///    itself. Then each worker closes each resource that remains, cancels each operation that
-    ///    still runs, and kills each child with `End::Kill`.
-    /// 5. Each worker waits until each operation reaches its terminal event, with no deadline: no
-    ///    deadline frees a buffer that the kernel can still use. So the shutdown can outlast its
-    ///    grace period, and [`Shutdown::expired`] says when the grace period ended first.
-    /// 6. It joins each worker, and then tears the blocking service down.
+    /// 1. The runtime refuses new tasks with [`Reason::Closed`](crate::task::Reason::Closed)
+    ///    and returns each future or factory. Queued factories end with
+    ///    [`JoinError::Cancelled`](task::JoinError::Cancelled).
+    /// 2. It requests cancellation of all tasks. Each worker drops cancelled futures at a poll boundary.
+    /// 3. Each worker keeps driving I/O for other workers until the shared [grace period](Builder::grace_period)
+    ///    ends or all tasks and its operations finish.
+    /// 4. At the deadline, each worker closes remaining resources, cancels outstanding operations
+    ///    and kills children with `End::Kill`. [`Shutdown::expired`] reports outstanding operations at the deadline.
+    /// 5. Each worker waits for terminal release of its operations and the end of every runtime task before it exits.
+    /// 6. The runtime joins the workers and stops the compute and blocking services.
     ///
-    /// A graceful drain of work in flight is the work of the application: end your tasks, for
-    /// example with a message, before you call `shutdown`.
+    /// A poll that never returns prevents shutdown. No deadline frees a buffer that the kernel can still use.
+    /// To finish application work gracefully, signal and join those tasks before you call `shutdown`.
     #[must_use]
     pub fn shutdown(mut self) -> Shutdown {
         // One deadline for each worker, which no step restarts. A grace period too long for the
@@ -876,18 +1003,24 @@ impl Runtime {
             });
         // The report counts the bytes of the sends that the shutdown drops, from here: the close
         // of the pool cancels the movable tasks, and their sends end at their homes, on any worker.
-        for sent in &mut self.sent {
-            sent.mark();
+        for worker in &mut self.workers {
+            worker.mark = worker.wake.dropped_sent();
         }
         self.close(drain);
+        if self.workers.len() > 1 {
+            // The last owner can end while a peer waits in an otherwise idle driver.
+            sync::wait(&self.lifecycle.done);
+            for worker in &self.workers {
+                worker.wake.wake();
+            }
+        }
         let workers = core::mem::take(&mut self.workers)
             .into_iter()
-            .zip(&self.sent)
             .zip(0..)
-            .map(|((thread, sent), index)| {
-                let (outcome, ended) = finish(thread);
+            .map(|(worker, index)| {
+                let (outcome, ended) = finish(worker.thread);
                 let sent = match outcome {
-                    Outcome::Joined => sent.since_mark(),
+                    Outcome::Joined => worker.wake.dropped_sent().saturating_sub(worker.mark),
                     _ => 0,
                 };
                 WorkerShutdown {
@@ -899,7 +1032,7 @@ impl Runtime {
             })
             .collect();
         #[cfg(feature = "movable")]
-        let movable_cancelled = self.handle.pool.as_ref().map_or(0, |pool| pool.cancelled());
+        let movable_cancelled = self.lifecycle.pool.as_ref().map_or(0, |pool| pool.cancelled());
         #[cfg(not(feature = "movable"))]
         let movable_cancelled = 0;
         // The tasks ended, so no task waits for a job: the compute service ends after them, when
@@ -919,9 +1052,9 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         // A backstop: the teardown of each worker comes at once.
         self.close(Drain::Now);
-        for (index, thread) in (0..).zip(core::mem::take(&mut self.workers)) {
+        for (index, worker) in (0..).zip(core::mem::take(&mut self.workers)) {
             // The drop is a backstop: the shutdown of R305 reports these outcomes.
-            let _outcome = join(index, thread);
+            let _outcome = join(index, worker.thread);
         }
         // After the workers, whose tasks and drivers submit to them.
         for service in [self.compute.take(), self.blocking.take()].into_iter().flatten() {
@@ -960,31 +1093,49 @@ impl WorkerId {
     }
 }
 
-/// Spawns on the workers of a runtime, from any thread. Each handle holds a sender of the inbox of
-/// each worker: [`Builder::handles`] bounds them.
+/// Spawns from any thread. Handles share the routes that startup publishes.
 pub struct Handle {
-    routes: Box<[Route]>,
     blocking: Option<Submitter>,
     compute: Option<Submitter>,
     /// The runtime stops: each spawn refuses.
-    closed: Arc<AtomicBool>,
-    /// The movable pool, if the runtime has movable workers.
-    #[cfg(feature = "movable")]
-    pool: Option<Arc<Pool>>,
+    lifecycle: Arc<Lifecycle>,
 }
 
 /// The way of a handle to one worker: a sender of its inbox, and the side of its owner that
 /// reserves a slot and a charge.
 struct Route {
-    sender: mpsc::Sender<Message>,
+    sender: mpmc::Sender<Job>,
     placer: Placer,
 }
 
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.lifecycle.handles.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 impl Handle {
+    fn new(
+        lifecycle: &Arc<Lifecycle>,
+        blocking: Option<Submitter>,
+        compute: Option<Submitter>,
+    ) -> Result<Self, HandleError> {
+        // The count transfers no data. Only a handle that took a place gives it back.
+        lifecycle
+            .handles
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| free.checked_sub(1))
+            .map_err(|_| HandleError::TooMany)?;
+        Ok(Self {
+            lifecycle: Arc::clone(lifecycle),
+            blocking,
+            compute,
+        })
+    }
+
     /// The local workers of the runtime.
     #[must_use]
     pub fn workers(&self) -> u32 {
-        u32::try_from(self.routes.len()).expect("a runtime has at most MAX_WORKERS workers")
+        u32::try_from(self.lifecycle.routes().len()).expect("a runtime has at most MAX_WORKERS workers")
     }
 
     /// Spawns the future that `factory` makes on `worker`. The factory moves to the worker, which
@@ -993,9 +1144,8 @@ impl Handle {
     ///
     /// The spawn reserves a free slot of the worker and the charge of the task on this thread,
     /// before it sends the factory, so the worker spawns it with no wait. A panic of the factory
-    /// ends the task with [`Outcome::Panicked`](crate::task::Outcome::Panicked). A factory that the
-    /// worker did not call when it stopped ends with
-    /// [`Outcome::Cancelled`](crate::task::Outcome::Cancelled).
+    /// ends the task with [`JoinError::Panicked`](task::JoinError::Panicked). A factory that the worker
+    /// did not call when it stopped ends with [`JoinError::Cancelled`](task::JoinError::Cancelled).
     ///
     /// # Errors
     ///
@@ -1008,23 +1158,21 @@ impl Handle {
         F: Future + 'static,
         F::Output: Send + 'static,
     {
-        // Acquire: a spawn after the start of a shutdown sees it and refuses.
-        if self.closed.load(Ordering::Acquire) {
-            return SpawnRefused::err(factory, task::Reason::Closed);
+        if self.lifecycle.closed() {
+            return SpawnRefused::err(task::Reason::Closed, factory);
         }
         let index = worker.0 as usize;
-        let Some(Route { sender, placer }) = self.routes.get_mut(index) else {
-            return SpawnRefused::err(factory, task::Reason::NoWorker);
+        let Some(Route { sender, placer }) = self.lifecycle.routes().get(index) else {
+            return SpawnRefused::err(task::Reason::NoWorker, factory);
         };
         let (job, handle) = placer.prepare(factory)?;
-        let (closed, message) = match sender.try_send(Message::Job(job)) {
+        let (closed, job) = match sender.try_send(job) {
             Ok(()) => return Ok(handle),
-            Err(TrySendError::Closed(message)) => (true, message),
-            Err(TrySendError::Full(message)) => (false, message),
+            Err(TrySendError::Closed(job)) => (true, job),
+            Err(TrySendError::Full(job)) => (false, job),
         };
         assert!(closed, "the inbox has a place for each reserved slot");
-        let job = message.into_job().expect("the handle sent a job");
-        SpawnRefused::err(job.into_factory::<Fa, F>(), task::Reason::Closed)
+        SpawnRefused::err(task::Reason::Closed, job.into_factory::<Fa, F>())
     }
 
     /// Spawns `future` in the movable pool of the runtime, from any thread, as
@@ -1041,31 +1189,16 @@ impl Handle {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        task::Pool::spawn(self.pool.as_deref(), future, task::Place::Here)
+        task::Pool::spawn(self.lifecycle.pool.as_deref(), future, task::Place::Here)
     }
 
-    /// Gives another handle of the same runtime.
+    /// Gives another handle without allocating memory.
     ///
     /// # Errors
     ///
-    /// [`HandleRefused`] when [`Builder::handles`] handles exist, or when the allocator refuses
-    /// the memory of the handle.
-    pub fn try_clone(&self) -> Result<Self, HandleRefused> {
-        let mut routes = room(self.routes.len()).map_err(|_| HandleRefused::Allocation)?;
-        for route in &self.routes {
-            routes.push(Route {
-                sender: route.sender.try_clone().map_err(|_| HandleRefused::TooMany)?,
-                placer: route.placer.clone(),
-            });
-        }
-        Ok(Self {
-            routes: routes.into_boxed_slice(),
-            blocking: self.blocking.clone(),
-            compute: self.compute.clone(),
-            closed: Arc::clone(&self.closed),
-            #[cfg(feature = "movable")]
-            pool: self.pool.clone(),
-        })
+    /// [`HandleError::TooMany`] when [`Builder::handles`] handles exist.
+    pub fn try_clone(&self) -> Result<Self, HandleError> {
+        Self::new(&self.lifecycle, self.blocking.clone(), self.compute.clone())
     }
 
     /// The submitter of the blocking service of the runtime ([`Builder::blocking`]), for blocking
@@ -1087,30 +1220,25 @@ impl Handle {
 
 impl fmt::Debug for Handle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Handle").field("workers", &self.routes.len()).finish()
+        f.debug_struct("Handle").field("workers", &self.workers()).finish()
     }
 }
 
 /// Why the runtime gave no handle. Nothing changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum HandleRefused {
+pub enum HandleError {
     /// [`Builder::handles`] handles exist, so no other one can.
     TooMany,
-    /// The allocator did not give the memory of the handle.
-    Allocation,
 }
 
-impl fmt::Display for HandleRefused {
+impl fmt::Display for HandleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::TooMany => "the runtime has its most handles",
-            Self::Allocation => "the allocator did not give the memory of the handle",
-        })
+        f.write_str("the runtime has reached its handle limit")
     }
 }
 
-impl core::error::Error for HandleRefused {}
+impl core::error::Error for HandleError {}
 
 /// What a start found and applied.
 #[derive(Debug)]
@@ -1118,6 +1246,8 @@ pub struct Startup {
     host: Host,
     workers: Box<[WorkerReport]>,
     compute_threads: u32,
+    #[cfg(linux_kernel)]
+    polled: Option<u32>,
     monitor: bool,
 }
 
@@ -1140,6 +1270,15 @@ impl Startup {
     #[must_use]
     pub const fn compute_threads(&self) -> u32 {
         self.compute_threads
+    }
+
+    /// The CPU of the kernel thread that polls for the workers
+    /// ([`FileWait::PolledOn`](driver::FileWait::PolledOn)), or `None` with no such thread. The plan counts
+    /// the thread ([`Builder::oversubscription`]) and binds no worker to that CPU.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn polled_cpu(&self) -> Option<u32> {
+        self.polled
     }
 
     /// Whether the runtime runs the monitor of its movable pool: one more thread, named
@@ -1205,12 +1344,12 @@ impl WorkerReport {
 
 /// A start that failed: its cause, and the cleanup outcome of each worker that started, by index.
 #[derive(Debug)]
-pub struct StartFailure {
+pub struct StartError {
     cause: Cause,
     cleanup: Vec<Cleanup>,
 }
 
-impl StartFailure {
+impl StartError {
     /// The failure that ended the start.
     #[must_use]
     pub const fn cause(&self) -> &Cause {
@@ -1224,7 +1363,7 @@ impl StartFailure {
     }
 }
 
-impl fmt::Display for StartFailure {
+impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "the runtime did not start: {}", self.cause)?;
         let failed = self
@@ -1239,7 +1378,7 @@ impl fmt::Display for StartFailure {
     }
 }
 
-impl core::error::Error for StartFailure {
+impl core::error::Error for StartError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.cause)
     }
@@ -1271,7 +1410,7 @@ pub enum Cause {
     Clock(clock::Unsupported),
     /// The movable pool did not start: the budget or the allocator refused its tables. No worker
     /// started.
-    Pool(task::Refused),
+    Pool(task::Error),
     /// The system did not start the monitor thread of the movable pool ([`Startup::monitor`]). No
     /// worker started.
     Monitor(io::Error),
@@ -1376,7 +1515,7 @@ impl WorkerShutdown {
         &self.outcome
     }
 
-    /// The tasks that the shutdown cancelled.
+    /// The local tasks that shutdown cancelled, including queued factories that never ran.
     #[must_use]
     pub const fn cancelled(&self) -> u32 {
         self.ended.cancelled
@@ -1403,6 +1542,22 @@ impl WorkerShutdown {
         self.ended.kept
     }
 
+    /// The closes of streams of this worker that returned while a zero-copy send still waited for
+    /// its release, with the streams that the shutdown closed in that state.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn detached(&self) -> u32 {
+        self.ended.detached
+    }
+
+    /// The resets that ended the wait of such a stream for its peer: one grace period after its
+    /// close, or at the shutdown.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn resets(&self) -> u32 {
+        self.ended.resets
+    }
+
     /// Whether the grace period ended while an operation of this worker still ran.
     #[must_use]
     pub const fn expired(&self) -> bool {
@@ -1421,13 +1576,13 @@ pub enum WorkerError {
     /// Its driver did not start.
     Driver(driver::Error),
     /// Its task tables did not fit.
-    Owner(task::Refused),
+    Owner(task::Error),
     /// Its inbox, or the channel of its ready report, did not fit.
-    Inbox(channel::Refused),
+    Inbox(channel::Error),
     /// Its timers did not start.
-    Timers(TimersError),
+    Timers(timer::Error),
     /// The pool of its provided buffers did not fit ([`Builder::receive_buffers`]).
-    Buffers(PoolRefused),
+    Buffers(PoolError),
     /// Its thread ended with no report.
     Ended,
 }
@@ -1457,34 +1612,6 @@ impl core::error::Error for WorkerError {
             Self::Timers(error) => Some(error),
             Self::Buffers(refused) => Some(refused),
             Self::Ended => None,
-        }
-    }
-}
-
-/// Why the timers of an owner did not start.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum TimersError {
-    /// The system has no native clock that pauses while it is suspended.
-    Clock(clock::Unsupported),
-    /// The storage of the timers did not start.
-    Storage(timer::Invalid),
-}
-
-impl fmt::Display for TimersError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Clock(error) => write!(f, "no native clock: {error}"),
-            Self::Storage(error) => write!(f, "the timer storage did not start: {error}"),
-        }
-    }
-}
-
-impl core::error::Error for TimersError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Clock(error) => Some(error),
-            Self::Storage(error) => Some(error),
         }
     }
 }
@@ -1531,16 +1658,14 @@ impl PartialEq for Outcome {
     }
 }
 
-/// Why [`Runtime::block_on`] failed. A refusal before the first poll holds the root, which
-/// [`BlockOnError::into_root`] gives back. The messages show no part of the root.
+/// Why [`Runtime::block_on`] failed.
+#[derive(Debug)]
 #[non_exhaustive]
-pub enum BlockOnError<F> {
-    /// The task tables of the owner did not fit.
-    Owner(task::Refused, F),
-    /// The timers of the owner did not start.
-    Timers(TimersError, F),
-    /// The timers of the owner are on another clock domain than its clock.
-    Time(crate::time::TimeError, F),
+pub enum BlockOnError {
+    /// The task tables of the owner did not fit. The root was not polled.
+    Owner(task::Error),
+    /// The timers of the owner did not start. The root was not polled.
+    Timers(timer::Error),
     /// The driver of the owner did not start at the first operation that needed it, for example at
     /// the limit of open files.
     Start(driver::Error),
@@ -1548,75 +1673,30 @@ pub enum BlockOnError<F> {
     Driver(io::Error),
 }
 
-impl BlockOnError<()> {
-    /// The refusal of a call of `block_on` with `root`, which it gives back.
-    fn with<T, F>(self, root: F) -> Result<T, BlockOnError<F>> {
-        Err(match self {
-            Self::Owner(refused, ()) => BlockOnError::Owner(refused, root),
-            Self::Timers(error, ()) => BlockOnError::Timers(error, root),
-            Self::Time(error, ()) => BlockOnError::Time(error, root),
-            Self::Start(error) => BlockOnError::Start(error),
-            Self::Driver(error) => BlockOnError::Driver(error),
-        })
-    }
-}
-
-impl<F> BlockOnError<F> {
-    /// The failure of the owner of a call of `block_on`, as the result of that call.
-    fn failed<T>(failure: task::Failure) -> Result<T, Self> {
-        Err(match failure {
-            task::Failure::Start(error) => Self::Start(error),
-            task::Failure::Driver(error) => Self::Driver(error),
-        })
-    }
-
-    /// The root of a refusal before its first poll, or `None` after a failure of the driver or of
-    /// its start.
-    pub fn into_root(self) -> Option<F> {
-        match self {
-            Self::Owner(_, root) | Self::Timers(_, root) | Self::Time(_, root) => Some(root),
-            Self::Start(_) | Self::Driver(_) => None,
-        }
-    }
-}
-
-// Not derived: the root need not be `Debug`, and the message does not show it.
-impl<F> fmt::Debug for BlockOnError<F> {
+impl fmt::Display for BlockOnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Owner(refused, _) => f.debug_tuple("Owner").field(refused).finish_non_exhaustive(),
-            Self::Timers(error, _) => f.debug_tuple("Timers").field(error).finish_non_exhaustive(),
-            Self::Time(error, _) => f.debug_tuple("Time").field(error).finish_non_exhaustive(),
-            Self::Start(error) => f.debug_tuple("Start").field(error).finish(),
-            Self::Driver(error) => f.debug_tuple("Driver").field(error).finish(),
-        }
-    }
-}
-
-impl<F> fmt::Display for BlockOnError<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Owner(refused, _) => write!(f, "the task tables of the owner did not fit: {refused}"),
-            Self::Timers(error, _) => write!(f, "the timers of the owner did not start: {error}"),
-            Self::Time(error, _) => write!(f, "the timers of the owner did not start: {error}"),
+            Self::Owner(error) => write!(f, "the task tables of the owner did not fit: {error}"),
+            Self::Timers(error) => write!(f, "the timers of the owner did not start: {error}"),
             Self::Start(error) => write!(f, "the driver of the owner did not start: {error}"),
             Self::Driver(error) => write!(f, "the driver of the owner failed: {error}"),
         }
     }
 }
 
-impl<F> core::error::Error for BlockOnError<F> {
+impl core::error::Error for BlockOnError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Owner(refused, _) => Some(refused),
-            Self::Timers(error, _) => Some(error),
-            Self::Time(error, _) => Some(error),
+            Self::Owner(error) => Some(error),
+            Self::Timers(error) => Some(error),
             Self::Start(error) => Some(error),
             Self::Driver(error) => Some(error),
         }
     }
 }
 
+#[cfg(all(test, loom))]
+mod explore;
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).
 #[cfg(test)]
 #[cfg(not(loom))]

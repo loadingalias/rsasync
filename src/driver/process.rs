@@ -40,7 +40,7 @@ use core::ffi::c_int;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, ready};
 use std::io;
 #[cfg(linux_kernel)]
 use std::os::fd::OwnedFd;
@@ -60,8 +60,8 @@ use super::Signal;
 use super::pipe::End as PipeEnd;
 use super::tcp::{ReadHalf, WriteHalf};
 use super::{
-    Call, Completion, Driver, DriverId, ECANCELED, Ended, Half, Held, Kind, Operation, Owner, Payload, PipeReader,
-    PipeWriter, Reason, Refused, Route, Tag,
+    Call, Completion, Consumer, Driver, DriverId, ECANCELED, Ended, Half, Held, Kind, Operation, Owner, Payload,
+    PipeReader, PipeWriter, Reason, Refused, Route, Tag,
 };
 use crate::blocking::{Failed, Job};
 #[cfg(linux_kernel)]
@@ -284,27 +284,10 @@ pub type ChildPipe<T> = Option<Result<T, Refused<()>>>;
 /// end keeps its descriptor open until teardown, as for each resource of the driver: close the
 /// pipe ends that you take.
 ///
-/// A spawn of `echo`, a receive of its output, and the wait for its exit, with `run` as in
-/// [`Operation`]. On Windows, `echo` is a command of `cmd.exe`, not a program:
+/// Run `echo`, read its output and wait for exit.
+/// On Windows, `cmd.exe` supplies `echo`. Pass only fixed arguments to the shell.
 ///
-#[cfg_attr(unix, doc = "```")]
-#[cfg_attr(not(unix), doc = "```ignore")]
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
+/// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use std::process::{Command, Stdio};
 ///
@@ -318,20 +301,24 @@ pub type ChildPipe<T> = Option<Result<T, Refused<()>>>;
 /// let mut driver = Driver::new(Config::new())?;
 /// driver.use_blocking(service.submitter());
 ///
-/// let mut command = Command::new("echo");
+/// let mut command = Command::new(if cfg!(windows) { "cmd.exe" } else { "echo" });
+/// if cfg!(windows) {
+///     command.args(["/d", "/c", "echo"]);
+/// }
 /// command.arg("hello").stdout(Stdio::piped());
 /// let spawn = driver.spawn(command, ChildOptions::new())?;
-/// let mut child = run(&mut driver, spawn)???;
+/// let mut child = driver.block_on(spawn)???;
 ///
 /// let mut stdout = child.stdout.take().expect("the command pipes its output")?;
 /// let receive = driver.recv(&mut stdout, Backing::from(Vec::with_capacity(64)))?;
-/// let (received, buffer) = run(&mut driver, receive)??;
-/// assert_eq!((received?, buffer.bytes()), (6, &b"hello\n"[..]));
-/// let status = run(&mut driver, child.wait())??;
+/// let (received, buffer) = driver.block_on(receive)??;
+/// let expected: &[u8] = if cfg!(windows) { b"hello\r\n" } else { b"hello\n" };
+/// assert_eq!((received?, buffer.bytes()), (expected.len(), expected));
+/// let status = driver.block_on(child.wait())??;
 /// assert!(status?.success());
 ///
 /// let close = driver.close_reader(stdout)?;
-/// run(&mut driver, close)??;
+/// driver.block_on(close)??;
 /// driver.teardown()?;
 /// service.teardown();
 /// # Ok(())
@@ -433,14 +420,14 @@ impl Future for Wait<'_> {
         let status = match exit {
             Exit::Taken(status) => *status,
             Exit::Waiting(operation) => {
-                let Poll::Ready(taken) = operation.poll_with(cx, |result, held, _| match (result, &held.payload) {
-                    (0, Payload::Exit(info)) => Ok(Ok(status(info))),
-                    // Only teardown cancels an exit operation, and the driver then ends first.
-                    (result, _) if result == -ECANCELED => Err(Ended),
-                    (result, _) => Ok(Err(result.min(-1).saturating_neg())),
-                }) else {
-                    return Poll::Pending;
-                };
+                let taken = ready!(operation.poll_with(Consumer::Any, cx, |result, held, _| {
+                    match (result, &held.payload) {
+                        (0, Payload::Exit(info)) => Ok(Ok(status(info))),
+                        // Only teardown cancels an exit operation, and the driver then ends first.
+                        (result, _) if result == -ECANCELED => Err(Ended),
+                        (result, _) => Ok(Err(result.min(-1).saturating_neg())),
+                    }
+                }));
                 let status = taken.unwrap_or(Err(Ended));
                 *exit = Exit::Taken(status);
                 status
@@ -1478,57 +1465,51 @@ impl Driver {
         options: ChildOptions,
         owner: Owner,
     ) -> Result<Completion, Refused<Command>> {
-        #[expect(clippy::result_large_err, reason = "the refusal gives the command back")]
-        let refuse = |reason, value| Err(Refused { reason, value });
         let Some(index) = self.children.free() else {
-            return refuse(Reason::Children, command);
+            return Refused::err(Reason::Children, command);
         };
         #[cfg(linux_kernel)]
         if !self.children.can_open_pidfd {
             if unsafe_call::open(std::process::id()).is_err() {
-                return refuse(Reason::Unsupported, command);
+                return Refused::err(Reason::Unsupported, command);
             }
             self.children.can_open_pidfd = true;
         }
-        let Some(submitter) = self.blocking.clone() else {
-            return refuse(Reason::Blocking, command);
+        let Some(submitter) = &self.blocking else {
+            return Refused::err(Reason::Blocking, command);
+        };
+        let reservation = match submitter.reserve() {
+            Ok(reservation) => reservation,
+            Err(reason) => return Refused::err(super::file::blocking_reason(reason), command),
         };
         let streams = owner.streams(STREAMS);
         if !self.resources.reserve(streams) {
-            return refuse(Reason::Resources, command);
+            return Refused::err(Reason::Resources, command);
         }
         // The exit operation starts with the spawn, so the end of the job always has its slot.
         let exit = match self.open_exit(index, 0) {
             Ok(exit) => exit,
             Err(reason) => {
                 self.resources.unreserve(streams);
-                return refuse(reason, command);
+                return Refused::err(reason, command);
             }
         };
-        let tag = Tag::new(None, Kind::Spawn(index));
-        let job = SpawnJob {
-            command,
-            tree: options.tree,
+        let tree = options.tree;
+        let fill = |command, held: &mut Held| {
+            let waiter = reservation.send(SpawnJob { command, tree });
+            held.payload = Payload::Spawn { waiter, child: None };
         };
-        #[expect(clippy::result_large_err, reason = "the refusal of the service gives the job back")]
-        let held = move |job| match submitter.submit_spawn(job) {
-            Ok(waiter) => Ok(Held {
-                payload: Payload::Spawn { waiter, child: None },
-                ..Held::default()
-            }),
-            Err(refused) => Err((super::file::blocking_reason(refused.reason), refused.job)),
-        };
-        match self.open_with(tag, 0, job, held) {
+        match self.open(self.tag(None, Kind::Spawn(index)), 0, command, fill) {
             Ok(id) => {
                 self.children.claim(index, exit, options, owner);
                 // At most one entry for each operation, so the capacity of the list holds it.
                 self.jobs.push(id);
                 Ok(self.completion(id, false).wake_on_drop())
             }
-            Err((reason, job)) => {
+            Err(refused) => {
                 self.end_exit(exit);
                 self.resources.unreserve(streams);
-                refuse(reason, job.command)
+                Err(refused)
             }
         }
     }
@@ -1624,19 +1605,18 @@ impl Driver {
         owner: Owner,
         take: impl FnOnce(T, Tree) -> Result<Spawned, (Reason, T)>,
     ) -> Result<Registration, Refused<T>> {
-        let refuse = |reason, value| Err(Refused { reason, value });
         let Some(index) = self.children.free() else {
-            return refuse(Reason::Children, value);
+            return Refused::err(Reason::Children, value);
         };
         let streams = owner.streams(value.streams());
         if !self.resources.reserve(streams) {
-            return refuse(Reason::Resources, value);
+            return Refused::err(Reason::Resources, value);
         }
         let exit = match self.open_exit(index, 1) {
             Ok(exit) => exit,
             Err(reason) => {
                 self.resources.unreserve(streams);
-                return refuse(reason, value);
+                return Refused::err(reason, value);
             }
         };
         let spawned = match take(value, options.tree) {
@@ -1644,7 +1624,7 @@ impl Driver {
             Err((reason, value)) => {
                 self.end_exit(exit);
                 self.resources.unreserve(streams);
-                return refuse(reason, value);
+                return Refused::err(reason, value);
             }
         };
         self.children.claim(index, exit, options, owner);
@@ -1720,36 +1700,28 @@ impl Driver {
         reason = "a refused close returns the child with its streams intact"
     )]
     pub fn close_child(&mut self, child: Child) -> Result<(), Refused<Child>> {
-        self.close_child_state(child.state).map_err(|refused| Refused {
-            reason: refused.reason,
-            value: Child {
-                state: refused.value,
-                ..child
-            },
-        })
+        self.close_child_state(child.state)
+            .map_err(|refused| refused.map(|state| Child { state, ..child }))
     }
 
     /// A local caller keeps its pipe ends until the home applies the end policy.
     pub(crate) fn close_child_state(&mut self, child: ChildState) -> Result<(), Refused<ChildState>> {
         if child.id.driver != self.resources.driver {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value: child,
-            });
+            return Refused::err(Reason::Resource, child);
         }
         drop(child);
         self.take_requests();
         Ok(())
     }
 
-    /// Begins the exit operation of the child slot `index`, with room for `entries` entries.
+    /// Begins the exit operation of the child slot `index`, with room for `entries` entries. A
+    /// [`Wait`] can poll it on any thread, also for a child of a local type.
     fn open_exit(&mut self, index: u32, entries: u32) -> Result<OpId, Reason> {
         let tag = Tag::new(None, Kind::Exit(index));
-        let held = |()| Held {
-            payload: Payload::Exit(sys::SigInfo::default()),
-            ..Held::default()
-        };
-        self.open(tag, entries, (), held).map_err(|(reason, ())| reason)
+        self.open(tag, entries, (), |(), held| {
+            held.payload = Payload::Exit(sys::SigInfo::default());
+        })
+        .map_err(|refused| refused.reason())
     }
 
     /// Ends the exit operation `exit`, which never had its entry, with no consumer.
@@ -1816,13 +1788,13 @@ impl Driver {
         };
         let stdin = stdin.map(|end| {
             pipe(end, Half::Write).map(|resource| PipeWriter {
-                write: WriteHalf { resource },
+                write: WriteHalf::new(resource),
             })
         });
         let [stdout, stderr] = [stdout, stderr].map(|end| {
             end.map(|end| {
                 pipe(end, Half::Read).map(|resource| PipeReader {
-                    read: ReadHalf { resource },
+                    read: ReadHalf::new(resource),
                 })
             })
         });
@@ -1924,7 +1896,7 @@ impl Driver {
     /// On Linux, a child waits until its due time, and the timer of the children is armed for the
     /// earliest one. One that finds no room in the queue stays for the next turn.
     pub(super) fn poll_again(&mut self) {
-        // Each harvest looks, and a list with an entry is rare: its work is a call of its own.
+        // Each turn looks, and a list with an entry is rare: its work is a call of its own.
         if !self.children.again.is_empty() {
             self.poll_each_again();
         }

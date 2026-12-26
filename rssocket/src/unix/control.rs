@@ -131,6 +131,33 @@ impl Control {
         metadata
     }
 
+    /// Extract the first and last send IDs and the copy flag from a Linux error queue notice.
+    /// Both ends belong to the range. The range can wrap through zero.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub fn zero_copy_notice(&self, len: usize) -> Option<(u32, u32, bool)> {
+        // Linux 6.1, include/uapi/linux/{in,in6,errqueue}.h. The first 16 bytes of
+        // sock_extended_err precede any offender address.
+        const IP_RECVERR: c_int = 11;
+        const IPV6_RECVERR: c_int = 25;
+        const SO_EE_ORIGIN_ZEROCOPY: u8 = 5;
+        const SO_EE_CODE_ZEROCOPY_COPIED: u8 = 1;
+        self.messages(len).find_map(|(level, kind, data)| {
+            if !matches!((level, kind), (IPPROTO_IP, IP_RECVERR) | (IPPROTO_IPV6, IPV6_RECVERR))
+                || data.len() < 16
+                || u32::from_ne_bytes(array(data)) != 0
+                || data[4] != SO_EE_ORIGIN_ZEROCOPY
+            {
+                return None;
+            }
+            Some((
+                u32::from_ne_bytes(array(&data[8..12])),
+                u32::from_ne_bytes(array(&data[12..16])),
+                data[6] & SO_EE_CODE_ZEROCOPY_COPIED != 0,
+            ))
+        })
+    }
+
     /// Writes the control message of a kernel TLS send: the content type of its records. Gives its
     /// length, for `msg_controllen`.
     #[cfg(all(linux_kernel, feature = "ktls"))]

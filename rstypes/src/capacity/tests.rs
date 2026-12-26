@@ -1,8 +1,11 @@
 extern crate std;
 
 use core::num::NonZeroU64;
+use core::task::{Context, Poll, Waker};
+use std::boxed::Box;
 
 use super::{Budget, Exhausted, NotCharged};
+use crate::allocations::held;
 
 fn budget(bound: u64) -> Budget {
     Budget::new(NonZeroU64::new(bound).unwrap())
@@ -79,7 +82,7 @@ fn credit_keeps_its_idle_units_counted_and_never_takes_the_budget_above_its_boun
     let budget = budget(100);
     let mut credit = budget.credit(30);
     // Each charged and idle unit stays reserved in the budget.
-    let held = |credit: &super::Credit| credit.charged() + credit.idle();
+    let reserved = |credit: &super::Credit| credit.charged() + credit.idle();
 
     // The first charge takes a batch: what it needs, and 30 idle units more.
     credit.charge(10).unwrap();
@@ -110,10 +113,44 @@ fn credit_keeps_its_idle_units_counted_and_never_takes_the_budget_above_its_boun
             available: 5
         }
     );
-    assert_eq!(budget.available() + held(&credit) + other.amount(), 100);
+    assert_eq!(budget.available() + reserved(&credit) + other.amount(), 100);
 
     drop((credit, other));
     assert_eq!(budget.available(), 100);
+}
+
+/// Two sessions wait, and one release pays for the first. That session charges the units that it
+/// waited for, and the second one gets them only after the first gives them back.
+#[test]
+fn a_credit_charges_the_units_of_a_permit_before_the_next_waiter_gets_them() {
+    let budget = budget(100);
+    let used = budget.reserve(100).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut waits = [(); 2].map(|()| Box::pin(budget.acquirer()));
+    for wait in &mut waits {
+        assert!(wait.as_mut().poll_acquire(&mut cx, 60).is_pending());
+    }
+    drop(used);
+    let [first, second] = &mut waits;
+    let Poll::Ready(Ok(permit)) = first.as_mut().poll_acquire(&mut cx, 60) else {
+        panic!("the release pays for the first session");
+    };
+    let mut credit = budget.credit(10);
+    credit.join(permit).unwrap();
+    credit.charge(60).unwrap();
+    assert!(second.as_mut().poll_acquire(&mut cx, 60).is_pending());
+    credit.refund(60).unwrap();
+    assert_eq!(credit.idle(), 10, "a refund gives back the units above the idle bound");
+    assert!(second.as_mut().poll_acquire(&mut cx, 60).is_ready());
+}
+
+/// A credit gives back a permit of another budget, which keeps its units.
+#[test]
+fn a_credit_refuses_a_permit_of_another_budget() {
+    let (own, other) = (budget(10), budget(10));
+    let mut credit = own.credit(10);
+    let permit = credit.join(other.reserve(4).unwrap()).unwrap_err();
+    assert_eq!((credit.idle(), permit.amount(), other.available()), (0, 4, 6));
 }
 
 #[test]
@@ -164,49 +201,41 @@ fn a_permit_that_moves_to_another_thread_releases_once_there() {
     assert_eq!(budget.available(), 100);
 }
 
+/// The held units keep the budget alive after its last handle, and the last of them frees its memory.
 #[test]
-fn the_listener_runs_after_each_release_and_sees_the_units_free() {
-    use alloc::sync::Arc;
-    use alloc::vec::Vec;
-    use std::sync::Mutex;
-
-    use super::ReleaseListener;
-
-    /// Records the free units of the budget at each call.
-    #[derive(Default)]
-    struct Record {
-        budget: Mutex<Option<Budget>>,
-        seen: Mutex<Vec<u64>>,
-    }
-
-    impl ReleaseListener for Record {
-        fn released(&self) {
-            let free = self.budget.lock().unwrap().as_ref().map(Budget::available);
-            self.seen.lock().unwrap().extend(free);
-        }
-    }
-
-    let record = Arc::new(Record::default());
-    let budget = Budget::with_listener(NonZeroU64::new(100).unwrap(), record.clone()).unwrap();
-    // The record and the budget hold each other. The last line of the test ends the cycle.
-    *record.budget.lock().unwrap() = Some(budget.clone());
-    let seen = || record.seen.lock().unwrap().clone();
-
+fn the_last_permit_of_a_budget_with_no_handle_frees_its_memory() {
+    let before = held();
+    let kept = || held() - before;
+    let budget = budget(100);
+    let clone = budget.clone();
     let mut permit = budget.reserve(60).unwrap();
     let part = permit.split(10).unwrap();
-    // A refusal and a release of zero units return nothing, so they do not call the listener.
-    budget.reserve(41).unwrap_err();
-    budget.reserve(0).unwrap().release();
-    assert_eq!(seen(), []);
+    let empty = permit.split(0).unwrap();
 
-    // Each release path calls it after the units are free.
-    part.release();
+    let state = isize::try_from(Budget::ALLOCATION_BYTES).unwrap();
+    drop((budget, clone));
+    assert_eq!(kept(), state);
     drop(permit);
-    let mut credit = budget.credit(5);
-    credit.charge(20).unwrap();
-    credit.refund(20).unwrap();
-    drop(credit);
-    assert_eq!(seen(), [50, 100, 95, 100]);
+    assert_eq!(kept(), state);
+    drop(part);
+    assert_eq!(kept(), 0);
+    // An empty permit holds no unit. It can live on, and it uses no freed memory.
+    assert_eq!(empty.amount(), 0);
+    drop(empty);
+    assert_eq!(kept(), 0);
+}
 
-    record.budget.lock().unwrap().take();
+/// A caller can give the largest `u64` for "no limit". Each unit of the largest bound still counts.
+#[test]
+fn a_bound_above_the_largest_one_counts_as_the_largest_one() {
+    let budget = Budget::new(NonZeroU64::MAX);
+    let largest = (1 << 61) - 1;
+    assert_eq!((budget.bound(), budget.available()), (largest, largest));
+
+    let mut all = budget.reserve(largest).unwrap();
+    assert_eq!(budget.reserve(1).unwrap_err().available, 0);
+    all.split(largest - 1).unwrap().release();
+    assert_eq!(budget.available(), largest - 1);
+    drop(all);
+    assert_eq!(budget.available(), largest);
 }

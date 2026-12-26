@@ -105,23 +105,6 @@ unsafe extern "C" {
 #[cfg(linux_kernel)]
 pub(super) const SO_PEERCRED: c_int = 17;
 
-/// `struct ucred`: the process, user, and group of a peer.
-#[cfg(linux_kernel)]
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct Ucred {
-    pub(super) pid: c_int,
-    pub(super) uid: c_uint,
-    pub(super) gid: c_uint,
-}
-
-/// The size of `struct ucred`, as a `socklen_t`.
-#[cfg(linux_kernel)]
-pub(super) const UCRED_LEN: c_uint = 12;
-
-#[cfg(linux_kernel)]
-const _: () = assert!(size_of::<Ucred>() == UCRED_LEN as usize);
-
 /// The level of the options of a Unix-domain socket.
 #[cfg(target_vendor = "apple")]
 pub(super) const SOL_LOCAL: c_int = 0;

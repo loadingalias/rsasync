@@ -1,19 +1,16 @@
 //! The events of a mixed-mode run, with their identities, as a consumer sees them.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::assert_matches;
 use core::future::pending;
-use core::sync::atomic::{AtomicBool, Ordering as Order};
 use core::time::Duration;
 use std::sync::Mutex;
-use std::time::Instant as Now;
 
 use super::*;
 use crate::clock::NativeClock;
 use crate::driver::TcpOptions;
 use crate::runtime::Runtime;
-use crate::task::{Outcome, spawn_movable, timer};
+use crate::task::{JoinError, spawn_movable, timer};
 use crate::time::{Deadline, Suspend};
 
 /// A consumer that keeps each event.
@@ -39,8 +36,7 @@ async fn sleep(millis: u64) {
     timer(Deadline::at(later)).unwrap().await.unwrap();
 }
 
-/// A movable parent spawns a child on its worker, and then holds that worker until the child ran,
-/// so the other movable worker takes the child. The child waits for a timer and connects a TCP
+/// A movable child changes worker, waits for a timer and connects a TCP
 /// stream. A local task, a cancelled task, and a task that panics run beside them. The consumer
 /// sees each event with the identities of these tasks, of the operation, and of the workers.
 #[test]
@@ -52,29 +48,20 @@ fn a_consumer_sees_the_events_of_each_task_operation_timer_and_runtime_with_thei
     let mut handle = runtime.handle().unwrap();
     let parent = handle
         .spawn_movable(async move {
-            let ran = Arc::new(AtomicBool::new(false));
-            let child = {
-                let ran = Arc::clone(&ran);
-                spawn_movable(async move {
-                    ran.store(true, Order::Release);
-                    sleep(1).await;
-                    let stream = crate::movable::TcpStream::connect(address, TcpOptions::default())
-                        .unwrap()
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    drop(stream);
-                    (me(), worker().unwrap())
-                })
-                .unwrap()
-            };
-            let end = Now::now() + Duration::from_secs(5);
-            while !ran.load(Order::Acquire) && Now::now() < end {
-                core::hint::spin_loop();
-            }
-            let Outcome::Completed(child) = child.join().await else {
-                panic!("the child did not complete");
-            };
+            let child = spawn_movable(async move {
+                drop(crate::movable::tests::leave().await);
+                let moved = worker().unwrap();
+                sleep(1).await;
+                let stream = crate::movable::TcpStream::connect(address, TcpOptions::default())
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(stream);
+                (me(), moved)
+            })
+            .unwrap();
+            let child = child.await.unwrap();
             (me(), child)
         })
         .unwrap();
@@ -88,16 +75,14 @@ fn a_consumer_sees_the_events_of_each_task_operation_timer_and_runtime_with_thei
         })
         .unwrap();
     let cancelled = handle.spawn_movable(pending::<()>()).unwrap();
-    cancelled.cancel_handle().cancel();
+    cancelled.cancel();
     let panicked = handle.spawn_movable(async { panic!("a task that panics") }).unwrap();
-    let Outcome::Completed((parent, (child, moved))) = parent.join_blocking() else {
+    let Ok((parent, (child, moved))) = parent.join_blocking() else {
         panic!("the parent did not complete");
     };
-    let Outcome::Completed(local) = local.join_blocking() else {
-        panic!("the local task did not complete");
-    };
-    assert_matches!(cancelled.join_blocking(), Outcome::Cancelled);
-    assert_matches!(panicked.join_blocking(), Outcome::Panicked(_));
+    let local = local.join_blocking().unwrap();
+    assert_matches!(cancelled.join_blocking(), Err(JoinError::Cancelled));
+    assert_matches!(panicked.join_blocking(), Err(JoinError::Panicked(_)));
     drop(listener.accept().unwrap());
     drop(handle);
     drop(runtime.shutdown());

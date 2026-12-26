@@ -189,7 +189,7 @@ fn a_command_that_the_file_system_lacks_gives_unsupported() {
 /// The selector of a case, with room for the one-shot waits of `entries` entries. The first end of
 /// the pair is its wake, which no case writes.
 #[cfg(linux_kernel)]
-fn one_shots(entries: u32) -> (super::epoll::Selector, super::epoll::OneShots, [UnixStream; 2]) {
+fn one_shots(entries: usize) -> (super::epoll::Selector, super::epoll::OneShots, [UnixStream; 2]) {
     let (wake, writer) = UnixStream::pair().unwrap();
     let selector = super::epoll::Selector::new(std::os::fd::AsFd::as_fd(&wake)).unwrap();
     (selector, super::epoll::OneShots::new(entries).unwrap(), [wake, writer])

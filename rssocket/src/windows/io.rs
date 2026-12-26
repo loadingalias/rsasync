@@ -1,6 +1,6 @@
 //! The nonblocking datagram calls on a socket that the caller owns, on Windows.
 
-use core::ffi::{c_char, c_int};
+use core::ffi::c_int;
 use core::mem::{self, MaybeUninit};
 use core::net::SocketAddr;
 use core::ptr;
@@ -15,7 +15,8 @@ use super::sys::{
     UDP_RECV_MAX_COALESCED_SIZE, WSAEINVAL, WSAEMSGSIZE, WSAEOPNOTSUPP, WSAID_WSARECVMSG, WsaBuf, WsaMsg, WsaRecvMsg,
 };
 use crate::addr::{AF_INET, AF_INET6, SaFamily, SockAddrInet, SockAddrStorage};
-use crate::udp::{BATCH, Receive, Received, Refused, Transmit};
+use crate::option::{get, set};
+use crate::udp::{BATCH, Receive, Received, SendError, Transmit};
 
 /// The most bytes of a coalesced receive that [`set_uro`] asks for.
 const COALESCED: u32 = 65_535;
@@ -25,25 +26,25 @@ const COALESCED: u32 = 65_535;
 pub fn configure(socket: BorrowedSocket<'_>) -> io::Result<()> {
     let (ipv4, ipv6) = families(socket)?;
     if ipv4 {
-        set(socket, IPPROTO_IP, IP_ECN, 1)?;
-        set(socket, IPPROTO_IP, IP_PKTINFO, 1)?;
+        set(socket, IPPROTO_IP, IP_ECN, &1)?;
+        set(socket, IPPROTO_IP, IP_PKTINFO, &1)?;
     }
     if ipv6 {
-        set(socket, IPPROTO_IPV6, IPV6_ECN, 1)?;
-        set(socket, IPPROTO_IPV6, IPV6_PKTINFO, 1)?;
+        set(socket, IPPROTO_IPV6, IPV6_ECN, &1)?;
+        set(socket, IPPROTO_IPV6, IPV6_PKTINFO, &1)?;
     }
     Ok(())
 }
 
 /// Turns the don't-fragment option on, which path MTU discovery needs: a datagram above the path
-/// MTU is refused with [`Refused::TooLarge`].
+/// MTU is refused with [`SendError::TooLarge`].
 pub fn set_dont_fragment(socket: BorrowedSocket<'_>) -> io::Result<()> {
     let (ipv4, ipv6) = families(socket)?;
     if ipv4 {
-        set(socket, IPPROTO_IP, IP_DONTFRAGMENT, 1)?;
+        set(socket, IPPROTO_IP, IP_DONTFRAGMENT, &1)?;
     }
     if ipv6 {
-        set(socket, IPPROTO_IPV6, IPV6_DONTFRAG, 1)?;
+        set(socket, IPPROTO_IPV6, IPV6_DONTFRAG, &1)?;
     }
     Ok(())
 }
@@ -58,7 +59,7 @@ pub fn set_uro(socket: BorrowedSocket<'_>, on: bool) -> io::Result<()> {
         socket,
         IPPROTO_UDP,
         UDP_RECV_MAX_COALESCED_SIZE,
-        c_int::try_from(bytes).unwrap_or(c_int::MAX),
+        &c_int::try_from(bytes).unwrap_or(c_int::MAX),
     )
 }
 
@@ -70,7 +71,7 @@ pub fn set_uro(socket: BorrowedSocket<'_>, on: bool) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// `WouldBlock` when the socket has no room, a [`Refused`] payload, or another error of
+/// `WouldBlock` when the socket has no room, a [`SendError`] payload, or another error of
 /// `WSASendMsg`, for example `WSAEINVAL` for the CE codepoint, which the stack does not send.
 #[expect(unsafe_code, reason = "the message names memory that lives during the call")]
 pub fn send(socket: BorrowedSocket<'_>, transmit: &Transmit<'_>) -> io::Result<usize> {
@@ -321,8 +322,8 @@ impl Received {
     }
 }
 
-impl Refused {
-    /// The error of a send, with its [`Refused`] payload when it has one. `segmented` is whether
+impl SendError {
+    /// The error of a send, with its [`SendError`] payload when it has one. `segmented` is whether
     /// the send had a segment size. A completion backend that makes its own send gives the same
     /// error as [`send`].
     #[must_use]
@@ -331,12 +332,12 @@ impl Refused {
     }
 }
 
-/// A send error with its [`Refused`] payload when it has one.
+/// A send error with its [`SendError`] payload when it has one.
 fn refusal(error: io::Error, segmented: bool) -> io::Error {
     match error.raw_os_error() {
-        Some(WSAEMSGSIZE) => io::Error::new(io::ErrorKind::InvalidInput, Refused::TooLarge),
+        Some(WSAEMSGSIZE) => io::Error::new(io::ErrorKind::InvalidInput, SendError::TooLarge),
         Some(WSAEINVAL | WSAEOPNOTSUPP) if segmented => {
-            io::Error::new(io::ErrorKind::Unsupported, Refused::NoSegmentation)
+            io::Error::new(io::ErrorKind::Unsupported, SendError::NoSegmentation)
         }
         _ => error,
     }
@@ -368,72 +369,17 @@ fn peer(socket: BorrowedSocket<'_>) -> io::Result<SocketAddr> {
 
 /// The families that `socket` takes: IPv4 for an IPv4 socket, IPv6 for an IPv6 socket, and both
 /// for a dual-stack IPv6 socket.
-#[expect(
-    unsafe_code,
-    reason = "the stack writes the local address and an option into owned storage"
-)]
 fn families(socket: BorrowedSocket<'_>) -> io::Result<(bool, bool)> {
     // The provider of the socket gives its family also before a bind, where `getsockname` fails.
-    let mut info = sys::WsaProtocolInfoW::ZERO;
-    let mut len = c_int::try_from(size_of::<sys::WsaProtocolInfoW>()).unwrap_or(0);
-    // SAFETY: the storage and its length live during the call, and the stack writes at most `len`.
-    if unsafe {
-        sys::getsockopt(
-            socket.as_raw_socket(),
-            sys::SOL_SOCKET,
-            sys::SO_PROTOCOL_INFOW,
-            ptr::from_mut(&mut info).cast::<c_char>(),
-            &raw mut len,
-        )
-    } == SOCKET_ERROR
-    {
-        return Err(last_error());
-    }
+    let info: sys::WsaProtocolInfoW = get(socket, sys::SOL_SOCKET, sys::SO_PROTOCOL_INFOW)?;
     match SaFamily::try_from(info.address_family).unwrap_or(0) {
         AF_INET => Ok((true, false)),
-        AF_INET6 => {
-            let mut only: c_int = 0;
-            let mut only_len = c_int::try_from(size_of::<c_int>()).unwrap_or(0);
-            // SAFETY: the option and its length live during the call, and the stack writes at most
-            // `only_len`.
-            let result = unsafe {
-                sys::getsockopt(
-                    socket.as_raw_socket(),
-                    IPPROTO_IPV6,
-                    IPV6_V6ONLY,
-                    ptr::from_mut(&mut only).cast::<c_char>(),
-                    &raw mut only_len,
-                )
-            };
-            if result == SOCKET_ERROR {
-                return Err(last_error());
-            }
-            Ok((only == 0, true))
-        }
+        AF_INET6 => Ok((get::<c_int>(socket, IPPROTO_IPV6, IPV6_V6ONLY)? == 0, true)),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the socket is not an IP socket",
         )),
     }
-}
-
-/// Sets the `int` (`DWORD`) option `name` of `level`.
-#[expect(unsafe_code, reason = "the stack reads an option from owned storage")]
-pub(crate) fn set(socket: BorrowedSocket<'_>, level: c_int, name: c_int, value: c_int) -> io::Result<()> {
-    // SAFETY: the option lives during the call, and the stack reads `size_of::<c_int>()` bytes.
-    let result = unsafe {
-        sys::setsockopt(
-            socket.as_raw_socket(),
-            level,
-            name,
-            ptr::from_ref(&value).cast::<c_char>(),
-            c_int::try_from(size_of::<c_int>()).unwrap_or(0),
-        )
-    };
-    if result == SOCKET_ERROR {
-        return Err(last_error());
-    }
-    Ok(())
 }
 
 /// The size of a small structure, as a `DWORD`.

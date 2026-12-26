@@ -5,15 +5,13 @@
 use alloc::boxed::Box;
 use core::alloc::AllocError;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
 
 #[cfg(unix)]
 use super::queue::Queue;
-use super::{Completion, Driver, Resource, Shared};
-#[cfg(unix)]
+use super::{Consumer, Driver, Resource, Shared};
 use crate::driver::out_of_memory;
 use crate::memory::items;
 use crate::sync::{Arc, try_arc};
@@ -69,7 +67,7 @@ pub(crate) struct LocalTask {
     pub(crate) generation: u64,
 }
 
-/// The waiter of a home operation ([`Consumer::Home`](super::Consumer::Home)), or of a local receive
+/// The waiter of a home operation ([`Consumer::Home`]), or of a local receive
 /// of a stream that waits for its multishot receive with no operation.
 #[derive(Debug, Default)]
 pub(crate) enum Waiter {
@@ -96,6 +94,7 @@ impl Waiter {
 
     /// Wakes the waiter now: a task goes to the ready queue of the owner of this thread, with no
     /// atomic change, also during a turn of its driver.
+    #[inline]
     pub(crate) fn wake(self) {
         match self {
             Self::Task(task) => crate::task::wake_local(task),
@@ -108,8 +107,9 @@ impl Waiter {
 /// The consumers of the home operations of a driver: a waiter for each operation slot, which the
 /// driver makes at its start, so a wake needs no allocation.
 pub(super) struct Consumers {
-    /// A local type calls the driver: each operation that starts has its consumer at the home.
-    pub(super) calls: bool,
+    /// The consumer of each operation that starts now: at the home while a local type calls the
+    /// driver.
+    pub(super) consumer: Consumer,
     waiters: Box<[Waiter]>,
 }
 
@@ -117,12 +117,13 @@ impl Consumers {
     /// No waiter, for `operations` operation slots.
     pub(super) fn new(operations: u32) -> Result<Self, AllocError> {
         Ok(Self {
-            calls: false,
+            consumer: Consumer::Any,
             waiters: items(operations, |_| Waiter::None)?,
         })
     }
 
     /// Records the waiter of the home operation `id` ([`Waiter::set`]).
+    #[inline]
     pub(super) fn wait(&mut self, id: OpId, task: Option<LocalTask>, waker: &core::task::Waker) {
         if let Some(waiter) = self.waiters.get_mut(id.index() as usize) {
             waiter.set(task, waker);
@@ -130,6 +131,7 @@ impl Consumers {
     }
 
     /// Wakes the waiter of the home operation `id`, which ended.
+    #[inline]
     pub(super) fn wake(&mut self, id: OpId) {
         if let Some(waiter) = self.waiters.get_mut(id.index() as usize).map(core::mem::take) {
             waiter.wake();
@@ -157,17 +159,17 @@ impl Consumers {
 #[derive(Debug)]
 pub(crate) struct Cleanup {
     shared: Arc<Shared>,
-    index: u32,
-    generation: u32,
+    resource: Resource,
 }
 
 impl Cleanup {
-    fn new(shared: &Arc<Shared>, resource: Resource) -> Self {
+    /// The home of `resource`, a resource of the driver with the state `shared`, for the local type
+    /// that owns it.
+    pub(crate) fn new(shared: &Arc<Shared>, resource: Resource) -> Self {
         assert_eq!(shared.driver, resource.driver);
         Self {
             shared: Arc::clone(shared),
-            index: resource.index,
-            generation: resource.generation,
+            resource,
         }
     }
 
@@ -176,30 +178,26 @@ impl Cleanup {
     /// resource at its teardown, and nothing reads the record.
     pub(crate) fn post(self) {
         let closes = &self.shared.closes;
-        if let Some(word) = closes.words.get(self.index as usize) {
-            word.store(POSTED | u64::from(self.generation), Ordering::Relaxed);
+        if let Some(word) = closes.words.get(self.resource.index() as usize) {
+            word.store(POSTED | u64::from(self.resource.generation()), Ordering::Relaxed);
             closes.posted.store(true, Ordering::Release);
         }
     }
 
     /// The resource of the home.
-    pub(crate) fn resource(&self) -> Resource {
-        Resource {
-            driver: self.shared.driver,
-            index: self.index,
-            generation: self.generation,
-        }
+    pub(crate) const fn resource(&self) -> Resource {
+        self.resource
     }
 
     /// Records `mark` at the home, when a future of the record of the stream cannot reach the
     /// driver, in a turn of the driver: the next turn applies it ([`Driver::take_closes`]).
     pub(crate) fn post_mark(&self, mark: Mark) {
         let closes = &self.shared.closes;
-        if let Some(word) = closes.words.get(self.index as usize) {
+        if let Some(word) = closes.words.get(self.resource.index() as usize) {
             // A close of the resource that waits in the word keeps its mark. The next turn takes
             // each word before a new resource can take the slot, so the word holds no other
             // generation.
-            word.fetch_or(mark as u64 | u64::from(self.generation), Ordering::Relaxed);
+            word.fetch_or(mark as u64 | u64::from(self.resource.generation()), Ordering::Relaxed);
             closes.posted.store(true, Ordering::Release);
         }
     }
@@ -207,13 +205,6 @@ impl Cleanup {
 
 impl Driver {
     /// The home of `resource`, which this driver adopted, for the local type that owns it.
-    pub(crate) fn cleanup(&self, resource: Resource) -> Cleanup {
-        Cleanup::new(&self.shared, resource)
-    }
-}
-
-impl Completion {
-    /// The home of `resource`, which this operation made, for the local type that owns it.
     pub(crate) fn cleanup(&self, resource: Resource) -> Cleanup {
         Cleanup::new(&self.shared, resource)
     }
@@ -240,6 +231,9 @@ pub(crate) struct Home {
     /// message never names a closed descriptor, whose number another file could take.
     #[cfg(unix)]
     ring: OwnedFd,
+    /// Drop the charge after the duplicate descriptor if the driver could not unpin its pool.
+    #[cfg(linux_kernel)]
+    pub(super) fixed: crate::sync::Mutex<Option<Arc<crate::uring::FilePages>>>,
     shared: Arc<Shared>,
 }
 
@@ -261,27 +255,19 @@ pub(super) struct Wakes {
 }
 
 impl Wakes {
-    /// The home on `queue`, with a duplicate of its descriptor.
-    #[cfg(unix)]
-    pub(super) fn new(queue: &Queue, shared: &Arc<Shared>) -> io::Result<Self> {
+    /// The home on a queue. A Unix home has a duplicate of its descriptor, and a wake reaches the
+    /// home of a port with the wake packet of the port.
+    pub(super) fn new(#[cfg(unix)] queue: &Queue, shared: &Arc<Shared>) -> io::Result<Self> {
         let home = try_arc(Home {
+            #[cfg(unix)]
             ring: queue.duplicate()?,
+            #[cfg(linux_kernel)]
+            fixed: crate::sync::Mutex::new(None),
             shared: Arc::clone(shared),
         })
         .map_err(out_of_memory)?;
         Ok(Self {
             home,
-            sent: [const { None }; MESSAGES],
-        })
-    }
-
-    /// The home of a port, which a wake reaches with the wake packet of the port.
-    #[cfg(target_os = "windows")]
-    pub(super) fn new(shared: &Arc<Shared>) -> Result<Self, AllocError> {
-        Ok(Self {
-            home: try_arc(Home {
-                shared: Arc::clone(shared),
-            })?,
             sent: [const { None }; MESSAGES],
         })
     }
@@ -342,8 +328,7 @@ impl Driver {
                 .map_or(0, |word| word.swap(0, Ordering::Relaxed));
             let resource = Resource {
                 driver: self.resources.driver,
-                index: u32::try_from(index).unwrap_or(u32::MAX),
-                generation: u32::try_from(word & u64::from(u32::MAX)).unwrap_or_default(),
+                slot: (index as u64) << 32 | word & u64::from(u32::MAX),
             };
             // A close ends the wait of a receive and the interest of a send too.
             if word & POSTED != 0 {
@@ -359,7 +344,7 @@ impl Driver {
                 && let Some(word) = self.shared.closes.words.get(index)
             {
                 word.fetch_or(
-                    Mark::SendCancelled as u64 | u64::from(resource.generation),
+                    Mark::SendCancelled as u64 | u64::from(resource.generation()),
                     Ordering::Relaxed,
                 );
                 self.shared.closes.posted.store(true, Ordering::Release);
@@ -371,11 +356,11 @@ impl Driver {
     }
 
     /// Calls `f` with this driver in the mode of a call of a local type: each operation that
-    /// starts has its consumer at the home ([`Consumer::Home`](super::Consumer::Home)).
+    /// starts has its consumer at the home ([`Consumer::Home`]).
     pub(crate) fn home_call<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let before = core::mem::replace(&mut self.consumers.calls, true);
+        let before = core::mem::replace(&mut self.consumers.consumer, Consumer::Home);
         let output = f(self);
-        self.consumers.calls = before;
+        self.consumers.consumer = before;
         output
     }
 
@@ -396,7 +381,7 @@ impl Driver {
         let entry = Sqe::message(home.ring.as_raw_fd(), ARRIVED, 0, user_data);
         // SAFETY: a message names no memory. The entry of `index` keeps the descriptor of the
         // target open until the completion of the message.
-        if unsafe { self.queue.push(&entry, None) }.is_err() {
+        if unsafe { self.queue.push(entry, || None) }.is_err() {
             return Err(home);
         }
         self.wakes.sent[index] = Some(home);

@@ -14,7 +14,7 @@ use core::task::{Context, Poll, Waker};
 use std::panic::catch_unwind;
 
 use super::{
-    CancelHandle, JoinHandle, LocalOwner, Outcome, OwnerFailure, Reason, Refused, spawn_local, spawn_local_waiting,
+    CancelHandle, Error, JoinError, JoinHandle, LocalOwner, Reason, spawn_local, spawn_local_waiting, yield_now,
 };
 use crate::capacity::Budget;
 use crate::channel::oneshot;
@@ -23,26 +23,8 @@ fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 20).unwrap())
 }
 
-/// Gives `Pending` one time, after it wakes its own task, so the owner polls the other tasks.
-pub(crate) async fn yield_once() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            return Poll::Ready(());
-        }
-        yielded = true;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    })
-    .await;
-}
-
 /// Waits for the next wake of the task.
-#[cfg(all(
-    not(loom),
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(loom), local_io))]
 pub(crate) async fn next_wake() {
     let mut waited = false;
     poll_fn(|_| {
@@ -59,11 +41,7 @@ pub(crate) async fn next_wake() {
 /// Yields to the owner for about `time`, so it turns its driver, and the task polls again later.
 /// A wake of its own can poll the task again before the driver turns: a worker of the movable pool
 /// polls up to a full queue of tasks in one turn.
-#[cfg(all(
-    not(loom),
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(loom), local_io))]
 pub(crate) async fn wake_after(time: core::time::Duration) {
     let waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
     std::thread::spawn(move || {
@@ -81,10 +59,10 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
 #[test]
 fn construction_refuses_with_a_typed_reason() {
     let budget = budget();
-    assert_eq!(LocalOwner::new(&budget, 0).unwrap_err(), Refused::Zero);
-    assert_eq!(LocalOwner::new(&budget, (1 << 16) + 1).unwrap_err(), Refused::TooLarge);
+    assert_eq!(LocalOwner::new(&budget, 0).unwrap_err(), Error::Zero);
+    assert_eq!(LocalOwner::new(&budget, (1 << 16) + 1).unwrap_err(), Error::TooLarge);
     let small = Budget::new(NonZeroU64::new(16).unwrap());
-    assert_matches!(LocalOwner::new(&small, 1).unwrap_err(), Refused::Budget(_));
+    assert_matches!(LocalOwner::new(&small, 1).unwrap_err(), Error::Budget(_));
 }
 
 #[test]
@@ -105,7 +83,7 @@ fn a_refused_spawn_gives_the_future_back_with_its_reason() {
         // No free slot. The future comes back, and it still runs.
         let refused = spawn_local(async { 7 }).unwrap_err();
         assert_eq!(refused.reason(), Reason::NoSlot);
-        assert_eq!(refused.into_future().await, 7);
+        assert_eq!(refused.into_inner().await, 7);
     });
 }
 
@@ -121,8 +99,8 @@ fn the_waiting_form_spawns_after_a_slot_frees() {
         // The first task ends, and its slot goes to the waiting spawn.
         sender.send(()).unwrap();
         let second = waiting.await.unwrap();
-        assert_matches!(first.join().await, Outcome::Completed(()));
-        assert_matches!(second.join().await, Outcome::Completed(2));
+        assert_matches!(first.await, Ok(()));
+        assert_matches!(second.await, Ok(2));
     });
 }
 
@@ -154,14 +132,14 @@ fn a_waiting_spawn_that_the_budget_refuses_passes_its_wake_on() {
         let _rest = budget.reserve(budget.available() - (4 << 10)).unwrap();
         sender.send(()).unwrap();
         // The owner polls the first task, which ends, and its slot wakes the large spawn.
-        yield_once().await;
+        yield_now().await;
         assert_eq!(refused_wakes.get(), 1);
         let polled = refused.as_mut().poll(&mut Context::from_waker(&refused_waker));
         assert_matches!(polled, Poll::Ready(Err(refused)) if matches!(refused.reason(), Reason::Budget(_)));
         assert_eq!(next_wakes.get(), 1, "the refused spawn passes its wake to the next one");
         let second = next.await.unwrap();
-        assert_matches!(first.join().await, Outcome::Completed(()));
-        assert_matches!(second.join().await, Outcome::Completed(2));
+        assert_matches!(first.await, Ok(()));
+        assert_matches!(second.await, Ok(2));
     });
 }
 
@@ -174,13 +152,13 @@ fn a_dropped_join_handle_does_not_cancel_the_task() {
         let flag = Rc::clone(&done);
         drop(
             spawn_local(async move {
-                yield_once().await;
+                yield_now().await;
                 flag.set(true);
             })
             .unwrap(),
         );
         while !done.get() {
-            yield_once().await;
+            yield_now().await;
         }
     });
     assert!(done.get());
@@ -238,7 +216,7 @@ fn a_cancel_from_another_thread_drops_the_future_at_a_poll_boundary() {
             cancel.cancel();
             cancel_done.send(()).unwrap();
         });
-        assert_matches!(task.join().await, Outcome::Cancelled);
+        assert_matches!(task.await, Err(JoinError::Cancelled));
         canceller.join().unwrap();
     });
     assert!(!dropped_in_poll.load(Ordering::SeqCst));
@@ -251,12 +229,10 @@ fn an_output_stays_charged_until_it_is_joined() {
     let before = budget.available();
     owner.block_on(async {
         let task = spawn_local(async { [7_u8; 4096] }).unwrap();
-        yield_once().await;
+        yield_now().await;
         // The task ended, and its output waits for the join, charged.
         assert!(budget.available() <= before - 4096);
-        let Outcome::Completed(bytes) = task.join().await else {
-            panic!("the task completes");
-        };
+        let bytes = task.await.unwrap();
         assert_eq!(bytes[0], 7);
         assert_eq!(budget.available(), before);
     });
@@ -272,16 +248,16 @@ fn each_outcome_is_reported() {
         let shared = Rc::clone(&state);
         let completed = spawn_local(async move {
             shared.set(1);
-            yield_once().await;
+            yield_now().await;
             shared.get() + 1
         })
         .unwrap();
         let cancelled = spawn_local(pending::<()>()).unwrap();
-        cancelled.cancel_handle().cancel();
+        cancelled.cancel();
         let panicked = spawn_local(async { panic!("the task panics") }).unwrap();
-        assert_matches!(completed.join().await, Outcome::Completed(2));
-        assert_matches!(cancelled.join().await, Outcome::Cancelled);
-        assert_matches!(panicked.join().await, Outcome::Panicked(_));
+        assert_matches!(completed.await, Ok(2));
+        assert_matches!(cancelled.await, Err(JoinError::Cancelled));
+        assert_matches!(panicked.await, Err(JoinError::Panicked(_)));
     });
 
     // The root panics while a task is live.
@@ -294,7 +270,7 @@ fn each_outcome_is_reported() {
     }));
     assert!(ended.is_err());
     let task = kept.take().unwrap();
-    assert_matches!(task.join_blocking(), Outcome::OwnerFailed(OwnerFailure));
+    assert_matches!(task.join_blocking(), Err(JoinError::OwnerFailed));
     // The owner runs again after the failure.
     assert_eq!(owner.block_on(async { 3 }), 3);
 }
@@ -311,7 +287,7 @@ fn a_stale_wake_after_slot_reuse_does_not_poll_the_new_task() {
             Poll::Ready(())
         }))
         .unwrap();
-        assert_matches!(first.join().await, Outcome::Completed(()));
+        assert_matches!(first.await, Ok(()));
         // The second task takes the one slot, with the next generation.
         let polls = Rc::new(Cell::new(0));
         let count = Rc::clone(&polls);
@@ -320,11 +296,11 @@ fn a_stale_wake_after_slot_reuse_does_not_poll_the_new_task() {
             Poll::<()>::Pending
         }))
         .unwrap();
-        yield_once().await;
+        yield_now().await;
         assert_eq!(polls.get(), 1);
         kept.take().unwrap().wake();
-        yield_once().await;
-        yield_once().await;
+        yield_now().await;
+        yield_now().await;
         assert_eq!(polls.get(), 1);
     });
 }
@@ -349,10 +325,9 @@ fn block_on_cancels_each_live_task_before_it_returns() {
             let _guard = guard;
             pending::<()>().await;
         })
-        .unwrap()
     });
     assert!(dropped.get());
-    assert_matches!(task.join_blocking(), Outcome::Cancelled);
+    assert_matches!(task.unwrap().join_blocking(), Err(JoinError::Cancelled));
 }
 
 #[test]
@@ -363,7 +338,7 @@ fn a_wake_from_another_thread_reaches_a_local_task() {
         let (sender, mut receiver) = oneshot::channel::<u32>(&budget).unwrap();
         let task = spawn_local(async move { receiver.recv().await.unwrap() }).unwrap();
         let other = std::thread::spawn(move || sender.send(5));
-        assert_matches!(task.join().await, Outcome::Completed(5));
+        assert_matches!(task.await, Ok(5));
         other.join().unwrap().unwrap();
     });
 }
@@ -408,16 +383,16 @@ fn a_destructor_that_enters_the_owner_again_does_not_deadlock() {
         // The future drops after its output, in the poll of its task.
         let victim = spawn_local(pending::<()>()).unwrap();
         let task = spawn_local(reenters(true, Some(victim.cancel_handle()))).unwrap();
-        assert_matches!(task.join().await, Outcome::Completed(()));
-        assert_matches!(victim.join().await, Outcome::Cancelled);
+        assert_matches!(task.await, Ok(()));
+        assert_matches!(victim.await, Err(JoinError::Cancelled));
 
         // The future drops at its cancel, at the start of its next poll.
         let victim = spawn_local(pending::<()>()).unwrap();
         let task = spawn_local(reenters(false, Some(victim.cancel_handle()))).unwrap();
-        yield_once().await;
-        task.cancel_handle().cancel();
-        assert_matches!(task.join().await, Outcome::Cancelled);
-        assert_matches!(victim.join().await, Outcome::Cancelled);
+        yield_now().await;
+        task.cancel();
+        assert_matches!(task.await, Err(JoinError::Cancelled));
+        assert_matches!(victim.await, Err(JoinError::Cancelled));
 
         // The future drops at the cancel at the end of `block_on`.
         drop(spawn_local(reenters(false, None)).unwrap());
@@ -427,7 +402,7 @@ fn a_destructor_that_enters_the_owner_again_does_not_deadlock() {
     let failed = catch_unwind(AssertUnwindSafe(|| {
         owner.block_on(async {
             drop(spawn_local(reenters(false, None)).unwrap());
-            yield_once().await;
+            yield_now().await;
             panic!("the root panics");
         })
     }));
@@ -468,13 +443,13 @@ fn a_panic_in_the_drop_of_one_task_does_not_skip_the_others() {
             spawn_local(PanicsOnDrop).unwrap(),
             spawn_local(pending::<()>()).unwrap(),
         ];
-        yield_once().await;
+        yield_now().await;
         tasks
     });
     let [first, panicked, last] = tasks.map(JoinHandle::join_blocking);
-    assert_matches!(first, Outcome::Cancelled);
-    assert_matches!(panicked, Outcome::Panicked(_));
-    assert_matches!(last, Outcome::Cancelled);
+    assert_matches!(first, Err(JoinError::Cancelled));
+    assert_matches!(panicked, Err(JoinError::Panicked(_)));
+    assert_matches!(last, Err(JoinError::Cancelled));
     drop(panicked);
     assert_eq!(budget.available(), free);
 
@@ -491,14 +466,14 @@ fn a_panic_in_the_drop_of_one_task_does_not_skip_the_others() {
                 spawn_local(PanicsOnDrop).unwrap(),
                 spawn_local(pending::<()>()).unwrap(),
             ]);
-            yield_once().await;
+            yield_now().await;
             panic!("the root panics");
         })
     }));
     std::panic::set_hook(hook);
     assert!(failed.is_err());
     for task in kept.take() {
-        assert_matches!(task.join_blocking(), Outcome::OwnerFailed(OwnerFailure));
+        assert_matches!(task.join_blocking(), Err(JoinError::OwnerFailed));
     }
     assert_eq!(budget.available(), free);
 }
@@ -507,9 +482,9 @@ fn a_panic_in_the_drop_of_one_task_does_not_skip_the_others() {
 fn the_debug_of_a_panic_holds_no_payload() {
     let budget = budget();
     let mut owner = LocalOwner::new(&budget, 1).unwrap();
-    let outcome = owner.block_on(async { spawn_local(async { panic!("secret 7f3a") }).unwrap().join().await });
+    let outcome = owner.block_on(async { spawn_local(async { panic!("secret 7f3a") }).unwrap().await });
     let debug = format!("{outcome:?}");
-    assert_matches!(outcome, Outcome::Panicked(_));
+    assert_matches!(outcome, Err(JoinError::Panicked(_)));
     assert!(!debug.contains("7f3a"), "{debug}");
 }
 
@@ -545,8 +520,8 @@ fn a_task_that_loops_on_ready_channel_operations_yields_at_its_budget() {
             })
             .unwrap();
             let second = spawn_local(async move { seen.set(Some(completed.get())) }).unwrap();
-            assert_matches!(looper.join().await, Outcome::Completed(()));
-            assert_matches!(second.join().await, Outcome::Completed(()));
+            assert_matches!(looper.await, Ok(()));
+            assert_matches!(second.await, Ok(()));
         }
     });
     assert_eq!(seen.get(), Some(BUDGET));
@@ -610,11 +585,16 @@ struct Record {
 impl super::owner::Park for Record {
     type Error = !;
 
-    fn drive(&mut self, _local: &super::owner::Local, _next: super::owner::Next) -> Result<bool, Self::Error> {
-        Ok(false)
+    fn drive(&mut self, _local: &super::owner::Local) -> Result<(), Self::Error> {
+        Ok(())
     }
 
-    fn park(&mut self, _local: &super::owner::Local, until: Option<crate::clock::Until>) -> Result<(), Self::Error> {
+    fn park(
+        &mut self,
+        _local: &super::owner::Local,
+        until: Option<crate::clock::Until>,
+        _awaited: super::owner::Awaited,
+    ) -> Result<(), Self::Error> {
         let until = until.expect("an owner whose task waits for a timer parks with a limit");
         let deadline = self.waiting.get().expect("the task names the deadline before it waits");
         self.parks.push((until.instant, deadline));
@@ -635,10 +615,7 @@ fn the_owner_parks_at_most_until_the_deadline_and_the_coarsening_of_the_next_tim
     let thread = crate::sync::thread::current();
     let home = super::slot::Home::new(
         thread,
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(local_io)]
         None,
     );
     let local = Rc::new(super::owner::Local::new(&budget, 1, home, 0).unwrap());
@@ -677,13 +654,20 @@ fn a_timer_never_fires_early_and_wakes_its_parked_owner() {
     for late in owner.block_on(wake_for_timers(clock, resolution, Rc::default())) {
         assert!(late < core::time::Duration::from_secs(1), "{late:?}");
     }
+
+    // A sleep counts from its call, and its end can be no instant of the clock.
+    let start = clock.now();
+    owner.block_on(async { super::sleep(resolution).unwrap().await.unwrap() });
+    assert!(clock.now().duration_since(start).unwrap() >= resolution);
+    let forever = owner.block_on(async { super::sleep(core::time::Duration::MAX).map(drop) });
+    assert_eq!(forever, Err(super::TimerError::Storage(crate::timer::Reason::Range)));
 }
 
 /// A waker that makes a timer when a timer wakes it, and keeps what `timer` gave. Then it wakes
 /// the root future.
 struct MakesTimer {
     deadline: crate::time::Deadline,
-    made: std::sync::Mutex<Option<Result<(), super::TimerRefused>>>,
+    made: std::sync::Mutex<Option<Result<(), super::TimerError>>>,
     root: Waker,
 }
 
@@ -725,7 +709,7 @@ fn a_waker_that_makes_a_timer_while_the_owner_fires_its_timers_gets_a_refusal() 
         })
         .await
     });
-    assert_eq!(made, Err(super::TimerRefused::NoTimers));
+    assert_eq!(made, Err(super::TimerError::NoTimers));
 }
 
 /// A drop of a timer cancels it: its place is free for the next timer, and its deadline wakes no
@@ -760,12 +744,12 @@ fn a_cancelled_timer_frees_its_place_and_wakes_nothing() {
             })
         })
         .unwrap();
-        yield_once().await;
+        yield_now().await;
         // The storage has one place, and the cancel freed it.
         super::timer(soon(6)).unwrap().await.unwrap();
         assert_eq!(polls.get(), 1);
-        task.cancel_handle().cancel();
-        assert_matches!(task.join().await, Outcome::Cancelled);
+        task.cancel();
+        assert_matches!(task.await, Err(JoinError::Cancelled));
     });
 }
 
@@ -779,8 +763,8 @@ fn a_kept_waker_and_cancel_handle_keep_their_charge_until_they_drop() {
     let (waker, cancel) = owner.block_on(async {
         let task = spawn_local(poll_fn(|cx| Poll::Ready(cx.waker().clone()))).unwrap();
         let cancel = task.cancel_handle();
-        match task.join().await {
-            Outcome::Completed(waker) => (waker, cancel),
+        match task.await {
+            Ok(waker) => (waker, cancel),
             _ => panic!("the task completes"),
         }
     });
@@ -802,7 +786,7 @@ fn an_owner_or_a_spawn_that_the_allocator_refuses_keeps_no_charge_and_no_memory(
     let budget = budget();
     let refusals = each_refusal(|| LocalOwner::new(&budget, 2).map(drop));
     assert!(!refusals.is_empty());
-    assert!(refusals.iter().all(|refusal| *refusal == (Refused::Allocation, 0)));
+    assert!(refusals.iter().all(|refusal| *refusal == (Error::Allocation, 0)));
     assert_eq!(budget.available(), 1 << 20);
 
     let mut owner = LocalOwner::new(&budget, 2).unwrap();
@@ -812,7 +796,7 @@ fn an_owner_or_a_spawn_that_the_allocator_refuses_keeps_no_charge_and_no_memory(
         assert!(!refusals.is_empty());
         for ((refused, available), held) in refusals {
             assert_eq!((refused.reason(), available, held), (Reason::Allocation, before, 0));
-            assert_eq!(refused.into_future().await, 7);
+            assert_eq!(refused.into_inner().await, 7);
         }
     });
 }

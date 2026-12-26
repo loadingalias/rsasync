@@ -14,10 +14,8 @@
 //! calls.
 
 #[cfg(target_vendor = "apple")]
-use core::ffi::c_long;
-use core::ffi::{c_char, c_int, c_void};
-#[cfg(linux_kernel)]
-use core::ffi::{c_long, c_uint};
+use core::ffi::c_short;
+use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 #[cfg(target_vendor = "apple")]
 use core::mem::{offset_of, size_of};
 
@@ -71,6 +69,17 @@ unsafe extern "C" {
     pub(in crate::driver) fn connect(sockfd: c_int, addr: *const c_void, addrlen: u32) -> c_int;
     /// `int fcntl(int, int, ...)`.
     pub(in crate::driver) fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    /// `int poll(struct pollfd *, nfds_t, int)` (`sys/poll.h`), with `nfds_t` an `unsigned int`.
+    pub(super) fn poll(fds: *mut PollFd, nfds: c_uint, timeout: c_int) -> c_int;
+}
+
+/// `struct pollfd` (`sys/poll.h`).
+#[cfg(target_vendor = "apple")]
+#[repr(C)]
+pub(super) struct PollFd {
+    pub(super) fd: c_int,
+    pub(super) events: c_short,
+    pub(super) revents: c_short,
 }
 
 /// The commands of `fcntl` that set the descriptor flags and the file status flags, the flag of a
@@ -81,6 +90,8 @@ pub(super) const F_SETFD: c_int = 2;
 pub(in crate::driver) const F_SETFL: c_int = 4;
 #[cfg(target_vendor = "apple")]
 pub(super) const FD_CLOEXEC: c_int = 1;
+#[cfg(all(target_vendor = "apple", replay_io))]
+pub(super) const F_DUPFD_CLOEXEC: c_int = 67;
 #[cfg(target_vendor = "apple")]
 pub(in crate::driver) const O_NONBLOCK: c_int = 0x4;
 
@@ -230,6 +241,9 @@ impl Statfs {
 
 #[cfg(target_vendor = "apple")]
 const _: () = {
+    assert!(size_of::<PollFd>() == 8);
+    assert!(offset_of!(PollFd, events) == 4);
+    assert!(offset_of!(PollFd, revents) == 6);
     assert!(size_of::<Statfs>() == 2168);
     assert!(offset_of!(Statfs, f_bsize) == 0);
     assert!(offset_of!(Statfs, f_fstypename) == 72);
@@ -270,14 +284,16 @@ pub(super) const SO_ERROR: c_int = 4;
 pub(super) const SO_ERROR: c_int = 0x1007;
 
 pub(super) const ENOENT: i32 = 2;
+/// A handled signal ended the call.
+pub(super) const EINTR: i32 = 4;
 /// No process has the ID: a registration of the exit of a process that ended.
 #[cfg(target_vendor = "apple")]
 pub(super) const ESRCH: i32 = 3;
-pub(super) const EINVAL: i32 = 22;
+pub(crate) const EINVAL: i32 = 22;
 #[cfg(linux_kernel)]
-pub(super) const EAGAIN: i32 = 11;
+pub(crate) const EAGAIN: i32 = 11;
 #[cfg(target_vendor = "apple")]
-pub(super) const EAGAIN: i32 = 35;
+pub(crate) const EAGAIN: i32 = 35;
 #[cfg(linux_kernel)]
 pub(super) const ENOBUFS: i32 = 105;
 #[cfg(target_vendor = "apple")]
@@ -287,9 +303,9 @@ pub(super) const ENOBUFS: i32 = 55;
 #[cfg(target_vendor = "apple")]
 pub(super) const ENOMEM: i32 = 12;
 #[cfg(linux_kernel)]
-pub(super) const EINPROGRESS: i32 = 115;
+pub(crate) const EINPROGRESS: i32 = 115;
 #[cfg(target_vendor = "apple")]
-pub(super) const EINPROGRESS: i32 = 36;
+pub(crate) const EINPROGRESS: i32 = 36;
 /// A file system with no such command of `fcntl` gives `ENOTTY`. The job gives `ENOTSUP` for it,
 /// which `std::io` reads as `Unsupported`. A range above the largest offset gives `EFBIG`.
 #[cfg(target_vendor = "apple")]

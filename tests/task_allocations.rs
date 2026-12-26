@@ -25,7 +25,7 @@ use std::alloc::System;
 use std::thread;
 
 use rsasync::capacity::Budget;
-use rsasync::task::{LocalOwner, Outcome, Reason, Refused, spawn_local};
+use rsasync::task::{Error, LocalOwner, Reason, spawn_local};
 
 /// Counts the allocations of each thread, and refuses each one while `REFUSE` is set.
 struct Counting;
@@ -104,7 +104,7 @@ fn a_wake_from_another_thread_allocates_nothing() {
             Poll::Pending
         }))
         .unwrap();
-        assert_matches!(task.join().await, Outcome::Completed(0));
+        assert_matches!(task.await, Ok(0));
     });
 }
 
@@ -138,7 +138,7 @@ fn a_refusal_report_completes_under_an_allocator_that_refuses_each_request() {
     let made = LocalOwner::new(&budget, 4);
     let written = made.as_ref().err().map(|refused| write!(text, "{refused} {refused:?}"));
     REFUSE.set(false);
-    assert_matches!(made, Err(Refused::Allocation));
+    assert_matches!(made, Err(Error::Allocation));
     assert_eq!(written, Some(Ok(())));
 
     let mut owner = LocalOwner::new(&budget, 1).unwrap();
@@ -203,7 +203,7 @@ fn a_selected_hook_adds_no_allocation() {
                     value
                 })
                 .unwrap();
-                assert_matches!(task.join().await, Outcome::Completed(_));
+                assert_matches!(task.await, Ok(_));
             }
         });
         ALLOCATIONS.get() - before

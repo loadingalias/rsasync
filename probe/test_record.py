@@ -62,6 +62,31 @@ def build_records():
 
 
 class Evidence(unittest.TestCase):
+    def test_udp_verdict_needs_coalesced_delivery_and_every_verified_segment(self):
+        check = runpy.run_path(str(Path(__file__).with_name("udp.py")))["check"]
+        row = dict(burst="gro", rate=10, window=30, warmup=5, mode="multi", active=dict(drops=0),
+                   ready=dict(backend="IoUring", shot="Multi", charged_bytes=40),
+                   senders=[dict(sent=11200, lag_p99_ns_by_half=[5000, 7000])],
+                   result=dict(verified=11200, measured=9600, charged_bytes=40, drain_ns=0,
+                               completions=[0] * 31 + [350], p99=100, p999=120))
+        check(row, 1, True)
+        for bad, reason in [(dict(completions=[11200] + [0] * 31), "GRO"),
+                            (dict(completions=[0] * 31 + [349]), "segments"),
+                            (dict(measured=11200), "measured count")]:
+            with self.assertRaisesRegex(ValueError, reason):
+                check(dict(row, result=dict(row["result"], **bad)), 1, True)
+
+    def test_udp_cpu_savings_cannot_override_a_tail_loss_or_an_incomplete_series(self):
+        compare = runpy.run_path(str(Path(__file__).with_name("udp.py")))["compare"]
+        base = dict(cpu_ns=10, bytes_per_core_s=120000000000, p999=100, socket=0)
+        faster = dict(base, cpu_ns=8, bytes_per_core_s=150000000000)
+        self.assertTrue(compare([(faster, base)] * 12)["qualifies"])
+        loss = compare([(dict(faster, p999=120), base)] * 12)
+        self.assertFalse(loss["qualifies"])
+        self.assertEqual(loss["metrics"]["p999"]["outcome"], "loss")
+        with self.assertRaisesRegex(ValueError, "twelve"):
+            compare([(faster, base)] * 11)
+
     def test_a_missing_or_reordered_pair_cannot_give_a_comparison(self):
         rows = [dict(started=i, mode="children" if i % 4 in (0, 3) else "floor") for i in range(24)]
         with self.assertRaisesRegex(ValueError, "twelve"):
@@ -373,23 +398,33 @@ class Evidence(unittest.TestCase):
 
 
 def reject_bad_echoes(probe):
-    """Drive the real client against a peer that reads every request but loses the final reply."""
-    for end, cause in [(b"", "replies outstanding"), (b"Z", "in a reply"), (bytes(1024), "differs")]:
+    """Reject a lost, partial, corrupt or replayed reply in the real client."""
+    for size, end, cause in [(1024, b"", "replies outstanding"), (1024, b"Z", "in a reply"),
+                             (1024, bytes(1024), "differs"), (64, None, "differs"), (4096, None, "differs")]:
+        rate = "saturate" if size == 4096 else "30"
         with socket.create_server(("127.0.0.1", 0)) as listener:
             listener.settimeout(8)
             port = listener.getsockname()[1]
             with recorder["process"](probe, "client", "--target", f"127.0.0.1:{port}",
-                                     "--workers", "1", "--connections", "1", "--rate", "30",
+                                     "--workers", "1", "--connections", "1", "--rate", rate,
                                      "--warmup", "0", "--window", "1", "--seed", "1",
+                                     *([] if size == 1024 else ["--bytes", str(size)]),
                                      stdout=-1, stderr=-1) as client:
                 peer, _ = listener.accept()
                 with peer:
                     peer.settimeout(8)
                     with peer.makefile("rb") as stream:
-                        requests = stream.read(1024 * 128)
-                    if len(requests) < 2048 or len(requests) % 1024:
+                        if rate == "saturate":
+                            first = stream.read(size)
+                            peer.sendall(first)
+                            requests = first + stream.read(size)
+                        else:
+                            requests = stream.read(size * 128)
+                    if len(requests) < 2 * size or len(requests) % size:
                         raise ValueError("the client did not send complete requests")
-                    peer.sendall(requests[:-1024] + end)
+                    # Replay the previous complete frame. A fixed payload would hide this defect.
+                    prefix = b"" if rate == "saturate" else requests[:-size]
+                    peer.sendall(prefix + (requests[-2 * size:-size] if end is None else end))
                 stdout, stderr = client.communicate(timeout=5)
                 if not client.returncode or stdout or cause not in stderr.decode():
                     raise ValueError(f"invalid echo verdict {stdout!r} {stderr!r}")

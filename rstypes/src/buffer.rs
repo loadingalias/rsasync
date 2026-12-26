@@ -14,7 +14,8 @@
 //! - A [`Lease`] freezes the initialized bytes of a buffer, or lends the bytes of a different
 //!   owner, for example a `bytes::Bytes`. Its views share the backing with no copy, and the last
 //!   lease or view that drops releases the backing. [`Backing::freeze_prefix`] freezes only the
-//!   first bytes of a backing, and the rest of its region stays writable for the next receive.
+//!   first bytes of a backing. [`Backing::split_prefix`] keeps both regions writable.
+//!   [`Backing::discard_prefix`] keeps only the rest.
 //! - A [`Pool`] gives slots of one size as backings, with no allocation, and charges all of them
 //!   to a budget. The last backing, lease, or view of a slot returns it to the pool, on any thread.
 //!
@@ -243,13 +244,15 @@ pub struct Release(Hook);
 /// What the drop of a backing does.
 #[derive(Debug)]
 enum Hook {
+    /// Frees the region, which is the whole heap block of a `Vec<u8>` with its pointer and its capacity.
+    Vec,
     /// Calls the hook of the caller, from [`Release::new`], with the region of the backing.
     Caller {
         data: *const (),
         release: unsafe fn(*const (), NonNull<u8>, usize),
     },
     /// Gives back one count of the owner that the parts of the region share: a pool slot, from
-    /// [`Pool::acquire`], or the `Arc` of the lease of a split, from [`Backing::freeze_prefix`].
+    /// [`Pool::acquire`], or the `Arc` of a split from [`Backing::split_prefix`].
     /// The count names its owner, not the address of the region, so an empty tail at the end of a
     /// slot keeps that slot. A later lease or split of the backing moves or copies the count, with
     /// no allocation.
@@ -366,7 +369,7 @@ impl Backing {
     #[must_use]
     pub const fn lease_layout(&self) -> Option<Layout> {
         match self.release.0 {
-            Hook::Caller { .. } => Some(const { crate::sync::arc_layout::<Self>() }),
+            Hook::Vec | Hook::Caller { .. } => Some(const { crate::sync::arc_layout::<Self>() }),
             Hook::Shared(_) => None,
         }
     }
@@ -400,26 +403,67 @@ impl Backing {
     /// assert_eq!(next.bytes(), b"NEXT");
     /// assert_eq!(next.as_ptr(), record.as_ptr().wrapping_add(7));
     /// ```
-    #[expect(
-        unsafe_code,
-        reason = "the rest of the region starts after the frozen prefix, and only the new backing uses it"
-    )]
-    pub fn freeze_prefix(mut self, len: usize) -> Result<(Lease, Self), Self> {
+    pub fn freeze_prefix(self, len: usize) -> Result<(Lease, Self), Self> {
+        self.split_prefix(len).map(|(head, tail)| (Lease::from(head), tail))
+    }
+
+    /// Splits off exactly `len` initialized bytes. Each part owns only its own writable region.
+    /// The second part keeps the remaining initialized bytes and spare capacity.
+    /// The parts share the allocation and its release hook as in [`Self::freeze_prefix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the original backing if `len` exceeds its initialized length.
+    #[expect(unsafe_code, reason = "the split stays inside the backing or at its end")]
+    pub fn split_prefix(self, len: usize) -> Result<(Self, Self), Self> {
         let Some(rest) = self.initialized.checked_sub(len) else {
             return Err(self);
         };
-        let (ptr, capacity) = (self.ptr, self.capacity);
-        // The lease covers exactly the prefix, so no shared reference covers the rest.
-        self.initialized = len;
-        let shared = Shared::from(self);
-        // SAFETY: `len` is at most the initialized bytes, which are at most the capacity, so the rest
-        // starts in the region or at its end.
+        let (ptr, capacity, allocation_size) = (self.ptr, self.capacity, self.allocation_size);
+        let owner = Shared::from(self);
+        // SAFETY: len <= initialized <= capacity. The two new owners can write disjoint bytes.
         let start = unsafe { ptr.add(len) };
-        // SAFETY: the rest is in the allocation of `shared`, after the prefix that the lease covers.
-        // The backing that owned it is now `shared`, which writes nothing, so only the new backing
-        // uses the rest.
-        let tail = unsafe { shared.tail(start, capacity - len, rest) };
-        Ok((Lease::of(shared, ptr, len), tail))
+        let head = Self {
+            ptr,
+            capacity: len,
+            initialized: len,
+            allocation_size,
+            release: Release(Hook::Shared(owner.clone())),
+        };
+        let tail = Self {
+            ptr: start,
+            capacity: capacity - len,
+            initialized: rest,
+            allocation_size,
+            release: Release(Hook::Shared(owner)),
+        };
+        Ok((head, tail))
+    }
+
+    /// Discards the first `len` initialized bytes with no copy. The backing keeps the remaining
+    /// initialized bytes and spare capacity of the same allocation.
+    /// The only owner of a [`Pool`] slot stays its only owner, with no count.
+    /// A backing from a different source allocates its reference count as in [`Self::freeze_prefix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the original backing if `len` exceeds its initialized length.
+    #[expect(unsafe_code, reason = "the new start stays inside the backing or at its end")]
+    #[inline]
+    pub fn discard_prefix(self, len: usize) -> Result<Self, Self> {
+        let Some(rest) = self.initialized.checked_sub(len) else {
+            return Err(self);
+        };
+        let (ptr, capacity, allocation_size) = (self.ptr, self.capacity, self.allocation_size);
+        let owner = Shared::from(self);
+        Ok(Self {
+            // SAFETY: len <= initialized <= capacity.
+            ptr: unsafe { ptr.add(len) },
+            capacity: capacity - len,
+            initialized: rest,
+            allocation_size,
+            release: Release(Hook::Shared(owner)),
+        })
     }
 }
 
@@ -451,8 +495,8 @@ impl Shared {
         // SAFETY: the backing does not drop, so the read hook is the one owner of its count.
         match unsafe { ptr::read(&raw const backing.release.0) } {
             Hook::Shared(shared) => Ok(shared),
-            // The read hook of the caller is two plain values, so the backing keeps its hook.
-            Hook::Caller { .. } => Err(ManuallyDrop::into_inner(backing)),
+            // The other hooks are plain values, so the backing keeps its hook.
+            Hook::Vec | Hook::Caller { .. } => Err(ManuallyDrop::into_inner(backing)),
         }
     }
 }
@@ -465,55 +509,35 @@ impl Shared {
             Self::Heap(backing) => backing.allocation_size(),
         }
     }
-
-    /// A backing of the `capacity` bytes at `ptr`, with the first `initialized` of them
-    /// initialized, which holds one more count of this owner. Its drop gives the count back.
-    ///
-    /// # Safety
-    ///
-    /// The region is in the allocation of the owner, after each byte that a lease of the owner
-    /// covers, and only the new backing uses it.
-    #[expect(
-        unsafe_code,
-        reason = "the new backing holds one more count of the owner of its region"
-    )]
-    unsafe fn tail(&self, ptr: NonNull<u8>, capacity: usize, initialized: usize) -> Backing {
-        let release = Release(Hook::Shared(self.clone()));
-        // SAFETY: the count keeps the allocation alive, and the caller gives a region of it that
-        // only the new backing uses. The count drops on any thread.
-        unsafe { Backing::from_raw_parts(ptr, capacity, initialized, self.allocation_size(), release) }
-    }
-}
-
-/// Frees the heap block of a `Vec<u8>` that became a [`Backing`].
-///
-/// # Safety
-///
-/// `ptr` and `capacity` are from a `Vec<u8>` that nothing dropped, and nothing uses them after
-/// this call.
-#[expect(
-    unsafe_code,
-    reason = "the Vec form frees its block with the pointer and the capacity of that Vec"
-)]
-unsafe fn release_vec(_: *const (), ptr: NonNull<u8>, capacity: usize) {
-    // SAFETY: the caller gives the pointer and the capacity of a `Vec<u8>` that nothing dropped.
-    // The `Vec` documentation says that its reported capacity "can even be used to manually free
-    // the memory allocated by a `Vec`". A length of zero drops no element.
-    drop(unsafe { Vec::from_parts(ptr, 0, capacity) });
 }
 
 impl From<Vec<u8>> for Backing {
-    #[expect(
-        unsafe_code,
-        reason = "the backing takes the heap block of a Vec that it does not drop"
-    )]
     fn from(vec: Vec<u8>) -> Self {
-        let (ptr, len, capacity) = vec.into_parts();
-        // SAFETY: the `Vec` owned `capacity` bytes at `ptr`, and the first `len` of them are
-        // initialized (the `Vec` documentation, "Guarantees"). `into_parts` gave them up, so only
-        // the backing uses them. `release_vec` frees them with the pointer and the capacity of that
-        // `Vec`, and the global allocator allows this on any thread.
-        unsafe { Self::from_raw_parts(ptr, capacity, len, capacity, Release::new(ptr::null(), release_vec)) }
+        let (ptr, initialized, capacity) = vec.into_parts();
+        Self {
+            ptr,
+            capacity,
+            initialized,
+            allocation_size: capacity,
+            release: Release(Hook::Vec),
+        }
+    }
+}
+
+/// Gives the `Vec<u8>` of a backing back, with the same bytes and no allocation.
+impl TryFrom<Backing> for Vec<u8> {
+    /// The backing, unchanged: it does not have the whole heap block of a `Vec<u8>` or a `Box<[u8]>`.
+    type Error = Backing;
+
+    #[expect(unsafe_code, reason = "the heap block goes back to a Vec")]
+    fn try_from(backing: Backing) -> Result<Self, Backing> {
+        if !matches!(backing.release.0, Hook::Vec) {
+            return Err(backing);
+        }
+        let backing = ManuallyDrop::new(backing);
+        // SAFETY: the pointer and the capacity are those of a `Vec<u8>` (`Hook::Vec`), and the first
+        // `initialized` bytes are initialized. The backing does not drop, so this `Vec` is their one owner.
+        Ok(unsafe { Self::from_parts(backing.ptr, backing.initialized, backing.capacity) })
     }
 }
 
@@ -537,14 +561,18 @@ impl AsRef<[u8]> for Backing {
 }
 
 impl Drop for Backing {
-    #[expect(unsafe_code, reason = "the drop is the one call of the release hook")]
+    #[expect(unsafe_code, reason = "the drop is the one release of the region")]
     fn drop(&mut self) {
-        // A shared count drops with the field, after this call.
-        if let Hook::Caller { data, release } = self.release.0 {
+        match self.release.0 {
+            // SAFETY: the pointer and the capacity are those of a `Vec<u8>`, and nothing uses the block
+            // after this drop. A length of zero drops no element.
+            Hook::Vec => drop(unsafe { Vec::from_parts(self.ptr, 0, self.capacity) }),
             // SAFETY: `from_raw_parts` requires that a call of the hook with `ptr` and `capacity`
             // releases the region on any thread. This drop is the only call, and nothing uses the
             // region after it.
-            unsafe { release(data, self.ptr, self.capacity) };
+            Hook::Caller { data, release } => unsafe { release(data, self.ptr, self.capacity) },
+            // The count drops with the field, after this call.
+            Hook::Shared(_) => {}
         }
     }
 }
@@ -707,13 +735,20 @@ impl Lease {
     /// A lease of the bytes at `range` of this lease, for example `4..9` or `..n`, with no copy.
     /// It keeps the whole backing alive. Gives `None` if `range` is not in this lease.
     pub fn view<R: SliceIndex<[u8], Output = [u8]>>(&self, range: R) -> Option<Self> {
-        let view = self.bytes().get(range)?;
-        Some(Self {
-            owner: self.owner.clone(),
-            // The view keeps the provenance of the lease.
-            ptr: self.ptr.with_addr(NonNull::from(view).addr()),
-            len: view.len(),
-        })
+        let mut view = self.clone();
+        view.narrow(range).map(|()| view)
+    }
+
+    /// Keeps only the bytes at `range` of this lease, in place, for example `n..` after a header of `n`
+    /// bytes. It changes no count, unlike a [`view`](Self::view) that replaces its lease. Gives `None`
+    /// and changes nothing if `range` is not in this lease.
+    #[must_use = "`None` means that the lease did not change"]
+    #[inline]
+    pub fn narrow<R: SliceIndex<[u8], Output = [u8]>>(&mut self, range: R) -> Option<()> {
+        let kept = NonNull::from(self.bytes().get(range)?);
+        // The pointer keeps the provenance of the lease.
+        (self.ptr, self.len) = (self.ptr.with_addr(kept.addr()), kept.len());
+        Some(())
     }
 
     /// Lends the bytes that `owner` gives through `AsRef<[u8]>`, with no copy, for example the bytes
@@ -891,7 +926,7 @@ impl From<&'static [u8]> for Lease {
 // them. A writable rest can hold the last count of the slot, and then the slot returns only after
 // the rest drops. So nothing writes the bytes that a lease covers while it lives, and a rest
 // writes only its own bytes. Each lease covers `len` bytes from `ptr`, in bytes of its owner
-// that a backing froze: `From` and `Backing::freeze_prefix` take them, and `view` takes a
+// that a backing froze: `From` and `Backing::freeze_prefix` take them, and `narrow` keeps a
 // sub-slice of them. A move of a lease copies the `Arc` pointer, the raw pointer of the pool and
 // the index of the slot, or nothing for a static region, so the region does not move.
 unsafe impl Buffer for Lease {
@@ -1032,7 +1067,7 @@ mod pool;
 
 #[cfg(feature = "std")]
 pub use pool::LocalPool;
-pub use pool::{Arena, Arm, Pool, PoolEmpty, PoolRefused};
+pub use pool::{Arena, Arm, Pool, PoolEmpty, PoolError};
 
 #[cfg(test)]
 mod tests;

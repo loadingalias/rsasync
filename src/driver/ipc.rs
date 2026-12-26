@@ -7,7 +7,7 @@
 //! listener has the rules of a [`TcpListener`](super::TcpListener). A named pipe has no
 //! half-close.
 
-#[cfg(target_vendor = "apple")]
+#[cfg(unix)]
 use core::ffi::c_int;
 #[cfg(unix)]
 use core::ptr;
@@ -27,16 +27,16 @@ use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(unix)]
-use rssocket::SockAddrStorage;
-#[cfg(unix)]
 use rssocket::sys::SOCK_STREAM;
+#[cfg(unix)]
+use rssocket::{SockAddrStorage, option};
 #[cfg(unix)]
 use sys::{EADDRINUSE, EAGAIN, EBUSY, ECONNREFUSED, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, EPERM};
 
 #[cfg(unix)]
 use super::Medium;
 use super::tcp::{self, Closed, ReadHalf, WriteHalf};
-use super::{Driver, Held, Kind, Operation, Refused, Resource, Tag};
+use super::{Driver, Held, Kind, Operation, Refused, Resource};
 use crate::table::OpId;
 
 #[cfg(unix)]
@@ -61,26 +61,9 @@ const OWNER_ONLY: u16 = 0o600;
 /// [`Driver::send`], [`Driver::send_vectored`], and [`Driver::shutdown_write`] take it, with the
 /// rules of a TCP stream for a dropped, forgotten, or cancelled operation.
 ///
-/// A request and its reply over an IPC stream, with `run` as in
-/// [`Operation`](super::Operation):
+/// A request and its reply over an IPC stream:
 ///
 /// ```no_run
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use rsasync::buffer::{Backing, Buffer as _, Lease};
 /// use rsasync::driver::{Config, Driver, Stale};
@@ -89,35 +72,35 @@ const OWNER_ONLY: u16 = 0o600;
 /// let path = std::env::temp_dir().join("service.sock");
 /// // The socket file has mode 0600. A file that a closed listener left is replaced.
 /// let bind = driver.bind_ipc(&path, Stale::Replace)?;
-/// let mut listener = run(&mut driver, bind)???;
+/// let mut listener = driver.block_on(bind)???;
 ///
 /// let connect = driver.connect_ipc(&path)?;
-/// let mut client = run(&mut driver, connect)???;
+/// let mut client = driver.block_on(connect)???;
 /// let accept = driver.accept_ipc(&mut listener)?;
-/// let mut server = run(&mut driver, accept)???;
+/// let mut server = driver.block_on(accept)???;
 /// // The kernel recorded the user and the process of the client at its connect.
 /// assert_eq!(driver.ipc_peer(&server)?.process(), Some(std::process::id()));
 ///
 /// let send = driver.send(&mut client, Lease::from(b"ping".to_vec()))?;
-/// let (sent, _lease) = run(&mut driver, send)??;
+/// let (sent, _lease) = driver.block_on(send)??;
 /// assert_eq!(sent?, 4);
 /// let receive = driver.recv(&mut server, Backing::from(Vec::with_capacity(64)))?;
-/// let (received, buffer) = run(&mut driver, receive)??;
+/// let (received, buffer) = driver.block_on(receive)??;
 /// assert_eq!((received?, buffer.bytes()), (4, &b"ping"[..]));
 ///
 /// for stream in [client, server] {
 ///     let close = driver.close_ipc(stream)?;
-///     run(&mut driver, close)??;
+///     driver.block_on(close)??;
 /// }
 /// let close = driver.close_ipc_listener(listener)?;
-/// run(&mut driver, close)??;
+/// driver.block_on(close)??;
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Debug)]
 pub struct IpcStream {
-    read: ReadHalf,
-    write: WriteHalf,
+    read: ReadHalf<[(); 0]>,
+    write: WriteHalf<[(); 0]>,
 }
 
 /// The output of a bind of an IPC listener.
@@ -139,8 +122,8 @@ pub(crate) fn ipc_connected(result: i32, held: &mut Held) -> Option<io::Result<I
 impl IpcStream {
     fn new(resource: Resource) -> Self {
         Self {
-            read: ReadHalf { resource },
-            write: WriteHalf { resource },
+            read: ReadHalf::new(resource),
+            write: WriteHalf::new(resource),
         }
     }
 
@@ -165,6 +148,12 @@ impl AsMut<ReadHalf> for IpcStream {
 impl AsMut<WriteHalf> for IpcStream {
     fn as_mut(&mut self) -> &mut WriteHalf {
         &mut self.write
+    }
+}
+
+impl AsRef<WriteHalf> for IpcStream {
+    fn as_ref(&self) -> &WriteHalf {
+        &self.write
     }
 }
 
@@ -347,8 +336,7 @@ impl Driver {
         &mut self,
         listener: &'a mut IpcListener,
     ) -> Result<Operation<'a, io::Result<IpcStream>>, Refused<()>> {
-        let completion = self.begin_accept(listener.resource)?;
-        Ok(Operation::new(completion, ipc_connected))
+        self.begin_accept(listener.resource, ipc_connected)
     }
 
     /// The OS identity of the peer of `stream`. For an accepted stream, it is the process that
@@ -442,9 +430,7 @@ impl Driver {
 
     /// Records an operation of `kind` that ends at once, with no submission.
     fn begin_now(&mut self, kind: Kind) -> Result<OpId, Refused<()>> {
-        let tag = Tag::new(None, kind);
-        self.open(tag, 0, (), |()| Held::default())
-            .map_err(|(reason, value)| Refused { reason, value })
+        self.open(self.tag(None, kind), 0, (), |(), _| ())
     }
 
     /// Ends the operation `id` with the socket of `made` and the lock of a listener, which the
@@ -511,7 +497,13 @@ use super::iocp::sys::ERROR_NOT_ENOUGH_MEMORY as NOT_ENOUGH_MEMORY;
 /// place, the client also stays for the next accept, and this accept gives `OutOfMemory`. With no
 /// new instance, the listener waits with one instance fewer, and the next accept makes it again.
 #[cfg(target_os = "windows")]
-pub(super) fn accepted(held: &mut Held, tag: Tag, result: i32, abandoned: bool, resources: &mut super::Resources) {
+pub(super) fn accepted(
+    held: &mut Held,
+    tag: super::Tag,
+    result: i32,
+    abandoned: bool,
+    resources: &mut super::Resources,
+) {
     let Some(listener) = tag.resource.filter(|_| result >= 0 && !abandoned) else {
         return;
     };
@@ -574,61 +566,32 @@ fn new_instance(resources: &mut super::Resources, listener: Resource) -> Option<
 
 /// The OS identity of the peer of the connected socket `fd`, from `SO_PEERCRED`.
 #[cfg(linux_kernel)]
-#[expect(
-    unsafe_code,
-    reason = "the kernel writes one `struct ucred` that lives during the call"
-)]
 pub(super) fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
-    let (mut credentials, mut len) = (sys::Ucred::default(), sys::UCRED_LEN);
-    // SAFETY: the kernel writes at most `len` bytes into `credentials`, which is a `struct ucred`
-    // that lives during the call, and the length into `len`.
-    let result = unsafe {
-        rssocket::sys::getsockopt(
-            fd.as_raw_fd(),
-            rssocket::sys::SOL_SOCKET,
-            sys::SO_PEERCRED,
-            (&raw mut credentials).cast(),
-            &raw mut len,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // The kernel gives the process 0 for a peer in a process namespace that this one cannot see.
+    // `struct ucred`: the process, the user, and the group.
+    let [process, user, group]: [c_int; 3] = option::get(fd, rssocket::sys::SOL_SOCKET, sys::SO_PEERCRED)?;
     Ok(Peer {
-        user: credentials.uid,
-        group: credentials.gid,
-        process: (credentials.pid > 0).then(|| credentials.pid.cast_unsigned()),
+        user: user.cast_unsigned(),
+        group: group.cast_unsigned(),
+        // The kernel gives 0 for a peer in a process namespace that this one cannot see.
+        process: (process > 0).then(|| process.cast_unsigned()),
     })
 }
 
 /// The OS identity of the peer of the connected socket `fd`: its user and group from
 /// `getpeereid`, and its process from `LOCAL_PEERPID`.
 #[cfg(target_vendor = "apple")]
-#[expect(unsafe_code, reason = "the kernel writes integers that live during the calls")]
+#[expect(unsafe_code, reason = "the kernel writes integers that live during the call")]
 pub(super) fn peer(fd: BorrowedFd<'_>) -> io::Result<Peer> {
     let (mut user, mut group) = (0, 0);
     // SAFETY: the kernel writes one `uid_t` and one `gid_t`, which live during the call.
     if unsafe { sys::getpeereid(fd.as_raw_fd(), &raw mut user, &raw mut group) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let (mut process, mut len): (c_int, u32) = (0, 4);
-    // SAFETY: the kernel writes at most `len` bytes into `process`, which is a `pid_t` that lives
-    // during the call, and the length into `len`.
-    let result = unsafe {
-        rssocket::sys::getsockopt(
-            fd.as_raw_fd(),
-            sys::SOL_LOCAL,
-            sys::LOCAL_PEERPID,
-            (&raw mut process).cast(),
-            &raw mut len,
-        )
-    };
-    // The system has no process for a peer that closed its socket.
-    let process = match result {
-        0 => Some(process.cast_unsigned()),
-        _ if last_errno() == sys::ENOTCONN => None,
-        _ => return Err(io::Error::last_os_error()),
+    let process = match option::get::<c_int>(fd, sys::SOL_LOCAL, sys::LOCAL_PEERPID) {
+        Ok(process) => Some(process.cast_unsigned()),
+        // The system has no process for a peer that closed its socket.
+        Err(error) if error.raw_os_error() == Some(sys::ENOTCONN) => None,
+        Err(error) => return Err(error),
     };
     Ok(Peer { user, group, process })
 }

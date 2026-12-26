@@ -35,7 +35,7 @@ use core::mem::{offset_of, size_of};
 
 pub(crate) use rssocket::sys::{
     Guid, IPPROTO_IPV6, IPV6_V6ONLY, SIO_GET_EXTENSION_FUNCTION_POINTER, SO_PROTOCOL_INFOW, SOCK_DGRAM, SOCKET_ERROR,
-    SOL_SOCKET, Socket, WSAIoctl, WsaBuf, WsaProtocolInfoW, bind, getpeername, getsockname, getsockopt, setsockopt,
+    SOL_SOCKET, Socket, WSAIoctl, WsaBuf, WsaProtocolInfoW, bind, getpeername, getsockname, setsockopt,
 };
 
 /// `HANDLE`.
@@ -86,16 +86,6 @@ pub(crate) struct WsaData {
     pub(crate) description_and_status: [u8; 257 + 129],
 }
 
-/// `struct linger` (`winsock2.h`): the value of [`SO_LINGER`].
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Linger {
-    /// Not 0: the close waits for the output, for at most `l_linger` seconds.
-    pub(crate) l_onoff: u16,
-    /// The time of the wait, in seconds. 0 with `l_onoff` set resets the connection at the close.
-    pub(crate) l_linger: u16,
-}
-
 /// `IO_STATUS_BLOCK` (`wdm.h`): the NT status of a call, a union with a pointer, and its
 /// information.
 #[repr(C)]
@@ -142,7 +132,6 @@ const _: () = {
     assert!(size_of::<IoStatusBlock>() == 16);
     assert!(size_of::<FileCompletionInformation>() == 16);
     assert!(offset_of!(FileCompletionInformation, key) == 8);
-    assert!(size_of::<Linger>() == 4);
     assert!(size_of::<Overlapped>() == 32);
     assert!(offset_of!(Overlapped, internal_high) == 8);
     assert!(offset_of!(Overlapped, offset) == 16);

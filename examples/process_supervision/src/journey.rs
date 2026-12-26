@@ -1,22 +1,17 @@
 //! The steps of the example. Each step gives one line for each outcome.
 
 use core::error::Error;
-use core::future::{Future, join, poll_fn};
-use core::num::NonZeroU32;
-use core::pin::pin;
-use core::task::Poll;
+use core::future::join;
 use core::time::Duration;
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, ExitStatus, Stdio};
 
 use rsasync::buffer::{Backing, Buffer as _, Lease};
-use rsasync::clock::NativeClock;
 use rsasync::driver::{ChildOptions, End, Escalation, Signal, Tree};
 use rsasync::local::{self, Child, PipeReader, PipeWriter};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::{Outcome, timer};
-use rsasync::time::{Deadline, Suspend};
+use rsasync::task::{First, select, sleep};
 
 /// One line of the input of a child: 16 bytes.
 const LINE: &[u8] = b"0123456789abcde\n";
@@ -44,16 +39,10 @@ const CHILDREN: [(&str, &str); 2] = [
 pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let runtime = Runtime::builder().local_workers(1).build()?;
     let mut handle = runtime.handle()?;
-    let task = handle
-        .spawn_on(WorkerId::new(0), || async {
-            supervise().await.map_err(|error| error.to_string())
-        })
-        .map_err(|refused| format!("the spawn refused: {:?}", refused.reason()))?;
-    let lines = match task.join_blocking() {
-        Outcome::Completed(lines) => lines?,
-        other => return Err(format!("the task ended with {other:?}").into()),
-    };
-    for line in lines {
+    let task = handle.spawn_on(WorkerId::new(0), || async {
+        supervise().await.map_err(|error| error.to_string())
+    })?;
+    for line in task.join_blocking()?? {
         writeln!(out, "{line}")?;
     }
     let report = runtime.shutdown();
@@ -72,9 +61,9 @@ pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
 /// The steps of the task.
 async fn supervise() -> Result<Vec<String>, Box<dyn Error>> {
     let mut lines = Vec::new();
-    // The first interrupt goes to the stream. From the second one on, the default action ends the
-    // process, also when the stop is stuck.
-    let mut interrupt = local::signal(Signal::INTERRUPT, Escalation::At(NonZeroU32::MIN.saturating_add(1)))?;
+    // The first interrupt goes to the stream. The second one ends the process, also when the stop is
+    // stuck.
+    let mut interrupt = local::signal(Signal::INTERRUPT, Escalation::After(1))?;
     lines.push(String::from(
         "interrupt: the stream of SIGINT is ready, and a second SIGINT ends the process",
     ));
@@ -111,9 +100,8 @@ async fn supervise() -> Result<Vec<String>, Box<dyn Error>> {
         "interrupt: kill -s INT sent SIGINT to this process, and the stream reported it",
     ));
 
-    let clock = NativeClock::new(Suspend::Pauses)?;
     for (name, mut child) in children {
-        lines.push(stop(&mut child, &clock, name).await?);
+        lines.push(stop(&mut child, name).await?);
         child.close()?;
     }
     Ok(lines)
@@ -147,13 +135,8 @@ async fn exchange(child: &mut Child, input: &Lease) -> Result<(Backing, Backing)
 }
 
 /// Sends each byte of `input`, and then closes `stdin`: the child then reads the end of its input.
-/// A send can take part of its bytes, so the next send starts after them, with no copy.
 async fn feed(mut stdin: PipeWriter, input: &Lease) -> Result<(), Box<dyn Error>> {
-    let mut rest = input.clone();
-    while !rest.bytes().is_empty() {
-        let (sent, lease) = stdin.send(rest)?.await?;
-        rest = lease.view(sent?..).ok_or("a send gave a count larger than its bytes")?;
-    }
+    stdin.send_all(input.clone())?.await?.0?;
     stdin.close()?.await?;
     Ok(())
 }
@@ -176,10 +159,9 @@ async fn drain(mut output: PipeReader, capacity: usize) -> Result<Backing, Box<d
 
 /// Sends `SIGTERM` to the tree of `child`, and waits for its exit until the deadline. At the
 /// deadline, it kills the tree and waits for that exit. Gives the line of the outcome.
-async fn stop(child: &mut Child, clock: &NativeClock, name: &str) -> Result<String, Box<dyn Error>> {
+async fn stop(child: &mut Child, name: &str) -> Result<String, Box<dyn Error>> {
     child.signal_tree(Signal::TERMINATE)?;
-    let deadline = Deadline::at(clock.now().checked_add(STOP_DEADLINE)?);
-    match select(child.wait(), timer(deadline)?).await {
+    match select(child.wait(), sleep(STOP_DEADLINE)?).await {
         First::Left(status) => Ok(format!(
             "stop: the child that {name} SIGTERM ended by signal {} before the deadline of {STOP_DEADLINE:?}",
             signal(status??)?
@@ -201,24 +183,4 @@ fn signal(status: ExitStatus) -> Result<i32, String> {
     status
         .signal()
         .ok_or_else(|| format!("the child exited by itself, with {status}"))
-}
-
-/// What [`select`] gives: the output of the future that was ready first.
-enum First<A, B> {
-    Left(A),
-    Right(B),
-}
-
-/// Polls `left` and then `right` in one task, and gives the first output. The other future drops
-/// with the call: a dropped wait leaves the exit of the child to the next wait, and a dropped timer
-/// is cancelled.
-async fn select<A: Future, B: Future>(left: A, right: B) -> First<A::Output, B::Output> {
-    let (mut left, mut right) = (pin!(left), pin!(right));
-    poll_fn(|cx| {
-        if let Poll::Ready(output) = left.as_mut().poll(cx) {
-            return Poll::Ready(First::Left(output));
-        }
-        right.as_mut().poll(cx).map(First::Right)
-    })
-    .await
 }

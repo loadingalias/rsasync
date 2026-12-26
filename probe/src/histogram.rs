@@ -28,6 +28,14 @@ impl Default for Histogram {
 }
 
 impl Histogram {
+    /// Starts a new sample in the same storage.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear(&mut self) {
+        self.counts.fill(0);
+        self.total = 0;
+        self.max = 0;
+    }
+
     /// Records `value`.
     pub(crate) fn record(&mut self, value: u64) {
         if let Some(count) = self.counts.get_mut(index(value)) {
@@ -96,6 +104,20 @@ fn upper(index: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::Histogram;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warmup_does_not_change_the_timed_count_percentiles_or_maximum() {
+        let mut latency = Histogram::default();
+        latency.record(1);
+        latency.record(1_000_000);
+        latency.clear();
+        latency.record(100);
+        assert_eq!(
+            (latency.total(), latency.percentile(1, 2), latency.max()),
+            (1, 100, 100)
+        );
+    }
 
     /// Each percentile is the true value of its rank or at most 1/128 above it, from the exact
     /// values below 256 to `u64::MAX`.

@@ -23,56 +23,52 @@ use super::{Driver, Half, Operation, Reason, Refused, Resource};
 /// operation at a time, and the bytes of a dropped receive go to the next receive. A receive gives
 /// 0 at the end of the stream: after the close of each write end.
 ///
-/// A send, the close of the writer, and the receives until the end of the stream, with `run` as in
-/// [`Operation`]:
+/// On Unix, send bytes, close the writer and receive until the stream ends.
+/// On Windows, [`std::io::pipe`] gives synchronous handles. Recover the handle or use a [child's output](super::Child).
 ///
-#[cfg_attr(unix, doc = "```")]
-#[cfg_attr(not(unix), doc = "```ignore")]
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
+/// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use std::os::fd::OwnedFd;
-///
-/// use rsasync::buffer::{Backing, Buffer as _, Lease};
 /// use rsasync::driver::{Config, Driver};
 ///
 /// let mut driver = Driver::new(Config::new())?;
 /// let (read, write) = std::io::pipe()?;
-/// let mut reader = driver.adopt_reader(OwnedFd::from(read))?;
-/// let mut writer = driver.adopt_writer(OwnedFd::from(write))?;
+/// #[cfg(windows)]
+/// {
+///     use std::io::{Read, Write};
+///     use rsasync::driver::Reason;
+///     let refused = driver.adopt_reader(read.into()).unwrap_err();
+///     assert_eq!(refused.reason(), Reason::Unsupported);
+///     let mut reader = std::io::PipeReader::from(refused.into_inner());
+///     let mut bytes = [0; 5];
+///     (&write).write_all(b"hello")?;
+///     reader.read_exact(&mut bytes)?;
+///     assert_eq!(&bytes, b"hello");
+/// }
+/// #[cfg(unix)]
+/// {
+///     use rsasync::buffer::{Backing, Buffer as _, Lease};
+///     let mut reader = driver.adopt_reader(read.into())?;
+///     let mut writer = driver.adopt_writer(write.into())?;
 ///
-/// let send = driver.send(&mut writer, Lease::from(b"hello".to_vec()))?;
-/// let (sent, _lease) = run(&mut driver, send)??;
-/// assert_eq!(sent?, 5);
-/// let close = driver.close_writer(writer)?;
-/// run(&mut driver, close)??;
+///     let send = driver.send(&mut writer, Lease::from(b"hello".to_vec()))?;
+///     let (sent, _lease) = driver.block_on(send)??;
+///     assert_eq!(sent?, 5);
+///     let close = driver.close_writer(writer)?;
+///     driver.block_on(close)??;
 ///
-/// let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-/// let (received, buffer) = run(&mut driver, receive)??;
-/// assert_eq!((received?, buffer.bytes()), (5, &b"hello"[..]));
-/// let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-/// let (end, _buffer) = run(&mut driver, receive)??;
-/// assert_eq!(end?, 0, "the end of the stream");
+///     let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+///     let (received, buffer) = driver.block_on(receive)??;
+///     assert_eq!((received?, buffer.bytes()), (5, &b"hello"[..]));
+///     let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+///     let (end, _buffer) = driver.block_on(receive)??;
+///     assert_eq!(end?, 0, "the end of the stream");
+/// }
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Debug)]
 pub struct PipeReader {
-    pub(super) read: ReadHalf,
+    pub(super) read: ReadHalf<[(); 0]>,
 }
 
 impl PipeReader {
@@ -94,7 +90,7 @@ impl PipeReader {
 /// `ERROR_NO_DATA`, which is `BrokenPipe` too.
 #[derive(Debug)]
 pub struct PipeWriter {
-    pub(super) write: WriteHalf,
+    pub(super) write: WriteHalf<[(); 0]>,
 }
 
 impl PipeWriter {
@@ -141,7 +137,7 @@ impl Driver {
     pub fn adopt_reader(&mut self, end: End) -> Result<PipeReader, Refused<End>> {
         let resource = self.adopt_pipe(end, Half::Read)?;
         Ok(PipeReader {
-            read: ReadHalf { resource },
+            read: ReadHalf::new(resource),
         })
     }
 
@@ -160,7 +156,7 @@ impl Driver {
     pub fn adopt_writer(&mut self, end: End) -> Result<PipeWriter, Refused<End>> {
         let resource = self.adopt_pipe(end, Half::Write)?;
         Ok(PipeWriter {
-            write: WriteHalf { resource },
+            write: WriteHalf::new(resource),
         })
     }
 
@@ -191,14 +187,13 @@ impl Driver {
 
     /// Check and register the direction that the caller requests.
     fn adopt_pipe(&mut self, end: End, half: Half) -> Result<Resource, Refused<End>> {
-        let refuse = |reason, value| Err(Refused { reason, value });
         let end = match checked(end, half == Half::Read) {
             Ok(end) => end,
-            Err((reason, end)) => return refuse(reason, end),
+            Err((reason, end)) => return Refused::err(reason, end),
         };
         self.resources
             .adopt_pipe(end, half)
-            .or_else(|(reason, end)| refuse(reason, end))
+            .or_else(|(reason, end)| Refused::err(reason, end))
     }
 }
 

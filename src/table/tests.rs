@@ -4,7 +4,7 @@ use core::assert_matches;
 use core::cell::RefCell;
 use core::num::NonZeroU64;
 
-use super::{Cause, Event, Full, Outcome, Request, Shape, Table, Taken};
+use super::{Cause, Event, Outcome, Request, Shape, Table, Taken};
 use crate::capacity::{Budget, Permit};
 
 /// `ENOENT`, `EALREADY`, and `ECANCELED` (`include/uapi/asm-generic/errno-base.h` and `errno.h`).
@@ -29,6 +29,10 @@ impl Log {
 /// The resources of a test operation: a buffer and its charge. Its drop records the release.
 #[derive(Debug)]
 pub(crate) struct Recorded {
+    #[cfg_attr(
+        any(loom, not(linux_kernel)),
+        expect(dead_code, reason = "only the tests of the ring read it")
+    )]
     pub(crate) buffer: Vec<u8>,
     _charge: Permit,
     log: Log,
@@ -204,29 +208,6 @@ fn each_cancel_result_waits_for_the_completion_of_its_target() {
     }
 }
 
-/// A full table refuses the operation with a typed reason and gives back its resources.
-#[test]
-fn a_full_table_refuses_and_returns_the_resources() {
-    let (log, budget) = (Log::default(), budget());
-    let mut table = Table::new(1).unwrap();
-    let first = table.begin(Recorded::new(&log, &budget, Vec::new()), Shape::Single);
-    let Err(Full(second)) = table.begin(Recorded::new(&log, &budget, b"second".to_vec()), Shape::Single) else {
-        panic!("a full table accepts no operation");
-    };
-    assert_eq!(second.buffer, b"second");
-    assert!(log.take().is_empty());
-    drop((first, second));
-
-    let Err(Full(resources)) = Table::new(0)
-        .unwrap()
-        .begin(Recorded::new(&log, &budget, Vec::new()), Shape::Single)
-    else {
-        panic!("a table with no slot accepts no operation");
-    };
-    drop(resources);
-    assert_eq!(log.take(), ["released", "released"]);
-}
-
 /// Each shape of the terminal-event table releases its resources once, at its own terminal
 /// event, and the table refuses an event that has no row.
 #[test]
@@ -250,6 +231,40 @@ fn each_shape_releases_its_resources_once_at_its_terminal_event() {
     apply(table.complete(id.user_data(), done(1)), &log);
     drop(table.claim(id));
     assert_eq!(log.take(), ["unclassified", "ready", "released"]);
+}
+
+/// The release notice can race the consumer of a send. A late duplicate after slot reuse must
+/// never retire the lease of the next generation.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_notice_matches_only_its_send_generation_in_either_order() {
+    let mut table = Table::new(2).unwrap();
+    let mut previous = None;
+    for claim_first in [true, false, true] {
+        let loan = table.begin((), Shape::Notice).unwrap();
+        let send = table.begin((), Shape::ZeroCopy).unwrap();
+        if let Some(old) = previous {
+            assert_eq!(table.take_notice(old), None);
+        }
+        assert_eq!(table.take_notice(send), None);
+        table.arm_notice(send, loan);
+        assert_eq!(table.complete(send.user_data(), more(3)), Outcome::Ready);
+        assert!(table.busy());
+        assert_eq!(table.running().count(), 0);
+        if claim_first {
+            assert_eq!(table.claim(send).unwrap().result, 3);
+            assert_eq!(table.begin((), Shape::Single), None);
+        }
+        assert_eq!(table.take_notice(send), Some(loan));
+        assert_eq!(table.take_notice(send), None);
+        if !claim_first {
+            assert_eq!(table.claim(send).unwrap().result, 3);
+        }
+        assert_eq!(table.complete(loan.user_data(), done(0)), Outcome::Ready);
+        table.claim(loan).unwrap();
+        assert!(!table.busy());
+        previous = Some(send);
+    }
 }
 
 /// A table that drops keeps each resource that the kernel can still use: those of a running

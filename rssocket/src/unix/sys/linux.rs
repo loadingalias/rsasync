@@ -133,6 +133,9 @@ pub const SO_LINGER: c_int = 13;
 /// `SO_REUSEPORT`: sockets of one user can bind the same address, and the kernel spreads the
 /// connections or datagrams between them.
 pub const SO_REUSEPORT: c_int = 15;
+/// `SO_INCOMING_CPU`: the CPU where the last packet of a connection arrived. A listener of a
+/// `SO_REUSEPORT` group with this option gets the connections that arrive on its CPU (Linux 6.2).
+pub const SO_INCOMING_CPU: c_int = 49;
 /// `IPPROTO_TCP` (`include/uapi/linux/in.h`), the level of the TCP options.
 pub const IPPROTO_TCP: c_int = 6;
 /// `TCP_NODELAY` (`include/uapi/linux/tcp.h`): send small segments at once, with no Nagle delay.
@@ -186,6 +189,9 @@ pub const MSG_CTRUNC: c_int = 0x8;
 pub const MSG_TRUNC: c_int = 0x20;
 /// `MSG_DONTWAIT`: the call does not block.
 pub const MSG_DONTWAIT: c_int = 0x40;
+/// `MSG_NOSIGNAL`: a send to a closed peer raises no `SIGPIPE`.
+#[cfg(feature = "ktls")]
+pub const MSG_NOSIGNAL: c_int = 0x4000;
 
 /// `EINTR`.
 pub const EINTR: c_int = 4;

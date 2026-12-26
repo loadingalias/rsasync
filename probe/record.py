@@ -10,6 +10,7 @@ import platform
 import re
 import select
 import socket
+from statistics import fmean, stdev
 import subprocess
 import sys
 import time
@@ -22,6 +23,38 @@ def output(*args):
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
+
+
+def quiet(data):
+    """Wait at most 90 seconds for less than 1% of one CPU busy over five seconds."""
+    def work():
+        fields = [int(v) for v in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+        return sum(fields[:3] + fields[5:])
+    data["idle_busy_seconds"] = []
+    for _ in range(18):
+        before = work()
+        time.sleep(5)
+        busy = (work() - before) / os.sysconf("SC_CLK_TCK")
+        data["idle_busy_seconds"].append(busy)
+        if busy < 0.05:
+            return
+    raise ValueError("host did not become quiet")
+
+
+def margin(values):
+    require(len(values) == 12, "expected twelve observations")
+    return 2.201 * stdev(values) / math.sqrt(12)
+
+
+def interval(ratios, threshold):
+    """Give each pair one vote. Larger ratios favor the candidate."""
+    require(all(math.isfinite(r) and r > 0 for r in ratios), "expected positive finite ratios")
+    logs = [math.log(r) for r in ratios]
+    radius = margin(logs)
+    center = fmean(logs)
+    low, high = math.exp(center - radius), math.exp(center + radius)
+    outcome = "pass" if low >= threshold else "loss" if high < threshold else "inconclusive"
+    return dict(r=math.exp(center), low=low, high=high, outcome=outcome)
 
 
 @contextmanager

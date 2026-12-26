@@ -4,12 +4,11 @@
 or a telemetry library. The consumer makes its own spans and metrics from them. The runtime has no
 dependency on a telemetry library.
 
-The hook needs the `hook` feature, which is off by default, and the runtime: Linux, macOS, and Windows, on
-x86_64 and aarch64. Without the feature, the crate has no hook code, so a build that does not
-select it pays nothing.
+[Add the crate](../../README.md#add-it-to-your-project) to your project. Then select the feature `hook`, which is off
+by default:
 
-```toml
-rsasync = { version = "0.1.0-alpha.2", features = ["hook"] }
+```sh
+cargo add rsasync --features hook
 ```
 
 ## Install a consumer
@@ -38,8 +37,11 @@ impl Hook for Polls {
 }
 
 static POLLS: Polls = Polls(AtomicU64::new(0));
-hook::install(&POLLS)?;
-# Ok::<(), hook::Installed>(())
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    hook::install(&POLLS)?;
+    Ok(())
+}
 ```
 
 `event` runs on the thread of the event, inside the runtime, on the path that it observes. Do not
@@ -82,7 +84,7 @@ context of its thread. Code of the task then reads it on each worker that polls 
 argument and no wrapper of its future.
 
 The example `examples/hook` keeps a trace in this way. Run it on Linux, macOS, or Windows with
-`cargo run -p hook`. A task reads its trace, spawns a child on a parked worker with
+`cargo run --locked -p hook`. A task reads its trace, spawns a child on a parked worker with
 `spawn_movable_spread`, waits for it, and reads its trace again:
 
 ```text
@@ -96,7 +98,10 @@ use keeps its table with no lock on the paths of `Poll` and `Polled`.
 
 ## Cost
 
-Measured on this development Mac (Apple silicon, macOS 27.2), with `cargo bench --bench hook`: a
-task that a local owner spawns, polls two times, wakes, and ends costs about 119 ns with no hook
-code. With the feature and a consumer that counts each event, it costs about 134 ns: about 2 ns for
-each of its 7 events. A build with no `hook` feature has no symbol of `rsasync::hook`.
+A build with no `hook` feature has no code of the hook. `cargo bench --bench hook` measures a task that a
+local owner spawns, polls two times, wakes and ends, with its 7 events:
+
+| Processor | No feature | The feature, no consumer | A consumer that counts |
+| --- | --- | --- | --- |
+| Xeon 6975P-C, Linux 7.0 | 159 ns | 177 ns | 213 ns |
+| Graviton 4, Linux 7.0 | 238 ns | 264 ns | 338 ns |

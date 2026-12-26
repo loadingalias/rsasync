@@ -6,6 +6,7 @@
 //! handshake and no key schedule.
 //!
 //! - [`install`] also installs the next keys of a key update, where the kernel takes them.
+//!   [`installed`] tells whether a direction has keys.
 //! - [`send`] and [`recv`] carry the content type of each record, so an alert or a KeyUpdate is a
 //!   record of its own. Each one is one system call with no wait. A plain write sends application
 //!   data.
@@ -57,8 +58,8 @@
 //! # }
 //! ```
 
-use core::ffi::{c_int, c_void};
-use core::mem::{MaybeUninit, size_of};
+use core::ffi::c_int;
+use core::mem::MaybeUninit;
 use core::net::Ipv4Addr;
 use core::ptr;
 use core::sync::atomic::{Ordering, compiler_fence};
@@ -68,12 +69,13 @@ use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 
-use crate::Control;
 use crate::sys::{
-    self, EBUSY, EEXIST, EINTR, EINVAL, EKEYEXPIRED, ENOENT, EOPNOTSUPP, IPPROTO_TCP, IoVec, MSG_DONTWAIT, MsgHdr,
-    TCP_ULP, TLS_1_3_VERSION, TLS_CIPHER_AES_GCM_128, TLS_CIPHER_AES_GCM_256, TLS_CIPHER_CHACHA20_POLY1305, TLS_RX,
-    TLS_TX, TlsCryptoInfo, TlsCryptoInfoAesGcm128, TlsCryptoInfoAesGcm256, TlsCryptoInfoChaCha20Poly1305,
+    self, EBUSY, EEXIST, EINTR, EINVAL, EKEYEXPIRED, ENOENT, ENOPROTOOPT, EOPNOTSUPP, IPPROTO_TCP, IoVec, MSG_DONTWAIT,
+    MSG_NOSIGNAL, MsgHdr, TCP_ULP, TLS_1_3_VERSION, TLS_CIPHER_AES_GCM_128, TLS_CIPHER_AES_GCM_256,
+    TLS_CIPHER_CHACHA20_POLY1305, TLS_RX, TLS_TX, TlsCryptoInfo, TlsCryptoInfoAesGcm128, TlsCryptoInfoAesGcm256,
+    TlsCryptoInfoChaCha20Poly1305,
 };
+use crate::{Control, option};
 
 #[cfg(test)]
 mod tests;
@@ -151,6 +153,16 @@ pub enum Direction {
     Receive,
 }
 
+impl Direction {
+    /// The option of the crypto state of the direction.
+    const fn option(self) -> c_int {
+        match self {
+            Self::Send => TLS_TX,
+            Self::Receive => TLS_RX,
+        }
+    }
+}
+
 /// The content type of a TLS record ([RFC 8446, section 5.1](https://www.rfc-editor.org/rfc/rfc8446.html#section-5.1)).
 /// On the wire each kTLS record has the outer type application data, and this type is in the
 /// sealed bytes.
@@ -169,7 +181,8 @@ impl ContentType {
 /// Why the kernel refused a kTLS call, as the payload of its `io::Error`. A refused install leaves
 /// the direction as it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refused {
+#[non_exhaustive]
+pub enum Error {
     /// The kernel has no `tls` module (`ENOENT` at the install of the upper-layer protocol). A
     /// process with no privilege cannot load it. Load it at boot, for example with a file in
     /// `/etc/modules-load.d/` that names `tls`. The socket stays plain.
@@ -185,10 +198,14 @@ pub enum Refused {
     KeyExpired,
 }
 
-impl Refused {
-    /// The refusal that `error` carries, or `None` for each other error.
+impl Error {
+    /// The refusal that `error` carries, or `None` for each other error. The raw error
+    /// `EKEYEXPIRED` of a plain read is [`Error::KeyExpired`] too.
     #[must_use]
     pub fn of(error: &io::Error) -> Option<Self> {
+        if error.raw_os_error() == Some(EKEYEXPIRED) {
+            return Some(Self::KeyExpired);
+        }
         error.get_ref()?.downcast_ref().copied()
     }
 
@@ -202,7 +219,7 @@ impl Refused {
     }
 }
 
-impl core::fmt::Display for Refused {
+impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::NoModule => "the kernel has no tls module; load it at boot",
@@ -213,7 +230,7 @@ impl core::fmt::Display for Refused {
     }
 }
 
-impl core::error::Error for Refused {}
+impl core::error::Error for Error {}
 
 /// Installs the record layer of `direction` of the connected TCP `socket` in the kernel, with
 /// `keys` and `sequence`, the sequence number of the next record of the direction. The first
@@ -227,14 +244,11 @@ impl core::error::Error for Refused {}
 ///
 /// # Errors
 ///
-/// [`Refused::NoModule`], [`Refused::Suite`], or [`Refused::NoKeyUpdate`] as the payload, or
+/// [`Error::NoModule`], [`Error::Suite`], or [`Error::NoKeyUpdate`] as the payload, or
 /// another error of `setsockopt`, for example `NotConnected`.
 pub fn install(socket: BorrowedFd<'_>, direction: Direction, keys: &Keys, sequence: u64) -> io::Result<()> {
     upper_layer(socket)?;
-    let name = match direction {
-        Direction::Send => TLS_TX,
-        Direction::Receive => TLS_RX,
-    };
+    let name = direction.option();
     let rec_seq = sequence.to_be_bytes();
     let info = |cipher_type| TlsCryptoInfo {
         version: TLS_1_3_VERSION,
@@ -278,72 +292,60 @@ pub fn install(socket: BorrowedFd<'_>, direction: Direction, keys: &Keys, sequen
     }
 }
 
-/// Installs the `tls` upper-layer protocol on `socket`, unless it has an upper-layer protocol.
-#[expect(unsafe_code, reason = "the kernel reads the name of the protocol from owned storage")]
-fn upper_layer(socket: BorrowedFd<'_>) -> io::Result<()> {
-    let name = *b"tls\0";
-    // SAFETY: the name lives during the call, and the kernel reads at most its length.
-    let result = unsafe {
-        sys::setsockopt(
-            socket.as_raw_fd(),
-            IPPROTO_TCP,
-            TCP_ULP,
-            name.as_ptr().cast::<c_void>(),
-            len_of::<[u8; 4]>(),
-        )
-    };
-    if result == 0 {
-        return Ok(());
+/// Whether `direction` of `socket` has the keys of an [`install`].
+///
+/// # Errors
+///
+/// An error of `getsockopt`.
+pub fn installed(socket: BorrowedFd<'_>, direction: Direction) -> io::Result<bool> {
+    // This first part of the crypto state holds no key.
+    match option::get::<TlsCryptoInfo>(socket, sys::SOL_TLS, direction.option()) {
+        Ok(_) => Ok(true),
+        // The direction has no keys, or an IPv6 or IPv4 socket has no `tls` protocol.
+        Err(error) if matches!(error.raw_os_error(), Some(EBUSY | ENOPROTOOPT | EOPNOTSUPP)) => Ok(false),
+        Err(error) => Err(error),
     }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
+}
+
+/// Installs the `tls` upper-layer protocol on `socket`, unless it has an upper-layer protocol.
+fn upper_layer(socket: BorrowedFd<'_>) -> io::Result<()> {
+    option::set(socket, IPPROTO_TCP, TCP_ULP, b"tls\0").or_else(|error| match error.raw_os_error() {
         // An earlier install gave the socket its protocol. Another protocol makes the install of
         // the keys fail.
         Some(EEXIST) => Ok(()),
-        Some(ENOENT) => Err(Refused::NoModule.error()),
+        Some(ENOENT) => Err(Error::NoModule.error()),
         _ => Err(error),
-    }
+    })
 }
 
 /// Gives the crypto state `state` to the direction `name` of `socket`, and clears `state`, also
 /// after a failure.
-#[expect(
-    unsafe_code,
-    reason = "the kernel reads the state from owned storage, and a volatile write clears it"
-)]
-fn put<T: Default>(socket: BorrowedFd<'_>, name: c_int, state: &mut T) -> io::Result<()> {
-    // SAFETY: the state lives during the call, and the kernel reads at most its size.
-    let result = unsafe {
-        sys::setsockopt(
-            socket.as_raw_fd(),
-            sys::SOL_TLS,
-            name,
-            ptr::from_mut(state).cast_const().cast::<c_void>(),
-            len_of::<T>(),
-        )
-    };
-    let error = (result != 0).then(io::Error::last_os_error);
+#[expect(unsafe_code, reason = "a volatile write clears the state")]
+fn put<T: Default + option::Value>(socket: BorrowedFd<'_>, name: c_int, state: &mut T) -> io::Result<()> {
+    let installed = option::set(socket, sys::SOL_TLS, name, state);
     // SAFETY: the pointer comes from a mutable reference, so it is valid and aligned for a write of
     // `T`. The volatile write and the fence keep the compiler from removing the clear.
     unsafe { ptr::write_volatile(state, T::default()) };
     compiler_fence(Ordering::SeqCst);
-    let Some(error) = error else {
-        return Ok(());
-    };
-    match error.raw_os_error() {
-        Some(EBUSY) => Err(Refused::NoKeyUpdate.error()),
-        Some(EINVAL | ENOENT | EOPNOTSUPP) => Err(Refused::Suite.error()),
-        _ => Err(error),
-    }
+    installed.map_err(|error| match error.raw_os_error() {
+        Some(EBUSY) => Error::NoKeyUpdate.error(),
+        Some(EINVAL | ENOENT | EOPNOTSUPP) => Error::Suite.error(),
+        _ => error,
+    })
 }
 
 /// Sends `bytes` as records of `content_type`, with no wait, and gives the number of bytes that the
 /// kernel took. Send the rest again with the same type. The kernel seals the bytes in records of at
 /// most 16 KiB.
 ///
+/// First send each earlier byte whole: a write with `MSG_MORE`, or a `sendfile` that ended short,
+/// leaves a record open. When the socket has no room, a Linux without the correction of 6.18 then adds
+/// `bytes` to that record, as application data.
+///
 /// # Errors
 ///
-/// `WouldBlock` when the socket has no room, or another error of `sendmsg`.
+/// `WouldBlock` when the socket has no room, or another error of `sendmsg`. A closed peer raises no
+/// `SIGPIPE`.
 #[expect(unsafe_code, reason = "the message header names memory that lives during the call")]
 pub fn send(socket: BorrowedFd<'_>, content_type: ContentType, bytes: &[u8]) -> io::Result<usize> {
     let mut region = IoVec {
@@ -356,7 +358,7 @@ pub fn send(socket: BorrowedFd<'_>, content_type: ContentType, bytes: &[u8]) -> 
     loop {
         // SAFETY: the header names `bytes` and the control message, which live during the call, and
         // the kernel only reads them.
-        let sent = unsafe { sys::sendmsg(socket.as_raw_fd(), &raw const header, MSG_DONTWAIT) };
+        let sent = unsafe { sys::sendmsg(socket.as_raw_fd(), &raw const header, MSG_DONTWAIT | MSG_NOSIGNAL) };
         if let Ok(sent) = usize::try_from(sent) {
             return Ok(sent);
         }
@@ -367,13 +369,17 @@ pub fn send(socket: BorrowedFd<'_>, content_type: ContentType, bytes: &[u8]) -> 
     }
 }
 
-/// Receives the bytes of one record, or of several application data records, into `buffer`, with
-/// no wait, and gives them with their content type. A receive never gives bytes of two types.
-/// Gives `None` at the end of the stream. `buffer` needs no initialized byte.
+/// Receives the bytes of one record, or of several records of one type, into `buffer`, with no wait,
+/// and gives them with their content type. A receive never gives bytes of two types. Gives `None`
+/// at the end of the stream. An empty record of application data gives no byte, and does not end
+/// the stream. `buffer` needs no initialized byte.
+///
+/// A plain read cannot tell an empty record from the end of the stream: when a record of another
+/// type follows the empty one, the read gives 0 for both.
 ///
 /// # Errors
 ///
-/// `WouldBlock` when no record is ready, [`Refused::KeyExpired`] as the payload after a KeyUpdate
+/// `WouldBlock` when no record is ready, [`Error::KeyExpired`] as the payload after a KeyUpdate
 /// of the peer, `InvalidData` when the receive direction has no kTLS, or another error of `recvmsg`,
 /// for example `EBADMSG` for a record that does not open.
 pub fn recv<'a>(
@@ -401,12 +407,18 @@ fn receive<'a>(
         // kernel writes at most their lengths.
         let len = unsafe { sys::recvmsg(socket.as_raw_fd(), &raw mut header, flags) };
         if let Ok(len) = usize::try_from(len) {
-            if len == 0 {
-                return Ok(None);
-            }
-            let content_type = control
-                .decode_record_type(header.msg_controllen)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the receive direction has no kernel TLS"))?;
+            // The type comes with each record, also with an empty one, and not with the end of the
+            // stream.
+            let Some(content_type) = control.decode_record_type(header.msg_controllen) else {
+                return if len == 0 {
+                    Ok(None)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the receive direction has no kernel TLS",
+                    ))
+                };
+            };
             let len = len.min(buffer.len());
             // SAFETY: the kernel wrote the first `len` bytes of `buffer`.
             return Ok(Some((
@@ -416,7 +428,7 @@ fn receive<'a>(
         }
         match io::Error::last_os_error() {
             error if error.raw_os_error() == Some(EINTR) => {}
-            error if error.raw_os_error() == Some(EKEYEXPIRED) => return Err(Refused::KeyExpired.error()),
+            error if error.raw_os_error() == Some(EKEYEXPIRED) => return Err(Error::KeyExpired.error()),
             error => return Err(error),
         }
     }
@@ -470,14 +482,14 @@ const PROBE_WAIT: Duration = Duration::from_secs(1);
 ///
 /// # Errors
 ///
-/// [`Refused::NoModule`] as the payload, or an error of a loopback connection.
+/// [`Error::NoModule`] as the payload, or an error of a loopback connection.
 pub fn probe() -> io::Result<Support> {
     let mut suites = [Directions::default(); 3];
     for (directions, suite) in suites.iter_mut().zip(Suite::ALL) {
         let (client, server) = loopback()?;
         let keys = probe_keys(suite);
-        directions.send = taken(install(client.as_fd(), Direction::Send, &keys, 0), Refused::Suite)?;
-        directions.receive = taken(install(server.as_fd(), Direction::Receive, &keys, 0), Refused::Suite)?;
+        directions.send = taken(install(client.as_fd(), Direction::Send, &keys, 0), Error::Suite)?;
+        directions.receive = taken(install(server.as_fd(), Direction::Receive, &keys, 0), Error::Suite)?;
     }
     let both = Suite::ALL
         .into_iter()
@@ -505,7 +517,7 @@ fn key_update(suite: Suite) -> io::Result<Directions> {
             "the KeyUpdate of the probe did not go whole",
         ));
     }
-    let send = taken(install(client.as_fd(), Direction::Send, &keys, 0), Refused::NoKeyUpdate)?;
+    let send = taken(install(client.as_fd(), Direction::Send, &keys, 0), Error::NoKeyUpdate)?;
     server.set_read_timeout(Some(PROBE_WAIT))?;
     let mut buffer = [MaybeUninit::uninit(); 8];
     match receive(server.as_fd(), &mut buffer, 0)? {
@@ -519,7 +531,7 @@ fn key_update(suite: Suite) -> io::Result<Directions> {
     }
     let receive = taken(
         install(server.as_fd(), Direction::Receive, &keys, 0),
-        Refused::NoKeyUpdate,
+        Error::NoKeyUpdate,
     )?;
     Ok(Directions { send, receive })
 }
@@ -551,10 +563,10 @@ const fn probe_keys(suite: Suite) -> Keys {
 }
 
 /// Whether the kernel took an install: `false` for `refusal`, and the error of each other failure.
-fn taken(result: io::Result<()>, refusal: Refused) -> io::Result<bool> {
+fn taken(result: io::Result<()>, refusal: Error) -> io::Result<bool> {
     match result {
         Ok(()) => Ok(true),
-        Err(error) if Refused::of(&error) == Some(refusal) => Ok(false),
+        Err(error) if Error::of(&error) == Some(refusal) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -577,12 +589,12 @@ pub struct Sessions {
 ///
 /// # Errors
 ///
-/// [`Refused::NoModule`] as the payload when the kernel has no `tls` module, `InvalidData` when a
+/// [`Error::NoModule`] as the payload when the kernel has no `tls` module, `InvalidData` when a
 /// count is missing, or another error of the read.
 pub fn sessions() -> io::Result<Sessions> {
     let text = match fs::read_to_string("/proc/net/tls_stat") {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Refused::NoModule.error()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Error::NoModule.error()),
         Err(error) => return Err(error),
     };
     let count = |name: &str| {
@@ -603,9 +615,4 @@ pub fn sessions() -> io::Result<Sessions> {
 const fn split(iv: [u8; 12]) -> ([u8; 4], [u8; 8]) {
     let [a, b, c, d, tail @ ..] = iv;
     ([a, b, c, d], tail)
-}
-
-/// The size of `T`, a small structure, as a `socklen_t`.
-fn len_of<T>() -> u32 {
-    u32::try_from(size_of::<T>()).unwrap_or(u32::MAX)
 }

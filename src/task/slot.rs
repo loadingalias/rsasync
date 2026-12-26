@@ -15,7 +15,9 @@
 //!
 //! - A wake from another thread, and a cancel from any thread, is one compare-exchange, which also
 //!   checks the generation. It sets `WOKEN`, and `CANCEL` for a cancel. If `LISTED` was clear, it
-//!   sets it, and the waker then pushes the slot. A waker of an ended task changes nothing.
+//!   sets it, and the waker then pushes the slot. A waker of an ended task changes nothing. A wake
+//!   that finds its bits set still exchanges the word: a load alone would not publish what the
+//!   thread wrote before the wake, and the poll that the earlier wake started could miss it.
 //! - The harvest of the owner takes the list. For each slot, it reads the link, and then clears
 //!   the three bits and reads them in one read-modify-write. A slot with `WOKEN` gets the wake of
 //!   its home, with its cancel. A wake after the clear lists the slot again, so it can write the
@@ -37,7 +39,8 @@
 //! - A wake or a cancel from any thread is one compare-exchange, which also checks the generation.
 //!   A waker of an ended task, whose slot holds a later generation, changes nothing. A wake of an
 //!   idle task sets `SCHEDULED`, and the waker that set it pushes the one queue entry. A wake during
-//!   a poll sets `NOTIFIED`, and the end of the poll schedules the task again.
+//!   a poll sets `NOTIFIED`, and the end of the poll schedules the task again. A wake that finds its
+//!   bit set exchanges the word too, as in the remote word.
 //! - The start of a poll changes `SCHEDULED` to `RUNNING` in one change, with `Acquire`, so the
 //!   poller sees the state that the last poll left. It reads `CANCEL` in the same change: a
 //!   cancelled task is dropped there, before its poll.
@@ -92,51 +95,24 @@ use core::cell::Cell;
 use crate::capacity::Permit;
 use core::ptr;
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 use super::late::{Late, Read};
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 use crate::driver;
 use crate::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-    thread,
+    thread, unpark,
 };
 
 /// In a slot word of the pool: the task has one entry in a ready queue.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 const SCHEDULED: u64 = 1;
 /// In a slot word of the pool: a worker polls the task.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 const RUNNING: u64 = 1 << 1;
 /// In a slot word of the pool: a wake came during the poll.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 const NOTIFIED: u64 = 1 << 2;
 /// In a slot word of the pool and in a remote word: a cancel of the task was requested.
 const CANCEL: u64 = 1 << 3;
@@ -146,24 +122,10 @@ const LISTED: u64 = 1;
 const WOKEN: u64 = 1 << 1;
 /// In a slot word of the movable pool: a task holds the slot. The close of the pool cancels each
 /// such task, whatever its generation.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 const LIVE: u64 = 1 << 4;
 /// In a slot word of the movable pool: the close of the pool requested the cancel.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 const CLOSING: u64 = 1 << 5;
 /// The generation is above these bits, in a slot word, a remote word, and the state of a local
 /// slot.
@@ -178,29 +140,16 @@ pub(super) struct Home {
     thread: thread::Thread,
     /// The ring of the driver of the owner, which the owner sets one time and detaches when it
     /// ends, so a kept waker holds no descriptor of it.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     ring: Late<driver::Home>,
 }
 
 impl Home {
     /// The home of an owner on `thread`, which waits in `ring` if it has one.
-    pub(super) fn new(
-        thread: thread::Thread,
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        ring: Option<Arc<driver::Home>>,
-    ) -> Self {
+    pub(super) fn new(thread: thread::Thread, #[cfg(local_io)] ring: Option<Arc<driver::Home>>) -> Self {
         Self {
             thread,
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             ring: Late::new(ring),
         }
     }
@@ -220,11 +169,7 @@ pub(super) struct Shared {
     /// The signal of the home, which a push to an empty list sends.
     home: Home,
     /// The number of the owner in the identity of each of its tasks for the hook.
-    #[cfg(all(
-        feature = "hook",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(all(feature = "hook", local_io))]
     pub(super) number: u64,
     /// The charge of this part of the owner, which a waker can keep after the owner drops.
     _charge: Permit,
@@ -240,11 +185,7 @@ impl Shared {
             root: AtomicBool::new(false),
             vacant: AtomicU32::new(slots),
             home,
-            #[cfg(all(
-                feature = "hook",
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(all(feature = "hook", local_io))]
             number: crate::hook::home(),
             _charge: charge,
         }
@@ -255,19 +196,9 @@ impl Shared {
     pub(super) fn reserve_slot(&self) -> bool {
         // Ordering: `Relaxed`: the count publishes no data. The free list of the owner has a slot
         // for each reservation, because the owner frees a slot before it gives its unit back.
-        let mut vacant = self.vacant.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = vacant.checked_sub(1) else {
-                return false;
-            };
-            match self
-                .vacant
-                .compare_exchange_weak(vacant, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => return true,
-                Err(actual) => vacant = actual,
-            }
-        }
+        self.vacant
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |vacant| vacant.checked_sub(1))
+            .is_ok()
     }
 
     /// Gives back the reservation of a slot: the owner freed the slot, or a spawn that reserved
@@ -279,10 +210,7 @@ impl Shared {
 
     /// Gives the home its ring, the first time the owner needs one. The next turn of the owner then
     /// takes the list and the root flag before it waits in the ring.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) fn set_ring(&self, home: Arc<driver::Home>) {
         self.home.ring.set(home);
         // Ordering: `Release`, with no change of a value. Each later push and wake of the root reads
@@ -295,10 +223,7 @@ impl Shared {
 
     /// Detaches the ring of the home when its owner ends: each later wake does nothing, and the
     /// descriptors of the ring close when the last message to it completes.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) fn detach_ring(&self) {
         self.home.ring.detach();
     }
@@ -311,25 +236,13 @@ impl Shared {
             return;
         };
         let flag = if cancel { WOKEN | CANCEL } else { WOKEN };
-        // Ordering: `Relaxed` for the first load: the compare-exchange below reads the latest word.
-        let mut current = word.load(Ordering::Relaxed);
-        loop {
-            if current >> GENERATION_SHIFT != generation {
-                return;
-            }
-            let next = current | flag | LISTED;
-            if next == current {
-                return;
-            }
-            // Ordering: `AcqRel`. `Release` orders the event of the wake before the harvest, which
-            // clears the bits with `Acquire`. `Acquire` reads the release of that clear, so the link
-            // that the push below writes comes after the read of the link by the harvest.
-            match word.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-        if current & LISTED == 0 {
+        // Ordering: `AcqRel`. `Release` orders the event of the wake before the harvest, which clears the
+        // bits with `Acquire`. `Acquire` reads the release of that clear, so the link that the push below
+        // writes comes after the read of the link by the harvest.
+        let woken = word.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+            (word >> GENERATION_SHIFT == generation).then_some(word | flag | LISTED)
+        });
+        if woken.is_ok_and(|before| before & LISTED == 0) {
             self.push(slot);
         }
     }
@@ -366,10 +279,7 @@ impl Shared {
     /// home in its outbox, and its next drive sends the message. Without it, the thread writes the
     /// wake descriptor at once.
     #[cfg_attr(
-        not(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )),
+        not(local_io),
         expect(unused_variables, reason = "a home with no ring unparks its thread at each signal")
     )]
     fn signal_by(&self, post: bool) {
@@ -377,24 +287,18 @@ impl Shared {
         if ptr::eq(current, self) {
             return;
         }
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(local_io)]
         match self.home.ring.with(|home| {
             if current.is_null() || !post || !super::ring::post(home) {
                 home.interrupt();
             }
         }) {
-            Read::Empty => self.home.thread.unpark(),
+            Read::Empty => unpark(&self.home.thread),
             // A detached home has no owner that waits.
             Read::Value(()) | Read::Detached => {}
         }
-        #[cfg(not(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )))]
-        self.home.thread.unpark();
+        #[cfg(not(local_io))]
+        unpark(&self.home.thread);
     }
 
     /// Whether the remote-ready list has a slot. Only the owner calls it, before it parks: a push
@@ -470,11 +374,7 @@ impl Shared {
 
     /// Wakes the root future as `wake_root` does, and ends a park of the home at once: the waker
     /// does not wait for the next drive of its own owner.
-    #[cfg(all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(movable_io)]
     pub(super) fn wake_root_now(&self) {
         // Ordering: as `wake_root`.
         if !self.root.swap(true, Ordering::AcqRel) {
@@ -497,14 +397,7 @@ impl Shared {
     }
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// The generation of the task of a slot word, or of its next task if the slot is free. Only the
 /// thread that ends the tasks of the slot calls it.
 pub(super) fn generation(word: &AtomicU64) -> u64 {
@@ -512,14 +405,7 @@ pub(super) fn generation(word: &AtomicU64) -> u64 {
     word.load(Ordering::Relaxed) >> GENERATION_SHIFT
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// Starts a new task in a free slot word of the movable pool: it is scheduled and live, and its
 /// spawn pushes its first entry.
 pub(super) fn start_live(word: &AtomicU64) {
@@ -531,98 +417,50 @@ pub(super) fn start_live(word: &AtomicU64) {
     word.fetch_or(SCHEDULED | LIVE, Ordering::Relaxed);
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// Requests the cancel of the live task of a slot word of the movable pool, whatever its
 /// generation, as `wake` does with a cancel. Gives `None` if the slot is free or the cancel was
 /// requested before, and else whether the task was idle: the caller then pushes its entry.
 pub(super) fn cancel_live(word: &AtomicU64) -> Option<bool> {
-    // Ordering: `Relaxed` for the first load, as in `wake`. The close reads the start of each task
-    // that it must see through the admission of the pool, which orders that start before this load.
-    let mut current = word.load(Ordering::Relaxed);
-    loop {
-        if current & LIVE == 0 || current & CANCEL != 0 {
-            return None;
-        }
-        let next = if current & RUNNING != 0 {
-            current | NOTIFIED | CANCEL | CLOSING
-        } else {
-            current | SCHEDULED | CANCEL | CLOSING
-        };
-        // Ordering: `AcqRel`, as in `wake`.
-        match word.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return Some(current & (RUNNING | SCHEDULED) == 0),
-            Err(actual) => current = actual,
-        }
-    }
+    // Ordering: as in `wake`. The close reads the start of each task that it must see through the
+    // admission of the pool, which orders that start before the load of this change.
+    word.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+        (word & (LIVE | CANCEL) == LIVE).then_some(word | signal(word) | CANCEL | CLOSING)
+    })
+    .ok()
+    .map(|before| before & (RUNNING | SCHEDULED) == 0)
+}
+
+/// The bit that a wake sets in a slot word of the pool.
+#[cfg(any(all(test, loom), movable_io))]
+const fn signal(word: u64) -> u64 {
+    if word & RUNNING != 0 { NOTIFIED } else { SCHEDULED }
 }
 
 /// Whether the close of the pool requested the cancel of the task of a slot word. Only the poller
 /// calls it, after its poll start found the cancel.
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 pub(super) fn closing(word: &AtomicU64) -> bool {
     // Ordering: `Relaxed`: the poll start read the change that set the bit, which no change clears
     // before the end of the task.
     word.load(Ordering::Relaxed) & CLOSING != 0
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// The word change of a wake of the task of `generation`, with a cancel request if `cancel` is
 /// true. Gives `true` if the task was idle: the caller then pushes its one entry to a queue. A task
 /// of another generation does not change.
 pub(super) fn wake(word: &AtomicU64, generation: u64, cancel: bool) -> bool {
     let flag = if cancel { CANCEL } else { 0 };
-    // Ordering: `Relaxed` for the first load: the compare-exchange below reads the latest word.
-    let mut current = word.load(Ordering::Relaxed);
-    loop {
-        if current >> GENERATION_SHIFT != generation {
-            return false;
-        }
-        let next = if current & RUNNING != 0 {
-            current | NOTIFIED | flag
-        } else {
-            current | SCHEDULED | flag
-        };
-        if next == current {
-            return false;
-        }
-        // Ordering: `AcqRel`: the change orders the event of the wake before the next poll, which
-        // starts with `Acquire`, and it reads the end of the last poll.
-        match word.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return current & (RUNNING | SCHEDULED) == 0,
-            Err(actual) => current = actual,
-        }
-    }
+    // Ordering: `AcqRel`: the change orders the event of the wake before the next poll, which starts with
+    // `Acquire`, and it reads the end of the last poll.
+    word.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+        (word >> GENERATION_SHIFT == generation).then_some(word | signal(word) | flag)
+    })
+    .is_ok_and(|before| before & (RUNNING | SCHEDULED) == 0)
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// Starts a poll of the scheduled task of a slot word. Gives `true` if a cancel was requested: the
 /// poller then drops the future, and does not poll it.
 pub(super) fn poll_start(word: &AtomicU64) -> bool {
@@ -632,14 +470,7 @@ pub(super) fn poll_start(word: &AtomicU64) -> bool {
     old & CANCEL != 0
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// Ends a poll that gave `Pending`. Gives `true` if a wake or a cancel came during the poll: the
 /// task is then scheduled again, and the poller pushes its entry to a queue.
 pub(super) fn poll_end(word: &AtomicU64) -> bool {
@@ -659,14 +490,7 @@ pub(super) fn poll_end(word: &AtomicU64) -> bool {
     }
 }
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 /// Ends the task of a slot word: the slot is free, with the next generation. Each waker of the
 /// ended task then changes nothing.
 pub(super) fn end(word: &AtomicU64) {

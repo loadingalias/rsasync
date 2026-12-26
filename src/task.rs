@@ -14,7 +14,7 @@
 //! use core::num::NonZeroU64;
 //!
 //! use rsasync::capacity::Budget;
-//! use rsasync::task::{LocalOwner, Outcome, Reason, spawn_local};
+//! use rsasync::task::{LocalOwner, Reason, spawn_local};
 //!
 //! let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
 //! let mut owner = LocalOwner::new(&budget, 1)?;
@@ -24,27 +24,19 @@
 //!     // The one slot is in use: the refusal gives the future back, with its reason.
 //!     let refused = spawn_local(async { 3 }).unwrap_err();
 //!     assert_eq!(refused.reason(), Reason::NoSlot);
-//!     let _future = refused.into_future();
-//!     match task.join().await {
-//!         Outcome::Completed(sum) => sum,
-//!         Outcome::Cancelled | Outcome::Panicked(_) | Outcome::OwnerFailed(_) => 0,
-//!     }
+//!     let _future = refused.into_inner();
+//!     task.await
 //! });
-//! assert_eq!(sum, 4);
-//! # Ok::<(), rsasync::task::Refused>(())
+//! assert_eq!(sum?, 4);
+//! # Ok::<(), Box<dyn core::error::Error + Send + Sync>>(())
 //! ```
 //!
-//! # Outcomes
+//! # The output of a task
 //!
-//! | Outcome | When |
-//! | --- | --- |
-//! | [`Outcome::Completed`] | The future gave its output |
-//! | [`Outcome::Cancelled`] | A cancel was requested, or `block_on` ended: the owner dropped the future at a poll boundary |
-//! | [`Outcome::Panicked`] | A poll of the future, or the drop of the future, panicked: the owner dropped the future |
-//! | [`Outcome::OwnerFailed`] | The owner dropped the future with no outcome, because `block_on` ended with a panic |
-//!
-//! A drop of a [`JoinHandle`] does not cancel its task. The outcome of a task stays in the channel
-//! of its join handle, charged to the budget, until the join takes it or the handle drops.
+//! A [`JoinHandle`] is a future: it gives the output of its task, or a [`JoinError`] that tells why
+//! there is none. So `task.await?` takes the output. A drop of the handle does not cancel the task.
+//! The output stays in the channel of the handle, charged to the budget, until the handle gives it
+//! or drops.
 //!
 //! A cancel never drops a future during its poll: the owner drops it at the start of the next poll,
 //! or after the poll that is running ends. A [`CancelHandle`] works from each thread, and so does
@@ -61,13 +53,15 @@
 //!
 //! The budget is [`DEFAULT_POLL_BUDGET`], and [`LocalOwner::set_poll_budget`] changes it. It is not
 //! a guarantee of fairness: the owner cannot stop a poll, so code that uses no leaf runs until it
-//! gives `Pending` or ends.
+//! gives `Pending` or ends. A long computation calls [`yield_now`] between its steps.
 //!
 //! # Timers
 //!
 //! [`LocalOwner::use_timers`] gives the owner a [`Timers`] storage and the native clock of its
-//! domain. In a task or in the root future, [`timer()`] then makes a [`Timer`] in that storage. Each
-//! turn of the owner fires at most 64 due timers. A timer never fires before its deadline.
+//! domain. In a task or in the root future, [`timer()`] then makes a [`Timer`] in that storage for a
+//! deadline, and [`sleep()`] makes one for a time from now. With [`select()`], a sleep is the time
+//! limit of another future. Each turn of the owner fires at most 64 due timers. A timer never fires
+//! before its deadline.
 //!
 //! The owner parks at most until the next turn of the storage that has work: the start of the tick
 //! of the next timer, or an earlier turn. That instant is at most the deadline of the timer and
@@ -103,7 +97,7 @@
 //! # Panics
 //!
 //! The owner contains each panic of the state of a task: a poll of its future, and the drop of its
-//! future or of an output that no join takes. That task ends with [`Outcome::Panicked`], and the
+//! future or of an output that no join takes. That task ends with [`JoinError::Panicked`], and the
 //! other tasks continue. A panic in the drop of one task does not stop the drop of the others, and
 //! each charge returns to the budget.
 //!
@@ -111,8 +105,8 @@
 //! new payload in the same way. If that drop panics too, its payload leaks: one allocation.
 //!
 //! A panic of the root future, or of a waker that the owner calls, ends `block_on` with that panic.
-//! Each live task then ends with [`Outcome::OwnerFailed`]. With `panic = "abort"`, each panic ends
-//! the process, and no task ends with [`Outcome::Panicked`].
+//! Each live task then ends with [`JoinError::OwnerFailed`]. With `panic = "abort"`, each panic ends
+//! the process, and no task ends with [`JoinError::Panicked`].
 //!
 //! A destructor of a task can use the owner again: it can spawn, wake, and cancel. At the end of
 //! `block_on`, and after a panic of the root, a spawn gives [`Reason::Closed`] and its future back.
@@ -120,11 +114,13 @@
 use core::any::Any;
 use core::cell::{Cell, RefCell};
 use core::fmt;
-use core::future::Future;
+use core::future::{Future, poll_fn};
 use core::num::NonZeroU32;
 use core::pin::{Pin, pin};
 use core::ptr;
+use core::sync::SyncView;
 use core::task::{Context, Poll};
+use core::time::Duration;
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -132,112 +128,52 @@ use alloc::rc::Rc;
 use crate::capacity::{Budget, Exhausted};
 use crate::channel::{Closed, oneshot};
 use crate::clock::NativeClock;
-use crate::sync::thread_local;
+#[cfg(local_io)]
+use crate::driver::{Control, ControlError};
 use crate::time::{Deadline, TimeError};
 use crate::timer::{self, Timer, Timers};
 
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 mod deque;
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 mod factory;
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 mod gate;
-#[cfg(any(
-    all(test, loom),
-    all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), local_io))]
 mod late;
 mod owner;
-#[cfg(any(
-    all(test, loom),
-    all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(any(all(test, loom), movable_io))]
 mod pool;
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 mod ring;
+mod select;
 mod slot;
 mod waiting;
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub(crate) use factory::{Job, Placer};
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub(crate) use owner::MAX_SLOTS;
-#[cfg(all(
-    feature = "movable",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 pub(crate) use pool::{Place, Pool, serve as serve_pool};
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub(crate) use ring::{Drain, Ended, Failure, RingOwner};
+#[cfg(local_io)]
+pub(crate) use ring::{Drain, Ended, Failure, RingOwner, settle_wakes};
+pub use select::{First, Select, select};
 
 use owner::{Enter, Local};
 use slot::TaskRef;
 use waiting::Node;
 
-thread_local! {
+crate::sync::const_local! {
     /// The owner of this thread while its `block_on` runs.
-    #[cfg_attr(
-        not(all(test, loom)),
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "the loom form of the macro takes no `const` block, and both forms take this one"
-        )
-    )]
     static CURRENT: RefCell<Option<Rc<Local>>> = RefCell::new(None);
 
     /// The shared state of the owner in `CURRENT`, or null. A wake reads only this value, which
     /// needs no destructor, so a wake from a new thread never allocates for `CURRENT`.
-    #[cfg_attr(
-        not(all(test, loom)),
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "the loom form of the macro takes no `const` block, and both forms take this one"
-        )
-    )]
     static HOME: Cell<*const slot::Shared> = Cell::new(ptr::null());
 }
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 std::thread_local! {
     /// The owner in `CURRENT`, or null. A call of the driver reads it with no count of the `Rc`:
     /// the `Enter` that set it holds an `Rc` of the owner until it restores the pointer before it
@@ -245,11 +181,7 @@ std::thread_local! {
     static OWNER: Cell<*const Local> = const { Cell::new(ptr::null()) };
 }
 
-#[cfg(all(
-    feature = "movable",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 std::thread_local! {
     /// The movable pool of the runtime of this thread, for [`spawn_movable`]: on each worker of a
     /// runtime with movable workers, and on the caller of its `block_on` during the call.
@@ -257,11 +189,7 @@ std::thread_local! {
 }
 
 /// Makes `pool` the pool of this thread, and gives the pool before.
-#[cfg(all(
-    feature = "movable",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 pub(crate) fn use_pool(pool: Option<crate::sync::Arc<pool::Pool>>) -> Option<crate::sync::Arc<pool::Pool>> {
     POOL.try_with(|current| current.replace(pool)).ok().flatten()
 }
@@ -279,11 +207,7 @@ pub(crate) fn use_pool(pool: Option<crate::sync::Arc<pool::Pool>>) -> Option<cra
 /// [`SpawnRefused`] with the future and the [`Reason`]: `NoSlot` (each slot of the pool is in
 /// use), `Budget`, `Allocation`, `Closed` (the runtime stops), or `NoPool` (this thread runs no
 /// runtime with movable workers). A refusal keeps no charge and no reservation.
-#[cfg(all(
-    feature = "movable",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 pub fn spawn_movable<F>(future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F>>
 where
     F: Future + Send + 'static,
@@ -308,11 +232,7 @@ where
 /// # Errors
 ///
 /// [`SpawnRefused`] with the future and the [`Reason`], as [`spawn_movable`] gives.
-#[cfg(all(
-    feature = "movable",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(movable_io)]
 pub fn spawn_movable_spread<F>(future: F) -> Result<JoinHandle<F::Output>, SpawnRefused<F>>
 where
     F: Future + Send + 'static,
@@ -322,9 +242,11 @@ where
     pool::Pool::spawn(pool.as_deref(), future, Place::Spread)
 }
 
-/// A refusal to make an owner. A refusal keeps no charge and no memory.
+/// Why the task tables of an owner or of the movable pool were not made. It keeps no charge and no
+/// memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refused {
+#[non_exhaustive]
+pub enum Error {
     /// The number of slots is zero. An owner has at least one slot.
     Zero,
     /// The number of slots is larger than 2^16.
@@ -335,7 +257,7 @@ pub enum Refused {
     Allocation,
 }
 
-impl fmt::Display for Refused {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Zero => f.write_str("an owner cannot have zero task slots"),
@@ -346,7 +268,7 @@ impl fmt::Display for Refused {
     }
 }
 
-impl core::error::Error for Refused {
+impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Budget(exhausted) => Some(exhausted),
@@ -373,18 +295,15 @@ impl LocalOwner {
     /// before it allocates, and it charges each task to `budget` at its spawn.
     ///
     /// The number of slots is at least 1 and at most 2^16.
-    pub fn new(budget: &Budget, slots: u32) -> Result<Self, Refused> {
+    pub fn new(budget: &Budget, slots: u32) -> Result<Self, Error> {
         let home = slot::Home::new(
             crate::sync::thread::current(),
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             None,
         );
         let local = Local::new(budget, slots, home, 0)?;
         Ok(Self {
-            local: Rc::try_new(local).map_err(|_| Refused::Allocation)?,
+            local: Rc::try_new(local).map_err(|_| Error::Allocation)?,
         })
     }
 
@@ -413,7 +332,7 @@ impl LocalOwner {
     /// its output. Then it cancels each task that is still live, and it returns after they end.
     ///
     /// The thread parks when no task is ready. If `root` panics, each live task ends with
-    /// [`Outcome::OwnerFailed`], and the panic continues.
+    /// [`JoinError::OwnerFailed`], and the panic continues.
     pub fn block_on<F: Future>(&mut self, root: F) -> F::Output {
         let mut enter = Enter::new(&self.local);
         let Ok(output) = self.local.block_on(pin!(root), &mut owner::Thread);
@@ -422,11 +341,7 @@ impl LocalOwner {
     }
 }
 
-impl fmt::Debug for LocalOwner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalOwner").finish_non_exhaustive()
-    }
-}
+opaque!(impl LocalOwner);
 
 /// Spawns `future` on the owner of this thread, which polls it and drops it on this thread.
 ///
@@ -470,26 +385,67 @@ fn current() -> Option<Rc<Local>> {
 ///
 /// # Errors
 ///
-/// [`TimerRefused`] gives the reason, and nothing changes.
-pub fn timer(deadline: Deadline) -> Result<Timer, TimerRefused> {
-    let local = current().ok_or(TimerRefused::NoOwner)?;
-    // The turn of the timers holds the storage while it wakes: a waker that makes a timer then
-    // gets the refusal of an owner with no storage.
-    let mut timers = local.timers.try_borrow_mut().map_err(|_| TimerRefused::NoTimers)?;
-    let (timers, clock) = timers.as_mut().ok_or(TimerRefused::NoTimers)?;
-    // The owner does not turn a storage with no waiting timer (`Local::fire_timers`), so its tick
-    // can be old. A turn brings it to the clock first, so the range of the deadline counts from now.
-    // No mismatch: `use_timers` checked that the clock is on the domain of the storage.
-    if timers.next_turn().is_none() {
-        timers.turn(clock.now(), 1).unwrap_or(false);
-    }
-    timers.insert(deadline).map_err(TimerRefused::Storage)
+/// [`TimerError`] gives the reason, and nothing changes.
+pub fn timer(deadline: Deadline) -> Result<Timer, TimerError> {
+    make_timer(|_| Ok(deadline))
 }
 
-/// Why [`timer()`] made no timer.
+/// Makes a timer that expires `time` from now, on the clock of the timers of this owner. Else it is as
+/// [`timer()`]. A loop with a period drifts with it: use a deadline there.
+///
+/// # Errors
+///
+/// As for [`timer()`].
+pub fn sleep(time: Duration) -> Result<Timer, TimerError> {
+    make_timer(|clock| {
+        clock
+            .now()
+            .checked_add(time)
+            .map(Deadline::at)
+            .map_err(|_| timer::Reason::Range)
+    })
+}
+
+/// Lets the owner poll its other ready tasks and turn its driver, and then goes on. Call it between
+/// the steps of a long computation, which the [poll budget](self#poll-budget) does not stop.
+pub async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+/// Makes a timer at the deadline that `deadline` gives for the clock of the timers.
+fn make_timer(deadline: impl FnOnce(&NativeClock) -> Result<Deadline, timer::Reason>) -> Result<Timer, TimerError> {
+    let local = current().ok_or(TimerError::NoOwner)?;
+    // The turn of the timers holds the storage while it wakes: a waker that makes a timer then
+    // gets the refusal of an owner with no storage.
+    let mut timers = local.timers.try_borrow_mut().map_err(|_| TimerError::NoTimers)?;
+    let (timers, clock) = timers.as_mut().ok_or(TimerError::NoTimers)?;
+    let deadline = deadline(clock).map_err(TimerError::Storage)?;
+    // The owner turns a storage only when a timer is due (`Local::fire_timers`), so its tick can be
+    // old. A turn brings it to the clock, so the range of the deadline counts from now.
+    // No mismatch: `use_timers` checked that the clock is on the domain of the storage.
+    let made = match timers.insert(deadline) {
+        Err(timer::Reason::Range) => {
+            timers.turn(clock.now(), 1).unwrap_or(false);
+            timers.insert(deadline)
+        }
+        made => made,
+    };
+    made.map_err(TimerError::Storage)
+}
+
+/// Why [`timer()`] or [`sleep()`] made no timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum TimerRefused {
+pub enum TimerError {
     /// No `block_on` runs on this thread.
     NoOwner,
     /// The owner has no timer storage: give it one with [`LocalOwner::use_timers`]. A waker that
@@ -497,10 +453,10 @@ pub enum TimerRefused {
     NoTimers,
     /// The storage refused the timer: it is full, the deadline is after its range, or the deadline
     /// is on another clock domain.
-    Storage(timer::Refused),
+    Storage(timer::Reason),
 }
 
-impl fmt::Display for TimerRefused {
+impl fmt::Display for TimerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoOwner => f.write_str("no owner runs on this thread"),
@@ -510,13 +466,56 @@ impl fmt::Display for TimerRefused {
     }
 }
 
-impl core::error::Error for TimerRefused {
+impl core::error::Error for TimerError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Storage(refused) => Some(refused),
             Self::NoOwner | Self::NoTimers => None,
         }
     }
+}
+
+/// Borrows the completion control of this worker or `Runtime::block_on` during `f`.
+/// Select [`Delivery::Controlled`](crate::driver::Delivery::Controlled) in the driver configuration.
+/// A movable task must control an operation at its home, before it can move to another worker.
+///
+/// # Errors
+///
+/// [`ControlError::Native`] for native delivery, [`ControlError::NoDriver`] when no driver is
+/// available or the driver is already borrowed, or the error of `f`.
+///
+/// # Example
+///
+/// Hold the accept until the client has connected.
+///
+/// ```
+/// use rsasync::driver::{Config, Delivery, TcpOptions};
+/// use rsasync::local::{TcpListener, TcpStream};
+/// use rsasync::runtime::Runtime;
+/// use rsasync::task::control;
+///
+/// let config = Config::new().delivery(Delivery::Controlled);
+/// let runtime = Runtime::builder().driver(config).build()?;
+/// runtime.block_on(async {
+///     let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+///     let address = listener.local_addr();
+///     let accept = listener.accept()?;
+///     let id = accept.id();
+///     control(|c| c.hold(id))?;
+///     let client = TcpStream::connect(address, TcpOptions::default())?.await??;
+///     control(|c| c.deliver(id))?;
+///     let (server, _) = accept.await??;
+///     server.close()?.await?;
+///     client.close()?.await?;
+///     listener.close()?.await?;
+///     Ok::<(), Box<dyn std::error::Error>>(())
+/// })??;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[cfg(local_io)]
+pub fn control<T>(f: impl FnOnce(&mut Control<'_>) -> Result<T, ControlError>) -> Result<T, ControlError> {
+    with_driver((), |driver, ()| f(&mut driver.control().ok_or(ControlError::Native)?))
+        .unwrap_or(Err(ControlError::NoDriver))
 }
 
 /// Calls `f` with the driver of the owner of this thread and `value`. The driver is the home of each
@@ -533,32 +532,41 @@ impl core::error::Error for TimerRefused {
 /// `value`, when `f` does not run: no owner runs on this thread, its owner has no driver (a
 /// [`LocalOwner`]), its driver did not start, or the driver is in use on this thread, by a turn
 /// that calls a waker or a destructor.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[inline(always)]
 pub(crate) fn with_driver<V, R>(value: V, f: impl FnOnce(&mut crate::driver::Driver, V) -> R) -> Result<R, V> {
     with_owner(value, |local, value| local.with_driver(value, f)).unwrap_or_else(Err)
 }
 
+/// Run a driver admission that needs the owner's budget, for example a send queue.
+#[cfg(local_io)]
+pub(crate) fn with_driver_budget<R>(f: impl FnOnce(&mut crate::driver::Driver, &Budget) -> R) -> Option<R> {
+    with_owner((), |local, ()| {
+        local.with_driver((), |driver, ()| f(driver, &local.budget))
+    })
+    .ok()?
+    .ok()
+}
+
 /// Reserves `amount` units of the budget of the owner of this thread, which is the budget of its
-/// runtime: `None` when the thread has no owner.
-#[cfg(all(
-    feature = "local",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+/// runtime: `None` when the thread has no owner. Each caller is an admission of the driver of the
+/// owner, so on Linux a refusal is budget pressure for that driver (`Driver::relieve`).
+#[cfg(movable_io)]
 pub(crate) fn reserve(amount: u64) -> Option<Result<crate::capacity::Permit, Exhausted>> {
-    with_owner((), |local, ()| local.budget.reserve(amount)).ok()
+    with_owner((), |local, ()| {
+        let reserved = local.budget.reserve(amount);
+        #[cfg(linux_kernel)]
+        if reserved.is_err() {
+            local.relieve(amount);
+        }
+        reserved
+    })
+    .ok()
 }
 
 /// Calls `f` with the owner of this thread and `value`, with no count of its `Rc`, or gives
 /// `value` back when the thread has no owner.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[expect(
     unsafe_code,
     reason = "the `Enter` that set the pointer keeps the owner alive while it is set"
@@ -580,10 +588,8 @@ fn with_owner<V, R>(value: V, f: impl FnOnce(&Local, V) -> R) -> Result<R, V> {
 
 /// Wakes `task` of the owner of this thread, as a completion of a home operation does after a turn.
 /// A task of another generation, or a thread with no owner, changes nothing.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
+#[inline]
 pub(crate) fn wake_local(task: crate::driver::LocalTask) {
     // A harvest of the driver of a busy worker runs on another worker: the task is of that owner.
     #[cfg(feature = "movable")]
@@ -596,10 +602,7 @@ pub(crate) fn wake_local(task: crate::driver::LocalTask) {
 /// Wakes the task of `generation` in `slot` of the owner of `shared`: on the home thread through
 /// the cells of the owner, and from another thread through the remote word of the slot.
 fn wake_task(shared: &slot::Shared, slot: u32, generation: u64) {
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     if ptr::eq(HOME.with(Cell::get), shared)
         && with_owner((), |local, ()| {
             ptr::eq(&raw const **local.shared(), shared) && {
@@ -620,10 +623,7 @@ fn wake_task(shared: &slot::Shared, slot: u32, generation: u64) {
 
 /// [`with_driver`] for the poll of a home consumer with `waker`, which also gives `f` the waiter of
 /// the poll. It is inline in each poll, which then makes no call to reach the driver.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[inline(always)]
 pub(crate) fn with_driver_task<'w, V, R>(
     waker: &'w core::task::Waker,
@@ -637,20 +637,14 @@ pub(crate) fn with_driver_task<'w, V, R>(
 }
 
 /// The waker of the poll of a home consumer, and the owner that polls it ([`with_driver_task`]).
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[derive(Clone, Copy)]
 pub(crate) struct Polled<'l, 'w> {
     local: &'l Local,
     waker: &'w core::task::Waker,
 }
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 impl<'w> Polled<'_, 'w> {
     /// The task that the owner polls when the waker is that task's own waker, so a completion can
     /// wake the task with no clone of the waker. A poll that gives a result needs no waiter, so
@@ -676,39 +670,30 @@ impl<'w> Polled<'_, 'w> {
 ///
 /// # Errors
 ///
-/// [`GeneratorRefused`] gives the reason.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub fn generator(label: &[u8; 8]) -> Result<rscrypto::ChaCha20Rng, GeneratorRefused> {
-    let local = current().ok_or(GeneratorRefused::NoOwner)?;
+/// [`GeneratorError`] gives the reason.
+#[cfg(local_io)]
+pub fn generator(label: &[u8; 8]) -> Result<rscrypto::ChaCha20Rng, GeneratorError> {
+    let local = current().ok_or(GeneratorError::NoOwner)?;
     let mut generator = local.generator.borrow_mut();
-    let (owner, next) = generator.as_mut().ok_or(GeneratorRefused::NoGenerator)?;
+    let (owner, next) = generator.as_mut().ok_or(GeneratorError::NoGenerator)?;
     let child = owner.child(label, *next);
     *next = next.checked_add(1).expect("an owner makes fewer than 2^64 generators");
     Ok(child)
 }
 
 /// Why [`generator()`] gave no generator.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum GeneratorRefused {
+pub enum GeneratorError {
     /// No owner runs on this thread.
     NoOwner,
     /// The owner of this thread has no generator: a [`LocalOwner`] has none.
     NoGenerator,
 }
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-impl fmt::Display for GeneratorRefused {
+#[cfg(local_io)]
+impl fmt::Display for GeneratorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NoOwner => "no owner runs on this thread",
@@ -717,14 +702,12 @@ impl fmt::Display for GeneratorRefused {
     }
 }
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-impl core::error::Error for GeneratorRefused {}
+#[cfg(local_io)]
+impl core::error::Error for GeneratorError {}
 
 /// Why a spawn is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reason {
     /// Each task slot of the owner is in use.
     NoSlot,
@@ -757,59 +740,17 @@ impl fmt::Display for Reason {
     }
 }
 
-/// A refused spawn: the future that was not spawned, and the reason.
-pub struct SpawnRefused<F> {
-    future: F,
-    reason: Reason,
-}
-
-impl<F> SpawnRefused<F> {
-    /// The refusal of the spawn of `future`, as the result of that spawn. A spawn gives its future
-    /// to this call, and to no literal of its own: in a debug build, the literal after another
-    /// call holds two copies of the future in the frame of the spawn, and this call one.
-    pub(crate) fn err<T>(future: F, reason: Reason) -> Result<T, Self> {
-        Err(Self { future, reason })
-    }
-
-    /// Why the spawn was refused.
-    pub fn reason(&self) -> Reason {
-        self.reason
-    }
-
-    /// Gives back the future that was not spawned.
-    pub fn into_future(self) -> F {
-        self.future
-    }
-}
-
-// Not derived: the future need not be `Debug`, and the message does not show it.
-impl<F> fmt::Debug for SpawnRefused<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SpawnRefused")
-            .field("reason", &self.reason)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<F> fmt::Display for SpawnRefused<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the spawn was refused: {}", self.reason)
-    }
-}
-
-impl<F> core::error::Error for SpawnRefused<F> {
+impl core::error::Error for Reason {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match &self.reason {
-            Reason::Budget(exhausted) => Some(exhausted),
-            Reason::NoSlot
-            | Reason::Allocation
-            | Reason::Closed
-            | Reason::NoOwner
-            | Reason::NoWorker
-            | Reason::NoPool => None,
+        match self {
+            Self::Budget(exhausted) => Some(exhausted),
+            Self::NoSlot | Self::Allocation | Self::Closed | Self::NoOwner | Self::NoWorker | Self::NoPool => None,
         }
     }
 }
+
+/// A refused spawn: the reason, and the future or the factory that was not spawned.
+pub type SpawnRefused<F> = crate::Refused<F, Reason>;
 
 /// A waiting spawn, from [`spawn_local_waiting`]. It holds the future until the spawn. A drop of
 /// this future drops it.
@@ -833,12 +774,12 @@ impl<F: Future + 'static> Future for WaitSpawn<F> {
             return Poll::Pending;
         };
         let Some(local) = this.local.as_deref() else {
-            return Poll::Ready(SpawnRefused::err(future, Reason::NoOwner));
+            return Poll::Ready(SpawnRefused::err(Reason::NoOwner, future));
         };
         let woken = local.waiting.remove(&this.node);
         match Local::spawn(Some(local), future) {
-            Err(refused) if refused.reason == Reason::NoSlot => {
-                this.future = Some(refused.future);
+            Err(refused) if refused.reason() == Reason::NoSlot => {
+                this.future = Some(refused.into_inner());
                 // SAFETY: the node is pinned with this future, and its drop unlinks it.
                 unsafe { local.waiting.wait(&this.node, cx.waker()) };
                 Poll::Pending
@@ -866,75 +807,92 @@ impl<F> Drop for WaitSpawn<F> {
     }
 }
 
-impl<F> fmt::Debug for WaitSpawn<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WaitSpawn").finish_non_exhaustive()
-    }
-}
+opaque!(impl<F> WaitSpawn<F>);
 
-/// How a task ended.
+/// What a task gives its handle.
+type Outcome<T> = Result<T, JoinError>;
+
+/// Why a task gave no output. Its messages show no part of the payload of a panic.
 #[derive(Debug)]
-pub enum Outcome<T> {
-    /// The future gave its output.
-    Completed(T),
+#[non_exhaustive]
+pub enum JoinError {
     /// A cancel was requested, or `block_on` ended: the owner dropped the future at a poll
     /// boundary.
     Cancelled,
-    /// A poll of the future panicked, and the owner dropped the future.
+    /// A poll or the drop of the future panicked, and the owner dropped the future.
     Panicked(Panic),
-    /// The owner dropped the future with no outcome, because its `block_on` ended with a panic.
-    OwnerFailed(OwnerFailure),
+    /// The owner failed and dropped the future: its `block_on` ended with a panic, or its driver
+    /// failed.
+    OwnerFailed,
 }
 
+impl JoinError {
+    /// The error of a task whose panic has `payload`.
+    fn panicked(payload: Box<dyn Any + Send>) -> Self {
+        Self::Panicked(Panic(SyncView::new(payload)))
+    }
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Cancelled => "the task was cancelled",
+            Self::Panicked(_) => "the task panicked",
+            Self::OwnerFailed => "the owner of the task failed",
+        })
+    }
+}
+
+impl core::error::Error for JoinError {}
+
 /// The payload of a panic that a task contained.
-pub struct Panic(Box<dyn Any + Send>);
+pub struct Panic(SyncView<Box<dyn Any + Send>>);
 
 impl Panic {
     /// Gives the payload of the panic, as `std::panic::catch_unwind` gives it.
     pub fn into_payload(self) -> Box<dyn Any + Send> {
-        self.0
+        self.0.into_inner()
     }
 }
 
-impl fmt::Debug for Panic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Panic(..)")
-    }
-}
+opaque!(impl Panic);
 
-/// The owner of a task failed before the task had an outcome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OwnerFailure;
-
-impl fmt::Display for OwnerFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the owner of the task failed")
-    }
-}
-
-impl core::error::Error for OwnerFailure {}
-
-/// The handle that observes the outcome of a task. Its drop does not cancel the task. It can move
+/// The handle of a task: a future that gives the output of the task, or a [`JoinError`]. A poll
+/// after that gives `Pending`. A drop of the handle does not cancel the task. The handle can move
 /// to another thread if the output can.
 pub struct JoinHandle<T> {
-    receiver: oneshot::Receiver<Outcome<T>>,
+    /// The channel of the outcome, until the handle gives it.
+    receiver: Option<oneshot::Receiver<Outcome<T>>>,
     cancel: CancelHandle,
 }
 
 impl<T> JoinHandle<T> {
-    /// Gives a future that waits for the outcome of the task.
-    pub fn join(self) -> Join<T> {
-        Join {
-            receiver: self.receiver,
-            waits: false,
-            done: false,
+    /// The handle of the task of `target`, whose outcome comes to `receiver`.
+    const fn new(receiver: oneshot::Receiver<Outcome<T>>, target: Target) -> Self {
+        Self {
+            receiver: Some(receiver),
+            cancel: CancelHandle(target),
         }
     }
 
-    /// Waits on this thread for the outcome of the task. Do not call it on the thread of the owner,
+    /// Waits on this thread for the output of the task. Do not call it on the thread of the owner,
     /// which then cannot poll the task.
-    pub fn join_blocking(mut self) -> Outcome<T> {
-        outcome(self.receiver.recv_blocking())
+    ///
+    /// # Errors
+    ///
+    /// The [`JoinError`] of the task, or `OwnerFailed` when a poll of the handle gave the output
+    /// before.
+    pub fn join_blocking(self) -> Result<T, JoinError> {
+        outcome(
+            self.receiver
+                .ok_or(Closed)
+                .and_then(|mut receiver| receiver.recv_blocking()),
+        )
+    }
+
+    /// Requests the cancel of the task, as [`CancelHandle::cancel`] does.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
     }
 
     /// Gives a handle that requests the cancel of the task.
@@ -943,57 +901,33 @@ impl<T> JoinHandle<T> {
     }
 }
 
-impl<T> fmt::Debug for JoinHandle<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("JoinHandle").finish_non_exhaustive()
-    }
-}
-
-/// The outcome that a join received, or `OwnerFailed` if the task ended with none.
-fn outcome<T>(received: Result<Outcome<T>, Closed>) -> Outcome<T> {
-    received.unwrap_or(Outcome::OwnerFailed(OwnerFailure))
-}
-
-/// A waiting join, from [`JoinHandle::join`]. A poll after its outcome gives `Pending`.
-#[must_use = "a future does nothing unless you poll it"]
-pub struct Join<T> {
-    receiver: oneshot::Receiver<Outcome<T>>,
-    waits: bool,
-    done: bool,
-}
-
-impl<T> Future for Join<T> {
-    type Output = Outcome<T>;
+impl<T> Future for JoinHandle<T> {
+    type Output = Result<T, JoinError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if this.done {
+        let Some(receiver) = &mut this.receiver else {
             return Poll::Pending;
+        };
+        let polled = receiver.poll_recv(cx);
+        if polled.is_ready() {
+            // The charge of the outcome ends before the handle gives it.
+            this.receiver = None;
         }
-        let polled = this.receiver.poll_recv(cx);
-        this.waits = polled.is_pending();
-        this.done = polled.is_ready();
         polled.map(outcome)
     }
 }
 
-impl<T> Drop for Join<T> {
-    fn drop(&mut self) {
-        if self.waits {
-            self.receiver.unwait();
-        }
-    }
-}
+opaque!(impl<T> JoinHandle<T>);
 
-impl<T> fmt::Debug for Join<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Join").finish_non_exhaustive()
-    }
+/// The outcome that a handle received, or `OwnerFailed` if the task ended with none.
+fn outcome<T>(received: Result<Outcome<T>, Closed>) -> Outcome<T> {
+    received.unwrap_or(Err(JoinError::OwnerFailed))
 }
 
 /// The handle that requests the cancel of a task, from each thread. The owner drops the future at
-/// a poll boundary, and the outcome is [`Outcome::Cancelled`]. A cancel after the task ended does
-/// nothing.
+/// a poll boundary, and the task ends with [`JoinError::Cancelled`]. A cancel after the task ended
+/// does nothing.
 #[derive(Clone)]
 pub struct CancelHandle(Target);
 
@@ -1003,20 +937,10 @@ enum Target {
     /// A task that a spawn on its owner made.
     Local(alloc::sync::Arc<TaskRef>),
     /// A task that a factory spawn from another thread makes on its owner.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     Remote(alloc::sync::Arc<factory::Remote>),
     /// A task of the movable pool.
-    #[cfg(any(
-        all(test, loom),
-        all(
-            feature = "movable",
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )
-    ))]
+    #[cfg(any(all(test, loom), movable_io))]
     Movable(alloc::sync::Arc<pool::MovableRef>),
 }
 
@@ -1025,29 +949,15 @@ impl CancelHandle {
     pub fn cancel(&self) {
         match &self.0 {
             Target::Local(task) => task.shared.wake(task.slot, task.generation, true),
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             Target::Remote(remote) => remote.cancel(),
-            #[cfg(any(
-                all(test, loom),
-                all(
-                    feature = "movable",
-                    any(linux_kernel, target_os = "macos", target_os = "windows"),
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                )
-            ))]
+            #[cfg(any(all(test, loom), movable_io))]
             Target::Movable(task) => task.cancel(),
         }
     }
 }
 
-impl fmt::Debug for CancelHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CancelHandle").finish_non_exhaustive()
-    }
-}
+opaque!(impl CancelHandle);
 
 #[cfg(test)]
 pub(crate) mod tests;

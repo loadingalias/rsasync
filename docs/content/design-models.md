@@ -1,24 +1,29 @@
 # Check the design models
 
-rsasync has two TLA+ models of its design rules:
+Two directories contain four TLA+ modules. Each profile checks one module at specified bounds.
 
-| Model | What it checks |
-| --- | --- |
-| [`models/operation-ownership/`](../../models/operation-ownership/README.md) | An operation keeps one home driver from its submission to its terminal release while its consumer moves between workers, drops, forgets, or cancels its future. Close, shutdown, and the detached debt of a zero-copy send, with the kernel events of io_uring and IOCP |
-| [`models/task-lifecycle/`](../../models/task-lifecycle/README.md) | A spawn reserves a task slot before it admits the task. One owner polls a task, and a local task stays on its home. A wake from any thread reaches its task, also from a signal handler or through the outbox of a worker, and a stale wake has no effect. A home parks with the deadline of its next timer. Cancellation at a poll boundary, block_on, and shutdown |
+| Module | Profiles | What it checks |
+| --- | ---: | --- |
+| [OperationOwnership](../../models/operation-ownership/README.md) | 61 | Ownership, cancellation, terminal release, detached buffers and shutdown on io_uring and IOCP |
+| [RegisteredSend](../../models/operation-ownership/README.md#registered-sends) | 14 | Registration charges, failed sends, refusals, late notifications, reset and teardown |
+| [SendQueue](../../models/operation-ownership/README.md#the-send-queue-r419) | 25 | Immediate and queued sends, file ranges, prefix counts, byte and region limits, order and close without peer progress |
+| [TaskLifecycle](../../models/task-lifecycle/README.md) | 35 | Admission, wake delivery, reuse, polling, cancellation, parking and shutdown |
 
-A model checks the design, not the Rust code. Change a model when you change one of its rules.
+A pass covers the model at its stated bounds. The [worker exit regression](../../models/task-lifecycle/README.md#worker-exit-in-the-runtime) checks the runtime separately.
+Native driver tests check [UDP](udp.md#request-a-zero-copy-send) and [TCP](tcp.md#request-a-zero-copy-send) release notices on io_uring and [epoll](epoll.md#zero-copy-sends).
+They also cover [TCP close with a pending release](tcp.md#close-with-a-pending-release) and late notices after reset.
+Use [Loom](concurrency-exploration.md) for shared state and native tests for kernel behavior.
 
 ## Install the checkers
 
 The model command uses the Rust toolchain that `rust-toolchain.toml` pins and three tools. Put
 one version of each tool under `~/.local/opt/<name>/<version>/`:
 
-| Name | Version of the recorded evidence | Source | Path that the command uses |
+| Name | Version for the 2026-12-19 checks | Source | Path that the command uses |
 | --- | --- | --- | --- |
-| `temurin-jre` | 21.0.13+9 | [Eclipse Temurin](https://adoptium.net/temurin/releases/?version=21) JRE 21 | `bin/java` (on macOS, `Contents/Home/bin/java`) |
-| `tla2tools` | 1.8.0 (TLC2 Version 2026.11.15.002146, rev bc1b506) | [TLA+ release v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) | `tla2tools.jar` |
-| `apalache` | 0.62.4 | [Apalache release v0.62.4](https://github.com/apalache-mc/apalache/releases/tag/v0.62.4), `apalache-0.62.4.tgz` without its top directory | `bin/apalache-mc` |
+| `temurin-jre` | 21.0.13.1+2 | [Eclipse Temurin](https://adoptium.net/temurin/releases/?version=21) JRE 21 | `bin/java` (on macOS, `Contents/Home/bin/java`) |
+| `tla2tools` | 1.8.0+7c00e6c4f31e | [TLA+ release v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) | `tla2tools.jar` |
+| `apalache` | 0.63.0 | [Apalache release v0.63.0](https://github.com/apalache-mc/apalache/releases/tag/v0.63.0), `apalache-0.63.0.tgz` without its top directory | `bin/apalache-mc` |
 
 Compare each download with the SHA-256 that its release publishes. The TLA+ project builds the
 v1.8.0 release again from its main branch, so its `tla2tools.jar` changes in place. A newer build
@@ -30,17 +35,18 @@ present, it stops and names the directory.
 
 ## Run the model
 
-From the repository root:
+From the repository root, select one profile for a focused check.
+The full matrix includes the [large profiles](#large-profiles). Check the host limits first.
 
 ```sh
-cargo xtask model                                                       # every profile of every model
-cargo xtask model operation-ownership                                   # every profile of one model
+cargo xtask model operation-ownership/SendQueue.cfg                    # ordered sends
 cargo xtask model operation-ownership/OperationOwnership.ZcWait_bad.cfg # one profile
 cargo xtask model task-lifecycle/TaskLifecycle.cfg                      # the declared task-lifecycle profile
 ```
 
-You can give several selections to one command. One model run at a time holds the host lock;
-another run waits for it.
+Use `cargo xtask model operation-ownership` for all three modules in that directory.
+Use `cargo xtask model` for all 135 profiles. You can give several selections to one command.
+Only one run holds the host lock at a time.
 
 The command prints the digest of the model files, then one result for each profile:
 
@@ -62,7 +68,7 @@ files of .../target/model/inputs/<run>/operation-ownership: sha256:<digest> (<co
   target.
 
 The command exits 0 when every selected profile passes. The output of each profile goes to
-`target/model/operation-ownership/<profile>/<run>/`. Each run keeps `checker.log`,
+`target/model/<directory>/<profile>/<run>/`. Each run keeps `checker.log`,
 `stderr.log`, and `trace.json` for a violation. It also keeps the exact profile and imported local
 modules in `source/`, which is the directory that the checker reads. `run.txt` records the command,
 source hashes, installed checker hashes, runner identity, original exit status, and verdict.
@@ -97,7 +103,8 @@ input options for explicit settings.
 
 ## Large profiles
 
-The operation-ownership gate has 61 profiles. Its 49 fault and witness checks take seconds each.
+The 25 send queue profiles and 14 registered send profiles use small bounds.
+`OperationOwnership` has 49 fault and witness checks and 12 complete searches.
 The complete searches take longer. The largest profiles have these results on quiet EC2 hosts with
 16 vCPUs and 32 GiB (2026-12-14):
 
@@ -111,13 +118,13 @@ The complete searches take longer. The largest profiles have these results on qu
 The [model evidence record](../../models/operation-ownership/README.md#evidence-record)
 gives every positive profile, its host, and its retained evidence.
 Each profile must finish within one hour on a 16-vCPU host, so that a run of every profile after a
-change stays short. The user set one exception, `TaskLifecycle.Slots3.cfg`, below. Before you run a new large profile in full, run it for 10 minutes, and estimate
-its full size from the growth of the distinct states and the queue. An interrupted sample gives no result. The full profile must finish within one hour;
-a larger host does not change that limit. Make the model smaller
-only in a way that keeps the result sound: symmetry over identical processes, a bound that the
-model proves, or an inductive proof. Each such change needs a known-bad variant that still fails
-under it. A smaller bound must still reach each failure that the model names, and it needs a
-profile with that bound raised by one.
+change stays short. The one exception is `TaskLifecycle.Slots3.cfg`, below.
+Before you run a new large profile in full, run it for 10 minutes, and estimate its full size from
+the growth of the distinct states and the queue. An interrupted sample gives no result. A larger
+host does not change the limit of one hour. Make the model smaller only in a way that keeps the
+result sound: symmetry over identical processes, a bound that the model proves, or an inductive
+proof. Each such change needs a known-bad variant that still fails under it. A smaller bound must
+still reach each failure that the model names, and it needs a profile with that bound raised by one.
 
 The task-lifecycle gate has 35 profiles. Its 34 profiles other than `Slots3` take about 475
 seconds of checker time on a Mac with 10 cores. Its largest profile has this result on an EC2
@@ -127,8 +134,7 @@ m8g.4xlarge (16 vCPUs, 64 GiB, 2026-12-03):
 | --- | --- | --- |
 | `TaskLifecycle.Slots3.cfg` | 86,287,353 | 2 hours 43 minutes |
 
-The split word of a local task (R330) made the model about three times larger, so `Slots3` has a
-limit of three hours on a host with 64 GiB, in place of the one hour above (the user, 2026-12-02).
+`Slots3` has a limit of three hours on a host with 64 GiB, in place of the one hour above.
 Run it on the target `aws-linux-arm64-ubuntu2604-memory` with a lease of 180 minutes. The model
 README gives each reduction with its soundness argument. TLC takes a quarter of the memory of the
 host for its heap by default. The [model evidence record](../../models/task-lifecycle/README.md#evidence-record)
@@ -136,20 +142,20 @@ gives every positive profile and its host. The model does not check a shutdown r
 block_on, join handles and their outcomes, a task with more than one event, operations and I/O,
 or durations. Its [limits](../../models/task-lifecycle/README.md#limits) give the full list.
 
-On a smaller host, select the profiles that your change touches, and run the whole model before
-you record evidence.
+Use a host that fits each affected profile. Keep the results from each host with the same revision.
 
 ### Run a profile on a remote host
 
-`models/remote.sh` runs the selected profiles on one Linux host of `~/dev-machines`, for a
-profile that needs more cores or memory than your host has. Commit the model first: the host
-runs the commit `HEAD` of a clean checkout.
+`models/remote.sh` runs the selected profiles on one Linux host. The host receives the commit at `HEAD`.
+Commit the model first. From a clean detached worktree, preview the plan for [`Slots3`](#large-profiles).
 
 ```sh
-MODEL_TARGET=aws-linux-arm64-ubuntu2604 DEV_MACHINE_MAX_LEASE_MINUTES=100 \
-  ~/dev-machines/dev-machine run rsasync aws-linux-arm64-ubuntu2604 --ephemeral --execute \
+MODEL_TARGET=aws-linux-arm64-ubuntu2604-memory DEV_MACHINE_MAX_LEASE_MINUTES=180 \
+  ~/dev-machines/dev-machine run rsasync aws-linux-arm64-ubuntu2604-memory --ephemeral \
   --local bash models/remote.sh task-lifecycle/TaskLifecycle.Slots3.cfg
 ```
+
+Check that the plan selects one `m8g.4xlarge` with 64 GiB. After approval, add `--execute` immediately after `--ephemeral`.
 
 The script sends the commit to the host as a Git bundle, so the commit needs no push, and the
 record of the run names the revision. It copies TLC and Apalache from `~/.local/opt` of your
@@ -170,5 +176,5 @@ and the collection.
 - A profile reports a violation of a property other than its own. The variant fails for another
   reason, so it shows nothing about its own property.
 
-After a change, run every profile and update the evidence record in the model's README with the
-digest that the command prints.
+Run every profile whose inputs changed or whose earlier inputs you cannot verify.
+Record the new digest and results in the model's README. Identify any results that you reuse.

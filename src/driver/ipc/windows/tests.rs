@@ -194,7 +194,7 @@ pub(in crate::driver) fn a_cancel_of_a_named_pipe_write_in_the_kernel_gives_its_
 /// Starts a write of [`WAITING`] numbered bytes on `writer`, which waits while `peer` reads nothing,
 /// and cancels it. Then `peer` reads until the end of the stream on a new thread, and a write of
 /// "next" follows the cancelled one. Gives the reader and the count of the cancelled write.
-fn cancel_a_waiting_write<W: AsMut<WriteHalf>>(
+fn cancel_a_waiting_write<W: AsMut<WriteHalf> + ?Sized>(
     driver: &mut Driver,
     writer: &mut W,
     mut peer: fs::File,

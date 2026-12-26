@@ -45,11 +45,11 @@ use crate::driver::{
 use crate::driver::{ChildOptions, End, Escalation, Signal};
 #[cfg(unix)]
 use crate::runtime::GroupError;
+use crate::runtime::Runtime;
 #[cfg(unix)]
 use crate::runtime::WorkerId;
-use crate::runtime::{ReceiveBuffers, Runtime};
 use crate::task;
-use crate::task::tests::yield_once;
+use crate::task::yield_now;
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
@@ -144,59 +144,6 @@ fn the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection(backend:
     assert_eq!(next.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 }
 
-/// R418 on the local surface: with 4 receive buffers, 4 streams hold each buffer, a fifth stream
-/// with data waits with no `ENOBUFS`, and the drop of one held buffer on another thread gives the
-/// fifth receive its data.
-fn a_local_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
-    let slot = core::alloc::Layout::from_size_align(64, 64).unwrap();
-    let buffers = ReceiveBuffers::new(core::num::NonZeroU32::new(4).unwrap(), slot);
-    let runtime = Runtime::builder()
-        .driver(Config::new().backend(backend))
-        .receive_buffers(Some(buffers))
-        .build()
-        .unwrap();
-    runtime
-        .block_on(async {
-            let mut holders = Vec::new();
-            for _ in 0..4 {
-                let (listener, mut server, mut client) = pair().await;
-                client
-                    .send_all(Lease::from(b"held".to_vec()))
-                    .unwrap()
-                    .await
-                    .unwrap()
-                    .0
-                    .unwrap();
-                let buffer = server.recv_selected().unwrap().await.unwrap().unwrap();
-                assert_eq!(buffer.bytes(), b"held");
-                holders.push((listener, server, client, buffer));
-            }
-            let (_listener, mut fifth, mut client) = pair().await;
-            client
-                .send_all(Lease::from(b"fifth".to_vec()))
-                .unwrap()
-                .await
-                .unwrap()
-                .0
-                .unwrap();
-            let mut receive = fifth.recv_selected().unwrap();
-            for _ in 0..20 {
-                let polled = poll_fn(|cx| Poll::Ready(Pin::new(&mut receive).poll(cx))).await;
-                assert!(polled.is_pending(), "the receive ended with no buffer");
-                yield_once().await;
-                thread::sleep(Duration::from_millis(5));
-            }
-            let (_listener, _server, _client, buffer) = holders.pop().unwrap();
-            let returns = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(50));
-                drop(buffer);
-            });
-            assert_eq!(receive.await.unwrap().unwrap().bytes(), b"fifth");
-            returns.join().unwrap();
-        })
-        .unwrap();
-}
-
 /// R419, through the local API on io_uring: the peer reads nothing, the stream admits distinct
 /// regions while its queue has room, and the kernel takes only a prefix. Then the task makes no
 /// call on the stream while the peer reads again: the peer reads each admitted byte once and in
@@ -225,8 +172,8 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backe
             peer.set_read_timeout(Some(core::time::Duration::from_secs(10)))
                 .unwrap();
             let limits = SendLimits {
-                regions: core::num::NonZeroU16::new(8).unwrap(),
                 bytes: core::num::NonZeroUsize::new(32 << 20).unwrap(),
+                ..SendLimits::default()
             };
             stream.set_send_limits(limits).unwrap();
             let mut end = 0;
@@ -234,7 +181,7 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backe
                 end = stream.admit(Lease::from(numbered(region * SIZE, SIZE))).unwrap();
             }
             for _ in 0..40 {
-                yield_once().await;
+                yield_now().await;
                 thread::sleep(core::time::Duration::from_millis(5));
             }
             let paused = stream.accepted().unwrap().bytes;
@@ -257,12 +204,13 @@ fn a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call(backend: Backe
                 })
             };
             let start = std::time::Instant::now();
-            while !done.load(core::sync::atomic::Ordering::Acquire) {
+            // The peer can read the last byte before a turn takes the completion of its send.
+            while !done.load(core::sync::atomic::Ordering::Acquire) || stream.accepted().unwrap().bytes < end {
                 assert!(
                     start.elapsed() < core::time::Duration::from_secs(20),
                     "the peer read no end"
                 );
-                yield_once().await;
+                yield_now().await;
             }
             assert!(
                 reader.join().unwrap().unwrap() == numbered(0, total),
@@ -310,13 +258,13 @@ fn a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte(backend: Bac
             let (mut peer, _) = listener.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let limits = SendLimits {
-                regions: core::num::NonZeroU16::new(8).unwrap(),
                 bytes: core::num::NonZeroUsize::new(2 * SIZE).unwrap(),
+                ..SendLimits::default()
             };
             stream.set_send_limits(limits).unwrap();
             let end = stream.admit(lease).unwrap();
             for _ in 0..40 {
-                yield_once().await;
+                yield_now().await;
                 thread::sleep(Duration::from_millis(5));
             }
             let paused = stream.accepted().unwrap().bytes;
@@ -339,7 +287,7 @@ fn a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte(backend: Bac
                     break back;
                 }
                 assert!(start.elapsed() < Duration::from_secs(20), "the slot never came back");
-                yield_once().await;
+                yield_now().await;
             };
             assert_eq!(stream.accepted().unwrap().bytes, end);
             assert!(reader.join().unwrap().unwrap() == numbered, "the peer read other bytes");
@@ -439,10 +387,10 @@ fn a_receive_that_another_task_awaits_wakes_that_task(backend: Backend) {
             let polled = poll_fn(|cx| Poll::Ready(Pin::new(&mut receive).poll(cx).is_pending())).await;
             assert!(polled, "no byte came before the send");
             let waiter = task::spawn_local(receive).unwrap();
-            yield_once().await;
+            yield_now().await;
             let (sent, _lease) = client.send(Lease::from(b"x".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 1);
-            let task::Outcome::Completed(Ok((received, bytes))) = waiter.join().await else {
+            let Ok(Ok((received, bytes))) = waiter.await else {
                 panic!("the task that awaits the receive completes");
             };
             assert_eq!((received.unwrap(), bytes.bytes()), (1, &b"x"[..]));
@@ -453,10 +401,10 @@ fn a_receive_that_another_task_awaits_wakes_that_task(backend: Backend) {
             let polled = poll_fn(|cx| Poll::Ready(Pin::new(&mut receive).poll(cx).is_pending())).await;
             assert!(polled, "no byte came before the send");
             let waiter = task::spawn_local(receive).unwrap();
-            yield_once().await;
+            yield_now().await;
             let (sent, _lease) = client.send(Lease::from(b"y".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 1);
-            let task::Outcome::Completed(Ok(Ok(bytes))) = waiter.join().await else {
+            let Ok(Ok(Ok(bytes))) = waiter.await else {
                 panic!("the task that awaits the selected receive completes");
             };
             assert_eq!(bytes.bytes(), b"y");
@@ -506,7 +454,7 @@ fn a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte(backe
             let (sent, _lease) = client.send(Lease::from(b"kept".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 4);
             while wakes.0.load(core::sync::atomic::Ordering::SeqCst) == 0 {
-                yield_once().await;
+                yield_now().await;
             }
             drop(receive);
             for bytes in [&b"first"[..], b"second"] {
@@ -547,11 +495,7 @@ fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backe
                 let mut stream = connect.await.unwrap().unwrap();
                 let (mut peer, _) = listener.accept().unwrap();
                 peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                let limits = SendLimits {
-                    regions: core::num::NonZeroU16::new(8).unwrap(),
-                    bytes: core::num::NonZeroUsize::new(1 << 20).unwrap(),
-                };
-                stream.set_send_limits(limits).unwrap();
+                stream.set_send_limits(SendLimits::default()).unwrap();
                 let stream = Rc::new(RefCell::new(stream));
                 let polls = Rc::new(Cell::new(0));
                 let waiter = {
@@ -563,7 +507,7 @@ fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backe
                     task::spawn_local(receive).unwrap()
                 };
                 while polls.get() == 0 {
-                    yield_once().await;
+                    yield_now().await;
                 }
 
                 // The task waits, and it holds no borrow of the stream.
@@ -576,21 +520,19 @@ fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backe
                 assert_eq!(&response, b"response");
 
                 peer.write_all(b"request").unwrap();
-                let mut join = waiter.join();
+                let mut waiter = waiter;
                 let start = Instant::now();
                 let outcome = loop {
-                    if let Poll::Ready(outcome) = poll_fn(|cx| Poll::Ready(Pin::new(&mut join).poll(cx))).await {
+                    if let Poll::Ready(outcome) = poll_fn(|cx| Poll::Ready(Pin::new(&mut waiter).poll(cx))).await {
                         break outcome;
                     }
                     assert!(
                         start.elapsed() < Duration::from_secs(10),
                         "the bytes of the peer did not wake the receive"
                     );
-                    yield_once().await;
+                    yield_now().await;
                 };
-                let task::Outcome::Completed(received) = outcome else {
-                    panic!("the task that waits in the receive completes");
-                };
+                let received = outcome.unwrap();
                 assert_eq!(received.unwrap().unwrap().bytes(), b"request");
                 assert_eq!(polls.get(), 2, "one poll waits, and one takes the bytes");
 
@@ -648,6 +590,80 @@ fn a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend: B
         .unwrap();
 }
 
+/// Close waits for both notices before the caller polls either release. Each release outlives
+/// the socket and gives the lease of its own send.
+#[cfg(linux_kernel)]
+fn local_zero_copy_udp_reports_survive_close_of_the_socket_and_its_halves(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            let mut socket = UdpSocket::bind(loopback(), UdpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let peer = socket.local_addr();
+            let (send, first) = socket
+                .send_to_zero_copy(Datagram::new(Lease::from(b"one".to_vec()), peer))
+                .unwrap();
+            assert_eq!(send.await.unwrap().unwrap(), 1);
+            let (mut read, mut write) = socket.split();
+            let (send, second) = write
+                .send_to_zero_copy(Datagram::new(Lease::from(b"two".to_vec()), peer))
+                .unwrap();
+            assert_eq!(send.await.unwrap().unwrap(), 1);
+            for expected in [b"one", b"two"] {
+                let (received, data) = read.recv_from(buffer()).unwrap().await.unwrap();
+                assert_eq!(received.unwrap().source, peer);
+                assert_eq!(data.bytes(), expected);
+            }
+            socket.close().unwrap().await.unwrap();
+            for (release, sent) in [(second, b"two"), (first, b"one")] {
+                let (usage, lease) = release.await.unwrap();
+                assert_eq!((usage, lease.bytes()), (crate::driver::SendUsage::Copied, &sent[..]));
+            }
+        })
+        .unwrap();
+}
+
+/// A local stream and its write half send in order with a zero-copy request. Each release outlives
+/// the stream and gives the payload of its own send.
+#[cfg(linux_kernel)]
+fn local_zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_payload(backend: Backend) {
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            let (_listener, mut server, mut client) = pair().await;
+            let (send, first) = client.send_zero_copy(Lease::from(b"one".to_vec())).unwrap();
+            assert_eq!(send.await.unwrap().unwrap(), 3);
+            let (_read, mut write) = client.split();
+            let mut regions = crate::driver::Regions::with_capacity(2);
+            regions.push(Lease::from(b"tw".to_vec()));
+            regions.push(Lease::from(b"o".to_vec()));
+            let (send, second) = write.send_vectored_zero_copy(regions).unwrap();
+            assert_eq!(send.await.unwrap().unwrap(), 3);
+            let mut received = Vec::new();
+            while received.len() < 6 {
+                let (count, data) = server.recv(buffer()).unwrap().await.unwrap();
+                assert!(count.unwrap() > 0, "the stream ended after {} bytes", received.len());
+                received.extend_from_slice(data.bytes());
+            }
+            assert_eq!(received, b"onetwo");
+            client.close().unwrap().await.unwrap();
+            let (usage, regions) = second.await.unwrap();
+            assert_eq!((usage, regions.total()), (crate::driver::SendUsage::Copied, 3));
+            let (usage, lease) = first.await.unwrap();
+            assert_eq!((usage, lease.bytes()), (crate::driver::SendUsage::Copied, &b"one"[..]));
+        })
+        .unwrap();
+}
+
 /// The local UDP socket sends and receives whole datagrams with their source, also both at one
 /// time on its halves, and closes.
 fn datagrams_cross_local_udp_sockets_and_their_halves(backend: Backend) {
@@ -685,8 +701,15 @@ fn datagrams_cross_local_udp_sockets_and_their_halves(backend: Backend) {
             assert_eq!(first.send_to(three).unwrap().await.unwrap().0.unwrap(), 1);
             let (received, bytes) = receive.await.unwrap();
             assert_eq!((received.unwrap().len, bytes.bytes()), (5, &b"three"[..]));
-            let (received, bytes) = first.recv_from(buffer()).unwrap().await.unwrap();
-            assert_eq!((received.unwrap().len, bytes.bytes()), (3, &b"two"[..]));
+            let (received, bytes) = first.recv_selected_from().unwrap().await.unwrap().unwrap();
+            assert_eq!((received.source, bytes.bytes()), (second_address, &b"two"[..]));
+            let batch = read.recv_batch(crate::driver::Arrivals::with_capacity(1)).unwrap();
+            let last = Datagram::new(Lease::from(b"last".to_vec()), second_address);
+            first.send_to(last).unwrap().await.unwrap().0.unwrap();
+            let (count, arrivals) = batch.await.unwrap();
+            assert_eq!(count.unwrap(), 1);
+            let (payload, facts) = &arrivals.datagrams()[0];
+            assert_eq!((payload.bytes(), facts.source), (&b"last"[..], first.local_addr()));
 
             first.close().unwrap().await.unwrap();
             second.close().unwrap().await.unwrap();
@@ -855,7 +878,7 @@ fn a_dropped_partial_local_send_fails_the_write_direction_with_its_count(backend
                 // The send waits in the kernel until the window of the peer fills, and a close of
                 // the peer with unread bytes then resets the connection.
                 for _ in 0..10 {
-                    yield_once().await;
+                    yield_now().await;
                 }
                 thread::sleep(Duration::from_millis(100));
                 drop(peer);
@@ -975,9 +998,9 @@ fn a_dropped_stream_closes_while_its_owner_runs(backend: Backend) {
         .unwrap();
 }
 
-/// A listener that drops while each operation slot of its driver is in use closes at its drop, so a
-/// plain listener binds its address at once.
-fn a_listener_that_drops_while_each_operation_slot_is_in_use_closes_at_its_drop(backend: Backend) {
+/// The close of a listener refuses while each operation slot of its driver is in use. The listener then
+/// closes as at its drop, so a plain listener binds its address at once.
+fn a_listener_whose_close_finds_no_free_slot_closes_as_at_its_drop(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend).operations(1))
         .build()
@@ -997,12 +1020,10 @@ fn a_listener_that_drops_while_each_operation_slot_is_in_use_closes_at_its_drop(
                 .unwrap();
             // A receive that no datagram ends holds the one operation slot.
             let _receive = socket.recv_from(buffer()).unwrap();
-            let refused = TcpStream::connect(address, TcpOptions::default()).unwrap_err();
-            assert_eq!(refused.reason(), Reason::Operations, "each operation slot is in use");
-            drop(listener);
+            assert_eq!(listener.close().unwrap_err(), Reason::Operations);
             assert!(
                 std::net::TcpListener::bind(address).is_ok(),
-                "the listener closed at its drop"
+                "the refused close closed the listener"
             );
         })
         .unwrap();
@@ -1055,7 +1076,7 @@ fn a_listener_that_drops_in_a_turn_of_its_driver_closes_in_a_later_turn(backend:
             let deadline = Instant::now() + Duration::from_secs(10);
             while KEPT.with_borrow(Option::is_some) || std::net::TcpListener::bind(address).is_err() {
                 assert!(Instant::now() < deadline, "the listener stays open");
-                yield_once().await;
+                yield_now().await;
             }
         })
         .unwrap();
@@ -1229,7 +1250,7 @@ fn a_group_start_that_the_budget_or_the_allocator_refuses_gives_a_typed_refusal(
             refused,
             None | Some(
                 GroupError::Allocation
-                    | GroupError::Channel(crate::channel::Refused::Allocation)
+                    | GroupError::Channel(crate::channel::Error::Allocation)
                     | GroupError::Spawn(_, task::Reason::Allocation)
             )
         );
@@ -1258,7 +1279,7 @@ fn a_group_that_worker_1_refuses_fails_only_after_the_listener_of_worker_0_close
         .spawn_on(WorkerId::new(0), move || async move {
             // The member binds in its first poll, which comes after a yield of this task.
             while std::net::TcpStream::connect(address).is_err() {
-                yield_once().await;
+                yield_now().await;
             }
             held.recv().unwrap();
         })
@@ -1277,7 +1298,7 @@ fn a_group_that_worker_1_refuses_fails_only_after_the_listener_of_worker_0_close
     );
     releaser.join().unwrap();
     assert_matches!(failed, Err(GroupError::Spawn(worker, task::Reason::NoSlot)) if worker == WorkerId::new(1));
-    assert_matches!(blocker.join_blocking(), task::Outcome::Completed(()));
+    assert_matches!(blocker.join_blocking(), Ok(()));
     let rebind = handle
         .spawn_on(WorkerId::new(0), || async {
             TcpListener::bind(loopback(), TcpOptions::default())
@@ -1287,7 +1308,7 @@ fn a_group_that_worker_1_refuses_fails_only_after_the_listener_of_worker_0_close
         .unwrap();
     assert_matches!(
         rebind.join_blocking(),
-        task::Outcome::Completed(None),
+        Ok(None),
         "the listener of worker 0 holds its slot after the error"
     );
 }
@@ -1431,7 +1452,8 @@ fn an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive(backend: 
 }
 
 /// Pipe ends that a task adopts run their operations with no driver argument, and the close of the
-/// write end is the end of the stream for the read end.
+/// write end is the end of the stream for the read end. A send of each byte of more than the pipe
+/// holds goes on while the task only receives.
 #[cfg(unix)]
 fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader(backend: Backend) {
     let runtime = Runtime::builder()
@@ -1443,6 +1465,14 @@ fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader(backend: Bac
             let (read, write) = std::io::pipe().unwrap();
             let mut reader = PipeReader::adopt(OwnedFd::from(read)).unwrap();
             let mut writer = PipeWriter::adopt(OwnedFd::from(write)).unwrap();
+            const LEN: usize = 1 << 20;
+            let send = writer.send_all(Lease::from(vec![7; LEN])).unwrap();
+            let mut received = 0;
+            while received < LEN {
+                let chunk = Backing::from(Vec::with_capacity(1 << 16));
+                received += reader.recv(chunk).unwrap().await.unwrap().0.unwrap();
+            }
+            assert_eq!(send.await.unwrap().0.unwrap(), LEN);
             let (sent, _lease) = writer.send(Lease::from(b"pipe".to_vec())).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 4);
             writer.close().unwrap().await.unwrap();
@@ -1455,8 +1485,9 @@ fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader(backend: Bac
 }
 
 /// On a worker, a child spawns on the blocking service of the runtime with no driver argument, its
-/// piped output arrives, and its status survives a second wait. A close with the kill policy
-/// must kill the running child and leave no zombie.
+/// piped output arrives, its exit wakes the task that waits for its status, and the status survives a
+/// second wait. A child with the kill policy dies at its close, and the driver reaps it, so its process
+/// entry goes.
 #[cfg(unix)]
 fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at_its_close(backend: Backend) {
     use crate::driver::tests::{ChildState, child_state};
@@ -1470,25 +1501,27 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
     let task = handle
         .spawn_on(WorkerId::new(0), || async {
             let mut command = Command::new("sh");
-            command.args(["-c", "printf out; exit 17"]).stdout(Stdio::piped());
+            command.args(["-c", "printf out; cat; exit 17"]);
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
             let mut child = Child::spawn(command, ChildOptions::new())
                 .unwrap()
                 .await
                 .unwrap()
                 .unwrap();
-            let mut stdout = child.stdout.take().unwrap().unwrap();
+            let (stdin, mut stdout) = (child.stdin.take(), child.stdout.take().unwrap().unwrap());
             let mut output = Vec::new();
-            loop {
+            while output.len() < 3 {
                 let (received, bytes) = stdout.recv(buffer()).unwrap().await.unwrap();
-                if received.unwrap() == 0 {
-                    break;
-                }
+                assert_ne!(received.unwrap(), 0, "the output ended after {output:?}");
                 output.extend_from_slice(bytes.bytes());
             }
             assert_eq!(output, b"out");
-            for _ in 0..2 {
-                assert_eq!(child.wait().await.unwrap().unwrap().code(), Some(17));
-            }
+            // The child ends only after its input ends, so the wait starts before the exit.
+            let mut wait = child.wait();
+            assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut wait).poll(cx).is_pending())).await);
+            drop(stdin);
+            assert_eq!(wait.await.unwrap().unwrap().code(), Some(17));
+            assert_eq!(child.wait().await.unwrap().unwrap().code(), Some(17));
             assert_matches!(child.kill(), Err(crate::driver::SignalChildError::Reaped));
 
             let mut command = Command::new("sleep");
@@ -1507,11 +1540,11 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
                     start.elapsed() < Duration::from_secs(10),
                     "the driver did not kill and reap the child"
                 );
-                yield_once().await;
+                yield_now().await;
             }
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), task::Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
 }
 
 // `raise` of the C library.
@@ -1573,7 +1606,7 @@ fn a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job
 /// pipes, children, and signals use the shell and Unix signals. The Windows cases of pipes,
 /// children, and console events are in `driver::process::windows_tests`.
 macro_rules! backends {
-    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)?) => {
+    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)? ; linux: $($linux:ident),* $(,)?) => {
         #[cfg(linux_kernel)]
         mod io_uring {
             $(
@@ -1586,6 +1619,12 @@ macro_rules! backends {
                 #[test]
                 fn $unix() {
                     super::$unix(super::Backend::IoUring);
+                }
+            )*
+            $(
+                #[test]
+                fn $linux() {
+                    super::$linux(super::Backend::IoUring);
                 }
             )*
         }
@@ -1601,6 +1640,12 @@ macro_rules! backends {
                 #[test]
                 fn $unix() {
                     super::$unix(super::Backend::Epoll);
+                }
+            )*
+            $(
+                #[test]
+                fn $linux() {
+                    super::$linux(super::Backend::Epoll);
                 }
             )*
         }
@@ -1643,7 +1688,6 @@ macro_rules! backends {
 backends! {
     a_local_stream_gives_the_addresses_that_its_peer_sees,
     the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection,
-    a_local_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
     a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call,
     a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte,
     bytes_cross_local_tcp_streams_and_their_halves,
@@ -1658,7 +1702,7 @@ backends! {
     a_stream_after_its_block_on_refuses_and_gives_its_buffer_back,
     a_receive_polled_outside_its_owner_ends_and_does_not_wait,
     a_dropped_stream_closes_while_its_owner_runs,
-    a_listener_that_drops_while_each_operation_slot_is_in_use_closes_at_its_drop,
+    a_listener_whose_close_finds_no_free_slot_closes_as_at_its_drop,
     a_listener_that_drops_in_a_turn_of_its_driver_closes_in_a_later_turn,
     a_socket_that_a_thread_local_value_keeps_drops_at_the_exit_of_the_thread,
     a_file_and_a_directory_run_their_operations_with_no_driver_argument,
@@ -1675,4 +1719,8 @@ backends! {
     a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at_its_close,
     a_signal_stream_of_a_task_reports_a_raised_signal,
     a_runtime_with_no_blocking_service_refuses_a_spawn_and_its_service_runs_a_job,
+    ;
+    linux:
+    local_zero_copy_udp_reports_survive_close_of_the_socket_and_its_halves,
+    local_zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_payload,
 }

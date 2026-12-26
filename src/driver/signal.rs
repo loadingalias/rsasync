@@ -41,7 +41,6 @@
 use core::ffi::c_int;
 use core::fmt;
 use core::future::Future;
-use core::num::NonZeroU32;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
@@ -204,11 +203,12 @@ impl Signal {
 pub enum Escalation {
     /// Each delivery goes to the streams.
     Never,
-    /// From this delivery after the registration on, counted from 1, the handler restores the
-    /// default action and raises the signal again, and on Windows declines the event, so the
-    /// default handler of the system ends the process. Thus a second interrupt ends a process that
-    /// is stuck. A signal whose default action does not end the process refuses it.
-    At(NonZeroU32),
+    /// This number of deliveries after the registration goes to the streams. The next delivery ends
+    /// the process: the handler restores the default action and raises the signal again, and on
+    /// Windows it declines the event, so the default handler of the system ends the process. Thus,
+    /// with `After(1)`, a second interrupt ends a process that is stuck. A signal whose default
+    /// action does not end the process refuses it.
+    After(u32),
 }
 
 /// Why [`Driver::signal`](super::Driver::signal) made no stream. A refusal changes nothing.
@@ -224,7 +224,7 @@ pub enum SignalError {
     Invalid,
     /// Each of the 64 streams of the process is in use.
     Full,
-    /// The registration states an [`Escalation::At`], and the default action of the signal does
+    /// The registration states an [`Escalation::After`], and the default action of the signal does
     /// not end the process: `SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`, the stop signals
     /// `SIGTSTP`, `SIGTTIN`, and `SIGTTOU`, and `SIGIO` and `SIGINFO` on macOS.
     Escalation,
@@ -270,6 +270,7 @@ pub(super) type Homes = alloc::vec::Vec<Arc<Home>>;
 
 /// Wakes each stream of `homes` whose signal arrived since the last turn, and forgets each stream
 /// that closed.
+#[inline]
 pub(super) fn wake(homes: &mut Homes) {
     if homes.is_empty() {
         return;
@@ -336,7 +337,7 @@ pub(super) fn register(
     let count = DELIVERIES[index(number)].load(Ordering::SeqCst);
     registry.escalate[slot] = match escalation {
         Escalation::Never => u64::MAX,
-        Escalation::At(at) => count.saturating_add(u64::from(at.get())),
+        Escalation::After(reported) => count.saturating_add(u64::from(reported) + 1),
     };
     let entry = &SLOTS[slot];
     entry.wake.store(shared.wake_raw(), Ordering::Relaxed);
@@ -368,31 +369,17 @@ pub(super) fn register(
 /// The stream can move to another thread. A drop closes it: when the last stream of the signal
 /// closes, the disposition that the first stream replaced returns.
 ///
-/// This loop drives a driver until an interrupt arrives:
+/// This program waits for an interrupt, and then ends its driver:
 ///
 /// ```no_run
-/// use core::future::Future;
-/// use core::pin::pin;
-/// use core::task::{Context, Poll, Waker};
-///
 /// use rsasync::driver::{Config, Driver, Escalation, Signal};
 ///
 /// let mut driver = Driver::new(Config::new())?;
 /// let mut interrupt = driver.signal(Signal::INTERRUPT, Escalation::Never)?;
-/// let mut cx = Context::from_waker(Waker::noop());
-/// loop {
-///     let more = driver.turn()?.more();
-///     if let Poll::Ready(result) = pin!(interrupt.recv()).poll(&mut cx) {
-///         result?;
-///         break;
-///     }
-///     if !more {
-///         driver.wait()?;
-///     }
-/// }
+/// driver.block_on(interrupt.recv())??;
 /// // Start the shutdown of your program here. For the driver, `teardown` ends each operation.
 /// drop(interrupt);
-/// let report = driver.teardown()?;
+/// driver.teardown()?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct SignalStream {

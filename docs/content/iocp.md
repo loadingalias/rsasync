@@ -6,8 +6,7 @@ stays on the port. TCP, UDP, files, and IPC streams have the same API and the sa
 as on io_uring and epoll: the terminal event of an operation releases its buffer and its charge, and
 a dropped or forgotten future ends only the interest. This page tells how each TCP, UDP, file, and
 IPC stream operation runs, when the port skips a packet, which file operations run on your
-blocking service, and what differs from Linux. rsasync is in development, and these backends are
-not in a published release yet.
+blocking service, and what differs from Linux.
 
 ## Select the backend
 
@@ -29,13 +28,55 @@ with a required feature refuses with `Error::Unsupported`.
 ```rust
 use rsasync::driver::{Backend, Config, Driver};
 
-let driver = Driver::new(Config::new())?;
-let report = driver.report();
-if report.backend() == Backend::Iocp {
-    // No IoRing of version 3: the files run on the port.
-    println!("IoRing refused with {:?}", report.fallback().map(|error| format!("{error:#010X}")));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = Driver::new(Config::new())?;
+    let report = driver.report();
+    if report.backend() == Backend::Iocp {
+        // No IoRing of version 3: the files run on the port.
+        println!(
+            "IoRing refused with {:?}",
+            report.fallback().map(|error| format!("{error:#010X}"))
+        );
+    }
+    Ok(())
 }
 ```
+
+## Registered I/O
+
+Windows Registered I/O (RIO) is an opt-in socket path for a [driver that you drive](driver-only.md).
+Use it for a TCP connection that you open or for UDP with a destination address per datagram.
+Use ordinary sockets for accepts, control messages, segmentation, selected buffers, vectored sends and batches.
+They keep the existing IOCP path. The file backend does not change.
+
+1. Call `driver.register_socket_pool(&budget, slots, bytes)` once on each driver.
+   Both counts are `NonZeroU32`. The budget covers descriptors and the pool. Each slot rounds up to 4 KiB.
+   A refusal gives `Error::Refused` with the system error. Keep using ordinary sockets on that driver.
+2. Check `driver.report().route(Call::RegisteredSocket)` for `Route::Registered`.
+   `Call::Socket` reports `Route::Port` for ordinary sockets.
+3. Call `driver.connect_registered(address, options)` for TCP or `driver.bind_registered_udp(address, options)` for UDP.
+   Drive the operation as for [ordinary TCP](tcp.md#operations). The result contains a `Registered` socket.
+4. Take a buffer with `driver.socket_buffer()`. If it returns `None`, wait for a slot to return.
+   Use `socket.recv(&mut driver, buffer)` or `socket.recv_from(&mut driver, buffer)`.
+   For a send, use `socket.send(&mut driver, lease)` or `socket.send_to(&mut driver, datagram)`.
+   Give each datagram a destination. A receive needs free space. A send needs a nonempty lease from this pool.
+   Drop all other views and writable parts of the slot before a send.
+   If you make a view from a temporary lease, finish that statement before the send.
+   `Reason::Buffers` returns your input so you can correct it.
+5. Use `let (mut reader, mut writer) = socket.split()` to run a receive and a send together.
+   Post the receive and turn the driver before you send. UDP can lose a reply if no receive waits.
+6. Call `socket.close(&mut driver)` and drive its result. Call `driver.teardown()` to end the driver.
+
+Each socket gets one request queue on first use. A refusal gives `Reason::Register` and returns your input.
+The first use can fail when the driver has more active registered sockets than pool slots.
+A driver turn reads ready entries directly. Before it waits, the driver asks the completion port to wake it.
+Only the entry for that request ends the use of its buffer.
+Winsock cannot cancel one RIO request. A receive can still take bytes after you drop its future.
+Close ends the socket and waits for each outstanding entry. A forgotten future cannot release the slot early.
+
+On Windows Server 2025 x64 loopback, RIO reduced median exchange time by 6.6% for TCP and 12.8% for UDP.
+The TCP send alone took 4.7% longer. This test had one exchange in flight.
+Measure your workload before you select RIO.
 
 ## How each operation runs
 
@@ -45,7 +86,7 @@ if report.backend() == Backend::Iocp {
 | Accept | One `AcceptEx` with a socket that the driver makes. The accepted socket then takes the state of its listener (`SO_UPDATE_ACCEPT_CONTEXT`) |
 | Connect | One `ConnectEx`, after a bind of the new socket to the wildcard address of its family |
 | Receive into your buffer | One overlapped `WSARecv` |
-| Receive into a selected buffer (`Driver::provide`) | A receive of zero bytes, which waits for data and holds no buffer. When data comes, one nonblocking `WSARecv` reads into a free slot of the pool |
+| Receive into a selected buffer (`Driver::provide`) | A receive of zero bytes, which waits for data and holds no buffer. When data comes, one nonblocking `WSARecv` reads into a free buffer |
 | Send and vectored send | One overlapped `WSASend` of the lease, or of the `WSABUF` array of the regions |
 | Half-close | One `shutdown` with `SD_SEND`, which ends at its return |
 | Close | The driver cancels each operation of the socket that runs with `CancelIoEx`, waits for each terminal event, and then closes the socket |
@@ -58,7 +99,7 @@ stays with its listener for the next accept.
 
 ## The terminal event
 
-Before each call, the driver sets the NT status of the `OVERLAPPED` of the call to
+Before each overlapped call, the driver sets the NT status of the `OVERLAPPED` to
 `STATUS_PENDING`. The Win32 return separates three cases, and the NT status decides the third:
 
 | Return of the call | Terminal event |
@@ -80,7 +121,7 @@ messages of [datagram I/O](datagram-io.md#windows):
 | --- | --- |
 | Bind (`Driver::bind_udp`) | System calls on the thread of the driver. `UdpOptions::gro` turns on coalesced receive (URO) with `UDP_RECV_MAX_COALESCED_SIZE` |
 | One datagram, with its metadata and segment size (USO) | One overlapped `WSASendMsg` or `WSARecvMsg`, with the control messages of `rssocket` |
-| Receive into a selected buffer | A receive of zero bytes with `MSG_PEEK`, which waits for a datagram and holds no buffer. When one waits, one nonblocking `WSARecvMsg` reads it into a free slot of the pool |
+| Receive into a selected buffer | A receive of zero bytes with `MSG_PEEK`, which waits for a datagram and holds no buffer. When one waits, one nonblocking `WSARecvMsg` reads it into a free buffer |
 | Batches: `send_batch` and `recv_batch` | One call for each datagram, one at a time. A send that the stack refuses ends the batch, and the report counts the datagrams before it. A batch receive waits for its first datagram, and then takes only the datagrams that wait |
 
 A datagram larger than its buffer fills the buffer, and the receive reports `truncated`. The stack
@@ -115,10 +156,13 @@ use rsasync::blocking::{self, Service};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Config, Driver};
 
-let mut driver = Driver::new(Config::new())?;
-let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
-let service = Service::new(&budget, blocking::Config::new())?;
-driver.use_blocking(service.submitter());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new())?;
+    driver.use_blocking(service.submitter());
+    Ok(())
+}
 ```
 
 | Operation | On IOCP |
@@ -335,8 +379,7 @@ inspection and change, preallocation, sync, rename, unlink, and the NVMe report.
   and `Driver::options` gives `None`. Windows keeps the buffer sizes that you set, with no doubling.
 - The driver has no `AsFd` on Windows: a port handle is not a handle that another reactor can wait
   on. Turn and wait the driver on its own thread.
-- A cancelled operation gives `ERROR_OPERATION_ABORTED` (995), where Linux gives `ECANCELED`. A
-  selecting receive of a stream with no free buffer waits for a returned one, as on Linux.
+- A cancelled operation gives `ERROR_OPERATION_ABORTED` (995), where Linux gives `ECANCELED`.
 
 ## Limits
 

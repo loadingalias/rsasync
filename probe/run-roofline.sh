@@ -15,7 +15,8 @@
 # - `tio`: `t/io_uring` of fio, a minimal loop with fixed buffers, a registered file, and a
 #   registered ring, which waits for one completion. `tiobatch` submits and waits for a quarter of
 #   the depth, as the tool does by default, so it shows the CPU that a batch saves.
-# - `turn`: `probe file --drive turn`, the loop of driver-only.md.
+# - `turn`: `probe file`, the loop of driver-only.md. `host` uses FileWait::Host.
+#   `fixed` also registers the file and buffers. PROBE_QOS limits CPU wake latency in µs for all cases.
 #
 # No case polls the device or runs a kernel thread that polls the ring.
 #
@@ -24,9 +25,9 @@
 #   probe gives it for its process from the first read to the last one, and for `t/io_uring` it is
 #   the time of the process. The scheduler measures it, so it is exact.
 # - `cpu_process_s`: the user and system time of the process and its threads, with its start.
-# - `cpu_all_s`: the busy time of each CPU of the host in the run, from `/proc/stat` (user, nice,
-#   system, irq, softirq, and steal), so it holds each kernel thread. The kernel samples it at its
-#   tick, and the summary subtracts the busy time of the idle host.
+# - `cpu_all_s`: the window minus the idle and iowait time of all CPUs of the host, from `/proc/stat`,
+#   so it holds each kernel thread and interrupt. The kernel times the idle time, but it samples the
+#   busy kinds at its tick. The summary subtracts the busy time of the idle host.
 #
 # The script waits for a quiet host, and it measures the idle host before each depth. The order of
 # the cases rotates from round to round. After the summary, one short run of each case at each
@@ -42,9 +43,11 @@ host="$(~/dev-machines/dev-machine nodes rsasync "$target" --live | sed -n 's/^1
 
 # A command over SSH has no login shell, so the script gets the path of the toolchain here.
 ~/dev-machines/ssh-bin/ssh "ubuntu@$host" \
-    "PATH=\$HOME/.cargo/bin:\$PATH CPU=${PROBE_CPU:-1} SECONDS_EACH=${PROBE_SECONDS:-40} \
+    "cd ~/rsasync && PATH=\$HOME/.cargo/bin:\$PATH RUSTUP_AUTO_INSTALL=0 cargo build --quiet --release --locked -p probe"
+~/dev-machines/ssh-bin/ssh "ubuntu@$host" \
+    "CPU=${PROBE_CPU:-1} SECONDS_EACH=${PROBE_SECONDS:-40} \
      ROUNDS=${PROBE_ROUNDS:-3} CASES='${PROBE_CASES:-fio fioplain tio tiobatch turn}' \
-     DEPTHS='${PROBE_DEPTHS:-1 32 128}' bash -s" <<'EOF'
+     DEPTHS='${PROBE_DEPTHS:-1 32 128}' QOS='${PROBE_QOS:-}' bash -s" <<'EOF'
 set -euo pipefail
 size=$((64 << 30))
 file=/mnt/probe/data
@@ -68,7 +71,6 @@ if [ ! -x ~/fio/fio ] || [ ! -x ~/fio/t/io_uring ]; then
 fi
 ~/fio/fio --version
 git -C ~/fio rev-parse HEAD
-(cd ~/rsasync && RUSTFLAGS=--cap-lints=warn cargo build --quiet --release --locked -p probe --target-dir ~/target-rsasync)
 
 echo "== device"
 device="$(lsblk -dpno NAME,MODEL | awk '/Instance Storage/ { print $1; exit }')"
@@ -99,46 +101,44 @@ ls -l "$file"
 # Runs one case, and prints its JSON line: `measure.py <case> <depth> <round> <cpu> <command>...`.
 cat > ~/measure.py <<'PY'
 import json, os, re, resource, subprocess, sys, time
+from pathlib import Path
 
-def cpus():
-    rows = {}
+def idled():
+    # The idle and iowait seconds of each CPU, and of all of them as `cpu`.
     with open("/proc/stat") as stat:
-        for line in stat:
-            if line.startswith("cpu"):
-                name, *values = line.split()
-                rows[name] = [int(value) for value in values]
-    return rows
-
-def busy(row):
-    # user, nice, system, irq, softirq, steal
-    return row[0] + row[1] + row[2] + row[5] + row[6] + row[7]
+        rows = [line.split() for line in stat if line.startswith("cpu")]
+    return {name: (int(row[3]) + int(row[4])) / os.sysconf("SC_CLK_TCK") for name, *row in rows}
 
 def spent(usage):
     return usage.ru_utime + usage.ru_stime
 
 case, depth, round_, cpu = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
-tick = os.sysconf("SC_CLK_TCK")
-before, used, start = cpus(), spent(resource.getrusage(resource.RUSAGE_CHILDREN)), time.monotonic()
+states = sorted(Path(f"/sys/devices/system/cpu/cpu{cpu}/cpuidle").glob("state*"))
+def idle():
+    return {s.name: (int((s/"usage").read_text()), int((s/"time").read_text())) for s in states}
+
+initial = idle()
+before, used, start = idled(), spent(resource.getrusage(resource.RUSAGE_CHILDREN)), time.monotonic()
 output = subprocess.run(sys.argv[5:], stdout=subprocess.PIPE, check=True).stdout.decode()
 elapsed = time.monotonic() - start
 used = spent(resource.getrusage(resource.RUSAGE_CHILDREN)) - used
-after = cpus()
+after = idled()
+busy = {name: elapsed * (os.cpu_count() if name == "cpu" else 1) - after[name] + before[name] for name in after}
 # The CPU that was most busy other than the CPU of the run: a host that is not quiet shows here.
-others = {name: (busy(after[name]) - busy(before[name])) / tick for name in after if name not in ("cpu", "cpu" + cpu)}
-other = max(others, key=others.get)
+other = max(busy.keys() - {"cpu", "cpu" + cpu}, key=busy.get)
 line = {"case": case, "depth": depth, "round": round_, "elapsed_s": round(elapsed, 3),
-        "cpu_process_s": round(used, 3),
-        "cpu_all_s": (busy(after["cpu"]) - busy(before["cpu"])) / tick,
-        "cpu_irq_s": (after["cpu"][5] + after["cpu"][6] - before["cpu"][5] - before["cpu"][6]) / tick,
-        "cpu_pinned_s": (busy(after["cpu" + cpu]) - busy(before["cpu" + cpu])) / tick,
-        "cpu_other": [other, others[other]]}
+        "cpu_process_s": round(used, 3), "cpu_all_s": round(busy["cpu"], 3),
+        "cpu_pinned_s": round(busy["cpu" + cpu], 3), "cpu_other": [other, round(busy[other], 3)]}
+line["idle_usage_time_us"] = {k: [v[0] - initial[k][0], v[1] - initial[k][1]] for k, v in idle().items()}
 if case.startswith("fio"):
     job = json.loads(output)["jobs"][0]
+    if job["error"]:
+        sys.exit("fio error %s" % job["error"])
     read, percentile = job["read"], job["read"]["lat_ns"]["percentile"]
     line.update(ios=read["total_ios"], run_s=read["runtime"] / 1000,
                 p50_ns=percentile["50.000000"], p99_ns=percentile["99.000000"],
                 p999_ns=percentile["99.900000"],
-                cpu_loop_s=round((job["usr_cpu"] + job["sys_cpu"]) / 100 * read["runtime"] / 1000, 3))
+                cpu_loop_s=round((job["usr_cpu"] + job["sys_cpu"]) / 100 * job["job_runtime"] / 1000, 6))
 elif case.startswith("tio"):
     # The tool prints the reads of each second but the last one, so the count of the run is the
     # mean rate for the whole time.
@@ -185,15 +185,16 @@ for (depth, case), group in sorted(groups.items()):
     table[(depth, case)] = row
     print(f"{depth:5} {case:9} {len(group):6} {row['iops']:8.0f} {row['loop']:17.3f} {row['all']:16.3f}"
           f" {row['p50']:8.1f} {row['p99']:8.1f} {row['p999']:8.1f}")
-print("depth  turn against    R cpu/io (loop)  R cpu/io (all)  added p50 us  added p99 us")
+reference = "host" if any(case == "host" for _, case in table) else "turn"
+print(f"depth  {reference} against    R cpu/io (loop)  R cpu/io (all)  added p50 us  added p99 us  added p999 us")
 for (depth, case), row in sorted(table.items()):
-    ours = table.get((depth, "turn"))
-    if case == "turn" or ours is None:
+    ours = table.get((depth, reference))
+    if case == reference or ours is None:
         continue
-    latency = case.startswith("fio")
+    latency = not case.startswith("tio")
     added = lambda key: f"{ours[key] - row[key]:12.1f}" if latency else f"{'':>12}"
     ratio = lambda key: ours[key] / row[key] if row[key] > 0 else float("nan")
-    print(f"{depth:5}  {case:14} {ratio('loop'):16.2f} {ratio('all'):15.2f}  {added('p50')}  {added('p99')}")
+    print(f"{depth:5}  {case:14} {ratio('loop'):16.2f} {ratio('all'):15.2f}  {added('p50')}  {added('p99')}  {added('p999')}")
 PY
 
 # The events of one run for each read: `events.py <JSON line of the run> <file of perf stat -x,>`.
@@ -229,14 +230,25 @@ run() {
             batch=$((depth / 4))
             set -- "${tio[@]}" -s"$batch" -c"$batch" "$file"
             ;;
-        turn)
-            set -- taskset -c "$CPU" "$HOME/target-rsasync/release/probe" file --path "$file" --op read \
-                --block 4096 --size "$size" --count "$count" --seed "$RANDOM" --drive turn --depth "$depth"
+        turn | host | fixed)
+            local options=()
+            if [ "$case" != turn ]; then options=(--host-idle); fi
+            if [ "$case" = fixed ]; then options+=(--fixed); fi
+            set -- taskset -c "$CPU" "$HOME/rsasync/target/release/probe" file --path "$file" \
+                --block 4096 --size "$size" --count "$count" --seed "$RANDOM" --depth "$depth" "${options[@]}"
             ;;
         *) echo "unknown case $case" >&2; return 1 ;;
     esac
     python3 ~/measure.py "$case" "$depth" "$round" "$CPU" "$@"
 }
+
+if [ -n "$QOS" ]; then
+    limit="/sys/devices/system/cpu/cpu$CPU/power/pm_qos_resume_latency_us"
+    earlier="$(cat "$limit")"
+    trap 'echo "$earlier" | sudo tee "$limit" > /dev/null' EXIT
+    echo "$QOS" | sudo tee "$limit" > /dev/null
+    echo "$limit=$(cat "$limit")"
+fi
 
 echo "== quiet"
 # The services of the start of the host end, and no timer of the package tools starts a job.
@@ -248,6 +260,7 @@ for attempt in $(seq 1 36); do
     busy="$(python3 ~/measure.py idle 0 0 "$CPU" sleep 5 | python3 -c 'import json, sys; print(json.loads(sys.stdin.readline())["cpu_all_s"])')"
     echo "attempt $attempt: $busy s busy in 5 s"
     if python3 -c "import sys; sys.exit(0 if $busy < 0.05 else 1)"; then break; fi
+    if [ "$attempt" = 36 ]; then echo "host did not become quiet" >&2; exit 1; fi
 done
 
 echo "== runs"

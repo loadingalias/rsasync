@@ -1,74 +1,22 @@
 extern crate std;
 
-use core::alloc::{AllocError, Allocator, GlobalAlloc, Layout};
-use core::cell::Cell;
+use core::alloc::{AllocError, Allocator, Layout};
 use core::num::{NonZeroU32, NonZeroU64};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Waker;
-use std::alloc::System;
 use std::task::Wake;
 
 #[cfg(feature = "std")]
 use super::LocalPool;
-use super::{Arena, Arm, Pool, PoolEmpty, PoolRefused};
+use super::{Arena, Arm, Pool, PoolEmpty, PoolError};
 use alloc::alloc::Global;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::allocations::{allocated, allocations, held, refused_after};
 use crate::buffer::{Backing, Buffer, BufferMut, Lease, WriteLoan};
 use crate::capacity::{Budget, Exhausted, Permit};
-
-/// Counts the allocations of each thread and their bytes, so that a test can show that an
-/// operation makes none, or that a charge covers each byte. It refuses each allocation from the
-/// count in `REFUSE_FROM` on.
-struct Counting;
-
-std::thread_local! {
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    static BYTES: Cell<usize> = const { Cell::new(0) };
-    static REFUSE_FROM: Cell<usize> = const { Cell::new(usize::MAX) };
-    /// The bytes that this thread allocated, less the bytes that it freed.
-    static HELD: Cell<isize> = const { Cell::new(0) };
-}
-
-#[expect(unsafe_code, reason = "the test allocator gives each call to the system allocator")]
-// SAFETY: each method gives its call to `System` with the same arguments, and only counts it.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let count = ALLOCATIONS.with(|count| count.replace(count.get() + 1));
-        if count >= REFUSE_FROM.with(Cell::get) {
-            return core::ptr::null_mut();
-        }
-        BYTES.with(|bytes| bytes.update(|bytes| bytes + layout.size()));
-        HELD.with(|held| held.update(|held| held + layout.size().cast_signed()));
-        // SAFETY: the caller gives a layout that `GlobalAlloc::alloc` accepts.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        HELD.with(|held| held.update(|held| held - layout.size().cast_signed()));
-        // SAFETY: `alloc` gave `ptr` from `System`, with `layout`.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-/// Runs `f`, and gives its result and the number of allocations that it made on this thread.
-pub(in crate::buffer) fn allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let before = ALLOCATIONS.with(Cell::get);
-    let result = f();
-    (result, ALLOCATIONS.with(Cell::get) - before)
-}
-
-/// Runs `f`, and gives its result and the number of bytes that it allocated on this thread.
-fn allocated<R>(f: impl FnOnce() -> R) -> (R, u64) {
-    let before = BYTES.with(Cell::get);
-    let result = f();
-    (result, (BYTES.with(Cell::get) - before) as u64)
-}
 
 const MIB: u64 = 1024 * 1024;
 
@@ -130,7 +78,7 @@ unsafe impl Allocator for Recording {
     }
 }
 
-fn pool_in(budget: &Budget, record: &Arc<Record>) -> Result<Pool, PoolRefused> {
+fn pool_in(budget: &Budget, record: &Arc<Record>) -> Result<Pool, PoolError> {
     let recording = Recording(Arc::clone(record));
     Pool::new_in(budget, NonZeroU32::new(2).unwrap(), slot(), recording)
 }
@@ -180,7 +128,7 @@ fn the_pool_charges_each_byte_that_it_allocates() {
     let refused = Pool::new(&small, NonZeroU32::new(3).unwrap(), slot()).unwrap_err();
     assert_eq!(
         refused,
-        PoolRefused::Budget(Exhausted {
+        PoolError::Budget(Exhausted {
             requested: bytes,
             available: bytes - 1
         })
@@ -192,7 +140,7 @@ fn the_pool_charges_each_byte_that_it_allocates() {
 fn a_slot_size_of_zero_is_refused() {
     let budget = budget();
     let refused = Pool::new(&budget, NonZeroU32::new(1).unwrap(), Layout::new::<()>()).unwrap_err();
-    assert_eq!(refused, PoolRefused::Layout);
+    assert_eq!(refused, PoolError::Layout);
     assert_eq!(budget.available(), MIB);
 }
 
@@ -255,17 +203,41 @@ fn a_split_slot_allocates_nothing_and_returns_after_its_last_part() {
     let mut loan = WriteLoan::new(pool.acquire().unwrap());
     loan.fill_from(b"HEADBODY");
     let backing = loan.into_inner();
-    let ((head, rest), split) = allocations(|| backing.freeze_prefix(4).unwrap());
+    let ((mut head, mut rest), split) = allocations(|| backing.split_prefix(4).unwrap());
+    assert_eq!(head.capacity(), 4);
+    assert_eq!(rest.as_ptr(), head.as_ptr().wrapping_add(4));
+    head.bytes_mut().make_ascii_lowercase();
+    rest.bytes_mut().reverse();
     let (body, frozen) = allocations(|| Lease::from(rest));
     assert_eq!((split, frozen), (0, 0));
     // The lease of the rest gives the bytes of the rest, at their place in the slot.
-    assert_eq!((head.bytes(), body.bytes()), (&b"HEAD"[..], &b"BODY"[..]));
+    assert_eq!((head.bytes(), body.bytes()), (&b"head"[..], &b"YDOB"[..]));
     assert_eq!(body.as_ptr(), head.as_ptr().wrapping_add(4));
 
     drop(head);
     assert_eq!(pool.acquire().unwrap_err(), PoolEmpty);
     drop(body);
     pool.acquire().unwrap();
+}
+
+#[test]
+fn a_slot_with_a_discarded_prefix_allocates_nothing_and_returns_at_its_drop() {
+    let budget = budget();
+    let mut pool = pool(&budget, 1);
+    let mut loan = WriteLoan::new(pool.acquire().unwrap());
+    loan.fill_from(b"HEADBODY");
+    let backing = loan.into_inner();
+    let (address, capacity) = (backing.as_ptr().addr(), backing.capacity());
+    let (rest, made) = allocations(|| backing.discard_prefix(4).unwrap());
+    assert_eq!(made, 0);
+    assert_eq!(
+        (rest.as_ptr().addr(), rest.bytes(), rest.capacity()),
+        (address + 4, &b"BODY"[..], capacity - 4)
+    );
+    assert_eq!(pool.acquire().unwrap_err(), PoolEmpty);
+    drop(rest);
+    // The whole slot returns, at its first address.
+    assert_eq!(pool.acquire().unwrap().as_ptr().addr(), address);
 }
 
 #[test]
@@ -313,25 +285,58 @@ fn a_split_that_fills_its_slot_returns_that_slot_and_no_other() {
 fn a_pool_that_the_allocator_refuses_keeps_no_charge_and_no_memory() {
     let budget = budget();
     let record = Arc::new(Record::default());
-    let makes: [&dyn Fn() -> Result<Pool, PoolRefused>; 2] =
+    let makes: [&dyn Fn() -> Result<Pool, PoolError>; 2] =
         [&|| Pool::new(&budget, NonZeroU32::new(2).unwrap(), slot()), &|| {
             pool_in(&budget, &record)
         }];
     for make in makes {
         let mut refused = 0;
         loop {
-            let held = HELD.with(Cell::get);
-            REFUSE_FROM.with(|from| from.set(ALLOCATIONS.with(Cell::get) + refused));
-            let made = make();
-            REFUSE_FROM.with(|from| from.set(usize::MAX));
-            let Err(reason) = made else { break };
-            let kept = HELD.with(Cell::get) - held;
-            assert_eq!((reason, kept, budget.available()), (PoolRefused::Allocation, 0, MIB));
+            let before = held();
+            let Err(reason) = refused_after(refused, make) else {
+                break;
+            };
+            let kept = held() - before;
+            assert_eq!((reason, kept, budget.available()), (PoolError::Allocation, 0, MIB));
             refused += 1;
             assert!(refused < 16, "a pool makes a few allocations");
         }
         assert!(refused > 0);
     }
+}
+
+/// The budget pays for each byte of a buffer that is not a slot, until its last view drops. A refusal
+/// of the budget or of the allocator keeps no charge and no memory. A pool in an allocator of the
+/// caller gives no buffer from another place.
+#[test]
+fn a_buffer_that_is_not_a_slot_is_charged_until_its_last_view_drops() {
+    let budget = budget();
+    let mut pool = pool(&budget, 1);
+    let _slot = pool.acquire().unwrap();
+    let free = budget.available();
+    let pay = |budget: &Budget, units| budget.reserve(units).ok();
+
+    let (extra, bytes) = allocated(|| pool.acquire_extra(pay).unwrap());
+    assert_eq!((extra.capacity(), extra.allocation_size()), (4000, 4096));
+    assert_eq!(extra.as_ptr().addr() % 4096, 0);
+    let mut loan = WriteLoan::new(extra);
+    loan.fill_from(b"HEAD:BODY");
+    let body = Lease::from(loan.into_inner()).view(5..).unwrap();
+    assert_eq!(budget.available(), free - bytes);
+    drop_on_another_thread(body);
+    assert_eq!(budget.available(), free);
+
+    let before = held();
+    assert!(pool.acquire_extra(|_, _| None).is_none());
+    let mut refused = 0;
+    while refused_after(refused, || pool.acquire_extra(pay)).is_none() {
+        assert_eq!((held() - before, budget.available()), (0, free));
+        refused += 1;
+    }
+    assert!((1..16).contains(&refused), "a buffer makes a few allocations");
+
+    let pool = pool_in(&budget, &Arc::new(Record::default())).unwrap();
+    assert!(pool.acquire_extra(pay).is_none());
 }
 
 /// A pool from `new_in` takes each slot from the one block of its allocator, and charges each byte
@@ -386,14 +391,12 @@ fn a_lease_of_an_owner_allocates_the_size_of_its_owner_layout() {
 
 #[test]
 fn a_refused_lease_releases_the_supplied_owner() {
-    let held = HELD.with(Cell::get);
+    let before = held();
     let owner = b"data".to_vec();
     let size = owner.capacity();
-    REFUSE_FROM.with(|from| from.set(ALLOCATIONS.with(Cell::get)));
-    let lease = Lease::from_owner(owner, size);
-    REFUSE_FROM.with(|from| from.set(usize::MAX));
+    let lease = refused_after(0, || Lease::from_owner(owner, size));
     assert!(matches!(lease, Err(AllocError)));
-    assert_eq!(HELD.with(Cell::get), held);
+    assert_eq!(held(), before);
 }
 
 /// `Lease::from` and the first `freeze_prefix` of a heap backing allocate the size of its
@@ -613,12 +616,12 @@ fn a_refused_charged_arena_is_dropped_at_once() {
         slot(),
         Charged::new(&budget, small, &drops),
     );
-    assert_eq!(refused.unwrap_err(), PoolRefused::Layout);
+    assert_eq!(refused.unwrap_err(), PoolError::Layout);
     // The arena takes the whole budget, so the charge of the pool fails.
     let tight = Budget::new(NonZeroU64::new(2 * 4096).unwrap());
     let arena = Charged::new(&tight, Layout::from_size_align(2 * 4096, 4096).unwrap(), &drops);
     let refused = Pool::with_arena(&tight, NonZeroU32::new(2).unwrap(), slot(), arena);
-    assert!(matches!(refused.unwrap_err(), PoolRefused::Budget(_)));
+    assert!(matches!(refused.unwrap_err(), PoolError::Budget(_)));
     assert_eq!(tight.available(), tight.bound());
     assert_eq!(drops.load(Ordering::Relaxed), 2);
     assert_eq!(budget.available(), budget.bound());

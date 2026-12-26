@@ -76,6 +76,32 @@ impl NativeClock {
     }
 }
 
+/// The time from now until `instant`, or zero when it passed. Its caller had the [`NativeClock`] of
+/// the domain of `instant`, so the system knows the clock.
+#[cfg(any(feature = "local", io_driver))]
+pub(super) fn until(instant: Instant) -> Duration {
+    let now = sys::Source::of(instant.domain().suspend()).map_or(u64::MAX, sys::Source::now);
+    Duration::from_nanos(instant.as_nanos().saturating_sub(now))
+}
+
+/// The CPU time of the thread that reads it. Each read is a system call.
+#[cfg(all(io_driver, linux_kernel))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ThreadClock(sys::Source);
+
+#[cfg(all(io_driver, linux_kernel))]
+impl ThreadClock {
+    /// `None` when the system does not know the clock.
+    pub(crate) fn new() -> Option<Self> {
+        sys::Source::thread().map(|(source, _)| Self(source))
+    }
+
+    /// The CPU time that the calling thread used, in nanoseconds.
+    pub(crate) fn now(self) -> u64 {
+        self.0.now()
+    }
+}
+
 /// The raw monotonic clock of the system: its oscillator, which no time daemon slews or steps.
 /// Each read is one read of the clock of the operating system, with no system call where the system
 /// maps its clock into the process.
@@ -283,6 +309,8 @@ cfg_select! {
             const CLOCKS: [c_int; 2] = [CLOCK_BOOTTIME, CLOCK_MONOTONIC];
             #[cfg(linux_kernel)]
             const CLOCK_MONOTONIC: c_int = 1;
+            #[cfg(all(io_driver, linux_kernel))]
+            const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
             #[cfg(linux_kernel)]
             const CLOCK_BOOTTIME: c_int = 7;
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -318,13 +346,19 @@ cfg_select! {
             pub(super) struct Source(c_int);
 
             impl Source {
+                /// The clock of the domain with `suspend`, with no check that the system knows it.
+                #[expect(clippy::unnecessary_wraps, reason = "a target with no native clock gives none")]
+                pub(super) fn of(suspend: Suspend) -> Option<Self> {
+                    Some(Self(match suspend {
+                        Suspend::Advances => CLOCKS[0],
+                        Suspend::Pauses => CLOCKS[1],
+                    }))
+                }
+
                 /// The clock of the domain with `suspend`, and its resolution. `None` when the system
                 /// does not know the clock, for example a kernel without it.
                 pub(super) fn new(suspend: Suspend) -> Option<(Self, Duration)> {
-                    Self::checked(match suspend {
-                        Suspend::Advances => CLOCKS[0],
-                        Suspend::Pauses => CLOCKS[1],
-                    })
+                    Self::checked(Self::of(suspend)?.0)
                 }
 
                 /// `CLOCK_MONOTONIC_RAW` of Linux, and its resolution. macOS gives none: its two native
@@ -334,6 +368,12 @@ cfg_select! {
                         linux_kernel => Self::checked(CLOCK_MONOTONIC_RAW),
                         _ => None,
                     }
+                }
+
+                /// `CLOCK_THREAD_CPUTIME_ID`, and its resolution.
+                #[cfg(all(io_driver, linux_kernel))]
+                pub(super) fn thread() -> Option<(Self, Duration)> {
+                    Self::checked(CLOCK_THREAD_CPUTIME_ID)
                 }
 
                 /// `clock` and its resolution, when the system knows the clock.
@@ -354,6 +394,10 @@ cfg_select! {
                     reason = "clock_gettime fails only for a clock that the system does not know, and `Source::new` checked the clock with clock_getres; the caller has no recovery path"
                 )]
                 pub(super) fn now(self) -> u64 {
+                    #[cfg(replay_io)]
+                    if let Some(now) = crate::replay::now() {
+                        return now;
+                    }
                     let mut tp = Timespec { tv_sec: 0, tv_nsec: 0 };
                     // SAFETY: `tp` is a valid `timespec` for the call to write.
                     let result = unsafe { clock_gettime(self.0, &raw mut tp) };
@@ -403,9 +447,15 @@ cfg_select! {
             pub(super) struct Source(Suspend);
 
             impl Source {
+                /// The count of the domain with `suspend`.
+                #[expect(clippy::unnecessary_wraps, reason = "a target with no native clock gives none")]
+                pub(super) fn of(suspend: Suspend) -> Option<Self> {
+                    Some(Self(suspend))
+                }
+
                 /// The count of the domain with `suspend`, and its unit, which is its resolution.
                 pub(super) fn new(suspend: Suspend) -> Option<(Self, Duration)> {
-                    Some((Self(suspend), Duration::from_nanos(100)))
+                    Some((Self::of(suspend)?, Duration::from_nanos(100)))
                 }
 
                 /// No raw clock: the interrupt time is already free of time adjustments.
@@ -441,6 +491,10 @@ cfg_select! {
             pub(super) struct Source(!);
 
             impl Source {
+                pub(super) fn of(_suspend: Suspend) -> Option<Self> {
+                    None
+                }
+
                 pub(super) fn new(_suspend: Suspend) -> Option<(Self, Duration)> {
                     None
                 }

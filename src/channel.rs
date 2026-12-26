@@ -1,8 +1,8 @@
 //! Bounded channels, which move values from producers to consumers with no scheduler or driver.
 //!
-//! [`spsc`] has one sender and one receiver. [`mpsc`] has many senders and one receiver. [`mpmc`]
-//! has many senders and many receivers that compete for the values. [`oneshot`] moves one value,
-//! such as a reply or a startup outcome. Each send, receive, and
+//! [`mpmc`] has any number of senders and receivers. [`spsc`] has one sender and one receiver, and
+//! moves a long stream of values faster. [`oneshot`] moves one value, such as a reply or a startup
+//! outcome. Each send, receive, and
 //! reservation has a nonblocking form, which is the kernel. The asynchronous waits, and with the
 //! `std` feature the blocking waits, use the same publication and close rules. The outcome types in
 //! this module state who owns the value after each result.
@@ -16,16 +16,15 @@ use core::fmt;
 use crate::capacity::Exhausted;
 
 pub mod mpmc;
-pub mod mpsc;
 pub mod oneshot;
-mod ring;
 pub mod spsc;
 #[cfg(test)]
 mod tests;
 
-/// A refusal to make a channel. A refusal keeps no charge and no memory.
+/// Why a call made no channel. It keeps no charge and no memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refused {
+#[non_exhaustive]
+pub enum Error {
     /// The capacity is zero. A channel has at least one slot: a capacity of zero is not a
     /// rendezvous and not an unbounded channel.
     Zero,
@@ -38,7 +37,7 @@ pub enum Refused {
     Allocation,
 }
 
-impl fmt::Display for Refused {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Zero => f.write_str("a channel cannot have a capacity of zero"),
@@ -49,7 +48,14 @@ impl fmt::Display for Refused {
     }
 }
 
-impl core::error::Error for Refused {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Budget(exhausted) => Some(exhausted),
+            Self::Zero | Self::TooLarge | Self::Allocation => None,
+        }
+    }
+}
 
 /// A refusal of a nonblocking send. The value comes back.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,29 +175,3 @@ impl fmt::Display for ReserveError {
 }
 
 impl core::error::Error for ReserveError {}
-
-/// A refusal to clone a sender: each sender place of the channel is in use. A later clone can
-/// succeed after a sender drops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TooManySenders;
-
-impl fmt::Display for TooManySenders {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("each sender place of the channel is in use")
-    }
-}
-
-impl core::error::Error for TooManySenders {}
-
-/// A refusal to clone a receiver: each receiver place of the channel is in use. A later clone can
-/// succeed after a receiver drops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TooManyReceivers;
-
-impl fmt::Display for TooManyReceivers {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("each receiver place of the channel is in use")
-    }
-}
-
-impl core::error::Error for TooManyReceivers {}

@@ -2,7 +2,6 @@
 
 A local owner runs its tasks in turns (see [Tasks](tasks.md)). This page tells you what one turn
 does, how the poll budget keeps one busy task from the others, and what the owner cannot stop.
-rsasync is in development, and this behavior is not in a published release yet.
 
 ## The turn of an owner
 
@@ -15,20 +14,62 @@ work, and then the next turn starts:
    task that a poll wakes again waits for the next turn.
 4. If the owner has a timer storage (see [Timers](timers.md#timers-of-a-task)), it fires at most 64
    due timers. When more are due, they fire in the turns that follow, and the owner does not wait.
-5. On a home with an io_uring driver, it turns the driver: one bounded turn, as `Driver::turn`
-   does. When a task is ready or a timer is due, the turn submits the pushed entries, and it enters
-   the kernel when the kernel holds deferred work for the ring (the task-run flag). Thus a receive
-   whose data came completes while other tasks keep the owner busy. When nothing is ready, the turn
-   enters no kernel: the wait of step 6 submits the pushed entries and takes the deferred work in
-   its one entry. So an owner that waits after each turn enters the kernel once for each turn.
-6. When no task is ready, no timer is due, and the driver has no work, the owner waits: it parks
-   its thread, or it waits in its ring. A wake, a completion, or a request of another thread ends
-   the wait. With a waiting timer, the wait ends at the latest at the start of the tick of that
-   timer, and the wake delay of the operating system comes on top of it. After the wait, the owner
-   turns the driver again, so the next turn polls the tasks of the completions that ended the wait.
+5. When a task is ready or more timers are due, it turns its driver with no wait: one bounded turn,
+   as `Driver::turn` does. On io_uring, the turn submits the pushed entries, and it enters the
+   kernel when the kernel holds deferred work for the ring (the task-run flag). Thus a receive
+   whose data came completes while other tasks keep the owner busy.
+6. When nothing is ready, the owner waits in one call of its driver. The call first does the work
+   that the polls left, such as a close, and it does not wait if that work makes a task ready. The
+   wait submits the pushed entries in its one entry of the kernel, so an owner that waits after each
+   turn enters the kernel once for each turn. A wake, a completion, or a request of another thread
+   ends the wait. With a waiting timer, the wait ends at the latest at the start of the tick of that
+   timer, and the wake delay of the operating system comes on top of it. The call then takes the
+   completions, and the next turn polls their tasks. An owner with no driver parks its thread.
 
-A turn does not wait for more work to fill a batch. A short burst of data, or a close of the peer,
-completes its operation in the turn that takes its completion.
+A turn never waits until a batch is full. A burst of data, or a close of the peer, completes its
+operation in the turn that takes its completion. Only the wait of a local owner on io_uring can
+delay a completion, as the next section says.
+
+## The wait of a local owner on io_uring
+
+A sleep and its wake cost CPU time, on the thread of the owner and on the thread that wakes it. So
+an owner with nothing ready measures the CPU time of its thread for each completion, and it uses the
+wait that costs the least. There is no setting:
+
+| Wait | What the owner does | Where it can cost the least |
+| --- | --- | --- |
+| Sleep, the default | Sleeps until the next completion | Most loads |
+| Look | Looks at the completion queue for at most 2 µs, and then sleeps | One or two connections whose next request comes at once |
+| Gather, on Linux 6.12 or later | Sleeps for 5 µs, even when completions come, and takes them together. When none came, sleeps until the next one | A burst of datagrams |
+| Gather with 16 or more running file operations | Sleeps until an eighth of them ended, at most 8, or for 2 µs for each, at most 128 µs | 32 or more reads of a fast drive at one time |
+
+- A gather delays a completion or a wake by at most its time. The owner starts to gather only when
+  this saves at least a ninth of its CPU time for a gather of three or more completions, and else a
+  quarter.
+- The longer gather applies only after 1,024 completions in a row that ended file operations. So a
+  scan delays at most one request or wake of the same owner in 1,024 completions by more than 5 µs.
+- An idle owner uses no CPU time. A timer that is due within the time of a gather gives a plain sleep.
+- A movable worker and an owner on another backend always sleep. An owner also sleeps while
+  [the limit of a file wait](driver-only.md#wake-latency-of-a-wait) applies.
+
+The best wait depends on the load and on the host. The table compares the same code with only the
+sleep (first) and with this rule (second), for one owner on two EC2 hosts with Linux 7.0 and the
+client on the same host. Each number is the mean of 4 to 9 runs:
+
+| Load | Measure | c8i.4xlarge, x86_64 | c8g.4xlarge, ARM64 |
+| --- | --- | --- | --- |
+| UDP, bursts of 32 datagrams at half of the capacity | CPU time for each datagram | 1,557 → 1,536 ns | 1,902 → 1,480 ns |
+| The same bursts | p99 of the latency | 81 → 80 µs | 124 → 93 µs |
+| TCP, two connections with one request of 64 bytes at a time | Round trips each second | 181,000 → 224,000 | 231,000 → 229,000 |
+| TCP, 1,000 connections, 100,000 requests each second | CPU time for each request | 6.44 → 6.42 µs | 6.05 → 5.92 µs |
+
+The next table gives the CPU time and the p99 of each random 4 KiB direct read of a local NVMe drive, on two EC2 hosts
+with Linux 7.0. Each number is the mean of 3 runs. At a depth of 16 or less, the owner sleeps:
+
+| Reads at one time | i7ie.2xlarge, x86_64 | c8gd.4xlarge, ARM64 |
+| --- | --- | --- |
+| 32 | 3.92 → 3.37 µs, p99 326 → 340 µs | 2.42 → 1.92 µs, p99 179 → 181 µs |
+| 64 | 3.73 → 2.30 µs, p99 623 → 664 µs | 2.02 → 1.59 µs, p99 303 → 307 µs |
 
 ## The turn of a movable worker
 
@@ -43,16 +84,62 @@ a wake, a spawn, or another worker ends the wait. Only a worker that waits is id
 runs a local task is not idle, so a wake of the pool goes to a worker that waits, and that worker
 can steal the movable tasks of the busy one.
 
-A turn of the driver of the worker can make several movable tasks ready at one time, for example
-when the data of several streams came. The worker puts them in its queue and polls them in order.
-When more than two tasks wait in its queue, it wakes an idle worker, which takes a part of them. A
-wake costs about 8 µs of CPU, more than the poll of a short task, so a queue of one or two tasks
-wakes no worker. With a movable echo server at 100,000 requests each second on 4 workers, this rule
-used 11% less CPU for each request than a wake at the second task with 1,000 connections, and 8%
-less with 10,000 connections, on c7i.metal-48xl. On a c8g.4xlarge VM, it used 5% and 3% less. In
-each case, p99 and p999 were not higher. A worker that parks at the same time can miss that wake: a
-park writes only the park word of its worker, and it looks at no other worker. The worker of the
-turn then runs the tasks, or the monitor moves them within its bound.
+On Linux, the movable workers share one queue of the readiness events of their sockets. One worker
+reads it at a time. A worker that runs tasks looks there when it turns its driver. A worker with no
+task reads it before it steals. A worker that goes idle waits there when no other one does. So an event
+wakes one worker, and each worker can take it.
+
+One look takes the events of at most 200 µs of work, by the mean time of the polls of its worker, and
+at most 64 events. The other events stay in the queue for the next worker that looks. After three full
+looks in a row, the worker that looks wakes an idle one.
+
+A turn can make several movable tasks ready at one time, for example when the data of several streams
+came. The worker puts them in its queue and polls them in order. A wake of another worker costs CPU
+time. So the worker wakes an idle one only when its queue holds more than 20 µs of work for each worker
+that runs, by the same mean time. A worker that parks at the same time can miss that wake: a park
+writes only the park word of its worker, and it looks at no other worker. The worker of the turn then
+runs the tasks, or the monitor moves them within its bound. So a load of few short tasks runs on fewer
+workers than the pool has. That saves wakes, and the load can take longer.
+
+## CPU time of a movable request
+
+Over a network, the movable TCP echo uses less CPU for each request than the multi-thread runtime of Tokio 1.54.1.
+Each cell gives the movable echo, then Tokio, as the median of 12 windows of 4 s:
+
+| Host | Connections | Requests/s | CPU (µs) | p99 (µs) | p99.9 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| c8g.4xlarge (ARM64) | 1,000 | 100,000 | 9.24, 12.23 | 346, 349 | 434, 438 |
+| c8g.4xlarge (ARM64) | 10,000 | 450,000 | 9.04, 10.68 | 254, 265 | 411, 5,374 |
+| c8i.4xlarge (x64), first | 1,000 | 100,000 | 14.03, 17.84 | 402, 411 | 528, 547 |
+| c8i.4xlarge (x64), first | 10,000 | 450,000 | 10.01, 11.59 | 293, 366 | 1,479, 4,538 |
+| c8i.4xlarge (x64), second | 1,000 | 100,000 | 14.07, 17.95 | 415, 420 | 537, 565 |
+| c8i.4xlarge (x64), second | 10,000 | 450,000 | 11.08, 11.96 | 302, 426 | 2,548, 5,915 |
+
+Each server had 16 workers, one for each CPU of its host, and one task for each connection.
+A client on another host sent requests of 1,024 bytes at a fixed rate and got each reply.
+The CPU time is that of the whole host with its interrupts. Each host ran io_uring on Linux 7.0.0-1021-aws.
+The two x64 hosts are of one type and ran the same code. They differ by up to 11%, so measure on more than one host.
+
+The gain comes from fewer wakes, so a longer handler makes it smaller. With a handler of 50 µs, the pool used 2% to 3% less
+CPU than Tokio, and with one of 200 µs, 2% to 3% more.
+
+## CPU time of a local request
+
+With each worker on the CPU of one network queue, the local TCP echo serves more requests than single-threaded
+Tokio 1.54.1 runtimes, one for each CPU. Each cell gives the local echo, then Tokio, as the median of 3 windows of 4 s:
+
+| Host | Requests/s at saturation | Cycles at 250,000 requests/s | p99 at 250,000 requests/s (µs) |
+| --- | ---: | ---: | ---: |
+| c8g.4xlarge (ARM64) | 328,917, 309,040 | 17,136, 18,432 | 324, 324 |
+| c8i.4xlarge (x64) | 446,062, 397,754 | 19,532, 21,852 | 233, 342 |
+
+Each server had two workers and 1,000 connections, with requests of 1,024 bytes over a network. The cycles are those
+of both CPUs for each request, with their interrupts. The echo receives with
+[`recv_selected`](driver-only.md#one-multishot-receive-for-each-stream).
+
+The lead comes from the [steering of the listener group](runtime.md#keep-each-connection-on-the-cpu-of-its-packets).
+A Tokio server that sets `SO_INCOMING_CPU` on its listeners gains as much. With the queues that the host starts with,
+the group does not steer. Eight workers then used 0.98 and 0.99 times the CPU of Tokio at 450,000 requests/s.
 
 ## Where a spawned task starts
 
@@ -100,11 +187,11 @@ it. The first worker that comes back wakes it. A pool of one movable worker has 
 no other worker can take its tasks.
 
 A completion of an operation of the pool does not wait for its whole home poll either. The monitor
-also looks at the driver of each worker. When a worker that is not parked did not use its driver for
+also looks at the driver of each worker. When a worker that is not parked did not turn its driver for
 a whole millisecond, the monitor wants that driver harvested, and it wakes a parked worker for it.
 The first other worker that turns its own driver or parks takes the completions of the busy driver,
-and each completion then wakes its task on that worker. While the driver stays held, the monitor
-wants it again each millisecond.
+and each completion then wakes its task on that worker. Until the busy worker turns its driver, the
+monitor wants it again each millisecond.
 
 On an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0, a movable echo server with 4 workers at
 100,000 requests each second held its worker for 10 ms before 1% of its responses. Its latency at
@@ -140,9 +227,9 @@ Keep each poll short: give CPU work that cannot yield to the
 Each poll of a task, and of the root future, has a budget of runtime leaves. A runtime leaf is a
 future of rsasync that waits for the runtime:
 
-- an operation of the driver, such as a receive, a send, or the wait for a child process;
+- an I/O call, such as a receive, a send, or the wait for a child process, also when it ends at once;
 - a send or a receive of a channel, also the one-shot receive of a job of the blocking service;
-- a permit acquisition of `rsasync::acquire`;
+- a wait for a permit of `rsasync::capacity`;
 - a timer of `rsasync::timer`.
 
 Each leaf that becomes ready in the poll spends one unit. A leaf that gives `Pending` spends
@@ -164,8 +251,7 @@ The owner cannot preempt a poll. The budget is not a guarantee of fairness:
   parked worker within about 2 ms ([a task that waits for a busy worker](#a-task-that-waits-for-a-busy-worker)).
   Run blocking host work on the bounded blocking service (see [Blocking service](blocking-service.md)).
 
-A long computation that must share the thread gives `Pending` itself from time to time: it wakes
-its own waker, and then returns `Pending`.
+A long computation that must share the thread calls `rsasync::task::yield_now().await` between its steps.
 
 ## The measured value
 

@@ -5,11 +5,7 @@
 # gets TLC and Apalache from `~/.local/opt` of this Mac, so the host runs the same builds. It
 # downloads the JRE of its own platform and compares it with the SHA-256 of its release.
 #
-# Run it from a clean checkout as the local recipe of an ephemeral target, for example:
-#
-#   MODEL_TARGET=aws-linux-arm64-ubuntu2604 DEV_MACHINE_MAX_LEASE_MINUTES=100 \
-#     ~/dev-machines/dev-machine run rsasync aws-linux-arm64-ubuntu2604 --ephemeral --execute \
-#     --local bash models/remote.sh task-lifecycle/TaskLifecycle.Slots3.cfg
+# See docs/content/design-models.md#run-a-profile-on-a-remote-host for the Slots3 host and lease.
 #
 # The output has the record (`run.txt`) and the summary of the checker for each profile.
 set -euo pipefail

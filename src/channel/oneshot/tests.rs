@@ -1,7 +1,7 @@
 use core::sync::atomic::Ordering;
 use core::task::{Poll, Waker};
 
-use super::channel;
+use super::{Receiver, channel};
 use crate::channel::tests::{BOUND, budget, counted, poll};
 use crate::channel::{Closed, SendError, TryRecvError};
 use crate::wait::tests::counter;
@@ -75,6 +75,45 @@ fn a_dropped_receive_future_takes_no_value() {
     drop(recv);
     sender.send(5).unwrap();
     assert_eq!(receiver.try_recv(), Ok(5));
+}
+
+/// A client keeps one receiver for its requests, one after the other. The reply to a request that it
+/// gave up never comes as the reply to the next one.
+#[test]
+fn a_receiver_makes_its_next_sender_after_the_last_one_ended() {
+    let budget = budget();
+    let (drops, make) = counted();
+    let mut receiver = Receiver::new(&budget).unwrap();
+    let free = budget.available();
+    assert_eq!(receiver.try_recv().map(drop), Err(TryRecvError::Closed));
+
+    let sender = receiver.sender().unwrap();
+    assert!(receiver.sender().is_none(), "the last sender lives");
+    let (count, waker) = counter();
+    assert!(poll(&mut receiver.recv(), &waker).is_pending());
+    sender.send(make(1)).unwrap();
+    assert_eq!(count.get(), 0, "the first receive gave up");
+
+    let sender = receiver.sender().unwrap();
+    assert_eq!(drops.load(Ordering::Relaxed), 1, "the late value drops");
+    let mut recv = receiver.recv();
+    assert!(poll(&mut recv, &waker).is_pending());
+    sender.send(make(2)).unwrap();
+    assert_eq!(count.get(), 1);
+    let Poll::Ready(Ok(value)) = poll(&mut recv, &waker) else {
+        panic!("the second value is there");
+    };
+    drop(recv);
+    assert_eq!(value.0, 2);
+
+    // A sender that drops with no send closes the channel only for its own value.
+    drop(receiver.sender().unwrap());
+    assert_eq!(receiver.try_recv().map(drop), Err(TryRecvError::Closed));
+    let sender = receiver.sender().unwrap();
+    assert_eq!(budget.available(), free, "each sender uses the same memory");
+    drop(receiver);
+    assert_eq!(sender.send(make(3)).unwrap_err().0.0, 3);
+    assert_eq!(budget.available(), BOUND);
 }
 
 /// A sent value that no receive takes drops once, with the receiver, and the charge of the channel

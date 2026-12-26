@@ -8,5 +8,9 @@ use rscrypto::ChaCha20Rng;
 
 /// A generator with a seed from the kernel. A failed read leaves no part of the seed.
 pub(super) fn generator() -> io::Result<ChaCha20Rng> {
+    #[cfg(replay_io)]
+    if let Some(generator) = crate::replay::generator() {
+        return Ok(generator);
+    }
     ChaCha20Rng::try_generate_with(super::sys::random)
 }

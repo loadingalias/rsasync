@@ -19,8 +19,8 @@
 # Each phase prints one JSON line: the line of the client, with the latency from the scheduled
 # instant of each request for the whole window and the 99.9th percentile of each slice of 20 ms,
 # and the CPU of the server in the window: `server_cpu_s` for its process, which the scheduler
-# measures, and `host_cpu_s` for the busy time of each CPU of the host from `/proc/stat`, which
-# the kernel samples at its tick. The summary gives each phase against the floor.
+# measures, and `host_cpu_s` for the window minus the idle and iowait time of all CPUs of the host,
+# from `/proc/stat`. The summary gives each phase against the floor.
 # `PROBE_RATE`, `PROBE_CONNECTIONS`, `PROBE_LOCAL`, `PROBE_MOVABLE`, `PROBE_WINDOW`, and
 # `PROBE_ROUNDS` change the load, the workers, and the time.
 set -euo pipefail
@@ -66,8 +66,10 @@ phase() {
     sleep 2
     [ "$round" != 1 ] || on "$server" 'cat ~/server.log' >&2
     # The schedule starts 3 s after the client starts, and the window starts after the warm-up.
-    # The busy time of the host: user, nice, system, irq, softirq, and steal of all CPUs.
-    busy="awk '/^cpu / { print \$2 + \$3 + \$4 + \$7 + \$8 + \$9 }' /proc/stat"
+    # The busy ticks of the host: the uptime of its CPUs minus their idle and iowait time. The kernel
+    # times the idle time, but it samples the busy kinds at its tick.
+    busy="awk -v ticks=\$((\$(nproc) * \$(getconf CLK_TCK))) \
+        'NR == 1 { up = \$1 } /^cpu / { print int(up * ticks) - \$5 - \$6 }' /proc/uptime /proc/stat"
     probe="sleep $((3 + warmup)); a=\$(awk '{ print \$14 + \$15 }' /proc/$pid/stat); c=\$($busy); sleep $window"
     probe="$probe; b=\$(awk '{ print \$14 + \$15 }' /proc/$pid/stat); d=\$($busy); echo \"\$(( b - a )) \$(( d - c )) \$(getconf CLK_TCK)\""
     on "$server" "$probe" > "/tmp/probe-mixed.$$" &

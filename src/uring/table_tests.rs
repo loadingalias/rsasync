@@ -5,7 +5,7 @@ use std::io::{Write as _, pipe};
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::vec::Vec;
 
-use super::{Ring, Sqe};
+use super::{Entries, Ring, Sqe};
 use crate::table::tests::{ECANCELED, ENOENT, Log, Recorded, apply, budget};
 use crate::table::{CONTROL, Cause, OpId, Request, Shape, Table, Taken};
 
@@ -25,7 +25,8 @@ struct Driver {
 impl Driver {
     fn new(slots: u32) -> Self {
         Self {
-            ring: Ring::new(8, 16, crate::driver::Issuers::Owner).expect("the test host allows io_uring"),
+            ring: Ring::new(8, 16, crate::driver::Issuers::Owner, Entries::Narrow)
+                .expect("the test host allows io_uring"),
             table: Table::new(slots).expect("the allocator gives the table"),
             log: Log::default(),
         }
@@ -45,7 +46,7 @@ impl Driver {
         // SAFETY: the table keeps the resources, and with them the buffer that the entry names,
         // until the terminal event of the operation. Each descriptor stays open until the end of
         // the test.
-        unsafe { self.ring.push(&entry) }.expect("the test ring has a free entry");
+        unsafe { self.ring.push(entry) }.expect("the test ring has a free entry");
         id
     }
 
@@ -63,7 +64,7 @@ impl Driver {
         });
         for id in cancels {
             // SAFETY: a cancel names no memory.
-            unsafe { self.ring.push(&Sqe::cancel(id.user_data(), id.cancel_user_data())) }
+            unsafe { self.ring.push(Sqe::cancel(id.user_data(), id.cancel_user_data())) }
                 .expect("the test ring has a free entry");
         }
     }
@@ -133,7 +134,7 @@ fn a_stale_identity_from_the_kernel_changes_nothing() {
 
     let message = Sqe::message(driver.ring.fd(), old.user_data(), 7, CONTROL);
     // SAFETY: the message names no memory.
-    unsafe { driver.ring.push(&message) }.unwrap();
+    unsafe { driver.ring.push(message) }.unwrap();
     assert_eq!(driver.turn(2), [0, 7]);
     let mut log = driver.log.take();
     log.sort_unstable();

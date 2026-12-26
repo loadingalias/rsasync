@@ -53,6 +53,8 @@ pub use measured::{
     Check, Confirmation, Elapsed, Mark, MeasuredClock, OpenError, Publisher, PublisherSettings, PublisherState,
     ReplyError, SampleError,
 };
+#[cfg(all(io_driver, linux_kernel))]
+pub(crate) use native::ThreadClock;
 #[cfg(feature = "std")]
 pub use native::{NativeClock, RawClock, RawElapsed, RawMark};
 #[cfg(feature = "std")]
@@ -126,18 +128,11 @@ impl InjectedClock {
     /// clock does not move.
     pub fn advance(&self, by: Duration) -> Result<Instant, TimeError> {
         let by = u64::try_from(by.as_nanos()).map_err(|_| TimeError::Overflow)?;
-        let mut nanos = self.0.nanos.load(Ordering::Relaxed);
-        loop {
-            let later = nanos.checked_add(by).ok_or(TimeError::Overflow)?;
-            match self
-                .0
-                .nanos
-                .compare_exchange_weak(nanos, later, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => return Ok(Instant::new(self.0.domain, later)),
-                Err(now) => nanos = now,
-            }
-        }
+        self.0
+            .nanos
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |nanos| nanos.checked_add(by))
+            .map(|nanos| Instant::new(self.0.domain, nanos + by))
+            .map_err(|_| TimeError::Overflow)
     }
 }
 
@@ -147,12 +142,12 @@ impl fmt::Debug for InjectedClock {
     }
 }
 
-/// A deadline and the clock that reads it: the end of a timed wait of an owner or a driver.
+/// A deadline on the domain of a native clock: the end of a timed wait of an owner or a driver. It
+/// has the size of its instant, so each layer down to the kernel entry passes it in registers.
 #[cfg(any(feature = "local", io_driver))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Until {
     pub(crate) instant: Instant,
-    clock: NativeClock,
 }
 
 #[cfg(any(feature = "local", io_driver))]
@@ -165,12 +160,12 @@ impl Until {
 
     /// The deadline `instant`, which `clock` reads, or `None` for an instant of another domain.
     pub(crate) fn checked(instant: Instant, clock: NativeClock) -> Option<Self> {
-        (instant.domain() == clock.domain()).then_some(Self { instant, clock })
+        (instant.domain() == clock.domain()).then_some(Self { instant })
     }
 
     /// The time from now until the deadline, or zero when it passed.
     pub(crate) fn remaining(self) -> Duration {
-        self.instant.duration_since(self.clock.now()).unwrap_or(Duration::ZERO)
+        native::until(self.instant)
     }
 }
 

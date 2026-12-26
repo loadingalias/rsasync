@@ -47,11 +47,10 @@ When the driver discards the result, it closes the unclaimed pipe ends and appli
 A kept child can then read the end of its input.
 If you take the `Child`, [close its pipe ends](#standard-streams) yourself.
 
-This example runs `echo`, receives its output, and waits for its exit, with `run` as in
-`Operation`. It runs on Linux and macOS: on Windows, `echo` is a command of `cmd.exe`, not a
+This example runs `echo`, receives its output, and waits for its exit.
+It runs on Linux and macOS: on Windows, `echo` is a command of `cmd.exe`, not a
 program.
 
-<!-- The same text as the doctest of `rsasync::driver::Child`. Edit both. -->
 ```rust
 use std::process::{Command, Stdio};
 
@@ -60,27 +59,30 @@ use rsasync::buffer::{Backing, Buffer as _};
 use rsasync::capacity::Budget;
 use rsasync::driver::{ChildOptions, Config, Driver};
 
-let budget = Budget::new(core::num::NonZeroU64::new(4 << 20).unwrap());
-let service = Service::new(&budget, blocking::Config::new().threads(1).stack(256 << 10))?;
-let mut driver = Driver::new(Config::new())?;
-driver.use_blocking(service.submitter());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(core::num::NonZeroU64::new(4 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new().threads(1).stack(256 << 10))?;
+    let mut driver = Driver::new(Config::new())?;
+    driver.use_blocking(service.submitter());
 
-let mut command = Command::new("echo");
-command.arg("hello").stdout(Stdio::piped());
-let spawn = driver.spawn(command, ChildOptions::new())?;
-let mut child = run(&mut driver, spawn)???;
+    let mut command = Command::new("echo");
+    command.arg("hello").stdout(Stdio::piped());
+    let spawn = driver.spawn(command, ChildOptions::new())?;
+    let mut child = driver.block_on(spawn)???;
 
-let mut stdout = child.stdout.take().expect("the command pipes its output")?;
-let receive = driver.recv(&mut stdout, Backing::from(Vec::with_capacity(64)))?;
-let (received, buffer) = run(&mut driver, receive)??;
-assert_eq!((received?, buffer.bytes()), (6, &b"hello\n"[..]));
-let status = run(&mut driver, child.wait())??;
-assert!(status?.success());
+    let mut stdout = child.stdout.take().expect("the command pipes its output")?;
+    let receive = driver.recv(&mut stdout, Backing::from(Vec::with_capacity(64)))?;
+    let (received, buffer) = driver.block_on(receive)??;
+    assert_eq!((received?, buffer.bytes()), (6, &b"hello\n"[..]));
+    let status = driver.block_on(child.wait())??;
+    assert!(status?.success());
 
-let close = driver.close_reader(stdout)?;
-run(&mut driver, close)??;
-driver.teardown()?;
-service.teardown();
+    let close = driver.close_reader(stdout)?;
+    driver.block_on(close)??;
+    driver.teardown()?;
+    service.teardown();
+    Ok(())
+}
 ```
 
 ## Adopt a child
@@ -147,7 +149,9 @@ completion packet of the port, kills the child through the handle, and closes th
 reap.
 
 1. Start the child, and keep its process handle, an `OwnedHandle`. The handle needs `SYNCHRONIZE`,
-   `PROCESS_QUERY_LIMITED_INFORMATION`, and `PROCESS_TERMINATE`.
+   `PROCESS_QUERY_LIMITED_INFORMATION`, and `PROCESS_TERMINATE`. For a `std::process::Child`, take its
+   piped streams, and then call `OwnedHandle::from(child)`. `CommandExt::async_pipes(true)` opens those
+   streams for overlapped I/O, which step 4 needs.
 2. For a tree, give the Job Object that holds the child as `job`. Its handle needs
    `JOB_OBJECT_QUERY` and `JOB_OBJECT_TERMINATE`. To keep a handle of the job, give a duplicate
    (`OwnedHandle::try_clone`).

@@ -24,11 +24,12 @@
 #[cfg(all(test, loom))]
 mod explore;
 
+use core::marker::PhantomData;
 use core::mem::{DropGuard, ManuallyDrop};
 use core::task::{Context, Poll, ready};
 
-use crate::sync::UnsafeCell;
 use crate::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use crate::sync::{MutPtr, UnsafeCell};
 use crate::table::OpId;
 use crate::wait::Waiter;
 
@@ -70,25 +71,33 @@ impl<T> Entry<T> {
         }
     }
 
-    /// The home starts the operation `id` of this slot with its resources, and gives `f` the
-    /// resources in their place, for example to name their memory in a submission.
-    #[expect(unsafe_code, reason = "the home owns the cell of a slot that has no consumer")]
-    #[inline]
-    pub(crate) fn start<R>(&self, id: OpId, held: T, f: impl FnOnce(&mut T) -> R) -> R {
-        // SAFETY: the table gave the slot to a new operation: the consumer of its last operation
-        // took its resources or ended, and no consumer of `id` exists yet.
-        let output = self.held.with_mut(|cell| f(unsafe { &mut *cell }.insert(held)));
-        // Release: a consumer that sees `READY` later also sees these resources.
+    /// The home starts the operation `id` of this slot, and makes its resources in the place that
+    /// this gives ([`Place::fill`]). The table gave the slot to a new operation: the consumer of its
+    /// last operation took its resources or ended, and no consumer of `id` exists yet. A consumer
+    /// reads the resources only after it sees `READY`, which the home sets later with a release.
+    #[inline(always)]
+    pub(crate) fn start(&self, id: OpId) -> Place<'_, T> {
         self.state.store(word(id, RUNNING), Ordering::Release);
-        output
+        self.place()
+    }
+
+    /// The place of the resources, for the one that the phase gives them to.
+    #[inline(always)]
+    fn place(&self) -> Place<'_, T> {
+        Place {
+            cell: self.held.get_mut(),
+            entry: PhantomData,
+        }
     }
 
     /// The home changes the resources of `id` while the operation runs: it alone owns them then.
     #[expect(unsafe_code, reason = "the home owns the cell while the operation runs")]
+    #[inline(always)]
     pub(crate) fn update(&self, id: OpId, f: impl FnOnce(&mut Option<T>)) {
         debug_assert_eq!(self.state.load(Ordering::Relaxed), word(id, RUNNING));
+        let cell = self.held.get_mut();
         // SAFETY: the phase is `RUNNING`, so only the home uses the cell, and only on its thread.
-        self.held.with_mut(|cell| f(unsafe { &mut *cell }));
+        f(unsafe { cell.deref() });
     }
 
     /// The home publishes the result of the terminal event of `id`, then wakes the consumer.
@@ -102,37 +111,31 @@ impl<T> Entry<T> {
     /// The home publishes the result of the terminal event of `id`, whose consumer polls on the
     /// thread of the home through its driver ([`Entry::take_home`]): no waiter of the entry wakes.
     /// The `Release` keeps the phase a valid order for each later reader, such as the close.
-    #[cfg(all(feature = "local", any(linux_kernel, target_os = "macos", target_os = "windows")))]
+    #[cfg(local_io)]
     pub(crate) fn publish_home(&self, id: OpId, result: i32) {
         self.result.store(result, Ordering::Relaxed);
         self.state.store(word(id, READY), Ordering::Release);
     }
 
     /// The consumer of `id` takes the result on the thread of the home, with exclusive access to
-    /// its driver: it makes the output in place and drops the remaining resources. Gives `None`
-    /// while the operation runs, and `Some(Err(Gone))` for another generation or an ended driver.
-    #[cfg(all(feature = "local", any(linux_kernel, target_os = "macos", target_os = "windows")))]
-    #[expect(
-        unsafe_code,
-        reason = "the home owns the cell of a ready slot whose consumer is at the home"
-    )]
-    pub(crate) fn take_home<R>(&self, id: OpId, take: impl FnOnce(i32, &mut T) -> R) -> Option<Result<R, Gone>> {
-        // `Acquire` reads the release of the publication, which can come from `publish` too.
-        let state = self.state.load(Ordering::Acquire);
+    /// its driver. Gives `Pending` while the operation runs, and [`Gone`] for another generation or
+    /// an ended driver.
+    #[cfg(local_io)]
+    #[inline(always)]
+    pub(crate) fn take_home(&self, id: OpId) -> Poll<Result<Taken<'_, T>, Gone>> {
+        // The home publishes with the same exclusive access, also a harvest on another worker, whose
+        // release of the driver gives the order. So this load needs none.
+        let state = self.state.load(Ordering::Relaxed);
         if state == word(id, RUNNING) {
-            return None;
+            return Poll::Pending;
         }
         if state != word(id, READY) {
-            return Some(Err(Gone));
+            return Poll::Ready(Err(Gone));
         }
         self.state.store(word(id, TAKEN), Ordering::Relaxed);
-        let result = self.result.load(Ordering::Relaxed);
-        Some(self.held.with_mut(|cell| {
-            // SAFETY: the phase was `READY` and only this consumer takes the slot: its future is
-            // at the home, and the caller holds the driver, so no turn and no other take runs.
-            let held = unsafe { &mut *cell };
-            let mut held = DropGuard::new(held, |held| *held = None);
-            held.as_mut().map(|held| take(result, held)).ok_or(Gone)
+        Poll::Ready(Ok(Taken {
+            result: self.result.load(Ordering::Relaxed),
+            place: self.place(),
         }))
     }
 
@@ -212,6 +215,50 @@ impl<T> Entry<T> {
         // SAFETY: each caller owns the cell: the home while `RUNNING`, and the one whose change
         // from `READY` succeeded.
         self.held.with_mut(|cell| unsafe { (*cell).take() })
+    }
+}
+
+/// The resources of an operation in their slot, for the one that the phase gives them to: the home
+/// at a start, or a consumer at the home after the result.
+pub(crate) struct Place<'e, T> {
+    cell: MutPtr<Option<T>>,
+    entry: PhantomData<&'e Entry<T>>,
+}
+
+impl<T> Place<'_, T> {
+    #[expect(unsafe_code, reason = "the phase gives the cell to the owner of this value")]
+    #[inline(always)]
+    pub(crate) fn held(&mut self) -> &mut Option<T> {
+        // SAFETY: at a start, no consumer of the operation exists. After the result, only this
+        // consumer took the slot: its future is at the home, and the slot frees after this value
+        // drops. So no other access runs.
+        unsafe { self.cell.deref() }
+    }
+
+    /// The empty resources of an operation that starts.
+    #[inline(always)]
+    pub(crate) fn fill(&mut self) -> &mut T
+    where
+        T: Default,
+    {
+        self.held().get_or_insert_default()
+    }
+}
+
+/// The result of a home operation that ended, and its resources in their slot
+/// ([`Entry::take_home`]). The drop of this value drops the resources that the consumer left. The
+/// slot frees only after it, so the next operation finds the slot empty.
+#[cfg(local_io)]
+pub(crate) struct Taken<'e, T> {
+    pub(crate) result: i32,
+    pub(crate) place: Place<'e, T>,
+}
+
+#[cfg(local_io)]
+impl<T> Drop for Taken<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        *self.place.held() = None;
     }
 }
 

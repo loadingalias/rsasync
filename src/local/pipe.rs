@@ -11,9 +11,9 @@ use std::os::fd::OwnedFd as End;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::OwnedHandle as End;
 
-use super::{Homed, Operation, rewrap, submit};
+use super::{Homed, Operation, submit};
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Cleanup, Closed, Driver, Refused, Regions, Resource};
+use crate::driver::{self, Cleanup, Closed, Driver, Reason, Refused, Regions, Resource};
 
 /// The read end of a pipe, whose home is the driver of the owner of this thread.
 ///
@@ -61,12 +61,10 @@ impl PipeReader {
     ///
     /// # Errors
     ///
-    /// A refusal, with the read end, when the driver has no room for the operation or when no
-    /// driver runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_reader)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The read end then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        self.inner.close(Driver::close_reader)
     }
 }
 
@@ -110,6 +108,18 @@ impl PipeWriter {
         submit(lease, |driver, lease| driver.send(writer, lease)).map(Operation::home)
     }
 
+    /// Sends each byte of `lease`, as [`Driver::send_all`] does, in as many writes of the kernel as
+    /// it takes. The future gives the length of the lease, and the lease. A drop of the future does
+    /// not stop the send, and a failure then fails the write direction.
+    ///
+    /// # Errors
+    ///
+    /// As for [`PipeReader::recv`], with the lease.
+    pub fn send_all(&mut self, lease: Lease) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        let writer = &mut self.inner.resource;
+        submit(lease, |driver, lease| driver.send_all(writer, lease)).map(Operation::home)
+    }
+
     /// Sends the bytes of `regions` in order, in one operation, as [`Driver::send_vectored`] does.
     ///
     /// # Errors
@@ -129,9 +139,7 @@ impl PipeWriter {
     /// # Errors
     ///
     /// As for [`PipeReader::close`].
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_writer)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        self.inner.close(Driver::close_writer)
     }
 }

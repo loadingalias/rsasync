@@ -19,22 +19,31 @@ use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
+use rssocket::sys::Linger;
 #[cfg(unix)]
 use rssocket::sys::{self, IoVec, IoVec as Region, MsgHdr};
 use rssocket::udp::Received;
-use rssocket::{AF_INET6, SaFamily, SockAddrStorage};
+use rssocket::{AF_INET6, SaFamily, SockAddrStorage, option};
 
 #[cfg(target_os = "windows")]
 use super::iocp::sys::{self, WsaBuf as Region};
+#[cfg(unix)]
+use super::range::{FileRange, Part, PartSend, Parts};
+#[cfg(unix)]
+use super::udp::EMPTY_HEADER;
 use super::udp::{self, Arrivals, Batch};
 use super::{
     Borrowed, Call, Completion, Driver, ECANCELED, Handle, Held, Kind, Medium, Operation, Payload, Reason, Refused,
-    Resource, Resources, Route, Shot, Tag, borrow, number,
+    Resource, Resources, Route, Shot, Tag, borrow, number, share,
 };
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
+use crate::memory::put;
+#[cfg(local_io)]
 use crate::sync::Arc;
-use crate::table::{Cause, OpId, Shape};
+#[cfg(linux_kernel)]
+use crate::table::Shape;
+use crate::table::{Cause, OpId};
 use crate::uring::Sqe;
 
 /// `ENOBUFS` (`include/uapi/asm-generic/errno.h`, and `sys/errno.h` of macOS), on Windows
@@ -94,6 +103,81 @@ impl TcpListener {
     }
 }
 
+/// Only one listener can drain the backlog at a time. The queue stays with the driver and
+/// holds only descriptors. Read each peer address when its connection goes to an accept.
+#[cfg(linux_kernel)]
+#[derive(Debug, Default)]
+pub(super) struct Accepts {
+    hint: Option<Resource>,
+    listener: Option<Resource>,
+    connections: alloc::collections::VecDeque<Handle>,
+    error: Option<i32>,
+}
+
+#[cfg(linux_kernel)]
+impl Accepts {
+    pub(super) fn reserve(&mut self, limit: usize) -> Result<(), core::alloc::AllocError> {
+        self.connections
+            .try_reserve_exact(limit)
+            .map_err(|_| core::alloc::AllocError)
+    }
+
+    /// A hint reserves no space. A different listener can use the queue before the next accept.
+    pub(super) fn hint(&mut self, listener: Resource, peer: &SockAddrStorage, len: u32) {
+        if self.connections.capacity() > 0 && peer.to_socket_addr(len).is_some() {
+            self.hint = Some(listener);
+        }
+    }
+
+    fn pending(&self, listener: Resource) -> bool {
+        self.listener.or(self.hint) == Some(listener)
+    }
+
+    pub(super) fn owns(&self, listener: Resource) -> bool {
+        self.listener == Some(listener)
+    }
+
+    pub(super) fn release(&mut self, listener: Resource) {
+        if self.hint == Some(listener) {
+            self.hint = None;
+        }
+        if self.owns(listener) {
+            self.connections.clear();
+            self.error = None;
+            self.listener = None;
+        }
+    }
+
+    pub(super) fn complete(&mut self, result: Result<Handle, i32>) {
+        match result {
+            Ok(fd) => {
+                // The single issuer cannot advance the completion head inside this nonwaiting
+                // submission. The queue includes the final descriptor after the last MORE.
+                assert!(self.connections.len() < self.connections.capacity());
+                self.connections.push_back(fd);
+            }
+            Err(error) if error == -EAGAIN || error == -ECANCELED => {
+                if self.connections.is_empty() {
+                    self.listener = None;
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn take(&mut self) -> Option<Result<Handle, i32>> {
+        let result = self
+            .connections
+            .pop_front()
+            .map(Ok)
+            .or_else(|| self.error.take().map(Err))?;
+        if self.connections.is_empty() && self.error.is_none() {
+            self.listener = None;
+        }
+        Some(result)
+    }
+}
+
 /// A connected TCP socket that a driver owns: its read half and its write half.
 ///
 /// A receive borrows the read half exclusively, and a send borrows the write half exclusively,
@@ -124,59 +208,43 @@ impl TcpListener {
 /// [`Driver::close`] cancels each operation that runs, waits until each one ends, and reports the
 /// progress that dropped sends owe.
 ///
-/// An accept, a receive, a send, and a close, with `run` as in [`Operation`]:
+/// An accept, a receive, a send, and a close:
 ///
 /// ```no_run
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use rsasync::buffer::{Backing, Buffer as _, Lease};
 /// use rsasync::driver::{Config, Driver, TcpOptions};
 ///
 /// let mut driver = Driver::new(Config::new())?;
 /// let bind = driver.bind("127.0.0.1:8080".parse()?, TcpOptions::default())?;
-/// let mut listener = run(&mut driver, bind)???;
+/// let mut listener = driver.block_on(bind)???;
 /// let accept = driver.accept(&mut listener)?;
-/// let (mut stream, peer) = run(&mut driver, accept)???;
+/// let (mut stream, peer) = driver.block_on(accept)???;
 ///
 /// let receive = driver.recv(&mut stream, Backing::from(Vec::with_capacity(4096)))?;
-/// let (received, request) = run(&mut driver, receive)??;
+/// let (received, request) = driver.block_on(receive)??;
 /// let count = received?;
 /// assert_eq!(request.bytes().len(), count);
 ///
 /// let send = driver.send(&mut stream, Lease::from(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()))?;
-/// let (sent, _response) = run(&mut driver, send)??;
+/// let (sent, _response) = driver.block_on(send)??;
 /// sent?;
 /// let close = driver.close(stream)?;
-/// run(&mut driver, close)??;
+/// driver.block_on(close)??;
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Debug)]
 pub struct TcpStream {
-    read: ReadHalf,
-    write: WriteHalf,
+    read: ReadHalf<[(); 0]>,
+    write: WriteHalf<[(); 0]>,
 }
 
 impl TcpStream {
     fn new(resource: Resource) -> Self {
         Self {
-            read: ReadHalf { resource },
-            write: WriteHalf { resource },
+            read: ReadHalf::new(resource),
+            write: WriteHalf::new(resource),
         }
     }
 
@@ -193,17 +261,38 @@ impl TcpStream {
 }
 
 /// The read half of a [`TcpStream`], and on Linux of a `UdpSocket` or a `PipeReader`: its receives
-/// borrow it.
+/// borrow it. The type is unsized, so safe code cannot swap the halves of two sockets:
+///
+/// ```compile_fail,E0277
+/// fn swap(one: &mut rsasync::driver::TcpStream, other: &mut rsasync::driver::TcpStream) {
+///     core::mem::swap(one.split().0, other.split().0);
+/// }
+/// ```
 #[derive(Debug)]
-pub struct ReadHalf {
+pub struct ReadHalf<Tail: ?Sized = [()]> {
     pub(super) resource: Resource,
+    /// A socket holds the sized form, and gives only the unsized one.
+    _unsized: Tail,
 }
 
 /// The write half of a [`TcpStream`], and on Linux of a `UdpSocket` or a `PipeWriter`: its sends
-/// borrow it.
+/// borrow it. The type is unsized, as [`ReadHalf`] is.
 #[derive(Debug)]
-pub struct WriteHalf {
+pub struct WriteHalf<Tail: ?Sized = [()]> {
     pub(super) resource: Resource,
+    _unsized: Tail,
+}
+
+impl ReadHalf<[(); 0]> {
+    pub(super) const fn new(resource: Resource) -> Self {
+        Self { resource, _unsized: [] }
+    }
+}
+
+impl WriteHalf<[(); 0]> {
+    pub(super) const fn new(resource: Resource) -> Self {
+        Self { resource, _unsized: [] }
+    }
 }
 
 impl AsMut<ReadHalf> for TcpStream {
@@ -272,7 +361,8 @@ mod sealed {
     }
 }
 
-/// The options of a TCP socket. `None` keeps the value of the system.
+/// The options of a TCP socket. `None` keeps the value of the system. A release can add an option, so
+/// end a literal with `..TcpOptions::default()`.
 ///
 /// [`Driver::bind`] and [`Driver::connect`] set them before the bind or the connect, as
 /// `reuse_port` and `only_v6` need. [`Driver::set_options`] sets them on a socket, and
@@ -332,7 +422,7 @@ impl TcpOptions {
         ];
         for (value, level, name) in flags {
             if let Some(value) = value {
-                set_int(socket, level, name, c_int::from(value))?;
+                option::set(socket, level, name, &c_int::from(value))?;
             }
         }
         let sizes = [
@@ -342,7 +432,7 @@ impl TcpOptions {
         for (value, name) in sizes {
             if let Some(value) = value {
                 let value = c_int::try_from(value).map_err(|_| io::Error::from_raw_os_error(EINVAL))?;
-                set_int(socket, sys::SOL_SOCKET, name, value)?;
+                option::set(socket, sys::SOL_SOCKET, name, &value)?;
             }
         }
         if let Some(close) = self.close {
@@ -353,9 +443,9 @@ impl TcpOptions {
 
     /// Reads each option of `socket`.
     pub(super) fn read(socket: Borrowed<'_>) -> io::Result<Self> {
-        let flag = |level, name| int(socket, level, name).map(|value| Some(value != 0));
+        let flag = |level, name| option::get::<c_int>(socket, level, name).map(|value| Some(value != 0));
         let size = |name| {
-            let value = int(socket, sys::SOL_SOCKET, name)?;
+            let value: c_int = option::get(socket, sys::SOL_SOCKET, name)?;
             u32::try_from(value)
                 .map(Some)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
@@ -386,45 +476,30 @@ impl TcpOptions {
 /// with [`Driver::send_vectored`]. The future gives it back, so a `Regions` that you use again
 /// allocates nothing for each send. After a send that sent only part of the bytes,
 /// [`Regions::advance`] drops the regions that went and keeps the rest of the partial one, so that
-/// the next send continues the stream.
+/// the next send continues the stream. On Linux and macOS, one operation takes only the first 1,024
+/// regions.
 ///
-/// For example, with `run` as in [`Operation`]:
+/// For example:
 ///
 /// ```no_run
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// # let mut driver = rsasync::driver::Driver::new(rsasync::driver::Config::new())?;
 /// # let bind = driver.bind("127.0.0.1:8080".parse()?, rsasync::driver::TcpOptions::default())?;
-/// # let mut listener = run(&mut driver, bind)???;
+/// # let mut listener = driver.block_on(bind)???;
 /// # let accept = driver.accept(&mut listener)?;
-/// # let (mut stream, _) = run(&mut driver, accept)???;
+/// # let (mut stream, _) = driver.block_on(accept)???;
 /// use rsasync::buffer::Lease;
-/// use rsasync::driver::WriteFailed;
+/// use rsasync::driver::Regions;
 ///
-/// let next = driver.send(&mut stream, Lease::from(b"next".to_vec()))?;
-/// let (result, _lease) = run(&mut driver, next)??;
-/// match result {
-///     Ok(_) => {} // Each earlier dropped send sent all its bytes.
-///     Err(error) => match WriteFailed::of(&error) {
-///         // `failed.sent()` gives the count of the bytes of the dropped sends. Close the stream.
-///         Some(failed) => eprintln!("{failed}"),
-///         None => return Err(error.into()),
-///     },
+/// let mut regions = Regions::with_capacity(3);
+/// regions.push(Lease::from(b"HTTP/1.1 200 OK\r\n".to_vec()));
+/// regions.push(Lease::from(b"content-length: 5\r\n\r\n".to_vec()));
+/// regions.push(Lease::from(b"hello".to_vec()));
+/// while !regions.is_empty() {
+///     let send = driver.send_vectored(&mut stream, regions)?;
+///     let (sent, back) = driver.block_on(send)??;
+///     regions = back;
+///     regions.advance(sent?);
 /// }
 /// # Ok(())
 /// # }
@@ -439,18 +514,6 @@ pub struct Regions {
     #[cfg(unix)]
     header: MsgHdr,
 }
-
-/// A message header with no address, no region, and no control message.
-#[cfg(unix)]
-const EMPTY_HEADER: MsgHdr = MsgHdr {
-    msg_name: ptr::null_mut(),
-    msg_namelen: 0,
-    msg_iov: ptr::null_mut(),
-    msg_iovlen: 0,
-    msg_control: ptr::null_mut(),
-    msg_controllen: 0,
-    msg_flags: 0,
-};
 
 #[expect(
     unsafe_code,
@@ -478,7 +541,7 @@ impl Regions {
     }
 
     /// No regions, with room for `regions` of them, or `None` when the allocator refuses.
-    fn try_with_capacity(regions: usize) -> Option<Self> {
+    pub(super) fn try_with_capacity(regions: usize) -> Option<Self> {
         let mut leases = Vec::new();
         leases.try_reserve_exact(regions).ok()?;
         let mut vectors = Vec::new();
@@ -522,20 +585,28 @@ impl Regions {
     /// them: each region that went drops, and a region that went only in part becomes a view of
     /// its rest, with no copy.
     pub fn advance(&mut self, sent: usize) {
+        self.take_prefix(sent, drop);
+    }
+
+    /// Give each backing of the accepted prefix to its release. Only a split needs a new view.
+    pub(super) fn take_prefix(&mut self, sent: usize, mut keep: impl FnMut(Lease)) {
         let mut rest = sent;
         let mut done = 0;
-        for lease in &mut self.leases {
+        for lease in &self.leases {
             let len = lease.initialized();
             if rest < len {
-                if let Some(view) = lease.view(rest..) {
-                    *lease = view;
-                }
                 break;
             }
             rest -= len;
             done += 1;
         }
-        self.leases.drain(..done);
+        self.leases.drain(..done).for_each(&mut keep);
+        if rest > 0
+            && let Some(first) = self.leases.first_mut()
+            && let Some(suffix) = first.view(rest..)
+        {
+            keep(core::mem::replace(first, suffix));
+        }
     }
 
     /// Takes away each region.
@@ -543,17 +614,25 @@ impl Regions {
         self.leases.clear();
     }
 
-    /// Moves each region of `other` after the regions of this one. It allocates only when these
-    /// regions have no room.
+    /// Moves the first `count` regions of `other` after the regions of this one. It allocates only
+    /// when these regions have no room.
     #[cfg(movable_io)]
-    pub(super) fn append(&mut self, other: &mut Self) {
-        self.leases.append(&mut other.leases);
+    pub(super) fn append(&mut self, other: &mut Self, count: usize) {
+        self.leases.extend(other.leases.drain(..count));
     }
 
-    /// No regions, with room for `regions` of them, or `None` when the allocator refuses.
-    #[cfg(movable_io)]
-    pub(super) fn try_room(regions: usize) -> Option<Self> {
-        Self::try_with_capacity(regions)
+    /// The number of the first regions that hold `bytes` bytes.
+    #[cfg(unix)]
+    pub(super) fn holding(&self, bytes: u64) -> usize {
+        let mut held = 0;
+        self.leases
+            .iter()
+            .take_while(|lease| {
+                let more = held < bytes;
+                held += lease.initialized() as u64;
+                more
+            })
+            .count()
     }
 
     /// Takes away the last region.
@@ -568,32 +647,25 @@ impl Regions {
         self.leases
     }
 
-    /// The header of a message of each region, for a submission. Its capacity holds the array, so
-    /// it allocates nothing.
+    /// The header of a message of the regions of [`vectors`](Self::vectors), for a submission.
     #[cfg(unix)]
-    fn message(&mut self) -> *const MsgHdr {
+    pub(super) fn message(&mut self) -> *const MsgHdr {
         self.vectors();
-        self.header = MsgHdr {
-            msg_iov: self.vectors.as_mut_ptr(),
-            #[cfg(linux_kernel)]
-            msg_iovlen: self.vectors.len(),
-            // The kernel refuses a count above `IOV_MAX`, also one above `int`.
-            #[cfg(target_vendor = "apple")]
-            msg_iovlen: c_int::try_from(self.vectors.len()).unwrap_or(c_int::MAX),
-            ..EMPTY_HEADER
-        };
+        self.header = message(self.vectors.as_mut_ptr(), self.vectors.len());
         &raw const self.header
     }
 
-    /// The iovec array of each region, and its length, for a submission. Its capacity holds the
-    /// array, so it allocates nothing.
+    /// The iovec array of the regions, and its length, for a submission: at most [`GATHER_MAX`]
+    /// regions on Unix. The count of the call reports the part that it took. Its capacity holds
+    /// the array, so it allocates nothing.
     pub(super) fn vectors(&mut self) -> (*const Region, u32) {
         self.vectors.clear();
         #[cfg(unix)]
-        self.vectors.extend(self.leases.iter().map(|lease| IoVec {
-            iov_base: lease.as_ptr().cast_mut().cast::<c_void>(),
-            iov_len: lease.initialized(),
-        }));
+        self.vectors
+            .extend(self.leases.iter().take(GATHER_MAX).map(|lease| IoVec {
+                iov_base: lease.as_ptr().cast_mut().cast::<c_void>(),
+                iov_len: lease.initialized(),
+            }));
         // A `WSABUF` holds at most `u32::MAX` bytes, so a larger lease sends a prefix, and the
         // count of the send reports it.
         #[cfg(target_os = "windows")]
@@ -608,6 +680,34 @@ impl Regions {
     }
 }
 
+/// The header of a message of the `count` regions at `vectors`.
+#[cfg(unix)]
+fn message(vectors: *mut IoVec, count: usize) -> MsgHdr {
+    MsgHdr {
+        msg_iov: vectors,
+        #[cfg(linux_kernel)]
+        msg_iovlen: count,
+        // The kernel refuses a count above `IOV_MAX`, also one above `int`.
+        #[cfg(target_vendor = "apple")]
+        msg_iovlen: c_int::try_from(count).unwrap_or(c_int::MAX),
+        ..EMPTY_HEADER
+    }
+}
+
+/// Sends the bytes of `slices` in order from the memory of the caller, as many as the stream socket
+/// `fd` takes by `path` with no wait. Gives `None` when it takes none now.
+#[cfg(all(unix, adapter_io))]
+pub(super) fn send_slices(fd: std::os::fd::RawFd, path: Path, slices: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+    // An `IoSlice` has the layout of an `iovec` (its documentation), and a send writes none.
+    let regions = slices.as_ptr().cast::<IoVec>().cast_mut();
+    let header = message(regions, slices.len().min(GATHER_MAX));
+    let sent = super::poller::send_now(&path.send(Sqe::send_message(fd, &raw const header)))?;
+    Some(
+        sent.map(|sent| sent.cast_unsigned() as usize)
+            .map_err(io::Error::from_raw_os_error),
+    )
+}
+
 impl From<Vec<Lease>> for Regions {
     /// The regions of `leases`, in order. It allocates the array that names them.
     fn from(leases: Vec<Lease>) -> Self {
@@ -620,47 +720,33 @@ impl From<Vec<Lease>> for Regions {
     }
 }
 
-/// The write direction of a stream failed, because a send whose future dropped failed, sent only
-/// part of its bytes, or was cancelled. The caller no longer knows the framing of its stream. It
-/// is the payload of the `io::Error` of a send: get it with [`WriteFailed::of`].
+/// The write direction of a stream failed: a [`Driver::send_all`] stopped after some bytes, or a send
+/// whose future dropped failed, sent only part of its bytes, or was cancelled. The caller no longer
+/// knows the framing of its stream. It is the payload of the `io::Error` of a send: get it with
+/// [`WriteFailed::of`]. That `io::Error` has the kind of the kernel error that ended the send, such
+/// as [`io::ErrorKind::ConnectionReset`], or `Other` when no error ended it.
 ///
-/// For example, with `run` as in [`Operation`]:
+/// For example:
 ///
 /// ```no_run
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// # let mut driver = rsasync::driver::Driver::new(rsasync::driver::Config::new())?;
 /// # let bind = driver.bind("127.0.0.1:8080".parse()?, rsasync::driver::TcpOptions::default())?;
-/// # let mut listener = run(&mut driver, bind)???;
+/// # let mut listener = driver.block_on(bind)???;
 /// # let accept = driver.accept(&mut listener)?;
-/// # let (mut stream, _) = run(&mut driver, accept)???;
+/// # let (mut stream, _) = driver.block_on(accept)???;
 /// use rsasync::buffer::Lease;
-/// use rsasync::driver::Regions;
+/// use rsasync::driver::WriteFailed;
 ///
-/// let mut regions = Regions::with_capacity(3);
-/// regions.push(Lease::from(b"HTTP/1.1 200 OK\r\n".to_vec()));
-/// regions.push(Lease::from(b"content-length: 5\r\n\r\n".to_vec()));
-/// regions.push(Lease::from(b"hello".to_vec()));
-/// while !regions.is_empty() {
-///     let send = driver.send_vectored(&mut stream, regions)?;
-///     let (sent, back) = run(&mut driver, send)??;
-///     regions = back;
-///     regions.advance(sent?);
+/// let next = driver.send(&mut stream, Lease::from(b"next".to_vec()))?;
+/// let (result, _lease) = driver.block_on(next)??;
+/// match result {
+///     Ok(_) => {} // Each earlier dropped send sent all its bytes.
+///     Err(error) => match WriteFailed::of(&error) {
+///         // `failed.sent()` gives the count of the bytes of the dropped sends. Close the stream.
+///         Some(failed) => eprintln!("{failed}"),
+///         None => return Err(error.into()),
+///     },
 /// }
 /// # Ok(())
 /// # }
@@ -668,6 +754,8 @@ impl From<Vec<Lease>> for Regions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteFailed {
     sent: SendCount,
+    /// The error of the kernel that ended the send, or `None` after a partial send or a cancel.
+    error: Option<NonZeroI32>,
 }
 
 impl WriteFailed {
@@ -689,27 +777,49 @@ impl WriteFailed {
 impl fmt::Display for WriteFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.sent {
-            SendCount::Sent(sent) => write!(
-                f,
-                "the write direction failed after a dropped send, which sent {sent} bytes"
-            ),
-            SendCount::Unknown => f.write_str(
-                "the write direction failed after a dropped send, and the kernel gave no count of its bytes",
-            ),
-            SendCount::Settled => f.write_str("the write direction failed after a dropped send"),
+            SendCount::Sent(sent) => write!(f, "the write direction failed after {sent} bytes")?,
+            SendCount::Unknown => f.write_str("the write direction failed after an unknown count of bytes")?,
+            SendCount::Settled => f.write_str("the write direction failed at an earlier send")?,
         }
+        self.error.map_or(Ok(()), |error| {
+            write!(f, ": {}", io::Error::from_raw_os_error(error.get()))
+        })
     }
 }
 
 impl core::error::Error for WriteFailed {}
 
+impl From<WriteFailed> for io::Error {
+    fn from(failed: WriteFailed) -> Self {
+        let kind = failed.error.map_or(io::ErrorKind::Other, |error| {
+            Self::from_raw_os_error(error.get()).kind()
+        });
+        Self::new(kind, failed)
+    }
+}
+
+/// The error of the kernel in the result of an operation: none for a count and for a cancel.
+fn failure(result: i32) -> Option<NonZeroI32> {
+    NonZeroI32::new(result.saturating_neg()).filter(|error| error.get() > 0 && error.get() != ECANCELED)
+}
+
 /// What a close did, after each operation of its socket ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Closed {
     sent: SendCount,
+    #[cfg(linux_kernel)]
+    pending_releases: u32,
 }
 
 impl Closed {
+    /// The zero-copy releases that still held buffers when close returned. A stream can close
+    /// immediately. UDP close first waits up to the drain limit. Keep driving for these notices.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub const fn pending_releases(self) -> u32 {
+        self.pending_releases
+    }
+
     /// The count of the bytes that the dropped sends sent, when a send that the close cancelled,
     /// or a failed send, owes it: [`SendCount::Sent`], or [`SendCount::Unknown`] when the close
     /// aborted a send on Windows. [`SendCount::Settled`] when no send owes it, also when a send
@@ -736,22 +846,47 @@ pub enum SendCount {
 
 /// The limits of the send queue of a stream ([`Driver::set_send_limits`]). The queue holds at
 /// most `regions` regions that did not go in full, and at most `bytes` bytes that the kernel did
-/// not take. An admission above either limit refuses with [`Reason::Full`].
+/// not take. An admission above either limit refuses with [`Reason::Full`]. A literal ends with
+/// `..SendLimits::default()`: 16 regions and 1 MiB, with copy sends only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendLimits {
-    /// The most regions in the queue, also those of the send that runs.
+    /// The most regions in the queue, also those of the send that runs. On Linux and macOS, a file
+    /// range is one region here (`Driver::admit_file`).
     pub regions: NonZeroU16,
-    /// The most bytes in the queue that the kernel did not take.
+    /// The most bytes in the queue that the kernel did not take. The bytes of a file range stay in
+    /// their file, so they do not count.
     pub bytes: NonZeroUsize,
+    /// The fewest bytes of one kernel send that the queue sends with a zero-copy send, or `None` for
+    /// copy sends only. On io_uring, from 65,536 bytes, a zero-copy send used 1.8 to 2.3 times less
+    /// CPU for each byte than a copy send between two hosts, on ARM64 and on x64. At 8,192 bytes and
+    /// below it used more.
+    ///
+    /// The queue selects the send only on Linux with `Feature::ZeroCopySend`, on a stream of a driver
+    /// or of a local task, and only for a TCP peer with no loopback address: the kernel copies on the
+    /// loopback device. Each such send holds two operation slots until its release, so the queue
+    /// selects it only while more than half of the slots are free
+    /// ([`Config::operations`](super::Config::operations)). A gather of small regions uses one charged
+    /// array of leases until its notice. A refusal selects a copy send.
+    ///
+    /// The setting changes what a close gives. The kernel sends the bytes of a copy send after the
+    /// close, also after the end of the process. The driver owns the region of a zero-copy send until
+    /// the peer acknowledges its bytes, so its teardown resets a stream with such bytes, and the peer
+    /// then loses them. With this setting, end the runtime with its shutdown, which waits one grace
+    /// period for the releases, or wait for the end of the stream of the peer before the close.
+    pub zero_copy_bytes_min: Option<NonZeroUsize>,
+}
+
+impl Default for SendLimits {
+    fn default() -> Self {
+        Self {
+            regions: const { NonZeroU16::new(16).unwrap() },
+            bytes: const { NonZeroUsize::new(1 << 20).unwrap() },
+            zero_copy_bytes_min: None,
+        }
+    }
 }
 
 impl SendLimits {
-    /// The memory of a send queue of these limits, which its charge counts.
-    #[cfg(local_io)]
-    pub(crate) const fn size(self) -> usize {
-        SendQueue::size(self)
-    }
-
     /// The memory of the two arrays of regions of a send queue of these limits: the regions that
     /// wait, and the regions of the send that runs.
     pub(crate) const fn rooms(self) -> usize {
@@ -765,31 +900,44 @@ pub struct Accepted {
     /// The bytes that the kernel took, from the first byte that the queue admitted. A region
     /// went in full when this count reaches the offset that [`Driver::admit`] gave for it.
     pub bytes: u64,
+    /// The bytes of zero-copy sends of the queue ([`SendLimits::zero_copy_bytes_min`]) that the kernel
+    /// released with no copy.
+    pub zero_copy_bytes: u64,
+    /// The bytes of such sends that the kernel released with its copy flag, which does not prove a copy.
+    pub copied_bytes: u64,
     /// The error of the send that failed the write direction, or `None`. The bytes before the
     /// failure went, and no later byte goes.
     pub error: Option<io::Error>,
 }
 
-/// The most regions of one send of a send queue: `IOV_MAX` of Linux and macOS. A send of more
-/// regions sends the first of them, and the next send the rest.
-const GATHER_MAX: usize = 1024;
+/// The most regions of one call: `IOV_MAX` of Linux and macOS, which refuse a call of more. A call
+/// of more regions takes the first of them, and the next call the rest.
+pub(super) const GATHER_MAX: usize = 1024;
 
 /// The send queue of the write direction of a stream ([`Driver::set_send_limits`]): the regions
-/// that the caller admitted and that did not go in full, in stream order. Its counts are in the
+/// and the file ranges that the caller admitted and that did not go in full. Its counts are in the
 /// record of the stream ([`QueueHead`]). One send of the queue runs at a time, as an operation with
 /// no future ([`Kind::Queued`]), and its regions are in its payload while it runs. On io_uring, a
 /// send of one region of a local stream is the send of the record of the stream instead
 /// ([`record_send`]), and the record holds its lease. Each `Regions` has the capacity of the limit,
-/// so an admission and a send allocate nothing.
+/// so only the leases of a gathered zero-copy send need extra space.
 #[derive(Debug)]
 struct SendQueue {
     /// The regions that wait for the next send.
     waiting: Regions,
     /// Room for the regions that wait, while a send runs.
     spare: Regions,
+    /// The parts that wait and go alone, whose offsets give their places between the regions.
+    #[cfg(unix)]
+    parts: Parts,
     /// The waker of the last poll of a wait for room or for the acceptance of bytes.
     waker: Option<core::task::Waker>,
+    /// The bytes of the zero-copy sends that the kernel released: with no copy, and with its copy flag.
+    #[cfg(linux_kernel)]
+    released: [u64; 2],
     _charge: Permit,
+    #[cfg(unix)]
+    budget: Budget,
 }
 
 impl SendQueue {
@@ -799,15 +947,29 @@ impl SendQueue {
     }
 
     /// A queue of `limits`, with the memory that `charge` holds. `None` when the allocator refuses.
-    fn new(limits: SendLimits, charge: Permit) -> Option<Box<Self>> {
+    fn new(limits: SendLimits, charge: Permit, #[cfg(unix)] budget: &Budget) -> Option<Box<Self>> {
         let regions = usize::from(limits.regions.get());
         Box::try_new(Self {
             waiting: Regions::try_with_capacity(regions)?,
             spare: Regions::try_with_capacity(regions)?,
+            #[cfg(unix)]
+            parts: Parts::default(),
             waker: None,
+            #[cfg(linux_kernel)]
+            released: [0; 2],
             _charge: charge,
+            #[cfg(unix)]
+            budget: budget.clone(),
         })
         .ok()
+    }
+
+    /// The number of the regions and the parts that wait.
+    fn len(&self) -> usize {
+        cfg_select! {
+            unix => self.waiting.leases.len() + self.parts.len(),
+            _ => self.waiting.leases.len(),
+        }
     }
 
     /// Wakes the waiter of the last poll.
@@ -818,19 +980,79 @@ impl SendQueue {
     }
 }
 
+/// The condition that ends a wait on a send queue.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Want {
+    Room(usize),
+    Settled(u64),
+}
+
+/// The driver and the movable queue use the same offsets and limits.
+#[derive(Debug, Default)]
+pub(super) struct SendProgress {
+    pub(super) admitted: u64,
+    pub(super) accepted: u64,
+    /// The bytes of the file ranges that the queue admitted and the kernel did not take. They use no
+    /// memory, so the limit of the bytes does not count them.
+    pub(super) files: u64,
+    /// The regions and the parts that did not go in full, also those of the send that runs.
+    pub(super) regions: usize,
+}
+
+impl SendProgress {
+    /// The next offset, or `None` while the queue can make room. No drain can undo an overflow.
+    pub(super) fn room(&self, limits: SendLimits, len: usize) -> Option<io::Result<u64>> {
+        let Some(end) = self
+            .admitted
+            .checked_add(len as u64)
+            .filter(|_| len <= limits.bytes.get())
+        else {
+            return Some(Err(io::ErrorKind::InvalidInput.into()));
+        };
+        (self.regions < usize::from(limits.regions.get())
+            && end - self.accepted - self.files <= limits.bytes.get() as u64)
+            .then_some(Ok(end))
+    }
+
+    /// The offset after the last byte of `part`, when the queue admits it now, or the reason of its
+    /// refusal. A part takes the place of a region, and the bytes of a file use no memory.
+    #[cfg(unix)]
+    pub(super) fn part_room(&self, limits: SendLimits, part: &Part) -> Result<u64, Reason> {
+        let in_file = part.in_file();
+        let memory = usize::try_from(part.len() - in_file).map_err(|_| Reason::Full)?;
+        let end = self.room(limits, memory).and_then(Result::ok);
+        end.and_then(|end| end.checked_add(in_file)).ok_or(Reason::Full)
+    }
+
+    /// Counts a part with `in_file` bytes in a file, which ends at the offset `end`.
+    #[cfg(unix)]
+    pub(super) const fn admit_part(&mut self, in_file: u64, end: u64) {
+        self.admitted = end;
+        self.files += in_file;
+        self.regions += 1;
+    }
+
+    /// A write error prevents admission but keeps the accepted prefix.
+    pub(super) fn ready(&self, limits: SendLimits, want: Want, error: Option<i32>) -> Option<io::Result<()>> {
+        match (want, error) {
+            (Want::Settled(end), _) if end <= self.accepted => Some(Ok(())),
+            (Want::Settled(end), _) if end > self.admitted => Some(Err(io::ErrorKind::InvalidInput.into())),
+            (_, Some(number)) => Some(Err(io::Error::from_raw_os_error(number))),
+            (Want::Room(len), None) => self.room(limits, len).map(|end| end.map(|_| ())),
+            (Want::Settled(_), None) => None,
+        }
+    }
+}
+
 /// The counts and the state of the send queue of a stream, in the record of the stream, after its
 /// send ([`Directions::sending`]). An admission and the end of a send of one region read only these
 /// and the send, and no line of the [`SendQueue`].
 #[derive(Debug, Default)]
 struct QueueHead {
-    /// The bytes that the caller admitted, and that the kernel took, from the first admitted byte.
-    admitted: u64,
-    accepted: u64,
-    /// The limits of the queue, or `None` for a stream with no queue.
+    progress: SendProgress,
+    /// The limits of the queue, or `None` for a stream with no queue. A stream that has no zero-copy
+    /// send has no such limit.
     limits: Option<SendLimits>,
-    /// The regions in the queue, also those of the send that runs. With no send that runs, the
-    /// others wait.
-    regions: usize,
     /// The error number of the send that failed the write direction.
     error: Option<NonZeroI32>,
     /// A send of the queue runs.
@@ -839,15 +1061,12 @@ struct QueueHead {
     waits: bool,
 }
 
+#[cfg(linux_kernel)]
 impl QueueHead {
-    /// Whether the queue has room for a region of `len` bytes.
-    fn room(&self, len: usize) -> bool {
-        let Some(limits) = self.limits else {
-            return false;
-        };
-        let queued = self.admitted - self.accepted;
-        self.regions < usize::from(limits.regions.get())
-            && queued.saturating_add(len as u64) <= limits.bytes.get() as u64
+    /// The fewest bytes of one kernel send for a zero-copy send, or `None` for copy sends only.
+    #[inline]
+    fn large(&self) -> Option<NonZeroUsize> {
+        self.limits?.zero_copy_bytes_min
     }
 }
 
@@ -863,45 +1082,53 @@ struct Direction {
 /// No identifier: the end of a list of the [`Shelf`].
 const NO_PLACE: u32 = u32::MAX;
 
-/// The buffers of the provided ring of a driver ([`Driver::provide`]), by their identifiers. The
-/// buffer of an identifier is in the kernel ring, or it is a filled buffer that the multishot
-/// receive of a stream keeps for its next receive ([`Shot::Multi`](super::Shot::Multi)), or the
-/// identifier is free. The kept buffers of the read direction of each stream are a list, oldest
-/// first. A buffer stays in the place of its identifier until a receive takes it, so a list moves
-/// no buffer, and a push allocates nothing.
+/// An identifier holds a whole slot, its remaining writable suffix, or a completed multishot
+/// buffer. Multishot buffers form a list per reader, oldest first. Adding a buffer moves no
+/// data and allocates nothing.
 #[derive(Debug, Default)]
 pub(super) struct Shelf {
-    places: Box<[Place]>,
-    /// The identifiers with no buffer, which a refill fills from the pool, the last one first.
+    pub(super) places: Vec<Place>,
+    /// The identifiers with no buffer, which a refill fills, the last one first. It has room for each
+    /// identifier.
     free: Vec<u16>,
 }
 
 /// The place of one identifier of the [`Shelf`].
 #[derive(Debug)]
-struct Place {
-    buffer: Option<Backing>,
+pub(super) struct Place {
+    pub(super) buffer: Option<Backing>,
     /// The next identifier of its list.
     next: u32,
 }
 
+impl Place {
+    const EMPTY: Self = Self {
+        buffer: None,
+        next: NO_PLACE,
+    };
+}
+
 impl Shelf {
-    /// A shelf of `buffers`, the buffer of each identifier, with no identifier free. It allocates
-    /// here, one time, or refuses.
-    pub(super) fn new(buffers: Vec<Option<Backing>>) -> Result<Self, core::alloc::AllocError> {
-        let mut places = Vec::new();
-        places
-            .try_reserve_exact(buffers.len())
-            .map_err(|_| core::alloc::AllocError)?;
-        places.extend(buffers.into_iter().map(|buffer| Place { buffer, next: NO_PLACE }));
-        Ok(Self {
-            free: crate::memory::room(places.len())?,
-            places: places.into_boxed_slice(),
-        })
+    /// A shelf of `count` free identifiers, which a refill takes from 0, or a refusal of the
+    /// allocator.
+    pub(super) fn new(count: u16) -> Result<Self, core::alloc::AllocError> {
+        let mut free = crate::memory::room(usize::from(count))?;
+        free.extend((0..count).rev());
+        let places = crate::memory::items(u32::from(count), |_| Place::EMPTY)?.into_vec();
+        Ok(Self { places, free })
     }
 
-    /// The buffer of `bid`, while the identifier has one.
-    pub(super) fn buffer(&mut self, bid: u16) -> Option<&mut Backing> {
-        self.places.get_mut(usize::from(bid))?.buffer.as_mut()
+    /// Adds a free identifier when none is left, and gives it. The streams can keep the buffer of each
+    /// one ([`KEPT_BUFFERS`](super::KEPT_BUFFERS)), and another stream still needs one. The identifiers
+    /// of the kernel, 16 bits, bound them.
+    #[cold]
+    fn grow(&mut self) -> Option<u16> {
+        let bid = u16::try_from(self.places.len()).ok()?;
+        self.places.try_reserve(1).ok()?;
+        self.free.try_reserve(self.places.len() + 1).ok()?;
+        self.places.push(Place::EMPTY);
+        self.free.push(bid);
+        Some(bid)
     }
 
     /// Frees `bid` and drops its buffer, which goes back to its pool.
@@ -913,29 +1140,46 @@ impl Shelf {
         }
     }
 
-    /// The last free identifier, which the next [`provide`](Self::provide) fills. The refill of
-    /// each turn calls it and `provide` inline.
+    /// Gives the buffer of `acquire` to the last free identifier. Gives both, or `None` when no
+    /// identifier is free or `acquire` has no buffer. The refill of each turn calls it inline.
     #[inline(always)]
-    pub(super) fn next_free(&self) -> Option<u16> {
-        self.free.last().copied()
+    pub(super) fn provide(&mut self, acquire: impl FnOnce() -> Option<Backing>) -> Option<(u16, &mut Backing)> {
+        let bid = match self.free.last() {
+            Some(&bid) => bid,
+            None => self.grow()?,
+        };
+        let place = self.places.get_mut(usize::from(bid))?;
+        place.buffer = Some(acquire()?);
+        self.free.pop();
+        Some((bid, place.buffer.as_mut()?))
     }
 
-    /// Gives `buffer` to the last free identifier, and gives the identifier.
-    #[inline(always)]
-    pub(super) fn provide(&mut self, buffer: Backing) -> Option<u16> {
-        let bid = self.free.pop()?;
-        if let Some(place) = self.places.get_mut(usize::from(bid)) {
-            place.buffer = Some(buffer);
-        }
-        Some(bid)
+    /// Linux released only this prefix. The same identifier still owns the writable suffix.
+    #[cfg(linux_kernel)]
+    #[expect(
+        unsafe_code,
+        reason = "the selected stream completion initialized exactly the prefix"
+    )]
+    pub(super) fn region(&mut self, bid: u16, len: usize) -> Option<Backing> {
+        let place = self.places.get_mut(usize::from(bid))?;
+        let mut buffer = place.buffer.take()?;
+        assert!(len < buffer.capacity());
+        // SAFETY: the receive filled len bytes starting at the previous end. No reference to
+        // the suffix escapes, even if the kernel has already started the next receive.
+        unsafe { buffer.set_initialized(len) };
+        let (head, tail) = buffer.split_prefix(len).expect("the receive initialized the prefix");
+        place.buffer = Some(tail);
+        Some(head)
     }
 
     /// Takes the buffer of `bid`, which the kernel filled for an operation, and frees the
     /// identifier.
+    #[inline(always)]
     pub(super) fn take_filled(&mut self, bid: u16) -> Option<Backing> {
-        let buffer = self.places.get_mut(usize::from(bid))?.buffer.take()?;
+        let place = self.places.get_mut(usize::from(bid))?;
+        // The push comes first, so the buffer moves one time, to the operation.
         self.free.push(bid);
-        Some(buffer)
+        place.buffer.take()
     }
 
     /// Puts the buffer of `bid`, which the kernel filled with the `result` bytes that a result of a
@@ -955,8 +1199,8 @@ impl Shelf {
             return false;
         };
         // SAFETY: a buffer of the pool has no initialized bytes when the ring gets it, and the
-        // kernel wrote the `count` bytes that its result counts at its start, at most the slot
-        // capacity that the ring names. The kernel does not write it again: the identifier is not
+        // kernel filled the reported extent within the slot. For UDP, multishot::prepare
+        // initialized the gaps in the header. The kernel cannot write again while the identifier is not
         // in the ring until a take frees it.
         unsafe { buffer.set_initialized(count) };
         if list.first == NO_PLACE {
@@ -1226,9 +1470,71 @@ pub(super) struct Directions {
 enum Closing {
     /// The future of the close operation, which gets the report.
     Future(OpId),
+    /// A UDP close that waits for its notices until the drain limit.
+    #[cfg(linux_kernel)]
+    Udp(OpId),
     /// No one: a drop of a local type recorded the close.
     #[cfg(local_io)]
     Dropped,
+    /// No one: the close gave its report, and the descriptor waits for the last release notice of
+    /// the socket. `reset` says that a reset ended the wait for the peer. `released` says that a
+    /// release notice came since the last drain limit of the stream.
+    #[cfg(linux_kernel)]
+    Detached { reset: bool, released: bool },
+}
+
+#[cfg(linux_kernel)]
+impl Directions {
+    pub(super) const fn draining(&self) -> bool {
+        matches!(
+            self.closing,
+            Some(Closing::Detached { reset: false, .. } | Closing::Udp(_))
+        )
+    }
+
+    /// Teardown closes an open stream that waits for a release notice, with no report. Gives
+    /// `false` for a stream that closes already.
+    pub(super) const fn detach(&mut self) -> bool {
+        let open = self.closing.is_none();
+        if open {
+            self.closing = Some(Closing::Detached {
+                reset: false,
+                released: false,
+            });
+        }
+        open
+    }
+
+    /// A release notice of the stream came, for `bytes` bytes of its send queue, with the copy flag
+    /// of the kernel. A detached stream then gets a new drain limit.
+    pub(super) fn released(&mut self, bytes: usize, copied: bool) {
+        if let Some(queue) = &mut self.queue {
+            queue.released[usize::from(copied)] += bytes as u64;
+        }
+        if let Some(Closing::Detached { released, .. }) = &mut self.closing {
+            *released = true;
+        }
+    }
+
+    /// Whether a release notice came since the last call, for a detached stream.
+    pub(super) const fn take_released(&mut self) -> bool {
+        match &mut self.closing {
+            Some(Closing::Detached { released, .. }) => core::mem::replace(released, false),
+            _ => false,
+        }
+    }
+
+    /// Marks a detached stream reset, one time. Gives `false` for each other stream.
+    pub(super) const fn reset(&mut self) -> bool {
+        let first = matches!(self.closing, Some(Closing::Detached { reset: false, .. }));
+        if first {
+            self.closing = Some(Closing::Detached {
+                reset: true,
+                released: false,
+            });
+        }
+        first
+    }
 }
 
 impl Directions {
@@ -1269,9 +1575,9 @@ impl Directions {
     pub(super) fn received(&mut self, bid: Option<u16>, result: i32, more: bool, shelf: &mut Shelf) -> bool {
         let filled = bid.is_some_and(|bid| shelf.put(&mut self.shelved, bid, result));
         // The end of the stream or the error follows the buffers that the direction keeps. An
-        // empty ring ends no stream: a receive that waits then waits for a returned slot, and the
-        // home arms again when one returns ([`Directions::starves`]). A cancel, at the bound or at
-        // a close, gives nothing.
+        // empty ring ends no stream: a receive that waits then waits for a buffer, and the home arms
+        // again when the ring has one ([`Directions::starves`]). A cancel, at the bound or at a close,
+        // gives nothing.
         if !more {
             self.armed = Armed::No;
             if !filled && result <= 0 && result != -ECANCELED && result != -ENOBUFS {
@@ -1285,17 +1591,29 @@ impl Directions {
         needs
     }
 
+    #[cfg(linux_kernel)]
+    pub(super) fn accepted_burst(&mut self) -> bool {
+        self.armed = Armed::No;
+        self.needs_home()
+    }
+
     /// Puts the resource in the pending list of the driver, so the next attend looks at it: for
-    /// example to arm the multishot receive again after a wait for a returned slot. Gives whether
+    /// example to arm the multishot receive again after a wait for a buffer. Gives whether
     /// the caller pushes it: it is not in the list yet.
     pub(super) fn needs_attend(&mut self) -> bool {
         !core::mem::replace(&mut self.pending, true)
     }
 
     /// Whether the multishot receive ended with an empty ring, `ENOBUFS`, while a receive waits
-    /// for it with no buffer kept: that receive then waits until a slot of the pool returns.
+    /// for it with no buffer kept: that receive then waits until the ring has a buffer.
     pub(super) fn starves(&self, result: i32, more: bool) -> bool {
         !more && result == -ENOBUFS && self.waits() && self.shelved.is_empty()
+    }
+
+    /// Whether a receive into the buffer of its caller waits for the end of the multishot receive.
+    pub(super) fn waits_with_its_buffer(&self, table: &crate::table::Table<Tag>) -> bool {
+        let tag = self.read.current.and_then(|id| table.resources(id));
+        self.awaiting && tag.is_some_and(|tag| !tag.kind.needs_pool())
     }
 
     /// Whether a receive waits for the multishot receive: an operation, or a local receive.
@@ -1333,6 +1651,65 @@ impl Directions {
         }
     }
 
+    /// Whether the write direction runs and keeps waiting no operation, owes no report, and holds no
+    /// byte in its send queue. Its record can still hold a send ([`Directions::record_holds`]).
+    #[cfg(local_io)]
+    fn writes_free(&self, table: &crate::table::Table<Tag>) -> bool {
+        self.sent == Sent::Ok
+            && (!self.operated
+                || self.closing.is_none()
+                    && self.write.first.is_none()
+                    && self.write.current.is_none_or(|current| !table.runs(current)))
+    }
+
+    /// The limits of the send queue, when it can admit bytes now, or the reason of the refusal.
+    #[inline(always)]
+    fn admits(&self, table: &crate::table::Table<Tag>) -> Result<SendLimits, Reason> {
+        let Some(limits) = self.head.limits else {
+            return Err(Reason::Unsupported);
+        };
+        if !matches!(self.sent, Sent::Ok | Sent::Queued) {
+            return Err(Reason::Failed);
+        }
+        // Before an operation or the close, the direction holds no operation and no close.
+        let other = self.record_holds_other()
+            || self.operated
+                && (self.closing.is_some()
+                    || self.write.first.is_some()
+                    || self.sent == Sent::Ok && self.write.current.is_some_and(|id| table.runs(id)));
+        if other { Err(Reason::Busy) } else { Ok(limits) }
+    }
+
+    /// Whether `direction` takes its keys of kernel TLS now, and if so, ends the zero-copy sends of the
+    /// send queue: the kernel makes none on such a stream, and one that runs would fail. A send
+    /// direction holds no byte that did not go. A receive direction holds no byte that no receive
+    /// took, and no receive that runs or waits, which would take a record from the kernel.
+    #[cfg(ktls_io)]
+    pub(super) fn take_keys(&mut self, direction: crate::ktls::Direction, table: &crate::table::Table<Tag>) -> bool {
+        let runs = |direction: &Direction| direction.current.filter(|&id| table.runs(id));
+        let zero_copy = runs(&self.write).and_then(|id| table.resources(id));
+        let free = match direction {
+            crate::ktls::Direction::Send => {
+                self.sent == Sent::Ok
+                    && !self.record_holds()
+                    && self.write.first.is_none()
+                    && runs(&self.write).is_none()
+            }
+            crate::ktls::Direction::Receive => {
+                !self.receives_here()
+                    && !self.waits()
+                    && self.kept.is_none()
+                    && self.read.first.is_none()
+                    && runs(&self.read).is_none()
+            }
+        };
+        let takes = free && self.closing.is_none() && zero_copy.is_none_or(|tag| tag.form.is_none());
+        if takes && let Some(limits) = &mut self.head.limits {
+            limits.zero_copy_bytes_min = None;
+        }
+        takes
+    }
+
     /// Whether the record of the stream holds a send that its send queue did not start: of a future,
     /// or of a future that dropped.
     const fn record_holds_other(&self) -> bool {
@@ -1368,7 +1745,7 @@ impl Directions {
             // The send queue counts each byte that the kernel took at once, also before the rest
             // of a short send.
             if sending.taker == Taker::Queue {
-                self.head.accepted += went as u64;
+                self.head.progress.accepted += went as u64;
             }
             let len = sending.lease.as_ref().map_or(0, |lease| lease.initialized());
             if went > 0 && sending.went < len && !sending.cancelled {
@@ -1409,17 +1786,24 @@ impl Directions {
         // other fields stay until the next start writes them.
         drop(self.sending.lease.take());
         let head = &mut self.head;
-        head.regions -= 1;
+        head.progress.regions -= 1;
         head.runs = false;
-        if result < 0 && result != -ECANCELED {
-            head.error = NonZeroI32::new(result.saturating_neg());
+        if let Some(error) = failure(result) {
+            head.error = Some(error);
             self.sent = Sent::Reported;
         }
         // With no send that runs, the regions of the queue wait.
-        if head.regions == 0 && self.sent == Sent::Queued {
+        if head.progress.regions == 0 && self.sent == Sent::Queued {
             self.sent = Sent::Ok;
         }
         self.wake_queue();
+    }
+
+    /// No later send of the send queue starts, as at a teardown. Its regions drop with the stream.
+    pub(super) fn stop_queue(&mut self) {
+        if self.sent == Sent::Queued {
+            self.sent = Sent::Reported;
+        }
     }
 
     /// Wakes the wait of the send queue, if a wait set its waker. Else it reads no line of the
@@ -1448,7 +1832,8 @@ impl Directions {
             let held = Held {
                 cancelled,
                 copied: went,
-                ..Held::with_payload(Payload::Lease(lease))
+                payload: Payload::Lease(lease),
+                ..Held::default()
             };
             self.abandon(if all { Kind::SendAll } else { Kind::Send }, result, held);
         }
@@ -1559,6 +1944,7 @@ impl Directions {
     pub(super) fn inherit(&mut self, earlier: &mut Self, kind: Kind) {
         if kind.writes() {
             (self.sent, self.unreported, self.counted) = (earlier.sent, earlier.unreported, earlier.counted);
+            self.head.error = earlier.head.error;
         } else {
             self.kept = earlier.kept.take();
         }
@@ -1566,13 +1952,17 @@ impl Directions {
 
     /// The report of a close of the resource.
     pub(super) const fn closed(&self) -> Closed {
-        Closed { sent: self.count() }
+        Closed {
+            sent: self.count(),
+            #[cfg(linux_kernel)]
+            pending_releases: 0,
+        }
     }
 
     /// Whether the resource now needs the home, because an operation or a close waits, and it is not
     /// in the pending list of the driver yet. A `true` puts it there: the caller pushes it, and the
     /// list holds each resource at most one time, so its capacity holds it.
-    fn needs_home(&mut self) -> bool {
+    pub(super) fn needs_home(&mut self) -> bool {
         // A receive that waited for a multishot receive that ended takes its result, or arms again.
         let waits = self.read.first.is_some()
             || self.write.first.is_some()
@@ -1629,33 +2019,44 @@ impl Directions {
         }
     }
 
-    /// The send of the send queue ended with `result`, and gives back its regions in `held`. Each
-    /// region that went drops, a region that went in part keeps its rest, and the rest goes first
-    /// in the next send, before the regions that the caller admitted while the send ran. A send
-    /// error fails the write direction and keeps the count. The waiter wakes, and the home starts
-    /// the next send ([`Directions::needs_home`]).
+    /// The send of the send queue ended with `result`, and gives back its regions or its part in
+    /// `held`. Each region that went drops, a region or a part that did not go in full keeps its rest,
+    /// and the rest goes first in the next send, before what the caller admitted while the send ran.
+    /// A send error fails the write direction and keeps the count. The waiter wakes, and the home
+    /// starts the next send ([`Directions::needs_home`]).
     fn queued(&mut self, result: i32, held: Held) {
-        let Payload::Regions(mut regions) = held.payload else {
-            return;
-        };
         let Some(queue) = self.queue.as_deref_mut() else {
             return;
         };
         let sent = usize::try_from(result).unwrap_or(0);
-        let before = regions.leases.len();
-        regions.advance(sent);
         let head = &mut self.head;
-        head.regions -= before - regions.leases.len();
-        head.accepted += sent as u64;
+        head.progress.accepted += sent as u64;
+        match held.payload {
+            Payload::Regions(mut regions) => {
+                // A zero-copy result already moved the accepted prefix to its release slot.
+                if held.copied == 0 {
+                    regions.advance(sent);
+                }
+                regions.leases.append(&mut queue.waiting.leases);
+                queue.spare = core::mem::replace(&mut queue.waiting, regions);
+            }
+            #[cfg(unix)]
+            Payload::Part(send) => {
+                let (in_file, rest) = send.sent(sent);
+                head.progress.files -= in_file;
+                if let Some(rest) = rest {
+                    queue.parts.put_back(head.progress.accepted, rest);
+                }
+            }
+            _ => return,
+        }
+        head.progress.regions = queue.len();
         head.runs = false;
-        if result < 0 && result != -ECANCELED {
-            head.error = NonZeroI32::new(result.saturating_neg());
+        if let Some(error) = failure(result) {
+            head.error = Some(error);
             self.sent = Sent::Reported;
         }
-        // The rest and the regions that wait fit in the capacity of the limit.
-        regions.leases.append(&mut queue.waiting.leases);
-        queue.spare = core::mem::replace(&mut queue.waiting, regions);
-        if queue.waiting.is_empty() && self.sent == Sent::Queued {
+        if head.progress.regions == 0 && self.sent == Sent::Queued {
             self.sent = Sent::Ok;
         }
         self.wake_queue();
@@ -1695,6 +2096,7 @@ impl Directions {
             Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Shutdown => {
                 if let Some(failed) = held.failed {
                     // The future did not take the failure: the next send gives it.
+                    self.head.error = failed.error;
                     match failed.sent {
                         SendCount::Sent(sent) => {
                             self.count_unreported(sent);
@@ -1715,12 +2117,9 @@ impl Directions {
                 } else {
                     usize::try_from(result).unwrap_or(0)
                 };
-                let len = match &held.payload {
-                    Payload::Lease(lease) => lease.initialized(),
-                    Payload::Regions(regions) => regions.total(),
-                    _ => 0,
-                };
+                let len = held.payload.sent_len();
                 self.count_unreported(sent);
+                self.head.error = self.head.error.or_else(|| failure(result));
                 #[cfg(target_os = "windows")]
                 if result == -sys::WSAECONNABORTED {
                     self.sent = Sent::Lost;
@@ -1731,18 +2130,14 @@ impl Directions {
                     self.sent = Sent::Owe;
                 }
             }
-            Kind::RecvFrom | Kind::RecvSelectedFrom => match (held.loan, held.payload) {
-                (
-                    Some(loan),
-                    Payload::Receive {
-                        received: Some(received),
-                        ..
-                    },
-                ) if result >= 0 => {
-                    self.kept = Some(Kept::Datagram {
-                        buffer: loan.into_inner(),
-                        received,
-                    });
+            Kind::RecvFrom | Kind::RecvSelectedFrom => match (held.loan, held.payload.datagram(result)) {
+                (Some(loan), Ok(received)) => {
+                    let buffer = loan.into_inner();
+                    if let Some(Kept::Arrivals(later)) = &mut self.kept {
+                        later.restore(core::iter::once((buffer, received)));
+                    } else {
+                        self.kept = Some(Kept::Datagram { buffer, received });
+                    }
                 }
                 _ if result < 0 && result != -ECANCELED && result != -ENOBUFS => {
                     self.kept = Some(Kept::Error(result));
@@ -1754,7 +2149,12 @@ impl Directions {
                     batch: Batch::Receive(arrivals),
                     ..
                 } if !arrivals.is_empty() => {
-                    self.kept = Some(Kept::Arrivals(arrivals));
+                    let mut arrivals = arrivals;
+                    if let Some(Kept::Arrivals(later)) = &mut self.kept {
+                        later.restore(arrivals.drain());
+                    } else {
+                        self.kept = Some(Kept::Arrivals(arrivals));
+                    }
                 }
                 _ if result < 0 && result != -ECANCELED && result != -ENOBUFS && result != -EAGAIN => {
                     self.kept = Some(Kept::Error(result));
@@ -1772,7 +2172,7 @@ impl Directions {
                     self.keep_connection(fd, peer, peer_len);
                 }
             }
-            // A dropped datagram send fails no direction: its result is lost, as a datagram can be.
+            // A dropped datagram send fails no direction. A datagram can be lost.
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind | Kind::SendTo | Kind::SendBatch => {}
             Kind::File(_) => {}
             Kind::Spawn(_) | Kind::Exit(_) => {}
@@ -1792,6 +2192,9 @@ impl Directions {
         copied: &mut u64,
         shelf: &mut Shelf,
     ) -> Option<i32> {
+        if kind.reads_datagram() {
+            return self.resume_datagrams(held, kind, copied, shelf);
+        }
         match (kind, self.kept.take()) {
             // The kept result of an abandoned receive comes first, then the shelved buffers of the
             // multishot receive, in order, then its end.
@@ -1829,54 +2232,6 @@ impl Directions {
             }
             (Kind::Selected, Some(Kept::Bytes { buffer, start })) => Some(select(held, buffer, start, copied)),
             (Kind::Recv | Kind::Selected, Some(Kept::Error(error))) => Some(error),
-            (Kind::RecvFrom, Some(Kept::Datagram { buffer, received })) => {
-                let (result, count) = deliver_copy(held, &buffer, received);
-                *copied = copied.saturating_add(count as u64);
-                Some(result)
-            }
-            (Kind::RecvFrom, Some(Kept::Arrivals(mut arrivals))) => {
-                let first = arrivals.take_first();
-                self.kept = udp::keep_arrivals(arrivals).map(Kept::Arrivals);
-                first.map(|(buffer, received)| {
-                    let (result, count) = deliver_copy(held, &buffer, received);
-                    *copied = copied.saturating_add(count as u64);
-                    result
-                })
-            }
-            (Kind::RecvSelectedFrom, Some(Kept::Datagram { buffer, received })) => {
-                Some(deliver(held, buffer, received))
-            }
-            (Kind::RecvSelectedFrom, Some(Kept::Arrivals(mut arrivals))) => {
-                let first = arrivals.take_first();
-                self.kept = udp::keep_arrivals(arrivals).map(Kept::Arrivals);
-                first.map(|(buffer, received)| deliver(held, buffer, received))
-            }
-            (Kind::RecvBatch, Some(Kept::Datagram { buffer, received })) => {
-                let mut taken = Some((buffer, received));
-                if let Some(Batch::Receive(arrivals)) = held.payload.batch()
-                    && let Some((buffer, received)) = taken.take()
-                {
-                    taken = arrivals.add(buffer, received);
-                }
-                self.kept = taken.map(|(buffer, received)| Kept::Datagram { buffer, received });
-                Some(1)
-            }
-            (Kind::RecvBatch, Some(Kept::Arrivals(mut kept))) => {
-                let mut count = 0;
-                if let Some(Batch::Receive(arrivals)) = held.payload.batch() {
-                    while arrivals.len() < arrivals.capacity() {
-                        let Some((buffer, received)) = kept.take_first() else {
-                            break;
-                        };
-                        if arrivals.add(buffer, received).is_none() {
-                            count += 1;
-                        }
-                    }
-                }
-                self.kept = udp::keep_arrivals(kept).map(Kept::Arrivals);
-                Some(count)
-            }
-            (Kind::RecvFrom | Kind::RecvSelectedFrom | Kind::RecvBatch, Some(Kept::Error(error))) => Some(error),
             (Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Shutdown, kept) => {
                 self.kept = kept;
                 match self.sent {
@@ -1886,7 +2241,10 @@ impl Directions {
                     #[cfg(target_os = "windows")]
                     Sent::Lost if !interest() => Some(-ECANCELED),
                     _ => {
-                        held.failed = Some(WriteFailed { sent: self.count() });
+                        held.failed = Some(WriteFailed {
+                            sent: self.count(),
+                            error: self.head.error,
+                        });
                         self.sent = Sent::Reported;
                         self.clear_unreported();
                         Some(0)
@@ -1900,21 +2258,77 @@ impl Directions {
         }
     }
 
+    /// Take abandoned datagrams before later completions. Keep the terminal error behind both.
+    fn resume_datagrams(&mut self, held: &mut Held, kind: Kind, copied: &mut u64, shelf: &mut Shelf) -> Option<i32> {
+        #[cfg(not(linux_kernel))]
+        let _unused = shelf;
+        let limit = match held.payload.batch() {
+            Some(Batch::Receive(batch)) => batch.capacity(),
+            _ => 1,
+        };
+        if limit == 0 {
+            return Some(0);
+        }
+        let mut count = 0;
+        for _ in 0..limit {
+            let (buffer, received) = match self.kept.take() {
+                Some(Kept::Datagram { buffer, received }) => (buffer, received),
+                Some(Kept::Arrivals(mut arrivals)) => {
+                    let first = arrivals.take_first()?;
+                    self.kept = udp::keep_arrivals(arrivals).map(Kept::Arrivals);
+                    first
+                }
+                Some(Kept::Error(error)) => return Some(error),
+                #[cfg(linux_kernel)]
+                None if !self.shelved.is_empty() => {
+                    let (buffer, _) = shelf.take(&mut self.shelved)?;
+                    let Some(datagram) = udp::multishot::take(buffer) else {
+                        if count == 0 {
+                            return Some(-EINVAL);
+                        }
+                        self.kept = Some(Kept::Error(-EINVAL));
+                        return Some(count);
+                    };
+                    datagram
+                }
+                other => {
+                    self.kept = other;
+                    return if count == 0 { self.ended.take() } else { Some(count) };
+                }
+            };
+            if kind == Kind::RecvFrom {
+                let (result, len) = deliver_copy(held, &buffer, received);
+                *copied = copied.saturating_add(len as u64);
+                return Some(result);
+            }
+            // Only a dropped caller receive can have an initialized prefix before the payload.
+            let prefix = buffer.initialized() - received.len;
+            let (buffer, moved) = from_start(buffer, prefix);
+            *copied = copied.saturating_add(moved as u64);
+            let Some(Batch::Receive(batch)) = held.payload.batch() else {
+                return Some(deliver(held, buffer, received));
+            };
+            assert!(batch.add(buffer, received).is_none());
+            count += 1;
+        }
+        Some(count)
+    }
+
     /// Whether an operation of `kind` has its result here, with no submission.
     fn has_result(&self, kind: Kind) -> bool {
         match kind {
             Kind::Recv | Kind::Selected => {
-                matches!(self.kept, Some(Kept::Bytes { .. } | Kept::Error(_)))
-                    || !self.shelved.is_empty()
-                    || self.ended.is_some()
-                    || self.armed != Armed::No
+                self.receives_here() || matches!(self.kept, Some(Kept::Bytes { .. } | Kept::Error(_)))
             }
             Kind::Accept => matches!(self.kept, Some(Kept::Connection { .. })),
             Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Shutdown => self.sent != Sent::Ok,
-            Kind::RecvFrom | Kind::RecvSelectedFrom | Kind::RecvBatch => matches!(
-                self.kept,
-                Some(Kept::Datagram { .. } | Kept::Arrivals(_) | Kept::Error(_))
-            ),
+            Kind::RecvFrom | Kind::RecvSelectedFrom | Kind::RecvBatch => {
+                self.receives_here()
+                    || matches!(
+                        self.kept,
+                        Some(Kept::Datagram { .. } | Kept::Arrivals(_) | Kept::Error(_))
+                    )
+            }
             Kind::Other | Kind::Close | Kind::Connect | Kind::Bind | Kind::SendTo | Kind::SendBatch | Kind::Queued => {
                 false
             }
@@ -1979,31 +2393,29 @@ pub(super) fn taken(resources: &mut Resources, tag: Tag, id: OpId) {
     }
 }
 
-/// An operation of `tag` ended: its resource needs the home when an operation or a close waits
+/// An operation of `resource` ended: the resource needs the home when an operation or a close waits
 /// there.
-pub(super) fn after(resources: &mut Resources, pending: &mut Vec<Resource>, tag: Tag) {
-    let Some(resource) = tag.resource else {
-        return;
-    };
-    let Some(owned) = resources.get(resource) else {
-        return;
-    };
-    if owned.directions.needs_home() {
+pub(super) fn after(resources: &mut Resources, pending: &mut Vec<Resource>, resource: Option<Resource>) {
+    if let Some(resource) = resource
+        && let Some(owned) = resources.get(resource)
+        && owned.directions.needs_home()
+    {
         pending.push(resource);
     }
 }
 
 /// The output of a receive: the count of received bytes, and the buffer.
-pub(crate) fn received(result: i32, held: &mut Held) -> Option<(io::Result<usize>, Backing)> {
+pub(crate) type ReceivedBytes = (io::Result<usize>, Backing);
+
+/// The output of a receive that ended with `result`, whose loan `held` has.
+pub(crate) fn received(result: i32, held: &mut Held) -> Option<ReceivedBytes> {
     Some((count(result), held.loan.take()?.into_inner()))
 }
 
 /// The output of a vectored send: the count of sent bytes, or the failure of the write direction,
 /// and the regions.
 pub(crate) fn sent_regions(result: i32, held: &mut Held) -> Option<(io::Result<usize>, Regions)> {
-    let sent = held
-        .failed
-        .map_or_else(|| count(result), |failed| Err(io::Error::other(failed)));
+    let sent = held.failed.map_or_else(|| count(result), |failed| Err(failed.into()));
     let Payload::Regions(regions) = core::mem::take(&mut held.payload) else {
         return None;
     };
@@ -2013,7 +2425,7 @@ pub(crate) fn sent_regions(result: i32, held: &mut Held) -> Option<(io::Result<u
 /// The output of a half-close: its result, or the failure of the write direction.
 pub(crate) fn shut(result: i32, held: &mut Held) -> Option<io::Result<()>> {
     Some(match held.failed {
-        Some(failed) => Err(io::Error::other(failed)),
+        Some(failed) => Err(failed.into()),
         None => count(result).map(|_| ()),
     })
 }
@@ -2032,32 +2444,31 @@ pub(crate) fn received_selected(result: i32, held: &mut Held) -> Option<io::Resu
 /// The output of a send: the count of sent bytes, or the failure of the write direction, and the
 /// lease.
 pub(crate) fn sent(result: i32, held: &mut Held) -> Option<(io::Result<usize>, Lease)> {
-    let sent = held
-        .failed
-        .map_or_else(|| count(result), |failed| Err(io::Error::other(failed)));
+    let sent = held.failed.map_or_else(|| count(result), |failed| Err(failed.into()));
     Some((sent, held.payload.take_lease()?))
 }
 
 /// The output of a send of each byte ([`Kind::SendAll`]): the count of the bytes that went, or the
 /// failure of the write direction, and the lease.
 pub(crate) fn sent_all(result: i32, held: &mut Held) -> Option<(io::Result<usize>, Lease)> {
-    let sent = held.failed.map_or_else(
-        || all_count(result, held.copied),
-        |failed| Err(io::Error::other(failed)),
-    );
+    let sent = held
+        .failed
+        .map_or_else(|| all_count(result, held.copied), |failed| Err(failed.into()));
     Some((sent, held.payload.take_lease()?))
 }
 
 /// The output of a send of each byte that ended with `result` after `went` bytes: the count of the
 /// bytes, which is each byte when `result` is 0, or the count that a cancel left. A failure after
-/// some bytes gives [`WriteFailed`] with their count, and else the error of the kernel.
+/// some bytes gives [`WriteFailed`] with their count and the error, and else the error of the kernel.
 fn all_count(result: i32, went: usize) -> io::Result<usize> {
     if result >= 0 || went > 0 && result == -ECANCELED {
         Ok(went)
     } else if went > 0 {
-        Err(io::Error::other(WriteFailed {
+        Err(WriteFailed {
             sent: SendCount::Sent(went),
-        }))
+            error: failure(result),
+        }
+        .into())
     } else {
         count(result)
     }
@@ -2130,7 +2541,7 @@ impl Driver {
         options: TcpOptions,
     ) -> Result<Operation<'static, io::Result<TcpListener>>, Refused<()>> {
         let setup = |socket: Borrowed<'_>| set_up_listener(socket, options);
-        let completion = self.bind_socket(SockAddrStorage::new(address), true, setup)?;
+        let completion = self.bind_socket(SockAddrStorage::new(address), true, new_socket, setup)?;
         Ok(Operation::new(completion, bound))
     }
 
@@ -2143,6 +2554,7 @@ impl Driver {
         &mut self,
         (storage, len): (SockAddrStorage, u32),
         listen: bool,
+        make: fn(SaFamily, c_int) -> io::Result<Handle>,
         setup: impl FnOnce(Borrowed<'_>) -> io::Result<()>,
     ) -> Result<Completion, Refused<()>> {
         let call = if listen { Call::Bind } else { Call::BindUdp };
@@ -2154,21 +2566,13 @@ impl Driver {
             (true, false) => 1,
             (true, true) => 2,
         };
-        let tag = Tag::new(None, Kind::Bind);
-        let held = |()| Held {
-            payload: Payload::Socket {
-                peer: storage,
-                peer_len: len,
-                connection: None,
-            },
-            ..Held::default()
-        };
-        let id = self
-            .open(tag, entries, (), held)
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let tag = self.tag(None, Kind::Bind);
+        let id = self.open(tag, entries, (), |(), held| {
+            held.payload = Payload::socket(storage, len)
+        })?;
         let completion = self.completion(id, true);
         let kind = if listen { sys::SOCK_STREAM } else { sys::SOCK_DGRAM };
-        match self.socket(id, storage.ss_family, kind, setup) {
+        match self.socket(id, make(storage.ss_family, kind), kind, setup) {
             Err(error) => self.complete_now(id, errno(&error)),
             Ok((_, fd)) if ring => {
                 // SAFETY: the bind names the address in the resources of `id`, which the home keeps
@@ -2233,31 +2637,24 @@ impl Driver {
         address: SocketAddr,
         options: TcpOptions,
     ) -> Result<Operation<'static, io::Result<TcpStream>>, Refused<()>> {
-        let completion = self.connect_socket(SockAddrStorage::new(address), |socket| options.apply(socket))?;
+        let completion = self.connect_socket(SockAddrStorage::new(address), new_socket, |socket| {
+            options.apply(socket)
+        })?;
         Ok(Operation::new(completion, connected))
     }
 
     /// Makes a stream socket of the family of the address `storage` of `len` bytes, sets it up with
     /// `setup`, and connects it to that address on the ring. Its resources then hold the socket.
-    fn connect_socket(
+    pub(super) fn connect_socket(
         &mut self,
         (storage, len): (SockAddrStorage, u32),
+        make: fn(SaFamily, c_int) -> io::Result<Handle>,
         setup: impl FnOnce(Borrowed<'_>) -> io::Result<()>,
     ) -> Result<Completion, Refused<()>> {
-        let tag = Tag::new(None, Kind::Connect);
-        let held = |()| Held {
-            payload: Payload::Socket {
-                peer: storage,
-                peer_len: len,
-                connection: None,
-            },
-            ..Held::default()
-        };
-        let id = self
-            .open(tag, 1, (), held)
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let tag = self.tag(None, Kind::Connect);
+        let id = self.open(tag, 1, (), |(), held| held.payload = Payload::socket(storage, len))?;
         let completion = self.completion(id, true);
-        match self.socket(id, storage.ss_family, sys::SOCK_STREAM, setup) {
+        match self.socket(id, make(storage.ss_family, sys::SOCK_STREAM), sys::SOCK_STREAM, setup) {
             Err(error) => self.complete_now(id, errno(&error)),
             Ok((_, fd)) => {
                 // SAFETY: the connect names the address in the resources of `id`, which the home
@@ -2285,17 +2682,13 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the regions, when the driver has no room for the operation.
-    pub fn send_vectored<'a, W: AsMut<WriteHalf>>(
+    pub fn send_vectored<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
         regions: Regions,
     ) -> Result<Operation<'a, (io::Result<usize>, Regions)>, Refused<Regions>> {
-        let held = |regions| Held {
-            payload: Payload::Regions(regions),
-            ..Held::default()
-        };
-        let completion = self.begin(writer.as_mut().resource, Kind::Vectored, regions, held)?;
-        Ok(Operation::new(completion, sent_regions))
+        let fill = |regions, held: &mut Held| held.payload = Payload::Regions(regions);
+        self.begin(writer.as_mut().resource, Kind::Vectored, regions, fill, sent_regions)
     }
 
     /// Ends the write side of the stream after the sends before it (`SHUT_WR`): the peer reads
@@ -2308,7 +2701,7 @@ impl Driver {
     /// A refusal when the driver has no room for the operation, and [`Reason::Unsupported`] for a
     /// resource that is not a TCP or IPC stream: a `PipeWriter`, which you close instead, or a
     /// `UdpSocket`. A refusal changes nothing.
-    pub fn shutdown_write<'a, W: AsMut<WriteHalf>>(
+    pub fn shutdown_write<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
     ) -> Result<Operation<'a, io::Result<()>>, Refused<()>> {
@@ -2320,13 +2713,9 @@ impl Driver {
             .get(resource)
             .is_some_and(|owned| owned.medium != Medium::Stream)
         {
-            return Err(Refused {
-                reason: Reason::Unsupported,
-                value: (),
-            });
+            return Refused::err(Reason::Unsupported, ());
         }
-        let completion = self.begin(resource, Kind::Shutdown, (), |()| Held::default())?;
-        Ok(Operation::new(completion, shut))
+        self.begin(resource, Kind::Shutdown, (), |(), _| (), shut)
     }
 
     /// Gives the write direction of `writer` a send queue of `limits`, charged to `budget` for the
@@ -2340,43 +2729,61 @@ impl Driver {
     /// A refusal that gives [`Reason::Unsupported`] for a resource that is not a stream,
     /// [`Reason::Busy`] for a stream that has a queue, [`Reason::Budget`] when `budget` refuses the
     /// memory of the queue, [`Reason::Allocation`] when the allocator refuses it, or
-    /// [`Reason::Resource`] for a stream of another driver. A refusal changes nothing.
-    pub fn set_send_limits<W: AsMut<WriteHalf>>(
+    /// [`Reason::Resource`] for a stream of another driver. A refusal changes nothing on the
+    /// stream.
+    ///
+    /// On Linux, a refusal of the budget is budget pressure. The driver then resets the streams
+    /// that closed with pending zero-copy releases, oldest first, until the payloads of their
+    /// releases hold the bytes of the refused charge. Each release then comes with no wait for
+    /// the peer, and a payload that holds a charge of `budget` gives it back. Call again after
+    /// those releases.
+    pub fn set_send_limits<W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &mut W,
         limits: SendLimits,
         budget: &Budget,
     ) -> Result<(), Refused<()>> {
         let size = u64::try_from(SendQueue::size(limits)).unwrap_or(u64::MAX);
-        let charge = budget.reserve(size).map_err(|_| Refused {
-            reason: Reason::Budget,
-            value: (),
-        })?;
-        self.set_send_queue(writer, limits, charge)
-    }
-
-    /// [`Driver::set_send_limits`] with `charge`, which holds the memory of the queue: the size of
-    /// [`SendQueue::size`] for `limits`.
-    pub(crate) fn set_send_queue<W: AsMut<WriteHalf>>(
-        &mut self,
-        writer: &mut W,
-        limits: SendLimits,
-        charge: Permit,
-    ) -> Result<(), Refused<()>> {
-        let refuse = |reason| Err(Refused { reason, value: () });
+        let Ok(charge) = budget.reserve(size) else {
+            #[cfg(linux_kernel)]
+            self.relieve(size);
+            return Refused::err(Reason::Budget, ());
+        };
         let Some(owned) = self.resources.get(writer.as_mut().resource) else {
-            return refuse(Reason::Resource);
+            return Refused::err(Reason::Resource, ());
         };
         if owned.medium != Medium::Stream {
-            return refuse(Reason::Unsupported);
+            return Refused::err(Reason::Unsupported, ());
         }
         if owned.directions.head.limits.is_some() {
-            return refuse(Reason::Busy);
+            return Refused::err(Reason::Busy, ());
         }
-        owned.directions.queue = Some(SendQueue::new(limits, charge).ok_or(Refused {
-            reason: Reason::Allocation,
-            value: (),
-        })?);
+        owned.directions.queue = Some(
+            SendQueue::new(
+                limits,
+                charge,
+                #[cfg(unix)]
+                budget,
+            )
+            .ok_or(Refused::new(Reason::Allocation, ()))?,
+        );
+        // The kernel copies a zero-copy send to a peer on a loopback address, and a Unix-domain
+        // stream has no such send, as a stream with kernel TLS. They keep the copy send.
+        #[cfg(linux_kernel)]
+        let limits = SendLimits {
+            zero_copy_bytes_min: limits.zero_copy_bytes_min.filter(|_| {
+                self.report.probed().contains(super::Feature::ZeroCopySend)
+                    && owned.fd.as_ref().is_some_and(|fd| {
+                        socket_addr(peer_address(borrow(fd))).is_ok_and(|peer| !peer.ip().to_canonical().is_loopback())
+                            && cfg_select! {
+                                ktls_io => !super::ktls::attached(borrow(fd)),
+                                _ => true,
+                            }
+                            && (self.queue.as_ring().is_some() || owned.zero_copy.enable(borrow(fd)))
+                    })
+            }),
+            ..limits
+        };
         owned.directions.head.limits = Some(limits);
         Ok(())
     }
@@ -2385,56 +2792,72 @@ impl Driver {
     /// its bytes after each byte that the queue admitted before it, with no further call. Gives
     /// the offset after its last byte, from the first byte that the queue admitted: the lease went
     /// in full when [`Accepted::bytes`] reaches it. The home keeps the lease until then, and then
-    /// drops it. A lease with no byte drops at once.
+    /// drops it after any required zero-copy release. A lease with no byte drops at once.
     ///
     /// While the queue holds bytes, each other send of the direction, and its half-close, refuse
     /// with [`Reason::Busy`], so the bytes of the stream keep the order of the calls.
     ///
     /// # Errors
     ///
-    /// A refusal, with the lease, that gives [`Reason::Full`] when the queue has no room for it,
-    /// [`Reason::Failed`] when the write direction failed, [`Reason::Busy`] while another send of
-    /// the direction runs or waits or the close of the stream started, [`Reason::Unsupported`]
-    /// for a stream with no send queue, or [`Reason::Resource`] for a stream of another driver.
+    /// A refusal returns the lease. [`Reason::Full`] means the queue lacks room or the end offset
+    /// would exceed `u64::MAX`. A failed write direction gives [`Reason::Failed`].
+    /// Another send or a close in progress gives [`Reason::Busy`]. A stream without a queue
+    /// gives [`Reason::Unsupported`]. A stream of another driver gives [`Reason::Resource`].
     #[inline]
-    pub fn admit<W: AsMut<WriteHalf>>(&mut self, writer: &mut W, lease: Lease) -> Result<u64, Refused<Lease>> {
+    pub fn admit<W: AsMut<WriteHalf> + ?Sized>(&mut self, writer: &mut W, lease: Lease) -> Result<u64, Refused<Lease>> {
         let resource = writer.as_mut().resource;
-        let table = &self.table;
         let Some(owned) = self.resources.get(resource) else {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value: lease,
-            });
+            return Refused::err(Reason::Resource, lease);
         };
-        let directions = &mut owned.directions;
-        // Before an operation or the close, the direction holds no operation and no close.
-        let other = directions.record_holds_other()
-            || directions.operated
-                && (directions.closing.is_some()
-                    || directions.write.first.is_some()
-                    || directions.sent == Sent::Ok && directions.write.current.is_some_and(|id| table.runs(id)));
-        let (sent, head) = (directions.sent, &mut directions.head);
-        let reason = match head.limits {
-            None => Some(Reason::Unsupported),
-            Some(_) if !matches!(sent, Sent::Ok | Sent::Queued) => Some(Reason::Failed),
-            Some(_) if other => Some(Reason::Busy),
-            Some(_) if !head.room(lease.initialized()) => Some(Reason::Full),
-            Some(_) => None,
+        let limits = match owned.directions.admits(&self.table) {
+            Ok(limits) => limits,
+            Err(reason) => return Refused::err(reason, lease),
         };
-        if let Some(reason) = reason {
-            return Err(Refused { reason, value: lease });
-        }
-        let len = lease.initialized() as u64;
+        let head = &mut owned.directions.head;
+        let len = lease.initialized();
+        let Some(Ok(end)) = head.progress.room(limits, len) else {
+            return Refused::err(Reason::Full, lease);
+        };
         if len == 0 {
-            return Ok(head.admitted);
+            return Ok(end);
         }
-        // An empty queue runs no send, and no region waits.
         #[cfg(local_io)]
-        let idle = head.regions == 0;
-        head.regions += 1;
-        head.admitted += len;
-        let end = head.admitted;
-        directions.sent = Sent::Queued;
+        let idle = head.progress.regions == 0;
+        // A large region goes with a zero-copy send of the queue, not at once with a copy.
+        #[cfg(all(linux_kernel, local_io))]
+        let idle = idle && head.large().is_none_or(|min| len < min.get());
+        head.progress.admitted = end;
+        // A full send on an idle stream needs no entry or completion. After a short send
+        // only the suffix enters the queue. Controlled delivery holds the whole send.
+        #[cfg(all(linux_kernel, local_io))]
+        let mut lease = lease;
+        #[cfg(all(linux_kernel, local_io))]
+        if idle
+            && self.control.is_none()
+            && self.queue.is_ring()
+            && owned.medium == Medium::Stream
+            && let Some(fd) = owned.number()
+        {
+            let bytes = u32::try_from(len).unwrap_or(u32::MAX);
+            match super::poller::send_now(&Sqe::send(fd, lease.as_ptr(), bytes)) {
+                None | Some(Ok(0)) => {}
+                Some(Ok(sent)) => {
+                    let sent = sent.cast_unsigned() as usize;
+                    owned.directions.head.progress.accepted += sent as u64;
+                    if sent == len {
+                        return Ok(end);
+                    }
+                    lease.narrow(sent..).expect("the send fits the lease");
+                }
+                Some(Err(errno)) => {
+                    owned.directions.head.error = NonZeroI32::new(errno);
+                    owned.directions.sent = Sent::Reported;
+                    return Ok(end);
+                }
+            }
+        }
+        owned.directions.head.progress.regions += 1;
+        owned.directions.sent = Sent::Queued;
         // A queue at rest sends the region at once, in the record of the stream on io_uring.
         #[cfg(local_io)]
         let lease = if idle {
@@ -2461,6 +2884,83 @@ impl Driver {
         Ok(end)
     }
 
+    /// Admits `range` to the send queue of `writer`, as [`Driver::admit`] admits a lease: the bytes
+    /// of the file go after each byte that the queue admitted before, and before each later one.
+    /// Gives the offset after the last byte of the range, and [`Accepted::bytes`] counts its bytes.
+    /// A range with no byte drops at once.
+    ///
+    /// The bytes go in jobs of the blocking service of the driver ([`Call::SendFile`]), because a read
+    /// of a cold file blocks. On Linux, the kernel sends them from the file (`sendfile`), and the
+    /// process copies none of them. On macOS, the job reads them and sends them. A job starts when
+    /// the socket has room, and sends at most 4 MiB, so a slow peer holds no thread. One driver runs
+    /// at most 4 of these jobs at one time, and its other ranges wait. Give the service more job
+    /// slots than that for its other work.
+    ///
+    /// The range uses one of [`SendLimits::regions`] and none of [`SendLimits::bytes`]:
+    /// [`Driver::poll_room`] with 0 bytes waits for its room. The first range charges a list of the
+    /// ranges to the budget of the queue, for the life of the stream. No later step of a range needs
+    /// memory from a budget.
+    ///
+    /// # Errors
+    ///
+    /// A refusal returns the range, with the reasons of [`Driver::admit`]. A driver with no blocking
+    /// service gives [`Reason::Blocking`]. The first range of a queue can also give
+    /// [`Reason::Budget`] or [`Reason::Allocation`].
+    ///
+    /// After the admission, an error of the file or of the peer fails the write direction, and
+    /// [`Driver::accepted`] gives it. A file that ends before the range gives `ENODATA`, because the
+    /// peer waits for the missing bytes. A descriptor that is no regular file gives the error of the
+    /// kernel, for example `EINVAL`. A service that ended gives `EIO`.
+    #[cfg(unix)]
+    pub fn admit_file<W: AsMut<WriteHalf> + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        range: FileRange,
+    ) -> Result<u64, Refused<FileRange>> {
+        self.admit_part(writer.as_mut().resource, Part::File(range))
+            .map_err(|refused| refused.map(|part| part.into_range().expect("a refusal gives the part back")))
+    }
+
+    /// Admits `part` to the send queue of `resource`, which sends it alone.
+    #[cfg(unix)]
+    pub(super) fn admit_part(&mut self, resource: Resource, part: Part) -> Result<u64, Refused<Part>> {
+        let Some(super::Owned { directions, .. }) = self.resources.get(resource) else {
+            return Refused::err(Reason::Resource, part);
+        };
+        let room = directions
+            .admits(&self.table)
+            .and_then(|limits| Ok((limits, directions.head.progress.part_room(limits, &part)?)));
+        let (limits, end) = match room {
+            Ok(room) => room,
+            Err(reason) => return Refused::err(reason, part),
+        };
+        if part.len() == 0 {
+            return Ok(end);
+        }
+        if part.in_file() > 0 && self.blocking.is_none() {
+            return Refused::err(Reason::Blocking, part);
+        }
+        let queue = directions.queue.as_deref_mut().expect("a queue with limits is there");
+        if !queue.parts.made() {
+            let size = Parts::size(limits) as u64;
+            let Ok(charge) = queue.budget.reserve(size) else {
+                #[cfg(linux_kernel)]
+                self.relieve(size);
+                return Refused::err(Reason::Budget, part);
+            };
+            match Parts::new(limits, charge) {
+                Some(parts) => queue.parts = parts,
+                None => return Refused::err(Reason::Allocation, part),
+            }
+        }
+        let at = end - part.len();
+        directions.head.progress.admit_part(part.in_file(), end);
+        directions.sent = Sent::Queued;
+        queue.parts.push(at, part);
+        self.drain(resource);
+        Ok(end)
+    }
+
     /// The progress of the send queue of `writer`, with no system call: the bytes that the
     /// kernel took, and the error that failed the write direction.
     ///
@@ -2468,7 +2968,7 @@ impl Driver {
     ///
     /// `NotFound` for a stream of another driver, and `Unsupported` for a stream with no send
     /// queue.
-    pub fn accepted<W: AsRef<WriteHalf>>(&mut self, writer: &W) -> io::Result<Accepted> {
+    pub fn accepted<W: AsRef<WriteHalf> + ?Sized>(&mut self, writer: &W) -> io::Result<Accepted> {
         let owned = self
             .resources
             .get(writer.as_ref().resource)
@@ -2477,8 +2977,18 @@ impl Driver {
         if head.limits.is_none() {
             return Err(io::ErrorKind::Unsupported.into());
         }
+        let [zero_copy_bytes, copied_bytes] = cfg_select! {
+            // The other streams read no line of the queue.
+            linux_kernel => head
+                .large()
+                .and(owned.directions.queue.as_deref())
+                .map_or([0; 2], |queue| queue.released),
+            _ => [0; 2],
+        };
         Ok(Accepted {
-            bytes: head.accepted,
+            bytes: head.progress.accepted,
+            zero_copy_bytes,
+            copied_bytes,
             error: head.error.map(|error| io::Error::from_raw_os_error(error.get())),
         })
     }
@@ -2489,21 +2999,15 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// The error that failed the write direction, `InvalidInput` for a region above the limit of
-    /// bytes, which never fits, and the errors of [`Driver::accepted`].
-    pub fn poll_room<W: AsMut<WriteHalf>>(
+    /// `InvalidInput` if the region exceeds the byte limit or its end would exceed `u64::MAX`.
+    /// A failed write direction gives its error. See also [`Driver::accepted`].
+    pub fn poll_room<W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &mut W,
         len: usize,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        self.poll_queue(writer.as_mut().resource, cx, |head, limits| {
-            if len > limits.bytes.get() {
-                Some(Err(io::ErrorKind::InvalidInput.into()))
-            } else {
-                head.room(len).then_some(Ok(()))
-            }
-        })
+        self.poll_queue(writer.as_mut(), Want::Room(len), cx)
     }
 
     /// Polls for the acceptance of each byte of the send queue of `writer` up to the offset
@@ -2514,55 +3018,45 @@ impl Driver {
     ///
     /// The error that failed the write direction before `end`, `InvalidInput` for an offset that
     /// the queue did not admit, and the errors of [`Driver::accepted`].
-    pub fn poll_settled<W: AsMut<WriteHalf>>(
+    pub fn poll_settled<W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &mut W,
         end: u64,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        self.poll_queue(writer.as_mut().resource, cx, |head, _| {
-            if head.accepted >= end {
-                Some(Ok(()))
-            } else if end > head.admitted {
-                Some(Err(io::ErrorKind::InvalidInput.into()))
-            } else {
-                None
-            }
-        })
+        self.poll_queue(writer.as_mut(), Want::Settled(end), cx)
     }
 
-    /// The poll of a wait of the send queue of `resource`: `ready` gives the output, or `None`
-    /// to wait. The error that failed the direction ends each wait that is not ready.
-    fn poll_queue(
+    /// A write error ends each wait that is still pending.
+    pub(crate) fn poll_queue(
         &mut self,
-        resource: Resource,
+        writer: &mut WriteHalf,
+        want: Want,
         cx: &mut Context<'_>,
-        ready: impl FnOnce(&QueueHead, SendLimits) -> Option<io::Result<()>>,
     ) -> Poll<io::Result<()>> {
-        let Some(owned) = self.resources.get(resource) else {
+        let Some(owned) = self.resources.get(writer.resource) else {
             return Poll::Ready(Err(io::ErrorKind::NotFound.into()));
         };
         let directions = &mut owned.directions;
         let (Some(limits), Some(queue)) = (directions.head.limits, directions.queue.as_deref_mut()) else {
             return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
         };
-        if let Some(output) = ready(&directions.head, limits) {
+        let head = &mut directions.head;
+        if let Some(output) = head.progress.ready(limits, want, head.error.map(NonZeroI32::get)) {
             return Poll::Ready(output);
-        }
-        if let Some(error) = directions.head.error {
-            return Poll::Ready(Err(io::Error::from_raw_os_error(error.get())));
         }
         match &queue.waker {
             Some(waker) if waker.will_wake(cx.waker()) => {}
             _ => queue.waker = Some(cx.waker().clone()),
         }
-        directions.head.waits = true;
+        head.waits = true;
         Poll::Pending
     }
 
     /// Starts the next send of the send queue of `resource`, when no send of the queue runs and
-    /// regions wait: one operation with no future, of the regions that wait, up to
-    /// [`GATHER_MAX`]. With no room for it, the next turn tries again.
+    /// bytes wait: one operation with no future, of the next step of a part, or of the regions that
+    /// wait before the next part, up to [`GATHER_MAX`]. With no room for it, the next turn tries
+    /// again.
     fn drain(&mut self, resource: Resource) {
         #[cfg(local_io)]
         if self.drain_in_record(resource) {
@@ -2578,33 +3072,131 @@ impl Driver {
         let Some(queue) = directions.queue.as_deref_mut() else {
             return;
         };
-        if directions.head.runs || queue.waiting.is_empty() {
+        if directions.head.runs || directions.head.progress.regions == 0 {
             return;
         }
+        #[cfg(unix)]
+        let before = match queue.parts.ahead(directions.head.progress.accepted) {
+            Some(0) => return self.drain_part(resource),
+            Some(bytes) => queue.waiting.holding(bytes),
+            None => queue.waiting.leases.len(),
+        };
+        #[cfg(not(unix))]
+        let before = queue.waiting.leases.len();
+        let gather = GATHER_MAX.min(before);
         let mut later = core::mem::replace(&mut queue.spare, Regions::with_capacity(0));
-        if queue.waiting.leases.len() > GATHER_MAX {
-            later.leases.extend(queue.waiting.leases.drain(GATHER_MAX..));
+        // A large first region can use a registered slot. Gather a small prefix up to the next one.
+        #[cfg(linux_kernel)]
+        let gather = directions.head.large().map_or(gather, |min| {
+            queue.waiting.leases[..gather]
+                .iter()
+                .position(|lease| lease.initialized() >= min.get())
+                .map_or(gather, |prefix| prefix.max(1))
+        });
+        if queue.waiting.leases.len() > gather {
+            later.leases.extend(queue.waiting.leases.drain(gather..));
         }
         let regions = core::mem::replace(&mut queue.waiting, later);
         directions.head.runs = true;
         let tag = Tag::new(Some(resource), Kind::Queued);
-        let opened = self.open(tag, 1, regions, |regions| Held::with_payload(Payload::Regions(regions)));
-        let id = match opened {
+        #[cfg(linux_kernel)]
+        let release = directions
+            .head
+            .large()
+            .filter(|min| self.table.mostly_free() && regions.total() >= min.get())
+            .and_then(|_| {
+                let (form, payload) = match regions.leases() {
+                    [one] => (
+                        super::zero_copy::Form::scalar(one.bytes(), self.queue.as_ring()),
+                        Payload::Empty,
+                    ),
+                    many => {
+                        let size = core::alloc::Layout::array::<Lease>(many.len()).ok()?.size();
+                        let charge = queue.budget.reserve(size as u64).ok()?;
+                        let mut leases = Vec::new();
+                        leases.try_reserve_exact(many.len()).ok()?;
+                        (
+                            super::zero_copy::Form::Message,
+                            Payload::Gather {
+                                leases,
+                                _charge: charge,
+                            },
+                        )
+                    }
+                };
+                let loan = self.table.begin(Tag::new(Some(resource), Kind::Other), Shape::Notice)?;
+                self.shared.entries[loan.index() as usize].start(loan).fill().payload = payload;
+                let _live = self.table.end_interest(loan);
+                Some((loan, form))
+            });
+        #[cfg(linux_kernel)]
+        let tag = release.map_or(tag, |(loan, form)| tag.zero_copy(loan, form));
+        let started = self.start_queued(resource, tag, regions, |regions, held| {
+            held.payload = Payload::Regions(regions);
+        });
+        if let Err(mut regions) = started {
+            #[cfg(linux_kernel)]
+            if let Some((loan, _)) = release {
+                self.table.withdraw(loan);
+                self.shared.entries[loan.index() as usize].reclaim(loan);
+            }
+            if let Some(owned) = self.resources.get(resource)
+                && let Some(queue) = owned.directions.queue.as_deref_mut()
+            {
+                regions.leases.append(&mut queue.waiting.leases);
+                queue.spare = core::mem::replace(&mut queue.waiting, regions);
+            }
+        }
+    }
+
+    /// Starts the next step of the first part of the send queue of `resource`.
+    #[cfg(unix)]
+    fn drain_part(&mut self, resource: Resource) {
+        let Some(owned) = self.resources.get(resource) else {
+            return;
+        };
+        let accepted = owned.directions.head.progress.accepted;
+        let Some(part) = owned
+            .directions
+            .queue
+            .as_deref_mut()
+            .and_then(|queue| queue.parts.take_first())
+        else {
+            return;
+        };
+        owned.directions.head.runs = true;
+        let tag = Tag::new(Some(resource), Kind::Queued);
+        let started = self.start_queued(resource, tag, part, |part, held| {
+            held.payload = Payload::Part(PartSend::new(part));
+        });
+        if let Err(part) = started
+            && let Some(owned) = self.resources.get(resource)
+            && let Some(queue) = owned.directions.queue.as_deref_mut()
+        {
+            queue.parts.put_back(accepted, part);
+        }
+    }
+
+    /// Starts the send `tag` of the send queue of `resource`, which the caller marked as running,
+    /// with the resources that `fill` makes from `value`. With no operation slot or no room in the
+    /// submission queue, it gives `value` back, no send runs, and the next turn tries again.
+    fn start_queued<P>(
+        &mut self,
+        resource: Resource,
+        tag: Tag,
+        value: P,
+        fill: impl FnOnce(P, &mut Held),
+    ) -> Result<(), P> {
+        let id = match self.open(tag, 1, value, fill) {
             Ok(id) => id,
-            Err((_, mut regions)) => {
-                // No operation slot or no room in the queue: the regions wait again, first.
-                if let Some(owned) = self.resources.get(resource)
-                    && let Some(queue) = owned.directions.queue.as_deref_mut()
-                {
-                    regions.leases.append(&mut queue.waiting.leases);
-                    queue.spare = core::mem::replace(&mut queue.waiting, regions);
+            Err(refused) => {
+                if let Some(owned) = self.resources.get(resource) {
                     owned.directions.head.runs = false;
-                    if !owned.directions.pending {
-                        owned.directions.pending = true;
+                    if owned.directions.needs_attend() {
                         self.pending.push(resource);
                     }
                 }
-                return;
+                return Err(refused.into_inner());
             }
         };
         if let Some(direction) = self.direction(resource, Kind::Queued) {
@@ -2615,6 +3207,7 @@ impl Driver {
         }
         // No future owns the send: its end gives its count to the queue ([`Directions::queued`]).
         self.forgo(id);
+        Ok(())
     }
 
     /// Starts the next send of the send queue of `resource` in the record of the stream, when one
@@ -2632,14 +3225,26 @@ impl Driver {
         {
             return false;
         }
-        let Some(lease) = directions
-            .queue
-            .as_deref_mut()
-            .filter(|queue| queue.waiting.leases.len() == 1)
-            .and_then(|queue| queue.waiting.leases.pop())
-        else {
+        let Some(queue) = directions.queue.as_deref_mut() else {
             return false;
         };
+        if queue.waiting.leases.len() != 1 {
+            return false;
+        }
+        // A part that is next goes in an operation.
+        #[cfg(unix)]
+        if queue.parts.ahead(directions.head.progress.accepted) == Some(0) {
+            return false;
+        }
+        #[cfg(linux_kernel)]
+        if directions
+            .head
+            .large()
+            .is_some_and(|min| queue.waiting.leases[0].initialized() >= min.get())
+        {
+            return false;
+        }
+        let lease = queue.waiting.leases.pop().expect("one region waits");
         match record_send(&mut self.queue, owned, resource, lease, Kind::SendAll, Taker::Queue) {
             Ok(()) => {
                 owned.directions.head.runs = true;
@@ -2662,8 +3267,13 @@ impl Driver {
     /// An error of the system, for example for `only_v6` on an IPv4 socket, or `InvalidInput` for a
     /// buffer size above `i32::MAX`.
     pub fn set_options(&mut self, socket: &impl Socket, options: TcpOptions) -> io::Result<()> {
-        let fd = self.resources.borrow(socket.id().0).ok_or(io::ErrorKind::NotFound)?;
-        options.apply(fd)
+        let owned = self.resources.get(socket.id().0).ok_or(io::ErrorKind::NotFound)?;
+        let fd = owned.fd.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let applied = options.apply(borrow(fd));
+        // The send buffer bounds the mark.
+        #[cfg(target_vendor = "apple")]
+        owned.mark.clear();
+        applied
     }
 
     /// Reads each option of `socket`, with the value of the kernel.
@@ -2704,17 +3314,15 @@ impl Driver {
         socket_addr(local_address(fd))
     }
 
-    /// Makes the socket of the connect or the bind `id`: a new nonblocking socket of `family` and
-    /// `kind`, which `setup` sets up before the bind or the connect, as a resource that `id`
-    /// holds. Gives the resource and its descriptor.
+    /// Apply `setup` before the bind or connect. Give the operation its socket resource and descriptor.
     fn socket(
         &mut self,
         id: OpId,
-        family: SaFamily,
+        socket: io::Result<Handle>,
         kind: c_int,
         setup: impl FnOnce(Borrowed<'_>) -> io::Result<()>,
     ) -> io::Result<(Resource, i32)> {
-        let socket = new_socket(family, kind)?;
+        let socket = socket?;
         setup(borrow(&socket))?;
         let fd = number(borrow(&socket));
         let medium = if kind == sys::SOCK_DGRAM {
@@ -2751,22 +3359,19 @@ impl Driver {
         &mut self,
         listener: &'a mut TcpListener,
     ) -> Result<Operation<'a, io::Result<(TcpStream, SocketAddr)>>, Refused<()>> {
-        let completion = self.begin_accept(listener.resource)?;
-        Ok(Operation::new(completion, accepted))
+        self.begin_accept(listener.resource, accepted)
     }
 
     /// Starts an accept on the listener `resource`. Its resources hold the peer address that the
     /// kernel writes, and then the stream.
-    pub(super) fn begin_accept(&mut self, resource: Resource) -> Result<Completion, Refused<()>> {
-        let held = |()| Held {
-            payload: Payload::Socket {
-                peer: SockAddrStorage::default(),
-                peer_len: SockAddrStorage::LEN,
-                connection: None,
-            },
-            ..Held::default()
-        };
-        self.begin(resource, Kind::Accept, (), held)
+    pub(super) fn begin_accept<'a, T>(
+        &mut self,
+        resource: Resource,
+        output: fn(i32, &mut Held) -> Option<T>,
+    ) -> Result<Operation<'a, T>, Refused<()>> {
+        let fill =
+            |(), held: &mut Held| held.payload = Payload::socket(SockAddrStorage::default(), SockAddrStorage::LEN);
+        self.begin(resource, Kind::Accept, (), fill, output)
     }
 
     /// Receives into the capacity of `buffer` after its initialized bytes. The future gives the
@@ -2777,47 +3382,37 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the buffer, when the driver has no room for the operation.
-    pub fn recv<'a, R: AsMut<ReadHalf>>(
+    pub fn recv<'a, R: AsMut<ReadHalf> + ?Sized>(
         &mut self,
         reader: &'a mut R,
         buffer: Backing,
     ) -> Result<Operation<'a, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let held = |buffer| Held {
-            loan: Some(WriteLoan::new(buffer)),
-            ..Held::default()
-        };
-        let completion = self.begin(reader.as_mut().resource, Kind::Recv, buffer, held)?;
-        Ok(Operation::new(completion, received))
+        let fill = |buffer, held: &mut Held| put(&mut held.loan, Some(WriteLoan::new(buffer)));
+        self.begin(reader.as_mut().resource, Kind::Recv, buffer, fill, received)
     }
 
     /// Receives into a buffer that the kernel selects from the buffers of [`Driver::provide`] when
     /// the data comes, so the wait holds no buffer. The future gives that buffer as an exclusive
     /// backing with the received bytes initialized, so the caller can change them in place, for
-    /// example to decrypt them, and then freeze them with `Lease::from`, with no allocation. When
-    /// the backing, or its last lease or view, drops, on any thread, the buffer goes back to the
-    /// kernel. A drop of the future asks for a cancel.
+    /// example to decrypt them, and then freeze them with `Lease::from`, with no allocation.
+    /// With [`Driver::provide_with_regions`], a stream can receive part of a slot. The rest
+    /// stays in the ring. The slot returns after the kernel releases it and the last backing,
+    /// lease or view drops on any thread. A drop of the future asks for a cancel.
     ///
-    /// When no buffer is free, the receive waits until one returns, also from another thread, and
-    /// then receives: its data stays in the socket until then. A cancel and a close end the wait
-    /// as they end each receive.
+    /// When each buffer is in use, the budget of [`Driver::provide`] pays for another one. When that
+    /// budget has no room, the receive waits until a buffer or units come back, also from another
+    /// thread: its data stays in the socket until then. A cancel and a close end the wait as they end
+    /// each receive.
     ///
     /// # Errors
     ///
     /// A refusal when the driver has no provided buffers or no room for the operation.
-    pub fn recv_selected<'a, R: AsMut<ReadHalf>>(
+    pub fn recv_selected<'a, R: AsMut<ReadHalf> + ?Sized>(
         &mut self,
         reader: &'a mut R,
     ) -> Result<Operation<'a, io::Result<Backing>>, Refused<()>> {
-        let resource = reader.as_mut().resource;
-        self.own(resource, ())?;
-        if self.selected.is_none() {
-            return Err(Refused {
-                reason: Reason::Buffers,
-                value: (),
-            });
-        }
-        let completion = self.begin(resource, Kind::Selected, (), |()| Held::default())?;
-        Ok(Operation::new(completion, received_selected))
+        let fill = |(), _: &mut Held| ();
+        self.begin(reader.as_mut().resource, Kind::Selected, (), fill, received_selected)
     }
 
     /// Sends the bytes of `lease`. The future gives the count of sent bytes, and the lease. The
@@ -2827,14 +3422,13 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the lease, when the driver has no room for the operation.
-    pub fn send<'a, W: AsMut<WriteHalf>>(
+    pub fn send<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
         lease: Lease,
     ) -> Result<Operation<'a, (io::Result<usize>, Lease)>, Refused<Lease>> {
-        let held = |lease| Held::with_payload(Payload::Lease(lease));
-        let completion = self.begin(writer.as_mut().resource, Kind::Send, lease, held)?;
-        Ok(Operation::new(completion, sent))
+        let fill = |lease, held: &mut Held| put(&mut held.payload, Payload::Lease(lease));
+        self.begin(writer.as_mut().resource, Kind::Send, lease, fill, sent)
     }
 
     /// Sends each byte of `lease`, in as many sends of the kernel as it takes: a send that sent only
@@ -2848,21 +3442,21 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the lease, when the driver has no room for the operation.
-    pub fn send_all<'a, W: AsMut<WriteHalf>>(
+    pub fn send_all<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
         lease: Lease,
     ) -> Result<Operation<'a, (io::Result<usize>, Lease)>, Refused<Lease>> {
-        let held = |lease| Held::with_payload(Payload::Lease(lease));
-        let completion = self.begin(writer.as_mut().resource, Kind::SendAll, lease, held)?;
-        Ok(Operation::new(completion, sent_all))
+        let fill = |lease, held: &mut Held| put(&mut held.payload, Payload::Lease(lease));
+        self.begin(writer.as_mut().resource, Kind::SendAll, lease, fill, sent_all)
     }
 
     /// Takes `fd`, a connected TCP socket, as a stream of this driver: for example a connection
     /// that another driver accepted and gave with [`Driver::release_stream`]. On Linux and macOS,
     /// the driver sets `O_NONBLOCK` of its open file description, as it does for each socket that it
     /// makes. On Windows, it associates the socket with its port, which refuses a socket that
-    /// another port holds.
+    /// another port holds. On epoll, an adopted descriptor has no known zero-copy send counter.
+    /// Its queue uses copy sends. A zero-copy request returns [`Reason::Unsupported`].
     ///
     /// # Errors
     ///
@@ -2870,16 +3464,18 @@ impl Driver {
     /// connected TCP socket, [`Reason::Resources`], or [`Reason::Register`].
     pub fn adopt_stream(&mut self, fd: Handle) -> Result<TcpStream, Refused<Handle>> {
         if !adoptable(&fd) {
-            return Err(Refused {
-                reason: Reason::NotTcp,
-                value: fd,
-            });
+            return Refused::err(Reason::NotTcp, fd);
         }
         let resource = cfg_select! {
             unix => self.adopt(fd, Medium::Stream),
             _ => self.resources.adopt_given(fd, Medium::Stream),
         }
-        .map_err(|(reason, value)| Refused { reason, value })?;
+        .map_err(|(reason, value)| Refused::new(reason, value))?;
+        // A raw descriptor carries no history of MSG_ZEROCOPY calls on its socket.
+        #[cfg(linux_kernel)]
+        if let Some(socket) = self.resources.get(resource) {
+            socket.zero_copy = super::zero_copy::Socket::Unavailable;
+        }
         Ok(TcpStream::new(resource))
     }
 
@@ -2899,15 +3495,13 @@ impl Driver {
         let resource = stream.read.resource;
         let table = &self.table;
         let reason = match self.resources.get(resource) {
-            Some(owned) if owned.directions.idle(|id| table.runs(id)) => {
+            // A release notice needs the slot of its stream.
+            Some(owned) if !running(owned) && owned.directions.idle(|id| table.runs(id)) => {
                 #[cfg(target_os = "windows")]
                 if let Some(fd) = owned.fd.as_ref()
                     && super::iocp::dissociate(borrow(fd)).is_err()
                 {
-                    return Err(Refused {
-                        reason: Reason::Register,
-                        value: stream,
-                    });
+                    return Refused::err(Reason::Register, stream);
                 }
                 None
             }
@@ -2916,13 +3510,17 @@ impl Driver {
         };
         match reason.map_or_else(|| self.resources.release(resource).ok_or(Reason::Resource), Err) {
             Ok(fd) => Ok(fd),
-            Err(reason) => Err(Refused { reason, value: stream }),
+            Err(reason) => Refused::err(reason, stream),
         }
     }
 
     /// Closes `stream`. The close cancels each operation that runs on the stream, a dropped send
     /// too, waits until each one ends, releases the bytes that no receive took, and closes the
     /// socket. The future gives the progress that dropped sends owe.
+    ///
+    /// On Linux, the close does not wait for the release of a zero-copy send, which waits for the
+    /// peer. It ends the write side and returns. The driver keeps the descriptor until the last
+    /// release, and resets the connection one drain limit after the close (`Config::drain_limit`).
     ///
     /// # Errors
     ///
@@ -2949,46 +3547,187 @@ impl Driver {
     }
 
     /// Starts an operation of `kind` in its direction of `resource`, with the resources that
-    /// `held` makes from `value`. The caller holds the direction exclusively, so no future of an
-    /// earlier operation of the direction exists: their interest ends first. The operation waits
-    /// while the earlier one runs, and starts at its end.
-    pub(super) fn begin<P>(
+    /// `fill` makes from `value`, and with `output` for its result. The caller holds the direction
+    /// exclusively, so no future of an earlier operation of the direction exists: their interest
+    /// ends first. The operation waits while the earlier one runs, and starts at its end.
+    #[inline(always)]
+    pub(super) fn begin<'a, P, T>(
         &mut self,
         resource: Resource,
         kind: Kind,
         value: P,
-        held: impl FnOnce(P) -> Held,
-    ) -> Result<Completion, Refused<P>> {
-        self.begin_entries(resource, kind, 1, value, held)
+        fill: impl FnOnce(P, &mut Held),
+        output: fn(i32, &mut Held) -> Option<T>,
+    ) -> Result<Operation<'a, T>, Refused<P>> {
+        self.begin_entries(resource, kind, 1, value, fill, output)
     }
 
     /// [`Driver::begin`] for an operation that pushes `entries` submission entries at one time,
     /// such as a batch. It refuses with [`Reason::Queue`] when the queue has fewer entries, because
     /// the operation can then never start.
-    pub(super) fn begin_entries<P, H: FnOnce(P) -> Held>(
+    #[inline(always)]
+    pub(super) fn begin_entries<'a, P, T>(
         &mut self,
         resource: Resource,
         kind: Kind,
         entries: u32,
         value: P,
-        held: H,
-    ) -> Result<Completion, Refused<P>> {
-        if entries > self.queue.entries() {
-            return Err(Refused {
-                reason: Reason::Queue,
-                value,
-            });
-        }
-        // macOS has no segmentation offload, so a send with a segment size ends at its start.
-        let (value, held) = if entries == 1 && !kind.batch() && !(cfg!(target_vendor = "apple") && kind == Kind::SendTo)
-        {
-            match self.start_usual(resource, kind, value, held) {
-                Ok(completion) => return Ok(completion),
-                Err(general) => general,
+        fill: impl FnOnce(P, &mut Held),
+        output: fn(i32, &mut Held) -> Option<T>,
+    ) -> Result<Operation<'a, T>, Refused<P>> {
+        self.begin_tagged(self.tag(Some(resource), kind), entries, value, fill, output)
+    }
+
+    /// [`Driver::begin_entries`] for the operation of `tag`, which names its resource and its kind.
+    /// On Linux, the tag of a zero-copy send also names its release slot.
+    ///
+    /// The usual start is inline at each call, where the kind is a constant, so the tests of the
+    /// kind cost nothing. It is the start of an operation of one entry: its direction runs no
+    /// operation, keeps nothing, and has no failed send, and the table and the queue have room. The
+    /// operation then submits now, with one look at its resource, and its record and its entry are
+    /// written in one step. Otherwise it changes nothing, and the general start gives each refusal.
+    /// Each of the two makes the operation, so its caller moves nothing.
+    #[inline(always)]
+    pub(super) fn begin_tagged<'a, P, T>(
+        &mut self,
+        tag: Tag,
+        entries: u32,
+        value: P,
+        fill: impl FnOnce(P, &mut Held),
+        output: fn(i32, &mut Held) -> Option<T>,
+    ) -> Result<Operation<'a, T>, Refused<P>> {
+        'usual: {
+            let (Some(resource), kind) = (tag.resource, tag.kind) else {
+                break 'usual;
+            };
+            // A multishot receive pushes no entry of its own. macOS has no segmentation offload, so a
+            // send with a segment size ends at its start.
+            if entries != 1
+                || kind.batch()
+                || self.multishot(kind)
+                || (cfg!(target_vendor = "apple") && kind == Kind::SendTo)
+            {
+                break 'usual;
             }
-        } else {
-            (value, held)
+            #[cfg(linux_kernel)]
+            if kind == Kind::Accept && self.resources.accepts.pending(resource) {
+                break 'usual;
+            }
+            let Self {
+                resources,
+                table,
+                queue,
+                shared,
+                spare,
+                selected,
+                ..
+            } = self;
+            #[cfg(target_os = "windows")]
+            let ring = resources.registrar.ring;
+            let polls = resources.waits_for_pipes();
+            let Some(owned) = resources.get(resource) else {
+                break 'usual;
+            };
+            let (Some(fd), path, place) = (owned.number(), owned.path(kind, polls), owned.place(resource)) else {
+                break 'usual;
+            };
+            // Both socket types implement AsMut<ReadHalf>. Never read stream bytes as a UDP header.
+            if kind.reads_socket()
+                && (kind.needs_pool() && selected.is_none() || kind.reads_datagram() != (owned.medium == Medium::Udp))
+            {
+                break 'usual;
+            }
+            // The entry waits on the readiness of the resource, or names the facts of its packet.
+            #[cfg(unix)]
+            let token = super::poller::Token {
+                index: resource.index(),
+                generation: resource.generation(),
+            };
+            #[cfg(target_os = "windows")]
+            let token = super::iocp::Token {
+                skips: owned.skips,
+                rio: owned.rio,
+                file: owned.file.is_some(),
+                ring: ring && owned.medium == Medium::File,
+                away: false,
+            };
+            let directions = &mut owned.directions;
+            let clear = directions.kept.is_none()
+                && directions.sent == Sent::Ok
+                && !(kind.writes() && directions.record_holds())
+                && !(kind.reads_socket() && directions.receives_here());
+            // The state of the operations of the resource can hold this one from now on.
+            directions.operated = true;
+            let Some(direction) = directions.direction(kind).filter(|direction| {
+                clear && direction.current.is_none() && direction.first.is_none() && queue.room() > 0
+            }) else {
+                break 'usual;
+            };
+            let tag = tag.grouped(owned.medium, &self.report);
+            let Some(id) = table.begin(tag, tag.shape()) else {
+                break 'usual;
+            };
+            let Some(slot) = shared.entries.get(id.index() as usize) else {
+                table.withdraw(id);
+                break 'usual;
+            };
+            direction.current = Some(id);
+            let slot_len = selected.as_ref().map_or(0, |selected| selected.len as usize);
+            hook!(emit(crate::hook::Event::Submit {
+                operation: super::OperationId {
+                    driver: shared.driver,
+                    op: id
+                }
+            }));
+            let mut started = slot.start(id);
+            let held = started.fill();
+            fill(value, held);
+            let sqe = entry(held, &tag, fd, path, slot_len).with_user_data(id.user_data());
+            let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));
+            // SAFETY: the entry names the loan, the lease, the regions, the message, or the peer
+            // address in the resources of `id`, which the home keeps in their slot until its terminal
+            // event, and the descriptor of `resource`, which stays open until its close, after each of
+            // its operations ends. The queue has room.
+            #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
+            let pushed = unsafe { queue.push(sqe, || Some(token)) }.is_ok();
+            assert!(pushed, "the queue has room for the entry");
+            let completion = Completion::new(share(spare, shared), id, !kind.writes());
+            return Ok(Operation::new(completion, output));
+        }
+        self.begin_general(tag, entries, value, fill, output)
+    }
+
+    /// The start of an operation that is not usual ([`Driver::begin_tagged`]): it gives each refusal,
+    /// takes a result that its direction holds, or waits for its direction.
+    #[inline(never)]
+    fn begin_general<'a, P, T>(
+        &mut self,
+        tag: Tag,
+        entries: u32,
+        value: P,
+        fill: impl FnOnce(P, &mut Held),
+        output: fn(i32, &mut Held) -> Option<T>,
+    ) -> Result<Operation<'a, T>, Refused<P>> {
+        let (Some(resource), kind) = (tag.resource, tag.kind) else {
+            return Refused::err(Reason::Resource, value);
         };
+        // Only the owner can refuse a missing pool or an oversized batch.
+        let oversized = entries > self.queue.entries();
+        if kind.reads_socket() || oversized {
+            let Some(owned) = self.resources.get(resource) else {
+                return Refused::err(Reason::Resource, value);
+            };
+            if kind.needs_pool() && self.selected.is_none() {
+                return Refused::err(Reason::Buffers, value);
+            }
+            if oversized {
+                return Refused::err(Reason::Queue, value);
+            }
+            // Both socket types implement AsMut<ReadHalf>. Never read stream bytes as a UDP header.
+            if kind.reads_datagram() != (owned.medium == Medium::Udp) {
+                return Refused::err(Reason::Unsupported, value);
+            }
+        }
         // While the send queue holds bytes, it owns the write direction, so the bytes of the
         // stream keep the order of the calls. The fast path above sees the same state.
         if kind.writes()
@@ -2997,19 +3736,13 @@ impl Driver {
                 .get(resource)
                 .is_some_and(|owned| owned.directions.sent == Sent::Queued)
         {
-            return Err(Refused {
-                reason: Reason::Busy,
-                value,
-            });
+            return Refused::err(Reason::Busy, value);
         }
         let Some((current, first)) = self
             .direction(resource, kind)
             .map(|direction| (direction.current, direction.first))
         else {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value,
-            });
+            return Refused::err(Reason::Resource, value);
         };
         if let Some(current) = current {
             self.forgo(current);
@@ -3022,10 +3755,7 @@ impl Driver {
         }
         let (table, resources) = (&self.table, &mut self.resources);
         let Some(owned) = resources.get(resource) else {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value,
-            });
+            return Refused::err(Reason::Resource, value);
         };
         owned.directions.operated = true;
         // A send of the record whose future was forgotten ends its interest, as `forgo` does.
@@ -3037,19 +3767,16 @@ impl Driver {
         // An operation of the write direction waits for the send of the record that runs.
         let record = kind.writes() && owned.directions.record_sends();
         let Some(direction) = owned.directions.direction(kind) else {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value,
-            });
+            return Refused::err(Reason::Resource, value);
         };
         direction.current = direction.current.filter(|&id| table.runs(id));
         let now = direction.current.is_none() && direction.first.is_none() && !record;
-        let tag = Tag::new(Some(resource), kind);
+        let tag = tag.grouped(owned.medium, &self.report);
+        #[cfg(linux_kernel)]
+        let has_result = has_result || kind == Kind::Accept && resources.accepts.owns(resource);
         // An operation that waits, or that has its result here, pushes no entry now.
         let pushed = if now && !has_result { entries } else { 0 };
-        let id = self
-            .open(tag, pushed, value, held)
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let id = self.open(tag, pushed, value, fill)?;
         if now {
             if let Some(direction) = self.direction(resource, kind) {
                 direction.current = Some(id);
@@ -3062,105 +3789,7 @@ impl Driver {
         } else {
             self.enqueue(resource, kind, id);
         }
-        Ok(self.completion(id, !kind.writes()))
-    }
-
-    /// The usual start of an operation of one entry: its direction runs no operation, keeps
-    /// nothing, and has no failed send, and the table and the queue have room. The operation then
-    /// submits now, with one look at its resource, and its record and its entry are written in one
-    /// step. Gives `value` and `held` back for the general start otherwise, with no change.
-    fn start_usual<P, H: FnOnce(P) -> Held>(
-        &mut self,
-        resource: Resource,
-        kind: Kind,
-        value: P,
-        held: H,
-    ) -> Result<Completion, (P, H)> {
-        #[cfg(local_io)]
-        let consumer = self.consumer();
-        let multi = self.report.receives() == Shot::Multi;
-        let Self {
-            resources,
-            table,
-            queue,
-            shared,
-            selected,
-            ..
-        } = self;
-        #[cfg(target_os = "windows")]
-        let ring = resources.registrar.ring;
-        let polls = resources.waits_for_pipes();
-        let Some(owned) = resources.get(resource) else {
-            return Err((value, held));
-        };
-        let (Some(fd), path, place) = (owned.number(), Path::of(owned.medium, polls), owned.place(resource)) else {
-            return Err((value, held));
-        };
-        // The entry waits on the readiness of the resource, or names the facts of its packet.
-        #[cfg(unix)]
-        let token = super::poller::Token {
-            index: resource.index,
-            generation: resource.generation,
-        };
-        #[cfg(target_os = "windows")]
-        let token = super::iocp::Token {
-            skips: owned.skips,
-            file: owned.file.is_some(),
-            ring: ring && owned.medium == Medium::File,
-            away: false,
-        };
-        let directions = &mut owned.directions;
-        let clear = directions.kept.is_none()
-            && directions.sent == Sent::Ok
-            && !(kind.writes() && directions.record_holds())
-            && !(matches!(kind, Kind::Recv | Kind::Selected)
-                && (directions.receives_here() || multi && kind == Kind::Selected));
-        // The state of the operations of the resource can hold this one from now on.
-        directions.operated = true;
-        let Some(direction) = directions
-            .direction(kind)
-            .filter(|direction| clear && direction.current.is_none() && direction.first.is_none() && queue.room() > 0)
-        else {
-            return Err((value, held));
-        };
-        #[cfg(local_io)]
-        let tag = Tag {
-            consumer,
-            ..Tag::new(Some(resource), kind)
-        };
-        #[cfg(not(local_io))]
-        let tag = Tag::new(Some(resource), kind);
-        let Ok(id) = table.begin(tag, Shape::Single) else {
-            return Err((value, held));
-        };
-        let Some(slot) = shared.entries.get(id.index() as usize) else {
-            table.withdraw(id);
-            return Err((value, held));
-        };
-        direction.current = Some(id);
-        let group = selected.as_ref().map_or(0, |selected| selected.ring.group());
-        let slot_len = selected.as_ref().map_or(0, |selected| selected.len as usize);
-        hook!(emit(crate::hook::Event::Submit {
-            operation: super::OperationId {
-                driver: shared.driver,
-                op: id
-            }
-        }));
-        slot.start(id, held(value), |held| {
-            let sqe = submission(held, kind, fd, path, group, slot_len).with_user_data(id.user_data());
-            let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));
-            // SAFETY: the entry names the loan, the lease, the regions, the message, or the peer
-            // address in the resources of `id`, which the home keeps in their slot until its
-            // terminal event, and the descriptor of `resource`, which stays open until its close,
-            // after each of its operations ends. The queue has room.
-            #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
-            let pushed = unsafe { queue.push(&sqe, Some(token)) }.is_ok();
-            assert!(pushed, "the queue has room for the entry");
-        });
-        let completion = Completion::new(Arc::clone(shared), id, !kind.writes());
-        #[cfg(local_io)]
-        let completion = completion.with_consumer(consumer);
-        Ok(completion)
+        Ok(Operation::new(self.completion(id, !kind.writes()), output))
     }
 
     /// The direction of `kind` of `resource`.
@@ -3253,75 +3882,76 @@ impl Driver {
 
     /// The consumer of `id`, an operation of this driver when `shared` is its own, took the result
     /// on the thread of the home: the slot frees, and the direction forgets the operation. Gives
-    /// `false`, and changes nothing, for an operation of another driver.
+    /// `shared` back, and changes nothing, for an operation of another driver.
     #[cfg(local_io)]
-    pub(super) fn end_taken(&mut self, shared: &Arc<super::Shared>, id: OpId) -> bool {
-        if !Arc::ptr_eq(shared, &self.shared) {
-            return false;
+    pub(super) fn end_taken(&mut self, shared: Arc<super::Shared>, id: OpId) -> Result<(), Arc<super::Shared>> {
+        if !Arc::ptr_eq(&shared, &self.shared) {
+            return Err(shared);
         }
-        // The consumer claimed the result, so the table holds it, and the slot frees here, as at
-        // the take of the end of interest at a turn.
-        if let Some(ended) = self.table.end_interest(id) {
-            self.claimed(id, ended);
-        }
-        true
+        self.free_taken(id);
+        self.spare = Some(shared);
+        Ok(())
     }
 
-    /// The future of `id`, an operation of this driver when `shared` is its own, dropped on the
-    /// thread of the home: its interest ends now, and a running operation is cancelled when
-    /// `cancel` is true, as the requests of the drop do ([`Request`](crate::table::Request)). Gives
-    /// `false`, and changes nothing, for an operation of another driver.
+    /// Frees the slot of the operation `id`, whose consumer took the result and the resources, and
+    /// its direction forgets the operation.
     #[cfg(local_io)]
-    pub(super) fn forgo_now(&mut self, shared: &Arc<super::Shared>, id: OpId, cancel: bool) -> bool {
+    pub(super) fn free_taken(&mut self, id: OpId) {
+        let Some(&Tag { resource, kind, .. }) = self.table.resources(id) else {
+            return;
+        };
+        // A file has no direction, and the end of its operation told its close ([`file::ended`]).
+        if self.table.claim(id).is_some()
+            && !matches!(kind, Kind::File(_))
+            && let Some(resource) = resource
+            && let Some(owned) = self.resources.get(resource)
+        {
+            owned.directions.taken(kind, id);
+            if owned.directions.needs_home() {
+                self.pending.push(resource);
+            }
+        }
+    }
+
+    /// End interest and apply the drop's cancellation at the home. Return false for another driver.
+    #[cfg(local_io)]
+    pub(super) fn forgo_now(&mut self, shared: &Arc<super::Shared>, id: OpId, cancel: Option<Cause>) -> bool {
         if !Arc::ptr_eq(shared, &self.shared) {
             return false;
         }
         self.consumers.clear(id);
-        match self.table.end_interest(id) {
-            Some(ended) => self.claimed(id, ended),
-            None if cancel => self.cancel(id, Cause::Consumer),
-            None => {}
+        if let Some(ended) = self.table.end_interest(id) {
+            self.claimed(id, ended);
+        } else if let Some(cause) = cancel {
+            self.cancel(id, cause);
         }
         true
     }
 
-    /// The poll of the home operation `id`, an operation of this driver when `shared` is its own,
-    /// on the thread of the home: `take` makes the output from the result and the resources in
-    /// their slot, and the slot frees; or the operation runs, and the driver keeps the waiter,
-    /// `task` or `waker`. Gives `None`, and changes nothing, for an operation of another driver.
+    /// The poll of the home operation `id`, whose driver has the state `shared`, on the thread of the
+    /// home: gives its result and its resources, and the consumer then frees the slot with
+    /// [`free_taken`](Self::free_taken). While the operation runs, the driver keeps the waiter of
+    /// `polled`. Gives [`Gone`](crate::completion::Gone) for an operation of another driver.
     #[cfg(local_io)]
-    pub(super) fn poll_home<T>(
+    #[inline(always)]
+    pub(super) fn poll_home<'s>(
         &mut self,
-        shared: &Arc<super::Shared>,
+        shared: &'s Arc<super::Shared>,
         id: OpId,
-        task: Option<super::home::LocalTask>,
-        waker: &core::task::Waker,
-        take: impl FnOnce(i32, &mut Held) -> T,
-    ) -> Option<core::task::Poll<Result<T, crate::completion::Gone>>> {
-        use core::task::Poll;
-        if !Arc::ptr_eq(shared, &self.shared) {
-            return None;
-        }
-        let taken = self
-            .shared
+        polled: crate::task::Polled<'_, '_>,
+    ) -> core::task::Poll<Result<crate::completion::Taken<'s, Held>, crate::completion::Gone>> {
+        let slot = shared
             .entries
             .get(id.index() as usize)
-            .map(|slot| slot.take_home(id, take));
-        Some(match taken {
-            Some(None) => {
-                self.consumers.wait(id, task, waker);
-                Poll::Pending
-            }
-            Some(Some(Ok(output))) => {
-                // The table holds the result, so the slot frees here, as at the take of a request.
-                if let Some(ended) = self.table.end_interest(id) {
-                    self.claimed(id, ended);
-                }
-                Poll::Ready(Ok(output))
-            }
-            Some(Some(Err(gone))) => Poll::Ready(Err(gone)),
-            None => Poll::Ready(Err(crate::completion::Gone)),
-        })
+            .filter(|_| Arc::ptr_eq(shared, &self.shared));
+        let Some(slot) = slot else {
+            return core::task::Poll::Ready(Err(crate::completion::Gone));
+        };
+        let taken = slot.take_home(id);
+        if taken.is_pending() {
+            self.consumers.wait(id, polled.task(), polled.waker());
+        }
+        taken
     }
 
     /// Whether a local receive of `reader` into a selected buffer takes the buffers of the multishot
@@ -3354,7 +3984,7 @@ impl Driver {
                             && directions.kept.is_none()));
             }
         };
-        Err(Refused { reason, value: () })
+        Refused::err(reason, ())
     }
 
     /// The poll of a local receive of `resource` that takes the buffers of its multishot receive
@@ -3398,7 +4028,7 @@ impl Driver {
         if directions.armed == Armed::No {
             let (fd, place) = (owned.number(), owned.place(resource));
             // With a full queue, the next poll arms it, after the turn submits.
-            if !fd.is_some_and(|fd| self.arm(resource, fd, place)) {
+            if !fd.is_some_and(|fd| self.arm(resource, fd, place, Kind::Selected)) {
                 waker.wake_by_ref();
             }
         }
@@ -3423,6 +4053,7 @@ impl Driver {
         if full {
             drop(self.cancel_armed(resource));
         }
+        self.unstarve(super::Starved::Multishot(resource));
         waiter
     }
 
@@ -3442,17 +4073,30 @@ impl Driver {
         let directions = &mut owned.directions;
         // Only a forgotten future can have interest here: the borrow of the half ended.
         directions.forgo_send();
-        let free = directions.sent == Sent::Ok
-            && (!directions.operated
-                || directions.closing.is_none()
-                    && directions.write.first.is_none()
-                    && directions.write.current.is_none_or(|current| !table.runs(current)));
-        if !free {
+        if !directions.writes_free(table) {
             return Err(lease);
         }
         record_send(&mut self.queue, owned, resource, lease, kind, Taker::Future)?;
         self.resources.in_flight += 1;
         Ok(())
+    }
+
+    /// Sends the bytes of `slices` in order from the memory of the caller, as many as the stream of
+    /// `writer` takes with no wait. Gives `None`, and sends nothing, when the bytes need an
+    /// operation: the socket is full, the write direction is not free, or the delivery is
+    /// controlled.
+    #[cfg(all(unix, adapter_io))]
+    pub(crate) fn send_now(&mut self, writer: &WriteHalf, slices: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+        let owned = self.resources.get(writer.resource)?;
+        let directions = &owned.directions;
+        if self.control.is_some()
+            || owned.medium != Medium::Stream
+            || directions.record_holds()
+            || !directions.writes_free(&self.table)
+        {
+            return None;
+        }
+        send_slices(owned.number()?, owned.path(Kind::Vectored, false), slices)
     }
 
     /// The poll of the send of the record of `resource` ([`Driver::send_record`]): it takes the
@@ -3522,6 +4166,12 @@ impl Driver {
     /// submits it. Gives `false`, and changes nothing, when it needs a submission and the queue has
     /// no room.
     pub(super) fn start(&mut self, id: OpId, resource: Resource, kind: Kind) -> bool {
+        #[cfg(linux_kernel)]
+        if kind == Kind::Accept
+            && let Some(started) = self.accept_pending(id, resource)
+        {
+            return started;
+        }
         let polls = self.resources.waits_for_pipes();
         let Some((owned, shelf)) = self.resources.with_shelf(resource) else {
             return true;
@@ -3529,20 +4179,23 @@ impl Driver {
         let Some(fd) = owned.number() else {
             return true;
         };
-        let (path, place) = (Path::of(owned.medium, polls), owned.place(resource));
-        let pipe = path != Path::Socket;
+        let (path, place) = (owned.path(kind, polls), owned.place(resource));
+        let pipe = owned.medium == Medium::Pipe;
         let Some(slot) = self.shared.entries.get(id.index() as usize) else {
             return true;
         };
         let directions = &mut owned.directions;
-        let receive = matches!(kind, Kind::Recv | Kind::Selected);
-        let here = receive && (!directions.shelved.is_empty() || directions.ended.is_some());
+        let receive = kind.reads_socket();
+        // Only a receive with no entry in the kernel waits: the next attend starts it again.
+        directions.awaiting &= !receive;
+        // A batch with no capacity has its result here too.
+        let here = receive && (kind == Kind::RecvBatch || !directions.shelved.is_empty() || directions.ended.is_some());
         // The kept state is last in the directions and is large, so the start reads only its
         // discriminant, and takes it only for an accept that gets its connection.
         let connection = kind == Kind::Accept && matches!(directions.kept, Some(Kept::Connection { .. }));
         let result = if connection {
             if let Some(Kept::Connection { fd, peer, peer_len }) = directions.kept.take() {
-                match self.resources.adopt(fd, Medium::Stream) {
+                match self.resources.accept(resource, fd) {
                     Ok(stream) => slot.update(id, |held| {
                         if let Some(held) = held {
                             held.accepted = Some(stream);
@@ -3575,9 +4228,6 @@ impl Driver {
             result
         };
         if let Some(result) = result {
-            if let Some(owned) = self.resources.get(resource) {
-                owned.directions.awaiting = false;
-            }
             self.complete_now(id, result);
             return true;
         }
@@ -3590,12 +4240,12 @@ impl Driver {
         {
             owned.directions.awaiting = true;
             // After a failed cancel, the receive copies the next buffer.
-            if kind == Kind::Recv {
+            if !kind.needs_pool() {
                 drop(self.cancel_armed(resource));
             }
             return true;
         }
-        if kind == Kind::Selected && !pipe && self.report.receives() == Shot::Multi && self.arm(resource, fd, place) {
+        if !pipe && self.multishot(kind) && self.arm(resource, fd, place, kind) {
             if let Some(owned) = self.resources.get(resource) {
                 owned.directions.awaiting = true;
             }
@@ -3630,7 +4280,11 @@ impl Driver {
         if !self.room(1) {
             return false;
         }
-        let group = self.selected.as_ref().map_or(0, |selected| selected.ring.group());
+        // The tag has the buffer group, and the release slot of a zero-copy send.
+        let tag = self
+            .table
+            .resources(id)
+            .map_or_else(|| Tag::new(None, kind), |tag| Tag { kind, ..*tag });
         let slot_len = self.selected.as_ref().map_or(0, |selected| selected.len as usize);
         // SAFETY: the entry names the loan, the lease, the regions, the message, or the peer
         // address in the resources of `id`, which the home keeps until its terminal event, and the
@@ -3639,30 +4293,90 @@ impl Driver {
         #[expect(unsafe_code, reason = "the kernel uses the memory of the resources of the operation")]
         unsafe {
             self.push(id, |held| {
-                let sqe = submission(held, kind, fd, path, group, slot_len);
+                let sqe = entry(held, &tag, fd, path, slot_len);
                 place.map_or(sqe, |place| sqe.fixed_file(fd, place))
             });
         }
         true
     }
 
-    /// Arms the multishot receive of the read direction of the stream `resource`. No operation
+    /// A connection from an earlier dropped accept comes before the rest of its burst.
+    /// Return None for the usual delivery of a kept connection or a single accept.
+    #[cfg(linux_kernel)]
+    fn accept_pending(&mut self, id: OpId, resource: Resource) -> Option<bool> {
+        let pending = self.resources.accepts.pending(resource);
+        let listener = self.resources.get(resource)?;
+        listener.directions.awaiting = false;
+        if !pending || listener.directions.kept.is_some() {
+            return None;
+        }
+        if listener.directions.armed != Armed::No {
+            listener.directions.awaiting = true;
+            return Some(true);
+        }
+        let (fd, place) = (listener.number()?, listener.place(resource));
+        if let Some(result) = self.resources.accepts.take() {
+            let result = result.and_then(|fd| {
+                let (peer, len) = peer_address(&fd).ok_or_else(|| errno(&io::Error::last_os_error()))?;
+                Ok((fd, peer, len))
+            });
+            match result {
+                Ok((fd, peer, len)) => {
+                    self.resources.get(resource)?.directions.keep_connection(fd, peer, len);
+                    return None;
+                }
+                Err(error) => self.complete_now(id, error),
+            }
+        } else {
+            if !self.arm_entry(resource, fd, place, Sqe::accept_pending(fd)) {
+                return Some(false);
+            }
+            self.resources.accepts.listener = Some(resource);
+            self.resources.accepts.hint = None;
+            self.resources.get(resource)?.directions.awaiting = true;
+        }
+        Some(true)
+    }
+
+    /// Only a selected receive can arm a multishot receive.
+    fn multishot(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Selected => self.report.receives() == Shot::Multi,
+            Kind::RecvSelectedFrom | Kind::RecvBatch => self.report.datagram_receives() == Shot::Multi,
+            _ => false,
+        }
+    }
+
+    /// Arms the multishot receive of `resource`. No operation
     /// holds it: each completion names the resource slot, and the direction keeps each buffer,
     /// until the terminal completion. Gives `false`, and changes nothing, when the driver has no
     /// provided buffers or the queue has no room.
-    fn arm(&mut self, resource: Resource, fd: i32, place: Option<u32>) -> bool {
+    fn arm(&mut self, resource: Resource, fd: i32, place: Option<u32>, kind: Kind) -> bool {
+        // An unrelated wake can poll the same receive before the ring has a buffer.
+        if self.starved.contains(&super::Starved::Multishot(resource)) {
+            return true;
+        }
         let Some(group) = self.selected.as_ref().map(|selected| selected.ring.group()) else {
             return false;
         };
+        let sqe = match kind {
+            #[cfg(linux_kernel)]
+            Kind::RecvSelectedFrom | Kind::RecvBatch => udp::multishot::submission(fd, group),
+            _ => Sqe::recv_multishot(fd, group),
+        };
+        self.arm_entry(resource, fd, place, sqe)
+    }
+
+    fn arm_entry(&mut self, resource: Resource, fd: i32, place: Option<u32>, sqe: Sqe) -> bool {
         if !self.room(1) {
             return false;
         }
-        let sqe = Sqe::recv_multishot(fd, group).with_user_data(resource.record(super::Half::Read));
+        let sqe = sqe.with_user_data(resource.record(super::Half::Read));
         let sqe = place.map_or(sqe, |place| sqe.fixed_file(fd, place));
-        // SAFETY: the entry names no memory, and the descriptor of `resource`, which stays open
-        // until its close, after the terminal completion of the receive. The queue has room.
+        // SAFETY: only UDP names memory, a static input header. The descriptor stays open
+        // until the terminal completion of the receive. The queue has room.
         #[expect(unsafe_code, reason = "the kernel uses the descriptor of the resource")]
-        let pushed = unsafe { self.queue.push(&sqe, None) }.is_ok();
+        let pushed = unsafe { self.queue.push(sqe, || None) }.is_ok();
         assert!(pushed, "the queue has room for the entry");
         if let Some(owned) = self.resources.get(resource) {
             owned.directions.armed = Armed::Runs;
@@ -3698,15 +4412,10 @@ impl Driver {
     /// closes, after a cancel found the queue full ([`Driver::start_close`]).
     pub(super) fn recancel(&mut self) {
         for index in 0..self.resources.slots.len() {
-            let Some(owned) = self.resources.slots.get(index) else {
+            let Some((resource, owned)) = self.resources.at(index) else {
                 continue;
             };
             if owned.directions.closing.is_some() {
-                let resource = Resource {
-                    driver: self.resources.driver,
-                    index: u32::try_from(index).unwrap_or(u32::MAX),
-                    generation: owned.generation,
-                };
                 #[cfg(local_io)]
                 let sends = self.cancel_record_send(resource).is_ok();
                 #[cfg(not(local_io))]
@@ -3736,13 +4445,15 @@ impl Driver {
     /// Ends `id` when it is the receive that waits for the multishot receive of its direction,
     /// with no submission: gives whether it waited.
     pub(super) fn unawait(&mut self, tag: Tag, id: OpId) -> bool {
-        let Some(owned) = tag.resource.and_then(|resource| self.resources.get(resource)) else {
+        let Some(resource) = tag.resource else { return false };
+        let Some(owned) = self.resources.get(resource) else {
             return false;
         };
         let directions = &mut owned.directions;
         let waits = directions.awaiting && directions.read.current == Some(id);
         if waits {
             directions.awaiting = false;
+            self.unstarve(super::Starved::Multishot(resource));
         }
         waits
     }
@@ -3753,11 +4464,17 @@ impl Driver {
     fn start_batch(&mut self, id: OpId, fd: i32, place: Option<u32>) -> bool {
         let mut entries = Ok(0);
         self.hold(id, |held| {
-            entries = match held.payload.batch() {
-                Some(Batch::Send(datagrams)) => datagrams.sendable(),
-                Some(Batch::Receive(arrivals)) => Ok(arrivals.capacity()),
-                None => Ok(0),
-            };
+            if let Payload::Batch { batch, progress } = &mut held.payload {
+                entries = match batch {
+                    Batch::Send(datagrams) => datagrams.sendable(),
+                    Batch::Receive(arrivals) => Ok(arrivals.capacity()),
+                };
+                // A batch receive that waited for a free buffer starts at its first entry again.
+                *progress = udp::Progress {
+                    remaining: entries.unwrap_or(0),
+                    ..udp::Progress::default()
+                };
+            }
         });
         let entries = match entries {
             Ok(0) => {
@@ -3824,7 +4541,7 @@ impl Driver {
         if !core::mem::take(&mut owned.directions.again) {
             return true;
         }
-        let (Some(fd), path, place) = (owned.number(), Path::of(owned.medium, polls), owned.place(resource)) else {
+        let (Some(fd), path, place) = (owned.number(), owned.path(Kind::SendAll, polls), owned.place(resource)) else {
             return true;
         };
         #[cfg(local_io)]
@@ -3882,7 +4599,7 @@ impl Driver {
             // until the terminal event, and the descriptor of `resource`, which stays open until
             // its close, after that event. The queue has room.
             #[expect(unsafe_code, reason = "the kernel reads the bytes of the lease")]
-            let pushed = unsafe { self.queue.push(&sqe, None) }.is_ok();
+            let pushed = unsafe { self.queue.push(sqe, || None) }.is_ok();
             assert!(pushed, "the queue has room for the entry");
             return true;
         }
@@ -3904,7 +4621,7 @@ impl Driver {
     }
 
     /// Starts each operation that waits for an operation that ended, and ends each close whose
-    /// resource has no running operation. A turn calls it three times, mostly with no resource,
+    /// resource has no running operation. A turn usually finds no resource,
     /// so the look at the list is inline.
     #[inline(always)]
     pub(super) fn attend(&mut self) {
@@ -3919,7 +4636,14 @@ impl Driver {
     /// The work of [`attend`](Self::attend) for a list with a resource.
     #[inline(never)]
     fn attend_pending(&mut self) {
-        while let Some(resource) = self.pending.pop() {
+        // The turn attends each resource that the list holds at its start, from the last one. A
+        // resource that a step puts in the list again takes a place after `at`, and waits for the
+        // next turn: a send queue that found no operation slot cannot start before an operation
+        // ends, so a loop until the list is empty would never end.
+        let mut at = self.pending.len();
+        while at > 0 {
+            at -= 1;
+            let resource = self.pending.swap_remove(at);
             let Some(owned) = self.resources.get(resource) else {
                 continue;
             };
@@ -3978,15 +4702,9 @@ impl Driver {
         let waiting = current
             .filter(|&current| awaiting && self.table.runs(current))
             .and_then(|current| Some((current, self.table.resources(current)?.kind)));
-        if awaiting && waiting.is_none() {
-            owned.directions.awaiting = false;
-        }
         if let Some((current, kind)) = waiting
             && !self.start(current, resource, kind)
         {
-            if let Some(owned) = self.resources.get(resource) {
-                owned.directions.awaiting = false;
-            }
             self.wait_first(resource, kind, current);
         }
         // A failed cancel asks again at the next buffer, which keeps the direction full.
@@ -4018,15 +4736,10 @@ impl Driver {
     /// Cancels each operation of `resource`, and closes it after each one ends.
     pub(super) fn close_resource<P>(&mut self, resource: Resource, value: P) -> Result<Completion, Refused<P>> {
         if self.resources.get(resource).is_none() {
-            return Err(Refused {
-                reason: Reason::Resource,
-                value,
-            });
+            return Refused::err(Reason::Resource, value);
         }
-        let tag = Tag::new(Some(resource), Kind::Close);
-        let id = self
-            .open(tag, 0, value, |_| Held::default())
-            .map_err(|(reason, value)| Refused { reason, value })?;
+        let tag = self.tag(Some(resource), Kind::Close);
+        let id = self.open(tag, 0, value, |_, _| ())?;
         self.start_close(resource, Closing::Future(id));
         Ok(self.completion(id, false))
     }
@@ -4043,6 +4756,9 @@ impl Driver {
 
     /// Marks `resource` closing, cancels each of its operations, and closes it after each one ends.
     fn start_close(&mut self, resource: Resource, closing: Closing) {
+        #[cfg(target_os = "windows")]
+        self.close_registered(resource);
+        self.unstarve(super::Starved::Multishot(resource));
         if let Some(owned) = self.resources.get(resource) {
             owned.directions.closing = Some(closing);
             owned.directions.operated = true;
@@ -4101,44 +4817,101 @@ impl Driver {
             || directions.armed != Armed::No
             || directions.record_sends()
             || directions.read.first.is_some()
-            || directions.write.first.is_some()
-            || running(owned);
+            || directions.write.first.is_some();
         if runs {
             return;
         }
         let closed = directions.closed();
-        // The release drops the kept bytes and connections, and the descriptor.
-        drop(self.resources.release(resource));
-        match closing {
-            Closing::Future(id) => {
-                if let Some(slot) = self.shared.entries.get(id.index() as usize) {
-                    slot.update(id, |held| {
-                        if let Some(held) = held {
-                            held.closed = Some(closed);
-                        }
+        if running(owned) {
+            #[cfg(linux_kernel)]
+            if owned.medium == Medium::Udp
+                && let Closing::Future(id) = closing
+            {
+                owned.directions.closing = Some(Closing::Udp(id));
+                if !self.schedule_drain(resource) {
+                    self.end_udp_wait(resource);
+                }
+            } else if owned.medium == Medium::Stream && !matches!(closing, Closing::Detached { .. }) {
+                let closed = Closed {
+                    pending_releases: owned.running,
+                    ..closed
+                };
+                let fd = owned.number();
+                if let Some((owned, shelf)) = self.resources.with_shelf(resource) {
+                    // The close releases the data that no receive took.
+                    owned.directions.unshelve(shelf);
+                    owned.directions.kept = None;
+                    owned.directions.closing = Some(Closing::Detached {
+                        reset: false,
+                        released: false,
                     });
                 }
-                self.complete_now(id, 0);
+                if let Some(fd) = fd {
+                    self.detach(resource, fd);
+                }
+                self.report_close(closing, closed);
             }
+            return;
+        }
+        // The release drops the kept bytes and connections, and the descriptor.
+        drop(self.resources.release(resource));
+        self.report_close(closing, closed);
+    }
+
+    /// End only the wait of the UDP caller. The last notice still closes the descriptor.
+    #[cfg(linux_kernel)]
+    pub(super) fn end_udp_wait(&mut self, resource: Resource) {
+        if let Some(owned) = self.resources.get(resource)
+            && let Some(Closing::Udp(id)) = owned.directions.closing
+        {
+            let closed = Closed {
+                pending_releases: owned.running,
+                ..owned.directions.closed()
+            };
+            owned.directions.closing = Some(Closing::Detached {
+                reset: false,
+                released: false,
+            });
+            self.publish_close(id, closed);
+        }
+    }
+
+    /// Gives the report of a close to the one that waits for it.
+    fn report_close(&mut self, closing: Closing, closed: Closed) {
+        match closing {
+            Closing::Future(id) => self.publish_close(id, closed),
+            #[cfg(linux_kernel)]
+            Closing::Udp(id) => self.publish_close(id, closed),
             #[cfg(local_io)]
             Closing::Dropped => {
                 if let SendCount::Sent(sent) = closed.sent {
                     self.shared.add_dropped_sent(sent);
                 }
             }
+            #[cfg(linux_kernel)]
+            Closing::Detached { .. } => {}
         }
+    }
+
+    fn publish_close(&mut self, id: OpId, closed: Closed) {
+        self.shared.entries[id.index() as usize].update(id, |held| {
+            if let Some(held) = held {
+                held.closed = Some(closed);
+            }
+        });
+        self.complete_now(id, 0);
     }
 }
 
-/// The submission of an operation of `kind` on the descriptor `fd`, from its resources `held`:
-/// `pipe` selects the calls of a pipe end, and a selecting receive takes a buffer of `slot_len`
-/// bytes from the buffer group `group`. A batch submits in `start_batch`, and each other kind
-/// always has its resources, so the last arm gives no entry that the kernel runs.
 /// How the entries of an operation reach its descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Path {
     /// A socket: receives and sends.
     Socket,
+    /// A stream socket of macOS, whose send runs in calls of at most this many bytes
+    /// (`poller::pieces`).
+    #[cfg(target_vendor = "apple")]
+    Pieces(NonZeroU16),
     /// A pipe end: reads and writes.
     Pipe,
     /// A pipe end on a ring that reads a pipe that blocks only on a kernel worker thread: a poll
@@ -4161,20 +4934,68 @@ impl Path {
             _ => Self::Socket,
         }
     }
+
+    /// The path of an operation of `kind` on `socket`, whose send low-water mark is `mark`: this
+    /// one, or [`Path::Pieces`] for a stream send. A socket that refuses its mark ended, and one
+    /// whole call gives its error.
+    #[cfg(target_vendor = "apple")]
+    #[inline]
+    pub(super) fn marked(self, kind: Kind, socket: Borrowed<'_>, mark: &super::poller::Mark) -> Self {
+        let sends = matches!(kind, Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Queued);
+        if sends && self == Self::Socket {
+            return mark.get(socket).map_or(self, Self::Pieces);
+        }
+        self
+    }
+
+    /// `sqe` on this path: the entry of a stream send names the size of its calls. No other entry
+    /// has [`Path::Pieces`].
+    #[cfg_attr(
+        not(target_vendor = "apple"),
+        expect(clippy::unused_self, reason = "only macOS sends a stream in pieces")
+    )]
+    #[inline(always)]
+    pub(super) fn send(self, sqe: Sqe) -> Sqe {
+        #[cfg(target_vendor = "apple")]
+        if let Self::Pieces(piece) = self {
+            return sqe.in_pieces(piece);
+        }
+        sqe
+    }
+}
+
+/// The first entry of the operation of `tag`: the zero-copy form of a send, or [`submission`].
+#[inline(always)]
+fn entry(held: &mut Held, tag: &Tag, fd: i32, path: Path, slot_len: usize) -> Sqe {
+    #[cfg(linux_kernel)]
+    if let Some(form) = tag.form {
+        return form.entry(fd, &mut held.payload);
+    }
+    submission(held, tag.kind, fd, path, tag.group, slot_len)
 }
 
 /// The first entry of the operation `kind` with the resources `held` on `fd`: its call, or for
-/// [`Path::PipeAfterPoll`], the poll for its direction.
+/// [`Path::PipeAfterPoll`], the poll for its direction. It is inline, so a start with a constant
+/// kind keeps only the entry of that kind.
+#[inline(always)]
 pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group: u16, slot_len: usize) -> Sqe {
+    #[cfg(unix)]
+    if kind == Kind::Queued
+        && let Some(send) = held.payload.part()
+    {
+        return send.poll(fd);
+    }
     let pipe = match path {
         Path::Socket => false,
+        #[cfg(target_vendor = "apple")]
+        Path::Pieces(_) => false,
         Path::Pipe => true,
         #[cfg(linux_kernel)]
         Path::PipeAfterPoll if kind.writes() => return Sqe::poll_writable(fd),
         #[cfg(linux_kernel)]
         Path::PipeAfterPoll => return Sqe::poll_readable(fd),
     };
-    match (kind, &mut held.payload, held.loan.as_mut()) {
+    path.send(match (kind, &mut held.payload, held.loan.as_mut()) {
         (Kind::Recv, _, Some(loan)) => {
             let (buffer, len) = (loan.as_mut_ptr(), u32::try_from(loan.capacity()).unwrap_or(u32::MAX));
             if pipe {
@@ -4211,7 +5032,7 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
         #[cfg(unix)]
         (Kind::Vectored | Kind::Queued, Payload::Regions(regions), _) => Sqe::send_message(fd, regions.message()),
         #[cfg(all(movable_io, unix))]
-        (Kind::Queued, Payload::Queued { regions, .. }, _) => Sqe::send_message(fd, regions.message()),
+        (Kind::Queued, Payload::Queued { front, .. }, _) => Sqe::send_message(fd, front.regions.message()),
         // The port sends the `WSABUF` array of a vectored write with one `WSASend`.
         #[cfg(target_os = "windows")]
         (Kind::Vectored | Kind::Queued, Payload::Regions(regions), _) => {
@@ -4219,19 +5040,19 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
             Sqe::writev(fd, vectors, count)
         }
         #[cfg(all(movable_io, target_os = "windows"))]
-        (Kind::Queued, Payload::Queued { regions, .. }, _) => {
-            let (vectors, count) = regions.vectors();
+        (Kind::Queued, Payload::Queued { front, .. }, _) => {
+            let (vectors, count) = front.regions.vectors();
             Sqe::writev(fd, vectors, count)
         }
         #[cfg(unix)]
         (Kind::Shutdown, _, _) => Sqe::shutdown(fd, sys::SHUT_WR),
         #[cfg(target_os = "windows")]
         (Kind::Shutdown, _, _) => Sqe::shutdown(fd, sys::SD_SEND),
-        (Kind::RecvFrom, Payload::Receive { message, .. }, Some(loan)) => {
+        (Kind::RecvFrom, Payload::Receive(message), Some(loan)) => {
             let (region, len) = (loan.as_mut_ptr(), loan.capacity());
             Sqe::recv_message(fd, message.receive(region, len), 0)
         }
-        (Kind::RecvSelectedFrom, Payload::Receive { message, .. }, _) => {
+        (Kind::RecvSelectedFrom, Payload::Receive(message), _) => {
             Sqe::recv_message_selected(fd, message.receive(ptr::null_mut(), slot_len), 0, group)
         }
         (Kind::SendTo, Payload::SendTo { message, datagram }, _) => Sqe::send_message(fd, message.send(datagram)),
@@ -4239,7 +5060,7 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
             Sqe::accept(fd, (&raw mut *peer).cast(), &raw mut *peer_len)
         }
         _ => Sqe::nop(),
-    }
+    })
 }
 
 /// `buffer` with its bytes from `start` moved to its start, and the count of the bytes that moved:
@@ -4280,9 +5101,9 @@ fn select(held: &mut Held, buffer: Backing, start: usize, copied: &mut u64) -> i
 /// bytes that it copied.
 fn deliver_copy(held: &mut Held, buffer: &Backing, received: Received) -> (i32, usize) {
     let mut copied = 0;
-    if let (Some(loan), Payload::Receive { received: kept, .. }) = (held.loan.as_mut(), &mut held.payload) {
+    if let Some(loan) = held.loan.as_mut() {
         let (facts, count) = udp::copy_kept(buffer, received, loan);
-        *kept = Some(facts);
+        held.payload = Payload::Received(facts);
         copied = count;
     }
     // The kept bytes came from one kernel result, so their count fits an `i32`.
@@ -4292,12 +5113,9 @@ fn deliver_copy(held: &mut Held, buffer: &Backing, received: Received) -> (i32, 
 /// Gives the kept datagram of `buffer` with `received` to the selecting receive of `held`, with no
 /// copy. Gives the result of the receive.
 fn deliver(held: &mut Held, buffer: Backing, received: Received) -> i32 {
-    let len = i32::try_from(received.len).unwrap_or(i32::MAX);
-    if let Payload::Receive { received: facts, .. } = &mut held.payload {
-        held.loan = Some(WriteLoan::new(buffer));
-        *facts = Some(received);
-    }
-    len
+    held.loan = Some(WriteLoan::new(buffer));
+    held.payload = Payload::Received(received);
+    i32::try_from(received.len).unwrap_or(i32::MAX)
 }
 
 /// Pushes the send of `lease`, of `kind` ([`Kind::Send`] or [`Kind::SendAll`]), on the stream of
@@ -4330,7 +5148,7 @@ fn record_send(
     // event, also after the drop of the future or of the stream, and the descriptor of `resource`,
     // which stays open until its close, after that event. The queue has room.
     #[expect(unsafe_code, reason = "the kernel reads the bytes of the lease")]
-    let pushed = unsafe { queue.push(&sqe, None) }.is_ok();
+    let pushed = unsafe { queue.push(sqe, || None) }.is_ok();
     assert!(pushed, "the queue has room for the entry");
     // The record holds no send, so the start writes each field in place.
     let sending = &mut owned.directions.sending;
@@ -4344,7 +5162,7 @@ fn record_send(
     Ok(())
 }
 
-/// Whether operations of the file of `owned` run, which its close waits for.
+/// Whether file operations or zero-copy notices still need the descriptor.
 const fn running(owned: &super::Owned) -> bool {
     owned.running > 0
 }
@@ -4355,7 +5173,7 @@ const fn running(owned: &super::Owned) -> bool {
 /// it, as the standard library does.
 fn set_up_listener(socket: Borrowed<'_>, options: TcpOptions) -> io::Result<()> {
     #[cfg(unix)]
-    set_int(socket, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1)?;
+    option::set(socket, sys::SOL_SOCKET, sys::SO_REUSEADDR, &1)?;
     options.apply(socket)
 }
 
@@ -4380,19 +5198,13 @@ pub(super) fn errno(error: &io::Error) -> i32 {
 
 // The socket calls of Windows, which the port module declares.
 #[cfg(target_os = "windows")]
-pub(super) use super::iocp::{bind_now, close, int, local_address, new_socket, peer_address, set_close, set_int};
-
-/// The size of an `int`, as a `socklen_t`.
-#[cfg(unix)]
-const INT_LEN: u32 = 4;
-
-const _: () = assert!(size_of::<c_int>() == 4);
+pub(super) use super::iocp::{bind_now, local_address, new_socket, peer_address};
 
 /// A new nonblocking socket of `family` and `kind`, `SOCK_STREAM` or `SOCK_DGRAM`, which closes
 /// at an exec.
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "the C library gives a new descriptor")]
-pub(super) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<Handle> {
+pub(crate) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<Handle> {
     #[cfg(linux_kernel)]
     let kind = kind | sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC;
     // SAFETY: the call takes no pointer.
@@ -4404,97 +5216,32 @@ pub(super) fn new_socket(family: SaFamily, kind: c_int) -> io::Result<Handle> {
     #[cfg(target_vendor = "apple")]
     let fd = super::poller::prepare(fd).map_err(io::Error::from_raw_os_error)?;
     // SAFETY: the C library gave a new descriptor that nothing else owns.
-    Ok(unsafe { Handle::from_raw_fd(fd) })
-}
-
-/// Sets the option `name` of `level` of `socket` to the `int` `value`.
-#[cfg(unix)]
-#[expect(unsafe_code, reason = "the call reads one `int` that lives during the call")]
-fn set_int(socket: Borrowed<'_>, level: c_int, name: c_int, value: c_int) -> io::Result<()> {
-    // SAFETY: `value` is an `int` that lives during the call, and `INT_LEN` is its size.
-    let result = unsafe { sys::setsockopt(socket.as_raw_fd(), level, name, (&raw const value).cast(), INT_LEN) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    let socket = unsafe { Handle::from_raw_fd(fd) };
+    #[cfg(replay_io)]
+    let socket = crate::replay::open(socket, family, kind);
+    Ok(socket)
 }
 
 /// Sets `SO_LINGER` of `socket` for `close`: off for an orderly close, and on with a time of 0
 /// for a reset.
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "the kernel reads one `struct linger` that lives during the call"
-)]
 fn set_close(socket: Borrowed<'_>, close: Close) -> io::Result<()> {
-    let linger = sys::Linger {
-        l_onoff: c_int::from(close == Close::Reset),
+    #[cfg(replay_io)]
+    crate::replay::set_reset(socket, close == Close::Reset);
+    let linger = Linger {
+        l_onoff: (close == Close::Reset).into(),
         l_linger: 0,
     };
-    // SAFETY: `linger` lives during the call, and `LINGER_LEN` is its size.
-    let result = unsafe {
-        sys::setsockopt(
-            socket.as_raw_fd(),
-            sys::SOL_SOCKET,
-            sys::SO_LINGER,
-            (&raw const linger).cast(),
-            LINGER_LEN,
-        )
-    };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    option::set(socket, sys::SOL_SOCKET, sys::SO_LINGER, &linger)
 }
 
 /// The close of `socket` that `SO_LINGER` gives, or `None` for a linger with a time other than 0.
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "the kernel writes one `struct linger` that lives during the call"
-)]
 fn close(socket: Borrowed<'_>) -> io::Result<Option<Close>> {
-    let (mut linger, mut len) = (sys::Linger::default(), LINGER_LEN);
-    // SAFETY: the kernel writes at most `len` bytes into `linger`, which lives during the call,
-    // and the length into `len`.
-    let result = unsafe {
-        sys::getsockopt(
-            socket.as_raw_fd(),
-            sys::SOL_SOCKET,
-            sys::SO_LINGER,
-            (&raw mut linger).cast(),
-            &raw mut len,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let linger: Linger = option::get(socket, sys::SOL_SOCKET, sys::SO_LINGER)?;
     Ok(match (linger.l_onoff != 0, linger.l_linger) {
         (false, _) => Some(Close::Orderly),
         (true, 0) => Some(Close::Reset),
         (true, _) => None,
     })
-}
-
-/// The size of a `struct linger`, as a `socklen_t`, which the declaration asserts.
-#[cfg(unix)]
-const LINGER_LEN: u32 = 8;
-
-/// The `int` option `name` of `level` of `socket`.
-#[cfg(unix)]
-#[expect(unsafe_code, reason = "the kernel writes one `int` that lives during the call")]
-fn int(socket: Borrowed<'_>, level: c_int, name: c_int) -> io::Result<c_int> {
-    let (mut value, mut len): (c_int, u32) = (0, INT_LEN);
-    // SAFETY: the kernel writes at most `len` bytes into `value`, which is an `int` that lives
-    // during the call, and the length into `len`.
-    let result = unsafe { sys::getsockopt(socket.as_raw_fd(), level, name, (&raw mut value).cast(), &raw mut len) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(value)
-    }
 }
 
 /// The IP socket address of a name that `local_address` or `peer_address` gave, or the error of
@@ -4510,7 +5257,8 @@ pub(super) fn socket_addr(name: Option<(SockAddrStorage, u32)>) -> io::Result<So
 /// on Linux and macOS its open file description now has `O_NONBLOCK`, as each socket that a driver
 /// makes has. On Windows, an entry can name it ([`iocp::fits`](super::iocp::fits)).
 pub(super) fn adoptable(fd: &Handle) -> bool {
-    let stream = int(borrow(fd), sys::SOL_SOCKET, sys::SO_TYPE).is_ok_and(|kind| kind == sys::SOCK_STREAM);
+    let stream =
+        option::get(borrow(fd), sys::SOL_SOCKET, sys::SO_TYPE).is_ok_and(|kind: c_int| kind == sys::SOCK_STREAM);
     let tcp = local_address(fd).is_some_and(|(address, len)| address.to_socket_addr(len).is_some());
     let connected = stream && tcp && peer_address(fd).is_some();
     cfg_select! {
@@ -4522,12 +5270,20 @@ pub(super) fn adoptable(fd: &Handle) -> bool {
 /// The local address of `socket`, and its length.
 #[cfg(unix)]
 pub(super) fn local_address(socket: impl std::os::fd::AsFd) -> Option<(SockAddrStorage, u32)> {
+    #[cfg(replay_io)]
+    if let Some(address) = crate::replay::local_address(socket.as_fd()) {
+        return Some(SockAddrStorage::new(address));
+    }
     address(socket, sys::getsockname)
 }
 
 /// The address of the peer of `socket`, and its length, or `None` when the socket has no peer.
 #[cfg(unix)]
 pub(super) fn peer_address(socket: impl std::os::fd::AsFd) -> Option<(SockAddrStorage, u32)> {
+    #[cfg(replay_io)]
+    if let Some(address) = crate::replay::peer_address(socket.as_fd()) {
+        return Some(SockAddrStorage::new(address));
+    }
     address(socket, sys::getpeername)
 }
 
@@ -4551,15 +5307,11 @@ fn address(
 /// Binds `socket` to the address of `len` bytes in `address`, and with `listen` listens on it,
 /// with system calls.
 #[cfg(unix)]
-#[expect(unsafe_code, reason = "the call reads the address, which lives during the call")]
 pub(super) fn bind_now(socket: Borrowed<'_>, address: &SockAddrStorage, len: u32, listen: bool) -> io::Result<()> {
-    // SAFETY: `address` holds an address of `len` bytes during the call.
-    if unsafe { sys::bind(socket.as_raw_fd(), ptr::from_ref(address).cast(), len) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call takes no pointer.
-    if listen && unsafe { sys::listen(socket.as_raw_fd(), BACKLOG) } < 0 {
-        return Err(io::Error::last_os_error());
+    let bind = Sqe::bind(socket.as_raw_fd(), ptr::from_ref(address).cast(), len);
+    let listen = listen.then(|| Sqe::listen(socket.as_raw_fd(), BACKLOG.cast_unsigned()));
+    for call in [Some(bind), listen].into_iter().flatten() {
+        super::poller::call(&call, None).map_err(io::Error::from_raw_os_error)?;
     }
     Ok(())
 }

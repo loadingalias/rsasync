@@ -44,6 +44,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::recv(&mut reader, backing)` | The reader | `(io::Result<usize>, Backing)`: the count, and the buffer with the bytes. A count of 0 is the end of the stream | `Refused<Backing>`, with the buffer |
 | `Driver::recv_selected(&mut reader)` | The reader | `io::Result<Backing>`: the buffer that the kernel selected from the pool of `Driver::provide`, with the bytes | `Refused<()>`, also with `Reason::Buffers` when the driver has no pool |
 | `Driver::send(&mut writer, lease)` | The writer | `(io::Result<usize>, Lease)`: the count, and the lease | `Refused<Lease>`, with the lease |
+| `Driver::send_all(&mut writer, lease)` | The writer | `(io::Result<usize>, Lease)`: the length of the lease, and the lease. See [Send each byte](tcp.md#send-each-byte) | `Refused<Lease>`, with the lease |
 | `Driver::send_vectored(&mut writer, regions)` | The writer | `(io::Result<usize>, Regions)`: the count across the regions, and the regions | `Refused<Regions>`, with the regions |
 | `Driver::shutdown_write(&mut writer)` | Nothing | None: a pipe has no half-close | `Refused<()>` with `Reason::Unsupported`, at once. Close the writer instead |
 | `Driver::close_reader(reader)` | Takes the reader | `Closed` | `Refused<PipeReader>`, with the reader |
@@ -55,34 +56,36 @@ the kernel takes a buffer from the pool only when the data comes.
 A send of more bytes than the pipe has room for depends on the backend (see [Backends](#backends)).
 Each count is exact.
 
-This example sends through a pipe, closes the writer, and receives until the end of the stream,
-with `run` as in `Operation`. It runs on Linux and macOS: on Windows, `std::io::pipe()` gives ends
+This example sends through a pipe, closes the writer, and receives until the end of the stream.
+It runs on Linux and macOS: on Windows, `std::io::pipe()` gives ends
 with no overlapped I/O, which the driver refuses.
 
-<!-- The same text as the doctest of `rsasync::driver::PipeReader`. Edit both. -->
 ```rust
 use std::os::fd::OwnedFd;
 
 use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::{Config, Driver};
 
-let mut driver = Driver::new(Config::new())?;
-let (read, write) = std::io::pipe()?;
-let mut reader = driver.adopt_reader(OwnedFd::from(read))?;
-let mut writer = driver.adopt_writer(OwnedFd::from(write))?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    let (read, write) = std::io::pipe()?;
+    let mut reader = driver.adopt_reader(OwnedFd::from(read))?;
+    let mut writer = driver.adopt_writer(OwnedFd::from(write))?;
 
-let send = driver.send(&mut writer, Lease::from(b"hello".to_vec()))?;
-let (sent, _lease) = run(&mut driver, send)??;
-assert_eq!(sent?, 5);
-let close = driver.close_writer(writer)?;
-run(&mut driver, close)??;
+    let send = driver.send(&mut writer, Lease::from(b"hello".to_vec()))?;
+    let (sent, _lease) = driver.block_on(send)??;
+    assert_eq!(sent?, 5);
+    let close = driver.close_writer(writer)?;
+    driver.block_on(close)??;
 
-let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-let (received, buffer) = run(&mut driver, receive)??;
-assert_eq!((received?, buffer.bytes()), (5, &b"hello"[..]));
-let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-let (end, _buffer) = run(&mut driver, receive)??;
-assert_eq!(end?, 0, "the end of the stream");
+    let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+    let (received, buffer) = driver.block_on(receive)??;
+    assert_eq!((received?, buffer.bytes()), (5, &b"hello"[..]));
+    let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+    let (end, _buffer) = driver.block_on(receive)??;
+    assert_eq!(end?, 0, "the end of the stream");
+    Ok(())
+}
 ```
 
 ## Backends
@@ -145,8 +148,8 @@ A task of a [runtime](runtime.md) owner uses `rsasync::local::PipeReader` and
 `rsasync::local::PipeWriter`. `PipeReader::adopt(fd)` and `PipeWriter::adopt(fd)` take a
 pipe end, as `Driver::adopt_reader` and `Driver::adopt_writer` do. A local
 [child](processes.md#use-child-processes-from-a-task) gives its piped standard streams as these
-types. `recv`, `send`, `send_vectored`, and `close` have the meaning and the output of their driver
-calls. The rules of [TCP from a task](tcp.md#use-tcp-from-a-task) apply. The types are not `Send`. A call refuses with `Reason::NoDriver` on a thread with no driver, and with `Reason::Resource` on another owner. A drop closes the resource, as `close` does, with no future. The drop of a write end is the end of the stream for its reader.
+types. `recv`, `send`, `send_all`, `send_vectored`, and `close` have the meaning and the output of their
+driver calls. The rules of [TCP from a task](tcp.md#use-tcp-from-a-task) apply. The types are not `Send`. A call refuses with `Reason::NoDriver` on a thread with no driver, and with `Reason::Resource` on another owner. A drop closes the resource, as `close` does, with no future. The drop of a write end is the end of the stream for its reader.
 
 ## Use pipes from a movable task
 
@@ -157,7 +160,7 @@ Both types implement `Send`. Each end owns its descriptor and uses the runtime m
 On Windows, both refuse a synchronous handle with `Reason::Unsupported`.
 Use `Refused::into_inner()` to recover the original handle.
 
-`recv`, `send`, `send_vectored`, and `close` have the meaning and the output of the local calls.
+`recv`, `send`, `send_all`, `send_vectored`, and `close` have the meaning and the output of the local calls.
 Each operation runs at the driver of the worker that starts it, which is its home until its end.
 When another worker takes the task, the operation stays at its home, and its future gives the
 result on the new worker. The next operation of the pipe end starts at the driver of its own

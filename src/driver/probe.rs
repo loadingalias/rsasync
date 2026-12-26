@@ -60,7 +60,7 @@ use std::os::fd::AsRawFd as _;
 use super::sys;
 use crate::clock::NativeClock;
 use crate::time::{Instant, Suspend};
-use crate::uring::{Ring, SetupError, Sqe};
+use crate::uring::{Entries, Ring, SetupError, Sqe};
 
 /// The time for the first deferred signal. Each kernel gives it, but with `cd305ee3633a` only after
 /// a grace period, which has no fixed bound.
@@ -84,7 +84,7 @@ pub(super) fn defect() -> bool {
     if let Some(defect) = DEFECT.get() {
         return *defect;
     }
-    let probed = Ring::new(4, 8, crate::driver::Issuers::Owner)
+    let probed = Ring::new(4, 8, crate::driver::Issuers::Owner, Entries::Narrow)
         .map_err(|error| match error {
             SetupError::Refused(error) | SetupError::Failed(error) => error,
         })
@@ -112,7 +112,7 @@ pub(super) fn probe(ring: &mut Ring, wake: &File, first: Duration) -> io::Result
     for _ in 0..2 {
         let poll = Sqe::poll_readable(reader.as_raw_fd());
         // SAFETY: a poll names no memory. The queue of a new ring has room for it.
-        unsafe { ring.push(&poll) }.map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        unsafe { ring.push(poll) }.map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
         // The poll waits in the kernel before the write wakes it.
         ring.submit(0)?;
         let start = clock.now();
@@ -120,7 +120,7 @@ pub(super) fn probe(ring: &mut Ring, wake: &File, first: Duration) -> io::Result
         let signaled = readable(wake, limit, clock)?;
         let delay = since(clock, start);
         // Run the deferred work, which posts the completion of the poll, and take it.
-        while !ring.ready() {
+        while ring.ready_len() == 0 {
             match ring.submit(1) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 result => drop(result?),

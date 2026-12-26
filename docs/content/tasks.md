@@ -1,21 +1,16 @@
 # Tasks
 
-`rsasync::task` runs local tasks: futures that one thread polls, and drops, only on itself. A task
-can hold `!Send` state, such as an `Rc`. rsasync is in development, and the tasks on this page are
-not in a published release yet. They need the `local` feature, which is on by default and turns on
-the `driver` and `std` features. Movable tasks also need the `movable` feature, which is on by default too.
+Choose where the task runs when you spawn it. A local task can keep an `Rc` across a wait.
+A movable task can resume on an idle worker. Its pending I/O stays with the driver that started it.
 
-A `LocalOwner` runs tasks with no driver and no other thread. On Linux, macOS, and Windows, the
-[runtime](runtime.md) gives each of its workers, and each call of its `block_on`, an owner with a
-driver, timers, and a generator. `task::generator` gives a task a generator of its own, and
-`Handle::spawn_on` spawns on a worker from any thread. A runtime with movable workers also runs
-movable tasks: `spawn_movable` gives a `Send` future to a pool of workers, and an idle worker of the
-pool can steal it.
+The default features include `local` and `movable`. Enabling `local` also enables `driver` and `std`.
+A [local owner](#run-tasks-on-a-local-owner) can run tasks on one thread without a driver.
+The [runtime](runtime.md) gives each worker and each `block_on` call a driver, timers and a generator.
+Use `task::generator` for a task's own generator.
 
 ## Where a task runs
 
-Where a task runs and whether its future is `Send` are two separate facts. A local task stays on
-its worker, also when its future is `Send`. Only a movable task moves between workers.
+A local task stays on its worker even if its future implements `Send`.
 
 | Spawn | Where the task runs | The future | The output |
 | --- | --- | --- | --- |
@@ -24,9 +19,9 @@ its worker, also when its future is `Send`. Only a movable task moves between wo
 | `spawn_movable(future)`, `handle.spawn_movable(future)` | Each movable worker can poll it, one at a time. An idle worker can steal it | `Send` | `Send` |
 | `spawn_movable_spread(future)` | As `spawn_movable`. On a movable worker, a parked worker makes the first poll ([where a spawned task starts](scheduling.md#where-a-spawned-task-starts)) | `Send` | `Send` |
 
-Each spawn gives a `JoinHandle` with the same [outcomes](#join-and-cancel), and each refusal gives
-the future back. [Spawn movable work](runtime.md#spawn-movable-work) gives the movable spawn, its
-refusals, and how the pool runs its tasks.
+A successful spawn returns a [`JoinHandle`](#join-and-cancel).
+A [refusal](#a-spawn-that-has-no-capacity) returns the future or factory.
+See [movable work](runtime.md#spawn-movable-work) for pool admission and scheduling.
 
 ## Run tasks on a local owner
 
@@ -39,9 +34,9 @@ refusals, and how the pool runs its tasks.
 4. When the root future gives its output, `block_on` cancels each task that is still live. It
    returns after each of them ended.
 
-The owner stays on the thread that made it. `LocalOwner::new` refuses with `Refused::Zero` for zero
-slots, `Refused::TooLarge` for more than 2^16, `Refused::Budget` with the `Exhausted` value of the
-budget, or `Refused::Allocation`.
+The owner stays on the thread that made it. `LocalOwner::new` gives a `task::Error`: `Zero` for zero
+slots, `TooLarge` for more than 2^16, `Budget` with the `Exhausted` value of the budget, or
+`Allocation`.
 
 ## A spawn that has no capacity
 
@@ -60,11 +55,12 @@ frees what it allocated, gives the slot and the charge back, and gives the futur
 | `NoOwner` | No `block_on` runs on this thread | Spawn from the root future or from a task |
 | `NoWorker` | `Handle::spawn_on` names no worker of the runtime | Use an index below `handle.workers()` |
 
-`SpawnRefused::into_future` gives the future back, so the caller can run it in place, keep it, or
-drop it.
+`SpawnRefused::into_inner` gives the future back, so the caller can run it in place, keep it, or
+drop it. The refusal of a `Send` future is `Send` and `Sync`, also when the future is not `Sync`. So
+`?` turns it into a `Box<dyn Error + Send + Sync>`.
 
-`spawn_local_waiting(future)` gives a future that waits for a free slot, and then spawns. The
-waiting spawns get the free slots first in, first out. It does not wait for budget units: for each
+`spawn_local_waiting(future)` gives a `WaitSpawn`, a future that waits for a free slot, and then
+spawns. The waiting spawns get the free slots first in, first out. It does not wait for budget units: for each
 other reason, it gives the same `SpawnRefused`.
 
 This example fills the one slot of an owner, and gets the refusal of a second spawn:
@@ -73,23 +69,23 @@ This example fills the one slot of an owner, and gets the refusal of a second sp
 use core::num::NonZeroU64;
 
 use rsasync::capacity::Budget;
-use rsasync::task::{LocalOwner, Outcome, Reason, spawn_local};
+use rsasync::task::{LocalOwner, Reason, spawn_local};
 
-let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-let mut owner = LocalOwner::new(&budget, 1)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+    let mut owner = LocalOwner::new(&budget, 1)?;
 
-let sum = owner.block_on(async {
-    let task = spawn_local(async { 2 + 2 }).expect("the owner has a free slot");
-    // The one slot is in use: the refusal gives the future back, with its reason.
-    let refused = spawn_local(async { 3 }).unwrap_err();
-    assert_eq!(refused.reason(), Reason::NoSlot);
-    let _future = refused.into_future();
-    match task.join().await {
-        Outcome::Completed(sum) => sum,
-        Outcome::Cancelled | Outcome::Panicked(_) | Outcome::OwnerFailed(_) => 0,
-    }
-});
-assert_eq!(sum, 4);
+    let sum = owner.block_on(async {
+        let task = spawn_local(async { 2 + 2 }).expect("the owner has a free slot");
+        // The one slot is in use: the refusal gives the future back, with its reason.
+        let refused = spawn_local(async { 3 }).unwrap_err();
+        assert_eq!(refused.reason(), Reason::NoSlot);
+        let _future = refused.into_inner();
+        task.await
+    });
+    assert_eq!(sum?, 4);
+    Ok(())
+}
 ```
 
 ## The stack that a spawn and block_on need
@@ -116,30 +112,33 @@ To read the size of a future, use `core::mem::size_of_val(&future)` before the s
 
 ## Join and cancel
 
-A `JoinHandle` observes the outcome of its task:
+A `JoinHandle` is a future of `Result<T, JoinError>`, so `task.await?` gives the output of the task:
 
-- `join()` gives a future of the `Outcome`. `join_blocking()` waits on the calling thread: use it on
-  another thread, never on the thread of the owner, which then cannot poll the task.
+- `join_blocking()` waits on the calling thread: use it on another thread, never on the thread of
+  the owner, which then cannot poll the task.
 - A drop of the join handle does not cancel the task. The task runs on, and the owner drops its
   output.
-- The outcome of a task stays in the channel of its join handle, charged to the budget, until the
-  join takes it or the handle drops.
-- A join sees the outcome only after the owner freed the memory, the charge, and the slot of the
-  task. The join frees the channel of the outcome before it returns. So a spawn after a join
-  finds all of them free, also on an owner with one task slot.
+- The output of a task stays in the channel of its join handle, charged to the budget, until the
+  handle gives it or drops.
+- The handle gives the output only after the owner freed the memory, the charge, and the slot of
+  the task. It frees the channel of the output before it returns. So a spawn after a join finds all
+  of them free, also on an owner with one task slot.
 - A join handle can move to another thread if the output can.
 
-`JoinHandle::cancel_handle` gives a `CancelHandle`, which works from each thread. Its `cancel`
-requests the cancel of the task. The owner drops the future at a poll boundary, never during a
-poll: at the start of the next poll, or after the poll that runs now. A cancel after the task ended
-does nothing.
+`task::select(left, right)` waits for the first of two futures and drops the other one. With
+`task::sleep(limit)?` on the right, it is the time limit of the left future. [Write a TCP service](service.md)
+uses it for both a time limit and a stop.
 
-| `Outcome` | When |
+`task.cancel()` requests the cancel of the task. `JoinHandle::cancel_handle` gives a `CancelHandle`,
+which can cancel the task from each thread. The owner drops the future at a poll boundary, never
+during a poll: at the start of the next poll, or after the poll that runs now. A cancel after the
+task ended does nothing.
+
+| `JoinError` | When |
 | --- | --- |
-| `Completed(output)` | The future gave its output |
 | `Cancelled` | A cancel was requested, or `block_on` ended: the owner dropped the future at a poll boundary |
 | `Panicked(panic)` | A poll of the future, or the drop of the future, panicked: the owner dropped the future. `Panic::into_payload` gives the payload |
-| `OwnerFailed(OwnerFailure)` | The owner dropped the future with no outcome, because `block_on` ended with a panic |
+| `OwnerFailed` | The owner dropped the future with no output, because `block_on` ended with a panic or its driver failed |
 
 When the root future panics, each live task ends with `OwnerFailed`, and the panic continues out of
 `block_on`. The owner can then run `block_on` again.

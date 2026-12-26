@@ -1,10 +1,9 @@
 # TCP on the driver
 
-This page is the reference for TCP on the io_uring driver, `rsasync::driver::Driver`: each
-operation, its result, and what happens when you drop, forget, or cancel its future.
-[Drive the I/O driver yourself](driver-only.md) tells how to start, turn, and end the driver. The
-same operations run on macOS, on the [kqueue backend](kqueue.md), and on Windows, on the
-[IOCP backend](iocp.md). Each backend page states its differences.
+Use the [driver](driver-only.md), a [local task](#use-tcp-from-a-task) or a [movable task](#use-tcp-from-a-movable-task).
+To give a stream to a crate that needs the traits of `futures-io` or `tokio::io`, use an [adapter](io-traits.md).
+Linux uses io_uring or [epoll](epoll.md). macOS uses [kqueue](kqueue.md). Windows uses [IOCP](iocp.md).
+On Windows, the driver also supports [Registered I/O](iocp.md#registered-io) for outbound connections.
 
 ## Operations
 
@@ -17,10 +16,11 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::connect(address, options)` | Nothing | `io::Result<TcpStream>`: a nonblocking stream to `address` | `Refused<()>` |
 | `Driver::accept(&mut listener)` | The listener | `io::Result<(TcpStream, SocketAddr)>`: the stream and the address of its peer | `Refused<()>` |
 | `Driver::recv(&mut stream, backing)` | The read half | `(io::Result<usize>, Backing)`: the count, and the buffer with the bytes after its earlier bytes | `Refused<Backing>`, with the buffer |
-| `Driver::recv_selected(&mut stream)` | The read half | `io::Result<Backing>`: the buffer that the kernel selected from the pool of `Driver::provide`, with the bytes. With no free buffer, it waits until one returns ([Driver-only use](driver-only.md#receive-with-no-buffer-while-you-wait)) | `Refused<()>`, also with `Reason::Buffers` when the driver has no pool |
+| `Driver::recv_selected(&mut stream)` | The read half | `io::Result<Backing>`: the buffer that the kernel selected from the pool of `Driver::provide`, with the bytes. When each slot is in use, [the budget pays for the buffer](driver-only.md#receive-with-no-buffer-while-you-wait) | `Refused<()>`, also with `Reason::Buffers` when the driver has no pool |
 | `Driver::send(&mut stream, lease)` | The write half | `(io::Result<usize>, Lease)`: the count, and the lease | `Refused<Lease>`, with the lease |
 | `Driver::send_all(&mut stream, lease)` | The write half | `(io::Result<usize>, Lease)`: the length of the lease, and the lease. See [Send each byte](#send-each-byte) | `Refused<Lease>`, with the lease |
 | `Driver::send_vectored(&mut stream, regions)` | The write half | `(io::Result<usize>, Regions)`: the count across the regions, and the regions. See [Send several regions](#send-several-regions) | `Refused<Regions>`, with the regions |
+| `Driver::send_zero_copy(&mut stream, lease)`, `Driver::send_vectored_zero_copy(&mut stream, regions)` | The write half until the send result | Two futures for the [count and the buffer release](#request-a-zero-copy-send). Linux only | `Refused<Lease>` or `Refused<Regions>`, with the payload |
 | `Driver::shutdown_write(&mut stream)` | The write half | `io::Result<()>`. See [Half-close](#half-close) | `Refused<()>` |
 | `Driver::close(stream)` | Takes the stream | `Closed` | `Refused<TcpStream>`, with the stream |
 | `Driver::close_listener(listener)` | Takes the listener | `Closed` | `Refused<TcpListener>`, with the listener |
@@ -32,6 +32,8 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::peer_addr(&stream)`, `Driver::local_addr(&stream)` | Nothing | `io::Result<SocketAddr>`, at once. See [The addresses of a stream](#the-addresses-of-a-stream) | None |
 | `Driver::set_send_limits(&mut writer, limits, &budget)` | Nothing | `()`, at once: the stream has a send queue. See [Send in order through a queue](#send-in-order-through-a-queue) | `Refused<()>` |
 | `Driver::admit(&mut writer, lease)` | Nothing | `u64`, at once: the offset after the last byte of the lease | `Refused<Lease>`, with the lease |
+| `Driver::admit_file(&mut writer, range)` | Nothing | `u64`, at once: the offset after the last byte of a range of a file. On Linux and macOS. See [Send a file](#send-a-file) | `Refused<FileRange>`, with the range |
+| `Driver::install_send_keys`, `Driver::install_receive_keys`, `Driver::admit_record`, `Driver::received_record` | Nothing | At once. On Linux, with the feature `ktls`. See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) | `Refused<Lease>` of `admit_record`, with the lease |
 | `Driver::accepted(&writer)` | Nothing | `io::Result<Accepted>`, at once, with no system call | None |
 | `Driver::poll_room(&mut writer, len, cx)`, `Driver::poll_settled(&mut writer, end, cx)` | Nothing | `Poll<io::Result<()>>` | None |
 
@@ -46,6 +48,10 @@ queue stays full), `Resource` (the driver does not own the socket), or `Buffers`
 one time. A receive and a send take the stream or its half: `driver.recv(&mut stream, ...)` and
 `driver.recv(reader, ...)` are the same operation.
 
+`ReadHalf` and `WriteHalf` are unsized types, so `mem::swap` cannot exchange the halves of two
+sockets. A generic function that takes a half needs the `?Sized` bound, for example
+`fn send_it<W: AsMut<WriteHalf> + ?Sized>(writer: &mut W)`.
+
 ## Bind and listen
 
 `Driver::bind` makes a nonblocking socket, sets its options, binds it, and listens on it. On
@@ -58,6 +64,29 @@ Where the kernel has the bind and listen operations of io_uring (Linux 6.11 and 
 runs them, and the future is ready after the next turn. On an earlier kernel, the driver makes
 the system calls, and the future is ready at once. The driver finds the operations with a probe
 of the ring when it starts, not from the kernel version.
+
+### Accept a burst of connections
+
+Single accept is the default. To request multishot, use
+`Config::new().accepts(Shot::Multi)` from `rsasync::driver`.
+Pass the configuration to `Driver::new` or `Runtime::builder().driver(...)`.
+Read [`Report::accepts()`](capability-report.md) to check the mode.
+
+A local io_uring driver first accepts one connection. If Linux reports more waiting connections,
+the next accept can drain a burst without waiting for a new arrival.
+The driver reads the peer address of each connection with `getpeername` at delivery.
+If that lookup fails, the accept returns the OS error.
+Movable sockets, controlled delivery and drivers without the required kernel flags use single accepts.
+
+The driver allocates one queue for all its TCP listeners when it enables multishot.
+It reserves one descriptor per completion slot and one for the final result.
+With the default ring, allow 513 extra open descriptors and 2,052 bytes for their numbers.
+While one listener uses the queue, the other listeners use single accepts.
+
+A full queue leaves later arrivals in the kernel backlog.
+If the driver has no stream slot, accept returns `OutOfMemory` and keeps the connection.
+Release a stream before accepting again. A dropped accept leaves the connections in order.
+Closing the listener closes each connection that no caller took.
 
 ## The addresses of a stream
 
@@ -89,6 +118,9 @@ reads each one back, with the value of the kernel.
 | `reuse_port` | `SO_REUSEPORT` | Sockets of one user can bind the same address, and the kernel spreads the connections between them |
 | `close` | `SO_LINGER` | `Close::Reset`: each later close of the stream, also at a drop, resets the connection. `Close::Orderly`: a close gives the peer the end of the stream. `options` gives `None` for a linger with a time other than 0, which the runtime never sets. See [A close that resets](#a-close-that-resets) |
 
+An accepted stream takes `no_delay` and `keepalive` from its listener on Linux and macOS, so set them there and
+save a call for each stream. Set `close` on each stream: on macOS, a stream does not take it from its listener.
+
 Linux takes a buffer size of at most `net.core.wmem_max` (send) or `net.core.rmem_max`
 (receive), and it doubles the value for its own bookkeeping. So `options` gives twice the value
 that you set, when that value is not above the limit. macOS and Windows keep the value.
@@ -102,8 +134,9 @@ kernel as it takes, and the driver sends the rest itself. Its future gives the l
 - After `cancel()`, the future gives the count of the bytes that went before the cancel took
   effect, or `ECANCELED` if none went.
 - If the stream fails after some bytes, for example at a reset of the peer, the future gives a
-  `WriteFailed` with the exact count of the bytes that went. If no byte went, it gives the error of
-  the kernel.
+  `WriteFailed` with the exact count of the bytes that went. Its `io::Error` has the kind of the
+  kernel error, such as `ErrorKind::ConnectionReset`. If no byte went, it gives the error of the
+  kernel.
 - A drop of the future does not stop the send. It runs on until each byte went or it failed, and
   the next send of the stream starts after it. If it fails, the write direction fails, and the next
   send gives the count, as [A failed write direction](#a-failed-write-direction) tells.
@@ -113,93 +146,219 @@ It then takes the result of the send, which has ended by then, with no wait. A r
 and count you do not need goes through the send queue instead, with no future for each send: see
 [Send in order through a queue](#send-in-order-through-a-queue). On a local stream:
 
-<!-- The same text as the doctest of `rsasync::local::TcpStream::send_all`. Edit both. -->
 ```rust
 use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
 
-let runtime = Runtime::builder().build()?;
-runtime.block_on(async {
-    let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
-    let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
-    let (mut server, _peer) = listener.accept()?.await??;
-    let mut client = connect.await??;
-    let (mut read, mut write) = server.split();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().build()?;
+    runtime.block_on(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+        let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
+        let (mut server, _peer) = listener.accept()?.await??;
+        let mut client = connect.await??;
+        let (mut read, mut write) = server.split();
 
-    // The server sends the response to the first request, and receives the second request while
-    // the send runs. It then takes the result of the send, which ended.
-    client.send_all(Lease::from(b"one".to_vec()))?.await?.0?;
-    let request = read.recv_selected()?.await??;
-    let send = write.send_all(Lease::from(request))?;
-    client.send_all(Lease::from(b"two".to_vec()))?.await?.0?;
-    let next = read.recv_selected()?.await??;
-    let (sent, _lease) = send.await?;
-    assert_eq!((sent?, next.bytes()), (3, &b"two"[..]));
+        // The server sends the response to the first request, and receives the second request while
+        // the send runs. It then takes the result of the send, which ended.
+        client.send_all(Lease::from(b"one".to_vec()))?.await?.0?;
+        let request = read.recv_selected()?.await??;
+        let send = write.send_all(Lease::from(request))?;
+        client.send_all(Lease::from(b"two".to_vec()))?.await?.0?;
+        let next = read.recv_selected()?.await??;
+        let (sent, _lease) = send.await?;
+        assert_eq!((sent?, next.bytes()), (3, &b"two"[..]));
 
-    let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
-    assert_eq!(&buffer.bytes()[..received?], b"one");
-    Ok::<(), Box<dyn std::error::Error>>(())
-})??;
+        let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+        assert_eq!(&buffer.bytes()[..received?], b"one");
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
 ```
 
 ## Send several regions
 
 `Driver::send_vectored` sends the bytes of several leases, in order, in one operation, with no copy
 that joins them. `Regions` owns the leases and the array that names them for the kernel. Make it
-one time and use it again, so that each send allocates nothing.
+one time and use it again, so that each send allocates nothing. `into_leases` gives its leases back.
 
-The count can end inside a region. `Regions::advance` then drops each region that went and makes
-the region that went in part a view of its rest, with no copy, so the next send continues the
-stream:
+The count can end inside a region. On Linux and macOS, one operation takes only the first 1,024
+regions. `Regions::advance` then drops each region that went and makes the region that went in part
+a view of its rest, with no copy, so the next send continues the stream:
 
-<!-- The same text as the doctest of `rsasync::driver::WriteFailed`. Edit both. -->
 ```rust
 use rsasync::buffer::Lease;
-use rsasync::driver::Regions;
+use rsasync::driver::{Driver, Regions, TcpStream};
 
-let mut regions = Regions::with_capacity(3);
-regions.push(Lease::from(b"HTTP/1.1 200 OK\r\n".to_vec()));
-regions.push(Lease::from(b"content-length: 5\r\n\r\n".to_vec()));
-regions.push(Lease::from(b"hello".to_vec()));
-while !regions.is_empty() {
-    let send = driver.send_vectored(&mut stream, regions)?;
-    let (sent, back) = run(&mut driver, send)??;
-    regions = back;
-    regions.advance(sent?);
+fn respond(driver: &mut Driver, stream: &mut TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    let mut regions = Regions::with_capacity(3);
+    regions.push(Lease::from(b"HTTP/1.1 200 OK\r\n".to_vec()));
+    regions.push(Lease::from(b"content-length: 5\r\n\r\n".to_vec()));
+    regions.push(Lease::from(b"hello".to_vec()));
+    while !regions.is_empty() {
+        let send = driver.send_vectored(stream, regions)?;
+        let (sent, back) = driver.block_on(send)??;
+        regions = back;
+        regions.advance(sent?);
+    }
+    Ok(())
 }
 ```
 
 A vectored send is a send of the write direction: it waits for the sends before it, and the rules
 for a dropped send apply to it.
 
+## Request a zero-copy send
+
+Use `send` by default. On Linux, check [`Feature::ZeroCopySend`](capability-report.md) before requesting zero-copy.
+The kernel or device can still copy data. [epoll](epoll.md#zero-copy-sends) support is experimental and has no measured threshold.
+
+On io_uring, consider zero-copy for a kernel send of at least 65,536 bytes.
+The table compares host CPU time per byte for one TCP flow between two hosts on Linux 7.0.
+Each ratio divides the cost of `send` by the cost of zero-copy. Values above 1 favor zero-copy.
+The ranges cover ARM64 and x86_64.
+
+| Bytes of one send | Ordinary buffer | Buffer of the registered pool |
+| ---: | --- | --- |
+| 8,192 or less | 0.6 to 0.8: a loss | 0.7 to 0.9: a loss |
+| 16,384 to 24,576 | 0.9 to 1.1: no clear change | 1.0 to 1.4: no certain gain on x64 |
+| 32,768 | 1.2 to 1.3: a gain, certain only on ARM64 | 1.3 to 1.5: a gain, certain only on ARM64 |
+| 65,536 | 1.8 to 1.9 | 2.2 to 2.3 |
+
+Count the bytes of one kernel send across all regions.
+With 16 regions of 4,096 bytes, the ratio for `send_vectored_zero_copy` was 1.3 to 1.8.
+Use copy sends on loopback. The kernel copies those bytes anyway.
+
+A zero-copy send has two events. The send result gives the count and frees the write direction.
+The release returns the buffer when the kernel stops using it. This can require an acknowledgment from the peer.
+
+1. Call `let (sent, release) = driver.send_zero_copy(&mut stream, lease)?;`.
+   For several regions, call `send_vectored_zero_copy`. A local task calls the same methods on the
+   stream or on its write half.
+2. Drive `sent` to get the count of the bytes that went, or the error. A send can go in part, as
+   `send` does. You can now send again: the bytes keep the order of the sends.
+3. Drive `release` for the copy report and the payload: `let (usage, lease) = release.await?;`.
+   Drop `release` to discard both. The driver then drops the payload after the kernel releases it.
+
+The [`SendUsage`](udp.md#request-a-zero-copy-send) of the release is that of a UDP send. On a
+stream, `Copied` does not prove a copy. Linux can put the bytes of a send in the packet buffer of
+an earlier zero-copy send, and it then sets the copy flag of the later release. Until
+the caller takes or drops `release`, the payload keeps its pool slot and its charge. So a pool
+whose slots all wait for a release gives no slot, and the next send waits for a release.
+
+- A send reserves two operation slots, until its release. With no free slot, the call refuses with
+  `Reason::Operations` and gives the payload back.
+- A failed or cancelled send has its release too. A send that a cancel ends before its submission
+  gives `SendUsage::NoNotice` and the payload at once.
+- A dropped send runs on, and a dropped send that fails or goes in part fails the write direction
+  ([A failed write direction](#a-failed-write-direction)). Its release still gives the payload.
+- `Driver::release_stream` refuses with `Reason::Busy` while a release is pending.
+- Close does not wait for a release. See [Close with a pending release](#close-with-a-pending-release).
+- Use ordinary sends for Unix-domain streams. On epoll, also use them for adopted TCP descriptors.
+- On `Reason::Unsupported`, take the payload with `into_inner()`. Use `send` or `send_vectored`.
+
+### Close with a pending release
+
+A release of a TCP send waits for the peer, and no cancel ends that wait. So a close does not wait
+for it. After each operation of the stream ended, the close ends the write side and returns its
+report. The peer reads each byte and then the end of the stream. The driver keeps the descriptor
+and each payload until the last release.
+
+The driver gives the stream one drain limit after the close. A stream that got a release since
+its last limit gets a new limit, so a peer that still acknowledges bytes gets each byte. After one
+full limit with no release, the driver resets the connection. Each release then comes with no
+peer, and the peer gets a reset in place of the bytes that it did not read. That is at most two
+limits after the last release.
+
+| Setting or result | Use |
+| --- | --- |
+| `Config::drain_limit(limit, suspend)` | The drain limit, and the suspend rule of the native clock that counts it. The default is 5 s on the clock that pauses with the system. A runtime sets it to its grace period |
+| `Turn::deadline()` | The earliest drain limit of a socket that still waits, or `None`. Turn the driver at that instant |
+| `Closed::pending_releases()` | On Linux, the number of releases still pending when close returned |
+| `Teardown::detached()`, `Teardown::resets()` | The closes that returned with a pending release, and the resets that ended such a wait |
+
+- A reset is not a release. Each payload stays with the driver until the notice of the kernel.
+- `Driver::teardown` waits for no peer. It resets each stream that still waits for a release.
+- The driver resets only in a turn. With the driver alone, wait at most until `Turn::deadline()`.
+- In a runtime, the drain limit is the [grace period](runtime.md#start-a-runtime). A worker wakes
+  for it. `WorkerShutdown::detached()` and `WorkerShutdown::resets()` count the closes and the
+  resets of each worker.
+- [UDP close](udp.md#close) waits up to one drain limit for its releases.
+
+A refused budget also resets. When a budget refuses the memory of a send queue or of a movable
+operation with `Reason::Budget`, the driver of that call resets the streams that wait, oldest first.
+It stops when the payloads of their pending releases hold the bytes of the refused charge. The
+call still refuses. Each release then comes with no peer, and a payload that holds a charge of
+the budget gives it back. Call again after those releases.
+
+- Each refused call resets streams for its own charge. Do not call again in a loop with no wait.
+- A drain limit after the last instant of the clock never comes. Only a refused budget and the
+  teardown reset such a stream.
+
 ## Send in order through a queue
 
-A protocol binding often has the next output before the kernel took the earlier output, for
-example the next response of a connection. A send queue takes owned regions in stream order, with
-no future for each one, and the driver sends them, also when the caller makes no call. The caller
-reads the exact count of the bytes that the kernel took, for example to count the plaintext of
-complete TLS records.
+Use a queue to admit the next response while the previous send runs.
+The driver sends the regions in order. You need no future for each region.
+`accepted` counts bytes that the kernel took. The peer can still have unread data.
 
 A local stream has the same calls with no driver argument: `TcpStream::set_send_limits(limits)`
 charges the budget of its owner, and `TcpStream::admit(lease)`, `accepted`, `room`, and `settled`
-follow the steps below. On io_uring, the queue of a local stream sends one waiting region with no
-operation slot.
+follow the steps below. On io_uring, an empty local queue first tries a nonblocking send.
+A full send uses no queue entry. After a short send, only the remaining bytes enter the queue.
+The queue sends one waiting region without an operation slot.
+
+Before you close a stream, call `stream.settled(end).await` if the last reply must reach the kernel.
+Use the final offset from `admit`. A peer can finish sending requests while it still waits for replies.
+A close cancels any send that still runs.
 
 1. Call `Driver::set_send_limits(&mut stream, limits, &budget)` one time. `SendLimits` holds the
    most regions and the most bytes that the queue holds: the regions that did not go in full, and
-   the bytes that the kernel did not take. The queue charges its memory to `budget`, also its
-   arrays for the regions, so an admission and a send allocate nothing.
+   the bytes that the kernel did not take. `SendLimits::default()` gives 16 regions and 1 MiB. The
+   queue charges its memory to `budget`, also its arrays for the regions, which take 96 bytes for
+   each region. Only a gathered zero-copy send needs an extra array.
 2. Call `Driver::admit(&mut stream, lease)` for each region. It returns at once with the offset
-   after the last byte of the region, counted from the first byte that the queue admitted. The
-   driver keeps the lease until the kernel took its last byte, and then drops it.
+   after the last byte of the region, counted from the first byte that the queue admitted. An offset confirms admission. A send can still fail, even during admission.
 3. Read the progress with `Driver::accepted(&stream)`: `Accepted::bytes` counts the bytes that
    the kernel took, and `Accepted::error` gives the error that failed the write direction. A
    region went in full when `bytes` reaches its offset.
 4. To wait, poll `Driver::poll_room(&mut stream, len, cx)` for room for a region of `len` bytes,
    or `Driver::poll_settled(&mut stream, end, cx)` until `bytes` reaches `end`. A wait submits
-   nothing, and a drop of it changes nothing: the queue sends on.
+   nothing, and a drop of it changes nothing: the queue sends on. In your own loop, poll it after
+   each turn and before `Driver::wait`, because a turn can end the last send.
+
+On io_uring, set `zero_copy_bytes_min: NonZeroUsize::new(65_536)` in the `SendLimits` of a stream that sends large regions. Its queue then selects [zero-copy sends](#request-a-zero-copy-send).
+The setting also applies if the driver falls back to [epoll](epoll.md#zero-copy-sends). Measure your workload before you enable it there.
+The queue counts bytes in one kernel send. A single large region goes alone and can use a registered buffer.
+Small regions already waiting can reach the threshold together. An idle queue sends immediately without waiting for more regions.
+
+The send result advances `accepted` and permits the next send. The driver keeps each accepted region until its release notice.
+After a partial send, the unsent suffix goes first.
+
+Between two hosts on Linux 7.0, an io_uring sender that admitted regions of 65,536 bytes used 1.8 times
+less CPU for each byte on ARM64, and 3.5 times less from the registered pool. On x64 the estimate
+was 1.5 to 1.6 times, and the measurement proved only that the setting is no loss there.
+
+`Accepted::zero_copy_bytes` counts the bytes that the kernel released with no copy. `Accepted::copied_bytes` counts the bytes
+that it released with its copy flag, which [does not prove a copy](#request-a-zero-copy-send) on a stream. So the first count is a lower bound.
+
+The setting is off by default, because it changes what a close gives. The kernel sends the bytes
+of a copy send after the close, also after the end of the process. The driver owns the region of a
+zero-copy send until the peer acknowledges its bytes. So a teardown of the driver, or a drop of
+the runtime, resets a stream with such bytes, and the peer loses them. With this setting, end the
+runtime with `shutdown`, which waits one grace period for the releases. To be sure of each byte,
+half-close the stream and wait for the end of the stream of the peer before the close.
+
+| Fact | Detail |
+| --- | --- |
+| Setting | `SendLimits::zero_copy_bytes_min`, for one stream. The default is `None` for copy sends only. |
+| Where it applies | The stream belongs to a driver or to a local task. The driver reports `Feature::ZeroCopySend` and the TCP peer has no loopback address. On epoll, the driver must also know the send counter and enable `SO_ZEROCOPY`. |
+| Smaller regions | A gather stops before the next large region. Below the threshold, it uses a copy send |
+| Operation slots | Each zero-copy send holds two slots until release. The queue uses copy sends when half or more of the slots are in use |
+| Memory | A gathered zero-copy send charges one array of leases to the queue budget until release. A budget or allocation refusal selects a copy send |
+| Close | A close with a region that waits for its release follows [Close with a pending release](#close-with-a-pending-release) |
 
 The driver keeps one send of the kernel in flight for each stream. It gathers the regions that
 wait, with no copy, in one vectored send of at most 1,024 regions. After a short send, the next
@@ -208,11 +367,12 @@ one socket in flight could run out of order on io_uring, so the driver never has
 
 | Case | Result |
 | --- | --- |
-| The queue has no room for the region | `Refused` with `Reason::Full`, with the lease. Wait for room, then admit it again |
-| The write direction failed | `Refused` with `Reason::Failed`, with the lease. `accepted` gives the error and the bytes that went |
+| The queue has no room | `Reason::Full` returns the lease. Wait for room before you try again. |
+| The region exceeds the byte limit or its end exceeds `u64::MAX` | Admission returns the lease with `Reason::Full`. The wait returns `InvalidInput`. Split the region or use a new stream when offsets run out. |
+| The write direction failed | `Reason::Failed` returns the lease. A wait for room returns the error. A wait for an accepted offset still succeeds. |
 | Another send of the direction runs or waits, or the close started | `Refused` with `Reason::Busy`, with the lease |
 | The stream has no send queue | `Refused` with `Reason::Unsupported` |
-| A lease with no byte | Accepted at once, with no send |
+| An empty lease | The driver checks the limits first. On success, it returns the current offset without sending. |
 
 While the queue holds bytes, it owns the write direction: `send`, `send_all`, `send_vectored`, and
 `shutdown_write` refuse with `Reason::Busy`, so the bytes of the stream keep the order of the
@@ -222,6 +382,70 @@ A send error, for example a reset of the peer, fails the write direction. The co
 the bytes before the error went, and no later byte goes. Each wait that is not ready gives the
 error. A close cancels the send in flight, waits for its end, drops each region that did not go in
 full, and does not wait for the peer.
+
+### Send a file
+
+Admit a range of a file to send its bytes in order with your regions, for example the body of a
+response after its head. The stream needs a send queue. The driver needs a
+[blocking service](blocking-service.md), which a runtime has by default. Linux and macOS have this
+call. On Windows, read the file and admit the buffers.
+
+```rust
+use std::error::Error;
+use std::path::Path;
+
+use rsasync::buffer::Lease;
+use rsasync::driver::OpenOptions;
+use rsasync::local::{File, TcpStream};
+
+/// Sends the head of a response, and then the file at `path` as its body.
+async fn respond(stream: &mut TcpStream, path: &Path) -> Result<(), Box<dyn Error>> {
+    let file = File::open(path, OpenOptions::new().read(true))?.await??;
+    let len = file.len()?.await??;
+
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\r\n");
+    stream.admit(Lease::from(head.into_bytes()))?;
+    let end = stream.admit_file(file.range(0..len)?)?;
+    // The queue sends with no wait too. This wait gives an error of the file or of the peer.
+    stream.settled(end).await?;
+    Ok(())
+}
+```
+
+Make the range from the file that you have:
+
+| File | Range |
+| --- | --- |
+| A file of a task | `local::File::range(0..len)` or `movable::File::range(0..len)` |
+| A file of a driver | `Driver::file_range(&file, 0..len)` |
+| Each other descriptor of a regular file, for example a `std::fs::File` | `driver::FileRange::new(Arc::new(file), 0..len)` |
+
+To send one file on many streams, clone the range or share the `Arc`.
+
+| Fact | Detail |
+| --- | --- |
+| Offsets | The range goes after each byte that the queue admitted before it, and before each later one. `accepted` and `settled` count its bytes, as the bytes of a region |
+| Copies | On Linux, the kernel sends the bytes from the file (`sendfile`), and your process copies none of them. On macOS, the job reads the bytes and sends them (see [Stream sends](kqueue.md#stream-sends)) |
+| Threads | A read of a file can block its thread, so the bytes go in jobs of the blocking service (`Call::SendFile`). A job starts when the socket has room, and sends at most 4 MiB. A slow peer holds no thread and no job slot |
+| Jobs | One driver runs at most 4 of these jobs at one time, and its other ranges wait. The drivers of a runtime share one service, by default of 4 threads and 64 jobs. If its other jobs must not wait behind the reads of a slow disk, set `threads` and `jobs` above 4 for each worker that sends files |
+| Limits | A range uses one of `SendLimits::regions` and none of `SendLimits::bytes`, because its bytes stay in the file. Wait for its room with a length of 0 |
+| Memory | The first range of a stream charges a list of its ranges to the budget, for the life of the stream. No later step needs memory from the budget |
+| The descriptor | The range keeps the descriptor open until its last byte went, also after the close of the file. It does not use the position of the file |
+| Writes to the file | Do not change the file until the peer has the bytes. The peer can get the bytes of a later write |
+
+A refusal gives the range back. It has the reasons of `admit`, `Reason::Blocking` with no blocking
+service, and for the first range of a stream `Reason::Budget` or `Reason::Allocation`. A file with
+[direct I/O](files.md#direct-io) gives no range: `file.range(...)` gives an error of the kind
+`Unsupported`.
+
+After the admission, an error fails the write direction. `accepted`, `room`, and `settled` give it:
+
+| Error | Cause |
+| --- | --- |
+| `ENODATA` (61 on Linux, 96 on macOS) | The file ends before the range. The peer waits for the missing bytes, so no later byte can take their place. Close the stream |
+| `EPIPE` or `ECONNRESET` | The peer closed the stream. No signal comes to your process |
+| `EIO` | The file system gave it, or the blocking service stopped |
+| Another error of the system, for example `EINVAL` | The descriptor is not a regular file |
 
 ## Half-close
 
@@ -235,21 +459,19 @@ after a message that was cut.
 
 ## One operation for each direction
 
-The future of an operation borrows its direction exclusively: the read half, the write half, or
-the listener. A half has no `Clone`. So when you start an operation, no future of an earlier
-operation in that direction exists: you dropped it, or you forgot it with `mem::forget`.
+An operation borrows its direction exclusively. A stream can send and receive at the same time.
+If you drop or forget the future, the next operation in that direction waits for the previous one to end.
 
-A dropped or forgotten future ends your interest, not the operation. The direction stays busy until
-the kernel ends the operation. An operation that you start before then waits, and the driver
-starts it after that end, so the bytes stay in order. A receive or an accept that waited and whose
-future dropped never ran, so it ends with no effect, and the next one takes its place. A send is
-not cancelled: a send that waits and whose future dropped still runs. A send that you start after
-it waits behind it, and the sends run in the order that you started them. Each waiting operation
-holds its own operation slot, so the operation table (`Config::operations`) bounds the waiting
-operations. A full table gives `Reason::Operations`, and no other refusal comes from this rule.
+- A waiting receive or accept that loses its future ends without starting.
+- A dropped send keeps its place, even when the task moves to another worker.
+- Each waiting operation uses a slot. A full table returns `Reason::Operations`. Set the limit with `Config::operations`.
 
-The poll form of a selected receive, `poll_recv_selected` of a local or a movable stream, has no
-future. The stream holds that receive, and each other receive of the stream ends it first. See
+Local stream sockets can share a pool slot across several receives with
+[incremental stream buffers](driver-only.md#use-incremental-stream-buffers).
+Each receive gives an exclusive region. A view of that region keeps the whole slot alive.
+
+The poll forms `poll_recv_selected` and `poll_recv` of a local or a movable stream have no future. The
+stream holds that receive, and each other receive of the stream ends it first. See
 [Share one stream among tasks](#share-one-stream-among-tasks).
 
 ## Dropped, forgotten, and cancelled operations
@@ -260,7 +482,7 @@ No byte and no connection is lost. These rules apply:
 | --- | --- | --- |
 | Receive | The driver asks the kernel to cancel. The bytes that the receive got before the cancel took effect stay with the stream, in the receive's own buffer. The next receive gives them before it submits: `recv` copies as many as fit its buffer, and the stream keeps the rest; `recv_selected` gives that buffer. An error of the receive also stays, and the next receive gives it. Close releases the bytes that no receive took. A dropped `recv_selected` asks for no cancel when the stream has a [multishot receive](driver-only.md#one-multishot-receive-for-each-stream) (`Shot::Multi`, the default on io_uring) or is a [movable stream](#use-tcp-from-a-movable-task): the next `recv_selected` takes its bytes with no submission. So a protocol can drop a selected receive at the end of each call and lose nothing. With `Shot::Single`, the drop asks for a cancel, and the next receive submits again | The future gives the original buffer with the bytes that came before the cancel took effect, with no copy, or `ECANCELED` |
 | Send, send of each byte, vectored send, and half-close | The operation is not cancelled, and a send of each byte sends each byte. If a send sends all its bytes, it reports nothing. If it fails, sends only part of its bytes, or was cancelled, the write direction fails: see below | The future gives the lease or the regions with the exact count, or `ECANCELED`. The direction stays usable. On Windows, the kernel ends a send that runs: the cancel waits for that end, also while the peer does not read. To stop such a send at once, close the stream: see [IOCP backend](iocp.md#differences-from-linux) |
-| Accept | The driver asks the kernel to cancel. A connection that the accept took before the cancel took effect stays with the listener, and the next accept gives it, with its peer address, before it submits. Close of the listener closes it | The future gives the connection that the accept took before the cancel took effect, or `ECANCELED` |
+| Accept | The listener keeps each [accepted connection](#accept-a-burst-of-connections) in order, with its peer address. The next accept takes the first one. Listener close releases the rest. | The future gives the connection if delivery won the race, or `ECANCELED`. The listener keeps any remaining connections. |
 | Connect | The driver asks the kernel to cancel. A connection that completes after the drop is closed at its end, so no descriptor stays open, and the peer reads the end of the stream | The future gives the stream that the connect made before the cancel took effect, or `ECANCELED` |
 | Bind | The driver asks the kernel to cancel, and it closes the listener that the bind made | The future gives the listener that the bind made before the cancel took effect, or `ECANCELED` |
 
@@ -274,7 +496,8 @@ After a dropped send fails or sends only part of its bytes, you no longer know t
 stream. The next send does not submit. It gives an `io::Error` whose payload is `WriteFailed`, with
 `WriteFailed::sent()`: a `SendCount`, the count of the bytes that the dropped sends sent, from the
 first byte of the first send whose result no future took. Each later send gives `WriteFailed` with
-`SendCount::Settled`. Close the stream.
+`SendCount::Settled`. The kind of each of these errors is the kind of the kernel error that ended the
+dropped send, or `ErrorKind::Other` when no error ended it. Close the stream.
 
 | `SendCount` | Meaning for you |
 | --- | --- |
@@ -284,40 +507,42 @@ first byte of the first send whose result no future took. Each later send gives 
 
 A next send that succeeds shows that each earlier dropped send sent all its bytes.
 
-<!-- The same text as the doctest of `rsasync::driver::Regions`. Edit both. -->
 ```rust
 use rsasync::buffer::Lease;
-use rsasync::driver::WriteFailed;
+use rsasync::driver::{Driver, TcpStream, WriteFailed};
 
-let next = driver.send(&mut stream, Lease::from(b"next".to_vec()))?;
-let (result, _lease) = run(&mut driver, next)??;
-match result {
-    Ok(_) => {} // Each earlier dropped send sent all its bytes.
-    Err(error) => match WriteFailed::of(&error) {
-        // `failed.sent()` gives the count of the bytes of the dropped sends. Close the stream.
-        Some(failed) => eprintln!("{failed}"),
-        None => return Err(error.into()),
-    },
+fn send_next(driver: &mut Driver, stream: &mut TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    let next = driver.send(stream, Lease::from(b"next".to_vec()))?;
+    let (result, _lease) = driver.block_on(next)??;
+    match result {
+        Ok(_) => {} // Each earlier dropped send sent all its bytes.
+        Err(error) => match WriteFailed::of(&error) {
+            // `failed.sent()` gives the count of the bytes of the dropped sends. Close the stream.
+            Some(failed) => eprintln!("{failed}"),
+            None => return Err(error.into()),
+        },
+    }
+    Ok(())
 }
 ```
 
-`run` is the helper of [Accept, receive, and send on TCP](driver-only.md#accept-receive-and-send-on-tcp).
-
 ## Close
 
-`Driver::close` takes the stream, so no future of its operations exists. The close then:
+`Driver::close` takes the stream. It ends waiting operations immediately and requests cancellation of each running operation, including dropped sends.
+It waits for their terminal events, releases unread data and closes the socket.
+[Zero-copy releases](#close-with-a-pending-release) can still be pending.
 
-1. Asks the kernel to cancel each operation that runs on the stream, a dropped send too, with one
-   cancel request for each operation, by the operation's own identity. An operation that waits
-   behind it never ran, so the close ends it at once.
-2. Waits until the kernel ends each operation. It does not wait for the peer, so the close returns
-   while the peer neither reads nor sends.
-3. Releases the bytes that no receive took, and closes the socket.
+Dropping a send future does not cancel its send. Moving the task to another worker does not stop the first driver.
+If the first completion still waits when close cancels a second send, only the first send can contribute bytes.
+If the first driver published the result earlier, the second send can also transfer bytes before cancellation.
 
-Its future gives `Closed`. `Closed::sent()` gives the `SendCount` of the dropped sends:
-`SendCount::Sent(n)` when a send that the close cancelled, or a failed send, owes that count, and
-`SendCount::Unknown` when the close aborted a send on IOCP. It gives `SendCount::Settled` when no
-send owes a count, also when a send already gave the count with `WriteFailed`.
+Check `Closed::sent()` for progress. This count cannot confirm that the peer processed a message.
+
+| Result | Meaning |
+| --- | --- |
+| `SendCount::Sent(n)` | A failed or cancelled send left a count. Dropped sends transferred `n` bytes in total since the last report. |
+| `SendCount::Settled` | No count remains due. A previous `WriteFailed` can already have reported the bytes. |
+| `SendCount::Unknown` | [IOCP](iocp.md#differences-from-linux) aborted a running send without an exact count. |
 
 `Driver::close_listener` cancels the accept that runs, waits until it ends, closes each connection
 that no accept took, and closes the socket.
@@ -326,15 +551,21 @@ that no accept took, and closes the socket.
 
 A peer reads the end of the stream after an orderly close. When the connection has no clean end,
 for example when a response did not go out in full, the peer must not read that end as the end of
-a message. Set `TcpOptions { close: Some(Close::Reset), .. }` with `set_options` before the close,
-here on a `driver` and its `stream`:
+a message. Set `TcpOptions { close: Some(Close::Reset), .. }` with `set_options` before the close:
 
 ```rust
-use rsasync::driver::{Close, TcpOptions};
+use rsasync::driver::{Close, Driver, TcpOptions, TcpStream};
 
-let reset = TcpOptions { close: Some(Close::Reset), ..TcpOptions::default() };
-driver.set_options(&stream, reset)?;
-let close = driver.close(stream)?;
+fn reset(driver: &mut Driver, stream: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    let options = TcpOptions {
+        close: Some(Close::Reset),
+        ..TcpOptions::default()
+    };
+    driver.set_options(&stream, options)?;
+    let close = driver.close(stream)?;
+    driver.block_on(close)??;
+    Ok(())
+}
 ```
 
 The call sets `SO_LINGER` with a time of 0 at once, and a failed call returns its error and keeps
@@ -362,10 +593,13 @@ same as on the driver.
 | `stream.send(lease)`, `stream.send_all(lease)` | `Driver::send`, `Driver::send_all`. The future is a `rsasync::local::Transmit` |
 | `stream.recv_selected()` | `Driver::recv_selected`, into the provided buffers of the owner. The future is a `rsasync::local::Receive` |
 | `stream.poll_recv_selected(cx)` | The same receive with no future: see [Share one stream among tasks](#share-one-stream-among-tasks) |
+| `stream.send_zero_copy(lease)`, `stream.send_vectored_zero_copy(regions)` | `Driver::send_zero_copy`, `Driver::send_vectored_zero_copy`, on Linux. See [Request a zero-copy send](#request-a-zero-copy-send) |
 | `stream.shutdown_write()` | `Driver::shutdown_write` |
 | `options()`, `set_options(options)` | `Driver::options`, `Driver::set_options` |
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr` |
 | `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()` | `Driver::set_send_limits`, charged to the budget of the runtime, `Driver::admit`, `Driver::accepted` |
+| `stream.admit_file(range)` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
+| `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) |
 | `stream.room(len)`, `stream.settled(end)` | `Driver::poll_room`, `Driver::poll_settled`. The future is a `rsasync::local::SendWait` |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 | `stream.into_fd()`, `TcpStream::adopt(fd)` | `Driver::release_stream`, `Driver::adopt_stream` |
@@ -373,7 +607,8 @@ same as on the driver.
 `stream.split()` gives a `rsasync::local::ReadHalf` and a `WriteHalf`, so a receive and a
 send run at one time. `recv_selected()` waits with no buffer and gives a buffer from the provided
 buffers of the driver of the owner when the bytes come. Each worker and each `block_on` has these
-buffers by [`receive_buffers`](runtime.md#start-a-runtime). On io_uring, the receives of a stream
+buffers by [`receive_buffers`](runtime.md#start-a-runtime). When each one is in use,
+[the budget pays for further ones](driver-only.md#receive-with-no-buffer-while-you-wait). On io_uring, the receives of a stream
 take the buffers of one multishot receive by default: see
 [Driver-only use](driver-only.md#one-multishot-receive-for-each-stream).
 
@@ -412,23 +647,25 @@ use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
 
-let runtime = Runtime::builder().build()?;
-runtime.block_on(async {
-    let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
-    let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
-    let (mut server, _peer) = listener.accept()?.await??;
-    let mut client = connect.await??;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().build()?;
+    runtime.block_on(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+        let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
+        let (mut server, _peer) = listener.accept()?.await??;
+        let mut client = connect.await??;
 
-    let (sent, _lease) = client.send(Lease::from(b"ping".to_vec()))?.await?;
-    assert_eq!(sent?, 4);
-    let (received, buffer) = server.recv(Backing::from(Vec::with_capacity(64)))?.await?;
-    assert_eq!(&buffer.bytes()[..received?], b"ping");
+        let (sent, _lease) = client.send(Lease::from(b"ping".to_vec()))?.await?;
+        assert_eq!(sent?, 4);
+        let (received, buffer) = server.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+        assert_eq!(&buffer.bytes()[..received?], b"ping");
 
-    server.close()?.await?;
-    client.close()?.await?;
-    Ok::<(), Box<dyn std::error::Error>>(())
-})??;
-# Ok::<(), Box<dyn std::error::Error>>(())
+        server.close()?.await?;
+        client.close()?.await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
 ```
 
 The local types differ from the driver types in two points:
@@ -469,9 +706,7 @@ for one call. It adds no allocation.
    same poll. The queue keeps the waker of the latest poll of a wait, so let one task wait for the
    queue.
 
-<!-- The same text as the doctest of `rsasync::local::TcpStream::poll_recv_selected`. Edit both. -->
 ```rust
-use core::num::{NonZeroU16, NonZeroUsize};
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::rc::Rc;
@@ -480,40 +715,33 @@ use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::{SendLimits, TcpOptions};
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
-use rsasync::task::{self, Outcome};
+use rsasync::task;
 
-let runtime = Runtime::builder().build()?;
-runtime.block_on(async {
-    let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
-    let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
-    let (mut server, _peer) = listener.accept()?.await??;
-    let mut client = connect.await??;
-    let limits = SendLimits {
-        regions: NonZeroU16::new(64).unwrap(),
-        bytes: NonZeroUsize::new(1 << 20).unwrap(),
-    };
-    server.set_send_limits(limits)?;
-    let server = Rc::new(RefCell::new(server));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().build()?;
+    runtime.block_on(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+        let connect = TcpStream::connect(listener.local_addr(), TcpOptions::default())?;
+        let (mut server, _peer) = listener.accept()?.await??;
+        let mut client = connect.await??;
+        server.set_send_limits(SendLimits::default())?;
+        let server = Rc::new(RefCell::new(server));
 
-    // This task waits for the request. It borrows the stream only in each poll.
-    let reader = Rc::clone(&server);
-    let request = task::spawn_local(async move {
-        poll_fn(|cx| reader.borrow_mut().poll_recv_selected(cx)).await
-    })?;
+        // This task waits for the request. It borrows the stream only in each poll.
+        let reader = Rc::clone(&server);
+        let request = task::spawn_local(async move { poll_fn(|cx| reader.borrow_mut().poll_recv_selected(cx)).await })?;
 
-    // While it waits, the root sends on the same stream.
-    server.borrow_mut().admit(Lease::from(b"hello".to_vec()))?;
-    let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
-    assert_eq!(&buffer.bytes()[..received?], b"hello");
+        // While it waits, the root sends on the same stream.
+        server.borrow_mut().admit(Lease::from(b"hello".to_vec()))?;
+        let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+        assert_eq!(&buffer.bytes()[..received?], b"hello");
 
-    client.send_all(Lease::from(b"ping".to_vec()))?.await?.0?;
-    let Outcome::Completed(request) = request.join().await else {
-        return Err("the task ended with no output".into());
-    };
-    assert_eq!(request??.bytes(), b"ping");
-    Ok::<(), Box<dyn std::error::Error>>(())
-})??;
-# Ok::<(), Box<dyn std::error::Error>>(())
+        client.send_all(Lease::from(b"ping".to_vec()))?.await?.0?;
+        assert_eq!(request.await???.bytes(), b"ping");
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
 ```
 
 `poll_recv_selected(cx)` gives `Poll<Result<io::Result<Backing>, Refused<()>>>`:
@@ -538,6 +766,10 @@ These rules apply:
   A poll on any worker takes its result.
 - A receive that waits holds no buffer, as each `recv_selected()` does.
 
+`stream.poll_recv(cx, &mut buffer)` is the same form of `recv(backing)`, for a protocol that needs an
+exact count of bytes, such as the rest of a record. The poll that starts the receive takes the
+buffer out of `buffer`. `Ready` gives the count and the buffer.
+
 ## Give a connection to another worker
 
 One acceptor can give each connection to another worker. On Windows, which has no reuse-port
@@ -556,6 +788,8 @@ worker, for example in the factory of [`handle.spawn_on`](runtime.md#spawn-on-a-
   and macOS, it sets `O_NONBLOCK` of the open file description.
 - On epoll and kqueue, the release removes the registration of the descriptor, and the adopt
   registers it with the poller of the new home.
+- On epoll, an adopted descriptor has no known zero-copy send counter. The queue uses copy sends.
+  An explicit zero-copy request returns `Reason::Unsupported` with its payload.
 - On IOCP, the release ends the association of the socket with the port of its home
   (`FileReplaceCompletionInformation`, Windows 8.1 and later), and the adopt associates it with the
   port of the new home. A release that the system refuses gives `Reason::Register` and the stream.
@@ -582,24 +816,26 @@ only its operations have a home:
 - The next operation goes to the driver of that worker, with no message to another thread.
 - A cancel, a drop, or a close sends a request to the home of each operation that runs. Only that
   home cancels the operation in its ring.
-- On io_uring, `recv(backing)` and the `recv(backing)` of a `ReadHalf` start no operation when
-  no earlier operation of the read direction runs or left a result. The first such receive
-  registers the readiness of the stream at the driver of its worker, for the life of the stream.
-  The registration takes one of the resources of that driver (`Config::resources`), and no
-  operation slot. When the driver has no room for it, the receive is an operation. The receive then calls the socket on the worker that polls the task, with no wait, and waits for
-  the next event of that registration when no data waits. The kernel never holds its buffer, a
-  drop of its future loses no byte, `cancel()` ends it with `ECANCELED`, and `id()` gives `None`.
-  The close, or the drop of the stream, ends the registration, and the socket closes after it.
-  A close with no other operation of the stream needs no memory, so the budget never refuses it.
-  Under `Delivery::Controlled`, each receive is an operation.
-- On Linux and macOS, `send(lease)` and the `send(lease)` of a `WriteHalf` first try the send on
-  the worker that polls the task, with no wait, when no earlier operation of the write direction
+- On Linux, `recv(backing)` and the `recv(backing)` of a `ReadHalf` on a movable worker start no
+  operation when no earlier operation of the read direction runs or left a result. The first such
+  receive adds the stream to the [readiness queue](scheduling.md#the-turn-of-a-movable-worker) that
+  the movable workers share. The queue has room for `Config::resources` sockets for each movable
+  worker, and each receive of a stream with no place there is an operation. The receive calls the
+  socket on the worker that polls the task, with no wait, and it waits in the queue when no data
+  waits. The kernel never holds its buffer, a drop of its future loses no byte, `cancel()` ends it
+  with `ECANCELED`, and `id()` gives `None`. A close with no other operation of the stream needs no
+  memory, so the budget never refuses it. When the runtime of the queue ends, a receive that waits
+  there gives `Err(Ended)`. Under `Delivery::Controlled`, each receive is an operation.
+- On Linux and macOS, `send(lease)` and `send_all(lease)`, also of a `WriteHalf`, first try the send
+  on the worker that polls the task, with no wait, when no earlier operation of the write direction
   runs or left a result. When the stream takes each byte, the send ends in the call: its future is
   ready at its first poll, it holds no operation slot, and `id()` gives `None`. When the stream
-  takes a part of the bytes, the send ends at once with that count, as an operation, so a drop of
-  its future fails the write direction as for each short send. Under `Delivery::Controlled`, each
-  send is an operation. On c7i.metal-48xl, with a movable echo server at 100,000 requests each
-  second on 4 workers, this used 41% fewer user instructions and 6% less CPU for each request.
+  takes a part of the bytes, `send_all` sends the rest at its home. A `send` ends at once with that
+  count, as an operation, so a drop of its future fails the write direction as for each short send.
+  An error of the stream, for example after a reset of the peer, ends each of the two in the same
+  way. Under `Delivery::Controlled`, each send is an operation. On c7i.metal-48xl, with a movable echo
+  server at 100,000 requests each second on 4 workers, this used 41% fewer user instructions and 6%
+  less CPU for each request.
 
 | Movable call | Same meaning as |
 | --- | --- |
@@ -607,14 +843,16 @@ only its operations have a home:
 | `listener.accept()` | `Driver::accept` |
 | `TcpStream::connect(address, options)` | `Driver::connect` |
 | `TcpStream::adopt(fd)`: a connected TCP socket (`OwnedFd`, or `OwnedSocket` on Windows), for example of a `std::net::TcpStream` whose clone you keep | `Driver::adopt_stream`, with its refusal `Reason::NotTcp`, and `Reason::Budget` or `Reason::Allocation` for the memory of the stream. On Linux and macOS, it sets `O_NONBLOCK` of the open file description, which each handle of the socket shares. The stream has no home, so the adoption registers nothing: on Windows, the socket can stay on the port of another runtime, and no call of the stream completes there. A movable stream has no `into_fd` |
-| `stream.recv(backing)`, `stream.send(lease)`, `stream.send_vectored(regions)` | `Driver::recv`, `Driver::send`, `Driver::send_vectored` |
+| `stream.recv(backing)`, `stream.send(lease)`, `stream.send_all(lease)`, `stream.send_vectored(regions)` | `Driver::recv`, `Driver::send`, `Driver::send_all`, `Driver::send_vectored` |
 | `stream.recv_selected()` | `Driver::recv_selected`, into the provided buffers of the driver of the worker |
 | `stream.poll_recv_selected(cx)` | The same receive with no future: see [Share one stream among tasks](#share-one-stream-among-tasks) |
 | `stream.shutdown_write()` | `Driver::shutdown_write` |
-| `stream.split()` | `TcpStream::split`: a `movable::ReadHalf` (`recv`, `recv_selected`) and a `movable::WriteHalf` (`send`, `send_vectored`, `shutdown_write`) |
+| `stream.split()` | `TcpStream::split`: a `movable::ReadHalf` (`recv`, `recv_selected`) and a `movable::WriteHalf` (`send`, `send_all`, `send_vectored`, `shutdown_write`) |
 | `stream.options()`, `stream.set_options(options)` | `Driver::options`, `Driver::set_options`, with no driver |
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr`, with no driver |
 | `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()`, `stream.room(len)`, `stream.settled(end)`, and the same on `movable::WriteHalf` | The [send queue](#send-in-order-through-a-queue) of `Driver::set_send_limits`, charged to the budget of the runtime. One drain at a time sends the regions, at the worker where an admission started it, so the regions go in order while the task moves. `accepted`, `room`, and `settled` need no driver. A close and a drop of the stream cancel the drain at its home, and the close ends after its end |
+| `stream.admit_file(range)`, and the same on `movable::WriteHalf` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
+| `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 
 Each call gives a `rsasync::movable::Operation` future, with `cancel()` and the same outputs as
@@ -638,44 +876,47 @@ use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::TcpOptions;
 use rsasync::movable::{TcpListener, TcpStream};
 use rsasync::runtime::Runtime;
-use rsasync::task::{self, Outcome};
+use rsasync::task;
 
-let runtime = Runtime::builder().movable_workers(2).build()?;
-runtime.block_on(async {
-    let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
-    let address = listener.local_addr();
-    // The listener and its stream go with the task to each worker that polls it.
-    let server = task::spawn_movable(async move {
-        let (mut stream, _peer) = listener.accept().ok()?.await.ok()?.ok()?;
-        let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64))).ok()?.await.ok()?;
-        let (sent, _lease) = stream.send(Lease::from(buffer)).ok()?.await.ok()?;
-        stream.close().ok()?.await.ok()?;
-        Some((received.ok()?, sent.ok()?))
-    });
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
-    let mut client = TcpStream::connect(address, TcpOptions::default())?.await??;
-    let (sent, _lease) = client.send(Lease::from(b"ping".to_vec()))?.await?;
-    assert_eq!(sent?, 4);
-    let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
-    assert_eq!(&buffer.bytes()[..received?], b"ping");
-    client.close()?.await?;
+fn main() -> Result<(), Error> {
+    let runtime = Runtime::builder().movable_workers(2).build()?;
+    runtime.block_on(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+        let address = listener.local_addr();
+        // The listener and its stream go with the task to each worker that polls it.
+        let server = task::spawn_movable(async move {
+            let (mut stream, _peer) = listener.accept()?.await??;
+            let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+            received?;
+            let (sent, _lease) = stream.send_all(Lease::from(buffer))?.await?;
+            stream.close()?.await?;
+            Ok::<_, Error>(sent?)
+        })?;
 
-    let Ok(server) = server else {
-        return Err("the runtime has no movable worker".into());
-    };
-    assert!(matches!(server.join().await, Outcome::Completed(Some((4, 4)))));
-    Ok::<(), Box<dyn std::error::Error>>(())
-})??;
-# Ok::<(), Box<dyn std::error::Error>>(())
+        let mut client = TcpStream::connect(address, TcpOptions::default())?.await??;
+        let (sent, _lease) = client.send(Lease::from(b"ping".to_vec()))?.await?;
+        assert_eq!(sent?, 4);
+        let (received, buffer) = client.recv(Backing::from(Vec::with_capacity(64)))?.await?;
+        assert_eq!(&buffer.bytes()[..received?], b"ping");
+        client.close()?.await?;
+        assert_eq!(server.await??, 4);
+        Ok::<(), Error>(())
+    })??;
+    Ok(())
+}
 ```
 
 The rules of this page apply, with these differences from the local types:
 
-- A dropped `recv_selected` future that called no `cancel()` does not cancel its receive. The
-  receive runs on at its home, and the next `recv_selected` of the stream, on any worker, takes
-  it over with no submission: `Operation::id` gives the identity of that receive. A plain `recv`
-  or the close cancels it. `poll_recv_selected(cx)` uses this rule: the stream keeps its receive
-  between two polls, and a `recv_selected()` takes it over.
+- If you drop a `recv_selected` future without calling `cancel()`, the receive continues at its home.
+  The next `recv_selected` on any worker takes it over without a new submission.
+  `Operation::id` gives the same identity. The stream also keeps the receive between calls to
+  `poll_recv_selected(cx)`. A plain `recv` or a close cancels it.
+- Dropping the stream on another thread wakes the home to cancel a pending receive.
+  With [`Close::Reset`](#a-close-that-resets), the peer gets the reset when the last descriptor closes.
+  You need no further poll or runtime shutdown.
 - Each direction still runs one operation at a time, and a dropped receive leaves its bytes to
   the next receive. The stream keeps a dropped operation, not a driver. An operation that starts
   while a dropped one of its direction still runs gets its slot at once, at the driver of its own

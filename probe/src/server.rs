@@ -9,9 +9,12 @@
 //! buffer, as a movable echo task has.
 //!
 //! `--files registered` uses the file table of the ring. `--receives single|multi` receives into the
-//! provided buffers of the worker (`recv_selected`), with one submission for each receive or with
+//! provided buffers of the worker (`poll_recv_selected`), with one submission for each receive or with
 //! one multishot receive for each stream. The default, `--receives pool`, is the receive into a
 //! buffer of the task.
+//!
+//! `--record` listens on loopback, and gives the charged bytes of the runtime for each byte of its
+//! standard input (`probe/record.py`).
 //!
 //! With `--movable N`, the runtime also has N movable workers, and `--bursts` gives them work in
 //! bursts of 100 ms, with 100 ms between two bursts: tasks that use the CPU, tasks that send
@@ -29,7 +32,6 @@ use core::cell::RefCell;
 use core::future::poll_fn;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
-use core::task::Poll;
 use core::time::Duration;
 use std::io::Write as _;
 use std::rc::Rc;
@@ -39,20 +41,20 @@ use std::time::Instant;
 use rsasync::buffer::{Backing, Buffer as _, Lease, LocalPool, Pool};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Backend, Config, Files, Reason, SendLimits, Shot, TcpOptions};
-use rsasync::local::{ReadHalf, TcpListener, TcpStream, WriteHalf};
+use rsasync::local::{TcpListener, TcpStream};
 use rsasync::movable;
 #[cfg(target_os = "windows")]
 use rsasync::runtime::WorkerId;
 use rsasync::runtime::{Handle, Placement, ReceiveBuffers, Runtime, Selection};
-use rsasync::task::{self, Outcome};
+use rsasync::task;
 
 use crate::client::send_all;
 use crate::value;
 
 /// The bytes of each receive buffer.
 const BUFFER: usize = 16 << 10;
-/// The connections of each worker: 10,000 connections on 4 workers, with room.
-const CONNECTIONS: u32 = 4096;
+/// The connections of each worker: 10,000 connections on 2 workers, with room.
+const CONNECTIONS: u32 = 8192;
 /// The time of a burst of the movable work, and of the pause after it.
 const BURST: Duration = Duration::from_millis(100);
 /// The streams of one I/O burst, and the bytes of each of their sends.
@@ -110,12 +112,13 @@ pub(crate) struct Plan {
     bursts: Bursts,
     files: Files,
     receive: Receive,
+    accepts: Shot,
     echo: Echo,
     stall: Option<Stall>,
     /// The backend of each driver, or the default of the host.
     backend: Option<Backend>,
     /// The recorder reads the shared charge of the runtime and its buffer pool.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     meter: Option<Budget>,
 }
 
@@ -141,7 +144,7 @@ impl Plan {
                 "pool" => Receive::Pool,
                 "single" => Receive::Selected(Shot::Single),
                 "multi" => Receive::Selected(Shot::Multi),
-                other => return Err(format!("--receives: {other:?} is not pool, single, or multi")),
+                other => return Err(format!("--receives: {other:?} is not pool, single or multi")),
             }
         } else {
             Receive::Pool
@@ -178,6 +181,15 @@ impl Plan {
         if echo == Echo::Movable && (movable == 0 || bursts != Bursts::None) {
             return Err("--echo movable: it needs --movable with at least one worker, and no --bursts".to_owned());
         }
+        let accepts = if given("--accepts") {
+            match value::<String>(arguments, "accepts")?.as_str() {
+                "single" => Shot::Single,
+                "multi" if echo == Echo::Local && movable == 0 => Shot::Multi,
+                _ => return Err("use --accepts single or --accepts multi on a local server".into()),
+            }
+        } else {
+            Shot::Single
+        };
         let stall = if given("--stall") {
             let stall = value::<String>(arguments, "stall")?;
             let (micros, every) = stall.split_once(':').ok_or("--stall: the form is MICROS:EVERY")?;
@@ -193,17 +205,9 @@ impl Plan {
         if stall.is_some() && echo != Echo::Movable {
             return Err("--stall: the stalls need --echo movable".to_owned());
         }
-        let backend = if given("--backend") {
-            match value::<String>(arguments, "backend")?.as_str() {
-                "io_uring" => Some(Backend::IoUring),
-                "epoll" => Some(Backend::Epoll),
-                other => return Err(format!("--backend: {other:?} is not io_uring or epoll")),
-            }
-        } else {
-            None
-        };
+        let backend = crate::linux_backend(arguments)?;
         let workers = value(arguments, "workers")?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let meter = if given("--record") {
             if workers != 1 || movable != 0 || echo != Echo::Local || bursts != Bursts::None {
                 return Err("--record needs one local echo worker and no movable work".into());
@@ -222,10 +226,11 @@ impl Plan {
             bursts,
             files,
             receive,
+            accepts,
             echo,
             stall,
             backend,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             meter,
         })
     }
@@ -245,6 +250,7 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         .submissions(1024)
         .completions_per_turn(plan.completions)
         .files(plan.files)
+        .accepts(plan.accepts)
         .receives(shot);
     if let Some(backend) = plan.backend {
         driver = driver.backend(backend);
@@ -255,16 +261,14 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         .placement(Placement::Dedicated, Selection::Permissive)
         .task_slots(slots)
         .driver(driver);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Some(budget) = &plan.meter {
         builder = builder.budget(budget.clone());
     }
     if plan.receive != Receive::Pool {
         let slots = NonZeroU32::new(PROVIDED).ok_or("slots")?;
-        builder = builder.receive_buffers(Some(ReceiveBuffers::new(slots, provided)));
+        builder = builder.receive_buffers(ReceiveBuffers::new(slots, provided));
     }
-    #[cfg(feature = "waits")]
-    crate::waits::start()?;
     let runtime = builder.build().map_err(|failure| format!("start: {failure:?}"))?;
     let mut output = std::io::stdout().lock();
     let interrupts = runtime.report().host().network_interrupts();
@@ -272,14 +276,18 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     for (index, worker) in runtime.report().workers().iter().enumerate() {
         writeln!(
             output,
-            "worker {index}: {:?}, {:?} on {:?}, files {:?}, receives {:?}",
+            "worker {index}: {:?}, {:?} on {:?}, files {:?}, receives {:?}, accepts {:?}",
             worker.mode(),
             worker.placement().applied(),
             worker.driver().backend(),
             worker.driver().files(),
-            worker.driver().receives()
+            worker.driver().receives(),
+            worker.driver().accepts()
         )
         .map_err(|error| format!("output: {error}"))?;
+        if worker.driver().accepts() != plan.accepts {
+            return Err(format!("worker {index} cannot run the requested accept mode"));
+        }
     }
     let handle = runtime.handle().map_err(|error| format!("handle: {error:?}"))?;
     let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, plan.port));
@@ -295,17 +303,16 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
         let local = listening.recv().map_err(|_| "the listener did not start")??;
         writeln!(output, "listening on {local}").map_err(|error| format!("output: {error}"))?;
         drop(output);
-        return match acceptor.join_blocking() {
-            Outcome::Completed(result) => result,
-            other => Err(format!("the listener ended: {other:?}")),
-        };
+        return acceptor
+            .join_blocking()
+            .map_err(|error| format!("the listener: {error}"))?;
     }
     serve_local(&runtime, handle, (address, options), plan, output)
 }
 
 /// Serves the echo from the local workers until the process ends, with one reuse-port listener on
 /// each worker.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn serve_local(
     runtime: &Runtime,
     mut handle: Handle,
@@ -335,7 +342,8 @@ fn serve_local(
         // One byte requests one sample. EOF ends the server after the last measurement.
         use std::io::Read as _;
         let mut input = std::io::stdin().lock();
-        while input.read(&mut [0]).map_err(|error| error.to_string())? != 0 {
+        let mut command = [0];
+        while input.read(&mut command).map_err(|error| error.to_string())? != 0 {
             writeln!(output, "{}", budget.bound() - budget.available()).map_err(|error| error.to_string())?;
         }
         return Ok(());
@@ -345,7 +353,7 @@ fn serve_local(
         return burst(&runtime.handle().map_err(|error| format!("handle: {error:?}"))?, plan);
     }
     for member in group.into_tasks() {
-        if let Outcome::Completed(Err(error)) = member.join_blocking() {
+        if let Ok(Err(error)) = member.join_blocking() {
             return Err(error);
         }
     }
@@ -376,10 +384,9 @@ fn serve_local(
     if plan.bursts != Bursts::None {
         return burst(&handle, plan);
     }
-    match acceptor.join_blocking() {
-        Outcome::Completed(result) => result,
-        other => Err(format!("the listener ended: {other:?}")),
-    }
+    acceptor
+        .join_blocking()
+        .map_err(|error| format!("the listener: {error}"))?
 }
 
 /// Accepts each connection of a listener at `address` on this worker, whose address it gives
@@ -456,7 +463,7 @@ async fn adopted(fd: std::os::windows::io::OwnedSocket, budget: Budget, kind: Se
 
 /// Accepts each connection of `listener`, and spawns its echo task on this worker, served as `kind`
 /// gives. A plain echo task takes the connection as a movable stream with a pool of one buffer.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 async fn serve(mut listener: TcpListener, kind: Serve, budget: Option<Budget>) -> Result<(), String> {
     let budget = match budget {
         Some(shared) => shared,
@@ -464,9 +471,10 @@ async fn serve(mut listener: TcpListener, kind: Serve, budget: Option<Budget>) -
     };
     let layout = core::alloc::Layout::from_size_align(BUFFER, 64).map_err(|error| error.to_string())?;
     let slots = NonZeroU32::new(CONNECTIONS).ok_or("slots")?;
-    let pool = Rc::new(RefCell::new(
-        LocalPool::new(&budget, slots, layout).map_err(|error| format!("pool: {error:?}"))?,
-    ));
+    let pool = (kind == Serve::Pool)
+        .then(|| LocalPool::new(&budget, slots, layout).map(|pool| Rc::new(RefCell::new(pool))))
+        .transpose()
+        .map_err(|error| format!("pool: {error:?}"))?;
     loop {
         let accept = listener.accept().map_err(|error| format!("accept: {error:?}"))?;
         let (stream, _peer) = accept
@@ -476,7 +484,10 @@ async fn serve(mut listener: TcpListener, kind: Serve, budget: Option<Budget>) -
         // A refused spawn gives the future back, and its drop closes the stream.
         match kind {
             Serve::Selected => drop(task::spawn_local(echo_selected(stream))),
-            Serve::Pool => drop(task::spawn_local(echo(stream, Rc::clone(&pool)))),
+            Serve::Pool => drop(task::spawn_local(echo(
+                stream,
+                pool.clone().ok_or("missing echo pool")?,
+            ))),
             Serve::Plain => {
                 let (Ok(fd), Ok(single)) = (stream.into_fd(), Pool::new(&budget, NonZeroU32::MIN, layout)) else {
                     continue;
@@ -515,58 +526,38 @@ impl Serve {
 const SEND_LIMITS: SendLimits = SendLimits {
     regions: NonZeroU16::new(8).expect("8 is not 0"),
     bytes: NonZeroUsize::new(64 << 10).expect("64 KiB is not 0"),
+    zero_copy_bytes_min: None,
 };
 
 /// Sends back each byte that `stream` receives into a provided buffer, until the end of its stream.
 /// Each response goes through the send queue of the stream, which sends it while the task waits for
-/// the next request. The task waits for the queue only when it has no room.
+/// the next request. At EOF, let the last reply reach the kernel before close cancels the queue.
 async fn echo_selected(mut stream: TcpStream) {
     if stream.set_send_limits(SEND_LIMITS).is_ok() {
-        let (mut read, mut write) = stream.split();
-        while let Some(buffer) = receive_selected(&mut read).await {
-            if admit(&mut write, Lease::from(buffer)).await.is_err() {
+        let mut end = 0;
+        'echo: while let Ok(Ok(buffer)) = poll_fn(|cx| stream.poll_recv_selected(cx)).await {
+            if buffer.bytes().is_empty() {
+                let _sent = stream.settled(end).await;
                 break;
             }
+            let mut lease = Lease::from(buffer);
+            end = loop {
+                let refused = match stream.admit(lease) {
+                    Ok(end) => break end,
+                    Err(refused) if refused.reason() == Reason::Full => refused,
+                    Err(_) => break 'echo,
+                };
+                lease = refused.into_inner();
+                if stream.room(lease.initialized()).await.is_err() {
+                    break 'echo;
+                }
+            };
         }
     }
     if let Ok(close) = stream.close() {
         let _closed = close.await;
     }
 }
-
-/// Admits `lease` to the send queue of `write`, after room for it when the queue is full. Gives
-/// `Err` when the write direction failed.
-async fn admit(write: &mut WriteHalf<'_>, mut lease: Lease) -> Result<(), ()> {
-    loop {
-        match write.admit(lease) {
-            Ok(_) => return Ok(()),
-            Err(refused) if refused.reason() == Reason::Full => {
-                lease = refused.into_inner();
-                write.room(lease.initialized()).await.map_err(drop)?;
-            }
-            Err(_) => return Err(()),
-        }
-    }
-}
-
-/// The next request of `read`, in a provided buffer, or `None` at the end of the stream or at an
-/// error.
-async fn receive_selected(read: &mut ReadHalf<'_>) -> Option<Backing> {
-    loop {
-        let receive = read.recv_selected().ok()?;
-        match receive.await {
-            Ok(Ok(buffer)) if buffer.bytes().is_empty() => return None,
-            Ok(Ok(buffer)) => return Some(buffer),
-            // No provided buffer is free: the bytes stay in the socket, and a buffer comes back
-            // after a send of another task.
-            Ok(Err(error)) if error.raw_os_error() == Some(ENOBUFS) => yield_once().await,
-            _ => return None,
-        }
-    }
-}
-
-/// The error number of a receive with no free provided buffer, on Linux.
-const ENOBUFS: i32 = 105;
 
 /// Sends back each byte that `stream` receives, until the end of its stream.
 async fn echo(mut stream: TcpStream, pool: Rc<RefCell<LocalPool>>) {
@@ -629,24 +620,9 @@ async fn spin(until: Instant) -> u64 {
         for number in 0..10_000_u64 {
             total = total.wrapping_add(core::hint::black_box(number).wrapping_mul(number));
         }
-        yield_once().await;
+        task::yield_now().await;
     }
     total
-}
-
-/// Returns `Pending` one time, after a wake, so the worker polls other tasks first.
-async fn yield_once() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            Poll::Ready(())
-        } else {
-            yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
-    .await;
 }
 
 /// Accepts each stream of a flood on a loopback listener, whose address it gives first, and
@@ -750,12 +726,16 @@ async fn serve_movable(
             .await
             .map_err(|error| format!("accept: {error:?}"))?
             .map_err(|error| format!("accept: {error}"))?;
-        let Ok(pool) = Pool::new(&budget, NonZeroU32::MIN, layout) else {
-            continue;
-        };
-        // The offset spreads the stalls of the connections over their responses. A parked worker
-        // makes the first poll, so the operations of the connection start at its driver.
-        drop(task::spawn_movable_spread(echo_movable(stream, pool, stall, accepted)));
+        // The offset spreads the stalls of the connections over their responses.
+        let offset = accepted;
+        let budget = budget.clone();
+        // A parked worker makes the first poll. So the operations of the connection start at its
+        // driver, and its buffer comes from its thread, as in the Tokio echo of `run-pair.sh`.
+        drop(task::spawn_movable_spread(async move {
+            if let Ok(pool) = Pool::new(&budget, NonZeroU32::MIN, layout) {
+                echo_movable(stream, pool, stall, offset).await;
+            }
+        }));
         accepted = accepted.wrapping_add(1);
     }
 }
@@ -764,7 +744,7 @@ async fn serve_movable(
 /// `pool`. Before every `every`-th response of `stall`, from `offset`, it holds its worker.
 async fn echo_movable(mut stream: movable::TcpStream, mut pool: Pool, stall: Option<Stall>, offset: u32) {
     let mut responses = offset;
-    loop {
+    'echo: loop {
         // The send of the last response gave its buffer back. A slow give-back gets one allocation.
         let buffer = pool
             .acquire()
@@ -783,20 +763,20 @@ async fn echo_movable(mut stream: movable::TcpStream, mut pool: Pool, stall: Opt
                 }
             }
         }
-        // The drop of the lease at the end of this response gives its buffer back to the pool.
-        let lease = Lease::from(buffer);
-        let mut sent = 0;
-        while sent < lease.initialized() {
-            let Some(rest) = lease.view(sent..) else { break };
-            let Ok(send) = stream.send(rest) else { break };
-            let Ok((Ok(count), _)) = send.await else { break };
-            if count == 0 {
+        // Only a short send needs another one, for the rest.
+        let mut lease = Lease::from(buffer);
+        loop {
+            let Ok(send) = stream.send(lease) else { break 'echo };
+            let Ok((Ok(count), mut returned)) = send.await else {
+                break 'echo;
+            };
+            if count == returned.initialized() {
                 break;
             }
-            sent += count;
-        }
-        if sent < lease.initialized() {
-            break;
+            if count == 0 || returned.narrow(count..).is_none() {
+                break 'echo;
+            }
+            lease = returned;
         }
     }
     if let Ok(close) = stream.close() {

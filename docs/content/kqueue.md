@@ -3,8 +3,7 @@
 On macOS, the driver runs on kqueue. TCP, UDP, IPC streams, pipes, child processes, signal
 streams, and files have the same API and the same ownership rules as on io_uring and epoll: the terminal event of an operation releases its buffer and
 its charge, and a dropped or forgotten future ends only the interest. This page tells how each
-operation runs on kqueue, what you give the driver, and what differs from Linux. rsasync is in development, and the
-kqueue backend is not in a published release yet.
+operation runs on kqueue, what you give the driver, and what differs from Linux.
 
 The [runtime](runtime.md) runs its local workers, its movable workers, and `block_on` on kqueue
 too. Its local and movable I/O types call the operations of this page. macOS has no CPU binding:
@@ -24,8 +23,11 @@ feature of io_uring, so a macOS driver with a required feature refuses with `Err
 ```rust
 use rsasync::driver::{Backend, Config, Driver};
 
-let driver = Driver::new(Config::new())?;
-assert_eq!(driver.report().backend(), Backend::Kqueue);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = Driver::new(Config::new())?;
+    assert_eq!(driver.report().backend(), Backend::Kqueue);
+    Ok(())
+}
 ```
 
 ## How each operation runs
@@ -41,6 +43,7 @@ kqueue reports its socket ready.
 | UDP batches: `send_batch` and `recv_batch` | One `sendmsg` or `recvmsg` for each datagram, in order. A batch stops at the first datagram that the kernel does not take, and its report counts the datagrams before it |
 | Bind and listen (`Call::Bind`, `Call::BindUdp`, and `Driver::bind_ipc`) | System calls on the thread of the driver (`Route::SystemCall`) |
 | Files and directories (`Call::File`, `Call::SetFileLen`) | A job of your [blocking service](blocking-service.md), with positional calls, because kqueue cannot wait on a regular file (`Route::BlockingService`). See [Files](#files) |
+| A [file that a stream sends](tcp.md#send-a-file) (`Call::SendFile`) | kqueue waits for room in the socket, then a job of your blocking service reads the file and sends the bytes (`Route::BlockingService`). See [Stream sends](#stream-sends) |
 | Spawn of a [child](processes.md) | A job of your blocking service, as on Linux |
 | The exit of a child (`Call::WaitChild`) | kqueue waits for the exit event of the process (`EVFILT_PROC` with `NOTE_EXIT`), then one nonblocking `waitid` (`Route::Poll`). A registration that finds no process is the exit event. When the status is not ready yet, a one-shot kqueue timer waits from 100 µs, doubling up to 10 ms, and the wait repeats each 10 ms until the status comes ([Wait for the exit](processes.md#wait-for-the-exit)) |
 | [Signals](signals.md) | The handler writes the wake pipe of the home |
@@ -58,30 +61,38 @@ so its operation ends when the job returns.
 
 ## Stream sends
 
-A send and a vectored send on a TCP stream or an IPC stream run in calls of at most 16 KiB. At the
-first send, the driver sets the send low-water mark of the socket (`SO_SNDLOWAT`) to 16 KiB, or to
-the send buffer when it is smaller. macOS then takes each call whole or not at all.
+Each send on a TCP stream or an IPC stream runs in calls of at most 16 KiB. That is so for each
+form of a send, on the driver, on a local stream, and on a movable stream, and for a write of a
+[`TcpAdapter`](io-traits.md). The first send sets the send low-water mark of the socket
+(`SO_SNDLOWAT`) to 16 KiB, or to the send buffer when it is smaller. macOS then takes each call whole
+or not at all.
 
 - The send ends with the bytes of the calls that the socket took. It ends at the first call that
   does not fit, after 8 MiB, or at its last byte, so its count is exact.
 - When macOS refuses network memory (`ENOBUFS`, or `ENOMEM` of its memory accounting) before a byte
-  went, the send waits. It runs again at the next write event of the socket, or after 1 ms. The wait
-  doubles up to 10 ms while macOS refuses. So a stream send on kqueue never gives `ENOBUFS`.
+  went, the send waits. It runs again after at most 1 ms. The wait doubles up to 10 ms while macOS
+  refuses. So a stream send on kqueue never gives `ENOBUFS`.
 - A cancel or a close ends a waiting send, as for each operation.
 
 The calls exist because macOS can refuse network memory after it took a part of a larger call, and
 it then gives no count. A call of at most 16 KiB also keeps the send buffer full enough for macOS
 to make the buffer of a TCP stream larger, as one large call does.
 
+A [range of a file](tcp.md#send-a-file) goes in the same calls. Its job reads at most 16 KiB of the
+file, sends them, and goes on until the socket has no more room. The driver does not use `sendfile`
+of macOS. When macOS has no free network memory, that call waits in the kernel. After 5 s of such a
+wait, macOS disconnects the sockets of the process that holds the most network memory, which can be
+another process.
+
 ## UDP has no segmentation offload
 
 macOS has no segmentation offload and no coalesced receive. A caller that checks each path with
 `udp::Probe` learns it at the first step on macOS: the send of the probe gives
-`Refused::NoSegmentation` ([validate segmentation offload](datagram-io.md#validate-segmentation-offload)).
+`udp::SendError::NoSegmentation` ([validate segmentation offload](datagram-io.md#validate-segmentation-offload)).
 That is the check of each other system too. On the driver:
 
 - `send_to` of a `Datagram` with a `segment_size` sends nothing, and its future gives
-  `udp::Refused::NoSegmentation`.
+  `udp::SendError::NoSegmentation`.
 - `send_batch` sends the datagrams before its first datagram with a segment size, and its report
   counts them. That datagram and the datagrams after it stay unsent. The next batch, which starts
   with that datagram, gives `NoSegmentation`. Send its contents as one datagram for each segment.
@@ -106,27 +117,31 @@ use rsasync::blocking::{self, Service};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Config, Driver};
 
-let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
-let service = Service::new(&budget, blocking::Config::new().threads(4).jobs(64))?;
-let mut driver = Driver::new(Config::new())?;
-driver.use_blocking(service.submitter());
-// Open, read, and write files on the driver here.
-let teardown = driver.teardown()?;
-let service = service.teardown();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new().threads(4).jobs(64))?;
+    let mut driver = Driver::new(Config::new())?;
+    driver.use_blocking(service.submitter());
+    // Open, read, and write files on the driver here.
+    driver.teardown()?;
+    service.teardown();
+    Ok(())
+}
 ```
 
 ## Files
 
-The file operations of [Files on the driver](files.md) run on kqueue with the same API. Each one is
-one job of the blocking service, which makes the macOS call with a duplicate of the descriptor:
+Use the same [file operations](files.md) on kqueue. Each call runs as one job of the blocking service.
+The job holds a reference to the descriptor until the call ends. This saves a duplicate and a close per job.
 
 | Operation | macOS call |
 | --- | --- |
 | `open_file`, `open_directory` | `openat`. `Cache::Direct` then turns the data cache of the file off (`F_NOCACHE`) |
 | `read_at`, `read_vectored_at` | `pread`, `preadv` |
-| `write_at`, `write_vectored_at` | `pwrite`, `pwritev`. `WriteMode::DataSync` adds `F_FULLFSYNC` after the write, in the same job |
+| `write_at`, `write_vectored_at` | `pwrite`, `pwritev`. The same job then calls `F_BARRIERFSYNC` for `WriteMode::Ordered` or `F_FULLFSYNC` for `WriteMode::DataSync` |
 | `file_len`, `set_file_len` | `fstat`, `ftruncate` |
-| `sync`, `sync_directory` | `F_FULLFSYNC`, for `SyncMode::Data` and `SyncMode::All`. `sync_directory` runs only on APFS and HFS+ (`fstatfs`) |
+| `sync` | `F_BARRIERFSYNC` for `SyncMode::Ordered`. `F_FULLFSYNC` for `SyncMode::Data` and `SyncMode::All` |
+| `sync_directory` | `F_FULLFSYNC` only on APFS and HFS+ (`fstatfs`) |
 | `allocate` | `F_PREALLOCATE`, then `ftruncate` for `Length::Extend`. See [Preallocation](#preallocation) |
 | `punch_hole` | `F_PUNCHHOLE`, and zeros in the partial blocks. See [Hole punching](#hole-punching) |
 | `rename`, `unlink` | `renameat`, `unlinkat` |
@@ -136,13 +151,13 @@ The count of the result then tells where to go on, as on Linux.
 
 ### Durability
 
-Durable contents on macOS need `F_FULLFSYNC`: a plain `fsync` leaves the bytes in the cache of the
-device, where a power loss can lose them. So `Driver::sync` with each `SyncMode`,
-`Driver::sync_directory`, and each write with `WriteMode::DataSync` use `F_FULLFSYNC`. It writes
-the cache of the device to its media, so it costs more than a sync on Linux. A file system with no
-`F_FULLFSYNC` makes the operation give `Unsupported`. The driver never makes a weaker sync in its
-place. `Driver::report().durability()` gives `Durability::FullFsync`. No path of the driver calls a
-plain `fsync` on macOS.
+Use `SyncMode::Data`, `SyncMode::All`, or `WriteMode::DataSync` when the contents must survive a power loss.
+The driver uses `F_FULLFSYNC` to flush the device cache. A plain `fsync` leaves bytes in that cache.
+
+Use `Ordered` only when a power loss can lose the last writes. The barrier keeps earlier writes
+ahead of later writes on the media. A [shared flush](files.md#durability) uses the strongest mode
+in the group. The driver reports `Durability::FullFsync` on macOS. If the file system lacks the
+requested command, the operation gives `Unsupported`.
 
 The sync of a directory makes its creates, renames, and unlinks durable only on a file system that
 journals them: APFS and HFS+. Its job reads the type of the file system with `fstatfs`, and on each
@@ -199,9 +214,12 @@ If kqueue refuses an accepted connection, the accept returns `OutOfMemory`. The 
 Each turn calls `kevent64` with `KEVENT_FLAG_IMMEDIATE` to take ready events without a wait.
 A zero timeout can suspend the thread on an empty queue. Each driver reserves 6 KiB for 128 events.
 
-A wake, a request from another thread, or a [signal handler](signals.md) writes to the wake pipe.
+A completed service job or a returned buffer triggers a user event (`EVFILT_USER`).
+The kernel clears this event when it delivers it. If the trigger fails, the driver uses its wake pipe.
+
+A `WakeHandle`, a request from a future on another thread, and a [signal handler](signals.md) write the wake pipe.
 The pipe lets the handler use the async-signal-safe `write` call. It costs two descriptors per driver.
-kqueue watches the read end. A write ends a wait, and a turn drains the pipe.
+The read end stays ready until the driver reads the bytes. A write ends a wait, and a turn drains the pipe.
 Both ends stay open while a `WakeHandle` or a signal stream of the driver lives.
 Thus a write after the driver drops raises no `SIGPIPE`.
 
@@ -217,6 +235,5 @@ Use the same deadline to wait again. A different deadline or clock replaces the 
 - A hole inside a file stays a hole after a preallocation, and another process can write a file
   during an allocation with `Length::Extend` (see [Preallocation](#preallocation)).
 - No zero-copy send yet.
-- The kernel probes of the capability report run only on io_uring, so `report().probed()` is empty on
-  kqueue.
+- The driver runs no feature probe on kqueue. The set in `report().probed()` is empty.
 - The [Intel macOS build](platform-support.md#macos) links the driver. No test ran on an Intel Mac.

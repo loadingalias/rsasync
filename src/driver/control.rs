@@ -48,8 +48,16 @@ pub struct OperationId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ControlError {
+    /// This thread has no available driver, or a nested call already borrowed it.
+    #[cfg(local_io)]
+    NoDriver,
+    /// The driver uses native delivery.
+    #[cfg(local_io)]
+    Native,
     /// The operation is of another driver.
     OtherDriver,
+    /// The operation ended. Its slot can already belong to another operation.
+    Ended,
     /// The control has no completion of the operation to give again: no completion of the
     /// operation reached its future yet, or a later operation of its slot got a completion since.
     NoCompletion,
@@ -64,7 +72,12 @@ pub enum ControlError {
 impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            #[cfg(local_io)]
+            Self::NoDriver => "this thread has no available driver",
+            #[cfg(local_io)]
+            Self::Native => "the driver uses native delivery",
             Self::OtherDriver => "the operation is of another driver",
+            Self::Ended => "the operation ended",
             Self::NoCompletion => "the control has no completion of the operation to give again",
             Self::Full => "the control keeps its most completions",
             Self::NoCode => "the error has no code of the system",
@@ -99,6 +112,9 @@ pub(super) struct Controlled {
     /// The most completions in `taken`: the completion room of the driver.
     capacity: usize,
     slots: Box<[Slot]>,
+    /// The result that the failure of the last given completion hides. A hidden success can own a
+    /// descriptor, which the driver must still take at terminal delivery.
+    pub(super) hidden: Option<i32>,
 }
 
 impl Controlled {
@@ -111,6 +127,7 @@ impl Controlled {
             taken,
             capacity,
             slots: items(operations, |_| Slot::default())?,
+            hidden: None,
         })
     }
 
@@ -152,6 +169,7 @@ impl Controlled {
     /// Gives the first kept completion that no hold keeps, with its failure or its cancel result,
     /// and records it as the last completion of its slot.
     pub(super) fn give(&mut self) -> Option<Cqe> {
+        self.hidden = None;
         let index = self.taken.iter().position(|cqe| !self.held(cqe))?;
         let mut cqe = self.taken.remove(index)?;
         // A stale completion leaves the controls of the operation that now holds its slot.
@@ -161,6 +179,7 @@ impl Controlled {
             if slot.generation == op.generation()
                 && let Some(code) = slot.fail.take()
             {
+                self.hidden = (cqe.res >= 0).then_some(cqe.res);
                 cqe.res = code.saturating_neg();
             }
             slot.last = Some(cqe);
@@ -191,11 +210,8 @@ impl Controlled {
 /// ```
 /// # #[cfg(unix)]
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// // The same text as `docs/content/controlled-delivery.md`. Edit both.
 /// use std::io::Write as _;
 /// use std::os::fd::OwnedFd;
-/// use std::pin::pin;
-/// use std::task::{Context, Poll, Waker};
 ///
 /// use rsasync::buffer::{Backing, Buffer as _};
 /// use rsasync::driver::{Config, Delivery, Driver};
@@ -223,16 +239,8 @@ impl Controlled {
 /// drop(receive);
 /// driver.control().ok_or("native delivery")?.deliver(id)?;
 ///
-/// let mut next = pin!(driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?);
-/// let (count, buffer) = loop {
-///     let more = driver.turn()?.more();
-///     if let Poll::Ready(output) = next.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-///         break output?;
-///     }
-///     if !more {
-///         driver.wait()?;
-///     }
-/// };
+/// let next = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+/// let (count, buffer) = driver.block_on(next)??;
 /// assert_eq!((count?, buffer.bytes()), (5, &b"hello"[..]));
 /// // The next receive gave the kept bytes with one counted copy.
 /// assert_eq!(driver.copied(), 5);
@@ -244,6 +252,7 @@ impl Controlled {
 /// ```
 pub struct Control<'a> {
     pub(super) state: &'a mut Controlled,
+    pub(super) table: &'a crate::table::Table<super::Tag>,
     pub(super) resources: &'a mut Resources,
     #[cfg(all(movable_io, target_os = "windows"))]
     pub(super) queue: &'a mut super::queue::Queue,
@@ -255,18 +264,29 @@ impl Control<'_> {
         if id.driver != self.resources.driver {
             return Err(ControlError::OtherDriver);
         }
+        if !self.table.runs(id.op) {
+            return Err(ControlError::Ended);
+        }
         self.state.slot(id.op).ok_or(ControlError::OtherDriver)
+    }
+
+    fn delivery(&mut self, id: OperationId) -> Result<&mut Slot, ControlError> {
+        #[cfg(linux_kernel)]
+        if id.driver == self.resources.driver && self.table.awaits_notice(id.op) {
+            return self.state.slot(id.op).ok_or(ControlError::OtherDriver);
+        }
+        self.slot(id)
     }
 
     /// Keeps each completion of `id` that the driver takes from the backend, and each one that it
     /// keeps already, until [`Control::deliver`]. The operation runs on, and its future stays
-    /// pending. A teardown ends each hold.
+    /// pending. A teardown ends each hold. On Linux, hold a send after its result to keep its release notice.
     ///
     /// # Errors
     ///
-    /// [`ControlError::OtherDriver`].
+    /// [`ControlError::OtherDriver`] or [`ControlError::Ended`].
     pub fn hold(&mut self, id: OperationId) -> Result<(), ControlError> {
-        self.slot(id)?.hold = true;
+        self.delivery(id)?.hold = true;
         Ok(())
     }
 
@@ -275,9 +295,9 @@ impl Control<'_> {
     ///
     /// # Errors
     ///
-    /// [`ControlError::OtherDriver`].
+    /// [`ControlError::OtherDriver`] or [`ControlError::Ended`].
     pub fn deliver(&mut self, id: OperationId) -> Result<(), ControlError> {
-        self.slot(id)?.hold = false;
+        self.delivery(id)?.hold = false;
         Ok(())
     }
 
@@ -286,7 +306,7 @@ impl Control<'_> {
     ///
     /// # Errors
     ///
-    /// [`ControlError::OtherDriver`], or [`ControlError::NoCode`] for an error with no
+    /// [`ControlError::OtherDriver`], [`ControlError::Ended`], or [`ControlError::NoCode`] for an error with no
     /// [`io::Error::raw_os_error`].
     pub fn fail(&mut self, id: OperationId, error: &io::Error) -> Result<(), ControlError> {
         let code = error
@@ -302,7 +322,7 @@ impl Control<'_> {
     ///
     /// # Errors
     ///
-    /// [`ControlError::OtherDriver`].
+    /// [`ControlError::OtherDriver`] or [`ControlError::Ended`].
     pub fn cancel_finds_running(&mut self, id: OperationId) -> Result<(), ControlError> {
         self.slot(id)?.running = true;
         Ok(())
@@ -358,12 +378,11 @@ impl Control<'_> {
     /// event in a later turn, with no abort of the connection and no wait that holds the thread.
     #[cfg(all(movable_io, target_os = "windows"))]
     pub fn fail_next_association(&mut self) {
-        let super::queue::Queue::Port(port) = &mut *self.queue;
-        port.fail_next_association();
+        self.queue.port().fail_next_association();
     }
 
     /// The results of the completions of `id` that the driver took from the backend and did not
-    /// give yet, in order: a count, or the error of the system.
+    /// give yet, in order. Each result gives a count or a system error. This excludes release notices.
     ///
     /// # Errors
     ///
@@ -378,6 +397,12 @@ impl Control<'_> {
             .taken
             .iter()
             .filter(move |cqe| cqe.user_data == data)
+            .filter(|_cqe| {
+                cfg_select! {
+                    linux_kernel => _cqe.copied().is_none(),
+                    _ => true,
+                }
+            })
             .map(|cqe| u32::try_from(cqe.res).map_err(|_| io::Error::from_raw_os_error(cqe.res.saturating_neg()))))
     }
 }

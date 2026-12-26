@@ -103,6 +103,30 @@ fn the_address_and_the_length_stay_the_same_after_moves() {
 }
 
 #[test]
+fn a_backing_gives_back_the_whole_block_of_a_vec_and_nothing_else() {
+    let mut vec = Vec::with_capacity(64);
+    vec.extend_from_slice(b"secret");
+    let (address, capacity) = (vec.as_ptr(), vec.capacity());
+    let mut backing = Backing::from(vec);
+    backing.truncate(3);
+    let vec = Vec::<u8>::try_from(backing).unwrap();
+    assert_eq!((facts(&vec), &vec[..]), ((address, 3, capacity), &b"sec"[..]));
+    let boxed = Vec::<u8>::try_from(Backing::from(Box::<[u8]>::from(&b"boxed"[..]))).unwrap();
+    assert_eq!((boxed.capacity(), &boxed[..]), (5, &b"boxed"[..]));
+
+    // A part of the block, and memory of a library, come back. Each one then releases its region one time.
+    let (head, tail) = Backing::from(boxed).split_prefix(2).unwrap();
+    for (part, bytes) in [(head, &b"bo"[..]), (tail, b"xed")] {
+        assert_eq!(Vec::<u8>::try_from(part).unwrap_err().bytes(), bytes);
+    }
+    let releases = Arc::default();
+    let page = Vec::<u8>::try_from(page(&releases)).unwrap_err();
+    assert_eq!(releases.count.load(Ordering::Relaxed), 0);
+    drop(page);
+    assert_eq!(releases.count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn a_loan_exposes_exactly_its_filled_extent() {
     let mut vec = Vec::with_capacity(64);
     vec.extend_from_slice(b"head");
@@ -277,6 +301,16 @@ fn a_view_outside_its_lease_is_refused() {
     assert_eq!(view.view(1..3).unwrap().bytes(), b"te");
 }
 
+#[test]
+fn a_lease_narrows_in_place_and_a_refused_range_changes_nothing() {
+    let mut lease = Lease::from(b"HEADBODY".to_vec());
+    let address = lease.as_ptr();
+    assert_eq!(lease.narrow(4..), Some(()));
+    // `..5` is in the first lease, but not in the 4 bytes that it keeps.
+    assert_eq!(lease.narrow(..5), None);
+    assert_eq!((lease.as_ptr(), lease.bytes()), (address.wrapping_add(4), &b"BODY"[..]));
+}
+
 // The WebAssembly targets of the tests have no threads.
 #[cfg(not(target_family = "wasm"))]
 #[test]
@@ -446,4 +480,23 @@ fn a_prefix_longer_than_the_initialized_bytes_gives_the_backing_back_unchanged()
     let before = facts(&backing);
     let back = backing.freeze_prefix(4).unwrap_err();
     assert_eq!(facts(&back), before);
+}
+
+#[test]
+fn a_discarded_prefix_leaves_the_rest_in_place_and_releases_the_region_once() {
+    let releases = Arc::new(Releases::default());
+    let mut loan = WriteLoan::new(page(&releases));
+    backend_fill(&mut loan, b"HEADBODY");
+    let backing = loan.into_inner();
+    let (address, capacity) = (backing.as_ptr(), backing.capacity());
+    // A prefix longer than the initialized bytes changes nothing.
+    let backing = backing.discard_prefix(9).unwrap_err();
+    assert_eq!(facts(&backing), (address, 8, capacity));
+
+    let rest = backing.discard_prefix(4).unwrap();
+    assert_eq!(facts(&rest), (address.wrapping_add(4), 4, capacity - 4));
+    assert_eq!((rest.bytes(), rest.allocation_size()), (&b"BODY"[..], PAGE.size()));
+    assert_eq!(releases.count.load(Ordering::Relaxed), 0);
+    drop(rest);
+    assert_eq!(releases.count.load(Ordering::Relaxed), 1);
 }

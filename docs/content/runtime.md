@@ -1,46 +1,47 @@
 # Runtime
 
-`rsasync::runtime` starts local workers and runs `block_on`. A local worker is a thread that owns
-its tasks, its driver, and its timers. Its tasks never move to another thread, so they can hold
-`!Send` state, such as an `Rc`. rsasync is in development, and the runtime is not in a published
-release yet.
+Use `rsasync::runtime` to run a future on the calling thread or start worker threads.
+A local task stays on one worker and can hold `!Send` state, such as an `Rc`.
+The [movable pool](mixed-mode.md) distributes `Send` tasks across workers.
 
-The runtime needs the `local` feature, which is on by default. The movable workers, `spawn_movable`,
-and `rsasync::movable` need the `movable` feature too, which is also on by default. A build with
-`default-features = false, features = ["local"]` has the local mode only: no movable code. The
-runtime is on Linux, macOS, and Windows, on x86_64 and aarch64. On Linux, a worker runs its
-driver on io_uring, or on epoll when the kernel refuses io_uring (see
-[Capability report](capability-report.md)). On macOS, it runs its driver on [kqueue](kqueue.md).
-On Windows, it runs its driver on an I/O completion port, with the reads, writes, and syncs of
-files on an I/O ring where the system has one ([IOCP](iocp.md)). [Platform support](platform-support.md)
-gives the targets with run evidence. The `hook` feature, off by default, gives the events of the
-runtime to a tracing or telemetry consumer: see [Instrumentation hook](hook.md).
+The default features include `local` and `movable`. To omit the pool, disable the defaults and enable only `local`.
+Enable [`hook`](hook.md) separately for runtime events.
+
+Linux uses io_uring or [epoll](epoll.md) when the kernel refuses io_uring.
+macOS uses [kqueue](kqueue.md). Windows uses [IOCP](iocp.md) and can use an I/O ring for files.
+Check [platform support](platform-support.md) before deployment. Inspect the [capability report](capability-report.md) at startup.
 
 ## Start a runtime
 
 1. Call `Runtime::builder()`, and change the settings that you need.
-2. Call `build()`. It gives a `Runtime`, or a `StartFailure` that tells what failed.
+2. Call `build()`. It gives a `Runtime`, or a `StartError` that tells what failed.
 3. Read `runtime.report()` to see what each worker found and applied.
 4. Call `runtime.handle()` to get a `Handle`, which spawns on the workers.
-5. Drop the runtime to stop it.
+5. Call [`runtime.shutdown()`](#stop-a-runtime) to join the workers and inspect the report.
 
 ```rust
 use rsasync::runtime::{Placement, Runtime, Selection, WorkerId};
-use rsasync::task::Outcome;
 
-let runtime = Runtime::builder()
-    .local_workers(4)
-    .placement(Placement::Domain, Selection::Permissive)
-    .build()?;
-for (index, worker) in runtime.report().workers().iter().enumerate() {
-    println!("worker {index}: {:?} on {:?}", worker.placement().applied(), worker.driver().backend());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder()
+        .local_workers(4)
+        .placement(Placement::Domain, Selection::Permissive)
+        .build()?;
+    for (index, worker) in runtime.report().workers().iter().enumerate() {
+        println!(
+            "worker {index}: {:?} on {:?}",
+            worker.placement().applied(),
+            worker.driver().backend()
+        );
+    }
+
+    let mut handle = runtime.handle()?;
+    let task = handle.spawn_on(WorkerId::new(1), || async { 2 + 2 })?;
+    assert_eq!(task.join_blocking()?, 4);
+    let report = runtime.shutdown();
+    assert!(!report.expired());
+    Ok(())
 }
-
-let mut handle = runtime.handle()?;
-let task = handle
-    .spawn_on(WorkerId::new(1), || async { 2 + 2 })?;
-assert!(matches!(task.join_blocking(), Outcome::Completed(4)));
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 Each setting has a default:
@@ -49,18 +50,18 @@ Each setting has a default:
 | --- | --- | --- |
 | `local_workers(n)` | 0 | The local workers. With no worker, the runtime gives only `block_on` |
 | `movable_workers(n)` | 0 | The movable workers, which poll the tasks of one pool. See [Spawn movable work](#spawn-movable-work). The local and the movable workers together are at most `MAX_WORKERS` (4096). Two or more also start the [pool monitor](#the-pool-monitor) |
-| `task_slots(n)` | 1024 | The task slots of each owner: each worker, and each call of `block_on`. From 1 to 2^16. The pool has this number of slots for each movable worker |
-| `budget(budget)` | 256 MiB | The [budget](capacity.md) that each owner charges its tables, its timers, and each task to |
+| `task_slots(n)` | 1024 (`DEFAULT_TASK_SLOTS`) | The task slots of each owner: each worker, and each call of `block_on`. From 1 to 2^16. The pool has this number of slots for each movable worker |
+| `budget(budget)` | 256 MiB (`DEFAULT_BUDGET`) | The [budget](capacity.md) that each owner charges its tables, its timers, and each task to |
 | `driver(config)` | `Config::new()` | The limits and the requirements of the driver of each owner |
-| `timers(capacity, resolution)` | 1024 timers, 1 ms | The [timers](timers.md) of each owner, on the native clock that pauses while the system is suspended |
+| `timers(capacity, resolution)` | 1024 timers (`DEFAULT_TIMERS`), 1 ms (`DEFAULT_TIMER_RESOLUTION`) | The [timers](timers.md) of each owner, on the native clock that pauses while the system is suspended |
 | `placement(placement, selection)` | `Domain`, `Permissive` | Where the workers run. See [Placement](#placement) |
 | `seed(seed)` or `generator(generator)` | A seed from the operating system | The generator of the runtime. See [Random values](#random-values) |
-| `handles(n)` | 64 | The handles that can exist at one time |
+| `handles(n)` | 64 (`DEFAULT_HANDLES`) | The handles that can exist at one time |
 | `blocking(config)` | `Some(blocking::Config::new())`: at most 4 threads, which start when jobs come, 64 jobs, 2 MiB of stack each | The blocking service of the runtime, or `None` for no service. See [The blocking service](#the-blocking-service) |
 | `compute(config)` | `None` | The compute service of the runtime, for CPU work that cannot yield. The plan counts its threads. See [The compute service](blocking-service.md#the-compute-service) |
 | `grace_period(duration)` | 5 s (`DEFAULT_GRACE`) | The grace period of `shutdown()`. See [Stop a runtime](#stop-a-runtime) |
 | `oversubscription(choice)` | `Oversubscription::Refuse` | Whether the workers and the compute threads together can outnumber the CPUs of the process. See [Share CPUs](#share-cpus) |
-| `receive_buffers(buffers)` | `Some(DEFAULT_RECEIVE_BUFFERS)`: 128 slots of 4096 bytes, 512 KiB | The provided buffers of the driver of each worker and each `block_on`, which `recv_selected` takes when its bytes come. The budget charges them. `None` gives no buffers, and `recv_selected` then refuses with `Reason::Buffers`. A pool that the budget refuses fails the start with `WorkerError::Buffers` |
+| `receive_buffers(buffers)` | `Some(DEFAULT_RECEIVE_BUFFERS)`: 128 slots of 4096 bytes, 512 KiB | The provided buffers of the driver of each worker and each `block_on`, which `recv_selected` takes when its bytes come. The budget charges them, and it [pays for further ones](driver-only.md#receive-with-no-buffer-while-you-wait) when each one is in use. `None` gives no buffers, and `recv_selected` then refuses with `Reason::Buffers`. A pool that the budget refuses fails the start with `WorkerError::Buffers` |
 
 ### Prepare for many open files on Linux
 
@@ -69,14 +70,17 @@ If you expect many simultaneous opens, call `prepare_descriptors` before you sta
 Count files, sockets, pipes and process descriptors across the whole process. Include both ends of a connection if you own both.
 
 ```rust
-#[cfg(target_os = "linux")]
-rsasync::driver::prepare_descriptors(core::num::NonZeroU32::new(2048).unwrap())?;
-# Ok::<(), std::io::Error>(())
+fn main() {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = rsasync::driver::prepare_descriptors(core::num::NonZeroU32::new(2048).unwrap()) {
+        eprintln!("the table grows on demand: {error}");
+    }
+}
 ```
 
 The call closes both temporary descriptors. It reserves no file and leaves the file limit unchanged.
 Linux can round the table up and keep its memory after shutdown. Use the default growth on demand for small loads.
-If the call fails, check the open file limit or continue with growth on demand.
+The call fails above the open file limit, which is often 1,024 (`ulimit -n`). Raise the limit, or continue with growth on demand.
 
 ## How a start works
 
@@ -102,7 +106,7 @@ no later worker starts.
 ## A failed start
 
 A failure at worker k stops and joins each worker before it, and joins worker k too. Then
-`build()` gives a `StartFailure`. No thread of the failed start remains, and nothing of it can be
+`build()` gives a `StartError`. No thread of the failed start remains, and nothing of it can be
 used again.
 
 - `cause()` gives the failure that ended the start.
@@ -122,15 +126,17 @@ macOS:
 ```rust
 use rsasync::runtime::{Cause, Outcome, Runtime};
 
-match Runtime::builder().local_workers(4).build() {
-    Ok(runtime) => drop(runtime),
-    Err(failure) => {
-        if let Cause::Worker { index, error } = failure.cause() {
-            eprintln!("worker {index} did not start: {error}");
-        }
-        for cleanup in failure.cleanup() {
-            if !matches!(cleanup.outcome(), Outcome::Joined) {
-                eprintln!("worker {}: {:?}", cleanup.worker().index(), cleanup.outcome());
+fn main() {
+    match Runtime::builder().local_workers(4).build() {
+        Ok(runtime) => drop(runtime),
+        Err(failure) => {
+            if let Cause::Worker { index, error } = failure.cause() {
+                eprintln!("worker {index} did not start: {error}");
+            }
+            for cleanup in failure.cleanup() {
+                if !matches!(cleanup.outcome(), Outcome::Joined) {
+                    eprintln!("worker {}: {:?}", cleanup.worker().index(), cleanup.outcome());
+                }
             }
         }
     }
@@ -139,10 +145,10 @@ match Runtime::builder().local_workers(4).build() {
 
 | `Cause` | When | Recovery |
 | --- | --- | --- |
-| `Plan(PlanError)` | A setting is invalid, a strict placement falls back, or the workers and compute threads outnumber the CPUs. No worker started | Correct the setting. See [Placement](#placement) and [Share CPUs](#share-cpus) |
+| `Plan(PlanError)` | The task slots are not from 1 to 2^16 (`TaskSlots`), the workers are more than `MAX_WORKERS` (`TooManyWorkers`), a strict placement falls back, or the workers and compute threads outnumber the CPUs. No worker started | Correct the setting. See [Placement](#placement) and [Share CPUs](#share-cpus) |
 | `Seed(io::Error)` | The kernel gave no seed. No worker started | Give a seed with `seed`, or start again |
 | `Allocation` | The allocator did not give the memory of the start: the default budget, the facts of the host, the plans, or the tables of the workers. No worker started | Start fewer workers, or start again when memory is free |
-| `Pool(Refused)` | The budget (`Refused::Budget`) or the allocator (`Refused::Allocation`) refused the tables of the movable pool. No worker started | Give a larger budget, or fewer movable workers or task slots |
+| `Pool(task::Error)` | The budget (`Error::Budget`) or the allocator (`Error::Allocation`) refused the tables of the movable pool. No worker started | Give a larger budget, or fewer movable workers or task slots |
 | `Monitor(io::Error)` | The system did not start the thread of the [pool monitor](#the-pool-monitor). No worker started | Raise the thread limit of the process, or start again |
 | `Blocking(blocking::Error)` | The blocking service did not start: a limit of its `Config` is 0 or too large, the budget refused it, or the system did not start a thread of `Config::started`. No worker started | Correct the `Config`, give a larger budget, or start fewer threads |
 | `Compute(blocking::Error)` | The compute service did not start, for the same reasons. No worker started | As for `Blocking` |
@@ -154,10 +160,10 @@ match Runtime::builder().local_workers(4).build() {
 | `Thread(io::Error)` | The system did not start the thread | Raise the thread limit of the process, or start fewer workers |
 | `Placement(io::Error)` | The system refused a strict placement | Use a CPU of the CPU set of the process, or `Selection::Permissive` |
 | `Driver(driver::Error)` | The driver did not start, for example at the descriptor limit | Raise `ulimit -n`, or give smaller driver limits |
-| `Owner(task::Refused)` | The task tables of the worker do not fit in the budget | Give a larger budget or fewer task slots |
-| `Inbox(channel::Refused)` | The inbox of the worker does not fit in the budget | Give a larger budget, fewer task slots, or fewer handles |
-| `Timers(TimersError)` | The timers of the worker did not start | Give a valid timer capacity and resolution |
-| `Buffers(PoolRefused)` | The pool of the provided buffers of the worker does not fit in the budget, or the allocator refused it | Give a larger budget, or fewer or smaller buffers with `receive_buffers` |
+| `Owner(task::Error)` | The task tables of the worker do not fit in the budget | Give a larger budget or fewer task slots |
+| `Inbox(channel::Error)` | The local inbox or the worker's ready report does not fit in the budget | Increase the budget or decrease the number of task slots |
+| `Timers(timer::Error)` | The timers of the worker did not start | Give a valid timer capacity and resolution |
+| `Buffers(buffer::PoolError)` | The pool of the provided buffers of the worker does not fit in the budget, or the allocator refused it | Give a larger budget, or fewer or smaller buffers with `receive_buffers` |
 | `Ended` | The thread of the worker ended with no report: it panicked | Report a defect |
 
 `Outcome::Failed(io::Error)` in a cleanup means that the teardown of the driver of that worker
@@ -197,17 +203,13 @@ can replace the driver that the owner waits in. These are the types of `rsasync:
 - [Signals from a task](signals.md#use-signals-from-a-task)
 
 `block_on` gives a `BlockOnError` when the owner gets no task tables (`Owner`) or no timers
-(`Timers`, `Time`), when its driver does not start (`Start`), or when its driver fails (`Driver`).
-The first three come before the first poll of `root`, and `into_root` gives `root` back, unpolled,
-so you can run it later. A driver failure during the call ends each live task with
-`Outcome::OwnerFailed`. A driver that does not start at the first operation fails the owner in the
+(`Timers`), when its driver does not start (`Start`), or when its driver fails (`Driver`).
+The first two come before the first poll of `root`. To run the root later, pin it, and give
+`root.as_mut()`. A driver failure during the call ends each live task with
+`JoinError::OwnerFailed`. A driver that does not start at the first operation fails the owner in the
 same way: that operation refuses with `Reason::NoDriver`, and `block_on` gives `Start` with the
 `driver::Error` of the start, also when `root` ended. For example, the limit of open files gives
 `Error::System` with `EMFILE`. A failure of the final teardown drops the output of `root`.
-
-The error holds the root, so `?` into `Box<dyn Error>` needs a root that is `'static`, such as an
-`async move` block that owns what it uses. For a root that borrows, match the error, or map it
-with `into_root` first.
 
 ## Spawn on a worker
 
@@ -220,7 +222,7 @@ The spawn reserves the charge of the task, allocates the memory of the task and 
 and reserves a free slot of the worker on the calling thread, before it sends the factory. So the
 worker spawns the future with no wait and no allocation, and an accepted spawn cannot fail later
 for lack of capacity or memory. The charge also covers the factory while it waits in the
-inbox. A refusal keeps no reservation, and `SpawnRefused::into_future` gives the factory back:
+inbox. A refusal keeps no reservation, and `SpawnRefused::into_inner` gives the factory back:
 
 | `Reason` | Cause | What to do |
 | --- | --- | --- |
@@ -231,16 +233,17 @@ inbox. A refusal keeps no reservation, and `SpawnRefused::into_future` gives the
 | `Closed` | The worker stopped | Spawn before the drop of the runtime |
 
 A cancel works before the worker calls the factory and after, and the task ends with
-`Outcome::Cancelled`. The worker reads the cancel before it calls the factory: if the cancel came
+`JoinError::Cancelled`. The worker reads the cancel before it calls the factory: if the cancel came
 first, the factory drops and the worker never calls it. A later cancel drops the future before its
 first poll. A factory that panics before the worker sees a cancel ends the task with
-`Outcome::Panicked`. A factory that waits in the inbox when its worker stops also ends with
-`Outcome::Cancelled`, and the worker does not call it.
+`JoinError::Panicked`. A factory that waits in the inbox when its worker stops also ends with
+`JoinError::Cancelled`, and the worker does not call it.
 
-A `Handle` can move to another thread, also to a task of a worker. Each handle holds a place in the
-inbox of each worker, so `handles` bounds them: `runtime.handle()` and `handle.try_clone()` refuse
-with `HandleRefused::TooMany` at the limit, and with `HandleRefused::Allocation` when the allocator
-does not give the memory of the handle.
+A `Handle` can move to another thread or to a worker task.
+All handles share the routes to the local workers.
+Neither `runtime.handle()` nor `handle.try_clone()` allocates memory.
+Both return `HandleError::TooMany` at the limit, even with no local worker.
+Drop a handle to release one place.
 
 ## Spawn movable work
 
@@ -266,7 +269,7 @@ has. Together they poll the tasks of one pool:
 
 The spawn reserves a slot of the pool and the charge of the task before it accepts the future, and
 the pool has `task_slots` slots for each movable worker. The task then needs no more capacity. A
-refusal keeps no reservation, and `SpawnRefused::into_future` gives the future back:
+refusal keeps no reservation, and `SpawnRefused::into_inner` gives the future back:
 
 | `Reason` | Cause | What to do |
 | --- | --- | --- |
@@ -328,20 +331,24 @@ use rsasync::runtime::{Runtime, WorkerId};
 
 async fn serve(worker: WorkerId, mut listener: TcpListener) {
     while let Ok(accept) = listener.accept() {
-        let Ok(Ok((mut stream, _peer))) = accept.await else { return };
+        let Ok(Ok((mut stream, _peer))) = accept.await else {
+            return;
+        };
         if let Ok(send) = stream.send(Lease::from(format!("worker {}\n", worker.index()).into_bytes())) {
             drop(send.await);
         }
     }
 }
 
-let runtime = Runtime::builder().local_workers(4).build()?;
-let mut handle = runtime.handle()?;
-let address = "127.0.0.1:0".parse()?;
-// The root owns the handle, so `?` can give its error.
-let group = runtime.block_on(async move { handle.tcp_group(address, TcpOptions::default(), serve).await })??;
-println!("listening on {}", group.local_addr());
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().local_workers(4).build()?;
+    let mut handle = runtime.handle()?;
+    let address = "127.0.0.1:0".parse()?;
+    // The root owns the handle, so `?` can give its error.
+    let group = runtime.block_on(async move { handle.tcp_group(address, TcpOptions::default(), serve).await })??;
+    println!("listening on {}", group.local_addr());
+    Ok(())
+}
 ```
 
 The future gives `GroupError` with its cause when a member does not start. The state of the start
@@ -359,6 +366,27 @@ On Linux, another process of the same effective user ID, in the same network nam
 socket into the reuse-port group of a member and receive part of its connections or datagrams (see
 [socket(7)](https://man7.org/linux/man-pages/man7/socket.7.html)). Run a group under a user that no
 untrusted process shares.
+
+### Keep each connection on the CPU of its packets
+
+On Linux, a TCP group whose workers are pinned (`Placement::Dedicated` or `Exact`) steers its
+connections: each worker accepts the connections whose packets arrive on its CPU. One CPU then does
+the network work and the tasks of a connection. With one network queue for each worker, an echo
+served [6% and 12% more requests](scheduling.md#cpu-time-of-a-local-request) than Tokio on two hosts.
+
+The group steers only while each worker gets its share of the connections. Else the kernel spreads
+them, so no worker starves. The group follows a change, such as an interrupt that moves.
+
+To use it on a host that the process owns, as root:
+
+1. Give the network one queue for each worker: `ethtool -L <interface> combined <workers>`.
+2. Stop `irqbalance`, which moves the interrupts.
+3. Write the CPU of each worker to `/proc/irq/<interrupt>/smp_affinity_list` of its queue.
+   `/proc/interrupts` gives the interrupts.
+4. Select these CPUs with `Placement::Exact(cpus)`.
+
+Linux 6.2, 6.1.2, and 5.15.86 are the first releases that steer. An earlier kernel spreads the
+connections.
 
 ## Placement
 
@@ -406,7 +434,7 @@ system refuses then fails its start with `WorkerError::Placement`.
 | --- | --- |
 | `OneDomain` | `Domain` on a host with one cache domain: it binds nothing |
 | `NoTopology` | The host gave no CPU set, or no cache or node facts |
-| `NotAllowed(cpu)` | `Exact` names a CPU that is not in the CPU set of the process |
+| `NotAllowed(cpu)` | `Exact` names a CPU that is not in the CPU set of the process, or the CPU of the kernel thread of [polled I/O](files.md#polled-io) |
 | `Refused(code)` | The system refused the binding, with this error code |
 
 `Dedicated` and `Exact` refuse with `PlanError::TooFewCpus` when there are fewer CPUs than workers.
@@ -436,6 +464,8 @@ that wait to the latency of each of its tasks, so a sharing of CPUs is always yo
   not count the [pool monitor](#the-pool-monitor) or the threads of the blocking service.
 - `oversubscription(Oversubscription::Allow)` starts such a plan. The kernel then divides the time
   of the CPUs among the workers.
+- The kernel thread of `FileWait::PolledOn` ([polled I/O](files.md#polled-io)) counts as one more thread. No placement
+  binds a worker to its CPU, which `runtime.report().polled_cpu()` gives.
 - A host that gives no CPU set, such as macOS or Windows, gives no count, so no plan refuses there.
 
 `runtime.report().workers()[i].mode()` gives `Mode::Local` or `Mode::Movable`, and `shared()`
@@ -446,20 +476,24 @@ is a fact of the plan, not of the load: the workers then compete only when both 
 
 ### Read the placement report
 
-`runtime.report().workers()[i].placement()` gives the placement of worker `i` in three parts:
+`runtime.report().workers()[i]` is the `WorkerReport` of worker `i`. Its `placement()` is a `Placed`, with
+three parts:
 
 - `request()`: what the worker asked for.
 - `resolved()`: the CPUs that the plan selected, or `None` for no binding.
 - `applied()`: the CPUs that the thread runs on, as the system reports them after the binding, or
   `None` if the worker runs unpinned. `fallback()` then says why.
 
+Each set of CPUs is a `CpuSet`: `iter()` gives its CPU numbers, and `contains(cpu)` checks one.
+
 `node()` gives the NUMA node of the CPUs of the binding, if they share one. Each worker makes its
 tables and its driver after its binding, so their memory is on that node.
 
 `runtime.report().host()` gives the facts that the plan used: `online()`, `allowed()`,
 `isolated()`, `cores()`, `domains()`, `nodes()`, `quota()`, and `network_interrupts()`, the CPUs
-where an interrupt of a network device fires. A fact that the host did not give is
-`None`, or `Quota::Unknown`, which is not the same as no limit. More CPUs than cores means SMT.
+where an interrupt of a network device fires. `quota()` is `Quota::Millis(n)` when the cgroup limits the
+process to `n` thousandths of a CPU, and `Quota::None` when it sets no limit. A fact that the host did not
+give is `None`, or `Quota::Unknown`, which is not the same as no limit. More CPUs than cores means SMT.
 `host.shows_dedication()` is true when the operator gave the process fewer CPUs than are online and
 no cgroup limits its CPU time, as in a Kubernetes pod with exclusive CPUs, or under `taskset`.
 `Dedicated` then pins one worker to each CPU of that set. Several processes that share one
@@ -484,23 +518,23 @@ the owner of the thread, with `label` and the next index of that owner. So:
   It uses `getrandom(2)` on Linux, `getentropy(2)` on macOS and `ProcessPrng` on Windows.
 
 Derive the generators of the connections or other children of a task from its own generator with
-`ChaCha20Rng::child`. `generator` refuses with `GeneratorRefused::NoOwner` on a thread with no
+`ChaCha20Rng::child`. `generator` refuses with `GeneratorError::NoOwner` on a thread with no
 owner, and with `NoGenerator` on a `LocalOwner`, which has no generator.
 
 ```rust
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::{Outcome, generator};
+use rsasync::task::generator;
 
-let runtime = Runtime::builder().local_workers(2).seed([7; 32]).build()?;
-let mut handle = runtime.handle()?;
-let task = handle.spawn_on(WorkerId::new(1), || async {
-    generator(b"example\0").map(|mut generator| generator.next_u64())
-})?;
-if let Outcome::Completed(draw) = task.join_blocking() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().local_workers(2).seed([7; 32]).build()?;
+    let mut handle = runtime.handle()?;
+    let task = handle.spawn_on(WorkerId::new(1), || async {
+        generator(b"example\0").map(|mut generator| generator.next_u64())
+    })?;
     // The same seed gives the first generator of worker 1 this value in each run.
-    println!("{}", draw?);
+    println!("{}", task.join_blocking()??);
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 ## The blocking service
@@ -508,7 +542,8 @@ if let Outcome::Completed(draw) = task.join_blocking() {
 A runtime owns one bounded [blocking service](blocking-service.md), which each driver of the
 runtime uses: each worker, and the driver of each `block_on`. A spawn of a child runs on it, and
 so does each file call that the backend has no operation for (`Route::BlockingService`). On epoll,
-for example in a container that refuses io_uring, that is each file call. The budget of the runtime
+for example in a container that refuses io_uring, that is each file call. On Linux and macOS, a
+[file that a stream sends](tcp.md#send-a-file) also goes in its jobs. The budget of the runtime
 charges the service, and `runtime.report()` does not list it. Its threads start when jobs come, as
 on [Threads and memory](blocking-service.md#threads-and-memory), so a runtime that blocks on no
 call starts no thread for it.
@@ -519,30 +554,30 @@ call starts no thread for it.
   `handle.blocking()` gives `None`.
 
 CPU work that cannot yield goes to the [compute service](blocking-service.md#the-compute-service)
-(`compute(Some(config))`), whose threads the plan counts with the workers.
+(`compute(config)`), whose threads the plan counts with the workers.
 
 ## Run the examples
 
-These examples use the runtime on Linux and macOS, with the same output on both.
-`standard_futures`, `movable_only`, and `mixed_mode` also run on Windows, with the same output.
-The others need pipes, children, or the user ID of an IPC peer, which Windows does not have in this
-form. Each
-one prints one line for each outcome, and it ends with a shutdown that has no live debt. The three
-examples of `rsasync::local` each run one task on worker 0.
+The examples print the same results on Linux and macOS.
+`standard_futures`, `movable_only`, `mixed_mode`, and `tokio_port` also run on Windows.
+Each example but `tokio_port` ends by itself, and reports its shutdown with no live debt.
+The three local examples run one task on worker 0.
 
-- `cargo run -p local_only` keeps the state of its task in an `Rc` across each wait, and it does
-  file, TCP, UDP, and IPC stream I/O. It shows partial progress, the reuse of a buffer after a
-  success and after a failure, a dropped receive, and the close of each resource.
-- `cargo run -p standard_futures` combines its I/O with the standard library only:
-  `core::future::join!`, `poll_fn`, and a small select. Its join borrows data on the stack of the
+- `cargo run --locked -p local_only` keeps task state in an `Rc` across file, TCP, UDP and IPC waits.
+  It shows partial progress, buffer reuse after success and failure, a dropped receive and resource cleanup.
+  After the task ends, the example removes its private directory, including the [IPC lock file](ipc-streams.md#the-lock-of-the-path).
+- `cargo run --locked -p standard_futures` combines its I/O with
+  `core::future::join!` and `rsasync::task::select`. Its join borrows data on the stack of the
   task, and its select abandons a receive. It shows partial progress, and the reuse of a lease
   after a failure.
-- `cargo run -p movable_only` and `cargo run -p mixed_mode` run movable workers, and a local
+- `cargo run --locked -p movable_only` and `cargo run --locked -p mixed_mode` run movable workers, and a local
   worker with them in the second one: see [Run the examples](mixed-mode.md#run-the-examples) of
   the mixed-mode page.
-- `cargo run -p process_supervision` supervises two children with piped standard streams. It
+- `cargo run --locked -p tokio_port` is a server that runs until Ctrl-C: see
+  [Port a Tokio application](tokio-port.md#run-the-example).
+- `cargo run --locked -p process_supervision` supervises two children with piped standard streams. It
   needs `sh`, `tee`, `sleep`, and `kill` on the host. The steps are:
-  1. Register a stream of `SIGINT` with `Escalation::At(2)`, so a second interrupt ends a stuck
+  1. Register a stream of `SIGINT` with `Escalation::After(1)`, so a second interrupt ends a stuck
      process.
   2. Spawn each child with `ChildOptions::new().tree(Tree::New).end(End::Kill)`. The child leads its own
      process group, so a Ctrl-C at the terminal reaches only the supervisor.
@@ -606,43 +641,34 @@ In its shutdown line, "children run on" is `worker.kept()`.
 
 ## Stop a runtime
 
-Call `runtime.shutdown()`. It stops the runtime in one bounded lifecycle, and it gives a
-`Shutdown` report:
+Call `runtime.shutdown()` to stop both modes and get one `Shutdown` report.
+**No worker exits while any runtime task remains.** A poll that never returns prevents shutdown.
+To finish application work gracefully, signal and join those tasks before you call `shutdown()`.
 
-1. Each spawn refuses from now on, with `Reason::Closed`, and gives its future back.
-2. Each worker closes its inbox. Each factory that waits there ends with `Outcome::Cancelled`.
-3. Each task is cancelled at once. Its future drops at its next poll, and the drop closes its
-   resources, which cancels their operations.
-4. Until the end of the grace period, each operation can end by itself. Then each worker closes
-   each resource that remains, cancels each operation that still runs, and kills each child with
-   `End::Kill`. The grace period is one deadline from the request, for each worker, on the
-   [clock of the runtime](clocks.md#the-clock-of-the-runtime).
-5. Each worker waits until each operation reaches its terminal event, with no deadline. No deadline
-   frees a buffer that the kernel can still use, so a shutdown can outlast its grace period.
-6. The shutdown joins each worker. Then it tears the compute service and the blocking service
-   down, and it joins the [pool monitor](#the-pool-monitor).
-
-A graceful drain of work in flight is your work: end your tasks, for example with a message on a
-channel, before you call `shutdown()`. The 5 s default fits inside the 10 s stop timeout of
-`docker stop` and the 30 s default grace of Kubernetes.
+1. The runtime refuses new tasks with `Reason::Closed` and returns the future or factory.
+2. It closes each local inbox. Queued factories end with `JoinError::Cancelled` without running.
+3. It requests cancellation in both modes. Workers drop cancelled futures at a poll boundary.
+4. Each worker continues to drive I/O while another worker still needs it.
+   All workers share one deadline on the [runtime clock](clocks.md#the-clock-of-the-runtime).
+   The grace period starts at the shutdown request.
+5. At the deadline, workers close remaining resources, cancel outstanding operations and kill children with `End::Kill`.
+   Each worker waits for terminal release of its operations. A deadline cannot release a buffer while the kernel can use it.
+6. The runtime joins the workers, stops the compute and blocking services and joins the [pool monitor](#the-pool-monitor).
 
 | Report | Meaning |
 | --- | --- |
 | `report.expired()` | The grace period ended while an operation of a worker still ran |
 | `report.movable_cancelled()` | The movable tasks that the shutdown cancelled |
+| `report.compute()` | The compute service result, or `None` if the runtime had no compute service |
 | `report.blocking()` | What the teardown of the blocking service did, or `None` with no service |
 | `worker.outcome()` | How the thread of the worker ended: `Joined`, `Failed`, or `Panicked` |
-| `worker.cancelled()` | The local tasks of the worker that the shutdown cancelled |
+| `worker.cancelled()` | Local tasks that shutdown cancelled, including queued factories that never ran |
 | `worker.debt()` | The operations that still ran at the end of the grace period. Each one ended before the shutdown returned |
+| `worker.detached()`, `worker.resets()` | On Linux, the closes of streams that returned with a pending [zero-copy release](tcp.md#close-with-a-pending-release), and the resets that ended such a wait |
 | `worker.sent()` | The bytes that dropped sends had sent when the shutdown closed their resources, counted from the start of the shutdown: of the resources of the tasks of the worker, and of each movable resource whose send started on the worker. A count that a send or a half-close already gave you with [`WriteFailed`](tcp.md#a-failed-write-direction) is not in it. With `Failed` or `Panicked`, 0 |
 | `worker.kept()` | The children with `End::Keep` that still ran at teardown. On Unix, the driver no longer reaps them. On Windows, the driver closed its process handles. See [End policy](processes.md#end-policy-and-teardown). |
 
 `report.workers()` gives one entry for each worker, in the order of their indexes.
 
-A drop of the runtime is a backstop, not a bounded or reported stop. A drop stops each worker with
-no grace period. The worker closes its inbox, ends each factory that waits there with
-`Outcome::Cancelled`, cancels each of its tasks, waits until each one ended, tears its driver down,
-and ends its thread. The drop then joins each thread. Then it tears the compute service and the
-blocking service down: a job of a queue drops with no run, and the drop waits for each running job.
-Then it joins the pool monitor. So a task that never returns from its poll, or a job that never
-returns, stops the drop. The drop gives no report.
+Dropping the runtime uses zero grace and gives no report. The same task and operation waits apply.
+The services discard queued jobs and wait for running jobs to return. A job that never returns prevents cleanup.

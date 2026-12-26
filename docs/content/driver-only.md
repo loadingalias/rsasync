@@ -1,72 +1,29 @@
-# Drive the I/O driver yourself
+# Run I/O in your own event loop
 
-An rsasync I/O driver can run with no scheduler: your code owns it and drives it. This page tells
-how to start a driver, drive it from your own loop or from the reactor of another host, use TCP on
-it, and end it. The type is `rsasync::driver::Driver`. rsasync is in development, and its alpha
-releases are on crates.io.
+Use `rsasync::driver::Driver` to submit operations and wait for completions.
+The `driver` feature enables `std` without requiring `local` or `movable`. The driver starts no helper threads.
 
-The driver has TCP bind, connect, accept, receive, send, half-close, and close. It also has UDP
-datagrams with their metadata, IPC (inter-process communication) streams at a path, the receive, send, and close of pipe ends,
-files, and child processes. The other operations come in later changes. [TCP on the driver](tcp.md),
-[UDP on the driver](udp.md), [IPC streams on the driver](ipc-streams.md),
-[Pipes on the driver](pipes.md), [Files on the driver](files.md), and
-[Child processes on the driver](processes.md) are the references for each operation and its
-results.
+See [TCP](tcp.md), [UDP](udp.md), [IPC streams](ipc-streams.md), [pipes](pipes.md), [files](files.md),
+[child processes](processes.md) and [signals](signals.md) for the operations on each resource.
 
-The `driver` feature is on by default and enables `std`. The driver runs on Linux and Windows on
-x86_64 and aarch64, and on macOS on aarch64. Linux uses io_uring or [epoll](epoll.md) if the
-kernel refuses io_uring. macOS uses [kqueue](kqueue.md). Windows uses an
-[I/O completion port](iocp.md) for sockets, named pipes, child processes and console events.
-Where available, an [I/O ring](iocp.md#ioring-files) handles file reads, writes and syncs.
-The [Intel macOS](platform-support.md#macos) and [iOS](platform-support.md#ios) builds link the kqueue driver.
-Neither target has run evidence.
-
-The driver needs no `local` feature and starts no helper thread.
-Before Linux 6.9, a change of the length of a file runs on your
-[blocking service](blocking-service.md), on epoll and kqueue each file call does, on IOCP each
-file call with no overlapped form does, and on IoRing each file call that the ring does not have
-does. `Driver::report` gives the features of the kernel and the
-route of each such call before the first operation: see the [capability report](capability-report.md)
-and [Length and space](files.md#length-and-space).
+Check [platform support](platform-support.md#native-operations) and read the [capability report](capability-report.md) before the first operation.
+Supply a [blocking service](blocking-service.md) for any call that uses `Route::BlockingService`.
+Examples include file operations on epoll and kqueue, [length changes](files.md#length-and-space) on Linux before 6.9,
+and a [file that a stream sends](tcp.md#send-a-file).
+See [Windows file routes](iocp.md#files) for IOCP and IoRing.
 
 ## Run the example
 
-The program in `examples/driver_only` of the repository uses only the public API of the driver. Its
-loop polls a future again only after the future woke its waker. It prints one line for each of
-these outcomes:
-
-- The capability report: 0 helper threads, and the route of `set_file_len`. The program gives the
-  driver a [blocking service](blocking-service.md). The driver uses it only for a call whose route is
-  `Route::BlockingService`.
-- File, TCP, and UDP I/O on owned buffers. Each operation takes its buffer, and its future gives the
-  buffer back, also after a failure.
-- A receive gives its completion to the waker of its latest poll, not to an earlier waker.
-- Partial progress: an exact read that ends at the end of the file, a TCP receive into a buffer that
-  is smaller than the data, and a datagram that a small buffer truncates. The same buffer then takes
-  the next bytes.
-- `Operation::cancel` on a waiting receive: the future gives `ECANCELED` and the buffer, and the next
-  receive uses that buffer.
-- A dropped receive and a dropped accept. A drop ends the interest, and the driver keeps the buffer
-  until the kernel ends the operation. The next receive gets the bytes.
-- Close of each resource. Then teardown cancels 0 operations, because no operation of the driver
-  still runs.
-
-The manifest enables the driver without the scheduler.
-
-```toml
-[target.'cfg(all(any(target_os = "linux", target_os = "macos", target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-rsasync = { path = "../..", default-features = false, features = ["driver"] }
-```
-
-On Linux or macOS, run the example from the root of the repository.
+On Linux or macOS, run the [example](../../examples/driver_only/src/journey.rs) from the repository root.
 
 ```sh
 cargo run --locked -p driver_only
 ```
 
-On Linux 7.0, it prints this text:
+Check for zero helper threads and zero cancelled operations at teardown.
+This run used io_uring on Linux 7.0 with a [pending zero-copy release at close](tcp.md#close-with-a-pending-release).
 
-<!-- The same text as `EXPECTED` in examples/driver_only/src/main.rs. Edit both. -->
+<!-- Keep this output and the test in examples/driver_only/src/main.rs together. -->
 ```text
 report: 0 helper threads; set_file_len route: Ring
 file: wrote 11 bytes and made them durable
@@ -82,49 +39,71 @@ tcp: the same buffer then received "again"
 tcp: after a dropped receive, the next receive gave "late"
 tcp: closed the listener after a dropped accept
 tcp: closed both streams; Closed::sent() gives [Settled, Settled]
+tcp: a zero-copy send sent 4096 bytes, and the close returned before its release; a drain limit waits: true
+tcp: after the drain limit, the release gave the 4096 bytes back
 udp: a receive into 4 bytes gave "ping", truncated: true
 udp: the same buffer then received "pong", truncated: false
 udp: after a dropped receive, the next receive gave "late"
 udp: closed both sockets
 driver: teardown cancelled 0 operations and kept 0 children
+driver: teardown counted 1 close with a pending release and 1 reset
 blocking service: teardown found 0 running jobs and dropped 0 jobs
 ```
 
-On macOS and before Linux 6.9, the first line ends with `set_file_len route: BlockingService`.
-The blocking service changes the length of the file. The other lines stay the same.
-On Linux and macOS, `cargo xtask test` runs the steps and checks the output.
+Use the driver's [probed features](capability-report.md#read-the-report) to interpret the output. Linux can report zero-copy support on io_uring or epoll.
 
-On Linux and macOS, `cargo tree --locked -p driver_only -e features` shows `rsasync feature "driver"` and
-`rsasync feature "std"`, and no `local` feature. On Linux, macOS, and
-Windows, `cargo tree -p rsasync --no-default-features --features driver -e normal` shows only `rstypes` and
-`rssocket`.
-A build of the whole workspace unifies the features of its packages, so the build with no scheduler
-is the build of the package alone: `cargo build -p driver_only` or `cargo run -p driver_only`.
-`cargo xtask check` lints that build alone, for the host or for its `--target`.
+- When the blocking service changes the file length, the first line ends with `set_file_len route: BlockingService`.
+- On Linux without `ZeroCopySend`, `tcp: this kernel has no zero-copy send` replaces both drain limit lines.
+  Expect `driver: teardown counted 0 close with a pending release and 0 reset`.
+- On macOS, the example omits the two zero-copy lines and the pending release count.
+
+The [manifest](../../examples/driver_only/Cargo.toml) disables default features and enables only `driver`.
+Build this package separately because a workspace build combines features across packages.
+Check with `cargo tree --locked -p driver_only -e features`. Expect `driver` and `std` without `local` or `movable`.
+
+## Choose it for control, not for speed
+
+The [tasks of a runtime](runtime.md) use the same driver, and most of their rounds cost less than those of a simple loop
+on your own driver. Each cell gives the time of one round on one CPU: the loop, then a local task, then a movable task.
+
+| Round of 4 KiB | c8i.xlarge, x86_64 (µs) | c8g.xlarge, ARM64 (µs) |
+| --- | --- | --- |
+| A TCP send and its receive | 4.16, 4.01, 3.50 | 5.12, 5.02, 4.24 |
+| A datagram and its receive | 2.81, 2.62, 2.14 | 3.57, 3.37, 2.59 |
+| A read of a file in the page cache | 0.58, 0.49, 0.63 | 0.85, 0.72, 0.95 |
+
+Each number is the mean of 12 runs over loopback, with io_uring on Linux 7.0. The loop is that of
+[Drive it from your own loop](#drive-it-from-your-own-loop), with one operation at a time. A movable task pays more for a
+cached file read, because its worker lets another worker take the completion.
 
 ## The contract
 
-The driver is the home of each operation that it accepts, from the submission to the terminal
-event of the operation. Only the terminal event releases the buffer and the charge of the
-operation. You keep the driver driven until that event, also after you drop or forget the future of
-the operation. The future can move to another thread; the driver stays on the thread that created
-it.
+Keep the driver on the thread that created it. The future can move to another thread.
+Keep driving each accepted operation until its terminal event, even if you drop or forget its future.
+Only that event releases the buffer and its charge.
 
-Each resource and each child belongs to the driver that made it, also after it moves to another
-thread. Use it only with that driver. Another driver refuses it and changes nothing: an operation
-and `Driver::close_child` give `Refused` with `Reason::Resource` and the value, before each other
-refusal, a call that gives an `io::Result` gives an error of the kind `NotFound`, and a signal of a
-child gives `SignalChildError::OtherDriver`.
+For a zero-copy send on [UDP](udp.md#request-a-zero-copy-send) or [TCP](tcp.md#request-a-zero-copy-send), a send result frees the write direction.
+A promised release notice keeps the payload and its charge with the driver until that notice arrives.
+
+Use each resource or child with the driver that created it, even after a move to another thread.
+Another driver checks ownership first and leaves the resource unchanged.
+
+- Operations and `Driver::close_child` return `Reason::Resource`. Recover the original value with `Refused::into_inner`.
+- Calls that return `io::Result` give `NotFound`. A child signal gives `SignalChildError::OtherDriver`.
 
 | Call | What it does |
 | --- | --- |
 | `Driver::new(Config)` | Starts the driver and allocates its bounded memory one time. When the allocator refuses, it gives `Error::System` of the kind `OutOfMemory`. If the kernel or its policy refuses io_uring, for example in a container with the default seccomp profile, it runs [epoll](epoll.md), or it gives `Error::Refused` when `Config::backend` requires io_uring |
 | `Driver::report()` | What the driver found and applied when it started: the [capability report](capability-report.md) |
 | `Driver::turn()` | One bounded turn that never blocks. It takes the requests of other threads, submits, enters the kernel only when there is work for it, and takes up to `Config::completions_per_turn` completions from the ring. It gives the completion of each operation to its future. The bound and `Turn::completed()` also count the completions of the driver itself, such as cancel results |
+| `Driver::turn_before_wait()` | Takes ready completions and leaves submissions for the next wait. If work remains, call `turn()` to submit before you run it |
 | `Turn::more()` | Work remains. Turn again before you wait |
-| `Driver::wait()` | Blocks in the kernel until a completion is ready, or a request or a wake from another thread comes. A handled signal also ends the wait, with no completion. The kernel runs its deferred work during the wait. On io_uring, while a file operation runs, the wait enters the kernel again after each 250 µs, but it still returns only for these reasons. See [Wake latency of a wait](#wake-latency-of-a-wait) |
+| `Turn::deadline()` | On Linux, the earliest drain limit for [TCP](tcp.md#close-with-a-pending-release) or [UDP](udp.md#close), or `None`. Wait at most until that instant, then turn again |
+| `Driver::wait()` | Blocks in the kernel until a completion is ready, or a request or a wake from another thread comes. A handled signal also ends the wait, with no completion. The kernel runs its deferred work during the wait. On io_uring, the driver uses [the wait that costs the least CPU time](scheduling.md#the-wait-of-a-local-owner-on-io_uring), which can delay a completion or a wake. By default, a pending file operation on io_uring can limit each kernel entry to 250 µs. See [Wake latency of a wait](#wake-latency-of-a-wait) |
 | `Driver::wait_until(deadline, clock)` | Blocks as `wait()` does, but at most until `deadline`, an instant of the `NativeClock` `clock`. See [Wait until a deadline](#wait-until-a-deadline) |
 | The wake descriptor (`AsFd` of the driver) | Becomes readable when work comes: a completion, deferred work of the kernel, or a request or a wake from another thread. On io_uring, the first `as_fd()` registers it. Some kernels signal deferred work only one time; see [Drive it from another reactor](#drive-it-from-another-reactor) |
+| `Driver::block_on(future)` | Drives the driver until `future` gives its output, with one kernel entry for each wait. It applies the drain limits, and a wake of the future from another thread ends its wait |
+| `Driver::readable(&mut readiness)`, `Driver::writable(&mut readiness)` | Waits for the readiness of a [descriptor of another crate](io-traits.md#wait-for-a-descriptor-of-another-crate) |
 | `Driver::wake_handle()` | A `WakeHandle` that any thread can use to make the wake descriptor readable and to end a wait. A turn takes a wake that came before it |
 | `Driver::teardown()` | Cancels each running operation, drives until each terminal event, closes each resource, and reports the cancelled operations |
 
@@ -135,20 +114,25 @@ For example, the first turn after a spawn registers the driver for the reply fro
 One wake can cover several replies. Check all your pending results after the turn.
 If `more()` returns `true`, turn again before you wait.
 
-<!-- The same text as the doctest of `rsasync::driver`. Edit both. -->
-```rust
+```rust,no_run
 use rsasync::driver::{Config, Driver};
 
-let mut driver = Driver::new(Config::new())?;
-// Submit operations here, and keep their futures.
-loop {
-    let turn = driver.turn()?;
-    if !turn.more() {
-        driver.wait()?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    // Submit operations here, and keep their futures.
+    loop {
+        let turn = driver.turn()?;
+        // Poll your futures here, and stop when your work is done.
+        if !turn.more() {
+            driver.wait()?;
+        }
     }
-    // Stop when your work is done.
 }
 ```
+
+Poll after the turn and before the wait. The turn can end your last operation, and then nothing ends
+the wait. For a [send queue](tcp.md#send-in-order-through-a-queue), read the progress there, because
+its sends have no future.
 
 A turn stops at its bound. If more completions are ready, `Turn::more()` gives `true`, and the next
 turn gives them. So a turn always returns soon, and your loop can do other work between turns.
@@ -168,25 +152,27 @@ A loop with timers waits for its I/O and for its next timer in one call. `Driver
 at a completion, at a request or a wake from another thread, at a handled signal, or when the
 deadline passed. The kernel ends the wait, so the driver starts no timer thread.
 
-```rust
+```rust,no_run
 use core::time::Duration;
 
 use rsasync::clock::NativeClock;
 use rsasync::driver::{Config, Driver};
 use rsasync::time::{Deadline, Suspend};
 
-let clock = NativeClock::new(Suspend::Pauses)?;
-let mut driver = Driver::new(Config::new())?;
-loop {
-    let turn = driver.turn()?;
-    // 1. Poll the futures of your operations.
-    // 2. Take the work that other threads gave to this loop.
-    // 3. Run each timer that is due, and find the deadline of the next one.
-    let next_timer = Deadline::at(clock.now().checked_add(Duration::from_millis(250))?);
-    if !turn.more() {
-        driver.wait_until(next_timer, clock)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = NativeClock::new(Suspend::Pauses)?;
+    let mut driver = Driver::new(Config::new())?;
+    loop {
+        let turn = driver.turn()?;
+        // 1. Poll the futures of your operations.
+        // 2. Take the work that other threads gave to this loop.
+        // 3. Run each timer that is due, and find the deadline of the next one.
+        // 4. Stop when your work is done.
+        let next_timer = Deadline::at(clock.now().checked_add(Duration::from_millis(250))?);
+        if !turn.more() {
+            driver.wait_until(next_timer, clock)?;
+        }
     }
-    // Stop when your work is done.
 }
 ```
 
@@ -225,23 +211,41 @@ to wake: C6 of an Intel Xeon server takes 190 µs. The kernel selects the state 
 of the sleep, and the next timer of the CPU limits that estimate. So a wait that ends at a device
 completion can end later than the device.
 
-On io_uring, the driver prevents this while a file operation runs. Each entry of the kernel in
-`wait()` or `wait_until()` ends after 250 µs at most, and the wait enters again. With this timer,
-the kernel selects no idle state that needs a longer sleep. Most file operations end before the
-timer, so they cost no other wakeup. A longer operation costs one more entry for each 250 µs. A
-wait while no file operation runs, for example while only TCP receives wait, sleeps until its
-wake, so an idle driver does not wake its CPU.
+On io_uring, `FileWait::Bounded` is the default. While a file operation runs, the driver can set a
+250 µs limit on each kernel wait. The timer limits the idle states that the kernel selects.
+If the timer expires first, the driver waits again. It keeps the original deadline.
 
-A receive on a socket can come after any time, so the driver does not limit that wait. On a host
-that needs a low latency for network requests, limit the wake latency of the CPUs of your loops.
-This command keeps CPU 1 out of each idle state that takes more than 20 µs to wake:
+The timer costs CPU time, so the driver sets it only while two of its last eight sleeps took more
+than 40 µs. The kernel predicts shorter sleeps correctly. The driver sets no file timer when it is
+idle, when it has only socket operations, or when the host reports no idle state with a target
+residency above 250 µs.
+
+On Linux, use `Config::new().file_wait(FileWait::Host)` if the host limits wake latency on every
+CPU that runs the driver. The driver omits the file timer and keeps the caller's deadline.
+It never changes the power settings. Without a host limit, a deep idle state can delay a completion.
+On an i7ie.2xlarge VM with no host limit, random 4 KiB direct reads at a depth of 2 had a p99 of
+97 µs with the default and 416 µs with `FileWait::Host`. The default did 1.8 times the reads.
+
+A host administrator can limit wake latency for both file and network operations.
+Record the current limit before you change it. These commands exclude idle states with a wake latency above 1 µs on CPU 1.
 
 ```sh
-echo 20 | sudo tee /sys/devices/system/cpu/cpu1/power/pm_qos_resume_latency_us
+limit=/sys/devices/system/cpu/cpu1/power/pm_qos_resume_latency_us
+previous=$(cat "$limit")
+echo 1 | sudo tee "$limit"
 ```
 
-The CPU then uses more power while it is idle. `0` removes the limit. To see the idle states of a
-CPU and their wake latencies in microseconds:
+The CPU can then use more power while idle. Restore the limit with `echo "$previous" | sudo tee "$limit"` when the application stops.
+
+On an i7ie.2xlarge VM, a loop pinned to CPU 1 used 3.72 µs of CPU per read with `FileWait::Host`.
+The previous loop with the 250 µs timer used 6.93 µs. fio 3.43 with a registered file and buffers used 3.42 µs.
+The 99.9th percentile fell from 96.60 to 95.06 µs. All three runs used the same 1 µs host limit.
+The loop submitted each read in the wait and reused its buffer after completion.
+These figures apply to random 4 KiB direct reads at depth one on local NVMe, XFS and Linux 7.0.0-1021-aws.
+
+To remove the wake of direct reads and writes, use [polled I/O](files.md#polled-io).
+
+To inspect the idle states and their wake latencies in microseconds, run this command.
 
 ```sh
 cd /sys/devices/system/cpu/cpu1/cpuidle && grep . state*/name state*/latency
@@ -282,65 +286,41 @@ A kernel with no defect that signals in time makes no extra system call.
 The driver owns each socket that it makes. `Driver::bind` binds a nonblocking socket and listens on
 it, and `Driver::connect` connects one. `Driver::accept` gives the future of a connection: a
 `TcpStream` and the address of its peer.
-Each operation gives an `Operation` future. You poll it, and you turn the driver until it is ready.
-This helper does both:
-
-<!-- The same text as the doctest of `rsasync::driver::Operation`. Edit both. -->
-```rust
-use std::future::Future;
-use std::pin::pin;
-use std::task::{Context, Poll, Waker};
-
-use rsasync::driver::Driver;
-
-/// Polls `future` while the driver turns, until it gives its output.
-fn run<F: Future>(driver: &mut Driver, future: F) -> std::io::Result<F::Output> {
-    let mut future = pin!(future);
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return Ok(output);
-        }
-        if !driver.turn()?.more() {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                return Ok(output);
-            }
-            driver.wait()?;
-        }
-    }
-}
-```
+Each operation gives an `Operation` future. In your own loop, you poll it after each turn. `Driver::block_on` is the loop
+of a program that waits for one future at a time, such as a tool. The future can also wait for another thread.
 
 A receive takes an owned buffer by value, and the kernel writes into its capacity after its
 initialized bytes. The future gives the buffer back with the received bytes initialized, also
 after a failure. A send takes a lease, and the kernel reads its bytes. The future gives the lease
 back. Neither operation copies the bytes:
 
-<!-- The same text as the doctest of `rsasync::driver::TcpStream`. Edit both. -->
-```rust
+```rust,no_run
 use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::{Config, Driver, TcpOptions};
 
-let mut driver = Driver::new(Config::new())?;
-let bind = driver.bind("127.0.0.1:8080".parse()?, TcpOptions::default())?;
-let mut listener = run(&mut driver, bind)???;
-let accept = driver.accept(&mut listener)?;
-let (mut stream, peer) = run(&mut driver, accept)???;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    let bind = driver.bind("127.0.0.1:8080".parse()?, TcpOptions::default())?;
+    let mut listener = driver.block_on(bind)???;
+    let accept = driver.accept(&mut listener)?;
+    let (mut stream, _peer) = driver.block_on(accept)???;
 
-let receive = driver.recv(&mut stream, Backing::from(Vec::with_capacity(4096)))?;
-let (received, request) = run(&mut driver, receive)??;
-let count = received?;
-assert_eq!(request.bytes().len(), count);
+    let receive = driver.recv(&mut stream, Backing::from(Vec::with_capacity(4096)))?;
+    let (received, request) = driver.block_on(receive)??;
+    let count = received?;
+    assert_eq!(request.bytes().len(), count);
 
-let send = driver.send(&mut stream, Lease::from(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()))?;
-let (sent, _response) = run(&mut driver, send)??;
-sent?;
-let close = driver.close(stream)?;
-run(&mut driver, close)??;
+    let send = driver.send(&mut stream, Lease::from(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()))?;
+    let (sent, _response) = driver.block_on(send)??;
+    sent?;
+    let close = driver.close(stream)?;
+    driver.block_on(close)??;
+    Ok(())
+}
 ```
 
-The outer `Result` of each future is `Err(Ended)` only if the driver ended before the operation
-gave its result. A poll of a future after it gave its output panics, as for the futures of the
+`block_on` gives an `io::Error` only if the driver fails. The outer `Result` of each future is `Err(Ended)` only if the
+driver ended before the operation gave its result. A poll of a future after it gave its output panics, as for the futures of the
 standard library. A refused operation, for example when each operation slot is in use, gives its
 `Reason` and the buffer or lease back.
 
@@ -358,36 +338,43 @@ change them in place, for example to decrypt them. `Lease::from` then freezes th
 address, with no allocation. When the backing, or the last lease or view of the slot, drops, on any
 thread, the slot goes back to the pool, and the next turn gives it to the kernel again:
 
-<!-- The same text as the doctest of `rsasync::driver::Driver::provide`. Edit both. -->
 ```rust
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64};
 
-use rsasync::buffer::LocalPool;
+use rsasync::buffer::{Lease, LocalPool};
 use rsasync::capacity::Budget;
+use rsasync::driver::{Driver, TcpStream};
 
-// The pool charges its memory to a budget: 64 slots of 4096 bytes.
-let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-let slot = Layout::from_size_align(4096, 4096)?;
-driver.provide(LocalPool::new(&budget, NonZeroU32::new(64).unwrap(), slot)?)?;
-let receive = driver.recv_selected(&mut stream)?;
-let request = run(&mut driver, receive)???;
+fn request(driver: &mut Driver, stream: &mut TcpStream) -> Result<Lease, Box<dyn std::error::Error>> {
+    // The pool charges its memory to a budget: 64 slots of 4096 bytes.
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let slot = Layout::from_size_align(4096, 4096)?;
+    driver.provide(LocalPool::new(&budget, NonZeroU32::new(64).unwrap(), slot)?)?;
+    let receive = driver.recv_selected(stream)?;
+    Ok(Lease::from(driver.block_on(receive)???))
+}
 ```
 
-If no slot is free when the kernel tries the receive, the receive waits until a slot comes back,
-also from another thread, and then receives. The data stays in the socket until then. The return of
-the slot wakes the driver, also in a wait, so the receive needs no new data and no call. Each
-receive that waits takes the next free slot in the order of their waits. A cancel and a close end
-the wait as they end each receive: the cancel gives `ECANCELED`, and the data stays in the socket for
-the next receive. The pool pays for this wake only while a receive waits.
+When each slot is in use, the budget of the pool pays for further buffers of the size of a slot. The
+last view of such a buffer gives its memory and its charge back. The receives that wait for bytes share
+one of them. So the slots set the speed, and the budget sets the limit: code that keeps its buffers,
+such as a long poll, does not stop the other connections.
 
-The kernel takes the slots of its ring in order. So the driver gives the kernel at most four turns
-of completions of free slots (four times `Config::completions_per_turn`), and at least 256, and
-keeps the other free slots. Each slot then comes back to the kernel while its memory is still in
-the cache. A pool of more than 256 slots can therefore find the ring empty while it has a free slot. The
-receive then waits only until the next turn gives the kernel more slots, and each empty ring
-doubles the slots that the kernel gets, up to the whole pool. A pool of 256 slots or fewer is
-always in the ring.
+If the budget has no room, the receive waits until a slot or enough units come back, also from another
+thread. The data stays in the socket until then. The return wakes the driver, also in a wait, so the
+receive needs no new data and no call. The receives that wait go on in the order of their waits. A
+cancel and a close end the wait as they end each receive: the cancel gives `ECANCELED`, and the data
+stays in the socket for the next receive. A pool in your own memory
+([`new_in` and `with_arena`](buffer-ownership.md#receive-into-pool-slots)) has only its slots, so there
+a receive waits for a slot.
+
+The kernel takes the slots of its ring in order, so it uses each slot that the ring holds. The driver
+therefore gives the kernel only as many free slots as receives come at one time. The ring starts with
+one slot. A receive that finds the ring empty waits until the next turn, and from then on the ring holds
+one slot more for it, up to the number of slots. After 4,096 receives in which half of the ring stayed
+unused, the ring holds half as many. So the memory of a slot comes back to the kernel while it is still in
+the cache, and a large pool uses more memory only after many receives came at one time.
 
 ### One multishot receive for each stream
 
@@ -406,14 +393,14 @@ io_uring with `Config::receives(Shot::Single)`.
   its multishot receive, and the kernel keeps the later bytes in the socket. The slots that the
   kernel filled before the end still come. The next receive that finds no kept slot arms it
   again. So one slow stream holds only a few slots of the pool.
-- When the pool has no free slot, the multishot receive ends. A receive that waits then waits for
-  a slot that comes back, and the driver arms the multishot receive again then.
+- When the ring has no buffer, the multishot receive ends. The driver arms it again for a receive that
+  waits, when the ring has a buffer.
 - `Driver::recv` into your buffer ends the multishot receive of its stream. It copies the kept
   slots first, counted in `Driver::copied()`, and then it receives into your buffer with no copy.
   The next `recv_selected` arms the multishot receive again.
 - A close and a teardown cancel the multishot receive, and they end after its last completion.
   The slots that the stream keeps go back to the pool at the close.
-- A pipe and a datagram socket use one submission for each receive.
+- A pipe uses one submission per read. [UDP](udp.md#select-a-buffer-on-arrival) has a separate receive mode.
 
 `Shot::Multi` is the default, because the measurement on the thread-per-core TCP cell selected
 it. On two EC2 c8g.4xlarge with Linux 7.0 (2026-11-25), an echo server with four workers served
@@ -425,6 +412,46 @@ of two. The p99 was 275 µs against 14 ms, because no worker was at its CPU limi
 receive can stay active after you take the last buffer. The stream close cancels that receive.
 Drive the close to completion before joining a peer that waits for the end of the stream.
 See [Close](tcp.md#close).
+
+### Use incremental stream buffers
+
+Whole slots remain the default. On Linux with native io_uring delivery and `Feature::IncrementalBufferRings`,
+you can give stream sockets a separate pool. Each selected receive submits once (`Shot::Single`).
+Try this option when short arrivals keep too many large slots in use.
+At the same request rate, compare CPU per reply, both pool charges, resident memory and tail latency.
+A packed slot can touch more memory pages than a slot that receives only one short message.
+
+In a Linux 7.0 loopback test, 1,024 streams used 64 KiB slots.
+Each stream kept 16 bytes of every 32nd 64-byte reply until 32 more replies arrived.
+The table compares whole-slot multishot receives with incremental receives at the same pool budget.
+Memory is the mean loaded proportional set size of the server. Latency runs from the scheduled send through the full reply.
+
+| Host | Requests/s | Memory in MiB (whole → incremental) | p99 in µs (whole → incremental) |
+| --- | ---: | ---: | ---: |
+| ARM64 c8g.xlarge | 158,301 | 96.77 → 33.01 | 67.5 → 120.7 |
+| x64 c8i.4xlarge | 184,403 | 16.53 → 30.49 | 78.9 → 116.3 |
+
+Incremental receives used more CPU per reply on both hosts. Keep whole slots if the extra work exceeds your limits.
+
+1. Prepare two [local pools](buffer-ownership.md). Charge both to your budget.
+2. Call `driver.provide_with_regions(whole, streams)` before the first selected receive. This replaces `driver.provide(whole)`.
+   The first pool supplies whole slots for datagrams and pipes. The second supplies stream regions.
+   On an unsupported driver, `provide_with_regions` returns `Unsupported` and drops both pools.
+   To keep the default there, check the probe and delivery mode before allocating the second pool.
+3. Check that `driver.report().incremental_streams()` returns `true`.
+4. Call `recv_selected` as usual. You can modify each returned region in place and then call `Lease::from` to share it.
+
+Linux can fill the rest of the same slot from another stream. A receive can be shorter than the configured slot.
+Read the initialized length. Keep reading until the application record is complete or the stream ends.
+The driver returns the slot only after Linux releases it and the last backing, lease or view drops.
+A 16-byte view can keep a 64 KiB slot in use, and the budget then pays for the next one.
+Give the budget room for the views that you keep.
+An empty stream pool still lets datagrams and pipes use the whole slots.
+
+For a runtime, pass `ReceiveBuffers::new(slots, slot).with_stream_regions(stream_slots, stream_slot)` to
+`Builder::receive_buffers` inside `Some`. Each eligible local worker and the driver of `block_on` charge both pools.
+Movable workers, controlled delivery and backends without the feature use only the original pool.
+Check each worker's [report](capability-report.md).
 
 ## Limits that you set
 
@@ -447,10 +474,14 @@ A limit of 0, other than `children`, gives `Error::Config`, and so does a `resou
 ## Registered files
 
 With `Config::files(Files::Registered)`, an io_uring driver registers a file table at its start,
-with one place for each resource slot. Each socket and pipe that the driver adopts gets the place
-of its slot, and each receive, send, accept, and half-close names that place, so the kernel takes
-no reference of the file for the operation. The close empties the place before it closes the
-descriptor, so the socket closes as with a plain descriptor.
+with one place for each resource slot. A registered operation uses that place instead of acquiring
+a file reference for each call. Close empties the place before it closes the descriptor.
+
+- Sockets and pipes use their places for receive, send, accept and half-close.
+- Local files use their places for reads, writes, vectored I/O, sync, allocation, hole punching and
+  truncation on the ring. Directory sync can also use its place.
+- Path operations keep the ordinary descriptor. This includes `statx` with an empty path, which
+  reads a file's length. Blocking jobs and movable files always use ordinary descriptors.
 
 A close closes its file at once only when the kernel frees the file of an emptied place at once.
 Linux 6.1 frees it up to one second later. A kernel that frees the files of emptied places in
@@ -463,19 +494,25 @@ names the plain descriptors. The probe passed on Linux 7.0 and failed on Linux 6
   the table, and when the probe fails.
 - A resource whose registration fails keeps its plain descriptor, and its operations run on it, with
   no refusal. Under controlled delivery, `Control::fail_next_registration()` makes that failure.
-- The operations of a file, and the operations of a movable resource, name the plain descriptor.
 
 `Files::Plain` is the default, because the measurement on the thread-per-core TCP cell found no
 gain from the table. On two EC2 c8g.4xlarge with Linux 7.0 (2026-11-25), an echo server with four
 workers served 450,000 requests of 1 KiB each second on 10,000 connections. With the table, the
 CPU of a request was 0.7% lower with one form of the receive and 0.7% higher with the other. Two
-runs of one server differ by up to 0.9%. No file workload measured the table.
+runs of one server differ by up to 0.9%.
+
+Use [registered file buffers](files.md#registered-file-buffers) independently of the file table.
+Each io_uring driver can pin one pool for reads and writes. Ordinary buffers remain the default.
 
 ## End the driver
 
 Call `Driver::teardown()`. It cancels each operation that still runs, by its own identity, and it
 waits until the kernel ends each one, so it releases no buffer that the kernel can still use. Then
-it closes each resource. `Teardown::cancelled()` gives the number of cancelled operations. A future
+it closes each resource. The bytes that wait in a
+[send queue](tcp.md#send-in-order-through-a-queue) do not go. `Teardown::cancelled()` gives the
+number of cancelled operations. On Linux, teardown waits for no peer: it resets each stream that
+still waits for a [zero-copy release](tcp.md#close-with-a-pending-release), and
+`Teardown::detached()` and `Teardown::resets()` count them. A future
 that did not take its result before teardown then ends with no result. Teardown also applies the end
 policy of each child process: it kills a child with `End::Kill` and waits for its reap, and it
 leaves a child with `End::Keep` running. `Teardown::kept()` counts those children (see

@@ -18,7 +18,11 @@ fn bump(cell: &UnsafeCell<u32>) {
 /// order between them.
 #[test]
 fn a_harvest_never_uses_the_value_while_its_owner_uses_it_or_after_its_withdrawal() {
-    loom::model(|| {
+    let mut model = loom::model::Builder::new();
+    // The full search takes 50 seconds of CPU time. With 3 preemptions, the test still finds each
+    // missing barrier and each weaker order of the gate.
+    model.preemption_bound = Some(3);
+    model.check(|| {
         let gate = Arc::new(Gate::new());
         let cell = Arc::new(UnsafeCell::new(0_u32));
         gate.publish(Arc::as_ptr(&cell).cast_mut());
@@ -29,12 +33,12 @@ fn a_harvest_never_uses_the_value_while_its_owner_uses_it_or_after_its_withdrawa
                 drop(cell);
             })
         };
-        let word = gate.enter();
+        gate.enter();
         bump(&cell);
-        gate.leave(word);
+        gate.leave();
         gate.publish(core::ptr::null_mut());
-        let word = gate.enter();
-        gate.leave(word);
+        gate.enter();
+        gate.leave();
         bump(&cell);
         harvester.join().unwrap();
     });

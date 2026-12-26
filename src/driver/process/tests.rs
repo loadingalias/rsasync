@@ -446,7 +446,7 @@ pub(in crate::driver) fn a_full_child_table_and_a_full_blocking_service_give_the
     let mut job = service
         .submitter()
         .submit(move || held.recv().is_ok())
-        .map_err(|refused| refused.reason)
+        .map_err(|refused| refused.reason())
         .expect("the service has a job slot");
     let refused = driver
         .spawn(Command::new("false"), ChildOptions::new())
@@ -603,7 +603,9 @@ pub(in crate::driver) fn a_tree_kill_ends_a_grandchild_and_a_tree_signal_after_t
 pub(in crate::driver) fn the_caller_writes_the_input_while_both_outputs_drain(backend: Backend) {
     let (driver, _service) = with_service(Config::new(), 4, backend);
     let driver = RefCell::new(driver);
-    let mut command = sh("tee /dev/stderr");
+    // Not `tee /dev/stderr`: the `tee` of uutils 0.10.0 aborts when its user holds so many pipes that
+    // Linux makes the next ones smaller than 64 KiB.
+    let mut command = sh("head -c 1048576 /dev/zero >&2 & cat; wait");
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -651,7 +653,8 @@ pub(in crate::driver) fn the_caller_writes_the_input_while_both_outputs_drain(ba
         }
     }
     assert!(output.as_ref() == Some(&input), "the output is the input");
-    assert!(error.as_ref() == Some(&input), "the error stream is the input");
+    let whole = error.is_some_and(|error| error.len() == 1 << 20 && error.iter().all(|byte| *byte == 0));
+    assert!(whole, "the error stream has each zero of the child");
     let status = drive(&mut driver.borrow_mut(), child.wait()).expect("the driver runs");
     assert!(status.expect("the wait works").success());
 }
@@ -697,6 +700,14 @@ pub(in crate::driver) fn the_kill_policy_close_kills_and_reaps_the_child(backend
     assert_eq!(driver.teardown().expect("the teardown works").kept(), 0);
 }
 
+/// With [`End::Kill`], a teardown kills a child that runs, and it returns after the reap.
+pub(in crate::driver) fn a_teardown_kills_and_reaps_a_child_of_the_kill_policy(backend: Backend) {
+    let (mut driver, _service) = with_service(Config::new(), 4, backend);
+    let child = spawn(&mut driver, sleeper(), ChildOptions::new().end(End::Kill));
+    assert_eq!(driver.teardown().expect("the teardown works").kept(), 0);
+    assert_eq!(state(child.id()), State::Reaped);
+}
+
 /// A child that ends before the driver registers its exit still has its exit reported once: on
 /// kqueue, the registration then finds no process, and the home takes the status at once. The
 /// spawn ends its job, and the child its run, before the turn that registers the exit.
@@ -737,6 +748,68 @@ pub(in crate::driver) fn an_ignored_sigchld_ends_the_wait_with_echild(backend: B
     assert_eq!(error.raw_os_error(), Some(ECHILD));
 }
 
+/// The test whose roles the child and the tracer of [`traced`] run.
+#[cfg(linux_kernel)]
+const TRACED: &str =
+    "driver::suite::operation::epoll::a_child_whose_status_a_tracer_holds_does_not_make_the_driver_spin";
+
+/// The variable that names the role: `child`, or the process ID that the tracer seizes.
+#[cfg(linux_kernel)]
+const TRACED_ROLE: &str = "RSASYNC_TRACED_ROLE";
+
+/// A child of `driver` with `options`, and the tracer that seized it. The child ends when its input
+/// ends. The tracer holds the status of the child until its own input ends.
+#[cfg(linux_kernel)]
+fn traced(driver: &mut Driver, options: ChildOptions) -> (Child, std::process::Child) {
+    let role = |role: &str| {
+        let mut command = Command::new(std::env::current_exe().expect("the test binary"));
+        // `--nocapture`: libtest keeps the output of a test from its pipe otherwise.
+        command.args(["--exact", TRACED, "--nocapture"]).env(TRACED_ROLE, role);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    };
+    let child = spawn(driver, role("child"), options);
+    let mut tracer = role(&format!("{}", child.id()))
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the test host runs the tracer");
+    let mut lines = BufReader::new(tracer.stdout.take().expect("the tracer pipes its output")).lines();
+    assert!(
+        lines.any(|line| line.is_ok_and(|line| line == "seized")),
+        "the tracer seizes the child"
+    );
+    (child, tracer)
+}
+
+/// Whether the child `pid` ended and a tracer holds its status, which `waitid` does not show.
+#[cfg(linux_kernel)]
+fn held_by_tracer(pid: u32) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("procfs");
+    stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')) && state(pid) == State::Running
+}
+
+/// A teardown waits for a status that comes after the exit event: it polls again until the tracer
+/// gives the status of the killed child back, and then reaps the child.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn a_teardown_reaps_a_killed_child_whose_status_comes_late(backend: Backend) {
+    let (mut driver, _service) = with_service(Config::new(), 4, backend);
+    let (child, mut tracer) = traced(&mut driver, ChildOptions::new().end(End::Kill));
+    let (pid, hold) = (child.id(), tracer.stdin.take());
+    let release = thread::spawn(move || {
+        assert!(wait_until(|| held_by_tracer(pid)), "the teardown kills the child");
+        // The teardown finds no status in this time.
+        thread::sleep(Duration::from_millis(50));
+        drop(hold);
+    });
+    assert_eq!(driver.teardown().expect("the teardown works").kept(), 0);
+    assert_eq!(state(pid), State::Reaped);
+    release.join().expect("the tracer held the status");
+    assert!(tracer.wait().expect("the tracer ends").success());
+}
+
 /// A child whose status a tracer holds after its exit does not make the driver spin. Its process
 /// descriptor is readable, and each poll of the driver finds no status, so the driver waits with
 /// the backoff of its children before each poll: from 100 µs, doubling to 10 ms, then one poll
@@ -746,10 +819,6 @@ pub(in crate::driver) fn an_ignored_sigchld_ends_the_wait_with_echild(backend: B
 #[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the calls name no memory, or only the status that they write")]
 pub(in crate::driver) fn a_child_whose_status_a_tracer_holds_does_not_make_the_driver_spin(backend: Backend) {
-    // The test of this case in the index of `driver::suite`, which the child and the tracer run.
-    const NAME: &str =
-        "driver::suite::operation::epoll::a_child_whose_status_a_tracer_holds_does_not_make_the_driver_spin";
-    const ROLE: &str = "RSASYNC_TRACED_ROLE";
     const WINDOW_MS: u64 = 300;
     /// `prctl` and `ptrace` requests (`include/uapi/linux/prctl.h` and `ptrace.h`), and the
     /// option of `waitpid` that waits for a traced process that is no child (`__WALL`).
@@ -763,7 +832,7 @@ pub(in crate::driver) fn a_child_whose_status_a_tracer_holds_does_not_make_the_d
         fn ptrace(request: c_int, ...) -> core::ffi::c_long;
         fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     }
-    match std::env::var(ROLE).as_deref() {
+    match std::env::var(TRACED_ROLE).as_deref() {
         // The child lets a tracer in, and it ends when its input ends.
         Ok("child") => {
             // SAFETY: the option names no memory.
@@ -802,28 +871,7 @@ pub(in crate::driver) fn a_child_whose_status_a_tracer_holds_does_not_make_the_d
         Err(_) => {}
     }
     let (mut driver, _service) = with_service(Config::new(), 4, backend);
-    let exe = std::env::current_exe().expect("the test binary");
-    // `--nocapture`: libtest keeps the output of a test from its pipe otherwise.
-    let mut command = Command::new(&exe);
-    command.args(["--exact", NAME, "--nocapture"]).env(ROLE, "child");
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = spawn(&mut driver, command, ChildOptions::new());
-    let mut tracer = Command::new(&exe)
-        .args(["--exact", NAME, "--nocapture"])
-        .env(ROLE, alloc::format!("{}", child.id()))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the test host runs the tracer");
-    let mut lines = BufReader::new(tracer.stdout.take().expect("the tracer pipes its output")).lines();
-    assert!(
-        lines.any(|line| line.is_ok_and(|line| line == "seized")),
-        "the tracer seizes the child"
-    );
+    let (mut child, mut tracer) = traced(&mut driver, ChildOptions::new());
 
     // The child ends, and the tracer holds its status.
     let stdin = child.stdin.take().expect("the command pipes its input").unwrap();
@@ -845,9 +893,10 @@ pub(in crate::driver) fn a_child_whose_status_a_tracer_holds_does_not_make_the_d
     }
     ticker.join().expect("the ticker ends");
     // The child ended and nothing reaped it, so its descriptor is readable and each poll missed.
-    let stat = std::fs::read_to_string(alloc::format!("/proc/{}/stat", child.id())).expect("procfs");
-    let state = stat.rsplit_once(") ").and_then(|(_, rest)| rest.chars().next());
-    assert_eq!(state, Some('Z'), "the tracer holds the status of the ended child");
+    assert!(
+        held_by_tracer(child.id()),
+        "the tracer holds the status of the ended child"
+    );
     // Seven waits take 12.7 ms, and then one poll comes each 10 ms. Each poll takes three turns:
     // the end of the timer, the poll of the descriptor, which finds no status, and the next poll
     // of the timer. The bound allows twice that. A driver that polls again at once turns thousands

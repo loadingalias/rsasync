@@ -1,11 +1,8 @@
 # The epoll backend
 
-The driver runs on epoll where the kernel refuses io_uring, for example under the default seccomp
-profile of a container or with `kernel.io_uring_disabled`. Each operation of the driver
-has the same API and the same ownership rules on both backends: the terminal event of an operation
-releases its buffer and its charge, and a dropped or forgotten future ends only the interest. This
-page tells when the driver selects epoll, how each operation runs on it, and what you give it.
-rsasync is in development, and the epoll backend is not in a published release yet.
+On Linux, the driver can use epoll when the kernel refuses io_uring.
+Both backends use the same [operation and buffer ownership rules](driver-only.md#the-contract).
+Check the [capability report](capability-report.md) before requesting optional features.
 
 ## Select the backend
 
@@ -25,22 +22,26 @@ The [capability report](capability-report.md) states the selection:
 ```rust
 use rsasync::driver::{Backend, Config, Driver};
 
-let driver = Driver::new(Config::new())?;
-let report = driver.report();
-if report.backend() == Backend::Epoll {
-    // `fallback()` is `Some(1)` (`EPERM`) under `kernel.io_uring_disabled` or a seccomp profile.
-    println!("io_uring refused with {:?}: the driver runs epoll", report.fallback());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = Driver::new(Config::new())?;
+    let report = driver.report();
+    if report.backend() == Backend::Epoll {
+        // `fallback()` is `Some(1)` (`EPERM`) under `kernel.io_uring_disabled` or a seccomp profile.
+        println!("io_uring refused with {:?}: the driver runs epoll", report.fallback());
+    }
+    Ok(())
 }
 ```
 
-A feature of `Config::require` is a feature of io_uring, so an epoll driver with a required feature
-refuses with `Error::Unsupported`.
+On epoll, only [zero-copy sends](#zero-copy-sends) have a feature probe.
+If a required feature is missing, `Driver::new` returns `Error::Unsupported`.
 
-The movable I/O types (`rsasync::movable`) run on epoll too. A movable socket has no
-registration of its own. An operation that must wait waits at its home, the driver of the worker
-that started it, in a one-shot registration of the socket. A receive and a send of one stream can
-wait there at one time. The driver first tries to change the stream registration with `epoll_ctl`.
-If the registration does not exist, a second call adds it. A new child watch tries to add the process descriptor first.
+The movable I/O types (`rsasync::movable`) run on epoll too. A receive of a stream or of one datagram on a movable
+worker waits in the readiness queue that the workers share, as on io_uring. Each other operation that must wait waits
+at its home, the driver of the worker that started it, in a one-shot registration of the socket. A receive and a send
+of one stream can wait there at one time. The driver first tries to change the stream registration with `epoll_ctl`.
+If the registration does not exist, a second call adds it. A new child watch tries to add the process descriptor
+first.
 See [TCP from a movable task](tcp.md#use-tcp-from-a-movable-task).
 
 ## How each operation runs
@@ -53,14 +54,14 @@ See [TCP from a movable task](tcp.md#use-tcp-from-a-movable-task).
 | Bind and listen (`Call::Bind`, `Call::BindUdp`) | System calls on the thread of the driver (`Route::SystemCall`) |
 | The exit of a child (`Call::WaitChild`) | epoll waits for the process descriptor, then one nonblocking `waitid` (`Route::Poll`). A poll that finds no status, for a traced child, waits for the timer of the children of the driver ([Wait for the exit](processes.md#wait-for-the-exit)) |
 | Files and directories (`Call::File`, `Call::SetFileLen`) | A job of your [blocking service](blocking-service.md), with positional calls (`preadv2`, `pwritev2`, and the others), because epoll cannot wait on a regular file (`Route::BlockingService`) |
+| A [file that a stream sends](tcp.md#send-a-file) (`Call::SendFile`) | epoll waits for room in the socket, then one `sendfile` in a job of your blocking service, as on io_uring (`Route::BlockingService`) |
+| A [TLS record with its content type](kernel-tls.md#use-kernel-tls-on-a-stream) (`Call::SendRecord`) | epoll waits for room in the socket, then one nonblocking `sendmsg`, as on io_uring (`Route::Poll`) |
 | Spawn of a child | A job of your blocking service, as on io_uring |
 | [Signals](signals.md) | The same streams as on io_uring. The handler writes the wake descriptor that epoll watches |
 
-The terminal event of each readiness operation is the return of its nonblocking call, and the
-terminal event of a file operation is the return of its job. After that return, the kernel keeps no
-reference to the buffer. A cancel finds no readiness operation running: the operation waits for its
-descriptor, and it ends at once with `ECANCELED`, or it already ended. A file job cannot be
-cancelled, so its operation ends when the job returns.
+An ordinary nonblocking call releases its buffer on return. A zero-copy send that transfers data waits for a release notice.
+Cancellation ends a call that still waits for readiness with `ECANCELED`.
+A file job runs to completion and releases its buffer on return.
 
 ## Helper threads
 
@@ -71,20 +72,23 @@ starts, so no file call blocks the thread of the driver. Size the service for th
 that run at one time: a full service refuses with `Reason::Blocking`, and the caller keeps its
 buffer.
 
-```rust
+```rust,no_run
 use core::num::NonZeroU64;
 
 use rsasync::blocking::{self, Service};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Backend, Config, Driver};
 
-let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
-let service = Service::new(&budget, blocking::Config::new().threads(4).jobs(64))?;
-let mut driver = Driver::new(Config::new().backend(Backend::Epoll))?;
-driver.use_blocking(service.submitter());
-// Open, read, and write files on the driver here.
-let teardown = driver.teardown()?;
-let service = service.teardown();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new().threads(4).jobs(64))?;
+    let mut driver = Driver::new(Config::new().backend(Backend::Epoll))?;
+    driver.use_blocking(service.submitter());
+    // Open, read, and write files on the driver here.
+    driver.teardown()?;
+    service.teardown();
+    Ok(())
+}
 ```
 
 ## Registrations
@@ -104,8 +108,22 @@ takes the events of epoll with no wait. The wake descriptor (`AsFd` of the drive
 descriptor: it is readable when an event of a resource waits or another thread wakes the driver, so
 a host reactor watches it as on io_uring.
 
-## Limits
+## Zero-copy sends
 
-- No zero-copy send yet, on either backend.
-- The kernel probes of the capability report run only on io_uring, so `report().probed()` is empty on
-  epoll.
+Keep copy sends as the default. This experimental path has no measured size threshold.
+The [native tests](platform-support.md#the-io_uring-driver-on-linux) cover TCP and UDP on the driver and local workers.
+
+1. Check `driver.report().probed().contains(Feature::ZeroCopySend)`.
+   The driver tests `SO_ZEROCOPY` on new IPv4 TCP and UDP sockets. It also enables the option on each socket before use.
+2. Request a [TCP](tcp.md#request-a-zero-copy-send) or [UDP](udp.md#request-a-zero-copy-send) send through the driver or a local task.
+   For TCP, use a stream the driver connected or accepted. An adopted stream can have a send history the driver cannot count.
+   A zero-copy request returns `Reason::Unsupported` for an adopted stream or a socket that refuses the option.
+   Recover the payload with `into_inner()` and use `send`, `send_vectored` or `send_to`.
+3. Start the next send after the send result. Keep driving the home driver until each release returns its payload.
+   A failed call or a call that sends no data gives `SendUsage::NoNotice`.
+
+Linux can report several [`MSG_ZEROCOPY` sends](https://docs.kernel.org/networking/msg_zerocopy.html) in one error queue notice.
+The driver matches both ends of each range, including ranges that cross zero. Notices can arrive out of order.
+In one ARM64 test, a single notice released two 4,096-byte TCP sends. The peer read all 8,192 bytes in order.
+The driver keeps the socket open until its last notice. A [TCP reset](tcp.md#close-with-a-pending-release) can end the wait for the peer.
+Only a notice releases a buffer that the kernel still holds. See also [UDP close](udp.md#close).

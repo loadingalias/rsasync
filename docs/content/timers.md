@@ -2,8 +2,7 @@
 
 `rsasync::timer` holds bounded timers. A `Timers` storage holds a fixed number of timers on one
 clock domain. A `Timer` is a future that is ready at its deadline. The storage works with no
-scheduler and no driver, also without `std`. rsasync is in development, and its alpha releases are
-on crates.io.
+scheduler and no driver, also without `std`.
 
 The storage reads no clock. Its owner, the home, gives it the instants of its clock domain, for
 example from a native clock, and a test can give it the instants of an injected clock (see
@@ -29,22 +28,25 @@ use rsasync::capacity::Budget;
 use rsasync::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsasync::timer::Timers;
 
-let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-let domain = ClockDomain::new(1, Suspend::Pauses);
-let at = |nanos| Instant::new(domain, nanos);
-let tick = Duration::from_millis(1);
-let mut timers = Timers::new(NonZeroU32::new(64).unwrap(), tick, at(0), &budget)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let domain = ClockDomain::new(1, Suspend::Pauses);
+    let at = |nanos| Instant::new(domain, nanos);
+    let tick = Duration::from_millis(1);
+    let mut timers = Timers::new(NonZeroU32::new(64).unwrap(), tick, at(0), &budget)?;
 
-// A deadline of 2.5 ms goes up to the start of the third tick, at 3 ms.
-let mut timer = pin!(timers.insert(Deadline::at(at(2_500_000)))?);
-assert_eq!(timers.next_turn(), Some(at(3_000_000)));
+    // A deadline of 2.5 ms goes up to the start of the third tick, at 3 ms.
+    let mut timer = pin!(timers.insert(Deadline::at(at(2_500_000)))?);
+    assert_eq!(timers.next_turn(), Some(at(3_000_000)));
 
-let mut cx = Context::from_waker(Waker::noop());
-// Each turn fires at most 32 timers. `false`: no other timer is due.
-assert!(!timers.turn(at(2_999_999), 32)?);
-assert_eq!(timer.as_mut().poll(&mut cx), Poll::Pending);
-assert!(!timers.turn(at(3_000_000), 32)?);
-assert_eq!(timer.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    let mut cx = Context::from_waker(Waker::noop());
+    // Each turn fires at most 32 timers. `false`: no other timer is due.
+    assert!(!timers.turn(at(2_999_999), 32)?);
+    assert_eq!(timer.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(!timers.turn(at(3_000_000), 32)?);
+    assert_eq!(timer.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    Ok(())
+}
 ```
 
 A turn never blocks. Its work is a fixed number of steps for each timer that it fires, frees, or
@@ -62,6 +64,10 @@ the storage yourself:
    refuses with `TimeError::DomainMismatch` when the clock is not on the domain of the storage. A
    storage that the owner had before closes, and each of its timers gives `Closed`.
 3. In a task or in the root future, call `rsasync::task::timer(deadline)`, and await the `Timer`.
+   `rsasync::task::sleep(time)` gives a `Timer` that is ready `time` from now.
+   With `rsasync::task::select(work, sleep(limit)?)`, it is the time limit of `work`.
+
+The [runtime](runtime.md) does steps 1 and 2 for each of its owners.
 
 Each turn of the owner fires at most 64 due timers, and the owner waits at most until the next
 timer is due: a thread home parks with a timeout, and a home with an io_uring driver waits in its
@@ -80,8 +86,8 @@ loop run the timers.
 - A drop of the timer cancels it. Its place is free for the next timer, and its deadline wakes no
   task.
 
-`timer` refuses with `TimerRefused`: `NoOwner` when no `block_on` runs on the thread, `NoTimers`
-when the owner has no storage, and `Storage` with the `Refused` value of the storage. A waker that
+`timer` and `sleep` refuse with `TimerError`: `NoOwner` when no `block_on` runs on the thread, `NoTimers`
+when the owner has no storage, and `Storage` with the `Reason` of the storage. A waker that
 calls `timer` while the owner fires its due timers also gets `NoTimers`. Make the timer in the task
 that the waker wakes.
 
@@ -95,18 +101,21 @@ use rsasync::task::{LocalOwner, timer};
 use rsasync::time::{Deadline, Suspend};
 use rsasync::timer::Timers;
 
-let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-let clock = NativeClock::new(Suspend::Pauses)?;
-let resolution = Duration::from_millis(1);
-let timers = Timers::new(NonZeroU32::new(64).unwrap(), resolution, clock.now(), &budget)?;
-let mut owner = LocalOwner::new(&budget, 8)?;
-owner.use_timers(timers, clock)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let clock = NativeClock::new(Suspend::Pauses)?;
+    let resolution = Duration::from_millis(1);
+    let timers = Timers::new(NonZeroU32::new(64).unwrap(), resolution, clock.now(), &budget)?;
+    let mut owner = LocalOwner::new(&budget, 8)?;
+    owner.use_timers(timers, clock)?;
 
-let deadline = clock.now().checked_add(Duration::from_millis(3))?;
-let fired = owner.block_on(async { timer(Deadline::at(deadline)).expect("the owner has timers").await });
-assert_eq!(fired, Ok(()));
-// The timer fired at or after its deadline.
-assert!(deadline.compare(clock.now())?.is_le());
+    let deadline = clock.now().checked_add(Duration::from_millis(3))?;
+    let fired = owner.block_on(async { timer(Deadline::at(deadline)).expect("the owner has timers").await });
+    assert_eq!(fired, Ok(()));
+    // The timer fired at or after its deadline.
+    assert!(deadline.compare(clock.now())?.is_le());
+    Ok(())
+}
 ```
 
 A report of a kernel timer defect ([glommio issue #97](https://github.com/glommio/glommio/issues/97))
@@ -139,7 +148,7 @@ The storage counts time in ticks of its resolution, which you give to `Timers::n
 - A deadline can be at most `2^36 - 1` ticks after the current tick of the storage. The current
   tick is the tick of the last turn, or an earlier tick when that turn stopped at its limit.
   `Timers::latest()` gives the latest deadline that `insert` takes now. A later deadline refuses
-  with `Refused::Range`. The storage never wraps a deadline into an earlier tick. The last tick of
+  with `Reason::Range`. The storage never wraps a deadline into an earlier tick. The last tick of
   the domain also ends the range.
 
 | Resolution | Range |
@@ -158,14 +167,14 @@ Each refusal changes nothing.
 
 | Operation | Result | Meaning |
 | --- | --- | --- |
-| `Timers::new` | `Invalid::Resolution` | The resolution is zero, or longer than `u64::MAX` nanoseconds |
-| `Timers::new` | `Invalid::Capacity` | The memory of the capacity is larger than the address space of the target |
-| `Timers::new` | `Invalid::Exhausted` | The budget has less free capacity than `Timers::memory(capacity)` |
-| `Timers::new` | `Invalid::Allocation` | The allocator did not give the memory of the timers |
-| `Timers::insert` | `Refused::Full` | Each place of the storage holds a timer |
-| `Timers::insert` | `Refused::Range` | The deadline is after `Timers::latest()` |
-| `Timers::insert` | `Refused::Closed` | The storage is closed |
-| `Timers::insert` | `Refused::Domain` | The deadline is on a different clock domain than the storage |
+| `Timers::new` | `Error::Resolution` | The resolution is zero, or longer than `u64::MAX` nanoseconds |
+| `Timers::new` | `Error::Capacity` | The memory of the capacity is larger than the address space of the target |
+| `Timers::new` | `Error::Budget` | The budget has less free capacity than `Timers::memory(capacity)` |
+| `Timers::new` | `Error::Allocation` | The allocator did not give the memory of the timers |
+| `Timers::insert` | `Reason::Full` | Each place of the storage holds a timer |
+| `Timers::insert` | `Reason::Range` | The deadline is after `Timers::latest()` |
+| `Timers::insert` | `Reason::Closed` | The storage is closed |
+| `Timers::insert` | `Reason::Domain` | The deadline is on a different clock domain than the storage |
 | `Timers::turn` | `Ok(true)` | More timers are due than the limit. Turn again before you sleep |
 | `Timers::turn` | `TimeError::DomainMismatch` | The instant is on a different clock domain than the storage |
 | `Timer` (await) | `Ok(())` | The timer expired |
@@ -181,7 +190,7 @@ A drop of a `Timer` also cancels it. `cancel` is for a caller that must know wha
 - The capacity is a `NonZeroU32`. Each `Timer` holds one place until it drops, also after it
   expires or after the storage closes.
 - A dropped timer frees its place at the next turn or insert of the home. An insert into a full
-  storage first frees the places of the dropped timers, so `Refused::Full` tells that `capacity`
+  storage first frees the places of the dropped timers, so `Reason::Full` tells that `capacity`
   timers were live when the insert ran.
 - The storage allocates one time, in `Timers::new`. It reserves `Timers::memory(capacity)` bytes
   from the budget before it allocates. On a 64-bit target such as aarch64 macOS, this is 56 bytes
@@ -199,14 +208,12 @@ and it allocates nothing after `Timers::new`.
 
 ## Check the timers
 
-The examples on this page are doctests of `rsasync::timer` and `rsasync::task`. From the repository root,
-`cargo xtask test` runs it with the other tests. `cargo xtask explore -p rsasync` checks a fire
+`cargo xtask explore -p rsasync` checks a fire
 that races a poll on another thread, and a drop on another thread that races the reuse of its
 place, in each thread order within the preemption bound (see
 [Explore concurrent code](concurrency-exploration.md)).
 
-The tests of the timers also pass without `std` on `wasm32-wasip1`, in Wasmtime 50.0.1 on an
-aarch64 macOS host:
+The tests of the timers also pass without `std` on `wasm32-wasip1`, in Wasmtime:
 
 ```sh
 cargo xtask test -p rsasync --target wasm32-wasip1 --no-default-features -E 'test(/^timer::/)'

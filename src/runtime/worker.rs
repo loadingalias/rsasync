@@ -1,5 +1,4 @@
-//! The thread of one local worker: it applies its placement, makes its driver, its tables, and its
-//! timers on itself, reports that it is ready, and then runs the jobs of its inbox until the stop.
+//! Each worker creates its driver and tables on its own thread, then runs its inbox or pool.
 
 use core::num::NonZeroU32;
 use core::time::Duration;
@@ -8,44 +7,25 @@ use std::io;
 use rscrypto::ChaCha20Rng;
 
 use super::placement::{CpuSet, Fallback, Placed, Selection};
-use super::{Mode, ReceiveBuffers, TimersError, WorkerError, WorkerReport, sys};
+use super::{Active, Lifecycle, Mode, ReceiveBuffers, WorkerError, WorkerReport, sys};
 use crate::blocking::Submitter;
-use crate::capacity::Budget;
-use crate::channel::{mpsc, oneshot};
-use crate::clock::NativeClock;
-use crate::driver::{self, Config, Driver, DroppedSent};
+use crate::buffer::LocalPool;
 #[cfg(feature = "movable")]
+use crate::buffer::Pool;
+use crate::capacity::Budget;
+use crate::channel::{mpmc, oneshot};
+use crate::clock::NativeClock;
+use crate::driver::{Config, Driver, WakeHandle};
 use crate::sync::Arc;
 #[cfg(feature = "movable")]
-use crate::task::{self, Pool};
-use crate::task::{Drain, Ended, Failure, Job, Placer, RingOwner};
-use crate::time::Suspend;
-use crate::timer::Timers;
-
-/// A message in the inbox of a worker.
-pub(super) enum Message {
-    /// A factory spawn on the worker.
-    Job(Job),
-    /// The end of the worker: the inbox closes, and each job in it ends with `Cancelled`. The
-    /// operations of the worker can end by themselves until the end of the drain
-    /// ([`RingOwner::serve`]).
-    Stop(Drain),
-}
-
-impl Message {
-    /// The job of the message, if it has one.
-    pub(super) fn into_job(self) -> Option<Job> {
-        match self {
-            Self::Job(job) => Some(job),
-            Self::Stop(_) => None,
-        }
-    }
-}
+use crate::task;
+use crate::task::{Ended, Failure, Job, Placer, RingOwner};
+use crate::timer::{self, Timers};
 
 /// What a worker runs.
 pub(super) enum Role {
     /// Its own tasks, and the factory spawns of its inbox.
-    Local,
+    Local(mpmc::Receiver<Job>),
     /// The turns of `lane` of the movable pool.
     #[cfg(feature = "movable")]
     Movable(u32),
@@ -53,11 +33,6 @@ pub(super) enum Role {
 
 /// What a worker needs to start.
 pub(super) struct Start {
-    pub(super) role: Role,
-    /// The movable pool of the runtime, if it has one: the pool of `task::spawn_movable` on this
-    /// thread.
-    #[cfg(feature = "movable")]
-    pub(super) pool: Option<Arc<Pool>>,
     pub(super) index: u32,
     pub(super) plan: Placed,
     pub(super) selection: Selection,
@@ -65,6 +40,8 @@ pub(super) struct Start {
     pub(super) slots: u32,
     pub(super) driver: Config,
     pub(super) timers: (NonZeroU32, Duration),
+    /// The clock of the timers and of the pool.
+    pub(super) clock: NativeClock,
     pub(super) generator: ChaCha20Rng,
     /// The blocking service of the runtime, which the driver uses.
     pub(super) blocking: Option<Submitter>,
@@ -74,89 +51,95 @@ pub(super) struct Start {
     pub(super) shared: CpuSet,
 }
 
-/// The ready report of a worker, with the count of the dropped sends of its driver, or why it did
-/// not start.
-pub(super) type Ready = Result<(WorkerReport, Placer, DroppedSent), WorkerError>;
+/// The ready report and the driver's wake handle, or the failure that stopped startup.
+pub(super) type Ready = Result<(WorkerReport, Placer, WakeHandle), WorkerError>;
 
-/// The timer storage of an owner, and the native clock that pauses while the system is
-/// suspended, which drives it.
-pub(super) fn timers(
+/// Gives `owner` its timers, which `clock` drives.
+pub(super) fn use_timers(
+    owner: &mut RingOwner,
     budget: &Budget,
     (capacity, resolution): (NonZeroU32, Duration),
-) -> Result<(Timers, NativeClock), TimersError> {
-    let clock = NativeClock::new(Suspend::Pauses).map_err(TimersError::Clock)?;
-    let timers = Timers::new(capacity, resolution, clock.now(), budget).map_err(TimersError::Storage)?;
-    Ok((timers, clock))
+    clock: NativeClock,
+) -> Result<(), timer::Error> {
+    let timers = Timers::new(capacity, resolution, clock.now(), budget)?;
+    owner
+        .use_timers(timers, clock)
+        .expect("the timers are on the domain of their own clock");
+    Ok(())
 }
 
 /// The body of the thread of a worker. It gives the cleanup outcome: what its end did, or the
 /// failure of the teardown of its driver, or `Ok` with nothing if it did not start.
-pub(super) fn run(start: Start, inbox: mpsc::Receiver<Message>, ready: oneshot::Sender<Ready>) -> io::Result<Ended> {
+pub(super) fn run(
+    start: Start,
+    lifecycle: Arc<Lifecycle>,
+    role: Role,
+    ready: oneshot::Sender<Ready>,
+) -> io::Result<Ended> {
     hook!(set_worker(super::WorkerId(start.index)));
     let budget = start.budget.clone();
     #[cfg(feature = "movable")]
-    let (lane, pool) = match start.role {
-        Role::Local => (None, start.pool.clone()),
-        Role::Movable(lane) => (Some(lane), start.pool.clone()),
-    };
-    match prepare(start) {
-        Ok((owner, report, steal, sent)) => {
-            #[cfg(feature = "movable")]
-            let mut owner = owner;
-            #[cfg(feature = "movable")]
-            {
-                if let (Some(lane), Some(pool)) = (lane, &pool) {
-                    owner.attach(pool, lane);
-                }
-                let _none = task::use_pool(pool.clone());
-            }
-            let placer = owner.placer(&budget);
-            // The start waits for the report, so only a start that ended can refuse it.
-            if ready.send(Ok((report, placer, sent))).is_err() {
-                return Ok(Ended::default());
-            }
-            #[cfg(not(feature = "movable"))]
-            let (_steal, served) = (steal, owner.serve(serve(inbox)));
-            #[cfg(feature = "movable")]
-            let served = match (lane, pool) {
-                (Some(lane), Some(pool)) => {
-                    let served = owner.serve(serve_movable(Arc::clone(&pool), lane, inbox, steal));
-                    // The tasks of this worker wait in its queue and its list for a thief.
-                    if served.is_err() {
-                        pool.worker_failed(lane);
-                    }
-                    served
-                }
-                _ => owner.serve(serve(inbox)),
-            };
-            served.map_err(|failure| match failure {
-                Failure::Driver(error) => error,
-                // A worker has its driver from its start, so no first use starts one.
-                Failure::Start(error) => io::Error::other(error),
-            })
+    let clock = start.clock;
+    #[cfg(feature = "movable")]
+    let mut steal = start.generator.child(b"steal\0\0\0", 0);
+    let prepared = prepare(start, &role);
+    #[cfg(feature = "movable")]
+    let prepared = prepared.and_then(|(mut owner, report, wake)| {
+        if let (Role::Movable(lane), Some(pool)) = (&role, &lifecycle.pool) {
+            owner
+                .attach(pool, *lane)
+                .map_err(|error| WorkerError::Driver(crate::driver::Error::System(error)))?;
         }
+        Ok((owner, report, wake))
+    });
+    let (owner, report, wake) = match prepared {
+        Ok(prepared) => prepared,
         Err(error) => {
             let _unreported = ready.send(Err(error));
-            Ok(Ended::default())
+            return Ok(Ended::default());
         }
+    };
+    #[cfg(feature = "movable")]
+    let _none = task::use_pool(lifecycle.pool.clone());
+    let active = Active::new(&lifecycle);
+    if ready.send(Ok((report, owner.placer(&budget), wake))).is_err() {
+        return Ok(Ended::default());
     }
+    // Wait after releasing all tasks and the driver, including on failure or unwind.
+    let _exit = core::mem::DropGuard::new(&lifecycle, |state| {
+        crate::sync::wait(&state.done);
+    });
+    let served = match (role, active) {
+        (Role::Local(inbox), active) => owner.serve(active, async move {
+            // After close, each job releases its reservation without calling the factory.
+            while let Ok(job) = inbox.recv().await {
+                job.run();
+            }
+        }),
+        #[cfg(feature = "movable")]
+        (Role::Movable(lane), active) => {
+            let pool = lifecycle.pool.as_ref().expect("a movable worker has a pool");
+            owner.serve(active, task::serve_pool(pool, lane, clock, || steal.next_u32()))
+        }
+    };
+    served.map_err(|failure| match failure {
+        Failure::Driver(error) => error,
+        Failure::Start(error) => io::Error::other(error),
+    })
 }
 
 /// Applies the placement of the worker, and makes its driver, its tables, and its timers on this
-/// thread, so that their memory is local to its node. Gives the owner, the report, and the
-/// generator of the steals of a movable worker.
-fn prepare(start: Start) -> Result<(RingOwner, WorkerReport, ChaCha20Rng, DroppedSent), WorkerError> {
+/// thread, so that their memory is local to its node.
+fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHandle), WorkerError> {
     let Start {
-        role,
-        #[cfg(feature = "movable")]
-            pool: _,
         index: _,
         mut plan,
         selection,
         budget,
         slots,
         driver,
-        timers: limits,
+        timers,
+        clock,
         generator,
         blocking,
         receive_buffers,
@@ -175,30 +158,34 @@ fn prepare(start: Start) -> Result<(RingOwner, WorkerReport, ChaCha20Rng, Droppe
     #[cfg(all(linux_kernel, feature = "movable"))]
     let driver = match role {
         Role::Movable(_) => driver.issuers(crate::driver::Issuers::Any),
-        Role::Local => driver,
+        Role::Local(_) => driver,
     };
     let mut driver = Driver::new(driver).map_err(WorkerError::Driver)?;
     if let Some(submitter) = blocking {
         driver.use_blocking(submitter);
     }
     if let Some(buffers) = receive_buffers {
-        let pool = buffers.pool(&budget).map_err(WorkerError::Buffers)?;
-        driver
-            .provide(pool)
-            .map_err(|error| WorkerError::Driver(driver::Error::System(error)))?;
+        match role {
+            Role::Local(_) => buffers.provide(&mut driver, &budget, LocalPool::new)?,
+            // Another worker can turn this driver while a task of this worker drops a slot (R537).
+            #[cfg(feature = "movable")]
+            Role::Movable(_) => ReceiveBuffers {
+                streams: None,
+                ..buffers
+            }
+            .provide(&mut driver, &budget, |budget, slots, slot| {
+                Pool::new(budget, slots, slot).map(LocalPool::from)
+            })?,
+        }
     }
     let report = driver.report();
-    let sent = driver.dropped_sent();
+    let wake = driver.wake_handle();
     let mut owner = RingOwner::new(&budget, slots, driver).map_err(WorkerError::Owner)?;
-    let (timers, clock) = timers(&budget, limits).map_err(WorkerError::Timers)?;
-    owner
-        .use_timers(timers, clock)
-        .expect("the timers are on the domain of their own clock");
-    let steal = generator.child(b"steal\0\0\0", 0);
+    use_timers(&mut owner, &budget, timers, clock).map_err(WorkerError::Timers)?;
     owner.use_generator(generator);
     let report = WorkerReport {
         mode: match role {
-            Role::Local => Mode::Local,
+            Role::Local(_) => Mode::Local,
             #[cfg(feature = "movable")]
             Role::Movable(_) => Mode::Movable,
         },
@@ -206,48 +193,5 @@ fn prepare(start: Start) -> Result<(RingOwner, WorkerReport, ChaCha20Rng, Droppe
         shared,
         driver: report,
     };
-    Ok((owner, report, steal, sent))
-}
-
-/// The root of a movable worker: it runs the turns of `lane` of `pool` until the pool closed and
-/// its last task ended. Each steal starts at a value of `steal`. Then it takes the stop, which the
-/// close sends, and gives its drain.
-#[cfg(feature = "movable")]
-async fn serve_movable(
-    pool: Arc<Pool>,
-    lane: u32,
-    mut inbox: mpsc::Receiver<Message>,
-    mut steal: ChaCha20Rng,
-) -> Drain {
-    task::serve_pool(&pool, lane, || steal.next_u32()).await;
-    pool.detach(lane);
-    // A movable worker gets no factory spawn, only its stop.
-    let drain = loop {
-        match inbox.recv().await {
-            Ok(Message::Stop(drain)) => break drain,
-            Ok(Message::Job(job)) => drop(job),
-            Err(_) => break Drain::Now,
-        }
-    };
-    inbox.close();
-    drain
-}
-
-/// The root of a worker: it runs each job of the inbox until the stop. Then it closes the inbox,
-/// and each job that waits there drops, so its task ends with `Cancelled`. Gives the drain of the
-/// stop.
-async fn serve(mut inbox: mpsc::Receiver<Message>) -> Drain {
-    let drain = loop {
-        match inbox.recv().await {
-            Ok(Message::Job(job)) => job.run(),
-            Ok(Message::Stop(drain)) => break drain,
-            // No stop reaches a closed inbox, so the teardown comes at once.
-            Err(_) => break Drain::Now,
-        }
-    };
-    inbox.close();
-    while let Ok(message) = inbox.try_recv() {
-        drop(message);
-    }
-    drain
+    Ok((owner, report, wake))
 }

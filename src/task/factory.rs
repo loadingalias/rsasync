@@ -6,15 +6,15 @@
 //! the owner, the job calls the factory and puts its future in the reserved slot. A refusal before
 //! the job exists keeps no reservation and gives the factory back. A job that drops before it runs,
 //! such as a job in the inbox of an owner that stops, gives its reservation back, and its task ends
-//! with [`Outcome::Cancelled`]. Only an owner that closed drops such a job, so no waiting spawn of
+//! with [`JoinError::Cancelled`]. Only an owner that closed drops such a job, so no waiting spawn of
 //! the owner needs that slot.
 //!
 //! A cancel can come before the job runs. The job reads the request before it calls the factory: a
 //! cancel that came first drops the factory uncalled, and the task ends with
-//! [`Outcome::Cancelled`]. Else the cancel stores its request and then reads the slot of the task,
+//! [`JoinError::Cancelled`]. Else the cancel stores its request and then reads the slot of the task,
 //! and the job stores the slot and then reads the request. Both use `SeqCst`, so at least one of
 //! them sees the other, and the owner drops the future before its first poll. A factory that
-//! panics before it sees a cancel ends the task with [`Outcome::Panicked`].
+//! panics before it sees a cancel ends the task with [`JoinError::Panicked`].
 //!
 //! The cancel cell holds its own part of the charge, because a cancel handle can keep it after the
 //! task ends.
@@ -28,7 +28,7 @@ use std::panic::catch_unwind;
 
 use super::owner::{TaskMemory, discard, task_size};
 use super::slot::Shared;
-use super::{CancelHandle, JoinHandle, Outcome, Panic, Reason, SpawnRefused, Target};
+use super::{JoinError, JoinHandle, Outcome, Reason, SpawnRefused, Target};
 use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot;
 use crate::sync::{
@@ -44,7 +44,6 @@ const UNPLACED: u32 = u32::MAX;
 const REMOTE: usize = arc_size::<Remote>();
 
 /// The side of an owner that another thread uses to spawn on it.
-#[derive(Clone)]
 pub(crate) struct Placer {
     shared: Arc<Shared>,
     budget: Budget,
@@ -90,12 +89,7 @@ impl Placer {
             });
         let (charge, outcome) = match reserved {
             Ok(charges) => charges,
-            Err(exhausted) => {
-                return Err(SpawnRefused {
-                    future: factory,
-                    reason: Reason::Budget(exhausted),
-                });
-            }
+            Err(exhausted) => return SpawnRefused::err(Reason::Budget(exhausted), factory),
         };
         let mut charge = charge;
         let remote_charge = charge
@@ -119,18 +113,12 @@ impl Placer {
             Ok((sender, receiver, remote, memory, Box::<Spawn<Fa, F>>::try_new_uninit()?))
         })();
         let Ok((sender, receiver, remote, memory, spawn)) = allocated else {
-            return Err(SpawnRefused {
-                future: factory,
-                reason: Reason::Allocation,
-            });
+            return SpawnRefused::err(Reason::Allocation, factory);
         };
         // The slot comes after the charge and the memory: no refusal after this point gives a
         // reservation back, so no spawn of the owner waits for a slot that is free.
         if !self.shared.reserve_slot() {
-            return Err(SpawnRefused {
-                future: factory,
-                reason: Reason::NoSlot,
-            });
+            return SpawnRefused::err(Reason::NoSlot, factory);
         }
         let job = Job(Box::write(
             spawn,
@@ -144,11 +132,7 @@ impl Placer {
                 _charge: job_charge,
             },
         ));
-        let handle = JoinHandle {
-            receiver,
-            cancel: CancelHandle(Target::Remote(remote)),
-        };
-        Ok((job, handle))
+        Ok((job, JoinHandle::new(receiver, Target::Remote(remote))))
     }
 }
 
@@ -177,11 +161,7 @@ impl Job {
     }
 }
 
-impl core::fmt::Debug for Job {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Job").finish_non_exhaustive()
-    }
-}
+opaque!(impl Job);
 
 trait Run: Send {
     fn run(self: Box<Self>);
@@ -214,14 +194,16 @@ where
             Arc::ptr_eq(local.shared(), &self.remote.shared),
             "a job runs on the owner that it reserved a slot of"
         );
-        if local.closed() {
-            return;
-        }
         // A cancel that came first drops the factory uncalled, and the drop of this job ends the
         // task with `Cancelled`. A cancel after this read finds the slot (`Remote::placed`).
         if self.remote.cancelled() {
             self.reserved = false;
             local.release_slot();
+            return;
+        }
+        if local.closed() {
+            // The job holds a reservation but never enters the owner's live count.
+            local.cancelled.update(|count| count + 1);
             return;
         }
         let (Some(factory), Some(sender), Some(charge), Some(memory)) = (
@@ -241,7 +223,7 @@ where
             Err(payload) => {
                 self.reserved = false;
                 local.release_slot();
-                if let Err(unjoined) = sender.send(Outcome::Panicked(Panic(payload))) {
+                if let Err(unjoined) = sender.send(Err(JoinError::panicked(payload))) {
                     discard(unjoined);
                 }
             }
@@ -260,7 +242,7 @@ impl<Fa, F: Future> Drop for Spawn<Fa, F> {
             self.remote.shared.release_slot();
         }
         if let Some(sender) = self.sender.take()
-            && let Err(unjoined) = sender.send(Outcome::Cancelled)
+            && let Err(unjoined) = sender.send(Err(JoinError::Cancelled))
         {
             discard(unjoined);
         }

@@ -7,6 +7,7 @@ and [epoll](epoll.md) on Linux, on [kqueue](kqueue.md) on macOS, and on an
 [I/O completion port](iocp.md#files) on Windows, with the reads, writes, and syncs on an
 [I/O ring](iocp.md#ioring-files) where the system has one, with the same API.
 [Drive the I/O driver yourself](driver-only.md) tells how to start, turn, and end the driver.
+An [adapter](io-traits.md) gives a file to a crate that needs the traits of `futures-io` or `tokio::io`.
 
 Each file operation is positional, with an explicit offset. So several operations of one file can
 run at one time, and the file has no position that they share.
@@ -14,11 +15,9 @@ run at one time, and the file has no position that they share.
 ## Open and use a file
 
 This example makes a file, writes to it, makes the bytes durable, reads them, closes the file, and
-removes it. `run` turns the driver until a future is ready, as in the docs of `Operation`. On epoll
-and kqueue, each file call is a job of a [blocking service](blocking-service.md), and on IOCP each
+removes it. On epoll and kqueue, each file call is a job of a [blocking service](blocking-service.md), and on IOCP each
 file call with no overlapped form, such as the open, so the example gives the driver one:
 
-<!-- The same text as the doctest of `rsasync::driver::File`. Edit both. -->
 ```rust
 use core::num::NonZeroU64;
 
@@ -27,33 +26,36 @@ use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Config, Driver, OpenOptions, SyncMode, WriteMode};
 
-let mut driver = Driver::new(Config::new())?;
-// On epoll and kqueue, each file call is a job of a blocking service, and on IOCP each file
-// call with no overlapped form.
-let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
-let service = Service::new(&budget, blocking::Config::new())?;
-driver.use_blocking(service.submitter());
-let path = std::env::temp_dir().join(format!("rsasync-file-{}", std::process::id()));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    // On epoll and kqueue, each file call is a job of a blocking service, and on IOCP each file
+    // call with no overlapped form.
+    let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new())?;
+    driver.use_blocking(service.submitter());
+    let path = std::env::temp_dir().join(format!("rsasync-file-{}", std::process::id()));
 
-let options = OpenOptions::new().read(true).write(true).create(true);
-let open = driver.open_file(&path, options)?;
-let file = run(&mut driver, open)???;
-let write = driver.write_at(&file, Lease::from(b"hello".to_vec()), 0, WriteMode::Plain)?;
-let (written, _lease) = run(&mut driver, write)??;
-assert_eq!(written?, 5);
-// The written bytes become durable.
-let sync = driver.sync(&file, SyncMode::Data)?;
-run(&mut driver, sync)???;
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let open = driver.open_file(&path, options)?;
+    let file = driver.block_on(open)???;
+    let write = driver.write_at(&file, Lease::from(b"hello".to_vec()), 0, WriteMode::Plain)?;
+    let (written, _lease) = driver.block_on(write)??;
+    assert_eq!(written?, 5);
+    // The written bytes become durable.
+    let sync = driver.sync(&file, SyncMode::Data)?;
+    driver.block_on(sync)???;
 
-// A read gives the exact count, which is fewer at the end of the file.
-let read = driver.read_at(&file, Backing::from(Vec::with_capacity(64)), 0)?;
-let (read, buffer) = run(&mut driver, read)??;
-assert_eq!((read?, buffer.bytes()), (5, &b"hello"[..]));
+    // A read gives the exact count, which is fewer at the end of the file.
+    let read = driver.read_at(&file, Backing::from(Vec::with_capacity(64)), 0)?;
+    let (read, buffer) = driver.block_on(read)??;
+    assert_eq!((read?, buffer.bytes()), (5, &b"hello"[..]));
 
-let close = driver.close_file(file)?;
-run(&mut driver, close)??;
-let unlink = driver.unlink(&path)?;
-run(&mut driver, unlink)???;
+    let close = driver.close_file(file)?;
+    driver.block_on(close)??;
+    let unlink = driver.unlink(&path)?;
+    driver.block_on(unlink)???;
+    Ok(())
+}
 ```
 
 `OpenOptions` sets the open. Its defaults are read only, the page cache, and mode `0o666`:
@@ -97,6 +99,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::rename(from, to)` | Nothing | `io::Result<()>` | `Refused<()>` |
 | `Driver::rename_in(&directory, from, to)` | The directory, shared | `io::Result<()>` | `Refused<()>` |
 | `Driver::unlink(path)` | Nothing | `io::Result<()>` | `Refused<()>` |
+| `Driver::file_range(&file, range)`, on Linux and macOS | Nothing | `io::Result<FileRange>`, at once: a range of the bytes of the file, for the send queue of a stream. See [Send a file](tcp.md#send-a-file) | None |
 | `Driver::open_directory(path)` | Nothing | `io::Result<Directory>` | `Refused<()>` |
 | `Driver::sync_directory(&directory)` | The directory, shared | `io::Result<()>` | `Refused<()>` |
 | `Driver::close_file(file)` | Takes the file | `()`. See [Close](#close) | `Refused<File>` |
@@ -109,11 +112,11 @@ A refusal gives a `Reason` and changes nothing: `Operations`, `Queue`, `Resource
 A read fills the capacity of the buffer after its initialized bytes. It gives 0 at or after the end
 of the file. `Buffers` holds the buffers of a vectored read: the read fills each one to its
 capacity before the next one, and `Buffers::into_buffers` gives them back in order. `Regions`, the
-type of a vectored send, holds the leases of a vectored write.
+type of a vectored send, holds the leases of a vectored write. On Linux and macOS, one operation
+takes only the first 1,024 buffers or regions. Its count tells how far it went.
 
-On io_uring, a wait of the driver while a file operation runs keeps the CPU out of the deep idle
-states, so the completion of the device ends the wait at once. See
-[Wake latency of a wait](driver-only.md#wake-latency-of-a-wait).
+On io_uring, the default file wait limits the idle states that the kernel can select.
+With a host wake latency limit, use [`FileWait::Host`](driver-only.md#wake-latency-of-a-wait) to omit the driver timer.
 
 ## Exact read
 
@@ -144,33 +147,113 @@ A read or write whose buffer, length, or offset does not have that alignment ref
 the buffer after its initialized bytes, so that part needs the alignment. Use a `Pool` whose slots
 have the alignment:
 
-<!-- The same text as the doctest of `rsasync::driver::Alignment`. Edit both. -->
 ```rust
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64};
 
+use rsasync::blocking::{self, Service};
 use rsasync::buffer::{Buffer as _, Pool};
 use rsasync::capacity::Budget;
 use rsasync::driver::{Cache, Config, Driver, OpenOptions};
 
-let mut driver = Driver::new(Config::new())?;
-let path = std::env::temp_dir().join(format!("rsasync-direct-{}", std::process::id()));
-std::fs::write(&path, vec![7; 16384])?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new())?;
+    let budget = Budget::new(NonZeroU64::new(16 << 20).unwrap());
+    let service = Service::new(&budget, blocking::Config::new())?;
+    driver.use_blocking(service.submitter());
+    let path = std::env::temp_dir().join(format!("rsasync-direct-{}", std::process::id()));
+    std::fs::write(&path, vec![7; 16384])?;
 
-let open = driver.open_file(&path, OpenOptions::new().cache(Cache::Direct))?;
-let file = run(&mut driver, open)???;
-let alignment = file.alignment().expect("a direct-I/O file has its alignment");
-// Each slot starts at the memory alignment, and its size is a multiple of the offset
-// alignment.
-let align = alignment.memory().max(alignment.offset()) as usize;
-let slot = Layout::from_size_align(align.max(4096), align)?;
-let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-let mut pool = Pool::new(&budget, NonZeroU32::MIN, slot)?;
-let read = driver.read_at(&file, pool.acquire()?, 0)?;
-let (read, buffer) = run(&mut driver, read)??;
-assert_eq!(read?, slot.size());
-assert!(buffer.bytes().iter().all(|&byte| byte == 7));
+    let open = driver.open_file(&path, OpenOptions::new().cache(Cache::Direct))?;
+    let file = driver.block_on(open)???;
+    let alignment = file.alignment().expect("a direct-I/O file has its alignment");
+    // Each slot starts at the memory alignment, and its size is a multiple of the offset
+    // alignment.
+    let align = alignment.memory().max(alignment.offset()) as usize;
+    let slot = Layout::from_size_align(align.max(4096), align)?;
+    let mut pool = Pool::new(&budget, NonZeroU32::MIN, slot)?;
+    let read = driver.read_at(&file, pool.acquire()?, 0)?;
+    let (read, buffer) = driver.block_on(read)??;
+    assert_eq!(read?, slot.size());
+    assert!(buffer.bytes().iter().all(|&byte| byte == 7));
+
+    let close = driver.close_file(file)?;
+    driver.block_on(close)??;
+    std::fs::remove_file(&path)?;
+    Ok(())
+}
 ```
+
+## Registered file buffers
+
+On Linux, an io_uring driver can pin one pool. Pinning keeps the pages in memory between operations.
+Use it only when repeated reads or writes justify the locked memory. Ordinary buffers remain the default.
+You can use either setting of the [file table](driver-only.md#registered-files).
+
+1. Make a `driver::FilePool` with `FilePool::new(&budget, slots, slot)`. Use the [file alignment](#direct-io).
+   The alignment cannot exceed the page size. The budget pays for whole pages and pool metadata.
+   `mapped_bytes()` gives the number of bytes that registration will pin.
+2. Pass the pool to `driver.register_file_pool(pool)`, or to `local::file::register_pool(pool)` on a local worker.
+   Success gives a [`Pool`](buffer-ownership.md#receive-into-pool-slots). Acquire its slots as usual.
+3. On refusal, inspect `error.reason()`. Use `error.into_inner().into_plain()` to keep the same memory for ordinary I/O.
+4. To release the pin early, finish the operations and call `driver.unregister_file_pool()` or `local::file::unregister_pool()`.
+   A busy driver returns `ResourceBusy` and keeps the registration. Teardown also ends the registration.
+
+| Refusal | Meaning |
+| --- | --- |
+| `Full` | This ring already has a registered pool. |
+| `Register` | Linux refused the pin. Check the locked memory limit. |
+| `Unsupported` | The driver uses epoll. |
+| `NoDriver` | The local call has no driver on this thread. |
+
+Single-buffer file reads and writes on the home ring use the registration.
+A [UDP zero-copy send](udp.md#request-a-zero-copy-send) without control messages can use the same pool.
+A [TCP zero-copy send](tcp.md#request-a-zero-copy-send) of one lease can use it too.
+This includes a read after an initialized prefix and a write from a lease view.
+Other rings, movable files and vectored operations use ordinary I/O.
+A dropped future keeps its slot until the [terminal event](#dropped-forgotten-and-cancelled-operations).
+The registration, the pool and each live slot keep the pages charged. Dropping the pool alone leaves the pin in place.
+A driver that [polls](#polled-io) uses the registration only for the reads and writes that end with a poll.
+Call [`Driver::teardown`](driver-only.md#end-the-driver) before dropping a busy driver.
+Otherwise, a local waker can keep the ring open and the pages charged after the driver drops.
+
+## Polled I/O
+
+On Linux, an io_uring driver can ask an NVMe device whether a direct read or write ended, in place of a wait for
+its interrupt. This removes the interrupt and the wake, but a CPU is busy while an operation runs. So it is opt-in.
+Use it when a storage engine owns its device and its CPUs.
+
+1. Give the device poll queues. Add `nvme.poll_queues=2` to the command line of the kernel, and start the host again.
+   Then `cat /sys/block/nvme1n1/queue/io_poll` prints `1`.
+2. Select who polls, with `Config::file_wait`, for a driver that one thread owns:
+   - `FileWait::Polled`: the thread of the driver. Its wait does not sleep while such an operation runs. Use it when
+     each worker has a CPU of its own.
+   - `FileWait::PolledOn { cpu, idle }`: one kernel thread on `cpu`, which all workers of a runtime share. The workers
+     make no system call for these operations, and they can sleep. The kernel thread uses its whole CPU until `idle`
+     after the last operation. The runtime [counts this thread](runtime.md#share-cpus) in its plan.
+3. Open the file with [`Cache::Direct`](#direct-io). Then check `file.polling()`, or `driver.file_polling(&file)` in a
+   loop of your own.
+
+| `Polling` | How the reads and the writes of the file end |
+| --- | --- |
+| `On` | With a poll. |
+| `NoPollQueue` | With an interrupt, because the device has no poll queue. Do step 1. |
+| `FileSystem` | With an interrupt, because the file system cannot poll. Use ext4, XFS, or the block device itself. |
+| `Off` | With an interrupt, because the file uses the page cache or its driver does not poll. [epoll](epoll.md), a movable worker and a movable file never poll. |
+
+[NVMe commands](nvme.md#rules-for-a-command) can poll too. Each other operation of the driver, such as a sync or a
+receive, ends as before.
+
+Measure your device before you give it a CPU. For random 4 KiB reads at depth 1 on Linux 7.0, `Polled` changed the
+default as follows:
+
+| Host | p50 | p99 | CPU for each read |
+| --- | --- | --- | --- |
+| i7ie.2xlarge | 84.0 to 75.3 µs | 94.2 to 82.9 µs | 5.8 to 75.1 µs |
+| c8gd.4xlarge | 65.3 to 63.5 µs | 76.3 to 74.8 µs | 2.4 to 66.7 µs |
+
+At depth 32 the device sets the time: p50 stayed equal, and p99 fell by 7% and 0%.
+`PolledOn` stayed within 5% of the default in each of these cells.
 
 ## Length and space
 
@@ -192,8 +275,8 @@ for it:
 - The admission of the job comes before the operation exists: its job slot, its charge, and its
   memory. An operation that waits for an operation that runs alone on its file keeps that
   admission, so an accepted operation never refuses later.
-- The job owns a duplicate of the descriptor. The operation ends when the job returns, as an
-  operation of the ring ends at its completion, so a close and a teardown wait for it.
+- On Linux, the job owns a duplicate of the descriptor. On macOS, it holds a reference to the open file.
+  A close and a teardown wait for the job to finish.
 
 On epoll and kqueue, each file operation is such a job, `set_file_len` too. On IOCP, each file
 operation with no overlapped form is such a job, `set_file_len` too (see [Files](iocp.md#files)).
@@ -276,6 +359,10 @@ On Windows, the open of a file with writes makes the write-through handle, so th
 
 A sync covers the writes that ended before it. Start it after their futures are ready.
 
+On macOS, a separate sync sends a second job to the blocking service. For one write, use
+`WriteMode::Ordered` to run the barrier in the write job. Use `WriteMode::DataSync` there
+when the bytes must survive a power loss. On Linux, both modes request `RWF_DSYNC` on the write.
+
 Syncs of one file share flushes (group commit). A sync that starts while a flush of the file runs
 waits for the next flush, and that one flush serves each sync that waits, with the strongest of
 their modes. So many tasks that each commit a write and a sync pay about one flush for each batch:
@@ -285,6 +372,34 @@ in turn gave 146. A sync that waits holds its operation slot, as a sync that run
 To learn the namespace result of a directory before your first commit, open the directory and sync
 it once when your program starts. A sync that gives `Unsupported` tells that the file system of the
 directory has no qualified sync of a directory, so choose a commit that does not need one.
+
+### Cost of an ordered sync on macOS
+
+After a 4 KiB write on APFS, a separate `SyncMode::Ordered` took 410.7 µs at the median.
+The bare `F_BARRIERFSYNC` took 411.9 µs in the same run on an Apple M1 Pro.
+The comparison alternated the order of 4,000 pairs at depth one. It timed only the sync.
+A separate service measurement gave a median handoff of 6.0 µs.
+Device times varied between runs. Measure on your volume before you choose a commit strategy.
+
+### Cost of a direct write
+
+For a single durable write on Linux, use `WriteMode::DataSync`.
+On io_uring, poll the write first. If it returns `Pending` and no other work waits, call `Driver::wait`.
+This submits the write and waits in one ring call. Take a turn and poll the write again.
+
+The table compares 4 KiB random writes at depth one on a 4 GiB ext4 file on local NVMe.
+Both programs used direct I/O and data sync on io_uring. Neither registered the file or the buffer.
+Each row gives rsasync first and fio 3.41 second.
+
+| Host | CPU per write (µs) | Median latency (µs) |
+| --- | ---: | ---: |
+| x64 (i7ie.2xlarge) | 3.58 / 3.19 | 16.90 / 16.56 |
+| ARM64 (c8gd.4xlarge) | 2.92 / 2.93 | 17.33 / 16.77 |
+
+Both programs ran on one CPU with a 1 µs wake limit on Linux 7.0.0-1021-aws.
+Each result covers five rounds of 40,000 writes. The latency column gives the mean of the five medians.
+The driver used [`FileWait::Host`](driver-only.md#wake-latency-of-a-wait).
+Without the host limit, x64 took 20.10 µs against 18.82 µs. A lower wake limit can increase idle power use.
 
 ## File systems
 
@@ -369,6 +484,9 @@ its future.
 operation whose future dropped, and then closes the descriptor. A close makes nothing durable: sync
 before it. `Driver::close_directory` closes a directory in the same way.
 
+A close does not wait for a [range of the file that a stream sends](tcp.md#send-a-file). The range
+keeps a descriptor of the file open until its last byte went.
+
 ## Use files from a task
 
 A task of a [runtime](runtime.md) owner uses `rsasync::local::File` and
@@ -384,6 +502,7 @@ operation of the file ends.
 | `file.len()`, `set_len(len)` | `Driver::file_len`, `set_file_len` |
 | `file.allocate`, `punch_hole` | `Driver::allocate`, `punch_hole` |
 | `file.sync(mode)`, `directory.sync()` | `Driver::sync`, `sync_directory` |
+| `file.range(range)`, on Linux and macOS | `Driver::file_range` |
 | `rename(from, to)`, `unlink(path)` | `Driver::rename`, `unlink` |
 | `file.close()`, `directory.close()` | `Driver::close_file`, `close_directory` |
 

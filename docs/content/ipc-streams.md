@@ -20,7 +20,8 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::bind_ipc(path, stale)` | Nothing | `io::Result<IpcListener>`, at once: a listener at the socket file `path`. See [Bind at a path](#bind-at-a-path) | `Refused<()>` |
 | `Driver::connect_ipc(path)` | Nothing | `io::Result<IpcStream>`, at once: a stream to the listener at `path` | `Refused<()>` |
 | `Driver::accept_ipc(&mut listener)` | The listener | `io::Result<IpcStream>`: the stream. See [The identity of the peer](#the-identity-of-the-peer) | `Refused<()>` |
-| `Driver::recv`, `Driver::recv_selected`, `Driver::send`, `Driver::send_vectored`, `Driver::shutdown_write` | The read half or the write half | As for a TCP stream: see [TCP on the driver](tcp.md#operations) | As for a TCP stream |
+| `Driver::recv`, `Driver::recv_selected`, `Driver::send`, `Driver::send_all`, `Driver::send_vectored`, `Driver::shutdown_write` | The read half or the write half | As for a TCP stream: see [TCP on the driver](tcp.md#operations) | As for a TCP stream |
+| `Driver::set_send_limits`, `Driver::admit`, `Driver::admit_file`, `Driver::accepted`, `Driver::poll_room`, `Driver::poll_settled`, on Linux and macOS | Nothing | As for a TCP stream: see [Send in order through a queue](tcp.md#send-in-order-through-a-queue) | As for a TCP stream |
 | `Driver::ipc_peer(&stream)` | Nothing | `io::Result<Peer>`, at once | None |
 | `Driver::close_ipc(stream)` | Takes the stream | `Closed` | `Refused<IpcStream>`, with the stream |
 | `Driver::close_ipc_listener(listener)` | Takes the listener | `Closed` | `Refused<IpcListener>`, with the listener |
@@ -256,7 +257,7 @@ and the output of its driver call. The rules of [TCP from a task](tcp.md#use-tcp
 | `IpcListener::bind(path, stale)` | `Driver::bind_ipc` |
 | `listener.accept()` | `Driver::accept_ipc` |
 | `IpcStream::connect(path)` | `Driver::connect_ipc` |
-| `stream.recv`, `send`, `send_vectored`, `shutdown_write` | `Driver::recv`, `send`, `send_vectored`, `shutdown_write` |
+| `stream.recv`, `send`, `send_all`, `send_vectored`, `shutdown_write` | `Driver::recv`, `send`, `send_all`, `send_vectored`, `shutdown_write` |
 | `stream.peer()` | `Driver::ipc_peer` |
 | `stream.close()`, `listener.close()` | `Driver::close_ipc`, `close_ipc_listener` |
 
@@ -278,7 +279,7 @@ of the worker that started it as its home, and the task can move while the opera
 | `IpcListener::bind(path, stale)` | `Driver::bind_ipc`: the socket file has mode 0600, and the lock of the path ends with the socket |
 | `listener.accept()` | `Driver::accept_ipc` |
 | `IpcStream::connect(path)` | `Driver::connect_ipc`: the future is ready at once |
-| `stream.recv(backing)`, `stream.send(lease)`, `stream.send_vectored(regions)`, `stream.shutdown_write()` | `Driver::recv`, `send`, `send_vectored`, `shutdown_write` |
+| `stream.recv(backing)`, `stream.send(lease)`, `stream.send_all(lease)`, `stream.send_vectored(regions)`, `stream.shutdown_write()` | `Driver::recv`, `send`, `send_all`, `send_vectored`, `shutdown_write` |
 | `stream.split()` | A `movable::ReadHalf` and a `movable::WriteHalf`, as for a movable TCP stream |
 | `stream.peer()` | `Driver::ipc_peer`, with no driver |
 | `stream.close()`, `listener.close()` | `Driver::close_ipc`, `close_ipc_listener`: the socket file stays at its path |

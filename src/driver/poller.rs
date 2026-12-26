@@ -17,44 +17,56 @@
 //! `recvmmsg` on Linux, and one `sendmsg` or `recvmsg` for each datagram on macOS, through
 //! `rssocket`.
 //!
-//! The terminal event of each readiness operation is the return of its nonblocking call. After
-//! that return, the kernel keeps no reference to the buffer. Files have no readiness, so their
+//! A nonblocking call releases its buffer on return, except for a positive Linux zero-copy send.
+//! Its notice on the socket error queue releases the buffer. Files have no readiness, so their
 //! entries run as jobs of the blocking service ([`run_file`]), and each job posts its completion
 //! here when it returns.
 
 #[cfg(linux_kernel)]
-mod epoll;
+pub(super) mod epoll;
 #[cfg(target_vendor = "apple")]
 mod kqueue;
+#[cfg(linux_kernel)]
+mod notices;
 #[cfg(target_vendor = "apple")]
 mod pieces;
-pub(super) mod sys;
+pub(crate) mod sys;
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::ffi::c_int;
-use core::ptr::NonNull;
-use core::task::{Context, Waker};
+use core::ffi::{c_int, c_short};
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
+#[cfg(replay_io)]
+use std::os::fd::{FromRawFd as _, OwnedFd};
 
 #[cfg(linux_kernel)]
 use epoll::{Event, OneShots, Selector, Timer};
 #[cfg(target_vendor = "apple")]
 use kqueue::{Event, OneShots, Selector, Timer};
+#[cfg(target_vendor = "apple")]
+pub(super) use pieces::{Mark, send_file};
 
+use rssocket::option;
 #[cfg(linux_kernel)]
-use rssocket::sys::MmsgHdr;
-use rssocket::sys::{IoVec, MSG_DONTWAIT, MsgHdr};
+use rssocket::sys::{IoVec, MmsgHdr};
+use rssocket::sys::{MSG_DONTWAIT, MsgHdr, SOL_SOCKET};
+#[cfg(target_vendor = "apple")]
+use sys::{PollFd, poll};
 
-use crate::blocking::Waiter;
-use crate::driver::{filled, out_of_memory};
+use super::queue::Queues;
+#[cfg(linux_kernel)]
+use super::sys::{PollFd, poll};
+use crate::driver::{Config, filled, out_of_memory};
 use crate::memory::room;
 use crate::uring::sys as ring;
-use crate::uring::{Cqe, Group, Sqe};
+use crate::uring::{Cqe, Sqe};
 
 /// The data of the registration of the wake descriptor.
 const WAKE: u64 = u64::MAX;
+
+/// A wake that kqueue clears on delivery.
+#[cfg(target_vendor = "apple")]
+const NOTIFY: u64 = u64::MAX - 3;
 
 /// The bit of the data of a one-shot wait, with the index of its slot in the low bits. On Linux,
 /// the registration has the number of its descriptor in the low bits, and [`OneShots`] gives
@@ -86,12 +98,15 @@ const RETRY_US_MAX: u64 = 10_000;
 /// The `poll` bits of the events that a selector reports (`include/uapi/asm-generic/poll.h` of
 /// Linux, and `sys/poll.h` of the macOS SDK, which has no `POLLRDHUP`). They are the event bits of
 /// epoll, and the kqueue selector reports its filters with them.
-const POLLIN: u32 = 0x1;
+pub(crate) const POLLIN: u32 = 0x1;
 const POLLPRI: u32 = 0x2;
-const POLLOUT: u32 = 0x4;
-const POLLERR: u32 = 0x8;
-const POLLHUP: u32 = 0x10;
-const POLLRDHUP: u32 = 0x2000;
+pub(crate) const POLLOUT: u32 = 0x4;
+pub(crate) const POLLERR: u32 = 0x8;
+pub(crate) const POLLHUP: u32 = 0x10;
+/// The descriptor is not open, which only a `poll` reports.
+#[cfg(replay_io)]
+pub(crate) const POLLNVAL: u32 = 0x20;
+pub(crate) const POLLRDHUP: u32 = 0x2000;
 
 /// The bit of a poll of the exit of the process whose ID is the descriptor of the entry, which is
 /// no `poll` bit of either system. The kqueue selector waits for the exit event of the process
@@ -147,12 +162,28 @@ pub(crate) struct Registrar {
 }
 
 impl Registrar {
+    /// Wake the driver when a job ends or a buffer returns.
+    #[cfg(target_vendor = "apple")]
+    pub(super) fn notify(&self) -> io::Result<()> {
+        self.selector.notify()
+    }
+
     /// Register a socket or one end of a pipe for edge-triggered events.
     ///
     /// # Errors
     ///
     /// The error of the registration. Nothing changed then.
     pub(super) fn add(&self, fd: BorrowedFd<'_>, token: Token, _pipe: Option<super::Half>) -> io::Result<()> {
+        #[cfg(replay_io)]
+        if crate::replay::watch(
+            self.selector.fd(),
+            fd.as_raw_fd(),
+            token.data(),
+            READABLE | WRITABLE,
+            false,
+        ) {
+            return Ok(());
+        }
         self.selector.add(
             fd.as_raw_fd(),
             token.data(),
@@ -164,13 +195,11 @@ impl Registrar {
     /// Ends the registration of `fd`, before its close. The poller then reports no event of it,
     /// also when another descriptor still refers to its file.
     pub(crate) fn delete(&self, fd: BorrowedFd<'_>) {
+        #[cfg(replay_io)]
+        crate::replay::unwatch(self.selector.fd(), fd.as_raw_fd(), None);
         self.selector.delete(fd.as_raw_fd());
     }
 }
-
-/// The submission queue is full.
-#[derive(Debug)]
-pub(crate) struct Full;
 
 /// An entry that the poller took and that has not completed.
 #[derive(Debug, Clone, Copy)]
@@ -182,8 +211,14 @@ struct Slot {
     link: Option<u32>,
     /// The next entry that waits in the same direction.
     next: Option<u32>,
+    /// The socket's send ID while the slot waits for a zero-copy notice.
+    #[cfg(linux_kernel)]
+    counter: u32,
     /// The kernel took the connect of the entry, and its result comes with the next write edge.
     connecting: bool,
+    /// The stream send waits for the retry after macOS refused its memory.
+    #[cfg(target_vendor = "apple")]
+    refused: bool,
 }
 
 /// The readiness of the directions of one resource slot.
@@ -195,12 +230,8 @@ struct Readiness {
     /// The first and the last entry that wait in each direction.
     head: [Option<u32>; 2],
     tail: [Option<u32>; 2],
-    /// How a send of the resource runs, from the probe at its first send.
-    #[cfg(target_vendor = "apple")]
-    sends: pieces::Sends,
-    /// A send of the resource waits for the retry after macOS refused its memory.
-    #[cfg(target_vendor = "apple")]
-    refused: bool,
+    #[cfg(linux_kernel)]
+    notices: notices::Notices,
 }
 
 /// The retry of the stream sends that macOS refused for its memory.
@@ -231,24 +262,14 @@ pub(crate) struct Poller {
     one_shots: OneShots,
     /// The timer of a timed wait, on the clock of its deadline.
     timer: Timer,
-    /// The entries that the driver pushed, with their resources, which the next submit takes.
-    queue: VecDeque<(Sqe, Option<Token>)>,
-    entries: u32,
+    pub(super) queues: Queues,
     slots: Vec<Option<Slot>>,
-    free: Vec<u32>,
-    completions: VecDeque<Cqe>,
     readiness: Vec<Readiness>,
-    group: Option<Group>,
     /// The headers of one batch, for `sendmmsg` and `recvmmsg`.
     batch: Vec<MmsgHdr>,
     /// The entries of that batch.
     chain: Vec<u32>,
-    /// The jobs of the blocking service that run file entries, and the waker of the driver.
-    jobs: Vec<(u64, Waiter<i32>)>,
-    waker: Option<Waker>,
     events: Vec<Event>,
-    /// The last wait filled the event array, so events can remain.
-    full: bool,
     /// A wait saw the wake since the last [`Poller::take_woken`].
     woken: bool,
     /// The retry of the stream sends that macOS refused for its memory.
@@ -257,53 +278,34 @@ pub(crate) struct Poller {
 }
 
 impl Poller {
-    /// A poller with `entries` submission entries, rounded up to a power of two as a ring does, room
-    /// for `completions` entries in flight, `resources` resource slots, and `jobs` file jobs. The
-    /// wake descriptor `wake` stays registered, level-triggered, so a wake from another thread ends
-    /// a wait: on Linux the `eventfd` of the driver, and on macOS the read end of its wake pipe.
-    /// The driver clears it at each turn.
+    /// A poller with the limits of `config`, and room for `completions` entries in flight. It rounds
+    /// the submission entries up to a power of two, as a ring does. The wake descriptor `wake` stays
+    /// registered, level-triggered, so a wake from another thread ends a wait: on Linux the
+    /// `eventfd` of the driver, and on macOS the read end of its wake pipe. The driver clears it at
+    /// each turn.
     ///
     /// # Errors
     ///
-    /// The error of the creation of the selector or of the registration of the wake, or
-    /// `InvalidInput` for 0 entries.
-    pub(crate) fn new(
-        entries: u32,
-        completions: u32,
-        resources: u32,
-        jobs: u32,
-        wake: BorrowedFd<'_>,
-    ) -> io::Result<Self> {
-        let entries = entries
-            .checked_next_power_of_two()
-            .filter(|&entries| entries > 0)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let selector = Selector::new(wake)?;
-        let completions = completions.max(entries);
-        let mut free = room(completions as usize).map_err(out_of_memory)?;
-        free.extend((0..completions).rev());
+    /// The error of the creation of the selector or of the registration of the wake, or the error of
+    /// [`Queues::new`].
+    pub(crate) fn new(config: &Config, completions: u32, wake: BorrowedFd<'_>) -> io::Result<Self> {
+        let queues = Queues::new(config.submissions, completions, config.operations)?;
+        let (entries, slots) = (queues.entries as usize, queues.free.len());
         Ok(Self {
-            selector,
-            one_shots: OneShots::new(completions)?,
+            selector: Selector::new(wake)?,
+            one_shots: OneShots::new(slots)?,
             timer: Timer::new(),
-            queue: VecDeque::from(room(entries as usize).map_err(out_of_memory)?),
-            entries,
-            slots: filled(completions as usize, || None).map_err(out_of_memory)?,
-            free,
-            completions: VecDeque::from(room((completions + jobs) as usize).map_err(out_of_memory)?),
+            queues,
+            slots: filled(slots, || None).map_err(out_of_memory)?,
             // No generation of a slot is `u32::MAX`, so the first use of each slot starts it ready.
-            readiness: filled(resources as usize, || Readiness {
+            readiness: filled(config.resources as usize, || Readiness {
                 generation: u32::MAX,
                 ..Readiness::default()
             })
             .map_err(out_of_memory)?,
-            group: None,
-            batch: room(entries as usize).map_err(out_of_memory)?,
-            chain: room(entries as usize).map_err(out_of_memory)?,
-            jobs: room(jobs as usize).map_err(out_of_memory)?,
-            waker: None,
+            batch: room(entries).map_err(out_of_memory)?,
+            chain: room(entries).map_err(out_of_memory)?,
             events: filled(EVENTS, Event::default).map_err(out_of_memory)?,
-            full: false,
             woken: false,
             #[cfg(target_vendor = "apple")]
             retry: Retry {
@@ -323,67 +325,6 @@ impl Poller {
     /// The descriptor of the selector, epoll or kqueue: it is readable when an event waits.
     pub(crate) fn fd(&self) -> BorrowedFd<'_> {
         self.selector.fd()
-    }
-
-    /// Copies `entry` of the resource `token` to the submission queue. The next submit takes it.
-    pub(crate) fn push(&mut self, entry: &Sqe, token: Option<Token>) -> Result<(), Full> {
-        if self.queue.len() >= self.entries as usize {
-            return Err(Full);
-        }
-        self.queue.push_back((*entry, token));
-        Ok(())
-    }
-
-    /// The entries of the submission queue.
-    pub(crate) const fn entries(&self) -> u32 {
-        self.entries
-    }
-
-    /// The entries that the submission queue has room for.
-    pub(crate) fn room(&self) -> u32 {
-        self.entries
-            .saturating_sub(u32::try_from(self.queue.len()).unwrap_or(u32::MAX))
-    }
-
-    /// The pushed entries that the poller has not taken.
-    pub(crate) fn unsubmitted(&self) -> u32 {
-        u32::try_from(self.queue.len()).unwrap_or(u32::MAX)
-    }
-
-    /// Whether a completion is ready.
-    pub(crate) fn ready(&self) -> bool {
-        !self.completions.is_empty()
-    }
-
-    /// Whether events can remain after the last wait, because it filled its array.
-    pub(crate) const fn more(&self) -> bool {
-        self.full
-    }
-
-    /// Takes the ready completions, in order.
-    pub(crate) fn completions(&mut self) -> Completions<'_> {
-        Completions(&mut self.completions)
-    }
-
-    /// Takes the buffer ring at `base` with `entries` entries, a power of two, as the buffers of
-    /// `group`. The memory stays mapped until [`Poller::release_group`].
-    pub(crate) fn provide_group(&mut self, base: NonNull<u8>, entries: u16) {
-        self.group = Some(Group::new(base, entries));
-    }
-
-    /// Ends the use of the buffer ring of [`Poller::provide_group`].
-    pub(crate) fn release_group(&mut self) {
-        self.group = None;
-    }
-
-    /// Takes the waiter of a job that runs the entry of `user_data` on the blocking service. The
-    /// job posts its completion when it returns. `waker` wakes the driver at that return.
-    pub(crate) fn add_job(&mut self, user_data: u64, waiter: Waiter<i32>, waker: &Waker) {
-        if self.waker.is_none() {
-            self.waker = Some(waker.clone());
-        }
-        // The list has room for each operation, and each one has at most one job.
-        self.jobs.push((user_data, waiter));
     }
 
     /// Takes the entries of the submission queue and runs each one that is ready, takes the
@@ -407,20 +348,20 @@ impl Poller {
     /// passed ends the submit.
     fn enter(&mut self, wait: u32, until: Option<crate::clock::Until>) -> io::Result<u32> {
         let taken = self.take();
-        self.poll_jobs();
+        self.queues.poll_jobs();
         // A submit that waits polls once with the time of its wait, which ends at once on an event
         // that is ready, and needs no poll before it.
-        let mut woke = if wait > 0 && self.completions.len() < wait as usize {
+        let mut woke = if wait > 0 && self.queues.ready_len() < wait {
             false
         } else {
             self.poll(Some(core::time::Duration::ZERO), None)?
         };
-        while wait > 0 && !woke && self.completions.len() < wait as usize {
+        while wait > 0 && !woke && self.queues.ready_len() < wait {
             if until.is_some_and(|until| until.remaining().is_zero()) {
                 break;
             }
             woke = self.poll(None, until)?;
-            self.poll_jobs();
+            self.queues.poll_jobs();
         }
         Ok(taken)
     }
@@ -433,46 +374,23 @@ impl Poller {
 
     /// Takes each chain of the submission queue that has room in flight, and starts it.
     fn take(&mut self) -> u32 {
-        let mut taken = 0;
-        loop {
-            let chain = self
-                .queue
-                .iter()
-                .position(|(sqe, _)| sqe.flags & ring::IOSQE_IO_LINK == 0)
-                .map_or(0, |last| last + 1);
-            // Each entry in flight posts at most one completion, so the completion queue keeps its
-            // bound. A chain whose last entry is not pushed yet waits.
-            if chain == 0 || self.free.len() < chain + self.completions.len() {
-                return taken;
-            }
-            let mut head = None;
-            let mut previous: Option<u32> = None;
-            for _ in 0..chain {
-                let (Some((sqe, token)), Some(index)) = (self.queue.pop_front(), self.free.pop()) else {
-                    return taken;
-                };
-                self.slots[index as usize] = Some(Slot {
-                    sqe,
-                    token,
-                    link: None,
-                    next: None,
-                    connecting: false,
-                });
-                match previous {
-                    Some(previous) => {
-                        if let Some(slot) = self.slots[previous as usize].as_mut() {
-                            slot.link = Some(index);
-                        }
-                    }
-                    None => head = Some(index),
-                }
-                previous = Some(index);
-            }
-            taken += u32::try_from(chain).unwrap_or(u32::MAX);
-            if let Some(head) = head {
-                self.start(head);
-            }
+        let pushed = self.queues.unsubmitted();
+        while let Some(head) = self.queues.take(|index, sqe, token, link| {
+            self.slots[index as usize] = Some(Slot {
+                sqe,
+                token,
+                link,
+                next: None,
+                #[cfg(linux_kernel)]
+                counter: 0,
+                connecting: false,
+                #[cfg(target_vendor = "apple")]
+                refused: false,
+            });
+        }) {
+            self.start(head);
         }
+        pushed - self.queues.unsubmitted()
     }
 
     /// Starts the entry of `index`: it runs now, or it waits for its direction.
@@ -485,8 +403,10 @@ impl Poller {
                 let result = self.cancel(slot.sqe.addr);
                 self.post(index, result, 0);
             }
-            ring::IORING_OP_POLL_ADD => self.arm(index, slot.sqe.rw_flags),
-            opcode => match (direction(opcode), slot.token) {
+            // A poll of a resource waits in its direction, as each other entry does: a one-shot
+            // registration of the descriptor would replace the registration of the resource.
+            ring::IORING_OP_POLL_ADD if slot.token.is_none() => self.arm(index, slot.sqe.rw_flags),
+            _ => match (direction(&slot.sqe), slot.token) {
                 (Some(direction), Some(token)) => {
                     let readiness = self.readiness_of(token);
                     let Some(readiness) = readiness else {
@@ -566,12 +486,21 @@ impl Poller {
     }
 
     /// Waits for `events` of the descriptor of the entry of `index`, which is no resource, in a
-    /// one-shot registration.
+    /// one-shot registration. A send that macOS refused waits only for the retry, because its socket
+    /// has room.
     fn arm(&mut self, index: u32, events: u32) {
         let Some(slot) = self.slots[index as usize] else {
             return;
         };
+        #[cfg(target_vendor = "apple")]
+        if slot.refused {
+            return;
+        }
         let data = ONE_SHOT | u64::from(index);
+        #[cfg(replay_io)]
+        if crate::replay::watch(self.selector.fd(), slot.sqe.fd, data, events, true) {
+            return;
+        }
         #[cfg(target_vendor = "apple")]
         let armed = if events & ELAPSED != 0 {
             self.selector.delay(slot.sqe.fd, slot.sqe.off, data)
@@ -598,9 +527,9 @@ impl Poller {
         let Some(slot) = self.slots.get_mut(index as usize).and_then(Option::take) else {
             return;
         };
-        self.free.push(index);
+        self.queues.free.push(index);
         if result < 0 || slot.sqe.flags & ring::IOSQE_CQE_SKIP_SUCCESS == 0 {
-            self.completions.push_back(Cqe {
+            self.queues.completions.push_back(Cqe {
                 user_data: slot.sqe.user_data,
                 res: result,
                 flags,
@@ -635,8 +564,8 @@ impl Poller {
         let Some(slot) = self.slots[index as usize] else {
             return false;
         };
-        match (slot.token, direction(slot.sqe.opcode)) {
-            (Some(token), Some(direction)) if slot.sqe.opcode != ring::IORING_OP_POLL_ADD => {
+        match (slot.token, direction(&slot.sqe)) {
+            (Some(token), Some(direction)) => {
                 let mut next = self
                     .readiness
                     .get(token.index as usize)
@@ -659,8 +588,8 @@ impl Poller {
         let Some(slot) = self.slots[index as usize] else {
             return;
         };
-        match (slot.token, direction(slot.sqe.opcode)) {
-            (Some(token), Some(direction)) if slot.sqe.opcode != ring::IORING_OP_POLL_ADD => {
+        match (slot.token, direction(&slot.sqe)) {
+            (Some(token), Some(direction)) => {
                 let Some(state) = self.readiness.get_mut(token.index as usize) else {
                     return;
                 };
@@ -686,19 +615,37 @@ impl Poller {
                     next = after;
                 }
             }
-            _ => self.one_shots.disarm(&self.selector, slot.sqe.fd, interest(&slot)),
+            _ => {
+                #[cfg(replay_io)]
+                crate::replay::unwatch(self.selector.fd(), slot.sqe.fd, Some(ONE_SHOT | u64::from(index)));
+                self.one_shots.disarm(&self.selector, slot.sqe.fd, interest(&slot));
+            }
         }
     }
 
     /// Waits for events at most for `timeout`, or until `until` when it is given, or with no limit,
     /// and runs the entries that they make ready. Gives whether a wake came.
     fn poll(&mut self, timeout: Option<core::time::Duration>, until: Option<crate::clock::Until>) -> io::Result<bool> {
+        let mut woke = false;
+        // A replay waits here. The selector then has only the events of the system.
+        #[cfg(replay_io)]
+        let (timeout, until) = match crate::replay::poll(
+            self.selector.fd(),
+            until.map_or(timeout, |until| Some(until.remaining())),
+        ) {
+            Some(events) => {
+                for (data, events) in events {
+                    woke |= self.happened(data, events);
+                }
+                (Some(core::time::Duration::ZERO), None)
+            }
+            None => (timeout, until),
+        };
         let count = match until {
             Some(until) => self.timer.wait(&self.selector, &mut self.events, until)?,
             None => self.selector.wait(&mut self.events, timeout)?,
         };
-        self.full = count == self.events.len();
-        let mut woke = false;
+        self.queues.full = count == self.events.len();
         for event in 0..count {
             for (data, events) in self
                 .one_shots
@@ -706,10 +653,13 @@ impl Poller {
                 .into_iter()
                 .flatten()
             {
+                #[cfg(linux_kernel)]
+                if events & POLLERR != 0 && data & ONE_SHOT == 0 {
+                    self.receive_notices(Token::of(data))?;
+                }
                 woke |= self.happened(data, events);
             }
         }
-        self.woken |= woke;
         Ok(woke)
     }
 
@@ -721,7 +671,12 @@ impl Poller {
             self.retried();
             return false;
         }
+        #[cfg(target_vendor = "apple")]
+        if data == NOTIFY {
+            return true;
+        }
         if data == WAKE {
+            self.woken = true;
             return true;
         }
         if data == DEADLINE {
@@ -735,7 +690,14 @@ impl Poller {
             self.fired(u32::try_from(data & !ONE_SHOT).unwrap_or(u32::MAX), events);
             return false;
         }
-        if let Some(readiness) = self.readiness_of(Token::of(data)) {
+        // Only submission starts a new generation. An old edge cannot erase its pending notices.
+        let token = Token::of(data);
+        let readiness = token.index as usize;
+        if self
+            .readiness
+            .get(readiness)
+            .is_some_and(|state| state.generation == token.generation)
+        {
             for (direction, mask) in [(READ, READABLE), (WRITE, WRITABLE)] {
                 if events & mask != 0 {
                     self.readiness[readiness].ready[direction] = true;
@@ -814,35 +776,36 @@ impl Poller {
         if slot.sqe.opcode == ring::IORING_OP_CONNECT {
             return self.connect(index, slot);
         }
-        #[cfg(target_vendor = "apple")]
-        if matches!(slot.sqe.opcode, ring::IORING_OP_SEND | ring::IORING_OP_SENDMSG)
-            && let Some(readiness) = slot.token.and_then(|token| self.readiness_of(token))
-        {
-            if self.readiness[readiness].sends == pieces::Sends::Unknown {
-                match pieces::probe(slot.sqe.fd) {
-                    Ok(sends) => self.readiness[readiness].sends = sends,
-                    Err(errno) => return Step::Done(-errno, 0),
-                }
-            }
-            if let pieces::Sends::Pieces(piece) = self.readiness[readiness].sends {
-                return self.send_stream(index, &slot, readiness, piece);
-            }
+        #[cfg(linux_kernel)]
+        if matches!(slot.sqe.opcode, ring::IORING_OP_SEND_ZC | ring::IORING_OP_SENDMSG_ZC) {
+            return self.send_zero_copy(index, slot);
         }
         let selected = slot.sqe.flags & ring::IOSQE_BUFFER_SELECT != 0;
         let buffer = if selected {
-            match self.group.as_ref().and_then(|group| group.peek(0)) {
+            match self.queues.group.as_ref().and_then(|group| group.peek(0)) {
                 Some(buffer) => Some(buffer),
                 None => return Step::Done(-sys::ENOBUFS, 0),
             }
         } else {
             None
         };
-        match call(&slot.sqe, buffer) {
+        let result = call(&slot.sqe, buffer);
+        // A stream send that macOS refused sent no byte, so it runs again later. Each other end of
+        // one starts the retry from its first wait.
+        #[cfg(target_vendor = "apple")]
+        if slot.sqe.piece().is_some() {
+            match result {
+                Err(sys::ENOBUFS | sys::ENOMEM) => return self.refuse(index),
+                Err(sys::EAGAIN) => {}
+                _ => self.retry.delay_us = RETRY_US_FIRST,
+            }
+        }
+        match result {
             Err(sys::EAGAIN) => Step::Wait(index),
             Err(errno) => Step::Done(-errno, 0),
             Ok(result) => match buffer {
                 Some((_, _, bid)) => {
-                    if let Some(group) = self.group.as_mut() {
+                    if let Some(group) = self.queues.group.as_mut() {
                         group.advance();
                     }
                     Step::Done(
@@ -855,42 +818,11 @@ impl Poller {
         }
     }
 
-    /// A stream send on macOS, in calls of at most `piece` bytes, each of which sends all of its
-    /// bytes or none ([`pieces`]). It ends with the count of the calls that sent, at the first call
-    /// that the socket does not take whole, after [`pieces::STEP_BYTES`], or at its last byte.
-    /// With no byte sent, it waits for its next edge, and a refusal of memory (`ENOBUFS` or
-    /// `ENOMEM`) also waits for the retry.
+    /// The stream send of `index` sent no byte, because macOS refused its memory: it waits for the
+    /// retry, and a send of a resource also for its next edge. The send ends with an error, which
+    /// sent no byte, when the timer of the retry does not start.
     #[cfg(target_vendor = "apple")]
-    fn send_stream(&mut self, index: u32, slot: &Slot, readiness: usize, piece: core::num::NonZeroUsize) -> Step {
-        // SAFETY: the driver keeps the memory that the entry names until its completion, and
-        // nothing writes it meanwhile.
-        #[expect(unsafe_code, reason = "the entry names the regions of the send")]
-        let mut send = unsafe { pieces::Pieces::new(&slot.sqe) };
-        let mut sent = 0_usize;
-        while sent < pieces::STEP_BYTES {
-            match send.call(piece) {
-                Ok((len, taken)) => {
-                    sent += taken;
-                    if taken < len || send.rest() == 0 {
-                        break;
-                    }
-                }
-                // The next send gives the error of the socket, after the count of this one.
-                Err(_) if sent > 0 => break,
-                Err(sys::EAGAIN) => return Step::Wait(index),
-                Err(sys::ENOBUFS | sys::ENOMEM) => return self.refuse(index, readiness),
-                Err(errno) => return Step::Done(-errno, 0),
-            }
-        }
-        self.retry.delay_us = RETRY_US_FIRST;
-        Step::Done(i32::try_from(sent).unwrap_or(i32::MAX), 0)
-    }
-
-    /// The stream send of `index` sent no byte, because macOS refused its memory: it waits for its
-    /// next edge or the retry. The send ends with that refusal, which sent no byte, when the timer
-    /// of the retry does not start.
-    #[cfg(target_vendor = "apple")]
-    fn refuse(&mut self, index: u32, readiness: usize) -> Step {
+    fn refuse(&mut self, index: u32) -> Step {
         if !self.retry.armed {
             if let Err(error) = self.selector.delay(RETRY_TIMER, self.retry.delay_us, RETRY) {
                 return Step::Done(-error.raw_os_error().unwrap_or(sys::ENOBUFS), 0);
@@ -898,7 +830,9 @@ impl Poller {
             self.retry.armed = true;
             self.retry.delay_us = (self.retry.delay_us * 2).min(RETRY_US_MAX);
         }
-        self.readiness[readiness].refused = true;
+        if let Some(slot) = self.slots[index as usize].as_mut() {
+            slot.refused = true;
+        }
         Step::Wait(index)
     }
 
@@ -906,10 +840,17 @@ impl Poller {
     #[cfg(target_vendor = "apple")]
     fn retried(&mut self) {
         self.retry.armed = false;
-        for readiness in 0..self.readiness.len() {
-            if core::mem::take(&mut self.readiness[readiness].refused) {
+        for index in 0..self.slots.len() {
+            let Some(slot) = self.slots[index].as_mut().filter(|slot| slot.refused) else {
+                continue;
+            };
+            slot.refused = false;
+            let token = slot.token;
+            if let Some(readiness) = token.and_then(|token| self.readiness_of(token)) {
                 self.readiness[readiness].ready[WRITE] = true;
                 self.run(readiness, WRITE);
+            } else {
+                self.fired(u32::try_from(index).unwrap_or(u32::MAX), POLLOUT);
             }
         }
     }
@@ -917,11 +858,10 @@ impl Poller {
     /// A nonblocking connect: the first call starts it, and the write edge after `EINPROGRESS`
     /// gives its result in `SO_ERROR`.
     fn connect(&mut self, index: u32, slot: Slot) -> Step {
-        if slot.connecting {
-            return match pending_error(slot.sqe.fd) {
-                0 => Step::Done(0, 0),
-                errno => Step::Done(-errno, 0),
-            };
+        // A socket in the memory of a replay gives the result to the second call.
+        if slot.connecting && !crate::sync::replaying() {
+            let error: io::Result<c_int> = option::get(socket(&slot.sqe), SOL_SOCKET, sys::SO_ERROR);
+            return Step::Done(error.map_or_else(|error| super::tcp::errno(&error), |error| -error), 0);
         }
         match call(&slot.sqe, None) {
             Ok(result) => Step::Done(result, 0),
@@ -974,7 +914,7 @@ impl Poller {
     fn recv_batch(&mut self, index: u32) -> Step {
         let (chain, fd, flags) = self.chain(index);
         let mut buffers = 0;
-        if let Some(group) = self.group.as_ref() {
+        if let Some(group) = self.queues.group.as_ref() {
             for header in &mut self.batch {
                 let Some((address, len, _)) = group.peek(buffers) else {
                     break;
@@ -1075,7 +1015,7 @@ impl Poller {
                     header.msg_controllen = written.msg_hdr.msg_controllen;
                     header.msg_flags = written.msg_hdr.msg_flags;
                 }
-                if let Some(group) = self.group.as_mut()
+                if let Some(group) = self.queues.group.as_mut()
                     && let Some((_, _, bid)) = group.peek(0)
                 {
                     group.advance();
@@ -1086,40 +1026,13 @@ impl Poller {
         }
         chain.get(count).copied()
     }
-
-    /// Polls the job of each file entry, and posts the completion of each one that returned.
-    fn poll_jobs(&mut self) {
-        let Some(waker) = self.waker.as_ref() else {
-            return;
-        };
-        let cx = Context::from_waker(waker);
-        let mut index = 0;
-        while let Some((user_data, waiter)) = self.jobs.get_mut(index) {
-            match waiter.poll(&cx) {
-                core::task::Poll::Ready(result) => {
-                    let user_data = *user_data;
-                    self.jobs.swap_remove(index);
-                    self.completions.push_back(Cqe {
-                        user_data,
-                        res: result.unwrap_or(-ECANCELED),
-                        flags: 0,
-                    });
-                }
-                core::task::Poll::Pending => index += 1,
-            }
-        }
-    }
 }
 
 // Not derived: the slots and the events are arrays of the size of the limits of the driver.
 impl core::fmt::Debug for Poller {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Poller")
-            .field("entries", &self.entries)
-            .field("unsubmitted", &self.queue.len())
-            .field("in_flight", &(self.slots.len() - self.free.len()))
-            .field("completions", &self.completions.len())
-            .field("jobs", &self.jobs.len())
+            .field("queues", &self.queues)
             .finish_non_exhaustive()
     }
 }
@@ -1127,9 +1040,10 @@ impl core::fmt::Debug for Poller {
 /// `ECANCELED` (`include/uapi/asm-generic/errno.h`).
 const ECANCELED: i32 = super::ECANCELED;
 
-/// The direction of the call of `opcode`, or `None` for a call that never waits.
-const fn direction(opcode: u8) -> Option<usize> {
-    match opcode {
+/// The direction of the call of `sqe`, or `None` for a call that never waits.
+const fn direction(sqe: &Sqe) -> Option<usize> {
+    match sqe.opcode {
+        ring::IORING_OP_POLL_ADD if sqe.rw_flags == POLLOUT => Some(WRITE),
         ring::IORING_OP_READ
         | ring::IORING_OP_READV
         | ring::IORING_OP_RECV
@@ -1141,6 +1055,8 @@ const fn direction(opcode: u8) -> Option<usize> {
         | ring::IORING_OP_SEND
         | ring::IORING_OP_SENDMSG
         | ring::IORING_OP_CONNECT => Some(WRITE),
+        #[cfg(linux_kernel)]
+        ring::IORING_OP_SEND_ZC | ring::IORING_OP_SENDMSG_ZC => Some(WRITE),
         _ => None,
     }
 }
@@ -1148,7 +1064,7 @@ const fn direction(opcode: u8) -> Option<usize> {
 /// The `poll` bits that the one-shot registration of the entry of `slot` waits for: the bits of a
 /// poll, or the readiness of the direction of its call.
 const fn interest(slot: &Slot) -> u32 {
-    match direction(slot.sqe.opcode) {
+    match direction(&slot.sqe) {
         _ if slot.sqe.opcode == ring::IORING_OP_POLL_ADD => slot.sqe.rw_flags,
         Some(READ) => POLLIN,
         _ => POLLOUT,
@@ -1157,7 +1073,7 @@ const fn interest(slot: &Slot) -> u32 {
 
 /// The pointer of the address `value` of an entry, with the provenance that the driver exposed
 /// when it made the entry.
-fn pointer<T>(value: u64) -> *mut T {
+pub(crate) fn pointer<T>(value: u64) -> *mut T {
     core::ptr::with_exposed_provenance_mut(usize::try_from(value).unwrap_or(0))
 }
 
@@ -1176,7 +1092,7 @@ fn errno() -> i32 {
 }
 
 /// The result of a call that returns a count or -1.
-fn counted(result: isize) -> Result<i32, i32> {
+pub(super) fn counted(result: isize) -> Result<i32, i32> {
     if result < 0 {
         return Err(errno());
     }
@@ -1188,22 +1104,14 @@ fn status(result: c_int) -> Result<i32, i32> {
     if result < 0 { Err(errno()) } else { Ok(result) }
 }
 
-/// The pending error of the socket `fd` (`SO_ERROR`), which a read clears.
-#[expect(unsafe_code, reason = "the call writes one `int` that lives during the call")]
-fn pending_error(fd: RawFd) -> i32 {
-    let mut error: c_int = 0;
-    let mut len = u32::try_from(size_of::<c_int>()).unwrap_or(4);
-    // SAFETY: `error` and `len` are valid for writes during the call, and `len` is its size.
-    let result = unsafe {
-        rssocket::sys::getsockopt(
-            fd,
-            rssocket::sys::SOL_SOCKET,
-            sys::SO_ERROR,
-            (&raw mut error).cast(),
-            &raw mut len,
-        )
-    };
-    if result < 0 { errno() } else { error }
+/// The socket of the entry `sqe`.
+#[expect(
+    unsafe_code,
+    reason = "the driver keeps the descriptor of an entry open until its completion"
+)]
+fn socket(sqe: &Sqe) -> BorrowedFd<'_> {
+    // SAFETY: the driver keeps the descriptor of an entry open until its completion.
+    unsafe { BorrowedFd::borrow_raw(sqe.fd) }
 }
 
 /// Sends the datagrams of `batch` in order, with no wait. Gives the number that went, or the error
@@ -1215,6 +1123,10 @@ fn pending_error(fd: RawFd) -> i32 {
 #[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the kernel reads the messages that the headers name")]
 unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
+    #[cfg(replay_io)]
+    if crate::sync::replaying() {
+        return each(batch, flags, |header| Sqe::send_message(fd, header));
+    }
     let len = u32::try_from(batch.len()).unwrap_or(u32::MAX);
     // SAFETY: the caller's contract, and the array has `len` headers.
     let count = unsafe { rssocket::sys::sendmmsg(fd, batch.as_mut_ptr(), len, flags | MSG_DONTWAIT) };
@@ -1230,6 +1142,10 @@ unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Resul
 #[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the kernel writes the messages that the headers name")]
 unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
+    #[cfg(replay_io)]
+    if crate::sync::replaying() {
+        return each(batch, flags, |header| Sqe::recv_message(fd, header, 0));
+    }
     let len = u32::try_from(batch.len()).unwrap_or(u32::MAX);
     // SAFETY: the caller's contract, and the array has `len` headers.
     let count =
@@ -1246,45 +1162,95 @@ struct MmsgHdr {
     msg_len: u32,
 }
 
-/// Sends the datagrams of `batch` in order, with no wait: one `sendmsg` for each, as `sendmmsg` of
-/// Linux does. Gives the number that went, or the error of the first one. An error after the
-/// first stops the batch, and the next call sends the rest again.
+/// Sends the datagrams of `batch` in order, with no wait: one `sendmsg` for each ([`each`]).
 ///
 /// # Safety
 ///
 /// Each header of `batch` names memory that the driver keeps until the completions of the batch.
 #[cfg(target_vendor = "apple")]
-#[expect(unsafe_code, reason = "the kernel reads the messages that the headers name")]
+#[expect(unsafe_code, reason = "the headers name the memory of the calls")]
 unsafe fn send_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
-    for (sent, message) in batch.iter_mut().enumerate() {
-        // SAFETY: the caller's contract.
-        match counted(unsafe { rssocket::sys::sendmsg(fd, &raw const message.msg_hdr, flags | MSG_DONTWAIT) }) {
+    each(batch, flags, |header| Sqe::send_message(fd, header))
+}
+
+/// Receives datagrams into the headers of `batch`, with no wait: one `recvmsg` for each ([`each`]).
+///
+/// # Safety
+///
+/// Each header of `batch` names memory that the driver keeps until the completions of the batch.
+#[cfg(target_vendor = "apple")]
+#[expect(unsafe_code, reason = "the headers name the memory of the calls")]
+unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
+    each(batch, flags, |header| Sqe::recv_message(fd, header, 0))
+}
+
+/// Makes the call of `entry` with `flags` for each message of `batch`, as `sendmmsg` and `recvmmsg` of
+/// Linux do. Gives the number that went or came, or the error of the first one. An error after the
+/// first stops the batch, and the next call starts with that message.
+#[cfg(any(target_vendor = "apple", replay_io))]
+fn each(batch: &mut [MmsgHdr], flags: c_int, entry: impl Fn(*mut MsgHdr) -> Sqe) -> Result<usize, i32> {
+    for (done, message) in batch.iter_mut().enumerate() {
+        match call(
+            &entry(&raw mut message.msg_hdr).with_rw_flags(flags.cast_unsigned()),
+            None,
+        ) {
             Ok(len) => message.msg_len = len.cast_unsigned(),
-            Err(errno) if sent == 0 => return Err(errno),
-            Err(_) => return Ok(sent),
+            Err(errno) if done == 0 => return Err(errno),
+            Err(_) => return Ok(done),
         }
     }
     Ok(batch.len())
 }
 
-/// Receives datagrams into the headers of `batch`, with no wait: one `recvmsg` for each, as
-/// `recvmmsg` of Linux does. Gives the number that came, or the error of the first receive.
-///
-/// # Safety
-///
-/// Each header of `batch` names memory that the driver keeps until the completions of the batch.
-#[cfg(target_vendor = "apple")]
-#[expect(unsafe_code, reason = "the kernel writes the messages that the headers name")]
-unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Result<usize, i32> {
-    for (received, message) in batch.iter_mut().enumerate() {
-        // SAFETY: the caller's contract.
-        match counted(unsafe { rssocket::sys::recvmsg(fd, &raw mut message.msg_hdr, flags | MSG_DONTWAIT) }) {
-            Ok(len) => message.msg_len = len.cast_unsigned(),
-            Err(errno) if received == 0 => return Err(errno),
-            Err(_) => return Ok(received),
-        }
+/// Asks the system with no wait, in one call, for the `poll` bits of each descriptor of `fds`: `POLLIN`
+/// for one that a read can use, and `POLLNVAL` for one that is not open.
+#[cfg(replay_io)]
+#[expect(
+    unsafe_code,
+    reason = "the call reads and writes one array that lives during the call"
+)]
+pub(crate) fn look(fds: impl Iterator<Item = RawFd>) -> Vec<u32> {
+    let one = |fd| PollFd {
+        fd,
+        events: 1,
+        revents: 0,
+    };
+    let mut fds: Vec<PollFd> = fds.map(one).collect();
+    // SAFETY: the array has its length in entries.
+    unsafe { poll(fds.as_mut_ptr(), fds.len().try_into().unwrap_or(0), 0) };
+    fds.iter().map(|one| u32::from(one.revents.cast_unsigned())).collect()
+}
+
+/// A duplicate of `fd` with a number of at least `floor`, which closes at an exec.
+#[cfg(replay_io)]
+#[expect(unsafe_code, reason = "the C library returns a new descriptor")]
+pub(crate) fn duplicate(fd: BorrowedFd<'_>, floor: RawFd) -> io::Result<OwnedFd> {
+    #[cfg(linux_kernel)]
+    use super::sys::{F_DUPFD_CLOEXEC, fcntl};
+    #[cfg(target_vendor = "apple")]
+    use sys::{F_DUPFD_CLOEXEC, fcntl};
+
+    // SAFETY: the command takes one `int` argument.
+    let fd = unsafe { fcntl(fd.as_raw_fd(), F_DUPFD_CLOEXEC, floor) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
-    Ok(batch.len())
+    // SAFETY: the C library returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Runs the stream send `sqe` in the call of its caller, with no wait. Gives the count, or the error
+/// of the socket, or `None` when no byte went and an operation must wait: the socket takes no byte
+/// now, or macOS has no memory for it.
+#[cfg(any(movable_io, adapter_io, all(linux_kernel, local_io)))]
+#[inline]
+pub(super) fn send_now(sqe: &Sqe) -> Option<Result<i32, i32>> {
+    match call(sqe, None) {
+        Err(sys::EAGAIN) => None,
+        #[cfg(target_vendor = "apple")]
+        Err(sys::ENOBUFS | sys::ENOMEM) => None,
+        sent => Some(sent),
+    }
 }
 
 /// Runs the nonblocking call of a readiness entry on the thread of the driver, into the selected
@@ -1293,6 +1259,8 @@ unsafe fn recv_messages(fd: RawFd, batch: &mut [MmsgHdr], flags: c_int) -> Resul
     unsafe_code,
     reason = "the entry names memory that the driver keeps until the completion"
 )]
+// A send or receive in its caller has a constant opcode and no selected buffer.
+#[inline(always)]
 pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i32> {
     let fd = sqe.fd;
     // The memory of the entry, and the region of a read or a receive: the selected buffer, at
@@ -1304,6 +1272,28 @@ pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i3
         Some((address, len, _)) => (pointer(address), len.min(sqe.len) as usize),
         None => (memory, sqe.len as usize),
     };
+    if let (ring::IORING_OP_RECVMSG, Some((address, capacity, _))) = (sqe.opcode, buffer) {
+        // SAFETY: the entry names a message header with one region. The poller writes that region as
+        // the kernel writes the region of a selected buffer: at most the length of the region and of
+        // the buffer.
+        let vector = unsafe { &mut *(*memory.cast::<MsgHdr>()).msg_iov };
+        vector.iov_base = pointer(address);
+        vector.iov_len = vector.iov_len.min(capacity as usize);
+    }
+    #[cfg(replay_io)]
+    // SAFETY: the driver keeps the memory that the entry names until its completion.
+    if let Some(result) = unsafe { crate::replay::call(sqe, region.cast(), len) } {
+        return result;
+    }
+    // One region that fits a piece is one call already.
+    #[cfg(target_vendor = "apple")]
+    if let Some(piece) = sqe.piece()
+        && (sqe.opcode != ring::IORING_OP_SEND || sqe.len > u32::from(piece.get()))
+    {
+        // SAFETY: the driver keeps the memory that the entry names until its completion, and
+        // nothing writes it meanwhile.
+        return unsafe { pieces::send(sqe, piece) };
+    }
     let count = c_int::try_from(sqe.len).unwrap_or(c_int::MAX);
     let size = u32::try_from(sqe.off).unwrap_or(0);
     let flags = sqe.rw_flags.cast_signed() | MSG_DONTWAIT;
@@ -1312,6 +1302,19 @@ pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i3
     unsafe {
         match sqe.opcode {
             ring::IORING_OP_NOP => Ok(0),
+            // A poll of a resource. An edge can be older than the state of the socket.
+            ring::IORING_OP_POLL_ADD => {
+                let mut one = PollFd {
+                    fd,
+                    events: c_short::try_from(sqe.rw_flags).unwrap_or(0),
+                    revents: 0,
+                };
+                match status(poll(&raw mut one, 1, 0)) {
+                    // A signal can end the call after it found no event.
+                    Ok(0) | Err(sys::EINTR) => Err(sys::EAGAIN),
+                    polled => polled.map(|_| i32::from(one.revents)),
+                }
+            }
             // A read or a write at the position of a pipe, which only `u64::MAX` names.
             ring::IORING_OP_READ if sqe.off == u64::MAX => counted(sys::read(fd, region, len)),
             ring::IORING_OP_WRITE if sqe.off == u64::MAX => counted(sys::write(fd, memory, len)),
@@ -1320,17 +1323,7 @@ pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i3
             ring::IORING_OP_RECV => counted(sys::recv(fd, region, len, flags)),
             ring::IORING_OP_SEND => counted(sys::send(fd, memory, len, flags)),
             ring::IORING_OP_SENDMSG => counted(rssocket::sys::sendmsg(fd, memory.cast(), flags)),
-            ring::IORING_OP_RECVMSG => {
-                let header = memory.cast::<MsgHdr>();
-                if let Some((address, capacity, _)) = buffer {
-                    // The poller writes the region of the message as the kernel writes the region
-                    // of a selected buffer: at most the length of the region and of the buffer.
-                    let vector: *mut IoVec = (*header).msg_iov;
-                    (*vector).iov_base = pointer(address);
-                    (*vector).iov_len = (*vector).iov_len.min(capacity as usize);
-                }
-                counted(rssocket::sys::recvmsg(fd, header, flags))
-            }
+            ring::IORING_OP_RECVMSG => counted(rssocket::sys::recvmsg(fd, memory.cast(), flags)),
             #[cfg(linux_kernel)]
             ring::IORING_OP_ACCEPT => status(sys::accept4(fd, memory, pointer(sqe.off), sqe.rw_flags.cast_signed())),
             #[cfg(target_vendor = "apple")]
@@ -1441,8 +1434,8 @@ pub(crate) fn run_file(sqe: &Sqe) -> i32 {
 /// macOS refuses a count above `INT_MAX` bytes (`EINVAL`), so the job moves at most that many in
 /// one call, as Linux moves at most about 2 GiB, and the rest stays for the next call. Durable
 /// contents need `F_FULLFSYNC`: a plain `fsync` of macOS leaves the bytes in the cache of the
-/// device. So each sync, of a file or a directory, and each durable write is `F_FULLFSYNC`, and a
-/// file system with no such command gives `ENOTSUP`, never a weaker sync. The sync of a directory
+/// device. Ordered writes and ordered file syncs use `F_BARRIERFSYNC`. A file system that lacks
+/// the requested command gives `ENOTSUP`. The sync of a directory
 /// runs only on a file system of [`NAMESPACES`].
 #[cfg(target_vendor = "apple")]
 #[expect(
@@ -1641,19 +1634,6 @@ fn allocate(fd: RawFd, offset: u64, len: u64, extend: bool) -> Result<i32, i32> 
         status(unsafe { sys::ftruncate(fd, end) })?;
     }
     Ok(0)
-}
-
-/// The ready completions of a poller, in order. Each one leaves the queue as the iterator gives
-/// it, so a completion that the iterator does not give stays for the next take.
-#[derive(Debug)]
-pub(crate) struct Completions<'a>(&'a mut VecDeque<Cqe>);
-
-impl Iterator for Completions<'_> {
-    type Item = Cqe;
-
-    fn next(&mut self) -> Option<Cqe> {
-        self.0.pop_front()
-    }
 }
 
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).

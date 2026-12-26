@@ -4,16 +4,16 @@ use core::task::{Poll, Waker};
 
 use super::channel;
 use crate::channel::tests::{BOUND, Counted, budget, counted, poll};
-use crate::channel::{Aborted, Closed, Refused, ReserveError, SendError, TryRecvError, TrySendError};
+use crate::channel::{Aborted, Closed, Error, ReserveError, SendError, TryRecvError, TrySendError};
 use crate::wait::tests::counter;
 
 #[test]
 fn construction_refuses_with_a_typed_reason_and_keeps_no_charge() {
     let budget = budget();
-    assert_eq!(channel::<u64>(&budget, 0).unwrap_err(), Refused::Zero);
-    assert_eq!(channel::<u64>(&budget, (1 << 27) + 1).unwrap_err(), Refused::TooLarge);
+    assert_eq!(channel::<u64>(&budget, 0).unwrap_err(), Error::Zero);
+    assert_eq!(channel::<u64>(&budget, (1 << 27) + 1).unwrap_err(), Error::TooLarge);
     // 2^17 slots of 8 bytes need more than the 2^20 units of the budget.
-    assert_matches!(channel::<u64>(&budget, 1 << 17).unwrap_err(), Refused::Budget(_));
+    assert_matches!(channel::<u64>(&budget, 1 << 17).unwrap_err(), Error::Budget(_));
     assert_eq!(budget.available(), BOUND);
 }
 

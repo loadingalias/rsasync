@@ -14,7 +14,7 @@ use core::task::Waker;
 use super::{Backing, Hook, Release};
 use crate::capacity::{Budget, Exhausted, Permit};
 use crate::sync::UnsafeCell;
-use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// The index of no slot: the end of a list of slots. A pool has at most `u32::MAX` slots, so no
 /// slot has this index.
@@ -99,6 +99,9 @@ const MOVES: usize = 0;
 pub struct Pool {
     /// The shared state. The pool keeps it until its drop, which frees it when no slot is in use.
     shared: NonNull<Shared>,
+    /// The budget and the slot layout of a pool in the global allocator, for
+    /// [`acquire_extra`](Self::acquire_extra).
+    extra: Option<(Budget, Layout)>,
 }
 
 /// The memory and the slots of a pool. Its pool frees it, or the last slot that returns after the
@@ -360,9 +363,10 @@ pub enum Arm {
     Returned,
 }
 
-/// A refusal to make a pool. A refusal keeps no charge and no memory.
+/// Why a call made no pool. It keeps no charge and no memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PoolRefused {
+#[non_exhaustive]
+pub enum PoolError {
     /// The slot size is zero, or the memory of the pool is too large for its allocations.
     Layout,
     /// The budget has fewer free units than the size of all of the slots.
@@ -371,7 +375,7 @@ pub enum PoolRefused {
     Allocation,
 }
 
-impl fmt::Display for PoolRefused {
+impl fmt::Display for PoolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Layout => f.write_str("the slots of the pool have no valid layout"),
@@ -381,7 +385,14 @@ impl fmt::Display for PoolRefused {
     }
 }
 
-impl core::error::Error for PoolRefused {}
+impl core::error::Error for PoolError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Budget(exhausted) => Some(exhausted),
+            Self::Layout | Self::Allocation => None,
+        }
+    }
+}
 
 /// A refusal to acquire: no slot of the pool is free. A refusal allocates nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,8 +410,15 @@ impl Pool {
     /// Makes a pool of `slots` slots, each with the size and the alignment of `slot`. It charges
     /// each allocation of the pool to `budget` before it allocates: all of the slots at their
     /// rounded size, their entries, and its shared state.
-    pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolRefused> {
-        Self::new_in(budget, slots, slot, Global)
+    pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolError> {
+        Self::global(budget, slots, slot, MOVES)
+    }
+
+    /// Makes a pool in the global allocator, for the home thread `home`.
+    fn global(budget: &Budget, slots: NonZeroU32, slot: Layout, home: usize) -> Result<Self, PoolError> {
+        let mut pool = Self::make(paid_by(budget), slots, slot, allocated(Global), home)?;
+        pool.extra = Some((budget.clone(), slot));
+        Ok(pool)
     }
 
     /// Makes a pool as [`new`](Self::new) does, with all of its slots in one block from
@@ -416,8 +434,8 @@ impl Pool {
         slots: NonZeroU32,
         slot: Layout,
         allocator: A,
-    ) -> Result<Self, PoolRefused> {
-        Self::make(budget, slots, slot, allocated(allocator), MOVES)
+    ) -> Result<Self, PoolError> {
+        Self::make(paid_by(budget), slots, slot, allocated(allocator), MOVES)
     }
 
     /// Makes a pool as [`new`](Self::new) does, with its slots in the block of `arena`, which
@@ -427,22 +445,17 @@ impl Pool {
     ///
     /// # Errors
     ///
-    /// As for [`new`](Self::new), and [`PoolRefused::Layout`] for a block that is too small or
+    /// As for [`new`](Self::new), and [`PoolError::Layout`] for a block that is too small or
     /// that does not have the alignment of `slot`.
-    pub fn with_arena<A: Arena>(
-        budget: &Budget,
-        slots: NonZeroU32,
-        slot: Layout,
-        arena: A,
-    ) -> Result<Self, PoolRefused> {
-        Self::make(budget, slots, slot, charged(arena), MOVES)
+    pub fn with_arena<A: Arena>(budget: &Budget, slots: NonZeroU32, slot: Layout, arena: A) -> Result<Self, PoolError> {
+        Self::make(paid_by(budget), slots, slot, charged(arena), MOVES)
     }
 
-    /// Makes a pool of the slots that `own` gives, for the home thread `home`. `own` gives the
-    /// size of its owner and whether the pool charges the arena, and then the owner of an arena of
-    /// the layout of the slots.
+    /// Makes a pool of the slots that `own` gives, for the home thread `home`. `pay` gives the permit
+    /// of the units of the pool. `own` gives the size of its owner and whether the pool charges the
+    /// arena, and then the owner of an arena of the layout of the slots.
     fn make<F: FnOnce(Layout) -> Owned>(
-        budget: &Budget,
+        pay: impl FnOnce(u64) -> Result<Permit, PoolError>,
         slots: NonZeroU32,
         slot: Layout,
         (owner_size, charges_arena, own): (usize, bool, F),
@@ -451,17 +464,17 @@ impl Pool {
             expect(unused_variables, reason = "without `std`, no pool knows its thread")
         )]
         home: usize,
-    ) -> Result<Self, PoolRefused> {
+    ) -> Result<Self, PoolError> {
         let count = slots.get();
         if slot.size() == 0 {
-            return Err(PoolRefused::Layout);
+            return Err(PoolError::Layout);
         }
         // Each slot takes its rounded size, also the last slot. `repeat` adds no padding after its
         // last copy, so it gets the rounded layout.
         let (arena_layout, stride) = slot
             .pad_to_align()
             .repeat(count as usize)
-            .map_err(|_| PoolRefused::Layout)?;
+            .map_err(|_| PoolError::Layout)?;
         // The entries of the slots: a count and a link, 12 bytes for each slot.
         let entries = [
             Layout::array::<AtomicU64>(count as usize),
@@ -476,8 +489,8 @@ impl Pool {
             .and_then(|size| size.checked_add(owner_size))
             .and_then(|size| size.checked_add(size_of::<Shared>()))
             .and_then(|size| u64::try_from(size).ok())
-            .ok_or(PoolRefused::Layout)?;
-        let charge = budget.reserve(charge).map_err(PoolRefused::Budget)?;
+            .ok_or(PoolError::Layout)?;
+        let charge = pay(charge)?;
 
         let counts = filled(count, |_| AtomicU64::new(0))?;
         // At first, each slot is free at the home, and the first slot comes first. No index is
@@ -504,9 +517,10 @@ impl Pool {
             _owner: owner,
             _charge: charge,
         })
-        .map_err(|_| PoolRefused::Allocation)?;
+        .map_err(|_| PoolError::Allocation)?;
         Ok(Self {
             shared: NonNull::from(Box::leak(shared)),
+            extra: None,
         })
     }
 
@@ -544,16 +558,53 @@ impl Pool {
     #[inline]
     pub fn acquire(&mut self) -> Result<Backing, PoolEmpty> {
         if self.free() == NONE {
-            return self.acquire_returned();
+            self.take_returned()?;
         }
         Ok(self.pop())
     }
 
-    /// Takes the return stack as the free list of the home, and gives its first slot, or refuses
-    /// when the stack is empty. It is out of line, and `acquire` ends with its call, so `acquire`
-    /// keeps no stack frame.
+    /// Gives a buffer that is not a slot, for a home that finds no free slot: one allocation with the
+    /// layout of a slot. `pay` gets the budget of the pool and the units of the buffer, and gives
+    /// their permit or refuses. After the last view of the buffer drops, its memory goes back to the
+    /// allocator, and its units go back to the budget.
+    ///
+    /// Gives `None` when `pay` or the allocator refuses, and for a pool in memory of the caller
+    /// ([`new_in`](Self::new_in), [`with_arena`](Self::with_arena)).
+    ///
+    /// ```
+    /// # extern crate rstypes as rsasync;
+    /// use core::alloc::Layout;
+    /// use core::num::{NonZeroU32, NonZeroU64};
+    ///
+    /// use rsasync::buffer::Pool;
+    /// use rsasync::capacity::Budget;
+    ///
+    /// let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+    /// let mut pool = Pool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 1024]>()).unwrap();
+    /// let slot = pool.acquire().unwrap();
+    /// let free = budget.available();
+    ///
+    /// // The only slot is in use, so the budget pays for one more buffer until it drops.
+    /// assert!(pool.acquire().is_err());
+    /// let extra = pool.acquire_extra(|budget, units| budget.reserve(units).ok()).unwrap();
+    /// assert!(budget.available() < free - 1024);
+    /// drop(extra);
+    /// assert_eq!(budget.available(), free);
+    /// # drop(slot);
+    /// ```
+    pub fn acquire_extra(&self, pay: impl FnOnce(&Budget, u64) -> Option<Permit>) -> Option<Backing> {
+        let (budget, slot) = self.extra.as_ref()?;
+        let pay = |units| pay(budget, units).ok_or(PoolError::Allocation);
+        // The buffer is the only slot of a pool that ends here, so its last view frees that pool.
+        let mut pool = Self::make(pay, NonZeroU32::MIN, *slot, allocated(Global), MOVES).ok()?;
+        pool.acquire().ok()
+    }
+
+    /// Takes the return stack as the free list of the home, or refuses when the stack is empty. It
+    /// makes no backing: with a second place that makes one, each acquire wrote its backing to
+    /// memory first.
     #[inline(never)]
-    fn acquire_returned(&mut self) -> Result<Backing, PoolEmpty> {
+    fn take_returned(&mut self) -> Result<(), PoolEmpty> {
         let head = &self.shared().head;
         // Ordering: `Relaxed`: an empty stack gives nothing to read.
         if first(head.load(Ordering::Relaxed)) == NONE {
@@ -563,7 +614,7 @@ impl Pool {
         // head is a read-modify-write, so the returns form one release sequence.
         let taken = first(head.fetch_or(FIRST, Ordering::Acquire));
         self.set_free(taken);
-        Ok(self.pop())
+        Ok(())
     }
 
     /// Gives the first free slot of the home as an exclusive backing. The home has a free slot.
@@ -582,7 +633,7 @@ impl Pool {
         let count = SlotRef {
             pool: self.shared,
             index,
-            alone: AtomicBool::new(true),
+            alone: AtomicU32::new(1),
         };
         let release = Release(Hook::Shared(super::Shared::Slot(count)));
         // SAFETY: the slot is `capacity` bytes in the arena, which stays allocated while the slot is
@@ -590,6 +641,23 @@ impl Pool {
         // count drops, so only this backing uses it. The count of the backing drops on any thread:
         // the count and the return stack are atomic.
         unsafe { Backing::from_raw_parts(ptr, capacity, 0, stride, release) }
+    }
+
+    /// Whether `lease` is the only owner of a slot of this pool. A view can own the
+    /// slot alone after all other views and writable parts drop. Move the lease straight
+    /// into an operation that needs the whole slot. A new clone ends exclusivity.
+    #[must_use]
+    pub fn owns_exclusively(&self, lease: &mut super::Lease) -> bool {
+        let super::Owner::Shared(super::Shared::Slot(slot)) = &lease.owner else {
+            return false;
+        };
+        // The exclusive borrow rules out a first clone in progress. The exchange observes
+        // the latest count and acquires the last release of any other owner.
+        slot.pool == self.shared
+            && (slot.alone.load(Ordering::Relaxed) == 1
+                || self.shared().counts[slot.index as usize]
+                    .compare_exchange(1, 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok())
     }
 
     /// Asks the next return of a slot, on any thread, to wake `waker` one time, when the home
@@ -680,13 +748,18 @@ impl Pool {
     }
 }
 
+/// The charge of a pool to `budget`, for [`Pool::make`].
+fn paid_by(budget: &Budget) -> impl FnOnce(u64) -> Result<Permit, PoolError> {
+    |units| budget.reserve(units).map_err(PoolError::Budget)
+}
+
 /// The owner of an arena that [`Pool::make`] keeps, or the refusal of the pool.
-type Owned = Result<Box<dyn Arena>, PoolRefused>;
+type Owned = Result<Box<dyn Arena>, PoolError>;
 
 /// The arena of `allocator` for [`Pool::make`]: the pool charges it.
 fn allocated<A: Allocator + Send + 'static>(allocator: A) -> (usize, bool, impl FnOnce(Layout) -> Owned) {
     (size_of::<Allocated<A>>(), true, move |layout| {
-        let block = allocator.allocate(layout).map_err(|_| PoolRefused::Allocation)?;
+        let block = allocator.allocate(layout).map_err(|_| PoolError::Allocation)?;
         // A refusal drops the owner, which gives the block back.
         let owner = Allocated {
             allocator,
@@ -695,7 +768,7 @@ fn allocated<A: Allocator + Send + 'static>(allocator: A) -> (usize, bool, impl 
         };
         Box::try_new(owner)
             .map(|owner| owner as Box<dyn Arena>)
-            .map_err(|_| PoolRefused::Allocation)
+            .map_err(|_| PoolError::Allocation)
     })
 }
 
@@ -704,20 +777,20 @@ fn charged<A: Arena>(arena: A) -> (usize, bool, impl FnOnce(Layout) -> Owned) {
     (size_of::<A>(), false, move |layout: Layout| {
         let memory = arena.memory();
         if memory.len() < layout.size() || !memory.addr().get().is_multiple_of(layout.align()) {
-            return Err(PoolRefused::Layout);
+            return Err(PoolError::Layout);
         }
         Box::try_new(arena)
             .map(|owner| owner as Box<dyn Arena>)
-            .map_err(|_| PoolRefused::Allocation)
+            .map_err(|_| PoolError::Allocation)
     })
 }
 
 /// `count` items that `make` gives for each index, or `Allocation` when the allocator refuses.
-fn filled<T>(count: u32, make: impl FnMut(u32) -> T) -> Result<Box<[T]>, PoolRefused> {
+fn filled<T>(count: u32, make: impl FnMut(u32) -> T) -> Result<Box<[T]>, PoolError> {
     let mut items = Vec::new();
     items
         .try_reserve_exact(count as usize)
-        .map_err(|_| PoolRefused::Allocation)?;
+        .map_err(|_| PoolError::Allocation)?;
     items.extend((0..count).map(make));
     Ok(items.into_boxed_slice())
 }
@@ -803,8 +876,8 @@ pub struct LocalPool {
 #[cfg(feature = "std")]
 impl LocalPool {
     /// Makes a pool of the current thread, as [`Pool::new`] does.
-    pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolRefused> {
-        Self::new_in(budget, slots, slot, Global)
+    pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolError> {
+        Pool::global(budget, slots, slot, crate::sync::thread()).map(Self::from)
     }
 
     /// Makes a pool of the current thread, as [`Pool::new_in`] does.
@@ -813,11 +886,15 @@ impl LocalPool {
         slots: NonZeroU32,
         slot: Layout,
         allocator: A,
-    ) -> Result<Self, PoolRefused> {
-        Ok(Self {
-            pool: Pool::make(budget, slots, slot, allocated(allocator), crate::sync::thread())?,
-            _home: PhantomData,
-        })
+    ) -> Result<Self, PoolError> {
+        Pool::make(
+            paid_by(budget),
+            slots,
+            slot,
+            allocated(allocator),
+            crate::sync::thread(),
+        )
+        .map(Self::from)
     }
 
     /// Makes a pool of the current thread, as [`Pool::with_arena`] does.
@@ -825,34 +902,54 @@ impl LocalPool {
     /// # Errors
     ///
     /// As for [`Pool::with_arena`].
-    pub fn with_arena<A: Arena>(
-        budget: &Budget,
-        slots: NonZeroU32,
-        slot: Layout,
-        arena: A,
-    ) -> Result<Self, PoolRefused> {
-        Ok(Self {
-            pool: Pool::make(budget, slots, slot, charged(arena), crate::sync::thread())?,
-            _home: PhantomData,
-        })
+    pub fn with_arena<A: Arena>(budget: &Budget, slots: NonZeroU32, slot: Layout, arena: A) -> Result<Self, PoolError> {
+        Pool::make(paid_by(budget), slots, slot, charged(arena), crate::sync::thread()).map(Self::from)
     }
 
     /// Gives a free slot as an exclusive backing, as [`Pool::acquire`] does.
     #[inline]
     pub fn acquire(&mut self) -> Result<Backing, PoolEmpty> {
-        self.pool.acquire()
+        self.home().acquire()
+    }
+
+    /// Gives a buffer that is not a slot, as [`Pool::acquire_extra`] does.
+    pub fn acquire_extra(&self, pay: impl FnOnce(&Budget, u64) -> Option<Permit>) -> Option<Backing> {
+        self.pool.acquire_extra(pay)
     }
 
     /// Asks the next return of a slot to wake `waker` one time, as [`Pool::arm`] does.
     #[inline]
     pub fn arm(&mut self, waker: &Waker) -> Arm {
-        self.pool.arm(waker)
+        self.home().arm(waker)
     }
 
     /// Ends the wait of [`arm`](Self::arm), as [`Pool::disarm`] does.
     #[inline]
     pub fn disarm(&mut self) {
-        self.pool.disarm();
+        self.home().disarm();
+    }
+
+    /// The pool, at its home. A use on another thread races with a return on the home thread.
+    #[inline(always)]
+    fn home(&mut self) -> &mut Pool {
+        // The type is not `Send`, so only unsafe code can break this. A check in debug builds is enough.
+        debug_assert!(
+            [MOVES, crate::sync::thread()].contains(&self.pool.shared().home),
+            "a local pool stays on its thread"
+        );
+        &mut self.pool
+    }
+}
+
+/// Each slot returns as those of a [`Pool`] do, also on this thread. Unsafe code can thus let another
+/// thread use the pool while a slot returns here, as a runtime does that turns the driver of a busy worker.
+#[cfg(feature = "std")]
+impl From<Pool> for LocalPool {
+    fn from(pool: Pool) -> Self {
+        Self {
+            pool,
+            _home: PhantomData,
+        }
     }
 }
 
@@ -884,9 +981,10 @@ pub(super) struct SlotRef {
     /// The shared state of the pool, which the slot keeps while it is in use.
     pool: NonNull<Shared>,
     index: u32,
-    /// This is the first owner of the slot, which `acquire` gave, and no clone of it was made: it is
-    /// the only owner, and the count of the slot does not count it.
-    alone: AtomicBool,
+    /// 1 when this is the first owner of the slot, which `acquire` gave, and no clone of it was made:
+    /// it is the only owner, and the count of the slot does not count it. Else 0.
+    // A full word: a buffer then has no byte of padding, and each load of a copy reads one store.
+    alone: AtomicU32,
 }
 
 impl SlotRef {
@@ -910,7 +1008,7 @@ impl Clone for SlotRef {
         // clone that returned thus counted the first owner, so the count does not fall to 0 while
         // an owner lives. The drop of `self` comes after each clone that borrows it.
         let before = count.fetch_add(1, Ordering::Relaxed);
-        if self.alone.swap(false, Ordering::Relaxed) {
+        if self.alone.swap(0, Ordering::Relaxed) == 1 {
             count.fetch_add(1, Ordering::Relaxed);
         }
         // Forgotten clones can raise the count without a drop. As `Arc` does, stop far below the
@@ -920,7 +1018,7 @@ impl Clone for SlotRef {
         Self {
             pool: self.pool,
             index: self.index,
-            alone: AtomicBool::new(false),
+            alone: AtomicU32::new(0),
         }
     }
 }
@@ -931,7 +1029,7 @@ impl Drop for SlotRef {
     fn drop(&mut self) {
         // A first owner with no clone is the only owner: it returns the slot with no access to the
         // cold line of the count, which is 0. Each clone of it came before this drop.
-        if self.alone.load(Ordering::Relaxed) {
+        if self.alone.load(Ordering::Relaxed) == 1 {
             // SAFETY: this is the last owner of the slot, which is in use, and the slot is not used
             // after its return.
             unsafe { give_back(self.pool, self.index) };

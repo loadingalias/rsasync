@@ -64,7 +64,8 @@ Allow 4 KiB per connection or outstanding read. Report worker cost separately.
 
 Read 4 KiB at depths 1, 32 and 128 with identical direct I/O, file size and seeded offsets.
 Measure IOPS per core, CPU per read, p99 and the gap to fio on the same device.
-Require a throughput win and p99 win. Use CPU efficiency in place of throughput on a device-limited run.
+Require a throughput win. Require a p99 win at depths 1 to 4 on x64, and a p99 loss of at most 5% elsewhere.
+From depth 32 the device sets the tail of each runtime. Use CPU efficiency in place of throughput on a device-limited run.
 Use E2 NVMe and a separate core ceiling on null_blk or NVMe metal.
 RT-F1 uses EPYC 9575F storage. RT-F2 gives device ratings. RT-F3 through F6 differ in device, application or method.
 Use Tokio on the same host. Compare IOCP and IoRing at each depth on one Windows host.
@@ -83,7 +84,8 @@ Treat these as directional on Linux E7 and its VM. Allow 256 bytes per live task
 Match RT-C1 for bounded SPSC, MPSC and MPMC, including creation, spawn and join.
 Use 10,000 native words at capacity 1 and one million at capacity 100. Separate async and blocking endpoints.
 Measure rate and latency. Match senders and receivers. Measure one-shot delivery against the RT-C5 cross-core transfer.
-Compare applicable Tokio channels. Report unsupported topologies separately.
+Compare Tokio, Kanal and Crossfire, and for the one-shot also Asyncband. Report unsupported topologies separately.
+Compare the permits of a budget with the semaphores of Tokio and Asyncband.
 RT-C1 through C4 use mobile Intel, Neoverse N1, hybrid Intel or Ryzen. None matches E7.
 Keep RT-C6 separate. Its Ryzen 9950X run uses batches of 32 and 1 KiB messages from 40 producers.
 It measures amortized cost. It cannot decide single-message latency.
@@ -413,6 +415,79 @@ Match each process ID and creation time to the loaded sample. Convert the UTC fi
 The child and root use [precise UTC](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemtimepreciseasfiletime) through Rust `SystemTime`.
 Reject an exit outside its release window or out of order. A clock adjustment can invalidate a run.
 Only the exit comparison uses these records. Keep the normal spawn, CPU and memory observations free of observer handles at release.
+
+## R615 — UDP receive modes
+
+Use a quiet Linux host with io_uring and perf. Reserve separate physical cores for the recorder, each generator and each worker.
+Set the host receive buffer limit to at least 4 MiB. Each socket requests 4 MiB.
+A login to the host changes the p99.9, so let no tool log in during the series. Use a new output path for each setting.
+
+```sh
+cargo build --locked --release -p probe
+python3 -I probe/udp.py verify target/release/probe
+python3 -u -I probe/udp.py "$revision" target/udp.json
+```
+
+1. Verify the five single and batch paths on macOS or Linux. Linux also checks multishot and coalesced receives.
+   For the Mac check, build with the same command and run only the verify command.
+2. Use one local worker and 128 slots. Compare multishot with linked batches of 16.
+   Each slot holds 65,536 payload bytes. Multishot needs another 192 bytes.
+   Send bursts of 32 segments of 1,200 bytes with segmentation and receive offload on loopback.
+3. Run a separate pilot on each path at 8,192 bursts per second per worker.
+   Use one pilot p99 interval per burst to estimate the sustainable rate. Round down to whole bursts per second.
+   Verify that rate for a full window on each path. This calibration gives no saturation claim.
+4. Schedule 90% of the lower verified rate. Check both paths at 125% of that offer, rounded up.
+   Count RECVMSG submissions at the scheduled offer in separate runs, outside the 12 timing pairs.
+   One more run per path samples user and kernel instructions by function on the receiver CPU. It counts nothing else.
+5. Use five seconds of warmup and 30 seconds of scheduled work for each process.
+   Use seed 615 before the pairs. Use seeds 616 through 627 for the pairs. Reverse the order each time.
+   Count latency from the scheduled burst to verification of the received payload and metadata.
+   Count each segment once. A missing segment, a late generator or a different backend invalidates the run.
+6. Count task time and instructions through socket close, including warmup. Divide by all verified segments.
+   Record proportional set size and budget charges before bind, at mid-window and after close.
+   Record kernel queue bytes separately. Keep signed memory changes when a ratio has no logarithm.
+   Apply the [common method](#common-method). One setting cannot qualify a new default.
+
+Use `--modes multi single`, `--modes single caller` or `--modes movable-selected movable-caller` for the other pairs.
+The mode `multi-batch` gives batches of up to 16 datagrams from one multishot receive.
+Use `--stall MICROS:EVERY` for movable worker stalls, with the interval in segments.
+Use `--burst 1` or `--burst 32` for separate datagrams. Set both payload sizes with `--payload` in bytes.
+Use `--slots` for both slot counts and `--equal-memory` to match total slot bytes across paths.
+Keep each setting, worker count, load and architecture separate.
+
+## R603 — Zero-copy send on a network path
+
+Use one quiet E6 pair in one cluster placement group. Node 1 sends and node 2 runs the sink.
+The sender is one local io_uring worker on CPU 2 with one stream or one UDP socket and 64 pages of 64 KiB.
+A page goes again only after each release of its earlier sends. The sink counts the bytes of each stream.
+The security group must let node 1 reach TCP and UDP port 7603 of node 2. The standard group has no inbound rule.
+Each host stops at its lease limit. Set the limit to the stop time of the campaign.
+
+```sh
+DEV_MACHINE_AWS_PLACEMENT_GROUP=<cluster group> DEV_MACHINE_MAX_LEASE_MINUTES=90 \
+  ~/dev-machines/dev-machine run rsasync aws-pair-arm64 --ephemeral --execute --local \
+  bash probe/run-send.sh | tee send.jsonl
+python3 -I probe/send.py send.jsonl
+```
+
+1. Compare a copy send with a zero-copy send from ordinary pages (`plain`) and from the registered pool (`registered`).
+   Use TCP payloads of 4,096, 8,192, 16,384, 24,576, 32,768 and 65,536 bytes, and UDP datagrams of 1,200, 4,096 and 8,192 bytes.
+   Use one segmented UDP send of 61,200 bytes in segments of 1,200 bytes. It has the `plain` mode only.
+2. Use 12 trials for each setting. Run each mode one time in each trial, in each of the six orders two times.
+   Use 1 s of warm-up and a window of 5 s. Divide the busy time of all sender CPUs by the bytes of the window.
+3. Reject a setting when the sink counted other bytes, the device sent fewer packets or reported a drop, or a release had no notice.
+   A setting with a copied send is no evidence for a zero-copy send.
+4. A mode wins when the lower bound of its cost ratio reaches 1.10 and that of its throughput ratio reaches 0.97.
+   The default threshold is the smallest measured size from which each larger measured size is a win.
+5. The runner first runs each setting one time for 1 s. A closed port or a mode that fails stops it before the first trial.
+   The `preflight` lines are no evidence.
+6. The copy flag of a TCP release proves no copy, because the kernel links notifications. The runner counts the calls of
+   `skb_copy_ubufs` with a kernel probe in one run of 1 s of each zero-copy TCP setting. Those `proof` lines decide the
+   verdict `copied` for TCP. One send to the loopback address is the positive control, and it must count calls.
+7. A gathered setting (`--regions`) sends 4, 8 or 16 regions of 4,096 bytes in one kernel send, as a send queue does.
+   Use `PROBE_TARGET=aws-pair-x64` for the x64 pair. An empty `PROBE_TCP_BYTES`, `PROBE_UDP_BYTES`, `PROBE_GSO_BYTES` or `PROBE_GATHER` omits those settings.
+
+Check the report with twelve synthetic trials before a campaign. `probe sink` and `probe send --mode copy` also run on macOS.
 
 ## Recorder check
 

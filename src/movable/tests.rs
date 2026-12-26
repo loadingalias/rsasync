@@ -27,15 +27,17 @@ use super::{
     Child, Directory, File, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket,
 };
 use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
+use crate::driver::tests::{assert_waiting, held, numbered};
 use crate::driver::{
     Backend, Close, Config, Datagram, Datagrams, ECANCELED, Reason, SendCount, SendLimits, TcpOptions, UdpOptions,
 };
-use crate::driver::{Cache, Length, OpenOptions, SyncMode, WriteMode};
+use crate::driver::{Cache, Delivery, Length, OpenOptions, SyncMode, WriteMode};
 use crate::driver::{ChildOptions, End, Escalation, Regions, Signal, SignalChildError, Stale, Tree};
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, WorkerId};
 use crate::sync::Arc;
 use crate::task::tests::{next_wake, wake_after};
-use crate::task::{self, JoinHandle, Outcome};
+use crate::task::yield_now;
+use crate::task::{self, JoinError, JoinHandle};
 
 /// The prefix of the name of a pipe.
 #[cfg(target_os = "windows")]
@@ -81,12 +83,8 @@ fn client(addressed: &mpsc::Receiver<SocketAddr>) -> net::TcpStream {
 }
 
 /// The worker that polled the task before [`leave`] stays blocked until this value drops.
-struct Blocked(#[expect(dead_code, reason = "the drop of the sender ends the block")] mpsc::Sender<()>);
+pub(crate) struct Blocked(#[expect(dead_code, reason = "the drop of the sender ends the block")] mpsc::Sender<()>);
 
-/// Moves the task that awaits it to the other worker of the pool, and keeps the worker that it
-/// left blocked until the result drops. A worker that is blocked turns no driver, so an operation
-/// that it homes makes no progress.
-///
 /// Blocks the thread of the local task that calls it until the drop of the sender of `blocked`,
 /// in a use of the driver of its worker: no other worker harvests that driver meanwhile (R537), so
 /// each operation there waits for its home.
@@ -96,13 +94,16 @@ fn hold_home(blocked: &mpsc::Receiver<()>) {
     assert_matches!(waited, Ok(true), "the blocker holds the driver of its worker");
 }
 
+/// Move to the other worker. The driver can turn before the local task holds it, so a previous
+/// operation can already have ended when the task moves.
+///
 /// The task spawns a local task, which stays on the worker of this poll. That worker polls it
 /// after its movable tasks: it starts a thread and then blocks the worker, in a use of its driver
 /// ([`hold_home`]). The thread wakes the movable task. The wake comes from no worker, so it queues
 /// the task at its last worker, which is blocked, and it wakes one parked worker. The blocked
 /// worker does not wait in its home, so it is not parked (R411), and the other worker takes the
 /// task.
-async fn leave() -> Blocked {
+pub(crate) async fn leave() -> Blocked {
     let from = thread::current().id();
     let (release, blocked) = mpsc::channel::<()>();
     let mut blocked = Some(blocked);
@@ -121,15 +122,6 @@ async fn leave() -> Blocked {
         Poll::Pending
     })
     .await;
-    Blocked(release)
-}
-
-/// Blocks the worker of this thread with a local task, after the poll that calls it, until the
-/// drop of the result, in a use of its driver ([`hold_home`]).
-fn block() -> Blocked {
-    let (release, blocked) = mpsc::channel::<()>();
-    let blocker = task::spawn_local(async move { hold_home(&blocked) });
-    drop(blocker.unwrap());
     Blocked(release)
 }
 
@@ -188,9 +180,7 @@ fn a_task_that_another_worker_takes_during_its_receive_gets_the_bytes_on_that_wo
     let mut client = client(&addressed);
     waiting.recv().unwrap();
     client.write_all(b"ping").unwrap();
-    let Outcome::Completed((received, bytes, elsewhere)) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let (received, bytes, elsewhere) = task.join_blocking().unwrap();
     assert_eq!((received, bytes.as_slice()), (4, b"ping".as_slice()));
     assert!(elsewhere, "the other worker took the result");
 }
@@ -265,9 +255,7 @@ fn a_movable_task_adopts_a_connected_socket_that_the_caller_also_holds(backend: 
         io::ErrorKind::WouldBlock,
         "the receive took the bytes"
     );
-    let Outcome::Completed(sent) = task.join_blocking() else {
-        panic!("the task did not complete");
-    };
+    let sent = task.join_blocking().unwrap();
     #[cfg(unix)]
     assert!((1..SENT_MAX).contains(&sent), "{sent} of {SENT_MAX} bytes");
     #[cfg(target_os = "windows")]
@@ -308,9 +296,7 @@ fn a_movable_stream_gives_the_addresses_that_its_peer_sees(backend: Backend) {
             (accepted, connected)
         })
         .unwrap();
-    let Outcome::Completed((accepted, connected)) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let (accepted, connected) = task.join_blocking().unwrap();
     assert_eq!(accepted.0, accepted.1);
     assert_eq!(connected.0, connected.1);
 }
@@ -339,70 +325,113 @@ fn the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection(backen
             peer
         })
         .unwrap();
-    let Outcome::Completed(mut peer) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let mut peer = task.join_blocking().unwrap();
     let next = peer.read(&mut [0; 1]);
     assert_eq!(next.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 }
 
-/// R418 on the movable surface: with one worker of 4 receive buffers, 4 streams hold each buffer,
-/// a fifth stream with data waits with no `ENOBUFS`, and the drop of one held buffer on another
-/// thread gives the fifth receive its data.
-fn a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
+/// A completed receive can hold the last socket reference. No other work wakes its home.
+fn a_remote_drop_resets_the_peer_without_another_turn_from_the_caller(backend: Backend) {
+    use core::task::{Context, Waker};
+
+    struct Waiter(mpsc::Sender<()>, Duration);
+
+    impl alloc::task::Wake for Waiter {
+        fn wake(self: Arc<Self>) {
+            self.0.send(()).unwrap();
+        }
+    }
+
+    impl Drop for Waiter {
+        fn drop(&mut self) {
+            // Give a premature close wake time to finish cancellation and park the worker.
+            if !self.1.is_zero() {
+                thread::sleep(self.1);
+            }
+        }
+    }
+
     let slot = core::alloc::Layout::from_size_align(64, 64).unwrap();
-    let buffers = crate::runtime::ReceiveBuffers::new(core::num::NonZeroU32::new(4).unwrap(), slot);
     let runtime = Runtime::builder()
         .movable_workers(1)
-        .receive_buffers(Some(buffers))
-        .driver(Config::new().backend(backend))
+        .receive_buffers(crate::runtime::ReceiveBuffers::new(core::num::NonZeroU32::MIN, slot))
+        .driver(Config::new().backend(backend).operations(1))
         .build()
         .unwrap();
-    let task = runtime
-        .handle()
-        .unwrap()
-        .spawn_movable(async move {
-            let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
-                .unwrap()
-                .await
-                .unwrap()
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    // Reuse the only operation slot and receive buffer after each reset.
+    for (delay, send) in [(80, false), (0, false), (0, true)] {
+        let mut peer = connect(listener.local_addr().unwrap());
+        let socket = OwnedFd::from(listener.accept().unwrap().0);
+        let (ready, received) = mpsc::channel();
+        let task = runtime
+            .handle()
+            .unwrap()
+            .spawn_movable(async move {
+                let mut stream = TcpStream::adopt(socket).unwrap();
+                stream
+                    .set_options(TcpOptions {
+                        close: Some(Close::Reset),
+                        ..TcpOptions::default()
+                    })
+                    .unwrap();
+                let waker = Waker::from(Arc::new(Waiter(ready, Duration::from_millis(delay))));
+                assert!(stream.poll_recv_selected(&mut Context::from_waker(&waker)).is_pending());
+                stream
+            })
+            .unwrap();
+        let stream = task.join_blocking().unwrap();
+        if send {
+            peer.write_all(b"x").unwrap();
+            received.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        drop(stream);
+        peer.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+        let error = peer.read(&mut [0]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    let report = runtime.shutdown();
+    assert!(!report.expired());
+    assert_eq!(report.workers()[0].debt(), 0);
+}
+
+#[test]
+fn a_refused_drain_returns_the_lease_and_keeps_the_send_queue_storage() {
+    use crate::table::tests::allocations::count;
+
+    let runtime = Runtime::builder().driver(Config::new().operations(1)).build().unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let mut peer = connect(listener.local_addr().unwrap());
+    let socket = OwnedFd::from(listener.accept().unwrap().0);
+    runtime
+        .block_on(async {
+            let mut stream = TcpStream::adopt(socket).unwrap();
+            stream
+                .set_send_limits(SendLimits {
+                    regions: core::num::NonZeroU16::MIN,
+                    ..SendLimits::default()
+                })
                 .unwrap();
-            let mut accept = async || {
-                let mut peer = connect(listener.local_addr());
-                let (stream, _) = listener.accept().unwrap().await.unwrap().unwrap();
-                peer.write_all(b"data").unwrap();
-                (stream, peer)
-            };
-            let mut holders = Vec::new();
-            for _ in 0..4 {
-                let (mut stream, peer) = accept().await;
-                let buffer = stream.recv_selected().unwrap().await.unwrap().unwrap();
-                assert_eq!(buffer.bytes(), b"data");
-                holders.push((stream, peer, buffer));
+            let busy = TcpListener::bind(loopback(), TcpOptions::default()).unwrap();
+            let mut lease = Lease::from(alloc::vec![7]);
+            // The first access initializes the native mutex on macOS.
+            assert_eq!(stream.accepted().unwrap().bytes, 0);
+            let before = count();
+            for _ in 0..2 {
+                let refused = stream.admit(lease).unwrap_err();
+                assert_eq!(refused.reason(), Reason::Operations);
+                lease = refused.into_inner();
             }
-            let (mut fifth, _peer) = accept().await;
-            let mut receive = fifth.recv_selected().unwrap();
-            for _ in 0..20 {
-                assert!(
-                    poll_once(&mut receive).await.is_pending(),
-                    "the receive ended with no buffer"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-            let (_stream, _peer, buffer) = holders.pop().unwrap();
-            let returns = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(50));
-                drop(buffer);
-            });
-            let received = receive.await.unwrap().unwrap().bytes().to_vec();
-            returns.join().unwrap();
-            received
+            assert_eq!(count(), before);
+            drop(busy.await.unwrap().unwrap());
+            let end = stream.admit(lease).unwrap();
+            assert_eq!(end, 1);
+            stream.settled(end).await.unwrap();
         })
         .unwrap();
-    let Outcome::Completed(received) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
-    assert_eq!(received, b"data");
+    let mut byte = [0];
+    peer.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [7]);
 }
 
 /// R421, through the movable API on io_uring: the peer reads nothing, and the stream admits
@@ -433,8 +462,8 @@ fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves(backend:
             };
             stream.set_options(small).unwrap();
             let limits = SendLimits {
-                regions: core::num::NonZeroU16::new(8).unwrap(),
                 bytes: core::num::NonZeroUsize::new(32 << 20).unwrap(),
+                ..SendLimits::default()
             };
             stream.set_send_limits(limits).unwrap();
             let home = thread::current().id();
@@ -476,9 +505,7 @@ fn a_movable_send_queue_sends_its_regions_in_order_while_the_task_moves(backend:
     reading.recv().unwrap();
     let mut bytes = alloc::vec![0; total];
     client.read_exact(&mut bytes).unwrap();
-    let Outcome::Completed((end, accepted)) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let (end, accepted) = task.join_blocking().unwrap();
     assert!(bytes == numbered(0, total), "the peer read other bytes");
     assert_eq!((end, accepted), (total as u64, total as u64));
 }
@@ -502,8 +529,8 @@ fn a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once(back
             };
             stream.set_options(small).unwrap();
             let limits = SendLimits {
-                regions: core::num::NonZeroU16::new(8).unwrap(),
                 bytes: core::num::NonZeroUsize::new(32 << 20).unwrap(),
+                ..SendLimits::default()
             };
             stream.set_send_limits(limits).unwrap();
             // A region that the peer never reads in full keeps the recorded regions behind it.
@@ -518,7 +545,7 @@ fn a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once(back
         })
         .unwrap();
     let _client = client(&addressed);
-    assert!(matches!(task.join_blocking(), Outcome::Completed(())));
+    assert!(matches!(task.join_blocking(), Ok(())));
     assert_eq!(crate::driver::tests::taken(&log), ["released"; 3]);
 }
 
@@ -541,7 +568,7 @@ fn a_wake_from_no_worker_goes_to_the_worker_that_waits_and_not_to_one_that_runs_
             }
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
 }
 
 /// R402: a cancel on another worker reaches the home of the operation, which ends it. The peer
@@ -570,7 +597,7 @@ fn a_cancel_on_another_worker_ends_the_receive_at_its_home(backend: Backend) {
         })
         .unwrap();
     let _client = client(&addressed);
-    assert_matches!(task.join_blocking(), Outcome::Completed((Some(ECANCELED), 0, true)));
+    assert_matches!(task.join_blocking(), Ok((Some(ECANCELED), 0, true)));
 }
 
 /// R402: a close on another worker cancels the receive at its home, ends after it, and closes the
@@ -593,7 +620,7 @@ fn a_close_on_another_worker_ends_the_receive_at_its_home_and_closes_the_socket(
         })
         .unwrap();
     let mut client = client(&addressed);
-    assert_matches!(task.join_blocking(), Outcome::Completed(SendCount::Settled));
+    assert_matches!(task.join_blocking(), Ok(SendCount::Settled));
     assert_eq!(
         client.read(&mut [0; 1]).unwrap(),
         0,
@@ -634,9 +661,7 @@ fn a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_futu
     // bytes come.
     thread::sleep(Duration::from_millis(100));
     client.write_all(b"ping").unwrap();
-    let Outcome::Completed((bytes, took_over, elsewhere)) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let (bytes, took_over, elsewhere) = task.join_blocking().unwrap();
     assert_eq!(bytes, b"ping");
     assert!(took_over, "the second receive has the identity of the first");
     assert!(elsewhere, "the other worker took the result");
@@ -657,11 +682,7 @@ fn a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_recei
         .unwrap()
         .spawn_movable(async move {
             let (_listener, mut stream) = accepted(address).await;
-            let limits = SendLimits {
-                regions: core::num::NonZeroU16::new(8).unwrap(),
-                bytes: core::num::NonZeroUsize::new(1 << 20).unwrap(),
-            };
-            stream.set_send_limits(limits).unwrap();
+            stream.set_send_limits(SendLimits::default()).unwrap();
             let stream = Arc::new(Mutex::new(stream));
             let polls = Arc::new(AtomicUsize::new(0));
             let waiter = {
@@ -680,9 +701,7 @@ fn a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_recei
             // The other task waits, and it holds no lock of the stream.
             let end = stream.lock().unwrap().admit(Lease::from(b"response".to_vec())).unwrap();
             admits.send(()).unwrap();
-            let Outcome::Completed(received) = waiter.join().await else {
-                panic!("the task that waits in the receive completes");
-            };
+            let received = waiter.await.unwrap();
             let received = received.unwrap().unwrap().bytes().to_vec();
             (received, polls.load(Ordering::Relaxed), end)
         })
@@ -693,9 +712,7 @@ fn a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_recei
     client.read_exact(&mut response).unwrap();
     assert_eq!(&response, b"response");
     client.write_all(b"request").unwrap();
-    let Outcome::Completed((received, polls, end)) = task.join_blocking() else {
-        panic!("the task ended with no output");
-    };
+    let (received, polls, end) = task.join_blocking().unwrap();
     assert_eq!((received.as_slice(), end), (b"request".as_slice(), 8));
     assert_eq!(polls, 2, "one poll waits, and one takes the bytes");
 }
@@ -732,46 +749,105 @@ fn the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_o
     let mut client = client(&addressed);
     waiting.recv().unwrap();
     client.write_all(b"abc").unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(bytes) if bytes == b"abc");
+    assert_matches!(task.join_blocking(), Ok(bytes) if bytes == b"abc");
 }
 
-/// A dropped send runs on at its home. A send that starts on the other worker waits for it, so
-/// the bytes of the stream keep their order when the two sends have different homes. Both workers
-/// are blocked, so no parked worker harvests the home of the first send, and that send is not in
-/// the kernel when the second one starts. The first send is vectored: a send that the stream takes
-/// whole ends in its call, at no home.
-fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backend: Backend) {
+/// Stop the local worker in the poll that drops the first send. No other worker drives its
+/// operations. With native delivery the send still waits for submission. With controlled delivery
+/// the backend sent the bytes, and the next turn will publish the completion. Await `resume`
+/// to let the worker take that turn.
+fn dropped_send(
+    backend: Backend,
+    delivery: Delivery,
+) -> (Runtime, net::TcpStream, TcpStream, impl Future<Output = ()>) {
+    const LIMIT: Duration = Duration::from_secs(10);
+    let config = Config::new().backend(backend).delivery(delivery);
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .movable_workers(1)
+        .driver(config)
+        .build()
+        .unwrap();
+    let (address, addressed) = mpsc::channel();
+    let (give, take) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let first = runtime
+        .handle()
+        .unwrap()
+        .spawn_on(WorkerId::new(0), move || async move {
+            let (_listener, mut stream) = accepted(address).await;
+            let send = stream.send_vectored(regions(b"first")).unwrap();
+            let id = send.id().unwrap();
+            drop(send);
+            if delivery == Delivery::Controlled {
+                assert_eq!(task::with_driver(id, held).unwrap().unwrap(), 5);
+            }
+            give.send(stream).unwrap();
+            wait.recv_timeout(LIMIT).unwrap();
+            task::with_driver((), |driver, ()| driver.turn()).unwrap().unwrap();
+        })
+        .unwrap();
+    let peer = client(&addressed);
+    let stream = take.recv_timeout(LIMIT).unwrap();
+    let resume = async move {
+        release.send(()).unwrap();
+        assert_matches!(first.await, Ok(()));
+    };
+    (runtime, peer, stream, resume)
+}
+
+/// The home of a send of each byte sends the rest of a lease that is larger than the buffers of the
+/// socket, while the task waits on the other worker: the peer reads only after the task moved. A
+/// send of each byte whose future drops at once runs on too, and the next send follows it. The peer
+/// reads each byte in order.
+fn the_home_of_a_movable_send_of_each_byte_sends_the_rest_also_after_its_drop(backend: Backend) {
+    const LEN: usize = 16 << 20;
     let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
-    let (blocks, blocking) = mpsc::channel();
-    let task = runtime
+    let (moved, step) = mpsc::channel();
+    let server = runtime
         .handle()
         .unwrap()
         .spawn_movable(async move {
             let (_listener, mut stream) = accepted(address).await;
-            drop(stream.send_vectored(regions(b"first")).unwrap());
-            let blocked = leave().await;
+            let home = thread::current().id();
+            let send = stream.send_all(Lease::from(numbered(0, LEN))).unwrap();
+            drop(leave().await);
+            moved.send(()).unwrap();
+            let (output, _) = elsewhere(home, send).await;
+            assert_eq!(output.unwrap().0.unwrap(), LEN);
+            drop(stream.send_all(Lease::from(numbered(LEN, LEN))).unwrap());
+            let (sent, _lease) = stream.send(Lease::from(b"next".to_vec())).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap(), 4);
+        })
+        .unwrap();
+    let mut peer = client(&addressed);
+    step.recv().unwrap();
+    let mut received = alloc::vec![0; 2 * LEN + 4];
+    peer.read_exact(&mut received).unwrap();
+    assert!(received[..2 * LEN] == numbered(0, 2 * LEN), "the peer read other bytes");
+    assert_eq!(&received[2 * LEN..], b"next");
+    assert_matches!(server.join_blocking(), Ok(()));
+}
+
+/// The second worker waits for the completion of the dropped send before it sends its bytes.
+fn a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction(backend: Backend) {
+    let (runtime, mut client, mut stream, resume) = dropped_send(backend, Delivery::Native);
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
             let second = stream.send(Lease::from(b"second".to_vec())).unwrap();
-            // The test ends both blocks after it saw that no byte came.
-            blocks.send((blocked, block())).unwrap();
+            task::with_driver(second.id().unwrap(), assert_waiting).unwrap();
+            resume.await;
             let (sent, _lease) = second.await.unwrap();
             sent.unwrap()
         })
         .unwrap();
-    let mut client = client(&addressed);
-    let blocked = blocking.recv().unwrap();
-    client.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-    let early = client.read(&mut [0; 16]);
-    assert!(
-        early.is_err(),
-        "a send ran before the first send of its direction: {early:?}"
-    );
-    client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    drop(blocked);
     let mut bytes = [0; 11];
     client.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"firstsecond");
-    assert_matches!(task.join_blocking(), Outcome::Completed(6));
+    assert_matches!(task.join_blocking(), Ok(6));
 }
 
 /// A local task holds the home of a receive in one poll of 100 ms, and the other worker is parked.
@@ -800,9 +876,7 @@ fn a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread(backend: 
     held.recv().unwrap();
     let sent = Instant::now();
     client.write_all(b"abc").unwrap();
-    let Outcome::Completed((received, at)) = task.join_blocking() else {
-        panic!("the task did not complete");
-    };
+    let (received, at) = task.join_blocking().unwrap();
     assert_eq!(received, 3);
     let waited = at - sent;
     assert!(
@@ -811,99 +885,153 @@ fn a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread(backend: 
     );
 }
 
-/// R429 on io_uring: a completion that finds the completion queue full ends the multishot poll of
-/// the readiness of a stream, with no cancel. The home arms the poll again, so the next receive of
-/// each stream still ends with its bytes. The one worker holds its thread while the peers write in
-/// rounds, so the polls post more completions than its queue of 32 entries holds.
-#[cfg(linux_kernel)]
-#[test]
-fn a_receive_ends_with_its_bytes_after_a_full_completion_queue_ended_its_readiness_poll() {
-    const STREAMS: usize = 8;
-    /// The writes to each stream while its home holds its thread. Each one posts a completion of
-    /// the poll of the stream, so 128 completions come in all.
-    const ROUNDS: usize = 16;
-    let driver = Config::new().backend(Backend::IoUring).operations(16).submissions(8);
-    let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
-    let handle = runtime.handle().unwrap();
-    let listener = net::TcpListener::bind(loopback()).unwrap();
-    let (counts, counted) = mpsc::channel::<(usize, usize)>();
-    let (waits, waiting) = mpsc::channel::<()>();
-    let mut peers = Vec::new();
-    for index in 0..STREAMS {
-        peers.push(connect(listener.local_addr().unwrap()));
-        let socket = OwnedFd::from(listener.accept().unwrap().0);
-        let (counts, waits) = (counts.clone(), waits.clone());
-        let task = handle.spawn_movable(async move {
-            let mut stream = TcpStream::adopt(socket).unwrap();
-            let mut first = Some(waits);
+/// The other worker turns the driver of a worker that holds its thread, and takes slots of its pool. The
+/// busy worker drops slots of that pool meanwhile. Each receive gives its own bytes. A pool that is
+/// local to the busy worker fails here, because only its own thread can use it (R550).
+fn selected_receives_end_with_their_bytes_while_their_home_drops_buffers(backend: Backend) {
+    let runtime = runtime(backend);
+    let (address, addressed) = mpsc::channel();
+    let (holding, held) = mpsc::channel();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let (_listener, mut stream) = accepted(address).await;
+            let mut receive = stream.recv_selected().unwrap();
+            let (drops, dropped) = mpsc::channel();
+            let holder = task::spawn_local(async move {
+                holding.send(()).unwrap();
+                dropped.iter().for_each(drop::<Backing>);
+            });
+            let mut received = Vec::new();
             loop {
-                let mut receive = stream.recv(buffer(64)).unwrap();
-                // The first receive registers the readiness of the stream, and it waits.
-                if let Some(waits) = first.take() {
-                    assert!(poll_once(&mut receive).await.is_pending());
-                    waits.send(()).unwrap();
+                let bytes = receive.await.unwrap().unwrap();
+                received.extend_from_slice(bytes.bytes());
+                drops.send(bytes).unwrap();
+                if received.len() == 8 {
+                    break;
                 }
-                let (received, _bytes) = receive.await.unwrap();
-                match received.unwrap() {
-                    0 => break,
-                    count => counts.send((index, count)).unwrap(),
-                }
+                receive = stream.recv_selected().unwrap();
             }
-        });
-        drop(task.unwrap());
-    }
-    let write = |peers: &mut [net::TcpStream]| {
-        for peer in peers {
-            peer.write_all(b"x").unwrap();
-        }
-    };
-    let mut received = [0; STREAMS];
-    // Waits until each stream received `total` bytes, at most 10 s for each receive.
-    let mut take = |total: usize| {
-        while received.iter().any(|&count| count < total) {
-            let Ok((index, count)) = counted.recv_timeout(Duration::from_secs(10)) else {
-                panic!("a stream waits with its bytes: {received:?} of {total} each");
-            };
-            received[index] += count;
-        }
-    };
-    for _ in 0..STREAMS {
-        waiting.recv().unwrap();
-    }
-    // A receive that ends after its first wait shows that the poll of its stream runs.
-    write(&mut peers);
-    take(1);
-    let (release, blocked) = mpsc::channel::<()>();
-    let (holds, holding) = mpsc::channel::<()>();
-    let holder = handle.spawn_movable(async move {
-        let local = task::spawn_local(async move {
-            holds.send(()).unwrap();
-            hold_home(&blocked);
-        });
-        drop(local.unwrap());
-    });
-    drop(holder.unwrap());
-    holding.recv().unwrap();
-    // The blocked worker runs the task work of the kernel, which posts a completion of each poll
-    // for each round.
-    for _ in 0..ROUNDS {
-        write(&mut peers);
+            drop(drops);
+            holder.unwrap().await.unwrap();
+            received
+        })
+        .unwrap();
+    let mut client = client(&addressed);
+    held.recv().unwrap();
+    for byte in b"abcdefgh" {
+        client.write_all(&[*byte]).unwrap();
         thread::sleep(Duration::from_millis(5));
     }
-    drop(release);
-    take(1 + ROUNDS);
-    write(&mut peers);
-    take(2 + ROUNDS);
+    assert_eq!(task.join_blocking().unwrap(), b"abcdefgh");
 }
 
-/// R429 on io_uring: the peer sends its last bytes and ends its write side while the one worker
-/// holds its thread, so one take of the readiness mark covers both events. The receive gives the
-/// bytes, and the next receive gives the end of the stream: a read gives the end after the data
-/// that waits, and no later event of the poll comes for it.
+/// A task runs 200 polls of 500 us in one turn of its worker, and it uses the driver in each poll. The
+/// other worker is parked, and it gets the bytes of another stream within 20 ms after they come. The
+/// first receive of that stream ran at the busy worker. On Linux, the event that started the busy
+/// task woke the one worker that read the readiness queue (R432).
+fn a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_worker(backend: Backend) {
+    /// The exchanges before the long turn. Both workers wait before each one, and its short polls
+    /// bring the mean time of a poll far below the limit of the wake rule. So the reader runs the
+    /// long turn, and no wake makes the other worker the next reader.
+    const SHORT: usize = 50;
+    let runtime = runtime(backend);
+    let (address, addressed) = mpsc::channel();
+    let (holding, held) = mpsc::channel();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            let (mut listener, mut control) = accepted(address).await;
+            let (mut measured, _peer) = listener.accept().unwrap().await.unwrap().unwrap();
+            for _ in 0..SHORT {
+                for _ in 0..64 {
+                    yield_now().await;
+                }
+                let (received, _byte) = control.recv(buffer(1)).unwrap().await.unwrap();
+                assert_eq!(received.unwrap(), 1);
+                let (sent, _lease) = control.send(Lease::from(b"x".to_vec())).unwrap().await.unwrap();
+                assert_eq!(sent.unwrap(), 1);
+            }
+            let receiver = task::spawn_movable(async move {
+                let (received, _bytes) = measured.recv(buffer(64)).unwrap().await.unwrap();
+                (received.unwrap(), Instant::now())
+            });
+            for index in 0..200 {
+                // The receiver has its first poll before the second poll of this task.
+                yield_now().await;
+                if index == 1 {
+                    holding.send(()).unwrap();
+                }
+                let end = Instant::now() + Duration::from_micros(500);
+                while Instant::now() < end {
+                    core::hint::spin_loop();
+                }
+                task::with_driver((), |_driver, ()| ()).unwrap();
+            }
+            receiver.unwrap().await
+        })
+        .unwrap();
+    let address = addressed.recv().unwrap();
+    let (mut control, mut measured) = (connect(address), connect(address));
+    for _ in 0..SHORT {
+        thread::sleep(Duration::from_millis(1));
+        control.write_all(b"x").unwrap();
+        control.read_exact(&mut [0; 1]).unwrap();
+    }
+    held.recv().unwrap();
+    let sent = Instant::now();
+    measured.write_all(b"abc").unwrap();
+    let Ok(Ok((received, at))) = task.join_blocking() else {
+        panic!("a task did not complete");
+    };
+    assert_eq!(received, 3);
+    let waited = at - sent;
+    assert!(
+        waited < Duration::from_millis(20),
+        "on {backend:?}, the receive waited {waited:?} for the turn of a busy worker"
+    );
+}
+
+/// A stream goes from one runtime to another one while its receive waits in the readiness queue of
+/// the first. The end of the first runtime ends that receive with `Ended`, and the next receive gets
+/// the bytes in the second runtime.
 #[cfg(linux_kernel)]
-#[test]
-fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them() {
-    let driver = Config::new().backend(Backend::IoUring);
+fn a_stream_goes_on_in_another_runtime_after_the_end_of_its_readiness_queue(backend: Backend) {
+    let (first, second) = (runtime(backend), runtime(backend));
+    let (address, addressed) = mpsc::channel();
+    let (streams, stream) = mpsc::channel();
+    let start = first.handle().unwrap().spawn_movable(async move {
+        let (_listener, mut stream) = accepted(address).await;
+        assert!(poll_once(&mut stream.recv(buffer(64)).unwrap()).await.is_pending());
+        streams.send(stream).unwrap();
+    });
+    let mut client = client(&addressed);
+    let mut stream = stream.recv().unwrap();
+    assert_matches!(start.unwrap().join_blocking(), Ok(()));
+    let (waits, waiting) = mpsc::channel();
+    let task = second.handle().unwrap().spawn_movable(async move {
+        let mut receive = stream.recv(buffer(64)).unwrap();
+        assert!(poll_once(&mut receive).await.is_pending());
+        waits.send(()).unwrap();
+        let ended = receive.await.is_err();
+        waits.send(()).unwrap();
+        let (received, _bytes) = stream.recv(buffer(64)).unwrap().await.unwrap();
+        (ended, received.unwrap())
+    });
+    waiting.recv().unwrap();
+    drop(first.shutdown());
+    waiting.recv().unwrap();
+    client.write_all(b"abc").unwrap();
+    assert_matches!(task.unwrap().join_blocking(), Ok((true, 3)));
+}
+
+/// The peer sends its last bytes and ends its write side while the one worker holds its thread. The
+/// receive gives the bytes, and the next receive gives the end of the stream. On Linux, one
+/// readiness event covers both, and no later event comes for the end.
+fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them(backend: Backend) {
+    let driver = Config::new().backend(backend);
     let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
     let listener = net::TcpListener::bind(loopback()).unwrap();
     let mut peer = connect(listener.local_addr().unwrap());
@@ -929,8 +1057,6 @@ fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them() {
     holding.recv().unwrap();
     peer.write_all(b"last").unwrap();
     peer.shutdown(net::Shutdown::Write).unwrap();
-    // The blocked worker runs the task work of the kernel, which posts the events of the poll.
-    thread::sleep(Duration::from_millis(50));
     drop(release);
     let Ok((last, end)) = result.recv_timeout(Duration::from_secs(10)) else {
         panic!("a receive waits with the end of its stream");
@@ -939,16 +1065,69 @@ fn the_receive_after_the_last_bytes_gives_the_end_that_came_with_them() {
     assert_eq!(end, 0);
 }
 
-/// R429 on io_uring: a stream whose reads have a readiness registration, and no other operation,
-/// closes while the budget of the runtime is held, because its close needs no memory. The peer
-/// then reads the end of the stream.
+/// Whether a second task on the one worker runs before `operations` end.
+async fn yields(operations: impl Future<Output = ()>) -> bool {
+    let (runs, ran) = mpsc::channel();
+    drop(task::spawn_movable(async move { runs.send(()).unwrap() }).unwrap());
+    operations.await;
+    ran.try_recv().is_ok()
+}
+
+/// A task that loops on sends and receives that end at once yields at its poll budget, so the one
+/// worker runs the second task before the end of each loop.
+fn a_movable_task_that_loops_on_operations_that_end_at_once_yields_its_worker(backend: Backend) {
+    const ROUNDS: usize = 512;
+    let driver = Config::new().backend(backend);
+    let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let mut peer = connect(listener.local_addr().unwrap());
+    let socket = OwnedFd::from(listener.accept().unwrap().0);
+    // One more byte: the first receive waits for the readiness queue.
+    peer.write_all(&[1; ROUNDS + 1]).unwrap();
+    let task = runtime.handle().unwrap().spawn_movable(async move {
+        let mut stream = TcpStream::adopt(socket).unwrap();
+        let sends = yields(async {
+            for _ in 0..ROUNDS {
+                let (sent, _lease) = stream.send(Lease::from(alloc::vec![1])).unwrap().await.unwrap();
+                assert_eq!(sent.unwrap(), 1);
+            }
+        })
+        .await;
+        drop(stream.recv(buffer(1)).unwrap().await.unwrap());
+        let receives = yields(async {
+            for _ in 0..ROUNDS {
+                let (received, _bytes) = stream.recv(buffer(1)).unwrap().await.unwrap();
+                assert_eq!(received.unwrap(), 1);
+            }
+        })
+        .await;
+        let mut socket = UdpSocket::bind(loopback(), UdpOptions::default())
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        let own = socket.local_addr();
+        let datagrams = yields(async {
+            for _ in 0..ROUNDS {
+                let datagram = Datagram::new(Lease::from(alloc::vec![1]), own);
+                let (sent, _datagram) = socket.send_to(datagram).unwrap().await.unwrap();
+                assert_eq!(sent.unwrap(), 1);
+            }
+        })
+        .await;
+        (sends, receives, datagrams)
+    });
+    assert_matches!(task.unwrap().join_blocking(), Ok((true, true, true)));
+}
+
+/// A stream in the readiness queue, with no operation, closes while the budget of the runtime is
+/// held, because its close needs no memory. The peer then reads the end of the stream.
 #[cfg(linux_kernel)]
-#[test]
-fn an_idle_stream_with_a_readiness_registration_closes_with_the_budget_held() {
+fn an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held(backend: Backend) {
     let budget = crate::capacity::Budget::new(core::num::NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
     let runtime = Runtime::builder()
         .movable_workers(1)
-        .driver(Config::new().backend(Backend::IoUring))
+        .driver(Config::new().backend(backend))
         .budget(budget.clone())
         .build()
         .unwrap();
@@ -962,16 +1141,13 @@ fn an_idle_stream_with_a_readiness_registration_closes_with_the_budget_held() {
         .unwrap()
         .spawn_movable(async move {
             let mut stream = TcpStream::adopt(socket).unwrap();
-            // The first receive registers the readiness of the reads, and its drop leaves nothing.
+            // The first receive adds the stream to the queue, and its drop leaves nothing.
             let mut receive = stream.recv(buffer(8)).unwrap();
             assert!(poll_once(&mut receive).await.is_pending());
             drop(receive);
             registered.send(()).unwrap();
             wait.recv().unwrap();
-            match stream.close() {
-                Ok(close) => Ok(close.await.is_ok()),
-                Err(refused) => Err(refused.reason()),
-            }
+            stream.close()?.await.map_err(|_ended| Reason::Resource)
         })
         .unwrap();
     registration.recv().unwrap();
@@ -979,16 +1155,15 @@ fn an_idle_stream_with_a_readiness_registration_closes_with_the_budget_held() {
     go.send(()).unwrap();
     let closed = task.join_blocking();
     drop(drained);
-    assert_matches!(closed, Outcome::Completed(Ok(true)));
+    assert_matches!(closed, Ok(Ok(_)));
     assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
 }
 
-/// R429 on io_uring: with room for one readiness registration at its home, a second stream
-/// receives through an operation, and each stream gets its bytes.
+/// The readiness queue has room for one stream. A second stream receives through an operation, and
+/// each stream gets its bytes.
 #[cfg(linux_kernel)]
-#[test]
-fn a_stream_with_no_room_for_a_registration_receives_through_an_operation() {
-    let driver = Config::new().backend(Backend::IoUring).resources(1);
+fn a_stream_with_no_room_in_the_readiness_queue_receives_through_an_operation(backend: Backend) {
+    let driver = Config::new().backend(backend).resources(1);
     let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
     let listener = net::TcpListener::bind(loopback()).unwrap();
     let mut peers = [(); 2].map(|()| connect(listener.local_addr().unwrap()));
@@ -1055,7 +1230,7 @@ fn a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_o
     let mut client = client(&addressed);
     waiting.recv().unwrap();
     client.write_all(b"abc").unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed((3, bytes)) if bytes == b"abc");
+    assert_matches!(task.join_blocking(), Ok((3, bytes)) if bytes == b"abc");
 }
 
 /// A send that the stream takes in part in its call ends at once with that count. Its future drops,
@@ -1076,7 +1251,7 @@ fn a_close_owes_the_bytes_of_a_dropped_send_that_the_stream_took_in_part_in_its_
         })
         .unwrap();
     let mut client = client(&addressed);
-    let Outcome::Completed(SendCount::Sent(sent)) = task.join_blocking() else {
+    let Ok(SendCount::Sent(sent)) = task.join_blocking() else {
         panic!("the close owed no count for the part of a dropped send");
     };
     let mut bytes = Vec::new();
@@ -1092,31 +1267,53 @@ fn regions(bytes: &[u8]) -> crate::driver::Regions {
     regions
 }
 
-/// A close takes the dropped sends of both workers. The second send waits for the first one, so
-/// the close ends it before its start. The first send ran, and the close cancelled it, so the
-/// close reports its bytes: the caller cannot know its framing. The peer reads only those bytes.
-/// The first send is vectored: a send that the stream takes whole ends in its call, at no home.
+/// The close cancels the waiting send before the first worker publishes its completion.
 fn a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers(backend: Backend) {
-    let runtime = runtime(backend);
-    let (address, addressed) = mpsc::channel();
+    let (runtime, mut client, mut stream, resume) = dropped_send(backend, Delivery::Controlled);
     let task = runtime
         .handle()
         .unwrap()
         .spawn_movable(async move {
-            let (_listener, mut stream) = accepted(address).await;
-            drop(stream.send_vectored(regions(b"first")).unwrap());
-            let blocked = leave().await;
-            drop(stream.send(Lease::from(b"second".to_vec())).unwrap());
-            let close = stream.close().unwrap();
-            drop(blocked);
+            let second = stream.send(Lease::from(b"second".to_vec())).unwrap();
+            task::with_driver(second.id().unwrap(), assert_waiting).unwrap();
+            drop(second);
+            let mut close = stream.close().unwrap();
+            task::with_driver((), |driver, ()| driver.turn()).unwrap().unwrap();
+            assert!(poll_once(&mut close).await.is_pending());
+            resume.await;
             close.await.unwrap().sent()
         })
         .unwrap();
-    let mut client = client(&addressed);
-    assert_matches!(task.join_blocking(), Outcome::Completed(SendCount::Sent(5)));
     let mut bytes = Vec::new();
     client.read_to_end(&mut bytes).unwrap();
-    assert_eq!(bytes, b"first");
+    assert_matches!(
+        (task.join_blocking(), bytes.as_slice()),
+        (Ok(SendCount::Sent(5)), b"first")
+    );
+}
+
+/// The first completion lets the second send start. Close after the backend sends all six bytes
+/// and before the driver publishes that result. The count includes both sends.
+fn a_close_on_another_worker_counts_both_dropped_sends_after_both_ran(backend: Backend) {
+    let (runtime, mut client, mut stream, resume) = dropped_send(backend, Delivery::Controlled);
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move {
+            resume.await;
+            let second = stream.send(Lease::from(b"second".to_vec())).unwrap();
+            let id = second.id().unwrap();
+            drop(second);
+            assert_eq!(task::with_driver(id, held).unwrap().unwrap(), 6);
+            stream.close().unwrap().await.unwrap().sent()
+        })
+        .unwrap();
+    let mut bytes = Vec::new();
+    client.read_to_end(&mut bytes).unwrap();
+    assert_matches!(
+        (task.join_blocking(), bytes.as_slice()),
+        (Ok(SendCount::Sent(11)), b"firstsecond")
+    );
 }
 
 /// The completions of one turn of a driver make several tasks ready at one worker. That worker
@@ -1164,16 +1361,14 @@ fn the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_rea
     for _ in 0..TASKS {
         waiting.recv().unwrap();
     }
-    let Outcome::Completed((blocked, tasks)) = parent.unwrap().join_blocking() else {
-        panic!("the parent ended with no output");
-    };
+    let (blocked, tasks) = parent.unwrap().join_blocking().unwrap();
     drop(blocked);
     for client in &mut clients {
         client.write_all(b"x").unwrap();
     }
     for task in tasks {
         let task: JoinHandle<()> = task;
-        assert_matches!(task.join_blocking(), Outcome::Completed(()));
+        assert_matches!(task.join_blocking(), Ok(()));
     }
     let workers: HashSet<ThreadId> = pollers.lock().unwrap().iter().copied().collect();
     assert_eq!(
@@ -1205,7 +1400,7 @@ fn a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket
     waiting.recv().unwrap();
     let report = runtime.shutdown();
     assert_eq!(report.movable_cancelled(), 1);
-    assert_matches!(task.join_blocking(), Outcome::Cancelled);
+    assert_matches!(task.join_blocking(), Err(JoinError::Cancelled));
     assert_eq!(
         client.read(&mut [0; 1]).unwrap(),
         0,
@@ -1245,7 +1440,7 @@ fn the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_pee
     client.write_all(b"pong").unwrap();
     assert_eq!(client.read(&mut [0; 8]).unwrap(), 0, "the half-close ends the stream");
     client.write_all(b"after").unwrap();
-    assert_matches!(server.join_blocking(), Outcome::Completed(bytes) if bytes == b"after");
+    assert_matches!(server.join_blocking(), Ok(bytes) if bytes == b"after");
 }
 
 /// R412: each call of the movable IPC types runs while its task moves, with the outcome of the
@@ -1336,7 +1531,7 @@ fn a_movable_ipc_stream_runs_each_call_while_its_task_moves(backend: Backend) {
     assert_eq!(&pong, b"pong");
     #[cfg(unix)]
     assert_eq!(peer.read(&mut [0; 8]).unwrap(), 0, "the half-close ends the stream");
-    assert_matches!(server.join_blocking(), Outcome::Completed(()));
+    assert_matches!(server.join_blocking(), Ok(()));
     // The socket file stays at its path after the close, as for a local listener.
     #[cfg(unix)]
     {
@@ -1370,7 +1565,8 @@ fn movable_pipes_refuse_synchronous_handles_before_the_first_operation() {
 /// local types. The receive and the send start at one worker and end on the other one: the test
 /// thread writes the bytes of the receive, and reads the bytes of the send, only after the task
 /// moved. The send has more bytes than a pipe holds, so it waits for the reader. Its count
-/// depends on the backend, and each count is exact.
+/// depends on the backend, and each count is exact. A send of each byte gives the length of its
+/// lease.
 fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     let runtime = runtime(backend);
     #[cfg(unix)]
@@ -1423,6 +1619,8 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
             regions.push(Lease::from(b"po".to_vec()));
             regions.push(Lease::from(b"ng".to_vec()));
             assert_eq!(writer.send_vectored(regions).unwrap().await.unwrap().0.unwrap(), 4);
+            let all = writer.send_all(Lease::from(alloc::vec![8; 1 << 20])).unwrap();
+            assert_eq!(all.await.unwrap().0.unwrap(), 1 << 20);
             writer.close().unwrap().await.unwrap();
             reader.close().unwrap().await.unwrap();
             sent
@@ -1434,15 +1632,15 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     // The read ends at the close of the writer.
     let mut bytes = Vec::new();
     peer_read.read_to_end(&mut bytes).unwrap();
-    let Outcome::Completed(sent) = task.join_blocking() else {
-        panic!("the task did not complete");
-    };
+    let sent = task.join_blocking().unwrap();
     assert!(sent > 0);
     let (first, rest) = bytes.split_at(5);
     let (sent_bytes, rest) = rest.split_at(sent);
     assert_eq!(first, b"first");
     assert!(sent_bytes.iter().all(|&byte| byte == 7));
-    assert_eq!(rest, b"pong");
+    let (pong, all) = rest.split_at(4);
+    assert_eq!(pong, b"pong");
+    assert!(all.len() == 1 << 20 && all.iter().all(|&byte| byte == 8));
 }
 
 /// R543: on IOCP, when the port of a worker cannot wait for the event of a send on a socket of
@@ -1493,9 +1691,7 @@ fn a_send_whose_event_the_port_cannot_wait_for_ends_with_its_count_and_no_abort(
     assert_eq!(step.recv().unwrap(), "waiting");
     let mut bytes = alloc::vec![0; 5 + LEN + 4];
     peer.read_exact(&mut bytes).unwrap();
-    let Outcome::Completed(sent) = task.join_blocking() else {
-        panic!("the task did not complete");
-    };
+    let sent = task.join_blocking().unwrap();
     assert_eq!(sent, (LEN, 4));
     let (first, rest) = bytes.split_at(5);
     let (body, next) = rest.split_at(LEN);
@@ -1541,7 +1737,7 @@ fn a_movable_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend:
             socket.close().unwrap().await.unwrap();
         })
         .unwrap();
-    assert!(matches!(task.join_blocking(), Outcome::Completed(())));
+    assert!(matches!(task.join_blocking(), Ok(())));
 }
 
 /// R412: each call of a movable UDP socket runs while its task moves, with the outcome of the local
@@ -1614,7 +1810,7 @@ fn a_movable_udp_socket_runs_each_call_while_its_task_moves(backend: Backend) {
     }
     assert_eq!(step.recv().unwrap(), "truncating");
     peer.send_to(b"longer than eight", address).unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
 }
 
 /// A datagram that a dropped receive took goes to the next receive on the other worker, with its
@@ -1656,7 +1852,7 @@ fn a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker(ba
     peer.send_to(b"datagram", address.recv().unwrap()).unwrap();
     assert_matches!(
         task.join_blocking(),
-        Outcome::Completed((4, source, true, bytes)) if source == peer_address && bytes == b"data"
+        Ok((4, source, true, bytes)) if source == peer_address && bytes == b"data"
     );
 }
 
@@ -1796,7 +1992,7 @@ fn a_movable_file_runs_each_call_while_its_task_moves(backend: Backend) {
             assert!(!renamed.exists(), "the unlink left the name");
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -1833,7 +2029,7 @@ fn the_close_of_a_movable_file_waits_for_the_operations_of_each_home(backend: Ba
             within(close).await.unwrap();
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(bytes.len(), 2 * LEN);
     assert!(
@@ -1886,7 +2082,7 @@ fn a_preallocation_waits_for_a_write_of_another_home_and_holds_back_the_next_wri
             file.close().unwrap().await.unwrap();
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(bytes.len() as u64, LEN);
     assert_eq!((&bytes[..5], &bytes[8..14]), (&b"first"[..], &b"second"[..]));
@@ -2044,7 +2240,7 @@ fn a_movable_child_runs_each_call_while_its_task_moves(backend: Backend) {
             assert_matches!(alone.signal(Signal::TERMINATE), Err(SignalChildError::Reaped));
         })
         .unwrap();
-    assert_matches!(task.join_blocking(), Outcome::Completed(()));
+    assert_matches!(task.join_blocking(), Ok(()));
 }
 
 /// R412: a movable task adopts a child that it started, on Linux the process descriptor of one,
@@ -2122,9 +2318,7 @@ fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Back
             pid
         })
         .unwrap();
-    let Outcome::Completed(pid) = task.join_blocking() else {
-        panic!("the task did not complete");
-    };
+    let pid = task.join_blocking().unwrap();
     // The home kills and reaps the child, so its process ID ends.
     let start = Instant::now();
     while exists(pid) {
@@ -2175,7 +2369,7 @@ fn a_movable_signal_stream_reports_on_the_other_worker(backend: Backend) {
     assert_eq!(step.recv().unwrap(), "receiving");
     // SAFETY: `raise` names no memory.
     assert_eq!(unsafe { raise(Signal::WINDOW_CHANGE.as_raw()) }, 0);
-    assert_matches!(task.join_blocking(), Outcome::Completed(true));
+    assert_matches!(task.join_blocking(), Ok(true));
 }
 
 /// R539: a signal stream of a movable task reports a console control event on the other worker,
@@ -2195,7 +2389,7 @@ fn a_movable_signal_stream_reports_on_the_other_worker(backend: Backend) {
             .unwrap()
             .spawn_movable(signal_reports_elsewhere(Signal::BREAK, receiving))
             .unwrap();
-        let reported = matches!(task.join_blocking(), Outcome::Completed(true));
+        let reported = matches!(task.join_blocking(), Ok(true));
         std::process::exit(i32::from(!reported));
     }
     crate::driver::tests::console();
@@ -2289,9 +2483,7 @@ fn a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends(backend
             count => read += count,
         }
     }
-    let Outcome::Completed(sent) = server.join_blocking() else {
-        panic!("the server ended with no output");
-    };
+    let sent = server.join_blocking().unwrap();
     assert_eq!(read, sent, "the peer reads each byte that went");
 }
 
@@ -2333,7 +2525,7 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
         } else {
             Ok(())
         };
-        assert_matches!(connected, Outcome::Completed(result) if result == expected);
+        assert_matches!(connected, Ok(result) if result == expected);
     }
 
     // A receive after a selected receive whose future dropped needs the memory of a chain, which the
@@ -2364,15 +2556,17 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
     go.send(()).unwrap();
     let refused = task.join_blocking();
     drop(drained);
-    assert_matches!(refused, Outcome::Completed(Reason::Budget));
+    assert_matches!(refused, Ok(Reason::Budget));
 }
 
 /// Each case runs on each backend of a movable worker: `io_uring::<case>` and `epoll::<case>` on
 /// Linux, `kqueue::<case>` on macOS, and `iocp::<case>` and `io_ring::<case>` on Windows. The cases
-/// after `unix:` run on Linux and macOS only, and the cases after `alone:` on macOS and Windows
-/// only, where a preallocation runs alone on its file.
+/// after `unix:` run on Linux and macOS only, the cases after `alone:` on macOS and Windows only,
+/// where a preallocation runs alone on its file, and the cases after `linux:` on Linux only, where
+/// the movable workers share a readiness queue.
 macro_rules! backends {
-    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)? $(; alone: $($alone:ident),* $(,)?)?) => {
+    ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)?
+        $(; alone: $($alone:ident),* $(,)? ; linux: $($linux:ident),* $(,)?)?) => {
         #[cfg(linux_kernel)]
         mod io_uring {
             $(
@@ -2387,6 +2581,12 @@ macro_rules! backends {
                     super::$unix(super::Backend::IoUring);
                 }
             )*
+            $($(
+                #[test]
+                fn $linux() {
+                    super::$linux(super::Backend::IoUring);
+                }
+            )*)?
         }
         #[cfg(linux_kernel)]
         mod epoll {
@@ -2402,6 +2602,12 @@ macro_rules! backends {
                     super::$unix(super::Backend::Epoll);
                 }
             )*
+            $($(
+                #[test]
+                fn $linux() {
+                    super::$linux(super::Backend::Epoll);
+                }
+            )*)?
         }
         #[cfg(target_os = "macos")]
         mod kqueue {
@@ -2462,7 +2668,7 @@ backends! {
     a_movable_task_adopts_a_connected_socket_that_the_caller_also_holds,
     a_movable_stream_gives_the_addresses_that_its_peer_sees,
     the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection,
-    a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
+    a_remote_drop_resets_the_peer_without_another_turn_from_the_caller,
     a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once,
     a_wake_from_no_worker_goes_to_the_worker_that_waits_and_not_to_one_that_runs_a_local_task,
     a_cancel_on_another_worker_ends_the_receive_at_its_home,
@@ -2471,10 +2677,16 @@ backends! {
     a_movable_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive,
     a_movable_udp_socket_keeps_its_polled_receive_and_send_between_polls,
     the_bytes_of_a_dropped_receive_go_to_the_next_receives_on_another_worker_in_order,
+    the_home_of_a_movable_send_of_each_byte_sends_the_rest_also_after_its_drop,
     a_send_on_another_worker_starts_after_the_dropped_send_of_its_direction,
     a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread,
+    selected_receives_end_with_their_bytes_while_their_home_drops_buffers,
+    a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_worker,
+    the_receive_after_the_last_bytes_gives_the_end_that_came_with_them,
+    a_movable_task_that_loops_on_operations_that_end_at_once_yields_its_worker,
     a_receive_that_ends_before_its_start_leaves_the_earlier_receive_to_the_next_one,
     a_close_on_another_worker_reports_the_bytes_of_the_dropped_sends_of_both_workers,
+    a_close_on_another_worker_counts_both_dropped_sends_after_both_ran,
     the_other_worker_takes_a_part_of_the_tasks_that_one_turn_of_a_driver_made_ready,
     a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket,
     the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_peer_stream,
@@ -2499,6 +2711,11 @@ backends! {
     ;
     alone:
     a_preallocation_waits_for_a_write_of_another_home_and_holds_back_the_next_write,
+    ;
+    linux:
+    an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held,
+    a_stream_with_no_room_in_the_readiness_queue_receives_through_an_operation,
+    a_stream_goes_on_in_another_runtime_after_the_end_of_its_readiness_queue,
 }
 
 mod surfaces;

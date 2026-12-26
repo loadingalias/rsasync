@@ -17,11 +17,11 @@ use core::mem::MaybeUninit;
 use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::panic::catch_unwind;
+use std::panic::{catch_unwind, resume_unwind};
 
 use super::slot::{GENERATION_SHIFT, Home, RootRef, Shared, TaskRef};
 use super::waiting::List;
-use super::{CancelHandle, JoinHandle, Outcome, Panic, Reason, Refused, SpawnRefused, Target};
+use super::{Error, JoinError, JoinHandle, Outcome, Reason, SpawnRefused, Target};
 use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot::{self, Staged};
 use crate::clock::{NativeClock, Until};
@@ -30,7 +30,7 @@ use crate::memory::{init, items, room};
 use crate::sync::{
     Arc, arc_size,
     atomic::{AtomicU32, AtomicU64},
-    thread, try_arc,
+    park, try_arc,
 };
 use crate::time::TimeError;
 use crate::timer::Timers;
@@ -226,10 +226,10 @@ where
         };
         // A panic of the drop of the future makes the task panicked, and its output drops.
         Poll::Ready(match catch_unwind(AssertUnwindSafe(|| future.set(None))) {
-            Ok(()) => self.stage(Outcome::Completed(output)),
+            Ok(()) => self.stage(Ok(output)),
             Err(payload) => {
                 discard(output);
-                self.stage(Outcome::Panicked(Panic(payload)))
+                self.stage(Err(JoinError::panicked(payload)))
             }
         })
     }
@@ -239,13 +239,13 @@ where
         // already keeps the payload of its poll.
         let dropped = catch_unwind(AssertUnwindSafe(|| self.as_mut().future().set(None)));
         let outcome = match (end, dropped) {
-            (End::Cancelled, Ok(())) => Outcome::Cancelled,
-            (End::Cancelled, Err(payload)) => Outcome::Panicked(Panic(payload)),
+            (End::Cancelled, Ok(())) => Err(JoinError::Cancelled),
+            (End::Cancelled, Err(payload)) => Err(JoinError::panicked(payload)),
             (End::Panicked(payload), dropped) => {
                 if let Err(second) = dropped {
                     discard(second);
                 }
-                Outcome::Panicked(Panic(payload))
+                Err(JoinError::panicked(payload))
             }
         };
         self.stage(outcome)
@@ -273,10 +273,7 @@ struct Memory {
     /// so the prefetch makes one instruction for each line and no loop ([`prefetch_cell`]).
     prefetch: fn(*const u8),
     /// The data and the vtable of the waker of the task.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     waker: (*const (), *const core::task::RawWakerVTable),
 }
 
@@ -291,14 +288,21 @@ const fn prefetch_none(_start: *const u8) {}
 /// A live task in its slot: its cell, which holds its waker.
 type Entry = Pin<Box<dyn Task>>;
 
+/// What ends the wait of a loop of an owner, besides a task that is ready and a signal of its home.
+#[derive(Clone, Copy)]
+pub(super) enum Awaited {
+    /// A wake of the root future.
+    Root,
+    /// The end of each live task.
+    Tasks,
+}
+
 /// How the home of an owner does its other work, and how it waits for a wake.
 pub(super) trait Park {
     type Error;
 
-    /// Does the other work of the home with no wait. Gives `true` if work remains for the next
-    /// turn. With [`Next::Wait`], a home that waits in its driver leaves the pushed work to the
-    /// wait, which submits it.
-    fn drive(&mut self, local: &Local, next: Next) -> Result<bool, Self::Error>;
+    /// Does the other work of the home with no wait.
+    fn drive(&mut self, local: &Local) -> Result<(), Self::Error>;
 
     /// Gives the failure of the home that a poll or a destructor stored, such as a driver that did
     /// not start at its first use. A home that cannot fail stores none.
@@ -306,17 +310,11 @@ pub(super) trait Park {
         Ok(())
     }
 
-    /// Waits until a signal of the home comes, or until the instant of `until` at the latest.
-    fn park(&mut self, local: &Local, until: Option<Until>) -> Result<(), Self::Error>;
-}
-
-/// What the owner does after a drive of its home.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Next {
-    /// It polls a ready task, fires a timer, or polls the root, so the drive submits now.
-    Work,
-    /// It has nothing ready, so it parks when the drive finds no work either.
-    Wait,
+    /// One turn of a home whose owner has nothing ready. It does the other work of the home, such
+    /// as a close that a drop in a poll recorded. When that leaves none and [`Local::woken`] gives
+    /// `false`, it waits until a signal of the home comes, or until `until` at the latest. Then it
+    /// takes what came.
+    fn park(&mut self, local: &Local, until: Option<Until>, awaited: Awaited) -> Result<(), Self::Error>;
 }
 
 /// A home with no ring: it has no other work, and it parks its thread.
@@ -325,16 +323,13 @@ pub(super) struct Thread;
 impl Park for Thread {
     type Error = !;
 
-    fn drive(&mut self, _local: &Local, _next: Next) -> Result<bool, Self::Error> {
-        Ok(false)
+    fn drive(&mut self, _local: &Local) -> Result<(), Self::Error> {
+        Ok(())
     }
 
-    fn park(&mut self, _local: &Local, until: Option<Until>) -> Result<(), Self::Error> {
-        match until {
-            // The verification form has no timed park, and its models make no timer.
-            #[cfg(not(all(test, loom)))]
-            Some(until) => thread::park_timeout(until.remaining()),
-            _ => thread::park(),
+    fn park(&mut self, local: &Local, until: Option<Until>, awaited: Awaited) -> Result<(), Self::Error> {
+        if !local.woken(awaited) {
+            park(until.map(Until::remaining));
         }
         Ok(())
     }
@@ -392,10 +387,7 @@ unsafe impl<F: Future> Send for TaskMemory<F> {}
 /// The settings of the driver that an owner makes at its first operation that needs a home
 /// (`RingOwner::lazy`): its limits, the blocking service, and the provided buffers, which the budget
 /// charges then.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub(super) struct Lazy {
     pub(super) config: crate::driver::Config,
     pub(super) blocking: Option<crate::blocking::Submitter>,
@@ -418,62 +410,40 @@ pub(super) struct Local {
     ready: Ready,
     /// The homes with a ring that a wake on this thread signals with a message from the ring of
     /// this owner (`ring`). It has no room if this home can have no ring.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) outbox: RefCell<Vec<Arc<crate::driver::Home>>>,
     /// The driver of this owner, the home of the operations of its tasks (`ring`).
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) driver: RefCell<Option<crate::driver::Driver>>,
     /// The pool and the lane of a movable worker: a parked worker of the pool can harvest the
     /// driver while this owner does not use it (`gate`).
-    #[cfg(all(
-        feature = "movable",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(movable_io)]
     pub(super) worker: core::cell::OnceCell<(Arc<super::Pool>, u32)>,
     /// The limits of the driver that this owner makes at the first operation that needs a home,
     /// if it has no driver.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) lazy: Cell<Option<Lazy>>,
-    /// The live tasks that the end of the last `block_on` cancelled.
+    /// The local tasks and queued factories that this shutdown cancelled.
     pub(super) cancelled: Cell<u32>,
     /// The owner has a driver, so the messages of its outbox go out at its next turn or wait.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) sends: Cell<bool>,
     /// The home got its ring after the last turn, so the next park returns at once: the turn
     /// after it takes the list and the root flag before a wait in the ring (`slot`).
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) switched: Cell<bool>,
     /// The error of a driver that did not start, which fails the owner at its next turn (`ring`).
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) failure: Cell<Option<crate::driver::Error>>,
     /// The generator of this owner, and the index of its next child (`task::generator`).
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) generator: RefCell<Option<(rscrypto::ChaCha20Rng, u64)>>,
     live: Cell<u32>,
     /// The end of `block_on` refuses new spawns.
     closed: Cell<bool>,
+    /// A worker also refuses spawns from a poll that spans the shutdown request.
+    #[cfg(local_io)]
+    pub(super) lifecycle: core::cell::OnceCell<Arc<crate::runtime::Lifecycle>>,
     /// The waker of the root future of each `block_on`, which `new` makes once.
     root: Waker,
     /// The poll budget of each poll of a task or of the root (`crate::coop`).
@@ -483,10 +453,7 @@ pub(super) struct Local {
     pub(super) waiting: List,
     /// The slot of the task that the owner polls: a home operation that the task's own waker
     /// polls wakes the task directly ([`crate::driver::LocalTask`]).
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     polling: Cell<Option<u32>>,
     _charge: Permit,
 }
@@ -494,12 +461,12 @@ pub(super) struct Local {
 impl Local {
     /// Makes the tables of an owner with `slots` task slots, and an outbox with room for `outbox`
     /// homes: zero for a home that never has a ring.
-    pub(super) fn new(budget: &Budget, slots: u32, home: Home, outbox: usize) -> Result<Self, Refused> {
+    pub(super) fn new(budget: &Budget, slots: u32, home: Home, outbox: usize) -> Result<Self, Error> {
         if slots == 0 {
-            return Err(Refused::Zero);
+            return Err(Error::Zero);
         }
         if slots > MAX_SLOTS {
-            return Err(Refused::TooLarge);
+            return Err(Error::TooLarge);
         }
         // Each slot has a remote word, a link, a state, an entry, and a place in the free list.
         // The ready queue has a power of two of places. Each place in the outbox is one pointer.
@@ -515,8 +482,8 @@ impl Local {
             .and_then(|size| size.checked_add(arc_size::<Shared>() + arc_size::<Self>() + arc_size::<RootRef>()))
             .and_then(|size| size.checked_add(outbox * size_of::<usize>()))
             .and_then(|size| u64::try_from(size).ok())
-            .ok_or(Refused::TooLarge)?;
-        let mut charge = budget.reserve(size).map_err(Refused::Budget)?;
+            .ok_or(Error::TooLarge)?;
+        let mut charge = budget.reserve(size).map_err(Error::Budget)?;
         // The shared part, which a waker can keep after the owner drops, holds its own charge.
         let shared = (size_of::<AtomicU64>() + size_of::<AtomicU32>()) * slots as usize + arc_size::<Shared>();
         let shared_charge = charge
@@ -526,7 +493,7 @@ impl Local {
         let root_charge = charge
             .split(arc_size::<RootRef>() as u64)
             .expect("the charge of the owner holds its root waker");
-        let refused = |_| Refused::Allocation;
+        let refused = |_| Error::Allocation;
         let words = items(slots, |_| AtomicU64::new(0)).map_err(refused)?;
         let next = items(slots, |_| AtomicU32::new(0)).map_err(refused)?;
         let state = items(slots, |_| Cell::new(0)).map_err(refused)?;
@@ -535,10 +502,7 @@ impl Local {
             Cell::new(Memory {
                 start: core::ptr::null(),
                 prefetch: prefetch_none,
-                #[cfg(all(
-                    any(linux_kernel, target_os = "macos", target_os = "windows"),
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ))]
+                #[cfg(local_io)]
                 waker: (core::ptr::null(), core::ptr::null()),
             })
         })
@@ -546,10 +510,7 @@ impl Local {
         let mut free = room(slots as usize).map_err(refused)?;
         free.extend((0..slots).rev());
         let ready = Ready::new(slots).map_err(refused)?;
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(local_io)]
         let outbox = RefCell::new(room(outbox).map_err(refused)?);
         let shared = try_arc(Shared::new(words, next, home, shared_charge)).map_err(refused)?;
         let root = alloc::sync::Arc::try_new(RootRef {
@@ -565,58 +526,32 @@ impl Local {
             memory,
             free: RefCell::new(free),
             ready,
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             outbox,
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             driver: RefCell::new(None),
-            #[cfg(all(
-                feature = "movable",
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(movable_io)]
             worker: core::cell::OnceCell::new(),
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             lazy: Cell::new(None),
             cancelled: Cell::new(0),
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             sends: Cell::new(false),
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             switched: Cell::new(false),
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             failure: Cell::new(None),
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             generator: RefCell::new(None),
             live: Cell::new(0),
             closed: Cell::new(false),
+            #[cfg(local_io)]
+            lifecycle: core::cell::OnceCell::new(),
             root: Waker::from(root),
             poll_budget: Cell::new(super::DEFAULT_POLL_BUDGET.get()),
             timers: RefCell::new(None),
             waiting: List::new(),
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             polling: Cell::new(None),
             _charge: charge,
         })
@@ -626,7 +561,7 @@ impl Local {
     /// the memory, with the channel of its outcome. Only a refusal of the allocator comes after an
     /// allocation, and it frees it. A refusal keeps no reservation.
     fn reserve<F: Future>(&self) -> Result<Reserved<F>, Reason> {
-        if self.closed.get() {
+        if self.closed() {
             return Err(Reason::Closed);
         }
         let mut charge = self.budget.reserve(task_size::<F>()).map_err(Reason::Budget)?;
@@ -657,11 +592,11 @@ impl Local {
             .ok_or(Reason::NoOwner)
             .and_then(|local| Ok((local, local.reserve::<F>()?)));
         match reserved {
-            Ok((local, ((sender, receiver), charge, memory))) => Ok(JoinHandle {
+            Ok((local, ((sender, receiver), charge, memory))) => Ok(JoinHandle::new(
                 receiver,
-                cancel: CancelHandle(Target::Local(local.place(future, sender, charge, memory))),
-            }),
-            Err(reason) => SpawnRefused::err(future, reason),
+                Target::Local(local.place(future, sender, charge, memory)),
+            )),
+            Err(reason) => SpawnRefused::err(reason, future),
         }
     }
 
@@ -700,19 +635,13 @@ impl Local {
             },
         );
         let waker = Waker::from(alloc::sync::Arc::clone(&identity));
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(local_io)]
         let waker_identity = (waker.data(), core::ptr::from_ref(waker.vtable()));
         let task: Entry = TaskCell::write(cell, future, waker, sender, charge);
         self.memory[slot as usize].set(Memory {
             start: (&raw const *task).cast(),
             prefetch: prefetch_cell::<F>,
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             waker: waker_identity,
         });
         self.entries[slot as usize].set(Some(task));
@@ -727,12 +656,12 @@ impl Local {
         identity
     }
 
-    /// Whether the `block_on` of this owner ended, or failed: it refuses each new task.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    /// The owner or its runtime stopped accepting tasks.
     pub(super) fn closed(&self) -> bool {
+        #[cfg(local_io)]
+        if let Some(lifecycle) = self.lifecycle.get() {
+            return self.closed.get() || lifecycle.closed();
+        }
         self.closed.get()
     }
 
@@ -744,10 +673,7 @@ impl Local {
     }
 
     /// The task that this owner polls, when `waker` is that task's own waker.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     #[inline]
     pub(super) fn polling_task(&self, waker: &Waker) -> Option<crate::driver::LocalTask> {
         let slot = self.polling.get()?;
@@ -761,10 +687,7 @@ impl Local {
 
     /// Wakes `task` of this owner on its thread, with no atomic change. A task of another
     /// generation does not change.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     #[inline]
     pub(super) fn wake_local(&self, task: crate::driver::LocalTask) {
         hook!(wake(crate::hook::TaskId {
@@ -788,19 +711,17 @@ impl Local {
             state.set(current | NOTIFIED | cancel);
         } else if current & QUEUED == 0 {
             state.set(current | QUEUED | cancel);
-            // The next turn polls the task: its entry and its memory load meanwhile.
-            self.prefetch(slot);
             self.ready.push(slot);
+            // The next turn polls the task: its entry and its memory load meanwhile. The prefetch
+            // comes last, so the wake needs no stack frame.
+            self.prefetch(slot);
         } else {
             state.set(current | cancel);
         }
     }
 
     /// The part of this owner that each thread can change.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) fn shared(&self) -> &Arc<Shared> {
         &self.shared
     }
@@ -814,9 +735,26 @@ impl Local {
         }
     }
 
-    /// Whether a task waits in the local ready queue.
-    pub(super) fn has_ready(&self) -> bool {
+    /// Whether a task waits in the local ready queue or in the remote-ready list, or what the loop
+    /// awaits came.
+    #[inline]
+    pub(super) fn woken(&self, awaited: Awaited) -> bool {
         !self.ready.is_empty()
+            || self.shared.has_remote()
+            || match awaited {
+                Awaited::Root => self.shared.root_woken() || self.queued(),
+                Awaited::Tasks => self.live.get() == 0,
+            }
+    }
+
+    /// Whether the pool of this worker holds a task for its root future, which a push of the worker
+    /// does not wake.
+    #[inline(always)]
+    fn queued(&self) -> bool {
+        cfg_select! {
+            movable_io => self.worker.get().is_some_and(|(pool, lane)| pool.queued(*lane)),
+            _ => false,
+        }
     }
 
     /// The scheduling choice: the next ready task that came before the count `end`, first in,
@@ -828,6 +766,8 @@ impl Local {
     /// Polls the queued task in `slot`, or drops it at this poll boundary if a cancel was
     /// requested.
     fn poll_slot(&self, slot: u32) {
+        #[cfg(replay_io)]
+        crate::replay::step();
         let (Some(state), Some(cell)) = (self.state.get(slot as usize), self.entries.get(slot as usize)) else {
             return;
         };
@@ -847,20 +787,12 @@ impl Local {
             hook!(end(id, crate::hook::Ended::Cancelled));
             return self.finish(slot, task, outcome);
         }
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(local_io)]
         self.polling.set(Some(slot));
         hook!(let outer = poll(id));
-        let polled = catch_unwind(AssertUnwindSafe(|| {
-            coop::with_budget(self.poll_budget.get(), || task.as_mut().poll())
-        }));
+        let polled = coop::with_budget(self.poll_budget.get(), || task.as_mut().poll());
         hook!(polled(id, outer));
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(local_io)]
         self.polling.set(None);
         match polled {
             Ok(Poll::Pending) => {
@@ -912,52 +844,41 @@ impl Local {
     }
 
     /// One turn: takes the remote-ready list, and polls each task that was ready when the turn
-    /// started. Gives `false` if no task was ready. A task that a poll wakes waits for the next
-    /// turn. Each loop iteration turns, mostly with no task, so the look at the queue and the list
-    /// is inline.
+    /// started. A task that a poll wakes waits for the next turn. The look at the queue and the
+    /// list is inline.
     #[inline(always)]
-    fn turn(&self) -> bool {
-        if self.ready.is_empty() && !self.shared.has_remote() {
-            return false;
+    fn turn(&self) {
+        if !self.ready.is_empty() || self.shared.has_remote() {
+            self.turn_tasks();
         }
-        self.turn_tasks()
     }
 
     /// The work of [`Local::turn`] for a queue or a list with a slot.
     #[inline(never)]
-    fn turn_tasks(&self) -> bool {
+    fn turn_tasks(&self) {
         self.shared.harvest(|slot, cancel| {
             if let Some(state) = self.state.get(slot as usize) {
                 self.schedule(state, slot, if cancel { CANCELLED } else { 0 });
             }
         });
         let end = self.ready.tail.get();
-        let mut polled = false;
         while let Some(slot) = self.next_ready(end) {
             self.poll_slot(slot);
-            polled = true;
         }
-        polled
     }
 
-    /// The end of a loop iteration: drives `home` when work is `owed` or ready, and else parks it
-    /// and drives it after the wait, so the next turn polls the tasks of its completions. Work is
-    /// ready when a timer is `due`, a task is in the local queue, or `woken` (the remote-ready list
-    /// or the root flag of the loop). With nothing ready, the drive enters no kernel, and the wait
-    /// submits the pushed work in its one entry. Gives whether a drive is owed for the next
-    /// iteration.
-    fn settle<P: Park>(&self, home: &mut P, due: bool, owed: bool, woken: impl Fn() -> bool) -> Result<bool, P::Error> {
-        let ready = due || self.has_ready() || woken();
-        let next = if ready { Next::Work } else { Next::Wait };
-        let more = if owed || ready { home.drive(self, next)? } else { false };
-        // The drive clears the wake descriptor. A push or a root wake that came before the clear is
-        // in the list or the flag, so this look after the drive sees it, and a later one signals
-        // the descriptor again.
-        if ready || more || woken() {
-            return Ok(more);
+    /// The end of a loop iteration: fires the due timers, and makes one call of `home`. Work is
+    /// ready when more timers are due, or at [`Local::woken`]. The home then drives with no wait.
+    /// With nothing ready, the home parks, and its wait submits the pushed work in its one entry.
+    /// The next turn polls the tasks of the completions.
+    fn settle<P: Park>(&self, home: &mut P, awaited: Awaited) -> Result<(), P::Error> {
+        let (due, until) = self.fire_timers();
+        if due || self.woken(awaited) {
+            #[cfg(replay_io)]
+            crate::replay::step();
+            return home.drive(self);
         }
-        home.park(self, self.until())?;
-        home.drive(self, Next::Wait)
+        home.park(self, until, awaited)
     }
 
     /// Gives the owner `timers`, driven on `clock`, in place of its storage before.
@@ -971,45 +892,40 @@ impl Local {
         Ok(())
     }
 
-    /// Fires the due timers, at most `TIMERS_PER_TURN`. Gives `true` if more timers are due.
-    fn fire_timers(&self) -> bool {
+    /// Fires the due timers, at most `TIMERS_PER_TURN`. Gives whether more timers are due, and the
+    /// next turn of the timers that has work, or `None` with no waiting timer. It is at most the
+    /// deadline of the next timer and the coarsening of the storage after it.
+    fn fire_timers(&self) -> (bool, Option<Until>) {
         // The turn wakes the tasks of the timers, and the storage stays borrowed in its place
         // meanwhile: a waker that makes a timer gets a refusal (`timer()`). No other borrow is
         // active here: each one ends in its call, and `use_timers` cannot run during `block_on`.
         let mut timers = self.timers.borrow_mut();
         let Some((timers, clock)) = timers.as_mut() else {
-            return false;
+            return (false, None);
         };
-        // A storage with no waiting timer needs no read of the clock: `timer()` brings it to the
-        // clock before its next insert.
-        if timers.next_turn().is_none() {
-            return false;
+        // A storage with no waiting timer needs no read of the clock.
+        let Some(next) = timers.next_turn() else {
+            return (false, None);
+        };
+        let (now, clock) = (clock.now(), *clock);
+        if !timers.has_work(next, now) {
+            return (false, Some(Until::new(next, clock)));
         }
         // No mismatch: `use_timers` checked that the clock is on the domain of the storage.
-        timers.turn(clock.now(), TIMERS_PER_TURN).unwrap_or(false)
+        let due = timers.turn(now, TIMERS_PER_TURN).unwrap_or(false);
+        (due, timers.next_turn().map(|next| Until::new(next, clock)))
     }
 
-    /// The next turn of the timers that has work, or `None` with no waiting timer. It is at most
-    /// the deadline of the next timer and the coarsening of the storage after it.
-    #[cfg_attr(
-        not(any(
-            target_os = "macos",
-            target_os = "ios",
-            all(any(linux_kernel, windows), any(target_arch = "x86_64", target_arch = "aarch64"))
-        )),
-        expect(
-            clippy::uninhabited_references,
-            reason = "with no native clock, `NativeClock` has no value, so no owner holds timers and the read never runs"
-        )
-    )]
-    fn until(&self) -> Option<Until> {
-        let timers = self.timers.borrow();
-        let (timers, clock) = timers.as_ref()?;
-        Some(Until::new(timers.next_turn()?, *clock))
-    }
-
-    /// Requests the cancel of each live task.
+    /// Close once, even if the movable pool still needs more turns.
     fn cancel_all(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        // A closed inbox can already have cancelled factories that never reached a task slot.
+        self.cancelled.update(|queued| queued + self.live.get());
+        if self.live.get() == 0 {
+            return;
+        }
         for ((slot, entry), state) in (0..).zip(self.entries.iter()).zip(self.state.iter()) {
             let live = entry.take();
             if live.is_some() {
@@ -1052,36 +968,34 @@ impl Local {
         mut root: Pin<&mut F>,
         home: &mut P,
     ) -> Result<F::Output, P::Error> {
+        self.cancelled.set(0);
         let mut cx = Context::from_waker(&self.root);
         let mut poll_root = true;
-        // A poll or a drive since the last drive can leave work for the home, such as a close that
-        // a drop recorded, so the home turns before the owner parks.
-        let mut owed = true;
         let output = loop {
-            if poll_root || self.shared.take_root() {
+            if poll_root || self.shared.take_root() || self.queued() {
                 poll_root = false;
-                owed = true;
-                let polled = coop::with_budget(self.poll_budget.get(), || root.as_mut().poll(&mut cx));
+                let polled = coop::with_budget(self.poll_budget.get(), || root.as_mut().poll(&mut cx))
+                    .unwrap_or_else(|payload| resume_unwind(payload));
                 // A failure of the home in the poll ends the loop before a task polls or the
                 // cancel of the end, so each live task ends with `OwnerFailed`.
                 home.check(self)?;
                 if let Poll::Ready(output) = polled {
                     break output;
                 }
+                // A pending pool poll can depend on a local task releasing its resources.
+                #[cfg(local_io)]
+                if self.live.get() != 0 && self.closed() {
+                    self.cancel_all();
+                }
             }
-            owed |= self.turn();
-            let due = self.fire_timers();
-            owed = self.settle(home, due, owed, || self.shared.has_remote() || self.shared.root_woken())?;
+            self.turn();
+            self.settle(home, Awaited::Root)?;
         };
-        self.closed.set(true);
-        self.cancelled.set(self.live.get());
         self.cancel_all();
-        owed = true;
         while self.live.get() > 0 {
-            owed |= self.turn();
-            let due = self.fire_timers();
+            self.turn();
             // The turn can end the last task, and then nothing would end the park.
-            owed = self.settle(home, due, owed, || self.shared.has_remote() || self.live.get() == 0)?;
+            self.settle(home, Awaited::Tasks)?;
         }
         self.closed.set(false);
         // The destructor of a cancelled task can fail the home, also after the last turn.
@@ -1096,10 +1010,7 @@ pub(super) struct Enter {
     local: Rc<Local>,
     previous: Option<Rc<Local>>,
     previous_home: *const Shared,
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     previous_owner: *const Local,
     pub(super) ended: bool,
 }
@@ -1108,19 +1019,13 @@ impl Enter {
     pub(super) fn new(local: &Rc<Local>) -> Self {
         let previous = super::CURRENT.with(|current| current.replace(Some(Rc::clone(local))));
         let previous_home = super::HOME.with(|home| home.replace(Arc::as_ptr(&local.shared)));
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(local_io)]
         let previous_owner = super::OWNER.with(|owner| owner.replace(Rc::as_ptr(local)));
         Self {
             local: Rc::clone(local),
             previous,
             previous_home,
-            #[cfg(all(
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(local_io)]
             previous_owner,
             ended: false,
         }
@@ -1133,21 +1038,13 @@ impl Drop for Enter {
             self.local.fail_all();
         }
         super::HOME.with(|home| home.set(self.previous_home));
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        #[cfg(local_io)]
         super::OWNER.with(|owner| owner.set(self.previous_owner));
         let previous = self.previous.take();
         super::CURRENT.with(|current| current.replace(previous));
         // No later turn of this owner sends the messages of a wake that came after its last turn,
         // such as a wake from the drop of the root.
-        #[cfg(all(
-            any(linux_kernel, target_os = "macos", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        for home in self.local.outbox.borrow_mut().drain(..) {
-            home.interrupt();
-        }
+        #[cfg(local_io)]
+        self.local.interrupt_outbox();
     }
 }

@@ -3,12 +3,15 @@
 `rssocket::udp` sends and receives UDP datagrams on a socket that you own, with no wait, and with
 no scheduler, driver, or runtime. It works on a socket of Tokio, of another runtime, or of your own
 event loop. Each call is one system call. The `rssocket` crate holds the kernel calls on a socket
-that you own, which the rsasync runtime and the networking family share. Its `udp` module takes the
-place of quinn-udp. With its `driver` feature, which is on by default, rsasync gives this module as
-`rsasync::udp`, so a user of rsasync adds no dependency. The io_uring driver of rsasync gives
-the same datagrams, metadata, and control messages as operations: see [UDP on the driver](udp.md).
+that you own, which the rsasync runtime and the networking family share. In `0.1.0-alpha.2`, its
+name was `rsnetwork-udp`. Its `udp` module takes the place of quinn-udp. With its `driver` feature,
+which is on by default, rsasync gives this module as `rsasync::udp`, so a user of rsasync adds no
+dependency. The io_uring driver of rsasync gives the same datagrams, metadata, and control messages
+as operations: see [UDP on the driver](udp.md).
 The `ktls` module of `rssocket` moves the record layer of a TLS connection into the kernel: see
-[Kernel TLS on any socket](kernel-tls.md).
+[Kernel TLS on any socket](kernel-tls.md#use-kernel-tls-on-any-socket).
+For a reuse-port group or XDP, see [Route packets on Linux](packet-steering.md), and for whole packets of an
+interface, [AF_XDP](af-xdp.md).
 
 The calls need the `std` feature, which is on by default.
 The tests ran on Linux and Windows on x86_64 and aarch64, and on macOS on aarch64.
@@ -68,7 +71,7 @@ A `Transmit` is one send:
   bytes as one datagram for each `size` bytes: GSO on Linux, USO on Windows. The last datagram can
   be shorter.
   Each datagram has the same metadata. macOS has no segmentation offload, so there each segment
-  size gives `Refused::NoSegmentation`.
+  size gives `SendError::NoSegmentation`.
 - `ecn`: the ECN codepoint (`Ect0`, `Ect1`, or `Ce`), or `None` for Not-ECT.
 - `source`: the local source address as a `ScopedIp`, or `None` to let the route choose it. The
   zone of an IPv6 source is the interface of the send, so a reply from a link-local address goes
@@ -103,8 +106,7 @@ names the link. So `metadata.destination` and `source` are a `ScopedIp`:
   zone.
 
 A server on a wildcard socket replies from the address and the link that a datagram came to. The
-example runs on Linux and macOS, and it is the example of `ScopedIp` in the rustdoc, which
-`cargo xtask test` runs:
+example runs on Linux and macOS:
 
 ```rust
 use std::mem::MaybeUninit;
@@ -113,29 +115,35 @@ use std::os::fd::AsFd;
 
 use rssocket::udp::{Transmit, configure, recv, send};
 
-let server = UdpSocket::bind("[::]:0")?;
-let port = server.local_addr()?.port();
-configure(server.as_fd())?;
-let client = UdpSocket::bind("[::1]:0")?;
-client.send_to(b"ping", ("::1", port))?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let server = UdpSocket::bind("[::]:0")?;
+    let port = server.local_addr()?.port();
+    configure(server.as_fd())?;
+    let client = UdpSocket::bind("[::1]:0")?;
+    client.send_to(b"ping", ("::1", port))?;
 
-// `recv` does not wait, so wait for the datagram first.
-server.peek_from(&mut [0])?;
-let mut buffer = [MaybeUninit::uninit(); 64];
-let (bytes, received) = recv(server.as_fd(), &mut buffer)?;
-let local = received.metadata.destination.expect("`configure` reports the local address");
-let reply = Transmit {
-    destination: Some(received.source),
-    contents: bytes,
-    segment_size: None,
-    ecn: None,
-    source: Some(local),
-};
-send(server.as_fd(), &reply)?;
+    // `recv` does not wait, so wait for the datagram first.
+    server.peek_from(&mut [0])?;
+    let mut buffer = [MaybeUninit::uninit(); 64];
+    let (bytes, received) = recv(server.as_fd(), &mut buffer)?;
+    let local = received
+        .metadata
+        .destination
+        .expect("`configure` reports the local address");
+    let reply = Transmit {
+        destination: Some(received.source),
+        contents: bytes,
+        segment_size: None,
+        ecn: None,
+        source: Some(local),
+    };
+    send(server.as_fd(), &reply)?;
 
-let mut answer = [0; 64];
-let (len, from) = client.recv_from(&mut answer)?;
-assert_eq!((&answer[..len], from), (&b"ping"[..], local.with_port(port)));
+    let mut answer = [0; 64];
+    let (len, from) = client.recv_from(&mut answer)?;
+    assert_eq!((&answer[..len], from), (&b"ping"[..], local.with_port(port)));
+    Ok(())
+}
 ```
 
 To give the local address to a protocol that names a path by socket addresses, as QUIC does, use
@@ -143,13 +151,13 @@ To give the local address to a protocol that names a path by socket addresses, a
 
 ## Refusals
 
-A send that the kernel refuses for one of these reasons gives an `io::Error` with a `Refused`
-payload. Read it with `Refused::of(&error)`:
+A send that the kernel refuses for one of these reasons gives an `io::Error` with a `SendError`
+payload. Read it with `SendError::of(&error)`:
 
-| Refusal | Cause | What to do |
+| `SendError` | Cause | What to do |
 | --- | --- | --- |
-| `Refused::TooLarge` | The datagram is larger than the MTU, and the don't-fragment option is on (`EMSGSIZE`, `WSAEMSGSIZE` on Windows). On macOS, also a datagram that is larger than the send buffer of the socket, 9,216 bytes by default | Send smaller datagrams |
-| `Refused::NoSegmentation` | The path cannot segment the batch. On Linux, the device cannot (`EIO` on a send with a segment size). On Windows, the stack refuses the segment size (`WSAEINVAL` or `WSAEOPNOTSUPP`). macOS has no segmentation offload. No datagram of it was sent | Send the segments as separate datagrams, for example with `send_batch`, and use no segment size on this path again |
+| `SendError::TooLarge` | The datagram is larger than the MTU, and the don't-fragment option is on (`EMSGSIZE`, `WSAEMSGSIZE` on Windows). On macOS, also a datagram that is larger than the send buffer of the socket, 9,216 bytes by default | Send smaller datagrams |
+| `SendError::NoSegmentation` | The path cannot segment the batch. On Linux, the device cannot (`EIO` on a send with a segment size). On Windows, the stack refuses the segment size (`WSAEINVAL` or `WSAEOPNOTSUPP`). macOS has no segmentation offload. No datagram of it was sent | Send the segments as separate datagrams, for example with `send_batch`, and use no segment size on this path again |
 
 Each other failure is the `io::Error` of the system call. The crate never drops a datagram
 silently: a send reports what the kernel accepted, and a receive reports truncation.
@@ -169,51 +177,52 @@ use rssocket::udp::{Ecn, Transmit, configure, recv, send_batch};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
-let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
-runtime.block_on(async {
-    let sender = UdpSocket::bind("127.0.0.1:0").await?;
-    let receiver = UdpSocket::bind("127.0.0.1:0").await?;
-    // The receiver reports the ECN codepoint and the local address of each datagram.
-    configure(receiver.as_fd())?;
+fn main() -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    runtime.block_on(async {
+        let sender = UdpSocket::bind("127.0.0.1:0").await?;
+        let receiver = UdpSocket::bind("127.0.0.1:0").await?;
+        // The receiver reports the ECN codepoint and the local address of each datagram.
+        configure(receiver.as_fd())?;
 
-    // One batch of three datagrams of 1000 bytes. A batch can send only its first datagrams:
-    // send the rest again.
-    let contents = [7; 1000];
-    let transmits = [Transmit {
-        destination: Some(receiver.local_addr()?),
-        contents: &contents,
-        segment_size: None,
-        ecn: Some(Ecn::Ect0),
-        source: None,
-    }; 3];
-    let mut sent = 0;
-    while sent < transmits.len() {
-        sender.writable().await?;
-        match sender.try_io(Interest::WRITABLE, || send_batch(sender.as_fd(), &transmits[sent..])) {
-            Ok(count) => sent += count,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => return Err(error),
-        }
-    }
-
-    let mut buffer = [MaybeUninit::uninit(); 1500];
-    for _ in 0..3 {
-        let (bytes, received) = loop {
-            receiver.readable().await?;
-            match receiver.try_io(Interest::READABLE, || recv(receiver.as_fd(), &mut buffer)) {
-                Ok(datagram) => break datagram,
+        // One batch of three datagrams of 1000 bytes. A batch can send only its first datagrams:
+        // send the rest again.
+        let contents = [7; 1000];
+        let transmits = [Transmit {
+            destination: Some(receiver.local_addr()?),
+            contents: &contents,
+            segment_size: None,
+            ecn: Some(Ecn::Ect0),
+            source: None,
+        }; 3];
+        let mut sent = 0;
+        while sent < transmits.len() {
+            sender.writable().await?;
+            match sender.try_io(Interest::WRITABLE, || send_batch(sender.as_fd(), &transmits[sent..])) {
+                Ok(count) => sent += count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(error) => return Err(error),
             }
-        };
-        assert_eq!((&*bytes, received.metadata.ecn), (&contents[..], Some(Ecn::Ect0)));
-    }
-    Ok(())
-})
+        }
+
+        let mut buffer = [MaybeUninit::uninit(); 1500];
+        for _ in 0..3 {
+            let (bytes, received) = loop {
+                receiver.readable().await?;
+                match receiver.try_io(Interest::READABLE, || recv(receiver.as_fd(), &mut buffer)) {
+                    Ok(datagram) => break datagram,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(error) => return Err(error),
+                }
+            };
+            assert_eq!((&*bytes, received.metadata.ecn), (&contents[..], Some(Ecn::Ect0)));
+        }
+        Ok(())
+    })
+}
 ```
 
 On Windows, import `std::os::windows::io::AsSocket` and call `as_socket()` in place of `as_fd()`.
-The example is also the example of the `rssocket::udp` documentation, which `cargo xtask test` runs.
 
 The crate depends on no other crate: `cargo tree -p rssocket -e normal,build` shows only
 `rssocket`. Tokio is only a development dependency of its tests, so a plain `cargo tree` in
@@ -222,7 +231,7 @@ this repository also lists it.
 ## macOS
 
 macOS has no segmentation offload and no coalesced receive. Thus `send` refuses each segment size
-with `Refused::NoSegmentation`, a received datagram has no segment size, and `set_gro` does not
+with `SendError::NoSegmentation`, a received datagram has no segment size, and `set_gro` does not
 exist. A batch is one `sendmsg` or `recvmsg` for each datagram.
 
 The `macos-private-batch` feature makes `send_batch` and `recv_batch` use one system call for the
@@ -260,7 +269,7 @@ time from `WSAIoctl`. A segment size (USO) is the control message `UDP_SEND_MSG_
 
 The ECN codepoint is `IP_ECN` or `IPV6_ECN` on send and on receive, after
 `configure`. A datagram larger than the buffer fills the buffer, and the receive reports
-`truncated`. A stack that refuses a segment size gives `Refused::NoSegmentation`. A batch is one
+`truncated`. A stack that refuses a segment size gives `SendError::NoSegmentation`. A batch is one
 `WSASendMsg` or `WSARecvMsg` for each datagram.
 
 Windows differs from Linux and macOS in these ways:
@@ -289,7 +298,7 @@ path whose two ends you control, for example loopback or a paired endpoint, with
    verdict.
 3. At your own deadline, call `probe.expired()`. The probe has no clock.
 
-When the send of step 1 gives `Refused::NoSegmentation`, the path has no segmentation offload: fall
+When the send of step 1 gives `SendError::NoSegmentation`, the path has no segmentation offload: fall
 back at once, with no receive. On macOS, the send of each probe gives it, with no system call, and
 macOS has no coalesced receive to turn on.
 
@@ -299,6 +308,31 @@ a coalesced receive with its segment size. `Verdict::Fallback` names the fault:
 segment size, and turn coalesced receive off with `set_gro` or `set_uro`. A transport with its own
 acknowledgements, such as QUIC, can detect the loss of offloaded datagrams itself and make the same
 fallback.
+
+## Other options of a socket
+
+`rssocket::option::get` and `rssocket::option::set` read and set an option that this page does not name,
+with the type of its value. Each one is one system call, on any socket:
+
+```rust
+use std::net::UdpSocket;
+use std::os::fd::AsFd;
+
+use rssocket::option;
+use rssocket::sys::{SO_RCVBUF, SOL_SOCKET};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    option::set(socket.as_fd(), SOL_SOCKET, SO_RCVBUF, &65_536)?;
+    let bytes: i32 = option::get(socket.as_fd(), SOL_SOCKET, SO_RCVBUF)?;
+    println!("{bytes} bytes");
+    Ok(())
+}
+```
+
+A value is an integer, an array of integers, or a structure for which you implement `option::Value`, for
+example the `struct tcp_info` of your kernel. The type must agree with the option: the system refuses
+a value that is too short for the option.
 
 ## Declarations for other backends
 
@@ -314,9 +348,10 @@ family and its runtimes share: `setsockopt`, `getsockopt`, and `getsockname`; on
 encoding of the control messages: `Control::encode` writes those of a `Transmit`, and
 `Control::decode` reads those of a received datagram. `rssocket::SockAddrInet` is the 28 bytes of the peer
 address of a datagram message (`SOCKADDR_INET` on Windows), and `udp::Received::from_message` reads a
-received message from it. They need only `core`, except `Received`, so a completion backend, such
-as the io_uring driver of rsasync, builds its messages with them. The calls need the `std` feature,
-which is on by default.
+received message from it. `udp::Ecn::from_bits` reads the codepoint of a traffic class. They need only
+`core`, except `Received`, so a completion backend, such as the io_uring driver of rsasync, builds its
+messages with them. `udp::SendError::of_send` adds the `SendError` payload to the error of such a send.
+The calls need the `std` feature, which is on by default.
 
 ## Limits
 
@@ -334,32 +369,8 @@ which is on by default.
   bytes) instead.
 - macOS and Windows have only 127.0.0.1 on loopback, so there the address tests use one IPv4
   address. They cannot tell a source address that a send sets from the one that the route chooses.
-- `Refused::NoSegmentation` from Linux comes from a device that cannot segment, for example one
+- `SendError::NoSegmentation` from Linux comes from a device that cannot segment, for example one
   with no checksum offload. No test host has such a device, so that path has no run evidence yet.
 - A path that loses offloaded datagrams, or that coalesces with no segment size, cannot be made
   on a test host. The `Probe` checks its verdict for each fault with built receives, and over
   loopback it checks a healthy path. The faults on a real path have no run evidence.
-
-## Migrate to receives into uninitialized memory
-
-On 2026-12-09, `recv` and `recv_batch` changed from initialized buffers (`&mut [u8]`) to buffers
-with no initialized byte. Change each receive:
-
-| Before | Now |
-| --- | --- |
-| `let mut buffer = [0; 1500];` | `let mut buffer = [MaybeUninit::uninit(); 1500];` |
-| `let received = recv(socket, &mut buffer)?;`, then `&buffer[..received.len]` | `let (bytes, received) = recv(socket, &mut buffer)?;`, then `bytes` |
-| `recv_batch(socket, &mut buffers, &mut received)`, with `buffers` of `&mut [u8]` | `recv_batch(socket, &mut buffers, each)`, with `buffers` of `&mut [MaybeUninit<u8>]`, and `each` a closure that takes the bytes and the `Received` of each datagram |
-| A pool region that you filled with zeros before each receive | Give `recv` the spare capacity of the region, for example in `WriteLoan::fill_with`, and remove the fill |
-
-## Migrate from rsnetwork-udp
-
-Before 2026-12-03, the crate had the name `rsnetwork-udp`, and its datagram calls and types were at
-its root. The calls and their behavior did not change. Change each path:
-
-| Before | Now |
-| --- | --- |
-| `rsnetwork-udp` in `Cargo.toml` | `rssocket` |
-| `rsnetwork_udp::send`, and each other datagram call and type | `rssocket::udp::send` |
-| `rsnetwork_udp::sys`, `rsnetwork_udp::Control`, and the socket addresses | `rssocket::sys`, `rssocket::Control`, and `rssocket::SockAddrStorage` |
-| `rsasync::datagram` | `rsasync::udp` |

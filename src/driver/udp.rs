@@ -1,11 +1,13 @@
 //! UDP on the driver: bind with options, whole datagrams with their metadata, segmented sends (GSO)
 //! and coalesced receives (GRO), batches of datagrams, truncation, and close.
 //!
-//! Each datagram goes to the kernel as one message (`IORING_OP_SENDMSG` and `IORING_OP_RECVMSG`),
-//! whose control messages `rssocket::Control` writes and reads, so the driver and the
-//! driver-free calls of `rssocket` give the same metadata. A socket has the directions of a
+//! The driver and the driver-free calls of `rssocket` use `rssocket::Control` for the same metadata.
+//! A zero-copy send without control messages can send its bytes directly. A socket has the directions of a
 //! stream ([`ReadHalf`] and [`WriteHalf`]) and the rules for a dropped or forgotten receive, in their
 //! datagram form.
+
+#[cfg(linux_kernel)]
+pub(super) mod multishot;
 
 use alloc::vec::Vec;
 #[cfg(target_os = "windows")]
@@ -24,8 +26,9 @@ use rssocket::udp::{Ecn, Received, ScopedIp, Transmit};
 use rssocket::{Control, SockAddrInet, SockAddrStorage};
 
 use super::tcp::{ReadHalf, TcpOptions, WriteHalf};
-use super::{Borrowed, Completion, Driver, Held, Kind, Operation, Payload, Reason, Refused, Resource};
+use super::{Borrowed, Completion, Driver, Held, Kind, Operation, Payload, Refused, Resource};
 use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
+use crate::memory::put;
 
 /// A UDP socket that a driver owns: its read half and its write half.
 ///
@@ -36,26 +39,9 @@ use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 /// drops is not cancelled, and its result is lost, as a datagram can be lost: it fails no direction,
 /// because datagram boundaries are not at risk.
 ///
-/// A datagram with its ECN codepoint, from one socket to another, with `run` as in
-/// [`Operation`](super::Operation):
+/// A datagram with its ECN codepoint, from one socket to another:
 ///
 /// ```no_run
-/// # fn run<F: std::future::Future>(driver: &mut rsasync::driver::Driver, future: F) -> std::io::Result<F::Output> {
-/// #     use std::future::Future as _;
-/// #     let mut future = std::pin::pin!(future);
-/// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-/// #     loop {
-/// #         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #             return Ok(output);
-/// #         }
-/// #         if !driver.turn()?.more() {
-/// #             if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-/// #                 return Ok(output);
-/// #             }
-/// #             driver.wait()?;
-/// #         }
-/// #     }
-/// # }
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use rsasync::buffer::{Backing, Buffer as _, Lease};
 /// use rsasync::udp::Ecn;
@@ -65,20 +51,20 @@ use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 /// // The receiver reports the ECN codepoint and the local address of each datagram.
 /// let options = UdpOptions { metadata: true, ..UdpOptions::default() };
 /// let bind = driver.bind_udp("127.0.0.1:0".parse()?, options)?;
-/// let mut receiver = run(&mut driver, bind)???;
+/// let mut receiver = driver.block_on(bind)???;
 /// let bind = driver.bind_udp("127.0.0.1:0".parse()?, UdpOptions::default())?;
-/// let mut sender = run(&mut driver, bind)???;
+/// let mut sender = driver.block_on(bind)???;
 ///
 /// let datagram = Datagram {
 ///     ecn: Some(Ecn::Ect0),
 ///     ..Datagram::new(Lease::from(b"hello".to_vec()), receiver.local_addr())
 /// };
 /// let send = driver.send_to(&mut sender, datagram)?;
-/// let (sent, _datagram) = run(&mut driver, send)??;
+/// let (sent, _datagram) = driver.block_on(send)??;
 /// assert_eq!(sent?, 1);
 ///
 /// let receive = driver.recv_from(&mut receiver, Backing::from(Vec::with_capacity(1500)))?;
-/// let (received, buffer) = run(&mut driver, receive)??;
+/// let (received, buffer) = driver.block_on(receive)??;
 /// let received = received?;
 /// assert_eq!(buffer.bytes(), b"hello");
 /// assert_eq!((received.truncated, received.metadata.ecn), (false, Some(Ecn::Ect0)));
@@ -87,8 +73,8 @@ use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 /// ```
 #[derive(Debug)]
 pub struct UdpSocket {
-    read: ReadHalf,
-    write: WriteHalf,
+    read: ReadHalf<[(); 0]>,
+    write: WriteHalf<[(); 0]>,
     local: SocketAddr,
 }
 
@@ -124,7 +110,8 @@ impl AsMut<WriteHalf> for UdpSocket {
 }
 
 /// The options of a UDP socket, which [`Driver::bind_udp`] sets before the bind. `None` and
-/// `false` keep the value of the system.
+/// `false` keep the value of the system. A release can add an option, so end a literal with
+/// `..UdpOptions::default()`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UdpOptions {
     /// An IPv6 socket takes no IPv4 traffic (`IPV6_V6ONLY`).
@@ -139,7 +126,7 @@ pub struct UdpOptions {
     /// (`udp::configure`).
     pub metadata: bool,
     /// Refuse a datagram above the path MTU, which path MTU discovery needs
-    /// (`udp::set_dont_fragment`). Such a send gives `Refused::TooLarge`.
+    /// (`udp::set_dont_fragment`). Such a send gives `udp::SendError::TooLarge`.
     pub dont_fragment: bool,
     /// Deliver coalesced datagrams of one peer in one receive, with their segment size (GRO, and
     /// URO on Windows). macOS has no coalesced receive, so there the bind gives `Unsupported`
@@ -152,14 +139,14 @@ pub struct UdpOptions {
 const ENOTSUP: i32 = 45;
 
 /// The result of a send that the system refuses before its call, because the datagram has a
-/// segment size: macOS has no segmentation offload. `udp::Refused::of_send` gives
-/// `Refused::NoSegmentation` for it.
+/// segment size: macOS has no segmentation offload. `udp::SendError::of_send` gives
+/// `SendError::NoSegmentation` for it.
 #[cfg(target_vendor = "apple")]
 pub(super) const UNSEGMENTED: i32 = -ENOTSUP;
 
 impl UdpOptions {
     /// Sets the options on the new socket `socket`.
-    fn apply(self, socket: Borrowed<'_>) -> io::Result<()> {
+    pub(super) fn apply(self, socket: Borrowed<'_>) -> io::Result<()> {
         TcpOptions {
             only_v6: self.only_v6,
             send_buffer: self.send_buffer,
@@ -294,7 +281,7 @@ const EMPTY_HEADER: Header = Header {
 
 /// A message header with no address, no region, and no control message.
 #[cfg(unix)]
-const EMPTY_HEADER: Header = Header {
+pub(super) const EMPTY_HEADER: Header = Header {
     msg_name: ptr::null_mut(),
     msg_namelen: 0,
     msg_iov: ptr::null_mut(),
@@ -377,6 +364,14 @@ impl Message {
 
 #[cfg(unix)]
 impl Message {
+    /// Keeps `destination` for a zero-copy send with no header, and gives its place and length.
+    #[cfg(linux_kernel)]
+    pub(super) fn name(&mut self, destination: SocketAddr) -> (*const u8, u32) {
+        let (name, len) = SockAddrInet::new(destination);
+        self.name = name;
+        ((&raw const self.name).cast(), len)
+    }
+
     /// The header of a send of `datagram`.
     pub(super) fn send(&mut self, datagram: &Datagram) -> *const Header {
         let (name, name_len) = datagram.destination.map_or((SockAddrInet::EMPTY, 0), SockAddrInet::new);
@@ -584,6 +579,14 @@ impl Arrivals {
         (!self.datagrams.is_empty()).then(|| self.datagrams.remove(0))
     }
 
+    /// A later receive took this prefix and then dropped. The original batch still has its space.
+    pub(super) fn restore(&mut self, prefix: impl ExactSizeIterator<Item = (Backing, Received)>) {
+        let count = prefix.len();
+        assert!(count <= self.capacity() - self.len());
+        self.datagrams.extend(prefix);
+        self.datagrams.rotate_right(count);
+    }
+
     /// Adds a datagram, at most up to the capacity. Gives it back when there is no room.
     pub(super) fn add(&mut self, buffer: Backing, received: Received) -> Option<(Backing, Received)> {
         if self.datagrams.len() < self.capacity() {
@@ -617,11 +620,11 @@ pub(crate) enum Batch {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Progress {
     /// The completions to come.
-    pub(super) remaining: u32,
+    pub(super) remaining: usize,
     /// The completions that came.
-    pub(super) done: u32,
+    pub(super) done: usize,
     /// The datagrams that the batch sent or took, from the first.
-    pub(super) count: u32,
+    pub(super) count: usize,
     /// The error of the first entry that failed, when no datagram went or came.
     pub(super) error: Option<i32>,
 }
@@ -648,7 +651,7 @@ pub(super) fn batch_completion(held: &mut Held, result: i32, buffer: Option<Back
             (Ok(len), Batch::Receive(arrivals)) => {
                 // A datagram of no bytes can come with no selected buffer.
                 let buffer = buffer.unwrap_or_else(|| Backing::from(Vec::new()));
-                if let Some(Ok(received)) = arrivals.received(index as usize, len) {
+                if let Some(Ok(received)) = arrivals.received(index, len) {
                     let mut loan = WriteLoan::new(buffer);
                     // SAFETY: a slot of the pool has no initialized bytes, so the loan starts at the
                     // start of the buffer, where the kernel wrote the bytes that the result counts,
@@ -680,8 +683,8 @@ pub(crate) fn bound(result: i32, held: &mut Held) -> Option<io::Result<UdpSocket
             .and_then(|(peer, len)| peer.to_socket_addr(*len))
             .ok_or(io::ErrorKind::InvalidData)?;
         Ok(UdpSocket {
-            read: ReadHalf { resource },
-            write: WriteHalf { resource },
+            read: ReadHalf::new(resource),
+            write: WriteHalf::new(resource),
             local,
         })
     }))
@@ -700,54 +703,48 @@ impl Driver {
         address: SocketAddr,
         options: UdpOptions,
     ) -> Result<Operation<'static, io::Result<UdpSocket>>, Refused<()>> {
-        let completion = self.bind_socket(SockAddrStorage::new(address), false, |socket| options.apply(socket))?;
+        let completion = self.bind_socket(SockAddrStorage::new(address), false, super::tcp::new_socket, |socket| {
+            options.apply(socket)
+        })?;
         Ok(Operation::new(completion, bound))
     }
 
     /// Sends `datagram`. The future gives the number of datagrams that went, all of them or none,
     /// and the datagram. The kernel reads its bytes in place. A refused send gives an error with
-    /// `udp::Refused`: `TooLarge` above the path MTU with the don't-fragment option,
+    /// `udp::SendError`: `TooLarge` above the path MTU with the don't-fragment option,
     /// or `NoSegmentation` when the path cannot segment it; then send its segments with
     /// [`Driver::send_batch`].
     ///
     /// # Errors
     ///
     /// A refusal, with the datagram, when the driver has no room for the operation.
-    pub fn send_to<'a, W: AsMut<WriteHalf>>(
+    pub fn send_to<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
         datagram: Datagram,
     ) -> Result<Operation<'a, (io::Result<usize>, Datagram)>, Refused<Datagram>> {
-        let completion = self.begin(writer.as_mut().resource, Kind::SendTo, datagram, send_held)?;
-        Ok(Operation::new(completion, sent_datagram))
+        let resource = writer.as_mut().resource;
+        self.begin(resource, Kind::SendTo, datagram, fill_send, sent_datagram)
     }
 
-    /// Sends the datagrams of `datagrams`, each with its own metadata, in one kernel entry: one
-    /// linked submission for each, in order. A datagram that fails ends the batch, and the datagrams
-    /// after it do not go. The future gives the number of datagrams that went, from the first, and
-    /// the batch: [`Datagrams::advance`] then keeps the rest, which never joins another datagram.
+    /// Sends the datagrams in order, each with its own metadata. The first error stops the batch.
+    /// The future returns the count sent and the batch. Use [`Datagrams::advance`] to keep the rest.
     /// On macOS, a batch ends before its first datagram with a segment size, and a batch that
-    /// starts with one gives `udp::Refused::NoSegmentation`.
+    /// starts with one gives `udp::SendError::NoSegmentation`.
     ///
     /// # Errors
     ///
-    /// A refusal, with the batch, when the driver has no room for the operation or its queue has
-    /// no room for each datagram. A batch of more datagrams than the queue has entries always
-    /// refuses with [`Reason::Queue`].
-    pub fn send_batch<'a, W: AsMut<WriteHalf>>(
+    /// A refusal returns the batch unchanged. Another driver gives [`Reason::Resource`](super::Reason::Resource).
+    /// The owner needs one operation slot and one queue entry per send.
+    pub fn send_batch<'a, W: AsMut<WriteHalf> + ?Sized>(
         &mut self,
         writer: &'a mut W,
         datagrams: Datagrams,
     ) -> Result<Operation<'a, (io::Result<usize>, Datagrams)>, Refused<Datagrams>> {
         let entries = batch_entries(&datagrams);
-        let completion = self.begin_entries(
-            writer.as_mut().resource,
-            Kind::SendBatch,
-            entries,
-            datagrams,
-            |datagrams| batch_held(datagrams, entries),
-        )?;
-        Ok(Operation::new(completion, sent_batch))
+        let resource = writer.as_mut().resource;
+        let fill = |datagrams, held: &mut Held| held.payload = batch(Batch::Send(datagrams));
+        self.begin_entries(resource, Kind::SendBatch, entries, datagrams, fill, sent_batch)
     }
 
     /// Receives one datagram into the capacity of `buffer` after its initialized bytes. The future
@@ -757,13 +754,13 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with the buffer, when the driver has no room for the operation.
-    pub fn recv_from<'a, R: AsMut<ReadHalf>>(
+    pub fn recv_from<'a, R: AsMut<ReadHalf> + ?Sized>(
         &mut self,
         reader: &'a mut R,
         buffer: Backing,
     ) -> Result<Operation<'a, (io::Result<Received>, Backing)>, Refused<Backing>> {
-        let completion = self.begin(reader.as_mut().resource, Kind::RecvFrom, buffer, receive_held)?;
-        Ok(Operation::new(completion, received_datagram))
+        let resource = reader.as_mut().resource;
+        self.begin(resource, Kind::RecvFrom, buffer, fill_receive, received_datagram)
     }
 
     /// Receives one datagram into a buffer that the kernel selects from the buffers of
@@ -773,91 +770,62 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal when the driver has no provided buffers or no room for the operation.
-    pub fn recv_selected_from<'a, R: AsMut<ReadHalf>>(
+    pub fn recv_selected_from<'a, R: AsMut<ReadHalf> + ?Sized>(
         &mut self,
         reader: &'a mut R,
     ) -> Result<Operation<'a, io::Result<(Received, Backing)>>, Refused<()>> {
         let resource = reader.as_mut().resource;
-        self.own(resource, ())?;
-        if self.selected.is_none() {
-            return Err(Refused {
-                reason: Reason::Buffers,
-                value: (),
-            });
-        }
-        let held = |()| Held {
-            payload: Payload::Receive {
-                message: Message::default(),
-                received: None,
-            },
-            ..Held::default()
-        };
-        let completion = self.begin(resource, Kind::RecvSelectedFrom, (), held)?;
-        Ok(Operation::new(completion, |result, held| {
-            let Payload::Receive { received: facts, .. } = held.payload else {
-                return None;
-            };
-            let buffer = held
-                .loan
-                .take()
-                .map_or_else(|| Backing::from(Vec::new()), WriteLoan::into_inner);
-            Some(received(result, facts).map(|received| (received, buffer)))
-        }))
+        self.begin(resource, Kind::RecvSelectedFrom, (), fill_selected, selected_datagram)
     }
 
-    /// Receives up to `arrivals.capacity()` datagrams in one kernel entry, each into a buffer that
-    /// the kernel selects from the buffers of [`Driver::provide`], with its metadata: the first
-    /// receive waits for a datagram, and the next ones take the datagrams that wait, with no wait.
-    /// So the wait holds no buffer. The future gives the number of datagrams, and `arrivals` with
-    /// them.
+    /// Receives up to `arrivals.capacity()` datagrams with their metadata. It waits only for the first
+    /// datagram, and for a buffer for it. Each datagram takes a buffer from [`Driver::provide`] on arrival.
+    /// The future returns the count and `arrivals`. On io_uring, a batch costs less CPU time with the
+    /// multishot receive of [`Config::datagram_receives`](super::Config::datagram_receives): without it, a
+    /// batch submits one receive for each place of `arrivals`.
     ///
     /// # Errors
     ///
-    /// A refusal, with `arrivals`, when the driver has no provided buffers, no room for the
-    /// operation, or no room in its queue for each receive. An `arrivals` with a capacity above the
-    /// entries of the queue always refuses with [`Reason::Queue`].
-    pub fn recv_batch<'a, R: AsMut<ReadHalf>>(
+    /// A refusal returns `arrivals` unchanged. The driver checks ownership and the buffer pool first.
+    /// A batch larger than the submission queue then gives [`Reason::Queue`](super::Reason::Queue).
+    /// The driver also needs one free operation slot.
+    pub fn recv_batch<'a, R: AsMut<ReadHalf> + ?Sized>(
         &mut self,
         reader: &'a mut R,
         arrivals: Arrivals,
     ) -> Result<Operation<'a, (io::Result<usize>, Arrivals)>, Refused<Arrivals>> {
-        let arrivals = self.own(reader.as_mut().resource, arrivals)?;
-        if self.selected.is_none() {
-            return Err(Refused {
-                reason: Reason::Buffers,
-                value: arrivals,
-            });
-        }
         let entries = u32::try_from(arrivals.capacity()).unwrap_or(u32::MAX);
+        if let Some(selected) = &mut self.selected {
+            selected.deepen(entries);
+        }
         // The admission runs this last, so a refusal gives back the datagrams of the earlier batch.
-        let held = |mut arrivals: Arrivals| {
+        let fill = |mut arrivals: Arrivals, held: &mut Held| {
             arrivals.datagrams.clear();
-            Held {
-                payload: Payload::Batch {
-                    batch: Batch::Receive(arrivals),
-                    progress: Progress {
-                        remaining: entries,
-                        ..Progress::default()
-                    },
-                },
-                ..Held::default()
-            }
+            held.payload = batch(Batch::Receive(arrivals));
         };
-        let completion = self.begin_entries(reader.as_mut().resource, Kind::RecvBatch, entries, arrivals, held)?;
-        Ok(Operation::new(completion, |result, held| {
-            let Payload::Batch {
-                batch: Batch::Receive(arrivals),
-                ..
-            } = core::mem::take(&mut held.payload)
-            else {
-                return None;
-            };
-            Some((super::tcp::count(result), arrivals))
-        }))
+        self.begin_entries(
+            reader.as_mut().resource,
+            Kind::RecvBatch,
+            entries,
+            arrivals,
+            fill,
+            |result, held| {
+                let Payload::Batch {
+                    batch: Batch::Receive(arrivals),
+                    ..
+                } = core::mem::take(&mut held.payload)
+                else {
+                    return None;
+                };
+                Some((super::tcp::count(result), arrivals))
+            },
+        )
     }
 
     /// Closes `socket`, as [`Driver::close`] closes a stream: it cancels each operation, waits
     /// until each one ends, and releases the datagrams that no receive took.
+    /// On Linux, close waits up to one drain limit for zero-copy notices. Check
+    /// `Closed::pending_releases` and keep driving until the kernel releases each buffer.
     ///
     /// # Errors
     ///
@@ -869,15 +837,11 @@ impl Driver {
     }
 }
 
-/// The resources of a send of `datagram`.
-pub(super) fn send_held(datagram: Datagram) -> Held {
-    Held {
-        payload: Payload::SendTo {
-            message: Message::default(),
-            datagram,
-        },
-        ..Held::default()
-    }
+/// Makes the resources of a send of `datagram` in `held`.
+#[inline]
+pub(super) fn fill_send(datagram: Datagram, held: &mut Held) {
+    let message = Message::default();
+    put(&mut held.payload, Payload::SendTo { message, datagram });
 }
 
 /// The entries of a batch send of `datagrams`: one for each datagram that the batch can send.
@@ -885,30 +849,25 @@ pub(super) fn batch_entries(datagrams: &Datagrams) -> u32 {
     u32::try_from(datagrams.sendable().unwrap_or(0)).unwrap_or(u32::MAX)
 }
 
-/// The resources of a batch send of `datagrams` in `entries` entries.
-pub(super) fn batch_held(datagrams: Datagrams, entries: u32) -> Held {
-    Held {
-        payload: Payload::Batch {
-            batch: Batch::Send(datagrams),
-            progress: Progress {
-                remaining: entries,
-                ..Progress::default()
-            },
-        },
-        ..Held::default()
+/// The payload of `batch`, whose progress starts with its entries.
+pub(super) fn batch(batch: Batch) -> Payload {
+    Payload::Batch {
+        batch,
+        progress: Progress::default(),
     }
 }
 
-/// The resources of a receive of one datagram into `buffer`.
-pub(super) fn receive_held(buffer: Backing) -> Held {
-    Held {
-        payload: Payload::Receive {
-            message: Message::default(),
-            received: None,
-        },
-        loan: Some(WriteLoan::new(buffer)),
-        ..Held::default()
-    }
+/// Makes the resources of a receive of one datagram into `buffer` in `held`.
+#[inline]
+pub(super) fn fill_receive(buffer: Backing, held: &mut Held) {
+    put(&mut held.loan, Some(WriteLoan::new(buffer)));
+    fill_selected((), held);
+}
+
+/// Makes the resources of a receive whose buffer the kernel selects when the datagram arrives.
+#[inline]
+pub(super) fn fill_selected((): (), held: &mut Held) {
+    put(&mut held.payload, Payload::Receive(Message::default()));
 }
 
 /// The output of a send of one datagram: the number of datagrams that went, all of them or none,
@@ -917,10 +876,26 @@ pub(crate) fn sent_datagram(result: i32, held: &mut Held) -> Option<(io::Result<
     let Payload::SendTo { datagram, .. } = core::mem::take(&mut held.payload) else {
         return None;
     };
-    let sent = super::tcp::count(result)
+    Some((sent(result, &datagram), datagram))
+}
+
+/// The number of datagrams of `datagram` that went, or the refusal of its send, from `result`.
+fn sent(result: i32, datagram: &Datagram) -> io::Result<usize> {
+    super::tcp::count(result)
         .map(|_| datagram.datagrams())
-        .map_err(|error| rssocket::udp::Refused::of_send(error, datagram.segment_size.is_some()));
-    Some((sent, datagram))
+        .map_err(|error| rssocket::udp::SendError::of_send(error, datagram.segment_size.is_some()))
+}
+
+/// Sends `datagram` on the socket `fd` with no wait, on this thread. Gives `None` when an operation
+/// must send it: the socket has no room now, or macOS has no segmentation offload.
+#[cfg(all(movable_io, unix))]
+pub(super) fn send_now(fd: i32, datagram: &Datagram) -> Option<io::Result<usize>> {
+    if cfg!(target_vendor = "apple") && datagram.segment_size.is_some() {
+        return None;
+    }
+    let mut message = Message::default();
+    let result = super::poller::send_now(&crate::uring::Sqe::send_message(fd, message.send(datagram)))?;
+    Some(sent(result.unwrap_or_else(|errno| -errno), datagram))
 }
 
 /// The output of a batch send: the number of datagrams that went, from the first, and the batch.
@@ -937,7 +912,7 @@ pub(crate) fn sent_batch(result: i32, held: &mut Held) -> Option<(io::Result<usi
         .datagrams()
         .first()
         .is_some_and(|datagram| datagram.segment_size.is_some());
-    let sent = super::tcp::count(result).map_err(|error| rssocket::udp::Refused::of_send(error, segmented));
+    let sent = super::tcp::count(result).map_err(|error| rssocket::udp::SendError::of_send(error, segmented));
     Some((sent, datagrams))
 }
 
@@ -946,12 +921,21 @@ pub(crate) fn sent_batch(result: i32, held: &mut Held) -> Option<(io::Result<usi
 #[cfg(local_io)]
 pub(crate) type ReceivedFrom = (io::Result<Received>, Backing);
 
+/// The output of a selected receive. Only a successful receive gives the caller a buffer.
+pub(crate) type SelectedFrom = io::Result<(Received, Backing)>;
+
 /// The output of a receive of one datagram: its facts, and the buffer with its bytes.
 pub(crate) fn received_datagram(result: i32, held: &mut Held) -> Option<(io::Result<Received>, Backing)> {
-    let Payload::Receive { received: facts, .. } = held.payload else {
-        return None;
-    };
-    Some((received(result, facts), held.loan.take()?.into_inner()))
+    Some((held.payload.datagram(result), held.loan.take()?.into_inner()))
+}
+
+/// A failed selected receive can have no buffer. A successful one must have both facts and bytes.
+#[inline]
+pub(crate) fn selected_datagram(result: i32, held: &mut Held) -> Option<SelectedFrom> {
+    Some(held.payload.datagram(result).and_then(|facts| {
+        let loan = held.loan.take().ok_or(io::ErrorKind::InvalidData)?;
+        Ok((facts, loan.into_inner()))
+    }))
 }
 
 /// Makes a UDP socket with `options`, and binds it to the address of `storage` at once. Gives the
@@ -968,19 +952,16 @@ pub(super) fn bound_now(
     Ok((socket, local))
 }
 
-/// The result of a datagram receive: its facts, or the error of the kernel.
-fn received(result: i32, received: Option<Received>) -> io::Result<Received> {
-    super::tcp::count(result).and_then(|_| received.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData)))
-}
-
 /// A kept datagram of `buffer` with `received`, copied into `loan`: as many bytes as fit, and
 /// `truncated` when it did not fit, as the kernel does. Gives the facts of the copy and the bytes
 /// that it copied.
 pub(super) fn copy_kept(buffer: &Backing, received: Received, loan: &mut WriteLoan<Backing>) -> (Received, usize) {
-    let copied = loan.fill_from(buffer.bytes());
+    // A caller can give a buffer with an initialized prefix. Only the new bytes belong to the datagram.
+    let bytes = buffer.bytes().split_at(buffer.initialized() - received.len).1;
+    let copied = loan.fill_from(bytes);
     let facts = Received {
         len: copied,
-        truncated: received.truncated || copied < buffer.initialized(),
+        truncated: received.truncated || copied < received.len,
         ..received
     };
     (facts, copied)

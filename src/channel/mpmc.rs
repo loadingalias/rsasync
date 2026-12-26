@@ -1,9 +1,9 @@
-//! The bounded channel with many senders and many receivers that compete for the values.
+//! The bounded channel with any number of senders and receivers. Each value goes to one receiver.
 //!
-//! [`channel`] makes a [`Sender`] and a [`Receiver`]. [`Sender::try_clone`] and
-//! [`Receiver::try_clone`] make more endpoints, up to the number of places that the channel has
-//! for each kind. Each operation borrows its endpoint mutably, so each endpoint has at most one
-//! operation at a time.
+//! [`channel`] makes a [`Sender`] and a [`Receiver`], and a clone makes one more endpoint. With one
+//! receiver, it is the channel of many senders to one owner (MPSC). With many receivers, it is a job
+//! queue: they compete for the values. For one sender and one receiver, [`spsc`](super::spsc) moves a
+//! long stream of values faster. To give each consumer its own stream, give each its own channel.
 //!
 //! ```
 //! use core::num::NonZeroU64;
@@ -15,13 +15,11 @@
 //! type Error = Box<dyn core::error::Error + Send + Sync>;
 //!
 //! let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-//! // 8 slots, 1 sender place, and 3 receiver places: one for each worker.
-//! let (mut jobs, receiver) = mpmc::channel::<u32>(&budget, 8, 1, 3)?;
+//! let (jobs, receiver) = mpmc::channel::<u32>(&budget, 8)?;
 //!
-//! let receivers = [receiver.try_clone()?, receiver.try_clone()?, receiver];
-//! let workers: Vec<_> = receivers
+//! let workers: Vec<_> = [receiver.clone(), receiver.clone(), receiver]
 //!     .into_iter()
-//!     .map(|mut receiver| {
+//!     .map(|receiver| {
 //!         thread::spawn(move || {
 //!             // Each worker takes the next job, until the channel is closed and empty.
 //!             let mut total = 0;
@@ -48,259 +46,176 @@
 //! # Ok::<(), Error>(())
 //! ```
 //!
-//! # When to choose it
+//! # Capacity
 //!
-//! Choose this channel only when the receivers compete for the same values, as the workers of a
-//! job queue do. With one receiver, choose [`spsc`](super::spsc) or [`mpsc`](super::mpsc): their
-//! receive costs less, and their receiver gets the values in order. To give each consumer its own
-//! stream of values, give each consumer its own channel.
+//! The channel holds at most `capacity` values and reserved slots. Only a value for a receiver that
+//! waits needs no free slot: up to 4 such values can be in the channel above its capacity, and its
+//! charge has the room for them. So a sender and a receiver that take turns do not wait for each other
+//! twice for each value, also at a capacity of 1.
 //!
-//! # Order and fairness
+//! # Order
 //!
-//! Each value goes to exactly one receiver. The receivers take the values of one sender in the
-//! order of its sends, but each receiver works on its own, so the channel states no order in which
-//! the receivers handle the values.
+//! The channel has one order. The receivers take the values in the order in which the channel accepted
+//! them, so also in the order of the sends of each sender. Each receiver works on its own, so the
+//! channel states no order in which the receivers handle the values.
 //!
-//! A waiting receiver waits for a value, and a waiting sender waits for a free slot. Each value
-//! and each free slot wakes one waiting endpoint, in rotating order of the places. An endpoint that
-//! does not wait can take the value or the slot first, so a woken endpoint can wait again.
+//! - The waiting sends are served first in, first out, in the order of their first polls. A receive
+//!   that frees a slot moves the value of the first one into the channel, so that send is complete
+//!   before its task runs. No later send passes a waiting one.
+//! - Each value wakes the receiver that waits the longest. A receive that does not wait can take the
+//!   value first. The woken receiver then waits again.
 //!
-//! # Value ownership
+//! # Cancellation
 //!
-//! The ownership of a value is as in the [`mpsc`](super::mpsc) channel, with one more rule: a
-//! receive that took a value gives it to its caller, also when a close comes after the take. The
-//! drop of the last receiver is the abort.
+//! - A drop of a [`SendFuture`] that waits drops its value, which was never sent.
+//!   [`SendFuture::cancel`] gives the value back.
+//! - A drop of a [`RecvFuture`] loses no value. If a value woke it, the drop wakes the next waiting
+//!   receiver.
+//! - A future that its owner forgets, for example with `mem::forget`, keeps its place. The value of a
+//!   forgotten send can still be sent, and a value can wake a forgotten receive and no other one.
 //!
 //! # Close
 //!
-//! - The drop of the last sender closes the channel. The receivers get each value that is still in
-//!   the channel, and then [`Closed`].
-//! - [`Receiver::close`], from any receiver, is the drain. Later sends and reservations fail, and
-//!   each pending send ends with its value. An accepted reservation can still publish its values.
-//! - Each close wakes each waiting receiver and each waiting sender. A receive gives [`Closed`]
-//!   only when the channel is closed, and each claimed slot is taken.
-//! - The drop of the last receiver is the abort. It drops the values that are in the channel. A
-//!   send that finds the abort fails with its value. The publication of an accepted reservation
-//!   fails with [`Aborted`], and the channel drops its written values.
+//! - The drop of the last sender closes the channel. The receivers get each value that is in the
+//!   channel, and then [`Closed`].
+//! - [`Receiver::close`], from any receiver, is the drain. Later sends and reservations fail, and each
+//!   waiting send ends with its value. A [`Reservation`] can still send. The receivers get [`Closed`]
+//!   when the channel is empty and no slot is reserved.
+//! - The drop of the last receiver is the abort. It drops the values that are in the channel. Each
+//!   later send fails with its value, also that of a [`Reservation`].
 //!
-//! # Orderings
+//! # Cost
 //!
-//! The `tail` word holds the position that the senders claim, and the flags of close and abort.
-//! The `head` word holds the position that the receivers claim. Each slot has a stamp: the lap of
-//! the position that it serves, its state, and a wait bit for each side.
-//!
-//! - A sender claims a position with a compare-exchange of `tail`, only if the stamp of each slot
-//!   is free for the lap of its position. It loads each stamp with `Acquire`, which reads the
-//!   release of the receive that freed the slot. Thus that read happens before the next write.
-//! - A publication swaps the stamp with `Release` for the value. A receiver loads the stamp with
-//!   `Acquire`, claims the position with a compare-exchange of `head`, takes the value, and frees
-//!   the slot with a swap of the stamp for the next lap.
-//! - A wait registers its waker in its place (`super::ring`), and then sets the wait bit of its side
-//!   in the stamp of the slot at its claim position, with an `AcqRel` change that also rechecks the
-//!   stamp. Each swap of a stamp reads the bits that it clears, and wakes one waiting endpoint of
-//!   the side of each bit. A woken endpoint that takes a value or claims a slot sets the bit again
-//!   on the next slot if more endpoints of its side wait, so each waiting endpoint gets a wake.
-//! - A close changes `tail` and then wakes the waiting endpoints of both sides (`super::ring`).
+//! A send or a receive that does not wait takes one short lock and allocates nothing. The place of a
+//! wait is in its future, so any number of tasks can wait. No foreign code runs under the lock: no
+//! waker is cloned, woken, or dropped, and no value is dropped. When the system stops a thread that
+//! holds the lock, the other endpoints wait until that thread runs again. They spin for some
+//! microseconds, and then sleep for a short time between two looks.
 
 use core::alloc::Layout;
 use core::fmt;
 use core::future::Future;
-use core::mem::MaybeUninit;
+use core::mem;
 use core::pin::Pin;
-use core::task::{Context, Poll};
-
-use alloc::boxed::Box;
-
-pub(crate) use super::ring::WakeOrder;
-use super::ring::{ABORTED, CLOSED, Line, MAX_CAPACITY, MAX_PLACES, POSITION, Places, Ring};
-use super::{
-    Aborted, Closed, Refused, ReserveError, SendError, TooManyReceivers, TooManySenders, TryRecvError, TrySendError,
-};
-use crate::capacity::{Budget, Permit};
-use crate::memory::items;
 #[cfg(feature = "std")]
-use crate::sync::thread;
-use crate::sync::{
-    Arc, UnsafeCell, arc_size,
-    atomic::{AtomicU64, Ordering},
-    try_arc,
-};
-use crate::wait::Waiter;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 
-/// The state of a slot: free for the claim of its lap, or claimed and not published yet.
-const FREE: u64 = 0;
-/// The state of a slot: it holds a published value.
-const FULL: u64 = 1;
-/// The state of a slot: its claim ended with no value.
-const SKIP: u64 = 2;
-/// The state of a slot: the receivers are gone, and the claim of the slot cannot publish.
-const ABANDONED: u64 = 3;
-/// The bits of the state in a stamp.
-const STATE: u64 = 0b11;
-/// In a stamp: a receiver waits for the publication of this slot.
-const RECEIVER_WAITS: u64 = 0b100;
-/// In a stamp: a sender waits for this slot to be free.
-const SENDER_WAITS: u64 = 0b1000;
-/// The lap in a stamp is above these bits. The stamp keeps the lap modulo 2^60.
-const LAP_SHIFT: u32 = 4;
+use alloc::collections::VecDeque;
 
-/// The stamp of `state` for the lap `lap`.
-fn stamp(lap: u64, state: u64) -> u64 {
-    (lap << LAP_SHIFT) | state
-}
+use super::{Closed, Error, ReserveError, SendError, TryRecvError, TrySendError};
+use crate::capacity::{Budget, Permit};
+use crate::sync::{Arc, Guard, Mutex, arc_size, try_arc};
+#[cfg(feature = "std")]
+use crate::wait::block;
+use crate::wait::list::{Join, List, Node, attempt, serve};
 
-/// The lap of a stamp, against the lap of a position.
-#[derive(PartialEq, Eq)]
-enum Turn {
-    Same,
-    Previous,
-    Later,
-}
-
-fn turn(stamp: u64, lap: u64) -> Turn {
-    let difference = (stamp >> LAP_SHIFT).wrapping_sub(lap) & (u64::MAX >> LAP_SHIFT);
-    match difference {
-        0 => Turn::Same,
-        difference if difference == u64::MAX >> LAP_SHIFT => Turn::Previous,
-        _ => Turn::Later,
-    }
-}
-
-struct Slot<T> {
-    stamp: AtomicU64,
-    value: UnsafeCell<MaybeUninit<T>>,
-}
+/// The most values above the capacity: each is for a receiver that waits (module docs). In the cell of
+/// R806 with 4 senders, 4 receivers, and one slot, 4 take 0.4 times the time of none, and 16 save no
+/// more.
+const EXTRA: usize = 4;
 
 struct Shared<T> {
-    /// The position that the senders claim, and the flags `CLOSED` and `ABORTED`.
-    tail: Line<AtomicU64>,
-    /// The position that the receivers claim.
-    head: Line<AtomicU64>,
-    slots: Box<[Slot<T>]>,
-    ring: Ring,
-    senders: Places,
-    receivers: Places,
+    state: Mutex<State<T>>,
     _charge: Permit,
 }
 
-impl<T> Shared<T> {
-    fn slot(&self, position: u64) -> &Slot<T> {
-        &self.slots[self.ring.index(position)]
+/// While the lock is free, a send waits only without room, and a receive only while each value has a
+/// woken receiver ([`State::end_wait`]).
+struct State<T> {
+    values: VecDeque<T>,
+    capacity: usize,
+    /// The slots of the reservations.
+    reserved: usize,
+    /// The receives whose wait ended, and that did not run since.
+    woken: usize,
+    /// No new send or reservation can start.
+    closed: bool,
+    senders: usize,
+    receivers: usize,
+    sends: List<Option<T>>,
+    receives: List<()>,
+    /// Where a waiting receive joins.
+    join: Join,
+}
+
+impl<T> State<T> {
+    /// Whether the channel has room for one more value.
+    fn room(&self) -> bool {
+        let wanted = self.woken + usize::from(!self.receives.is_empty());
+        self.values.len() + self.reserved < self.capacity + wanted.min(EXTRA)
     }
 
-    /// Moves `value` into the slot of `position`.
-    ///
-    /// # Safety
-    ///
-    /// The caller claimed the slot, and did not publish it.
-    #[expect(unsafe_code, reason = "the claim gives the caller the only access to the slot")]
-    unsafe fn write(&self, position: u64, value: T) {
-        // SAFETY: only the caller has access to the slot.
-        self.slot(position)
-            .value
-            .with_mut(|slot| unsafe { (*slot).write(value) });
+    /// Whether a new send can put its value in the channel. It does not pass a waiting one.
+    fn free(&self) -> bool {
+        self.sends.is_empty() && self.room()
     }
 
-    /// Moves the value out of the slot of `position`.
-    ///
-    /// # Safety
-    ///
-    /// The slot holds a value, and only the caller has access to it.
-    #[expect(unsafe_code, reason = "the caller has the only access to the written slot")]
-    unsafe fn take(&self, position: u64) -> T {
-        // SAFETY: the slot holds a value, and only the caller has access to it.
-        self.slot(position)
-            .value
-            .with(|slot| unsafe { (*slot).assume_init_read() })
+    /// Whether no value is left, and none can still come.
+    fn ended(&self) -> bool {
+        self.closed && self.values.is_empty() && self.reserved == 0
     }
 
-    /// Swaps the stamp of the slot of `position` to `new`, and wakes one waiting endpoint for each
-    /// wait bit that the swap clears. Gives the stamp before the swap.
-    fn change(&self, position: u64, new: u64, order: WakeOrder) -> u64 {
-        // Ordering: `Release` orders the write or the read of the value before the next user of
-        // the slot, which loads the stamp with `Acquire`. `Acquire` reads the release of each wait
-        // that set a bit, so its waker is registered, and of an abort.
-        let old = self.slot(position).stamp.swap(new, Ordering::AcqRel);
-        if old & RECEIVER_WAITS != 0 {
-            self.receivers.wake_in(order);
+    /// Ends the first wait that the state permits to end, and gives its waker.
+    fn end_wait(&mut self) -> Option<Waker> {
+        if self.closed
+            && let Some(((), waker)) = self.sends.end(|_| Some(()))
+        {
+            return Some(waker);
         }
-        if old & SENDER_WAITS != 0 {
-            self.senders.wake_one();
+        if self.room()
+            && let Some((value, waker)) = self.sends.end(|value| Some(value.take()))
+        {
+            self.values.extend(value);
+            return Some(waker);
         }
-        old
-    }
-
-    /// Publishes the claimed slot of `position` with `state`. Gives `false` if the receivers are
-    /// gone.
-    fn publish(&self, position: u64, state: u64, order: WakeOrder) -> bool {
-        let old = self.change(position, stamp(self.ring.lap(position), state), order);
-        old & STATE != ABANDONED
-    }
-
-    /// Frees the slot of `position` for the claim of its next lap.
-    fn free(&self, position: u64) {
-        self.change(position, stamp(self.ring.lap(position) + 1, FREE), WakeOrder::Rotate);
-    }
-
-    /// If endpoints of the side of `bit` wait, sets `bit` in the stamp of the slot of `position`,
-    /// and wakes one of them at once if that slot is `ready` for its lap already.
-    fn pass_on(&self, places: &Places, bit: u64, position: u64, ready: impl Fn(u64) -> bool) {
-        if !places.waiting() {
-            return;
+        if (self.values.len() > self.woken || self.ended())
+            && let Some(((), waker)) = self.receives.end(|()| Some(()))
+        {
+            self.woken += 1;
+            return Some(waker);
         }
-        // Ordering: `AcqRel`, as for the bit of a wait (module docs).
-        let old = self.slot(position).stamp.fetch_or(bit, Ordering::AcqRel);
-        if turn(old, self.ring.lap(position)) == Turn::Same && ready(old & STATE) {
-            places.wake_one();
-        }
-    }
-
-    /// The channel is closed, and each claimed slot from `head` on is taken.
-    fn ended(&self, head: u64) -> bool {
-        // Ordering: `Relaxed`: the claimed position publishes no data. A slot before it that is not
-        // taken yet keeps the channel open.
-        let tail = self.tail.0.load(Ordering::Relaxed);
-        tail & CLOSED != 0 && tail & POSITION == head
-    }
-
-    /// Closes the channel, and wakes each waiting endpoint. Gives `false` if it was closed.
-    fn close(&self, flags: u64) -> bool {
-        // Ordering: `Relaxed`: the close publishes no data. The total order of `tail` puts each
-        // claim before or after it, and the waiting words order it before the recheck of each wait
-        // (`super::ring`).
-        let first = self.tail.0.fetch_or(flags, Ordering::Relaxed) & CLOSED == 0;
-        self.senders.wake_all();
-        self.receivers.wake_all();
-        first
+        None
     }
 }
 
-#[expect(unsafe_code, reason = "a claim gives each slot to one endpoint at a time")]
-// SAFETY: a slot is its sender's from the claim to the publication, and its receiver's from the
-// claim of the read to the free. The stamp and the compare-exchanges of `tail` and `head` order
-// each handover (module docs). The values move between threads, so `T` is `Send`.
-unsafe impl<T: Send> Sync for Shared<T> {}
+impl<T> Shared<T> {
+    /// Changes the state, and then ends each wait that the new state permits to end.
+    #[inline]
+    fn change<R>(&self, change: impl FnOnce(&mut State<T>) -> R) -> R {
+        let mut state = self.state.lock();
+        let result = change(&mut state);
+        self.settle(state);
+        result
+    }
 
-/// Makes a channel of `capacity` slots, `senders` sender places, and `receivers` receiver places.
-/// It charges the slots, the places, and the shared state to `budget`, at their size in memory,
-/// before it allocates. The charge ends when each endpoint drops.
-///
-/// The capacity is at least 1 and at most 2^27. Each number of places is at least 1 and at most
-/// 2^16.
+    /// Ends each wait that `state` permits to end, and frees the lock.
+    #[inline]
+    fn settle(&self, state: Guard<'_, State<T>>) {
+        if !(state.sends.is_empty() && state.receives.is_empty()) {
+            serve(&self.state, state, State::end_wait);
+        }
+    }
+
+    fn close(&self) {
+        self.change(|state| state.closed = true);
+    }
+}
+
+/// Makes a channel of `capacity` slots. It charges the slots and the shared state to `budget`, at
+/// their size in memory, before it allocates. The charge ends when each endpoint has dropped.
 ///
 /// ```
 /// use core::num::NonZeroU64;
 ///
 /// use rsasync::capacity::Budget;
-/// use rsasync::channel::{Refused, TooManyReceivers, TryRecvError, mpmc};
+/// use rsasync::channel::{Error, TryRecvError, mpmc};
 ///
 /// let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-/// assert_eq!(mpmc::channel::<u64>(&budget, 4, 1, 0).unwrap_err(), Refused::Zero);
+/// assert_eq!(mpmc::channel::<u64>(&budget, 0).unwrap_err(), Error::Zero);
 ///
-/// let (mut sender, mut first) = mpmc::channel(&budget, 4, 1, 2)?;
-/// let mut second = first.try_clone()?;
-/// assert_eq!(first.try_clone().unwrap_err(), TooManyReceivers);
-///
+/// let (sender, first) = mpmc::channel(&budget, 4)?;
+/// let second = first.clone();
 /// sender.try_send(1)?;
 /// sender.try_send(2)?;
 /// drop(sender);
@@ -310,620 +225,433 @@ unsafe impl<T: Send> Sync for Shared<T> {}
 /// assert_eq!(first.try_recv(), Err(TryRecvError::Closed));
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
-pub fn channel<T>(
-    budget: &Budget,
-    capacity: u32,
-    senders: u32,
-    receivers: u32,
-) -> Result<(Sender<T>, Receiver<T>), Refused> {
-    if capacity == 0 || senders == 0 || receivers == 0 {
-        return Err(Refused::Zero);
-    }
-    if capacity > MAX_CAPACITY || senders > MAX_PLACES || receivers > MAX_PLACES {
-        return Err(Refused::TooLarge);
-    }
-    let size = Layout::array::<Slot<T>>(capacity as usize)
-        .ok()
-        .and_then(|slots| slots.size().checked_add(Places::size(senders)?))
-        .and_then(|size| size.checked_add(Places::size(receivers)?))
-        .and_then(|size| size.checked_add(arc_size::<Shared<T>>()))
-        .and_then(|size| u64::try_from(size).ok())
-        .ok_or(Refused::TooLarge)?;
-    let charge = budget.reserve(size).map_err(Refused::Budget)?;
+pub fn channel<T>(budget: &Budget, capacity: u32) -> Result<(Sender<T>, Receiver<T>), Error> {
+    with_join(budget, capacity, Join::Last)
+}
 
-    // Each slot is free for the claim of lap 0.
-    let slots = items(capacity, |_| Slot {
-        stamp: AtomicU64::new(stamp(0, FREE)),
-        value: UnsafeCell::new(MaybeUninit::uninit()),
-    })
-    .map_err(|_| Refused::Allocation)?;
-    // The first sender and the first receiver have place 0.
+/// [`channel`], in which each waiting receive joins the others at `join`. With [`Join::First`], a value
+/// wakes the receiver that waited last, whose memory is the warmest.
+pub(crate) fn with_join<T>(budget: &Budget, capacity: u32, join: Join) -> Result<(Sender<T>, Receiver<T>), Error> {
+    if capacity == 0 {
+        return Err(Error::Zero);
+    }
+    let capacity = usize::try_from(capacity).map_err(|_| Error::TooLarge)?;
+    let slots = capacity.checked_add(EXTRA).ok_or(Error::TooLarge)?;
+    let size = Layout::array::<T>(slots)
+        .ok()
+        .and_then(|slots| slots.size().checked_add(arc_size::<Shared<T>>()))
+        .and_then(|size| u64::try_from(size).ok())
+        .ok_or(Error::TooLarge)?;
+    let charge = budget.reserve(size).map_err(Error::Budget)?;
+    let mut values = VecDeque::new();
+    values.try_reserve_exact(slots).map_err(|_| Error::Allocation)?;
     let shared = try_arc(Shared {
-        tail: Line(AtomicU64::new(0)),
-        head: Line(AtomicU64::new(0)),
-        slots,
-        ring: Ring::new(capacity),
-        senders: Places::new(senders)?,
-        receivers: Places::new(receivers)?,
+        state: Mutex::new(State {
+            values,
+            capacity,
+            reserved: 0,
+            woken: 0,
+            closed: false,
+            senders: 1,
+            receivers: 1,
+            sends: List::new(),
+            receives: List::new(),
+            join,
+        }),
         _charge: charge,
     })
-    .map_err(|_| Refused::Allocation)?;
-    let sender = Sender {
-        shared: Arc::clone(&shared),
-        place: 0,
-    };
-    let receiver = Receiver { shared, place: 0 };
-    Ok((sender, receiver))
+    .map_err(|_| Error::Allocation)?;
+    Ok((Sender(Arc::clone(&shared)), Receiver(shared)))
 }
 
-/// Why a claim fails.
-enum Refusal {
-    Full,
-    Closed,
-}
-
-/// A sending endpoint. It has one sender place of the channel. The drop of the last sender closes
-/// the channel: the receivers get the values that are left, and then [`Closed`].
-pub struct Sender<T> {
-    shared: Arc<Shared<T>>,
-    place: u32,
-}
+/// A sending endpoint. A clone is one more sender of the channel, and allocates nothing. The drop of
+/// the last sender closes the channel: the receivers get the values that are left, and then [`Closed`].
+pub struct Sender<T>(Arc<Shared<T>>);
 
 impl<T> Sender<T> {
-    /// Makes another sender of the channel, which takes a free sender place.
-    pub fn try_clone(&self) -> Result<Self, TooManySenders> {
-        let place = self.shared.senders.take().ok_or(TooManySenders)?;
-        Ok(Self {
-            shared: Arc::clone(&self.shared),
-            place,
-        })
-    }
-
     /// Sends `value` if a slot is free and the channel is open. Otherwise the value comes back.
-    pub fn try_send(&mut self, value: T) -> Result<(), TrySendError<T>> {
-        self.try_send_shared(value, WakeOrder::Rotate)
-    }
-
-    /// [`Self::try_send`] through a shared borrow. It never waits and uses no sender place, so
-    /// several threads can send through one sender at the same time.
-    pub(crate) fn try_send_shared(&self, value: T, order: WakeOrder) -> Result<(), TrySendError<T>> {
-        self.send_now(value, order).map_err(|(refusal, value)| match refusal {
-            Refusal::Full => TrySendError::Full(value),
-            Refusal::Closed => TrySendError::Closed(value),
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+        self.0.change(|state| {
+            if state.closed {
+                return Err(TrySendError::Closed(value));
+            }
+            if !state.free() {
+                return Err(TrySendError::Full(value));
+            }
+            state.values.push_back(value);
+            Ok(())
         })
     }
 
-    /// Gives a future that waits for a free slot and then sends `value`. The future holds the
-    /// value until the send: a drop of the future drops it, and [`SendFuture::cancel`] gives it
-    /// back. A closed channel gives the value back in [`SendError`].
-    pub fn send(&mut self, value: T) -> SendFuture<'_, T> {
+    /// Gives a future that waits for a free slot and then sends `value`. The future holds the value
+    /// until the send: a drop of the future drops it, and [`SendFuture::cancel`] gives it back. A
+    /// closed channel gives the value back in [`SendError`].
+    pub fn send(&self, value: T) -> SendFuture<'_, T> {
         SendFuture {
-            sender: self,
-            value: Some(value),
-            waits: false,
+            shared: &self.0,
+            node: Node::new(Some(value)),
         }
     }
 
-    /// Waits on this thread for a free slot, and then sends `value`. A closed channel gives the
-    /// value back in [`SendError`].
+    /// Waits on this thread for a free slot, and then sends `value`. A closed channel gives the value
+    /// back.
     #[cfg(feature = "std")]
-    pub fn send_blocking(&mut self, value: T) -> Result<(), SendError<T>> {
-        let mut waits = false;
-        let mut value = value;
-        loop {
-            match self.send_step(value, &mut waits, Waiter::register_thread) {
-                Ok(result) => return result,
-                Err(back) => value = back,
-            }
-            // A wake can come before the park: the park then returns at once.
-            thread::park();
-        }
+    pub fn send_blocking(&self, value: T) -> Result<(), SendError<T>> {
+        let mut send = pin!(self.send(value));
+        block(|waker| send.as_mut().step(waker.cloned()))
     }
 
-    /// Reserves `count` free slots, which the [`Reservation`] fills and then publishes. An
-    /// accepted reservation can publish also after [`Receiver::close`].
+    /// Reserves `slots` free slots, for sends that never wait and that a drain does not refuse. It
+    /// refuses when fewer slots are free.
     ///
-    /// The reservation holds its place in the order of the channel: no receiver can pass its
-    /// slots until it ends. Thus one slow reservation stops each receiver for every sender. Fill
-    /// and publish a reservation with no wait between this call and [`Reservation::publish`].
-    pub fn try_reserve(&mut self, count: u32) -> Result<Reservation<'_, T>, ReserveError> {
-        if u64::from(count) > self.shared.ring.capacity {
-            return Err(ReserveError::TooLarge);
-        }
-        match self.claim(count) {
-            Ok(position) => Ok(Reservation {
-                sender: self,
-                position,
-                count,
-                written: 0,
-                settled: 0,
-            }),
-            Err(Refusal::Full) => Err(ReserveError::Full),
-            Err(Refusal::Closed) => Err(ReserveError::Closed),
-        }
-    }
-
-    /// Claims `count` free slots, and gives the position of the first.
-    fn claim(&self, count: u32) -> Result<u64, Refusal> {
-        let shared = &*self.shared;
-        let ring = shared.ring;
-        // Ordering: `Relaxed`: a claim publishes no data. The stamps order the slots.
-        let mut tail = shared.tail.0.load(Ordering::Relaxed);
-        'claim: loop {
-            if tail & CLOSED != 0 {
-                return Err(Refusal::Closed);
+    /// ```
+    /// use core::num::NonZeroU64;
+    ///
+    /// use rsasync::capacity::Budget;
+    /// use rsasync::channel::{ReserveError, TrySendError, mpmc};
+    ///
+    /// let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+    /// let (sender, receiver) = mpmc::channel(&budget, 2)?;
+    /// let mut reservation = sender.try_reserve(2)?;
+    /// assert_eq!(sender.try_send(9), Err(TrySendError::Full(9)));
+    ///
+    /// // Each send of a reservation is in the channel at once.
+    /// reservation.send(1)?;
+    /// assert_eq!(receiver.try_recv(), Ok(1));
+    /// // The drop gives back the slot that is left.
+    /// drop(reservation);
+    /// assert_eq!(sender.try_reserve(3).unwrap_err(), ReserveError::TooLarge);
+    /// sender.try_reserve(2)?;
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn try_reserve(&self, slots: u32) -> Result<Reservation<'_, T>, ReserveError> {
+        self.0.change(|state| {
+            let count = usize::try_from(slots).map_err(|_| ReserveError::TooLarge)?;
+            if count > state.capacity {
+                return Err(ReserveError::TooLarge);
             }
-            let position = tail & POSITION;
-            for offset in 0..u64::from(count) {
-                let slot = ring.advance(position, offset);
-                // Ordering: `Acquire` reads the release of the receive that freed the slot, so its
-                // read of the value happens before the write of this claim.
-                let stamp = shared.slot(slot).stamp.load(Ordering::Acquire);
-                if turn(stamp, ring.lap(slot)) != Turn::Same || stamp & STATE != FREE {
-                    // The slot holds a value of the lap before, or another claim took it.
-                    let fresh = shared.tail.0.load(Ordering::Relaxed);
-                    if fresh == tail {
-                        return Err(Refusal::Full);
-                    }
-                    tail = fresh;
-                    continue 'claim;
-                }
+            if state.closed {
+                return Err(ReserveError::Closed);
             }
-            let next = ring.advance(position, u64::from(count));
-            // Ordering: `Relaxed`, as above. The total order of `tail` puts the claim before or
-            // after a close.
-            match shared
-                .tail
-                .0
-                .compare_exchange_weak(tail, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => {
-                    shared.pass_on(&shared.senders, SENDER_WAITS, next, |state| state == FREE);
-                    return Ok(position);
-                }
-                Err(actual) => tail = actual,
+            if !state.sends.is_empty() || state.values.len() + state.reserved > state.capacity - count {
+                return Err(ReserveError::Full);
             }
-        }
-    }
-
-    /// Claims a slot, writes `value` into it, and publishes it.
-    fn send_now(&self, value: T, order: WakeOrder) -> Result<(), (Refusal, T)> {
-        match self.claim(1) {
-            Ok(position) => self
-                .send_claimed(position, value, order)
-                .map_err(|value| (Refusal::Closed, value)),
-            Err(refusal) => Err((refusal, value)),
-        }
-    }
-
-    /// Writes `value` into the claimed slot of `position`, and publishes it. Gives the value back
-    /// when the receivers are gone.
-    #[expect(unsafe_code, reason = "the claim gives the sender the slot until its publication")]
-    fn send_claimed(&self, position: u64, value: T, order: WakeOrder) -> Result<(), T> {
-        let shared = &*self.shared;
-        // SAFETY: the sender claimed the slot, and did not publish it.
-        unsafe { shared.write(position, value) };
-        if shared.publish(position, FULL, order) {
+            state.reserved += count;
             Ok(())
-        } else {
-            // SAFETY: the receivers are gone, and no claim follows the abort, so the sender has
-            // the only access to the slot again.
-            Err(unsafe { shared.take(position) })
-        }
+        })?;
+        Ok(Reservation {
+            shared: &self.0,
+            left: slots,
+        })
     }
 
-    /// One step of a waiting send: sends `value`, or registers with `register`, rechecks, and
-    /// gives the value back to wait for a wake.
-    fn send_step(
-        &mut self,
-        value: T,
-        waits: &mut bool,
-        register: impl FnOnce(&Waiter),
-    ) -> Result<Result<(), SendError<T>>, T> {
-        let shared = &*self.shared;
-        let result = match self.send_now(value, WakeOrder::Rotate) {
-            Err((Refusal::Full, value)) => {
-                register(shared.senders.waiter(self.place));
-                *waits = true;
-                shared.senders.wait(self.place);
-                // Ordering: `Relaxed`, as in `claim`.
-                let tail = shared.tail.0.load(Ordering::Relaxed);
-                let position = tail & POSITION;
-                // Ordering: `AcqRel`, as for the bit of a wait (module docs).
-                let stamp = shared.slot(position).stamp.fetch_or(SENDER_WAITS, Ordering::AcqRel);
-                // The slot still holds the lap before: its free wakes a waiting sender.
-                if tail & CLOSED == 0 && turn(stamp, shared.ring.lap(position)) == Turn::Previous {
-                    return Err(value);
-                }
-                match self.send_now(value, WakeOrder::Rotate) {
-                    // Another sender took the free slot. Its publication reads the bit that this
-                    // wait set, and wakes a waiting sender.
-                    Err((Refusal::Full, value)) => return Err(value),
-                    result => result,
-                }
-            }
-            result => result,
-        };
-        if *waits {
-            shared.senders.unwait(self.place, false);
-            *waits = false;
-        }
-        Ok(result.map_err(|(_, value)| SendError(value)))
+    /// Closes the channel for each sender, as [`Receiver::close`] does.
+    #[cfg(local_io)]
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
+}
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Self {
+        self.0.change(|state| state.senders += 1);
+        Self(Arc::clone(&self.0))
     }
 }
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        let shared = &*self.shared;
-        if shared.senders.release(self.place) {
-            shared.close(CLOSED);
-        }
+        self.0.change(|state| {
+            state.senders -= 1;
+            state.closed |= state.senders == 0;
+        });
     }
 }
 
-impl<T> fmt::Debug for Sender<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Sender")
-            .field("place", &self.place)
-            .finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> Sender<T>);
 
-/// A waiting send, from [`Sender::send`]. It gives `Ok(())` when a receiver can take the value,
-/// or [`SendError`] with the value when the channel is closed. A poll after that gives `Pending`.
+/// A send that waits for a free slot, from [`Sender::send`]. Pin it before you poll it, for example
+/// with `.await` or `pin!`.
 #[must_use = "a future does nothing unless you poll it"]
 pub struct SendFuture<'a, T> {
-    sender: &'a mut Sender<T>,
-    value: Option<T>,
-    waits: bool,
+    shared: &'a Shared<T>,
+    /// It holds the value until the channel takes it.
+    node: Node<Option<T>>,
 }
 
 impl<T> SendFuture<'_, T> {
-    /// Ends the send, and gives back the value if the send did not move it into the channel.
-    pub fn cancel(mut self) -> Option<T> {
-        self.value.take()
+    /// Stops the send, and gives the value back, or `None` when the value is in the channel.
+    ///
+    /// ```
+    /// use core::num::NonZeroU64;
+    /// use core::pin::pin;
+    /// use core::task::{Context, Waker};
+    ///
+    /// use rsasync::capacity::Budget;
+    /// use rsasync::channel::mpmc;
+    ///
+    /// let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+    /// let (sender, _receiver) = mpmc::channel(&budget, 1)?;
+    /// sender.try_send(1)?;
+    ///
+    /// let mut send = pin!(sender.send(2));
+    /// assert!(send.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    /// // For example, a deadline came first.
+    /// assert_eq!(send.cancel(), Some(2));
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    #[expect(unsafe_code, reason = "the node of a pinned future does not move")]
+    pub fn cancel(self: Pin<&mut Self>) -> Option<T> {
+        // SAFETY: nothing moves out of the future but the value, which no pointer of a list needs.
+        let this = unsafe { self.get_unchecked_mut() };
+        this.leave();
+        this.node.carried(Option::take).flatten()
+    }
+
+    #[expect(unsafe_code, reason = "the node is in the list of this channel or in none")]
+    fn leave(&mut self) {
+        if !self.node.idle() {
+            // SAFETY: only this channel has a list for the node.
+            drop(self.shared.change(|state| unsafe { state.sends.leave(&mut self.node) }));
+        }
+    }
+
+    /// Sends the value, or waits with `waker`. With no waker, it only looks.
+    #[expect(unsafe_code, reason = "the node of a pinned future joins the list")]
+    fn step(self: Pin<&mut Self>, waker: Option<Waker>) -> Poll<Result<(), SendError<T>>> {
+        // SAFETY: as in `cancel`.
+        let Self { shared, node } = unsafe { self.get_unchecked_mut() };
+        let mut guard = shared.state.lock();
+        let state = &mut *guard;
+        // SAFETY: only this channel has a list for the node.
+        let ended = unsafe { state.sends.take_end(node) };
+        let result = node.carried(|value| {
+            if ended && value.is_none() {
+                // The channel took the value during the wait.
+                Some(Ok(()))
+            } else if state.closed {
+                value.take().map(|value| Err(SendError(value)))
+            } else if state.free() {
+                value.take().map(|value| {
+                    state.values.push_back(value);
+                    Ok(())
+                })
+            } else {
+                None
+            }
+        });
+        let result = result.flatten();
+        // The drop of a waker comes after the end of the lock.
+        let _old = if result.is_some() {
+            None
+        } else if let Some(waker) = waker {
+            // SAFETY: the future is pinned, and its drop calls `leave`.
+            unsafe { state.sends.wait(node, Join::Last, waker) }
+        } else {
+            // A look that finds no room changes nothing that ends a wait.
+            return Poll::Pending;
+        };
+        shared.settle(guard);
+        result.map_or(Poll::Pending, Poll::Ready)
     }
 }
-
-// The future never pins its value: it moves the value into a slot.
-impl<T> Unpin for SendFuture<'_, T> {}
 
 impl<T> Future for SendFuture<'_, T> {
     type Output = Result<(), SendError<T>>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        crate::coop::poll(cx, |cx| {
-            let Some(value) = this.value.take() else {
-                return Poll::Pending;
-            };
-            match this
-                .sender
-                .send_step(value, &mut this.waits, |waiter| waiter.register(cx.waker()))
-            {
-                Ok(result) => Poll::Ready(result),
-                Err(value) => {
-                    this.value = Some(value);
-                    Poll::Pending
-                }
-            }
-        })
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        crate::coop::poll(cx, |cx| attempt(cx, |waker| self.as_mut().step(waker)))
     }
 }
 
 impl<T> Drop for SendFuture<'_, T> {
     fn drop(&mut self) {
-        if self.waits {
-            self.sender.shared.senders.unwait(self.sender.place, true);
-        }
+        self.leave();
     }
 }
 
-impl<T> fmt::Debug for SendFuture<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SendFuture").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> SendFuture<'_, T>);
 
-/// Claimed slots that the sender fills, and then publishes in one step. Only the written prefix is
-/// published. A drop with no publication drops the written values, and the receivers pass the
-/// slots.
+/// Free slots that a sender holds, from [`Sender::try_reserve`]. Its drop gives back the slots that are
+/// left.
 pub struct Reservation<'a, T> {
-    sender: &'a mut Sender<T>,
-    position: u64,
-    count: u32,
-    written: u32,
-    /// The slots that this reservation ended already.
-    settled: u32,
+    shared: &'a Shared<T>,
+    left: u32,
 }
 
 impl<T> Reservation<'_, T> {
-    /// The number of slots that are not written yet.
-    pub fn remaining(&self) -> u32 {
-        self.count - self.written
+    /// The slots that are left.
+    pub const fn left(&self) -> u32 {
+        self.left
     }
 
-    /// Writes `value` into the next slot of the reservation, or gives it back when each slot is
-    /// written.
-    #[expect(unsafe_code, reason = "the reservation claimed the slot and did not publish it")]
-    pub fn push(&mut self, value: T) -> Result<(), T> {
-        if self.written == self.count {
-            return Err(value);
+    /// Sends `value` in one of the slots. It never waits, and it works also after
+    /// [`Receiver::close`]. The value comes back in [`TrySendError::Full`] when no slot is left, and in
+    /// [`TrySendError::Closed`] when the last receiver dropped.
+    pub fn send(&mut self, value: T) -> Result<(), TrySendError<T>> {
+        if self.left == 0 {
+            return Err(TrySendError::Full(value));
         }
-        let shared = &*self.sender.shared;
-        let position = shared.ring.advance(self.position, u64::from(self.written));
-        // SAFETY: the reservation claimed the slot, and did not publish it.
-        unsafe { shared.write(position, value) };
-        self.written += 1;
-        Ok(())
-    }
-
-    /// Publishes the written values, in order, and lets the receivers pass the slots that are not
-    /// written. The publication can come after [`Receiver::close`]. If the receivers aborted the
-    /// channel, the send fails: the channel drops the written values and gives [`Aborted`].
-    pub fn publish(mut self) -> Result<(), Aborted> {
-        self.settle(true).ok_or(Aborted)
-    }
-
-    /// Ends each slot that is not ended yet: publishes the written values if `publish` is true,
-    /// and otherwise drops them. Gives `false` if the receivers are gone. A slot ends before the
-    /// drop of its value, so a drop that panics leaves the rest to the drop of the reservation.
-    #[expect(
-        unsafe_code,
-        reason = "the slots of a reservation are the sender's until each publication"
-    )]
-    fn settle(&mut self, publish: bool) -> bool {
-        let shared = &*self.sender.shared;
-        let mut received = true;
-        while self.settled < self.count {
-            let offset = self.settled;
-            let position = shared.ring.advance(self.position, u64::from(offset));
-            self.settled += 1;
-            let written = offset < self.written;
-            if written && publish {
-                if !shared.publish(position, FULL, WakeOrder::Rotate) {
-                    received = false;
-                    // SAFETY: the receivers are gone, and no claim follows the abort, so the
-                    // sender has the only access to the slot again.
-                    drop(unsafe { shared.take(position) });
-                }
-            } else {
-                // The value leaves the slot before the slot ends: after the end, a receiver can
-                // pass the slot, and another claim can write it.
-                // SAFETY: the reservation wrote the slot and did not publish it.
-                let value = written.then(|| unsafe { shared.take(position) });
-                if !shared.publish(position, SKIP, WakeOrder::Rotate) {
-                    received = false;
-                }
-                drop(value);
+        self.shared.change(|state| {
+            if state.receivers == 0 {
+                return Err(TrySendError::Closed(value));
             }
-        }
-        received
+            state.reserved -= 1;
+            state.values.push_back(value);
+            Ok(())
+        })?;
+        self.left -= 1;
+        Ok(())
     }
 }
 
 impl<T> Drop for Reservation<'_, T> {
     fn drop(&mut self) {
-        self.settle(false);
+        if self.left > 0 {
+            self.shared.change(|state| state.reserved -= self.left as usize);
+        }
     }
 }
 
 impl<T> fmt::Debug for Reservation<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reservation")
-            .field("count", &self.count)
-            .field("written", &self.written)
+            .field("left", &self.left)
             .finish_non_exhaustive()
     }
 }
 
-/// A receiving endpoint. It has one receiver place of the channel. The drop of the last receiver
-/// is the abort: it drops the values that are in the channel, and later sends fail.
-pub struct Receiver<T> {
-    shared: Arc<Shared<T>>,
-    place: u32,
-}
+/// A receiving endpoint. A clone is one more receiver, which competes for the same values, and
+/// allocates nothing. The drop of the last receiver is the abort: it drops the values that are in the
+/// channel, and later sends fail.
+pub struct Receiver<T>(Arc<Shared<T>>);
 
 impl<T> Receiver<T> {
-    /// Makes another receiver of the channel, which takes a free receiver place.
-    pub fn try_clone(&self) -> Result<Self, TooManyReceivers> {
-        let place = self.shared.receivers.take().ok_or(TooManyReceivers)?;
-        Ok(Self {
-            shared: Arc::clone(&self.shared),
-            place,
+    /// Takes the next value, if one is ready.
+    pub fn try_recv(&self) -> Result<T, TryRecvError> {
+        self.0.change(|state| {
+            state.values.pop_front().ok_or_else(|| {
+                if state.ended() {
+                    TryRecvError::Closed
+                } else {
+                    TryRecvError::Empty
+                }
+            })
         })
     }
 
-    /// Takes the next value, if one is ready. Each value goes to exactly one receiver.
-    #[expect(
-        unsafe_code,
-        reason = "the claim of a published slot gives it to this receiver until it frees it"
-    )]
-    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        let shared = &*self.shared;
-        let ring = shared.ring;
-        loop {
-            // Ordering: `Relaxed`: the stamp below orders the value.
-            let head = shared.head.0.load(Ordering::Relaxed);
-            // Ordering: `Acquire` reads the release of the publication, so the write of the value
-            // happens before its read.
-            let stamp = shared.slot(head).stamp.load(Ordering::Acquire);
-            match turn(stamp, ring.lap(head)) {
-                Turn::Same if stamp & STATE == FULL || stamp & STATE == SKIP => {
-                    let next = ring.advance(head, 1);
-                    // Ordering: `Relaxed`: the stamp orders the value, and the claim publishes no
-                    // data.
-                    if shared
-                        .head
-                        .0
-                        .compare_exchange_weak(head, next, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    if stamp & STATE == SKIP {
-                        shared.free(head);
-                        continue;
-                    }
-                    // SAFETY: the claim of the published slot gives it to this receiver, until
-                    // the free below.
-                    let value = unsafe { shared.take(head) };
-                    shared.free(head);
-                    shared.pass_on(&shared.receivers, RECEIVER_WAITS, next, |state| {
-                        state == FULL || state == SKIP
-                    });
-                    return Ok(value);
-                }
-                // Not published yet, or the slot still holds the lap before.
-                Turn::Same | Turn::Previous => {
-                    return Err(if shared.ended(head) {
-                        TryRecvError::Closed
-                    } else {
-                        TryRecvError::Empty
-                    });
-                }
-                // Another receiver took the slot.
-                Turn::Later => {}
-            }
-        }
-    }
-
-    /// Gives a future that waits for the next value. It gives [`Closed`] when the channel is
-    /// closed, and no value is left or can still come.
-    pub fn recv(&mut self) -> RecvFuture<'_, T> {
-        RecvFuture {
-            receiver: self,
-            waits: false,
-        }
-    }
-
-    /// Waits on this thread for the next value. It gives [`Closed`] when the channel is closed,
+    /// Gives a future that waits for the next value. It gives [`Closed`] when the channel is closed,
     /// and no value is left or can still come.
+    pub fn recv(&self) -> RecvFuture<'_, T> {
+        RecvFuture {
+            shared: &self.0,
+            node: Node::new(()),
+        }
+    }
+
+    /// Waits on this thread for the next value. It gives [`Closed`] when the channel is closed, and no
+    /// value is left or can still come.
     #[cfg(feature = "std")]
-    pub fn recv_blocking(&mut self) -> Result<T, Closed> {
-        let mut waits = false;
-        loop {
-            if let Some(result) = self.recv_step(&mut waits, Waiter::register_thread) {
-                return result;
-            }
-            // A wake can come before the park: the park then returns at once.
-            thread::park();
-        }
+    pub fn recv_blocking(&self) -> Result<T, Closed> {
+        let mut receive = pin!(self.recv());
+        block(|waker| receive.as_mut().step(waker.cloned()))
     }
 
-    /// The drain: later sends and reservations fail, and each pending send ends with its value.
-    /// The receivers still get each value that is in the channel or in an accepted reservation.
-    pub fn close(&mut self) {
-        self.shared.close(CLOSED);
+    /// The drain: later sends and reservations fail, and each waiting send ends with its value. The
+    /// receivers still get each value that is in the channel or that a reservation sends.
+    pub fn close(&self) {
+        self.0.close();
     }
+}
 
-    /// One step of a waiting receive: takes a value, or registers with `register` and rechecks.
-    /// Gives `None` to wait for a wake.
-    fn recv_step(&mut self, waits: &mut bool, register: impl Fn(&Waiter)) -> Option<Result<T, Closed>> {
-        if *waits {
-            self.shared.receivers.unwait(self.place, false);
-            *waits = false;
-        }
-        loop {
-            match self.try_recv() {
-                Err(TryRecvError::Empty) => {}
-                result => return Some(result.map_err(|_| Closed)),
-            }
-            let shared = &*self.shared;
-            register(shared.receivers.waiter(self.place));
-            shared.receivers.wait(self.place);
-            // Ordering: `Relaxed`, as in `try_recv`.
-            let head = shared.head.0.load(Ordering::Relaxed);
-            // Ordering: `AcqRel`, as for the bit of a wait (module docs).
-            let stamp = shared.slot(head).stamp.fetch_or(RECEIVER_WAITS, Ordering::AcqRel);
-            let pending = match turn(stamp, shared.ring.lap(head)) {
-                Turn::Same => stamp & STATE == FREE,
-                // Its free wakes a waiting receiver, which then waits on the lap of `head`.
-                Turn::Previous => true,
-                Turn::Later => false,
-            };
-            if pending && !shared.ended(head) {
-                *waits = true;
-                return None;
-            }
-            shared.receivers.unwait(self.place, false);
-        }
+impl<T> Clone for Receiver<T> {
+    fn clone(&self) -> Self {
+        self.0.change(|state| state.receivers += 1);
+        Self(Arc::clone(&self.0))
     }
 }
 
 impl<T> Drop for Receiver<T> {
-    #[expect(
-        unsafe_code,
-        reason = "after the abort, a published slot is the last receiver's, and no claim follows"
-    )]
     fn drop(&mut self) {
-        let shared = &*self.shared;
-        if !shared.receivers.release(self.place) {
-            return;
-        }
-        shared.close(CLOSED | ABORTED);
-        // Ordering: `Relaxed`: the release of each receiver place orders the claims of the other
-        // receivers before this drop. After the abort, no claim changes `tail`.
-        let head = shared.head.0.load(Ordering::Relaxed);
-        let tail = shared.tail.0.load(Ordering::Relaxed) & POSITION;
-        let mut position = head;
-        while position != tail {
-            let old = shared.change(position, stamp(0, ABANDONED), WakeOrder::Rotate);
-            if old & STATE == FULL {
-                // SAFETY: the slot holds a published value, the sender is done with it, and no
-                // receiver is left.
-                drop(unsafe { shared.take(position) });
-            }
-            position = shared.ring.advance(position, 1);
-        }
+        // The values drop with the lock free.
+        drop(self.0.change(|state| {
+            state.receivers -= 1;
+            (state.receivers == 0).then(|| {
+                state.closed = true;
+                mem::take(&mut state.values)
+            })
+        }));
     }
 }
 
-impl<T> fmt::Debug for Receiver<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Receiver")
-            .field("place", &self.place)
-            .finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> Receiver<T>);
 
-/// A waiting receive, from [`Receiver::recv`]. A drop of the future takes no value.
+/// A receive that waits for a value, from [`Receiver::recv`]. A drop of the future takes no value. Pin
+/// it before you poll it, for example with `.await` or `pin!`.
 #[must_use = "a future does nothing unless you poll it"]
 pub struct RecvFuture<'a, T> {
-    receiver: &'a mut Receiver<T>,
-    waits: bool,
+    shared: &'a Shared<T>,
+    node: Node<()>,
+}
+
+impl<T> RecvFuture<'_, T> {
+    /// Takes a value, or waits with `waker`. With no waker, it only looks.
+    #[expect(unsafe_code, reason = "the node of a pinned future joins the list")]
+    fn step(self: Pin<&mut Self>, waker: Option<Waker>) -> Poll<Result<T, Closed>> {
+        // SAFETY: nothing moves out of the future.
+        let Self { shared, node } = unsafe { self.get_unchecked_mut() };
+        let mut guard = shared.state.lock();
+        let state = &mut *guard;
+        // SAFETY: only this channel has a list for the node.
+        state.woken -= usize::from(unsafe { state.receives.take_end(node) });
+        let value = state.values.pop_front();
+        let ready = value.is_some() || state.ended();
+        // The drop of a waker comes after the end of the lock.
+        let _old = if ready {
+            // SAFETY: only this channel has a list for the node.
+            unsafe { state.receives.leave(node) }
+        } else if let Some(waker) = waker {
+            // SAFETY: the future is pinned, and its drop calls `leave`.
+            unsafe { state.receives.wait(node, state.join, waker) }
+        } else {
+            // A look that finds no value changes nothing that ends a wait.
+            return Poll::Pending;
+        };
+        shared.settle(guard);
+        if ready {
+            Poll::Ready(value.ok_or(Closed))
+        } else {
+            Poll::Pending
+        }
+    }
 }
 
 impl<T> Future for RecvFuture<'_, T> {
     type Output = Result<T, Closed>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        crate::coop::poll(cx, |cx| {
-            match this
-                .receiver
-                .recv_step(&mut this.waits, |waiter| waiter.register(cx.waker()))
-            {
-                Some(result) => Poll::Ready(result),
-                None => Poll::Pending,
-            }
-        })
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        crate::coop::poll(cx, |cx| attempt(cx, |waker| self.as_mut().step(waker)))
     }
 }
 
 impl<T> Drop for RecvFuture<'_, T> {
+    #[expect(unsafe_code, reason = "the node is in the list of this channel or in none")]
     fn drop(&mut self) {
-        if self.waits {
-            self.receiver.shared.receivers.unwait(self.receiver.place, true);
+        if !self.node.idle() {
+            let (shared, node) = (self.shared, &mut self.node);
+            // A value that woke this receive then wakes the next one.
+            // SAFETY: only this channel has a list for the node.
+            drop(shared.change(|state| unsafe {
+                state.woken -= usize::from(state.receives.take_end(node));
+                state.receives.leave(node)
+            }));
         }
     }
 }
 
-impl<T> fmt::Debug for RecvFuture<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RecvFuture").finish_non_exhaustive()
-    }
-}
+opaque!(impl<T> RecvFuture<'_, T>);
 
 #[cfg(test)]
 mod tests;

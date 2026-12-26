@@ -72,7 +72,8 @@ use core::task::{Context, Poll};
 use std::io;
 
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Cleanup, Driver, Reason, Refused, Regions};
+use crate::driver::{self, Cleanup, Completion, Consumer, Driver, Held, Reason, Refused, Regions, Want};
+use crate::memory::put;
 use crate::task::{with_driver, with_driver_task};
 
 pub mod file;
@@ -137,11 +138,18 @@ impl<'a, T> Operation<'a, T> {
     }
 }
 
+impl<T> Operation<'static, T> {
+    /// The home operation of a call of this module, with no borrow of its resource.
+    fn detached(inner: driver::Operation<'_, T>) -> Self {
+        Self::home(inner.detached())
+    }
+}
+
 impl<T> Future for Operation<'_, T> {
     type Output = Result<T, driver::Ended>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.inner).poll(cx)
+        self.inner.poll_by(Consumer::Home, cx)
     }
 }
 
@@ -177,13 +185,16 @@ impl<R> Homed<R> {
         }
     }
 
-    /// Closes the resource with `close`, whose future gets the report. A refusal gives the resource
-    /// back with its home, so its drop still closes it.
+    /// Closes the resource with `close`, whose future gets the report. After a refusal, the drop of
+    /// the resource closes it.
     fn close<T>(
         self,
         close: impl FnOnce(&mut Driver, R) -> Result<driver::Operation<'static, T>, Refused<R>>,
-    ) -> Result<Operation<'static, T>, Refused<Self>> {
-        self.end(close).map(Operation::home)
+    ) -> Result<Operation<'static, T>, Reason> {
+        match self.end(close) {
+            Ok(close) => Ok(Operation::home(close)),
+            Err(refused) => Err(refused.reason()),
+        }
     }
 
     /// Ends the resource with `end`, which takes it from the driver: a close, or a release of its
@@ -199,7 +210,7 @@ impl<R> Homed<R> {
                 drop(DropGuard::dismiss(cleanup));
                 Ok(ended)
             }
-            Err(refused) => Err(rewrap(refused, |resource| Self {
+            Err(refused) => Err(refused.map(|resource| Self {
                 resource,
                 cleanup,
                 _home,
@@ -237,7 +248,7 @@ enum Form<'a> {
     },
     /// An operation of the driver: the driver has no multishot receive, or the read direction
     /// keeps an earlier operation or its result.
-    Operation(driver::Operation<'a, io::Result<Backing>>),
+    Operation(Operation<'a, io::Result<Backing>>),
 }
 
 impl<'a> Receive<'a> {
@@ -256,7 +267,7 @@ impl<'a> Receive<'a> {
             }
             driver
                 .home_call(|driver| driver.recv_selected(reader))
-                .map(Form::Operation)
+                .map(|receive| Form::Operation(Operation::home(receive)))
         })?;
         Ok(Self {
             form,
@@ -357,7 +368,7 @@ enum Sending<'a> {
     /// The record of the stream of `home` holds the send, with no operation.
     Record { home: &'a Cleanup, done: bool },
     /// An operation of the driver.
-    Operation(driver::Operation<'a, (io::Result<usize>, Lease)>),
+    Operation(Operation<'a, (io::Result<usize>, Lease)>),
 }
 
 impl<'a> Transmit<'a> {
@@ -379,7 +390,7 @@ impl<'a> Transmit<'a> {
                 Each::Send => driver.send(writer, lease),
                 Each::Byte => driver.send_all(writer, lease),
             }
-            .map(Sending::Operation),
+            .map(|send| Sending::Operation(Operation::home(send))),
         })?;
         Ok(Self {
             form,
@@ -525,6 +536,27 @@ impl WriteHalf<'_> {
         submit(regions, |driver, regions| driver.send_vectored(write, regions)).map(Operation::home)
     }
 
+    /// Requests a zero-copy send of the bytes of `lease`, as [`TcpStream::send_zero_copy`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::send_zero_copy`].
+    #[cfg(linux_kernel)]
+    pub fn send_zero_copy(&mut self, lease: Lease) -> Result<ZeroCopy<'_>, Refused<Lease>> {
+        send_zero_copy(self.write, lease)
+    }
+
+    /// Requests a zero-copy send of the bytes of `regions`, as
+    /// [`TcpStream::send_vectored_zero_copy`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::send_zero_copy`], with the regions.
+    #[cfg(linux_kernel)]
+    pub fn send_vectored_zero_copy(&mut self, regions: Regions) -> Result<ZeroCopy<'_, Regions>, Refused<Regions>> {
+        send_vectored_zero_copy(self.write, regions)
+    }
+
     /// Ends the write direction after the sent bytes, as [`TcpStream::shutdown_write`] does.
     ///
     /// # Errors
@@ -553,6 +585,16 @@ impl WriteHalf<'_> {
         admit(self.write, lease)
     }
 
+    /// Admits `range` of a file to the send queue, as [`TcpStream::admit_file`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::admit_file`].
+    #[cfg(unix)]
+    pub fn admit_file(&mut self, range: driver::FileRange) -> Result<u64, Refused<driver::FileRange>> {
+        admit_file(self.write, range)
+    }
+
     /// The progress of the send queue, as [`TcpStream::accepted`] gives it.
     ///
     /// # Errors
@@ -575,30 +617,43 @@ impl WriteHalf<'_> {
     }
 }
 
+/// The futures of a zero-copy send on a stream: its progress, and its release with the payload.
+#[cfg(linux_kernel)]
+pub type ZeroCopy<'a, T = Lease> = (Operation<'a, io::Result<usize>>, driver::Release<T>);
+
+#[cfg(linux_kernel)]
+fn send_zero_copy(write: &mut driver::WriteHalf, lease: Lease) -> Result<ZeroCopy<'_>, Refused<Lease>> {
+    submit(lease, |driver, lease| driver.send_zero_copy(write, lease))
+        .map(|(send, release)| (Operation::home(send), release))
+}
+
+#[cfg(linux_kernel)]
+fn send_vectored_zero_copy(
+    write: &mut driver::WriteHalf,
+    regions: Regions,
+) -> Result<ZeroCopy<'_, Regions>, Refused<Regions>> {
+    submit(regions, |driver, regions| {
+        driver.send_vectored_zero_copy(write, regions)
+    })
+    .map(|(send, release)| (Operation::home(send), release))
+}
+
 /// Admits `lease` to the send queue of `write`. An admission starts no future, so it needs no
 /// home call, and the driver call is inline.
 fn admit(write: &mut driver::WriteHalf, lease: Lease) -> Result<u64, Refused<Lease>> {
     submit_any(lease, |driver, lease| driver.admit(write, lease))
 }
 
-/// Gives `write` a send queue of `limits`, charged to the budget of the owner of this thread.
-fn set_send_limits(write: &mut driver::WriteHalf, limits: driver::SendLimits) -> Result<(), Refused<()>> {
-    let size = u64::try_from(limits.size()).unwrap_or(u64::MAX);
-    let charge = match crate::task::reserve(size) {
-        Some(Ok(charge)) => charge,
-        Some(Err(_)) => return Err(Refused::new(Reason::Budget, ())),
-        None => return Err(Refused::new(Reason::NoDriver, ())),
-    };
-    submit((), |driver, ()| driver.set_send_queue(write, limits, charge))
+/// Admits `range` to the send queue of `write`, as [`admit`] admits a lease.
+#[cfg(unix)]
+fn admit_file(write: &mut driver::WriteHalf, range: driver::FileRange) -> Result<u64, Refused<driver::FileRange>> {
+    submit_any(range, |driver, range| driver.admit_file(write, range))
 }
 
-/// What a [`SendWait`] waits for.
-#[derive(Debug, Clone, Copy)]
-enum Want {
-    /// Room for a region of this many bytes.
-    Room(usize),
-    /// The acceptance of each byte up to this offset.
-    Settled(u64),
+/// Gives `write` a send queue of `limits`, charged to the budget of the owner of this thread.
+fn set_send_limits(write: &mut driver::WriteHalf, limits: driver::SendLimits) -> Result<(), Refused<()>> {
+    crate::task::with_driver_budget(|driver, budget| driver.set_send_limits(write, limits, budget))
+        .unwrap_or_else(|| Refused::err(Reason::NoDriver, ()))
 }
 
 /// The future of a wait of the send queue of a stream: [`TcpStream::room`] or
@@ -626,13 +681,55 @@ impl Future for SendWait<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let (write, want) = (&mut *this.write, this.want);
-        with_driver((), |driver, ()| match want {
-            Want::Room(len) => driver.poll_room(write, len, cx),
-            Want::Settled(end) => driver.poll_settled(write, end, cx),
-        })
-        .unwrap_or_else(|()| Poll::Ready(Err(io::ErrorKind::NotFound.into())))
+        with_driver((), |driver, ()| driver.poll_queue(this.write, this.want, cx))
+            .unwrap_or_else(|()| Poll::Ready(Err(io::ErrorKind::NotFound.into())))
     }
+}
+
+/// Polls the operation that `kept` holds, after `start` starts it when `kept` holds none. The
+/// operation stays in `kept` until it has its result, from which `make` makes the output.
+fn poll_kept<'a, T>(
+    kept: &mut Option<Completion>,
+    cx: &mut Context<'_>,
+    make: impl FnOnce(i32, &mut Held) -> Option<T>,
+    start: impl FnOnce(&mut Driver) -> Result<driver::Operation<'a, T>, Refused<()>>,
+) -> Poll<Result<T, Refused<()>>> {
+    // The output has its place here, and each layer below gives only a state.
+    let mut output = Poll::Pending;
+    let polled = crate::coop::poll(cx, |cx| {
+        with_driver_task(cx.waker(), (), |driver, polled, ()| {
+            let operation = match kept {
+                Some(operation) => operation,
+                None => match driver.home_call(start) {
+                    Ok(started) => kept.insert(started.into_completion()),
+                    Err(refused) => {
+                        put(&mut output, Poll::Ready(Err(refused)));
+                        return Poll::Ready(());
+                    }
+                },
+            };
+            let polled = operation.poll_home(driver, polled, |result, held, _| {
+                if let Some(made) = make(result, held) {
+                    put(&mut output, Poll::Ready(Ok(made)));
+                }
+            });
+            polled.map(|_| ())
+        })
+        // The driver ended or is in a turn, or the thread has none.
+        .unwrap_or(Poll::Ready(()))
+    });
+    if polled.is_ready() {
+        let reason = if kept.is_some() {
+            Reason::Resource
+        } else {
+            Reason::NoDriver
+        };
+        *kept = None;
+        if output.is_pending() {
+            put(&mut output, Poll::Ready(Refused::err(reason, ())));
+        }
+    }
+    output
 }
 
 /// A stream of `signal`, whose home is the driver of the owner of this thread, as
@@ -663,7 +760,7 @@ pub(crate) fn submit_any<V, T>(
     value: V,
     f: impl FnOnce(&mut Driver, V) -> Result<T, Refused<V>>,
 ) -> Result<T, Refused<V>> {
-    with_driver(value, f).unwrap_or_else(|value| Err(Refused::new(Reason::NoDriver, value)))
+    with_driver(value, f).unwrap_or_else(|value| Refused::err(Reason::NoDriver, value))
 }
 
 /// Calls `f` with the driver of the owner of this thread. With no driver, it gives an error of the
@@ -671,12 +768,6 @@ pub(crate) fn submit_any<V, T>(
 /// the error allocates nothing.
 fn call<T>(f: impl FnOnce(&mut Driver) -> io::Result<T>) -> io::Result<T> {
     with_driver((), |driver, ()| f(driver)).unwrap_or_else(|()| Err(io::ErrorKind::NotFound.into()))
-}
-
-/// Gives `refused` with `wrap` applied to its value.
-pub(crate) fn rewrap<T, U>(refused: Refused<T>, wrap: impl FnOnce(T) -> U) -> Refused<U> {
-    let reason = refused.reason();
-    Refused::new(reason, wrap(refused.into_inner()))
 }
 
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).

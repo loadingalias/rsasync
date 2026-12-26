@@ -4,7 +4,6 @@ use alloc::string::String;
 #[cfg(unix)]
 use alloc::task::Wake;
 use core::alloc::Layout;
-#[cfg(unix)]
 use core::assert_matches;
 use core::future::Future;
 use core::mem::{self, ManuallyDrop};
@@ -44,15 +43,15 @@ pub(crate) use super::process::windows_tests::{CREATE_NEW_PROCESS_GROUP, ROLE, c
 pub(crate) use super::process::windows_tests::{ends, role, run_role};
 use super::suite::{self, Backend};
 use super::{
-    Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Operation, OperationId, Reason, Refused,
-    SendCount, SendLimits, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket, WriteFailed,
+    Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Error, Operation, OperationId, Reason,
+    Refused, SendCount, SendLimits, Shot, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket, WriteFailed,
 };
 #[cfg(linux_kernel)]
-use super::{Call, Error, Feature, Features, Files, KEPT_BUFFERS, Route, Shot, eventfd, probe, sys};
+use super::{Call, Feature, Features, Files, KEPT_BUFFERS, Route, eventfd, probe, sys};
 #[cfg(unix)]
 use super::{Ended, PipeReader};
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, LocalPool, Release, WriteLoan};
-use crate::capacity::Budget;
+use crate::capacity::{Budget, Permit};
 #[cfg(linux_kernel)]
 use crate::uring::Ring;
 
@@ -133,21 +132,13 @@ pub(crate) fn interrupts(driver: &Driver) -> File {
 pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
 
 /// The bytes of one send that fills the socket buffers.
-#[cfg(all(
-    local_io,
-    any(linux_kernel, target_vendor = "apple", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub(crate) const FILL: usize = 64 << 20;
 
 /// Waits until the bytes that wait at `peer` stay the same for 100 ms, while the owner of the task
 /// turns: the receive window of the peer is closed, so no acknowledgment frees room in the send
 /// buffer.
-#[cfg(all(
-    local_io,
-    any(linux_kernel, target_vendor = "apple", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 pub(crate) async fn until_window_closes(peer: &std::net::TcpStream) {
     let mut probe = alloc::vec![0; FILL];
     let mut before = None;
@@ -218,6 +209,20 @@ pub(super) fn pool_budget() -> Budget {
 
 pub(super) fn driver(config: Config) -> Driver {
     Driver::new(config).expect("the test host allows io_uring")
+}
+
+/// A limit of 0, for example from a settings file, refuses the driver on each backend.
+#[test]
+fn a_limit_of_0_refuses_the_driver() {
+    let config = Config::new();
+    for config in [
+        config.submissions(0),
+        config.operations(0),
+        config.resources(0),
+        config.completions_per_turn(0),
+    ] {
+        assert_matches!(Driver::new(config), Err(Error::Config));
+    }
 }
 
 /// The read end `fd` of a pipe, which the driver then owns.
@@ -321,9 +326,20 @@ pub(super) fn drop_ready_spawn(driver: &mut Driver, command: std::process::Comma
     drive_until(driver, |driver| (!driver.busy()).then_some(())).expect("the kept child could not finish");
 }
 
+/// Check that the operation still waits for submission after a turn at its home.
+#[cfg(movable_io)]
+pub(crate) fn assert_waiting(driver: &mut Driver, id: OperationId) {
+    assert_eq!(driver.resources.driver, id.driver);
+    driver.turn().unwrap();
+    assert!(
+        driver.following.contains(&id.op),
+        "{id:?} did not wait for the earlier send"
+    );
+}
+
 /// Turns `driver` until its control keeps a completion of `id`, and gives the result of the first
 /// one. The hold stays.
-pub(super) fn held(driver: &mut Driver, id: OperationId) -> io::Result<u32> {
+pub(crate) fn held(driver: &mut Driver, id: OperationId) -> io::Result<u32> {
     let bound = Bound::new();
     loop {
         // The turn takes the completion into the control, so the look comes before each wait.
@@ -516,6 +532,19 @@ fn a_turn_enters_the_kernel_for_deferred_work_with_nothing_to_submit() {
     assert_matches!(block_on(future), Ok((Ok(1), _)));
 }
 
+/// R334: the kernel adds deferred work before it sets the flag of that work. When a driver runs the
+/// work between the two, the flag stays with no work. The loop "turn again while work remains" then
+/// still comes to its wait. It used a whole CPU until the next work.
+#[test]
+#[cfg(linux_kernel)]
+fn a_flag_of_deferred_work_that_ran_leaves_no_work_for_another_turn() {
+    let mut driver = driver(Config::new());
+    if let Some(ring) = driver.queue.ring() {
+        crate::uring::tests::flag_deferred_work(ring);
+    }
+    assert!(!driver.turn().unwrap().more());
+}
+
 /// A wake from another thread ends a wait of the home that has no completion to wait for, also
 /// when the wake comes before the wait.
 #[test]
@@ -525,6 +554,20 @@ fn a_wake_from_another_thread_ends_a_wait() {
     let waker = thread::spawn(move || wake.wake());
     driver.wait().unwrap();
     waker.join().unwrap();
+}
+
+/// The future of `block_on` can wait for another thread: its wake ends the wait of the driver.
+#[test]
+fn a_value_from_another_thread_ends_the_wait_of_block_on() {
+    let mut driver = driver(Config::new());
+    let budget = Budget::new(NonZeroU64::new(4096).unwrap());
+    let (sender, mut receiver) = crate::channel::oneshot::channel(&budget).unwrap();
+    let other = thread::spawn(move || {
+        thread::sleep(core::time::Duration::from_millis(20));
+        sender.send(7).unwrap();
+    });
+    assert_eq!(driver.block_on(receiver.recv()).unwrap(), Ok(7));
+    other.join().unwrap();
 }
 
 /// A submit to make room can take the only packet of a wake after the caller checked its work.
@@ -632,10 +675,7 @@ pub(in crate::driver) fn a_full_driver_refuses_a_submission_and_returns_its_reso
 /// back, so a log of the error shows no data of the caller.
 #[test]
 fn the_debug_of_a_refused_send_shows_its_reason_and_none_of_its_bytes() {
-    let refused = Refused {
-        reason: Reason::Queue,
-        value: Lease::from(b"secret".to_vec()),
-    };
+    let refused = Refused::new(Reason::Queue, Lease::from(b"secret".to_vec()));
     assert_eq!(alloc::format!("{refused:?}"), "Refused { reason: Queue, .. }");
 }
 
@@ -918,7 +958,7 @@ fn the_probe_finds_the_eventfd_defect_on_the_kernels_that_have_it() {
     }
     if expected == Some(true) {
         // A first wait of zero ends before the grace period of the first signal.
-        let mut ring = Ring::new(4, 8, crate::driver::Issuers::Owner).unwrap();
+        let mut ring = Ring::new(4, 8, crate::driver::Issuers::Owner, crate::uring::Entries::Narrow).unwrap();
         let wake = File::from(eventfd().unwrap());
         ring.register_eventfd(wake.as_raw_fd()).unwrap();
         let defect = probe::probe(&mut ring, &wake, core::time::Duration::ZERO).unwrap();
@@ -997,12 +1037,73 @@ fn the_waits_of_a_ring_whose_host_uses_the_wake_descriptor_do_not_spin() {
     assert!(waits <= 8, "the wait returned {waits} times in 100 ms");
 }
 
+/// R334: the owner of a ring changes how it waits with the cost of its work. After each amount of
+/// work, a wake of another thread ends its wait, and a wait with no work uses no CPU time: the
+/// owner of an idle server leaves its CPU to other work.
+#[test]
+#[cfg(linux_kernel)]
+fn an_owner_wakes_at_each_wake_and_uses_no_cpu_time_without_one() {
+    const IDLE: core::time::Duration = core::time::Duration::from_millis(2);
+    let mut driver = suite::driver(Config::new(), Backend::Kernel);
+    let clock = deadline_clock();
+    let cpu = crate::clock::ThreadClock::new().unwrap();
+    let wake = driver.wake_handle();
+    let (ask, asked) = std::sync::mpsc::channel();
+    let waker = thread::spawn(move || {
+        for () in asked {
+            wake.wake();
+        }
+    });
+    // A host can take the CPU in one round, and the clock counts that time. A wait stays in use for
+    // 256 completions, which cover three rounds.
+    let mut busy = 0;
+    for round in 0..150 {
+        for _ in 0..64 {
+            ask.send(()).unwrap();
+            let limit = deadline_after(clock, core::time::Duration::from_secs(5));
+            driver.wait_until(limit, clock).unwrap();
+            assert!(
+                !limit.is_reached(clock.now()).unwrap(),
+                "a wake of round {round} is lost"
+            );
+            while driver.turn().unwrap().more() {}
+        }
+        let deadline = deadline_after(clock, IDLE);
+        let start = cpu.now();
+        while !deadline.is_reached(clock.now()).unwrap() {
+            driver.wait_until(deadline, clock).unwrap();
+            while driver.turn().unwrap().more() {}
+        }
+        let used = core::time::Duration::from_nanos(cpu.now() - start);
+        busy = if used < IDLE / 2 { 0 } else { busy + 1 };
+        assert!(busy < 3, "round {round}: an idle wait of {IDLE:?} used {used:?}");
+    }
+    drop(ask);
+    waker.join().unwrap();
+}
+
 /// The bytes of a numbered stream from `start`: each byte is its position modulo 251, so a lost
 /// or a repeated run of bytes changes the bytes after it.
-pub(super) fn numbered(start: usize, len: usize) -> Vec<u8> {
+pub(crate) fn numbered(start: usize, len: usize) -> Vec<u8> {
     (start..start + len)
         .map(|position| u8::try_from(position % 251).expect("a remainder of 251 fits a byte"))
         .collect()
+}
+
+/// An open file of `bytes` for the file ranges. It has no name, so nothing of it stays after the
+/// test.
+#[cfg(unix)]
+pub(crate) fn unnamed_file(bytes: &[u8]) -> Arc<File> {
+    let path = std::env::temp_dir().join(format!("rsasync-range-{}", std::process::id()));
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .expect("the test makes its file");
+    std::fs::remove_file(&path).expect("the test removes the name of its file");
+    file.write_all(bytes).expect("the volume has room");
+    Arc::new(file)
 }
 
 /// A listener of the driver at `address`, with the default options.
@@ -1016,9 +1117,175 @@ fn listen(driver: &mut Driver, address: &str) -> TcpListener {
         .expect("the test host binds loopback")
 }
 
+/// A local worker and the lazy driver of block_on must agree about the pool. A host without
+/// incremental rings must still give the caller whole, independent buffers.
+#[cfg(local_io)]
+#[test]
+fn incremental_streams_on_a_local_runtime_keep_whole_slots_on_other_backends() {
+    use crate::local;
+    use crate::runtime::{ReceiveBuffers, Runtime};
+
+    let whole = ReceiveBuffers::new(NonZeroU32::new(2).unwrap(), Layout::new::<[u8; 64]>());
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .receive_buffers(whole.with_stream_regions(NonZeroU32::MIN, Layout::new::<[u8; 4096]>()))
+        .build()
+        .unwrap();
+    let worker = runtime.report().workers()[0].driver();
+    let enabled = worker.probed().contains(super::Feature::IncrementalBufferRings);
+    assert_eq!(worker.incremental_streams(), enabled);
+    runtime
+        .block_on(async {
+            let mut listener = local::TcpListener::bind("127.0.0.1:0".parse().unwrap(), TcpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let mut peer = std::net::TcpStream::connect(listener.local_addr()).unwrap();
+            let (mut stream, _) = listener.accept().unwrap().await.unwrap().unwrap();
+            peer.write_all(b"abc").unwrap();
+            let first = stream.recv_selected().unwrap().await.unwrap().unwrap();
+            peer.write_all(b"defg").unwrap();
+            let second = core::future::poll_fn(|cx| stream.poll_recv_selected(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((first.bytes(), second.bytes()), (&b"abc"[..], &b"defg"[..]));
+            if enabled {
+                assert_eq!(second.as_ptr(), first.as_ptr().wrapping_add(3));
+                assert_eq!((first.capacity(), second.capacity()), (3, 4));
+            } else {
+                assert_eq!((first.capacity(), second.capacity()), (64, 64));
+            }
+        })
+        .unwrap();
+}
+
+/// Two streams share one slot. A later write must wait for the last view, even if the first
+/// region has returned. The datagram ring makes progress independently.
+#[cfg(linux_kernel)]
+#[test]
+fn incremental_streams_never_overwrite_a_live_view_and_wake_at_its_last_drop() {
+    let mut driver = driver(Config::new().backend(super::Backend::IoUring));
+    let budget = pool_budget();
+    let pool = || LocalPool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 64]>()).unwrap();
+    let registered = driver.provide_with_regions(pool(), pool());
+    if linux_release() < (6, 12) {
+        assert_eq!(registered.unwrap_err().kind(), ErrorKind::Unsupported);
+        driver.provide(pool()).unwrap();
+        return;
+    }
+    registered.unwrap();
+    // So the budget pays for no other buffer.
+    let _rest = budget.reserve(budget.available()).unwrap();
+    assert!(driver.report().incremental_streams());
+    assert_eq!(driver.report().receives(), Shot::Single);
+    let (mut one, mut first) = connected(&mut driver, "127.0.0.1:0");
+    let (mut two, mut second) = connected(&mut driver, "127.0.0.1:0");
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    first.write_all(b"head").unwrap();
+    let receive = driver.recv_selected(&mut one).unwrap();
+    let mut head = drive(&mut driver, receive).unwrap().unwrap();
+    let start = head.as_ptr();
+    assert_eq!((head.bytes(), head.capacity()), (&b"head"[..], 4));
+    head.bytes_mut().make_ascii_uppercase();
+    second.write_all(&[7; 60]).unwrap();
+    let receive = driver.recv_selected(&mut two).unwrap();
+    let last = Lease::from(drive(&mut driver, receive).unwrap().unwrap());
+    assert_eq!(last.as_ptr(), start.wrapping_add(4));
+    assert_eq!(last.bytes(), &[7; 60]);
+    assert_eq!(head.bytes(), b"HEAD");
+    let view = last.view(..4).unwrap();
+    drop(last);
+    drop(head);
+
+    first.write_all(&[9; 64]).unwrap();
+    let mut waiting = driver.recv_selected(&mut one).unwrap();
+    drive_until_completed(&mut driver);
+    assert_eq!(view.bytes(), &[7; 4], "a live stream view must retain the slot");
+    assert!(
+        Pin::new(&mut waiting)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+
+    sender.send_to(&[3; 64], socket.local_addr()).unwrap();
+    let datagram = driver.recv_selected_from(&mut socket).unwrap();
+    let (facts, whole) = drive(&mut driver, datagram).unwrap().unwrap();
+    assert!(!facts.truncated);
+    assert_eq!(whole.bytes(), &[3; 64]);
+    sender.send_to(b"next", socket.local_addr()).unwrap();
+    let datagram = driver.recv_selected_from(&mut socket).unwrap();
+    drive_until_completed(&mut driver);
+    drop(whole);
+    let (_, whole) = drive(&mut driver, datagram).unwrap().unwrap();
+    assert_eq!(whole.bytes(), b"next");
+
+    waiting.cancel();
+    let error = drive(&mut driver, waiting).unwrap().unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ECANCELED));
+    let mut waiting = driver.recv_selected(&mut one).unwrap();
+    waits_for_a_buffer(&mut driver, &mut waiting);
+    let release = thread::spawn(move || drop(view));
+    let next = drive(&mut driver, waiting).unwrap().unwrap();
+    release.join().unwrap();
+    assert_eq!((next.as_ptr(), next.bytes()), (start, &[9; 64][..]));
+}
+
+/// An abandoned region comes before later bytes. EOF and teardown leave the retained prefix
+/// and its charge with the caller, even with a large unused suffix in the ring.
+#[cfg(linux_kernel)]
+#[test]
+fn incremental_streams_preserve_a_dropped_receive_through_eof_and_teardown() {
+    let budget = Budget::new(NonZeroU64::new(128 << 10).unwrap());
+    let whole = LocalPool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 64]>()).unwrap();
+    let streams = LocalPool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 65536]>()).unwrap();
+    let mut driver = driver(Config::new().backend(super::Backend::IoUring));
+    if linux_release() < (6, 12) {
+        driver.provide(whole).unwrap();
+        drop(streams);
+    } else {
+        driver.provide_with_regions(whole, streams).unwrap();
+    }
+    let incremental = driver.report().incremental_streams();
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    peer.write_all(b"prefix").unwrap();
+    let receive = driver.recv_selected(&mut stream).unwrap();
+    drive_until_completed(&mut driver);
+    drop(receive);
+    let receive = driver.recv_selected(&mut stream).unwrap();
+    let prefix = drive(&mut driver, receive).unwrap().unwrap();
+    assert_eq!(prefix.bytes(), b"prefix");
+    let address = prefix.as_ptr();
+    let view = incremental.then(|| Lease::from(prefix));
+    peer.write_all(b"body").unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    let receive = driver.recv_selected(&mut stream).unwrap();
+    let body = drive(&mut driver, receive).unwrap().unwrap();
+    assert_eq!(body.bytes(), b"body");
+    if incremental {
+        assert_eq!(body.as_ptr(), address.wrapping_add(6));
+        assert_eq!(body.capacity(), 4);
+    }
+    drop(body);
+    let receive = driver.recv_selected(&mut stream).unwrap();
+    let eof = drive(&mut driver, receive).unwrap().unwrap();
+    assert!(eof.bytes().is_empty());
+    drop(eof);
+    driver.teardown().unwrap();
+    if let Some(view) = view {
+        assert_eq!(view.bytes(), b"prefix");
+        assert!(budget.bound() - budget.available() >= 65536);
+        drop(view);
+    }
+    assert_eq!(budget.available(), budget.bound());
+}
+
 /// A stream of the driver that a listener at `address` accepted, and its peer. The listener is
 /// closed.
-fn connected(driver: &mut Driver, address: &str) -> (TcpStream, std::net::TcpStream) {
+pub(super) fn connected(driver: &mut Driver, address: &str) -> (TcpStream, std::net::TcpStream) {
     let mut listener = listen(driver, address);
     let peer = std::net::TcpStream::connect(listener.local_addr()).expect("the peer connects");
     let accept = driver.accept(&mut listener).expect("the test driver has room");
@@ -1043,6 +1310,8 @@ fn the_bytes_of_a_stream_cross_its_multishot_receive_in_order_through_its_bound_
     driver
         .provide(LocalPool::new(&budget, NonZeroU32::new(KEPT_BUFFERS * 2).unwrap(), slot).unwrap())
         .unwrap();
+    // So the budget pays for no other buffer.
+    let _rest = budget.reserve(budget.available()).unwrap();
     let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
     let sent = numbered(0, 64 * 48);
     let first = driver.recv_selected(&mut stream).unwrap();
@@ -1111,6 +1380,8 @@ fn a_stream_that_closes_gives_the_buffers_that_it_kept_to_the_ring_again() {
     driver
         .provide(LocalPool::new(&budget, NonZeroU32::new(KEPT_BUFFERS).unwrap(), slot).unwrap())
         .unwrap();
+    // So the budget pays for no other buffer.
+    let _rest = budget.reserve(budget.available()).unwrap();
     // The bytes of each stream fill each slot of the pool: they are in the socket before the
     // first receive, so each slot gets 64 of them.
     let sent = numbered(0, 64 * KEPT_BUFFERS as usize);
@@ -1162,25 +1433,23 @@ fn the_multishot_receive_never_writes_a_buffer_that_a_caller_holds() {
     assert_eq!(held.bytes(), [0xa5; 64]);
 }
 
-/// Whether the kernel of the host frees the file of an emptied place of a file table at once, also
-/// while other operations of the table run: Linux 6.13 and later, where each file of the table has
-/// its own count of references. The version is the expectation of the probe of the ring, which
-/// tests the release itself.
+/// The expected capabilities of the test host. The driver probes the operations themselves.
 #[cfg(linux_kernel)]
-pub(in crate::driver) fn kernel_frees_a_removed_file_at_once() -> bool {
+fn linux_release() -> (u32, u32) {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("Linux gives its release");
     let mut numbers = release.split(['.', '-']).map(|number| number.trim().parse::<u32>());
     let version = (numbers.next(), numbers.next());
     let (Some(Ok(major)), Some(Ok(minor))) = version else {
         panic!("the release {release:?} starts with its version")
     };
-    (major, minor) >= (6, 13)
+    (major, minor)
 }
 
 /// The files that a ring with `Files::Registered` names on the kernel of the host.
 #[cfg(linux_kernel)]
 pub(in crate::driver) fn registered_files() -> Files {
-    if kernel_frees_a_removed_file_at_once() {
+    // Linux 6.13 gives each file its own reference count. Removal releases its descriptor at once.
+    if linux_release() >= (6, 13) {
         Files::Registered
     } else {
         Files::Plain
@@ -1248,7 +1517,6 @@ fn reset(driver: &mut Driver, peer: std::net::TcpStream) {
 
 /// Whether `future` is still pending after turns of `driver`, which give each completion that the
 /// backend posted to its future.
-#[cfg(target_os = "windows")]
 pub(in crate::driver) fn waits<F: Future + Unpin>(driver: &mut Driver, future: &mut F) -> bool {
     for _ in 0..10 {
         driver.turn().expect("a turn of the test driver works");
@@ -1559,8 +1827,8 @@ pub(in crate::driver) fn a_send_of_each_byte_sends_each_byte_also_after_its_drop
 }
 
 /// A send of each byte that a reset of the connection ends after some bytes gives the exact count
-/// of the bytes that went, in a [`WriteFailed`]. When its future dropped, the write direction fails,
-/// and the next send gives that count.
+/// of the bytes that went, in a [`WriteFailed`], and the kind of the kernel error. When its future
+/// dropped, the write direction fails, and the next send gives that count and that kind.
 #[cfg(unix)]
 pub(in crate::driver) fn a_send_of_each_byte_that_a_reset_ends_gives_the_count_of_the_bytes_that_went(
     backend: Backend,
@@ -1595,6 +1863,13 @@ pub(in crate::driver) fn a_send_of_each_byte_that_a_reset_ends_gives_the_count_o
             panic!("the send gives the count of the bytes that went: {failed}");
         };
         assert!(0 < went && went < 64 << 20, "the send sent all or nothing: {went}");
+        assert!(
+            matches!(
+                failed.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+            ),
+            "{failed:?}"
+        );
         let close = driver.close(stream).unwrap();
         drive(&mut driver, close).unwrap();
     }
@@ -1658,7 +1933,6 @@ pub(in crate::driver) fn two_dropped_sends_and_a_third_send_run_in_start_order(b
 }
 
 /// A lease of 4096 numbered bytes from `start`, whose release records "released" in `log`.
-#[cfg(linux_kernel)]
 fn recorded_lease(log: &Log, start: usize) -> Lease {
     let mut loan = WriteLoan::new(recorded(log, 4096));
     assert_eq!(loan.fill_from(&numbered(start, 4096)), 4096);
@@ -1742,6 +2016,83 @@ pub(in crate::driver) fn an_explicit_cancel_of_a_send_gives_its_progress_and_kee
         reader.join().unwrap() == numbered(0, filled + 4096),
         "the peer read other bytes"
     );
+}
+
+/// Eight completion slots can hold eight MORE results. The ninth descriptor arrives with the
+/// terminal result. A full resource table and an abandoned accept must preserve all nine.
+#[cfg(linux_kernel)]
+#[test]
+fn multishot_accept_preserves_every_peer_at_the_bound_and_closes_unclaimed_connections() {
+    const BURST: usize = 9;
+    let mut driver = driver(
+        Config::new()
+            .backend(super::Backend::IoUring)
+            .accepts(Shot::Multi)
+            .submissions(4)
+            .operations(4)
+            .resources(2)
+            .completions_per_turn(1),
+    );
+    let multi = linux_release() >= (6, 10);
+    assert_eq!(
+        driver.report().accepts(),
+        if multi { Shot::Multi } else { Shot::Single }
+    );
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        let mut listener = listen(&mut driver, address);
+        let local = listener.local_addr();
+        let connect = || std::net::TcpStream::connect(local).unwrap();
+        let clients: Vec<_> = (0..BURST + 4).map(|_| connect()).collect();
+        let first = driver.accept(&mut listener).unwrap();
+        let (held, peer) = drive(&mut driver, first).unwrap().unwrap();
+        assert_eq!(peer, clients[0].local_addr().unwrap());
+
+        let pending = driver.accept(&mut listener).unwrap();
+        driver.turn().unwrap();
+        drop(pending);
+        let full = driver.accept(&mut listener).unwrap();
+        assert_eq!(
+            drive(&mut driver, full).unwrap().unwrap_err().kind(),
+            ErrorKind::OutOfMemory
+        );
+        let close = driver.close(held).unwrap();
+        drive(&mut driver, close).unwrap();
+        for (index, client) in clients.iter().enumerate().skip(1) {
+            let next = driver.accept(&mut listener).unwrap();
+            if multi && index <= BURST + 1 {
+                assert_eq!(
+                    driver.queue.unsubmitted(),
+                    u32::from(index > BURST),
+                    "every accepted connection must remain at the bound"
+                );
+            }
+            let (stream, peer) = drive(&mut driver, next).unwrap().unwrap();
+            assert_eq!(
+                peer,
+                client.local_addr().unwrap(),
+                "every accepted connection must remain at the bound"
+            );
+            let close = driver.close(stream).unwrap();
+            drive(&mut driver, close).unwrap();
+        }
+
+        // Leave both the abandoned result and the rest of a shorter burst to listener close.
+        let mut peers = [connect(), connect(), connect(), connect()];
+        let first = driver.accept(&mut listener).unwrap();
+        let (stream, _) = drive(&mut driver, first).unwrap().unwrap();
+        let close = driver.close(stream).unwrap();
+        drive(&mut driver, close).unwrap();
+        let next = driver.accept(&mut listener).unwrap();
+        drive_until_completed(&mut driver);
+        drop(next);
+        let close = driver.close_listener(listener).unwrap();
+        drive(&mut driver, close).unwrap();
+        let end = if multi { peers.len() } else { 2 };
+        for peer in &mut peers[1..end] {
+            peer.set_read_timeout(Some(WAIT_MAX)).unwrap();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
+    }
 }
 
 /// An accept whose future drops after the kernel accepted a connection leaves it with the
@@ -2321,7 +2672,6 @@ fn bind_and_listen_run_on_the_ring_exactly_where_the_report_gives_the_ring() {
     let ring = driver.report().route(Call::Bind) == Route::Ring;
     for address in ["127.0.0.1:0", "[::1]:0"] {
         let mut bind = driver.bind(address.parse().unwrap(), TcpOptions::default()).unwrap();
-        let id = hold(&mut driver, &bind);
         let unsubmitted = driver.queue.unsubmitted();
         let mut listener = match Pin::new(&mut bind).poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(listener) => {
@@ -2330,6 +2680,7 @@ fn bind_and_listen_run_on_the_ring_exactly_where_the_report_gives_the_ring() {
             }
             Poll::Pending => {
                 assert!(ring && unsubmitted == 2, "the bind used the ring that lacks it");
+                let id = hold(&mut driver, &bind);
                 // The bind posts no completion when it succeeds, and the listen posts 0.
                 assert_eq!(posted(&mut driver, id).unwrap(), 0, "the ring did not bind and listen");
                 drive(&mut driver, bind).unwrap().unwrap()
@@ -2349,6 +2700,1164 @@ fn udp(driver: &mut Driver, address: &str, options: UdpOptions) -> UdpSocket {
     drive(driver, bind)
         .expect("the driver runs")
         .expect("the test host binds loopback")
+}
+
+/// Keep the first notice until after the second send and its release. A failed result with MORE
+/// has the same lifetime as a successful one. A copy on loopback still needs its notice. Each
+/// release gives its own lease, and the driver does not drop it.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn zero_copy_udp_releases_each_lease_at_its_notice_and_close_waits_for_the_last(
+    backend: Backend,
+) {
+    let mut driver = suite::driver(
+        Config::new().delivery(Delivery::Controlled).completions_per_turn(1),
+        backend,
+    );
+    let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let mut receiver = udp(&mut driver, "127.0.0.1:0", METADATA);
+    let (first, second) = (Log::default(), Log::default());
+    let mut one = Datagram::new(recorded_lease(&first, 0), receiver.local_addr());
+    one.ecn = Some(Ecn::Ect0);
+    let (send, mut release) = driver.send_to_zero_copy(&mut sender, one).unwrap();
+    let id = send.id();
+    driver
+        .control()
+        .unwrap()
+        .fail(id, &io::Error::from_raw_os_error(ECANCELED))
+        .unwrap();
+    drive(&mut driver, send).unwrap().unwrap_err();
+    assert!(taken(&first).is_empty(), "released at the failed send result");
+    driver.control().unwrap().hold(id).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut release).poll(&mut cx).is_pending());
+
+    let two = Datagram::new(recorded_lease(&second, 4096), receiver.local_addr());
+    let (send, other) = driver.send_to_zero_copy(&mut sender, two).unwrap();
+    assert_eq!(
+        driver.queue.unsubmitted(),
+        1,
+        "the first notice blocked the second submission"
+    );
+    // The kernel posts the send result first. The caller can take its release first.
+    let (usage, lease) = drive(&mut driver, other).unwrap();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
+    assert_eq!(usage, super::SendUsage::Copied);
+    assert!(
+        taken(&second).is_empty(),
+        "the driver dropped a lease that its release gives"
+    );
+    drop(lease);
+    assert_eq!(taken(&second), ["released"]);
+    let (received, bytes) = receive(&mut driver, &mut receiver, 4096);
+    assert_eq!(received.metadata.ecn, Some(Ecn::Ect0));
+    assert!(bytes == numbered(0, 4096));
+    assert!(receive(&mut driver, &mut receiver, 4096).1 == numbered(4096, 4096));
+
+    let mut close = driver.close_udp(sender).unwrap();
+    driver.turn().unwrap();
+    assert!(Pin::new(&mut close).poll(&mut cx).is_pending());
+    assert!(taken(&first).is_empty());
+    driver.control().unwrap().deliver(id).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().pending_releases(), 0);
+    let (usage, lease) = drive(&mut driver, release).unwrap();
+    assert_eq!(usage, super::SendUsage::Copied);
+    assert!(taken(&first).is_empty());
+    drop(lease);
+    assert_eq!(taken(&first), ["released"]);
+    driver.control().unwrap().repeat(id).unwrap();
+    driver.turn().unwrap();
+    driver.teardown().unwrap();
+    assert!(taken(&first).is_empty() && taken(&second).is_empty());
+}
+
+/// A UDP close ends at its deadline even when a notice is late. Neither a budget refusal nor
+/// that deadline frees the lease. The notice still returns it once, with no TCP reset.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn a_udp_close_reports_a_late_release_without_reusing_its_buffer(backend: Backend) {
+    let config = Config::new()
+        .delivery(Delivery::Controlled)
+        .completions_per_turn(1)
+        .drain_limit(core::time::Duration::from_millis(100), crate::time::Suspend::Pauses);
+    let mut driver = suite::driver(config, backend);
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let log = Log::default();
+    let datagram = Datagram::new(recorded_lease(&log, 0), socket.local_addr());
+    let (send, release) = driver.send_to_zero_copy(&mut socket, datagram).unwrap();
+    let id = send.id();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
+    driver.control().unwrap().hold(id).unwrap();
+    drop(release);
+    let close = driver.close_udp(socket).unwrap();
+    driver.relieve(1);
+    let deadline = driver.turn().unwrap().deadline().expect("the close has its limit");
+    let clock = deadline_clock();
+    while !deadline.is_reached(clock.now()).unwrap() {
+        driver.wait_until(deadline, clock).unwrap();
+    }
+    assert_eq!(drive(&mut driver, close).unwrap().pending_releases(), 1);
+    assert!(taken(&log).is_empty());
+    driver.control().unwrap().deliver(id).unwrap();
+    let report = driver.teardown().unwrap();
+    assert_eq!((report.detached(), report.resets()), (0, 0));
+    assert_eq!(taken(&log), ["released"]);
+}
+
+/// A send that the kernel refuses with ENOBUFS cannot consume extra receive pool slots.
+#[cfg(linux_kernel)]
+#[test]
+fn a_refused_send_leaves_the_provided_ring_at_its_original_depth() {
+    let mut driver = driver(Config::new().delivery(Delivery::Controlled));
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let pool = LocalPool::new(&budget, NonZeroU32::new(512).unwrap(), Layout::new::<[u8; 64]>()).unwrap();
+    driver.provide(pool).unwrap();
+    let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
+    let before = driver.selected.as_ref().unwrap().depth;
+    assert!(before < 512, "the ring needs room to grow");
+    let send = driver.send(&mut stream, Lease::from(b"data".to_vec())).unwrap();
+    driver
+        .control()
+        .unwrap()
+        .fail(send.id(), &io::Error::from_raw_os_error(super::tcp::ENOBUFS))
+        .unwrap();
+    assert_eq!(
+        drive(&mut driver, send).unwrap().0.unwrap_err().raw_os_error(),
+        Some(super::tcp::ENOBUFS)
+    );
+    assert_eq!(driver.selected.as_ref().unwrap().depth, before);
+}
+
+/// A send that waits for a dropped send has no kernel request. Its cancel gives the buffer back
+/// immediately, through its release. Teardown must still drain the dropped send, and the driver
+/// drops the lease of a dropped release.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn zero_copy_udp_cancellation_before_submission_needs_no_notice(backend: Backend) {
+    let mut driver = suite::driver(Config::new().delivery(Delivery::Controlled), backend);
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let peer = socket.local_addr();
+    let (first, waiting) = (Log::default(), Log::default());
+    let (send, report) = driver
+        .send_to_zero_copy(&mut socket, Datagram::new(recorded_lease(&first, 0), peer))
+        .unwrap();
+    let id = hold(&mut driver, &send);
+    drop((send, report));
+    assert_eq!(held(&mut driver, id).unwrap(), 4096);
+    let (send, report) = driver
+        .send_to_zero_copy(&mut socket, Datagram::new(recorded_lease(&waiting, 1), peer))
+        .unwrap();
+    assert_eq!(driver.queue.unsubmitted(), 0);
+    send.cancel();
+    drive(&mut driver, send).unwrap().unwrap_err();
+    let (usage, lease) = drive(&mut driver, report).unwrap();
+    assert_eq!(usage, super::SendUsage::NoNotice);
+    assert!(lease.bytes() == numbered(1, 4096) && taken(&waiting).is_empty());
+    drop(lease);
+    assert_eq!(taken(&waiting), ["released"]);
+    assert!(taken(&first).is_empty());
+    driver.teardown().unwrap();
+    assert_eq!(taken(&first), ["released"]);
+    assert!(taken(&waiting).is_empty());
+}
+
+/// Neither a failed send nor an empty datagram can consume the ID of the next payload.
+#[cfg(linux_kernel)]
+#[test]
+fn epoll_counts_only_udp_sends_that_transfer_data() {
+    let mut driver = driver(
+        Config::new()
+            .backend(super::Backend::Epoll)
+            .require(Feature::ZeroCopySend),
+    );
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        let mut socket = udp(&mut driver, address, UdpOptions::default());
+        let peer = socket.local_addr();
+        let mut missing = Datagram::new(Lease::from(b"unsent".to_vec()), peer);
+        missing.destination = None;
+        let (send, release) = driver.send_to_zero_copy(&mut socket, missing).unwrap();
+        drive(&mut driver, send).unwrap().unwrap_err();
+        let (usage, lease) = drive(&mut driver, release).unwrap();
+        assert_eq!((usage, lease.bytes()), (super::SendUsage::NoNotice, &b"unsent"[..]));
+        for (bytes, expected) in [
+            (&b""[..], super::SendUsage::NoNotice),
+            (&b"next"[..], super::SendUsage::Copied),
+        ] {
+            let datagram = Datagram::new(Lease::from(bytes.to_vec()), peer);
+            let (send, release) = driver.send_to_zero_copy(&mut socket, datagram).unwrap();
+            assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
+            let (usage, lease) = drive(&mut driver, release).unwrap();
+            assert_eq!((usage, lease.bytes()), (expected, bytes));
+            assert_eq!(receive(&mut driver, &mut socket, 16).1, bytes);
+        }
+        let close = driver.close_udp(socket).unwrap();
+        assert_eq!(drive(&mut driver, close).unwrap().pending_releases(), 0);
+    }
+}
+
+/// A descriptor that has sent before adoption has no known starting ID.
+#[cfg(linux_kernel)]
+#[test]
+fn epoll_returns_the_lease_for_a_copy_send_after_raw_descriptor_transfer() {
+    let mut driver = driver(Config::new().backend(super::Backend::Epoll));
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    let (send, release) = driver
+        .send_zero_copy(&mut stream, Lease::from(b"one".to_vec()))
+        .unwrap();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 3);
+    let (_, lease) = drive(&mut driver, release).unwrap();
+    let fd = driver.release_stream(stream).unwrap();
+    let mut stream = driver.adopt_stream(fd).unwrap();
+    let refused = driver.send_zero_copy(&mut stream, lease).unwrap_err();
+    assert_eq!(refused.reason(), Reason::Unsupported);
+    let send = driver.send(&mut stream, refused.into_inner()).unwrap();
+    assert_eq!(drive(&mut driver, send).unwrap().0.unwrap(), 3);
+    let mut received = [0; 6];
+    peer.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"oneone");
+}
+
+/// A driver with one slot can still send the refused datagram normally. The release reservation
+/// must roll back when there is no room for the send.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_udp_refusal_keeps_the_datagram_and_the_ordinary_send_slot() {
+    for backend in [super::Backend::IoUring, super::Backend::Epoll] {
+        let mut driver = driver(Config::new().backend(backend).operations(1));
+        let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+        let log = Log::default();
+        let datagram = Datagram::new(recorded_lease(&log, 0), socket.local_addr());
+        let refused = driver.send_to_zero_copy(&mut socket, datagram).unwrap_err();
+        assert_eq!(refused.reason(), Reason::Operations);
+        assert!(taken(&log).is_empty());
+        let send = driver.send_to(&mut socket, refused.into_inner()).unwrap();
+        assert_eq!(drive(&mut driver, send).unwrap().0.unwrap(), 1);
+        assert_eq!(taken(&log), ["released"]);
+        assert!(receive(&mut driver, &mut socket, 4096).1 == numbered(0, 4096));
+    }
+}
+
+/// A view uses the registered iovec at its byte offset. The last slot cannot return to the pool
+/// before its notice. Remove the kernel registration before a second submission to prove that
+/// the send really uses the index. An ordinary send would succeed.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_udp_keeps_a_registered_view_until_its_own_notice() {
+    let mut driver = driver(
+        Config::new()
+            .files(Files::Registered)
+            .delivery(Delivery::Controlled)
+            .completions_per_turn(1),
+    );
+    let mut socket = udp(&mut driver, "[::1]:0", UdpOptions::default());
+    let address = socket.local_addr();
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let pages = super::FilePool::new(&budget, NonZeroU32::MIN, Layout::from_size_align(4096, 4096).unwrap()).unwrap();
+    let mut pool = driver.register_file_pool(pages).unwrap();
+    let datagram = |slot| {
+        let mut loan = WriteLoan::new(slot);
+        loan.fill_from(b"-fixed");
+        Datagram::new(Lease::from(loan.into_inner()).view(1..).unwrap(), address)
+    };
+    let (send, release) = driver
+        .send_to_zero_copy(&mut socket, datagram(pool.acquire().unwrap()))
+        .unwrap();
+    let id = send.id();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
+    driver.control().unwrap().hold(id).unwrap();
+    assert_eq!(receive(&mut driver, &mut socket, 16).1, b"fixed");
+    assert_eq!(
+        driver.unregister_file_pool().unwrap_err().kind(),
+        ErrorKind::ResourceBusy
+    );
+    assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
+    driver.control().unwrap().deliver(id).unwrap();
+    assert_eq!(drive(&mut driver, release).unwrap().0, super::SendUsage::Copied);
+
+    let (send, release) = driver
+        .send_to_zero_copy(&mut socket, datagram(pool.acquire().unwrap()))
+        .unwrap();
+    driver.queue.ring().unwrap().unregister_pool().unwrap();
+    const EFAULT: i32 = 14;
+    assert_eq!(
+        drive(&mut driver, send).unwrap().unwrap_err().raw_os_error(),
+        Some(EFAULT)
+    );
+    drive(&mut driver, release).unwrap();
+    drop(pool);
+    assert_eq!(budget.available(), budget.bound());
+    driver.teardown().unwrap();
+}
+
+/// The second send of a stream starts after the first send result, before the first notice. A
+/// failed result with MORE keeps its lease until its notice. Each release gives the lease of its
+/// own send. The peer reads the numbered bytes in order. A stream with a pending notice keeps its
+/// slot: the release of the stream refuses, and the close returns while the notice is pending.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn zero_copy_stream_sends_keep_their_order_and_each_release_gives_its_lease_at_its_notice(
+    backend: Backend,
+) {
+    let mut driver = suite::driver(
+        Config::new().delivery(Delivery::Controlled).completions_per_turn(1),
+        backend,
+    );
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    let (first, second) = (Log::default(), Log::default());
+    let (send, mut release) = driver.send_zero_copy(&mut stream, recorded_lease(&first, 0)).unwrap();
+    let id = send.id();
+    driver
+        .control()
+        .unwrap()
+        .fail(id, &io::Error::from_raw_os_error(ECANCELED))
+        .unwrap();
+    drive(&mut driver, send).unwrap().unwrap_err();
+    assert!(taken(&first).is_empty(), "the failed send result dropped the lease");
+    driver.control().unwrap().hold(id).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut release).poll(&mut cx).is_pending(),
+        "released at the send result"
+    );
+
+    let (send, other) = driver
+        .send_zero_copy(&mut stream, recorded_lease(&second, 4096))
+        .unwrap();
+    assert_eq!(
+        driver.queue.unsubmitted(),
+        1,
+        "the first notice blocked the second submission"
+    );
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 4096);
+    let mut received = std::vec![0; 8192];
+    peer.read_exact(&mut received).unwrap();
+    assert!(received == numbered(0, 8192), "the peer read other bytes");
+    let (usage, lease) = drive(&mut driver, other).unwrap();
+    assert_eq!(usage, super::SendUsage::Copied);
+    assert!(lease.bytes() == numbered(4096, 4096) && taken(&second).is_empty());
+    drop(lease);
+    assert_eq!(taken(&second), ["released"]);
+
+    let refused = driver
+        .release_stream(stream)
+        .expect_err("the stream waits for a release notice");
+    assert_eq!(refused.reason(), Reason::Busy);
+    let close = driver.close(refused.into_inner()).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().sent(), SendCount::Settled);
+    assert!(
+        Pin::new(&mut release).poll(&mut cx).is_pending(),
+        "the close released the lease before its notice"
+    );
+    driver.control().unwrap().deliver(id).unwrap();
+    let (usage, lease) = drive(&mut driver, release).unwrap();
+    assert_eq!(usage, super::SendUsage::Copied);
+    assert!(lease.bytes() == numbered(0, 4096) && taken(&first).is_empty());
+    drop(lease);
+    assert_eq!(taken(&first), ["released"]);
+    driver.control().unwrap().repeat(id).unwrap();
+    driver.turn().unwrap();
+    driver.teardown().unwrap();
+    assert!(taken(&first).is_empty() && taken(&second).is_empty());
+}
+
+/// A zero-copy send that waits for a dropped send has no kernel request. Its cancel gives the
+/// lease back immediately, through its release, and the stream stays usable. Teardown drains the
+/// dropped send, and the driver drops the lease of a dropped release.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn zero_copy_stream_cancellation_before_submission_gives_the_lease_back(backend: Backend) {
+    let mut driver = suite::driver(Config::new().delivery(Delivery::Controlled), backend);
+    let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
+    let (first, waiting) = (Log::default(), Log::default());
+    let (send, release) = driver.send_zero_copy(&mut stream, recorded_lease(&first, 0)).unwrap();
+    let id = hold(&mut driver, &send);
+    drop((send, release));
+    assert_eq!(held(&mut driver, id).unwrap(), 4096);
+    let (send, release) = driver.send_zero_copy(&mut stream, recorded_lease(&waiting, 1)).unwrap();
+    assert_eq!(driver.queue.unsubmitted(), 0);
+    send.cancel();
+    let cancelled = drive(&mut driver, send).unwrap().unwrap_err();
+    assert_eq!(cancelled.raw_os_error(), Some(ECANCELED));
+    let (usage, lease) = drive(&mut driver, release).unwrap();
+    assert_eq!(usage, super::SendUsage::NoNotice);
+    assert!(lease.bytes() == numbered(1, 4096) && taken(&waiting).is_empty());
+    drop(lease);
+    assert_eq!(taken(&waiting), ["released"]);
+    assert!(taken(&first).is_empty());
+    driver.teardown().unwrap();
+    assert_eq!(taken(&first), ["released"]);
+}
+
+/// A dropped zero-copy send that sends only part of its bytes fails the write direction, as a
+/// dropped copy send does: the next send gives the count. The release still gives the whole lease,
+/// after the peer read the bytes that went.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn a_dropped_partial_zero_copy_send_fails_the_write_direction_with_its_count(backend: Backend) {
+    // Below the default locked-memory limit of 8 MiB, and above the largest send buffer of Linux.
+    const LEN: usize = 6 << 20;
+    let mut driver = suite::driver(Config::new().delivery(Delivery::Controlled), backend);
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    let (send, release) = driver
+        .send_zero_copy(&mut stream, Lease::from(numbered(0, LEN)))
+        .unwrap();
+    let id = hold(&mut driver, &send);
+    drop(send);
+    let sent = usize::try_from(posted(&mut driver, id).unwrap()).unwrap();
+    assert!(0 < sent && sent < LEN, "the send sent all or nothing: {sent}");
+    driver.turn().unwrap();
+
+    let next = driver.send(&mut stream, Lease::from(b"next".to_vec())).unwrap();
+    let failed = drive(&mut driver, next).unwrap().0.unwrap_err();
+    assert_eq!(
+        WriteFailed::of(&failed).map(WriteFailed::sent),
+        Some(SendCount::Sent(sent))
+    );
+    let mut received = std::vec![0; sent];
+    peer.read_exact(&mut received).unwrap();
+    assert!(received == numbered(0, sent), "the peer read other bytes");
+    let (_, lease) = drive(&mut driver, release).unwrap();
+    assert_eq!(lease.initialized(), LEN);
+    let close = driver.close(stream).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().sent(), SendCount::Settled);
+    driver.teardown().unwrap();
+}
+
+/// A vectored zero-copy send goes as one message, in the order of its regions. Its release gives
+/// the regions.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn a_vectored_zero_copy_send_goes_in_order_and_its_release_gives_the_regions(backend: Backend) {
+    let mut driver = suite::driver(Config::new().delivery(Delivery::Controlled), backend);
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    let (send, release) = driver
+        .send_vectored_zero_copy(&mut stream, regions(0, &[100, 4096, 7]))
+        .unwrap();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 4203);
+    let mut received = std::vec![0; 4203];
+    peer.read_exact(&mut received).unwrap();
+    assert!(received == numbered(0, 4203), "the peer read other bytes");
+    let (usage, regions) = drive(&mut driver, release).unwrap();
+    assert_eq!(usage, super::SendUsage::Copied);
+    let bytes: Vec<u8> = regions
+        .leases()
+        .iter()
+        .flat_map(|lease| lease.bytes())
+        .copied()
+        .collect();
+    assert!(bytes == numbered(0, 4203), "the release gave other regions");
+    driver.teardown().unwrap();
+}
+
+/// A stream send from a slot of the registered pool uses the registered buffer at its byte offset.
+/// The slot cannot return to the pool before its notice, so the next send waits for that charge.
+/// Remove the kernel registration before a second submission to prove that the send uses the
+/// index. An ordinary send would succeed.
+#[cfg(linux_kernel)]
+#[test]
+fn zero_copy_stream_keeps_a_registered_view_until_its_own_notice() {
+    let mut driver = driver(
+        Config::new()
+            .files(Files::Registered)
+            .delivery(Delivery::Controlled)
+            .completions_per_turn(1),
+    );
+    let (mut stream, mut peer) = connected(&mut driver, "[::1]:0");
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let pages = super::FilePool::new(&budget, NonZeroU32::MIN, Layout::from_size_align(4096, 4096).unwrap()).unwrap();
+    let mut pool = driver.register_file_pool(pages).unwrap();
+    let view = |slot| {
+        let mut loan = WriteLoan::new(slot);
+        loan.fill_from(b"-fixed");
+        Lease::from(loan.into_inner()).view(1..).unwrap()
+    };
+    let (send, release) = driver
+        .send_zero_copy(&mut stream, view(pool.acquire().unwrap()))
+        .unwrap();
+    let id = send.id();
+    assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 5);
+    driver.control().unwrap().hold(id).unwrap();
+    let mut received = [0; 5];
+    peer.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"fixed");
+    assert_eq!(
+        driver.unregister_file_pool().unwrap_err().kind(),
+        ErrorKind::ResourceBusy
+    );
+    assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
+    driver.control().unwrap().deliver(id).unwrap();
+    assert_eq!(drive(&mut driver, release).unwrap().0, super::SendUsage::Copied);
+
+    let (send, release) = driver
+        .send_zero_copy(&mut stream, view(pool.acquire().unwrap()))
+        .unwrap();
+    driver.queue.ring().unwrap().unregister_pool().unwrap();
+    const EFAULT: i32 = 14;
+    assert_eq!(
+        drive(&mut driver, send).unwrap().unwrap_err().raw_os_error(),
+        Some(EFAULT)
+    );
+    drive(&mut driver, release).unwrap();
+    drop(pool);
+    assert_eq!(budget.available(), budget.bound());
+    driver.teardown().unwrap();
+}
+
+/// A reset cannot retire registered pages. Each late notice returns just its own slot, even
+/// when the second notice comes first and both release futures have dropped.
+#[cfg(linux_kernel)]
+#[test]
+fn a_reset_keeps_each_registered_slot_until_its_own_late_notice() {
+    let config = Config::new()
+        .files(Files::Registered)
+        .delivery(Delivery::Controlled)
+        .completions_per_turn(1)
+        .drain_limit(core::time::Duration::ZERO, crate::time::Suspend::Pauses);
+    let mut driver = driver(config);
+    let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let pages = super::FilePool::new(
+        &budget,
+        NonZeroU32::new(2).unwrap(),
+        Layout::from_size_align(4096, 4096).unwrap(),
+    )
+    .unwrap();
+    let mut pool = driver.register_file_pool(pages).unwrap();
+    let [(first, _), (second, address)] = [1, 2].map(|marker| {
+        let mut page = WriteLoan::new(pool.acquire().unwrap());
+        let address = page.as_mut_ptr();
+        page.fill_from(&[marker; 4096]);
+        let (send, release) = driver
+            .send_zero_copy(&mut stream, Lease::from(page.into_inner()))
+            .unwrap();
+        let id = send.id();
+        drop(release);
+        assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 4096);
+        driver.control().unwrap().hold(id).unwrap();
+        (id, address)
+    });
+    let close = driver.close(stream).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().pending_releases(), 2);
+    driver.turn().unwrap();
+    assert_eq!(driver.detached.resets, 1);
+    assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
+    driver.control().unwrap().deliver(second).unwrap();
+    turn_until(&mut driver, "the second registered page", |driver| {
+        !driver.table.awaits_notice(second.op)
+    });
+    let returned = pool.acquire().unwrap();
+    assert_eq!(returned.as_ptr(), address.cast_const());
+    assert_eq!(
+        driver.unregister_file_pool().unwrap_err().kind(),
+        ErrorKind::ResourceBusy
+    );
+    assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
+    driver.control().unwrap().deliver(first).unwrap();
+    turn_until(&mut driver, "the first registered page", |driver| {
+        !driver.table.awaits_notice(first.op)
+    });
+    drop((returned, pool));
+    driver.teardown().unwrap();
+    assert_eq!(budget.available(), budget.bound());
+}
+
+/// A stream to `address` of this host and its peer on one driver. The stream asks for a send
+/// buffer of 256 KiB. With `receive_buffer`, the peer has that receive buffer: the smallest one
+/// takes few bytes while the peer reads none, and the kernel then moves its bytes slowly. With the
+/// default limits of Debian 12, the send buffer holds about 120 KiB for such a peer.
+#[cfg(linux_kernel)]
+fn stream_to_a_receiver(driver: &mut Driver, address: IpAddr, receive_buffer: Option<u32>) -> (TcpStream, TcpStream) {
+    let options = TcpOptions {
+        receive_buffer,
+        ..TcpOptions::default()
+    };
+    let bind = driver.bind(core::net::SocketAddr::new(address, 0), options).unwrap();
+    let mut listener = drive(driver, bind).unwrap().unwrap();
+    let large = TcpOptions {
+        send_buffer: Some(256 << 10),
+        ..TcpOptions::default()
+    };
+    let connect = driver.connect(listener.local_addr(), large).unwrap();
+    let accept = driver.accept(&mut listener).unwrap();
+    let (peer, _) = drive(driver, accept).unwrap().unwrap();
+    let stream = drive(driver, connect).unwrap().unwrap();
+    let close = driver.close_listener(listener).unwrap();
+    drive(driver, close).unwrap();
+    (stream, peer)
+}
+
+/// A stream and its peer on one driver, with two zero-copy sends of 4096 bytes whose release
+/// notices wait for the peer: the peer has the smallest receive buffer and reads no byte, and a
+/// copy send of 64 KiB before them holds the send queue. The peer gets a numbered stream.
+#[cfg(linux_kernel)]
+fn stream_with_two_pending_notices(
+    driver: &mut Driver,
+    logs: [&Log; 2],
+) -> (TcpStream, TcpStream, [super::Release; 2]) {
+    const FILL: usize = 64 << 10;
+    let (mut stream, peer) = stream_to_a_receiver(driver, IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), Some(1));
+    let fill = driver.send(&mut stream, Lease::from(numbered(0, FILL))).unwrap();
+    assert_eq!(
+        drive(driver, fill).unwrap().0.unwrap(),
+        FILL,
+        "the send queue is too small"
+    );
+    let mut releases = [0, 1].map(|index| {
+        let lease = recorded_lease(logs[index], FILL + index * 4096);
+        let (send, release) = driver.send_zero_copy(&mut stream, lease).unwrap();
+        assert_eq!(drive(driver, send).unwrap().unwrap(), 4096);
+        release
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    for release in &mut releases {
+        assert!(
+            Pin::new(release).poll(&mut cx).is_pending(),
+            "a notice preceded the burst end"
+        );
+    }
+    (stream, peer, releases)
+}
+
+/// The close of a stream returns while its peer reads no byte and two release notices wait. The
+/// peer then reads each byte and the end of the stream, and each notice releases its lease with
+/// no reset.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn a_close_with_pending_notices_returns_and_the_peer_reads_each_byte_then_the_end(
+    backend: Backend,
+) {
+    const SENT: usize = (64 << 10) + 8192;
+    let mut driver = suite::driver(Config::new(), backend);
+    let (first, second) = (Log::default(), Log::default());
+    let (stream, mut peer, [mut one, two]) = stream_with_two_pending_notices(&mut driver, [&first, &second]);
+    let close = driver.close(stream).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().sent(), SendCount::Settled);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut one).poll(&mut cx).is_pending(),
+        "the close released a lease"
+    );
+    assert!(
+        driver.turn().unwrap().deadline().is_some(),
+        "the detached stream has no drain limit"
+    );
+
+    let mut received = Vec::new();
+    loop {
+        let receive = driver
+            .recv(&mut peer, Backing::from(Vec::with_capacity(65536)))
+            .unwrap();
+        let (count, buffer) = drive(&mut driver, receive).unwrap();
+        if count.unwrap() == 0 {
+            break;
+        }
+        received.extend_from_slice(buffer.bytes());
+    }
+    assert!(received == numbered(0, SENT), "the peer read other bytes");
+    for (release, log) in [(one, &first), (two, &second)] {
+        drop(drive(&mut driver, release).unwrap());
+        assert_eq!(taken(log), ["released"]);
+    }
+    assert_eq!(driver.turn().unwrap().deadline(), None);
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (1, 0));
+}
+
+/// The first turn after the drain limit resets a detached stream whose peer reads no byte, and
+/// each notice then releases its lease. The turn before it reports the limit as its deadline.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn the_drain_limit_resets_a_detached_stream_and_its_notices_release_the_leases(backend: Backend) {
+    const LIMIT: core::time::Duration = core::time::Duration::from_millis(500);
+    let clock = deadline_clock();
+    let mut driver = suite::driver(Config::new().drain_limit(LIMIT, crate::time::Suspend::Pauses), backend);
+    let (first, second) = (Log::default(), Log::default());
+    let (stream, _peer, [mut one, two]) = stream_with_two_pending_notices(&mut driver, [&first, &second]);
+    let before = clock.now();
+    let close = driver.close(stream).unwrap();
+    drive(&mut driver, close).unwrap();
+    let after = clock.now();
+    let deadline = driver
+        .turn()
+        .unwrap()
+        .deadline()
+        .expect("the detached stream has a drain limit");
+    // The limit counts from the close, which is between the two readings.
+    let earliest = crate::time::Deadline::at(before.checked_add(LIMIT).unwrap());
+    assert!(
+        earliest.is_reached(deadline.instant()).unwrap()
+            && deadline.is_reached(after.checked_add(LIMIT).unwrap()).unwrap(),
+        "the deadline is not the drain limit after the close"
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut one).poll(&mut cx).is_pending(),
+        "released before the drain limit"
+    );
+    assert!(taken(&first).is_empty() && taken(&second).is_empty());
+
+    // Nothing but the limit ends the wait for the first release.
+    for (release, log) in [(one, &first), (two, &second)] {
+        drop(driver.block_on(release).unwrap().unwrap());
+        assert!(deadline.is_reached(clock.now()).unwrap());
+        assert_eq!(taken(log), ["released"]);
+    }
+    assert_eq!(driver.turn().unwrap().deadline(), None);
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (1, 1));
+}
+
+/// Teardown waits for no peer. It resets a detached stream and a stream that is still open, each
+/// with two release notices that wait, and it returns after their notices.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn teardown_resets_each_stream_that_waits_for_a_release_notice(backend: Backend) {
+    let mut driver = suite::driver(Config::new(), backend);
+    let logs: [Log; 4] = core::array::from_fn(|_| Log::default());
+    let (closed, _peer, _releases) = stream_with_two_pending_notices(&mut driver, [&logs[0], &logs[1]]);
+    let (_open, _other, _waiting) = stream_with_two_pending_notices(&mut driver, [&logs[2], &logs[3]]);
+    let close = driver.close(closed).unwrap();
+    drive(&mut driver, close).unwrap();
+    assert!(logs.iter().all(|log| taken(log).is_empty()));
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (2, 2));
+    for log in &logs {
+        assert_eq!(taken(log), ["released"]);
+    }
+}
+
+/// A budget refusal of a send queue is budget pressure. It resets detached streams, oldest first,
+/// until the payloads of their pending releases hold the bytes of the refused charge. A small
+/// charge resets only the oldest stream, and a charge above each payload resets each stream. The
+/// admission still refuses. No drain limit ends a wait here: the bound of a wait fails the test.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn a_budget_refusal_resets_detached_streams_oldest_first_until_their_payloads_hold_the_charge(
+    backend: Backend,
+) {
+    /// A budget with no room refuses the send queue of `regions` regions on `stream`.
+    fn refuse(driver: &mut Driver, stream: &mut TcpStream, regions: NonZeroU16) {
+        let limits = SendLimits {
+            regions,
+            ..SendLimits::default()
+        };
+        let refused = driver
+            .set_send_limits(stream, limits, &Budget::new(NonZeroU64::MIN))
+            .unwrap_err();
+        assert_eq!(refused.reason(), Reason::Budget);
+    }
+
+    let mut driver = suite::driver(Config::new().drain_limit(NEVER, crate::time::Suspend::Pauses), backend);
+    let logs: [[Log; 2]; 3] = Default::default();
+    // Each stream holds 8192 bytes in two payloads, and the streams close in this order.
+    let [(_first, oldest), (_second, mut next), (_third, newest)] = logs.each_ref().map(|[first, last]| {
+        let (stream, peer, releases) = stream_with_two_pending_notices(&mut driver, [first, last]);
+        let close = driver.close(stream).unwrap();
+        drive(&mut driver, close).unwrap();
+        (peer, releases)
+    });
+    let (mut open, _peer) = connected(&mut driver, "127.0.0.1:0");
+    let released = |driver: &mut Driver, releases: [super::Release; 2], logs: &[Log; 2]| {
+        for (release, log) in releases.into_iter().zip(logs) {
+            drop(drive(driver, release).unwrap());
+            assert_eq!(taken(log), ["released"]);
+        }
+    };
+
+    // The queue of one region needs less memory than the 8192 bytes of the oldest stream.
+    refuse(&mut driver, &mut open, NonZeroU16::MIN);
+    released(&mut driver, oldest, &logs[0]);
+    driver.turn().unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut next[0]).poll(&mut cx).is_pending(),
+        "a small charge reset more than the oldest stream"
+    );
+    // The queue of the most regions needs more memory than both streams hold.
+    refuse(&mut driver, &mut open, NonZeroU16::MAX);
+    released(&mut driver, next, &logs[1]);
+    released(&mut driver, newest, &logs[2]);
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (3, 3));
+}
+
+/// Close after two sends. Release only the first before the drain limit.
+#[cfg(linux_kernel)]
+fn partly_released_stream(driver: &mut Driver, logs: &[Log; 2]) -> (TcpStream, super::Release, crate::time::Deadline) {
+    // The kernel links the notices of two zero-copy sends in one packet buffer of 64 KiB, and
+    // they then come together. So the stream holds 16 KiB, the first zero-copy send, 64 KiB, and
+    // the second one: two packet buffers have them.
+    const HEAD: usize = 16 << 10;
+    const GAP: usize = 64 << 10;
+    let (mut stream, mut peer) = stream_to_a_receiver(driver, IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), Some(1));
+    let copy = |driver: &mut Driver, stream: &mut TcpStream, start: usize, len: usize| {
+        let send = driver.send(stream, Lease::from(numbered(start, len))).unwrap();
+        assert_eq!(
+            drive(driver, send).unwrap().0.unwrap(),
+            len,
+            "the send buffer is too small"
+        );
+    };
+    let zero_copy = |driver: &mut Driver, stream: &mut TcpStream, log: &Log, start: usize| {
+        let (send, release) = driver.send_zero_copy(stream, recorded_lease(log, start)).unwrap();
+        assert_eq!(drive(driver, send).unwrap().unwrap(), 4096);
+        release
+    };
+    copy(driver, &mut stream, 0, HEAD);
+    let one = zero_copy(driver, &mut stream, &logs[0], HEAD);
+    copy(driver, &mut stream, HEAD + 4096, GAP);
+    let last = zero_copy(driver, &mut stream, &logs[1], HEAD + 4096 + GAP);
+    let close = driver.close(stream).unwrap();
+    drive(driver, close).unwrap();
+    assert!(taken(&logs[0]).is_empty(), "a release came before the peer read a byte");
+    let first = driver
+        .turn()
+        .unwrap()
+        .deadline()
+        .expect("the detached stream has a drain limit");
+
+    // The peer reads 64 KiB: each byte of the packet buffer of the first zero-copy send, and
+    // no byte of the second one, which is the last 4096 bytes of the stream.
+    let mut left = 64 << 10;
+    while left > 0 {
+        let receive = driver
+            .recv(&mut peer, Backing::from(Vec::with_capacity(left.min(65536))))
+            .unwrap();
+        let count = drive(driver, receive).unwrap().0.unwrap();
+        assert!(count > 0, "the peer saw an early end of stream");
+        left -= count;
+    }
+    drop(drive(driver, one).unwrap());
+    assert_eq!(taken(&logs[0]), ["released"]);
+    assert!(
+        !first.is_reached(deadline_clock().now()).unwrap(),
+        "the release came after the first limit"
+    );
+    (peer, last, first)
+}
+
+#[cfg(linux_kernel)]
+fn pass_drain_limit(driver: &mut Driver, limit: crate::time::Deadline) -> Option<crate::time::Deadline> {
+    let clock = deadline_clock();
+    while !limit.is_reached(clock.now()).unwrap() {
+        driver.wait_until(limit, clock).unwrap();
+    }
+    driver.turn().unwrap().deadline()
+}
+
+/// A detached stream that gets a release before its drain limit keeps its connection, and gets a
+/// new limit. With no release for one full limit, the driver resets it, and the last release
+/// comes with no peer.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn a_release_before_the_drain_limit_gives_a_detached_stream_a_new_limit(backend: Backend) {
+    const LIMIT: core::time::Duration = core::time::Duration::from_millis(500);
+    let mut driver = suite::driver(Config::new().drain_limit(LIMIT, crate::time::Suspend::Pauses), backend);
+    let logs = Default::default();
+    let (_peer, mut last, first) = partly_released_stream(&mut driver, &logs);
+    let second = pass_drain_limit(&mut driver, first).expect("a stream with a release gets a new limit");
+    assert!(second != first && first.is_reached(second.instant()).unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut last).poll(&mut cx).is_pending(),
+        "the driver reset the stream at its first limit"
+    );
+    // No release comes before the new limit, so the driver resets the stream there.
+    assert_eq!(pass_drain_limit(&mut driver, second), None);
+    drop(drive(&mut driver, last).unwrap());
+    assert_eq!(taken(&logs[1]), ["released"]);
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (1, 1));
+}
+
+/// The younger stream has the earlier deadline after renewal. Pressure must still reset
+/// the older stream first. Its last lease waits for its notice even after the refusal.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn pressure_resets_the_oldest_stream_after_its_deadline_renews(backend: Backend) {
+    const LIMIT: core::time::Duration = core::time::Duration::from_millis(500);
+    let mut driver = suite::driver(Config::new().drain_limit(LIMIT, crate::time::Suspend::Pauses), backend);
+    let older = Default::default();
+    let (mut peer, last, first) = partly_released_stream(&mut driver, &older);
+    let younger: [Log; 2] = Default::default();
+    let (other, _other_peer, releases) = stream_with_two_pending_notices(&mut driver, [&younger[0], &younger[1]]);
+    // Separate the deadlines so the second stream cannot expire in the pressure check.
+    let clock = deadline_clock();
+    let halfway = deadline_after(clock, LIMIT / 2);
+    while !halfway.is_reached(clock.now()).unwrap() {
+        driver.wait_until(halfway, clock).unwrap();
+    }
+    let before = deadline_after(clock, LIMIT);
+    let close = driver.close(other).unwrap();
+    assert_eq!(drive(&mut driver, close).unwrap().pending_releases(), 2);
+    let after = deadline_after(clock, LIMIT);
+    assert!(!first.is_reached(clock.now()).unwrap());
+    let next = pass_drain_limit(&mut driver, first).unwrap();
+    assert!(before.is_reached(next.instant()).unwrap() && next.is_reached(after.instant()).unwrap());
+    let limits = SendLimits::default();
+    let refusal = driver
+        .set_send_limits(&mut peer, limits, &Budget::new(NonZeroU64::MIN))
+        .unwrap_err();
+    assert_eq!(refusal.reason(), Reason::Budget);
+    assert!(taken(&older[1]).is_empty());
+    drop(drive(&mut driver, last).unwrap());
+    assert_eq!(taken(&older[1]), ["released"]);
+    assert_eq!(driver.turn().unwrap().deadline(), Some(next));
+    assert_eq!(driver.detached.resets, 1);
+    drop(releases);
+    assert!(younger.iter().all(|log| taken(log).is_empty()));
+    assert_eq!(driver.teardown().unwrap().resets(), 2);
+    for log in &younger {
+        assert_eq!(taken(log), ["released"]);
+    }
+}
+
+/// An address of this host that is not a loopback address: the source of its default route. The
+/// connect of a UDP socket sends no packet.
+#[cfg(linux_kernel)]
+fn host() -> IpAddr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("the test host binds UDP");
+    socket
+        .connect("192.0.2.1:9")
+        .expect("the test host has a default route");
+    let address = socket.local_addr().expect("a connected socket has an address").ip();
+    assert!(!address.is_loopback(), "the test host has no address but loopback");
+    address
+}
+
+/// A stream to `address` of this host with a send queue, and its peer, which has the smallest
+/// receive buffer and reads no byte. The queue gets 64 KiB in small regions, then a region of
+/// 8192 bytes with the release hook of `log`, then one small region. The kernel takes each
+/// byte into the send buffer, so each send of the queue ended. The regions hold a numbered stream.
+#[cfg(linux_kernel)]
+fn queue_with_a_large_region(driver: &mut Driver, address: IpAddr, log: &Log) -> (TcpStream, TcpStream) {
+    const SMALL: usize = 4096;
+    const FILL: usize = 64 << 10;
+    let (mut stream, peer) = stream_to_a_receiver(driver, address, Some(1));
+    let limits = SendLimits {
+        zero_copy_bytes_min: NonZeroUsize::new(LARGE_REGION),
+        ..SendLimits::default()
+    };
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    driver.set_send_limits(&mut stream, limits, &budget).unwrap();
+    // Keep the prefix below the threshold on each call. One large gather can fill the
+    // kernel send buffer before the region under test reaches the kernel.
+    for start in (0..FILL).step_by(SMALL) {
+        let end = driver.admit(&mut stream, Lease::from(numbered(start, SMALL))).unwrap();
+        turn_until(driver, "the small region", |driver| accepted(driver, &stream) == end);
+    }
+    let mut region = WriteLoan::new(recorded(log, LARGE_REGION));
+    assert_eq!(region.fill_from(&numbered(FILL, LARGE_REGION)), LARGE_REGION);
+    driver.admit(&mut stream, Lease::from(region.into_inner())).unwrap();
+    let end = driver
+        .admit(&mut stream, Lease::from(numbered(FILL + LARGE_REGION, SMALL)))
+        .unwrap();
+    assert_eq!(end, QUEUED_WITH_A_LARGE_REGION as u64);
+    turn_until(driver, "each admitted byte", |driver| accepted(driver, &stream) == end);
+    (stream, peer)
+}
+
+/// The bytes of the large region of [`queue_with_a_large_region`], and of each of its regions.
+#[cfg(linux_kernel)]
+const LARGE_REGION: usize = 8192;
+#[cfg(linux_kernel)]
+const QUEUED_WITH_A_LARGE_REGION: usize = (64 << 10) + LARGE_REGION + 4096;
+
+/// The send queue sends a region of at least `SendLimits::zero_copy_bytes_min` alone with a zero-copy
+/// send, and the region drops at its release notice, not at its send result. The progress then counts
+/// its bytes. The next send of the queue does not wait for that notice. The peer reads the bytes of
+/// each form in order.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn the_send_queue_sends_a_large_region_with_a_zero_copy_send_and_drops_it_at_its_release(
+    backend: Backend,
+) {
+    let mut driver = suite::driver(Config::new(), backend);
+    let log = Log::default();
+    let (stream, mut peer) = queue_with_a_large_region(&mut driver, host(), &log);
+    let released = |driver: &mut Driver| {
+        let progress = driver.accepted(&stream).unwrap();
+        // The kernel of one host can copy at the receive, and then sets its flag.
+        progress.zero_copy_bytes + progress.copied_bytes
+    };
+    // The kernel took each byte, also of the region after the large one. The peer read no byte,
+    // so the release of the large region waits.
+    turn_a_while(&mut driver);
+    assert_eq!(released(&mut driver), 0);
+    assert!(
+        taken(&log).is_empty(),
+        "the large region dropped before its release notice"
+    );
+    let mut received = Vec::new();
+    while received.len() < QUEUED_WITH_A_LARGE_REGION {
+        let receive = driver
+            .recv(&mut peer, Backing::from(Vec::with_capacity(65536)))
+            .unwrap();
+        let (count, buffer) = drive(&mut driver, receive).unwrap();
+        assert!(count.unwrap() > 0, "the stream ended early");
+        received.extend_from_slice(buffer.bytes());
+    }
+    assert!(
+        received == numbered(0, QUEUED_WITH_A_LARGE_REGION),
+        "the peer read other bytes"
+    );
+    turn_until(&mut driver, "the release of the large region", |driver| {
+        released(driver) > 0
+    });
+    assert_eq!(released(&mut driver), LARGE_REGION as u64);
+    assert_eq!(taken(&log), ["released"]);
+    let close = driver.close(stream).unwrap();
+    drive(&mut driver, close).unwrap();
+    let teardown = driver.teardown().unwrap();
+    assert_eq!((teardown.detached(), teardown.resets()), (0, 0));
+}
+
+/// Sixteen small regions reach the threshold together. A send holds each lease until the
+/// notice unless its charge was refused. Both paths must deliver the same bytes in order.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn a_gathered_send_keeps_each_lease_until_release_and_copies_on_budget_refusal(backend: Backend) {
+    const FILL: usize = 1;
+    const GATHER: usize = 65536;
+    for room in [true, false] {
+        // The first byte waits for its result as the other regions enter the queue. The
+        // gathered send and its notice then end on separate turns, even on a fast peer.
+        let mut driver = suite::driver(
+            Config::new().delivery(Delivery::Controlled).completions_per_turn(1),
+            backend,
+        );
+        let (mut stream, mut peer) = stream_to_a_receiver(&mut driver, host(), None);
+        let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+        let limits = SendLimits {
+            regions: NonZeroU16::new(17).unwrap(),
+            bytes: NonZeroUsize::new(FILL + GATHER).unwrap(),
+            zero_copy_bytes_min: NonZeroUsize::new(GATHER),
+        };
+        driver.set_send_limits(&mut stream, limits, &budget).unwrap();
+        let _full = (!room).then(|| budget.reserve(budget.available()).unwrap());
+        let before = budget.available();
+        driver.admit(&mut stream, Lease::from(numbered(0, FILL))).unwrap();
+        let log = Log::default();
+        for offset in (FILL..FILL + GATHER).step_by(4096) {
+            driver.admit(&mut stream, recorded_lease(&log, offset)).unwrap();
+        }
+        turn_until(&mut driver, "the gathered send result", |driver| {
+            let progress = driver.accepted(&stream).unwrap();
+            assert!(progress.error.is_none(), "{progress:?}");
+            progress.bytes == (FILL + GATHER) as u64
+        });
+        assert_eq!(taken(&log).len(), if room { 0 } else { 16 });
+        assert_eq!(budget.available() < before, room);
+        assert_eq!(driver.table.has_releases(), room);
+        let mut received = Vec::new();
+        while received.len() < FILL + GATHER {
+            let read = driver
+                .recv(&mut peer, Backing::from(Vec::with_capacity(GATHER)))
+                .unwrap();
+            let (count, bytes) = drive(&mut driver, read).unwrap();
+            assert!(count.unwrap() > 0);
+            received.extend_from_slice(bytes.bytes());
+        }
+        assert!(received == numbered(0, FILL + GATHER));
+        turn_until(&mut driver, "the last release", |driver| !driver.table.has_releases());
+        assert_eq!(taken(&log).len(), if room { 16 } else { 0 });
+        assert_eq!(budget.available(), before);
+        assert_eq!(driver.teardown().unwrap().resets(), 0);
+    }
+}
+
+/// A large region that the buffers of both sockets do not hold goes in several zero-copy sends:
+/// the queue sends the rest of a region that went in part before each later region. The peer
+/// reads each byte in order, and the region drops one time, after its last release.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn the_send_queue_sends_the_rest_of_a_large_region_that_went_in_part(backend: Backend) {
+    const REGION: usize = 1 << 20;
+    const TAIL: usize = 4096;
+    let mut driver = suite::driver(Config::new(), backend);
+    let log = Log::default();
+    // The peer has the default receive buffer and reads no byte before the check of the part.
+    let (mut stream, mut peer) = stream_to_a_receiver(&mut driver, host(), None);
+    let limits = SendLimits {
+        bytes: NonZeroUsize::new(2 * REGION).unwrap(),
+        zero_copy_bytes_min: NonZeroUsize::new(LARGE_REGION),
+        ..SendLimits::default()
+    };
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    driver.set_send_limits(&mut stream, limits, &budget).unwrap();
+    let mut region = WriteLoan::new(recorded(&log, REGION));
+    assert_eq!(region.fill_from(&numbered(0, REGION)), REGION);
+    driver.admit(&mut stream, Lease::from(region.into_inner())).unwrap();
+    let end = driver.admit(&mut stream, Lease::from(numbered(REGION, TAIL))).unwrap();
+    turn_a_while(&mut driver);
+    let part = accepted(&mut driver, &stream);
+    assert!(
+        part > 0 && part < REGION as u64,
+        "the send buffer took {part} bytes of the region, not a part"
+    );
+    let mut received = Vec::new();
+    while received.len() < REGION + TAIL {
+        let receive = driver
+            .recv(&mut peer, Backing::from(Vec::with_capacity(65536)))
+            .unwrap();
+        let (count, buffer) = drive(&mut driver, receive).unwrap();
+        assert!(count.unwrap() > 0, "the stream ended early");
+        received.extend_from_slice(buffer.bytes());
+    }
+    assert!(received == numbered(0, REGION + TAIL), "the peer read other bytes");
+    assert_eq!(accepted(&mut driver, &stream), end);
+    let mut released = Vec::new();
+    turn_until(&mut driver, "the release of the region", |_| {
+        released.extend(taken(&log));
+        !released.is_empty()
+    });
+    turn_a_while(&mut driver);
+    released.extend(taken(&log));
+    assert_eq!(released, ["released"]);
+    driver.teardown().unwrap();
+}
+
+/// Each zero-copy send of a send queue holds two operation slots until its release. So the queue
+/// selects it only while more than half of the slots are free, and a large region then goes with
+/// a copy send: it drops at its send result, while the peer reads no byte.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn the_send_queue_uses_no_zero_copy_send_while_half_of_the_operation_slots_are_in_use(
+    backend: Backend,
+) {
+    let mut driver = suite::driver(Config::new().operations(8), backend);
+    // Four accepts with no connection hold half of the slots.
+    let mut listeners: [TcpListener; 4] = core::array::from_fn(|_| listen(&mut driver, "127.0.0.1:0"));
+    let _accepts = listeners.each_mut().map(|listener| driver.accept(listener).unwrap());
+    let log = Log::default();
+    let (_stream, _peer) = queue_with_a_large_region(&mut driver, host(), &log);
+    assert_eq!(taken(&log), ["released"]);
+}
+
+/// A send of a send queue that finds no free operation slot waits for one. The turn returns, and
+/// the queue sends its region when an operation ends.
+#[test]
+fn a_send_queue_with_no_free_operation_slot_sends_when_an_operation_ends() {
+    let mut driver = driver(Config::new().operations(4));
+    let (mut stream, mut peer) = queued(&mut driver, SendLimits::default());
+    let (mut other, _connected) = connected(&mut driver, "127.0.0.1:0");
+    // Four accepts with no connection hold each operation slot.
+    let mut listeners: [TcpListener; 4] = core::array::from_fn(|_| listen(&mut driver, "127.0.0.1:0"));
+    let [first, _second, _third, _fourth] = listeners.each_mut().map(|listener| driver.accept(listener).unwrap());
+    assert_eq!(
+        driver.shutdown_write(&mut other).unwrap_err().reason(),
+        Reason::Operations,
+        "the accepts do not hold each operation slot"
+    );
+    let end = driver.admit(&mut stream, Lease::from(numbered(0, 4096))).unwrap();
+    // With no free slot, each turn returns, and the region waits or went with no operation.
+    turn_a_while(&mut driver);
+    first.cancel();
+    drop(drive(&mut driver, first));
+    turn_until(&mut driver, "the admitted region", |driver| {
+        accepted(driver, &stream) == end
+    });
+    let mut received = [0; 4096];
+    peer.read_exact(&mut received).unwrap();
+    assert!(received[..] == numbered(0, 4096)[..], "the peer read other bytes");
+}
+
+/// The kernel copies a zero-copy send to a peer on a loopback address. So the send queue of such
+/// a stream uses copy sends, and a large region drops at its send result, while the peer reads
+/// no byte.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn the_send_queue_of_a_stream_to_a_loopback_address_uses_no_zero_copy_send(backend: Backend) {
+    let mut driver = suite::driver(Config::new(), backend);
+    let log = Log::default();
+    let loopback = IpAddr::V4(core::net::Ipv4Addr::LOCALHOST);
+    let (stream, _peer) = queue_with_a_large_region(&mut driver, loopback, &log);
+    assert_eq!(taken(&log), ["released"]);
+    let progress = driver.accepted(&stream).unwrap();
+    assert_eq!((progress.zero_copy_bytes, progress.copied_bytes), (0, 0));
+    driver.teardown().unwrap();
 }
 
 /// The options of a receiver that reports the metadata of each datagram.
@@ -2423,7 +3932,7 @@ pub(in crate::driver) fn a_segmented_send_arrives_as_its_datagrams_and_a_coalesc
 }
 
 /// macOS has no segmentation offload. A send with a segment size gives
-/// `Refused::NoSegmentation` and sends nothing, and the bind of a socket with the GRO option gives
+/// `Reason::NoSegmentation` and sends nothing, and the bind of a socket with the GRO option gives
 /// `Unsupported`. A batch sends its datagrams before its first datagram with a segment size, and
 /// its report counts them: that datagram and each one after it stay unsent, and no part of them
 /// arrives. The next batch, which starts with that datagram, gives `NoSegmentation`. On IPv4 and
@@ -2433,7 +3942,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
     backend: Backend,
 ) {
     let mut driver = suite::driver(Config::new(), backend);
-    let no_segmentation = |error: std::io::Error| rssocket::udp::Refused::of(&error);
+    let no_segmentation = |error: std::io::Error| rssocket::udp::SendError::of(&error);
     for address in ["127.0.0.1:0", "[::1]:0"] {
         let gro = UdpOptions {
             gro: true,
@@ -2456,7 +3965,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
         let (sent, _) = drive(&mut driver, send).unwrap();
         assert_eq!(
             sent.map_err(no_segmentation).unwrap_err(),
-            Some(rssocket::udp::Refused::NoSegmentation)
+            Some(rssocket::udp::SendError::NoSegmentation)
         );
 
         let mut batch = Datagrams::with_capacity(3);
@@ -2471,7 +3980,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
         let (sent, rest) = drive(&mut driver, send).unwrap();
         assert_eq!(
             sent.map_err(no_segmentation).unwrap_err(),
-            Some(rssocket::udp::Refused::NoSegmentation)
+            Some(rssocket::udp::SendError::NoSegmentation)
         );
         assert_eq!(rest.len(), 2);
 
@@ -2496,7 +4005,7 @@ pub(in crate::driver) fn a_segment_size_gives_no_segmentation_and_a_batch_sends_
 
 /// A batch that sends no datagram gives the error of its first datagram, read with the segment
 /// size of that datagram. On Linux, `EIO` on a send with a segment size means that the device
-/// cannot segment it, so the batch gives `Refused::NoSegmentation`. The control gives the `EIO` of
+/// cannot segment it, so the batch gives `Reason::NoSegmentation`. The control gives the `EIO` of
 /// the first datagram, because the loopback device segments each datagram.
 #[test]
 #[cfg(linux_kernel)]
@@ -2519,8 +4028,8 @@ fn a_batch_that_fails_at_its_first_segmented_datagram_gives_no_segmentation() {
     let (sent, rest) = drive(&mut driver, send).unwrap();
     let refused = sent.unwrap_err();
     assert_eq!(
-        rssocket::udp::Refused::of(&refused),
-        Some(rssocket::udp::Refused::NoSegmentation),
+        rssocket::udp::SendError::of(&refused),
+        Some(rssocket::udp::SendError::NoSegmentation),
         "{refused}"
     );
     assert_eq!(rest.len(), 2);
@@ -2596,29 +4105,38 @@ pub(in crate::driver) fn a_link_local_destination_keeps_the_index_of_its_interfa
     assert_eq!((received.source, &bytes[..]), (link_local, &b"reply"[..]));
 }
 
-/// A driver with a pool of 4 slots of 64 bytes, and 4 streams whose receives hold each slot: the
-/// streams, their peers, and the buffers.
-fn starved_pool(backend: Backend) -> (Driver, Vec<(TcpStream, std::net::TcpStream, Backing)>) {
-    let budget = pool_budget();
-    let slot = Layout::from_size_align(64, 64).unwrap();
-    let mut driver = suite::driver(Config::new(), backend);
-    driver
-        .provide(LocalPool::new(&budget, NonZeroU32::new(4).unwrap(), slot).unwrap())
-        .unwrap();
-    let mut holders = Vec::new();
-    for _ in 0..4 {
-        let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+/// Streams with their peers and with a buffer that the consumer of each one holds.
+type Holders = Vec<(TcpStream, std::net::TcpStream, Backing)>;
+
+/// A driver of `config` with a pool of 4 slots of 4096 bytes, and 4 streams whose receives came at one
+/// time and hold each slot. A permit holds the rest of the budget of the pool, so it pays for no other
+/// buffer.
+fn starved_pool(config: Config, backend: Backend) -> (Driver, Holders, (Budget, Permit)) {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let slot = Layout::from_size_align(4096, 64).unwrap();
+    let pool = LocalPool::new(&budget, NonZeroU32::new(4).unwrap(), slot).unwrap();
+    let rest = budget.reserve(budget.available()).unwrap();
+    let mut driver = suite::driver(config, backend);
+    driver.provide(pool).unwrap();
+    let mut streams: Vec<_> = (0..4).map(|_| connected(&mut driver, "127.0.0.1:0")).collect();
+    let mut receives = Vec::new();
+    for (stream, peer) in &mut streams {
         peer.write_all(b"held").unwrap();
-        let receive = driver.recv_selected(&mut stream).unwrap();
-        let buffer = drive(&mut driver, receive).unwrap().unwrap();
-        assert_eq!(buffer.bytes(), b"held");
-        holders.push((stream, peer, buffer));
+        receives.push(driver.recv_selected(stream).unwrap());
     }
-    (driver, holders)
+    let buffers: Vec<_> = receives
+        .into_iter()
+        .map(|receive| drive(&mut driver, receive).unwrap().unwrap())
+        .collect();
+    let holders = streams.into_iter().zip(buffers).map(|((stream, peer), buffer)| {
+        assert_eq!(buffer.bytes(), b"held");
+        (stream, peer, buffer)
+    });
+    (driver, holders.collect(), (budget, rest))
 }
 
 /// Turns `driver` for about 100 ms, and checks that `receive` gives no result in that time.
-fn waits_for_a_buffer<T: core::fmt::Debug>(driver: &mut Driver, receive: &mut Operation<'_, io::Result<T>>) {
+fn waits_for_a_buffer<T: core::fmt::Debug>(driver: &mut Driver, receive: &mut Operation<'_, T>) {
     for _ in 0..20 {
         driver.turn().expect("a turn of the test driver works");
         let polled = Pin::new(&mut *receive).poll(&mut Context::from_waker(Waker::noop()));
@@ -2627,12 +4145,91 @@ fn waits_for_a_buffer<T: core::fmt::Debug>(driver: &mut Driver, receive: &mut Op
     }
 }
 
-/// R418: a selected receive that finds no free buffer waits until a buffer returns, with no
-/// `ENOBUFS`. Four streams hold each slot of a pool of 4, a fifth stream with data waits, and the
-/// drop of one held buffer on another thread, while the driver waits, ends the wait: the fifth
-/// receive gives its data.
+/// The consumer holds each slot of the pool, so the budget of the pool pays for the buffer of the next
+/// receive, until that buffer drops. While the budget has no room, the receive waits, and the units
+/// that another thread gives back end its wait.
+pub(in crate::driver) fn a_selected_receive_with_no_free_slot_takes_a_buffer_from_the_budget(backend: Backend) {
+    let (mut driver, _holders, (budget, rest)) = starved_pool(Config::new(), backend);
+    let (mut fifth, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    peer.write_all(b"fifth").unwrap();
+    let mut receive = driver.recv_selected(&mut fifth).unwrap();
+    waits_for_a_buffer(&mut driver, &mut receive);
+    let returns = thread::spawn(move || {
+        thread::sleep(core::time::Duration::from_millis(50));
+        drop(rest);
+    });
+    let buffer = drive(&mut driver, receive).unwrap().unwrap();
+    returns.join().unwrap();
+    assert_eq!(buffer.bytes(), b"fifth");
+
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.send_to(b"datagram", socket.local_addr()).unwrap();
+    let receive = driver.recv_selected_from(&mut socket).unwrap();
+    let (_, datagram) = drive(&mut driver, receive).unwrap().unwrap();
+    assert_eq!(datagram.bytes(), b"datagram");
+
+    let free = budget.available();
+    drop(buffer);
+    assert!(
+        budget.available() >= free + 4096,
+        "the budget pays for a buffer that dropped"
+    );
+}
+
+/// A receive that waits for bytes holds no buffer. So while the consumer holds each slot, the budget
+/// pays for one more buffer, not for one for each receive that waits. Each of them still gets its bytes.
+pub(in crate::driver) fn receives_that_wait_for_bytes_share_one_buffer_of_the_budget(backend: Backend) {
+    let (mut driver, _holders, (budget, rest)) = starved_pool(Config::new(), backend);
+    drop(rest);
+    let free = budget.available();
+    let mut streams: Vec<_> = (0..32).map(|_| connected(&mut driver, "127.0.0.1:0")).collect();
+    let (mut receives, mut peers) = (Vec::new(), Vec::new());
+    for (stream, peer) in &mut streams {
+        receives.push(driver.recv_selected(stream).unwrap());
+        peers.push(peer);
+    }
+    while driver.turn().unwrap().more() {}
+    let paid = free - budget.available();
+    assert!(
+        paid < 2 * 4096,
+        "the budget paid {paid} bytes for receives with no bytes"
+    );
+    for (receive, peer) in receives.into_iter().zip(peers).rev() {
+        peer.write_all(b"bytes").unwrap();
+        assert_eq!(drive(&mut driver, receive).unwrap().unwrap().bytes(), b"bytes");
+    }
+}
+
+/// The multishot receive of a stream that nobody reads can keep each slot of the pool. Another stream
+/// still receives.
+pub(in crate::driver) fn a_stream_that_nobody_reads_stops_no_other_receive(backend: Backend) {
+    let slot = Layout::from_size_align(64, 64).unwrap();
+    let mut driver = suite::driver(Config::new(), backend);
+    driver
+        .provide(LocalPool::new(&pool_budget(), NonZeroU32::MIN, slot).unwrap())
+        .unwrap();
+    let (mut unread, mut unread_peer) = connected(&mut driver, "127.0.0.1:0");
+    let receive = driver.recv_selected(&mut unread).unwrap();
+    driver.turn().unwrap();
+    drop(receive);
+    // No receive waits: the multishot receive fills the one slot, and the stream keeps it.
+    unread_peer.write_all(b"unread").unwrap();
+    for _ in 0..64 {
+        driver.turn().unwrap();
+    }
+    let (mut other, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    peer.write_all(b"other").unwrap();
+    let receive = driver.recv_selected(&mut other).unwrap();
+    assert_eq!(drive(&mut driver, receive).unwrap().unwrap().bytes(), b"other");
+}
+
+/// R418: a selected receive that finds no free buffer, and a budget with no room, waits until a buffer
+/// returns, with no `ENOBUFS`. Four streams hold each slot of a pool of 4, a fifth stream with data
+/// waits, and the drop of one held buffer on another thread, while the driver waits, ends the wait: the
+/// fifth receive gives its data.
 pub(in crate::driver) fn a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
-    let (mut driver, mut holders) = starved_pool(backend);
+    let (mut driver, mut holders, _rest) = starved_pool(Config::new(), backend);
     let (mut fifth, mut peer) = connected(&mut driver, "127.0.0.1:0");
     peer.write_all(b"fifth").unwrap();
     let mut receive = driver.recv_selected(&mut fifth).unwrap();
@@ -2647,18 +4244,131 @@ pub(in crate::driver) fn a_selected_receive_with_no_free_buffer_waits_until_a_bu
     returns.join().unwrap();
 }
 
+/// Receives wait for a buffer, and only the last one has bytes. One buffer returns, and it goes to that
+/// receive: the others wait for their bytes with no buffer.
+pub(in crate::driver) fn a_returned_buffer_goes_to_the_receive_that_has_bytes(backend: Backend) {
+    let (mut driver, mut holders, _rest) = starved_pool(Config::new(), backend);
+    let mut idle: Vec<_> = (0..4).map(|_| connected(&mut driver, "127.0.0.1:0")).collect();
+    let (mut last, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    let _waiting: Vec<_> = idle
+        .iter_mut()
+        .map(|(stream, _)| driver.recv_selected(stream).unwrap())
+        .collect();
+    peer.write_all(b"last").unwrap();
+    let mut receive = driver.recv_selected(&mut last).unwrap();
+    waits_for_a_buffer(&mut driver, &mut receive);
+    drop(holders.pop());
+    let buffer = driver.block_on(receive).unwrap().unwrap().unwrap();
+    assert_eq!(buffer.bytes(), b"last");
+}
+
+/// A receive into the buffer of its caller needs no buffer of the pool, so it waits for none. Here the
+/// stream receives ahead on io_uring and finds no free buffer, and the turn before the receive leaves
+/// that result unread: a program that holds each buffer until this receive ends would wait forever.
+pub(in crate::driver) fn a_receive_into_a_caller_buffer_waits_for_no_buffer_of_the_pool(backend: Backend) {
+    let (mut driver, _holders, _rest) = starved_pool(Config::new().completions_per_turn(1), backend);
+    let (mut first, mut first_peer) = connected(&mut driver, "127.0.0.1:0");
+    let (mut ahead, mut ahead_peer) = connected(&mut driver, "127.0.0.1:0");
+    let mut dropped = driver.recv_selected(&mut ahead).unwrap();
+    waits_for_a_buffer(&mut driver, &mut dropped);
+    drop(dropped);
+    let receive = driver.recv(&mut first, Backing::from(Vec::with_capacity(8))).unwrap();
+    driver.turn().unwrap();
+    first_peer.write_all(b"first").unwrap();
+    ahead_peer.write_all(b"ahead").unwrap();
+    let (received, buffer) = drive(&mut driver, receive).unwrap();
+    assert_eq!((received.unwrap(), buffer.bytes()), (5, &b"first"[..]));
+    let receive = driver.recv(&mut ahead, Backing::from(Vec::with_capacity(8))).unwrap();
+    let (received, buffer) = drive(&mut driver, receive).unwrap();
+    assert_eq!((received.unwrap(), buffer.bytes()), (5, &b"ahead"[..]));
+}
+
+/// A batch receive that finds no free buffer waits until a buffer returns, as a receive of one
+/// datagram does. Then it gives the datagram that waited.
+pub(in crate::driver) fn a_batch_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
+    let (mut driver, mut holders, _rest) = starved_pool(Config::new(), backend);
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.send_to(b"waits", socket.local_addr()).unwrap();
+    let mut receive = driver.recv_batch(&mut socket, Arrivals::with_capacity(2)).unwrap();
+    waits_for_a_buffer(&mut driver, &mut receive);
+    drop(holders.pop());
+    let (count, arrivals) = drive(&mut driver, receive).unwrap();
+    assert_eq!(count.unwrap(), 1);
+    assert_eq!(arrivals.datagrams()[0].0.bytes(), b"waits");
+}
+
+/// The kernel uses the slots that the driver gives it in turn. So the driver gives it only as many
+/// as arrive at one time. A burst of 32 receives ends in a few turns, because each receive that finds no
+/// slot in the kernel gets one from the next turn. After the burst, receives that come one at a time use
+/// fewer and fewer slots of the pool, so their memory stays in the cache.
+pub(in crate::driver) fn receives_use_only_about_as_many_slots_as_arrive_at_one_time(backend: Backend) {
+    let mut driver = suite::driver(Config::new(), backend);
+    let budget = Budget::new(NonZeroU64::new(1 << 13).unwrap());
+    let slot = Layout::from_size_align(64, 64).unwrap();
+    driver
+        .provide(LocalPool::new(&budget, NonZeroU32::new(64).unwrap(), slot).unwrap())
+        .unwrap();
+    let mut streams: Vec<_> = (0..32).map(|_| connected(&mut driver, "127.0.0.1:0")).collect();
+    let mut receives = Vec::new();
+    for (stream, peer) in &mut streams {
+        peer.write_all(b"burst").unwrap();
+        receives.push(driver.recv_selected(stream).unwrap());
+    }
+    // Each peer's data arrives before the first turn.
+    thread::sleep(core::time::Duration::from_millis(20));
+    let mut turns = 0;
+    while !receives.is_empty() {
+        let before = receives.len();
+        driver.turn().unwrap();
+        receives.retain_mut(|receive| {
+            Pin::new(receive)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        });
+        turns += usize::from(receives.len() < before);
+    }
+    assert!(turns <= 3, "a burst of 32 receives took {turns} turns");
+    let (stream, peer) = &mut streams[0];
+    for (receives, most) in [(64, 40), (5 << 12, 40), (64, 4)] {
+        let mut used = std::collections::BTreeSet::new();
+        for _ in 0..receives {
+            peer.write_all(b"one").unwrap();
+            let receive = driver.recv_selected(stream).unwrap();
+            used.insert(drive(&mut driver, receive).unwrap().unwrap().as_ptr().addr());
+        }
+        assert!(
+            used.len() <= most,
+            "{receives} receives one at a time used {} slots of 64",
+            used.len()
+        );
+    }
+}
+
 /// A cancel and a close of a selected receive that waits for a free buffer end it with their
 /// usual results, and its data stays in the socket: after a buffer returns, the next receive
-/// gives it. The close ends with no wait for a buffer.
+/// gives it. The close ends with no wait for a buffer. After each of them, and after the drop of the
+/// driver, the wait has no place in the order of the budget, where it would stop each later wait.
 pub(in crate::driver) fn a_cancel_and_a_close_end_the_wait_of_a_selected_receive_for_a_buffer(backend: Backend) {
-    let (mut driver, mut holders) = starved_pool(backend);
+    let (mut driver, mut holders, (budget, mut rest)) = starved_pool(Config::new(), backend);
+    // One free unit is enough for another wait, and too few for a buffer.
+    drop(rest.split(1).unwrap());
+    let stops_a_later_wait = || {
+        let later = core::pin::pin!(budget.acquire(1));
+        later.poll(&mut Context::from_waker(Waker::noop())).is_pending()
+    };
     let (mut fifth, mut peer) = connected(&mut driver, "127.0.0.1:0");
     peer.write_all(b"fifth").unwrap();
     let mut receive = driver.recv_selected(&mut fifth).unwrap();
     waits_for_a_buffer(&mut driver, &mut receive);
+    assert!(
+        stops_a_later_wait(),
+        "the receive does not wait in the order of the budget"
+    );
     receive.cancel();
     let cancelled = drive(&mut driver, receive).unwrap().unwrap_err();
     assert_eq!(cancelled.raw_os_error(), Some(ECANCELED));
+    assert!(!stops_a_later_wait(), "a cancelled receive waits in the budget");
 
     let (mut sixth, _peer) = connected(&mut driver, "127.0.0.1:0");
     let mut waiting = driver.recv_selected(&mut sixth).unwrap();
@@ -2666,18 +4376,84 @@ pub(in crate::driver) fn a_cancel_and_a_close_end_the_wait_of_a_selected_receive
     drop(waiting);
     let close = driver.close(sixth).unwrap();
     drive(&mut driver, close).unwrap();
+    assert!(
+        !stops_a_later_wait(),
+        "a receive of a closed stream waits in the budget"
+    );
 
     drop(holders.pop());
     let receive = driver.recv_selected(&mut fifth).unwrap();
     let buffer = drive(&mut driver, receive).unwrap().unwrap();
     assert_eq!(buffer.bytes(), b"fifth");
+
+    peer.write_all(b"again").unwrap();
+    let mut waiting = driver.recv_selected(&mut fifth).unwrap();
+    waits_for_a_buffer(&mut driver, &mut waiting);
+    drop(driver);
+    assert!(
+        !stops_a_later_wait(),
+        "a receive of a dropped driver waits in the budget"
+    );
 }
 
 /// The limits of the send queues of the tests: 8 regions and 32 MiB.
-const QUEUE: SendLimits = SendLimits {
+pub(super) const QUEUE: SendLimits = SendLimits {
     regions: NonZeroU16::new(8).unwrap(),
     bytes: NonZeroUsize::new(32 << 20).unwrap(),
+    zero_copy_bytes_min: None,
 };
+
+#[cfg(movable_io)]
+#[test]
+fn close_between_two_sends_of_a_movable_send_queue_finishes_without_another_kernel_event() {
+    use super::{Direction, QueueHandle, adopt_plain_stream};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    crate::task::LocalOwner::new(&budget, 1).unwrap().block_on(async {
+        let mut driver = driver(Config::new());
+        let fd = adopt_plain_stream(listener.accept().unwrap().0.into()).unwrap();
+        let queue = QueueHandle::new(QUEUE).unwrap();
+        let write = Direction::default();
+        for byte in [1, 2] {
+            queue
+                .admit(&mut driver, &fd, &write, Lease::from(alloc::vec![byte]))
+                .unwrap();
+        }
+        // Stop after the first completion, before the home submits the second send.
+        let bound = Bound::new();
+        while driver.following.is_empty() {
+            bound.wait(&mut driver, || "the first send".to_owned());
+            driver.harvest(u32::MAX);
+        }
+        assert_eq!(queue.accepted().bytes, 1);
+        let parts = (fd, Direction::default(), write, Some(queue));
+        let mut close = Direction::close(&mut driver, parts).unwrap();
+        driver.turn().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        core::assert_matches!(close.poll(&mut cx, |result, _| Some(result)), Poll::Ready(Ok(Some(0))));
+    });
+}
+
+#[test]
+fn a_send_queue_accepts_its_last_offset_and_never_waits_for_an_offset_that_would_wrap() {
+    use super::tcp::{SendProgress, Want};
+
+    let mut progress = SendProgress {
+        admitted: u64::MAX - 1,
+        accepted: u64::MAX - 1 - u64::from(QUEUE.regions.get()),
+        files: 0,
+        regions: usize::from(QUEUE.regions.get()),
+    };
+    assert!(progress.ready(QUEUE, Want::Room(1), None).is_none());
+    let error = progress.ready(QUEUE, Want::Room(2), None).unwrap().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    progress.regions = 0;
+    progress.accepted = progress.admitted;
+    assert_eq!(progress.room(QUEUE, 1).unwrap().unwrap(), u64::MAX);
+    progress.room(QUEUE, 2).unwrap().unwrap_err();
+}
 
 /// The bytes of the send queue of `stream` that the kernel took.
 fn accepted(driver: &mut Driver, stream: &TcpStream) -> u64 {
@@ -2685,7 +4461,7 @@ fn accepted(driver: &mut Driver, stream: &TcpStream) -> u64 {
 }
 
 /// Turns `driver` until `done` holds, at most until the bound of a test loop.
-fn turn_until(driver: &mut Driver, what: &str, mut done: impl FnMut(&mut Driver) -> bool) {
+pub(super) fn turn_until(driver: &mut Driver, what: &str, mut done: impl FnMut(&mut Driver) -> bool) {
     let bound = Bound::new();
     while !done(driver) {
         if !driver.turn().expect("a turn of the test driver works").more() && !done(driver) {
@@ -2695,7 +4471,7 @@ fn turn_until(driver: &mut Driver, what: &str, mut done: impl FnMut(&mut Driver)
 }
 
 /// Turns `driver` for about 100 ms, so that the kernel takes what it can.
-fn turn_a_while(driver: &mut Driver) {
+pub(super) fn turn_a_while(driver: &mut Driver) {
     for _ in 0..20 {
         driver.turn().expect("a turn of the test driver works");
         thread::sleep(core::time::Duration::from_millis(5));
@@ -2703,7 +4479,7 @@ fn turn_a_while(driver: &mut Driver) {
 }
 
 /// A stream with a send queue and a send buffer of 64 KiB, and its peer, which reads with a bound.
-fn queued(driver: &mut Driver, limits: SendLimits) -> (TcpStream, std::net::TcpStream) {
+pub(super) fn queued(driver: &mut Driver, limits: SendLimits) -> (TcpStream, std::net::TcpStream) {
     let (mut stream, peer) = connected(driver, "127.0.0.1:0");
     peer.set_read_timeout(Some(WAIT_MAX)).unwrap();
     let small = TcpOptions {
@@ -2821,13 +4597,32 @@ pub(in crate::driver) fn a_close_with_queued_regions_ends_and_gives_back_each_re
     // A region that the peer never reads in full keeps the recorded regions behind it.
     driver.admit(&mut stream, Lease::from(numbered(0, AHEAD))).unwrap();
     for region in 0..3 {
-        let mut loan = WriteLoan::new(recorded(&log, 4096));
-        assert_eq!(loan.fill_from(&numbered(AHEAD + region * 4096, 4096)), 4096);
-        driver.admit(&mut stream, Lease::from(loan.into_inner())).unwrap();
+        driver
+            .admit(&mut stream, recorded_lease(&log, AHEAD + region * 4096))
+            .unwrap();
     }
     turn_a_while(&mut driver);
     let close = driver.close(stream).unwrap();
     drive(&mut driver, close).unwrap();
+    assert_eq!(taken(&log), ["released"; 3]);
+}
+
+/// A teardown of a driver with an open stream, whose send queue holds regions that the peer never
+/// reads, starts no send for them. It ends with no wait for the peer, and each region goes back once.
+pub(in crate::driver) fn a_teardown_with_queued_regions_ends_and_gives_back_each_region_once(backend: Backend) {
+    const AHEAD: usize = 16 << 20;
+    let log = Log::default();
+    let mut driver = suite::driver(Config::new(), backend);
+    let (mut stream, _peer) = queued(&mut driver, QUEUE);
+    // A region that the peer never reads in full keeps the recorded regions behind it.
+    driver.admit(&mut stream, Lease::from(numbered(0, AHEAD))).unwrap();
+    for region in 0..3 {
+        driver
+            .admit(&mut stream, recorded_lease(&log, AHEAD + region * 4096))
+            .unwrap();
+    }
+    turn_a_while(&mut driver);
+    driver.teardown().unwrap();
     assert_eq!(taken(&log), ["released"; 3]);
 }
 
@@ -2866,6 +4661,11 @@ pub(in crate::driver) fn a_send_error_of_the_queue_keeps_its_prefix_and_fails_th
     let refused = driver.admit(&mut stream, Lease::from(b"late".to_vec())).unwrap_err();
     assert_eq!(refused.reason(), Reason::Failed);
     let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(driver.poll_room(&mut stream, 1, &mut cx), Poll::Ready(Err(_))));
+    assert!(matches!(
+        driver.poll_settled(&mut stream, progress.bytes, &mut cx),
+        Poll::Ready(Ok(()))
+    ));
     assert!(matches!(
         driver.poll_settled(&mut stream, end, &mut cx),
         Poll::Ready(Err(_))
@@ -2948,6 +4748,10 @@ pub(in crate::driver) fn a_half_close_of_a_udp_socket_refuses_and_changes_nothin
     let mut driver = suite::driver(Config::new(), backend);
     let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let mut receiver = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let wrong = driver
+        .recv(&mut receiver, Backing::from(Vec::with_capacity(32)))
+        .unwrap_err();
+    assert_eq!(wrong.reason(), Reason::Unsupported);
     let refused = driver.shutdown_write(&mut sender).unwrap_err();
     assert_eq!(refused.reason(), Reason::Unsupported);
     let send = driver
@@ -3001,9 +4805,9 @@ pub(in crate::driver) fn a_dropped_receive_leaves_its_datagram_metadata_and_trun
     };
     let send = driver.send_to(&mut sender, datagram).unwrap();
     drive(&mut driver, send).unwrap().0.unwrap();
-    let receive = driver
-        .recv_from(&mut receiver, Backing::from(Vec::with_capacity(100)))
-        .unwrap();
+    let mut buffer = Vec::with_capacity(103);
+    buffer.extend_from_slice(b"old");
+    let receive = driver.recv_from(&mut receiver, Backing::from(buffer)).unwrap();
     let id = hold(&mut driver, &receive);
     assert_eq!(posted(&mut driver, id).unwrap(), 100);
     drop(receive);
@@ -3111,14 +4915,11 @@ pub(in crate::driver) fn a_refused_datagram_ends_its_batch_and_the_report_counts
     );
 }
 
-/// Each driver makes its first listener in slot 0 with generation 0. On the other driver, an accept
-/// of that listener refuses with `Reason::Resource`, and an option read gives an error, so no call
-/// reaches the listener in the same slot there. Each listener then accepts on its own driver. The
-/// other driver has no pool, and each selected receive of a stream or a socket of the first driver
-/// still refuses with `Reason::Resource`, before `Reason::Buffers`.
+/// Matching slot numbers do not let one driver use another driver's socket.
+/// Only the owner can report a missing buffer pool.
 pub(in crate::driver) fn a_resource_of_another_driver_refuses_and_each_driver_keeps_its_own() {
-    let mut first = driver(Config::new());
-    let mut second = driver(Config::new());
+    let mut first = driver(Config::new().submissions(8));
+    let mut second = driver(Config::new().submissions(8));
     let mut theirs = listen(&mut first, "127.0.0.1:0");
     let mut ours = listen(&mut second, "127.0.0.1:0");
 
@@ -3129,16 +4930,12 @@ pub(in crate::driver) fn a_resource_of_another_driver_refuses_and_each_driver_ke
     let accept = first.accept(&mut theirs).unwrap();
     let (mut stream, _) = drive(&mut first, accept).unwrap().unwrap();
     let mut socket = udp(&mut first, "127.0.0.1:0", UdpOptions::default());
-    assert_eq!(
-        second.recv_selected(&mut stream).unwrap_err().reason(),
-        Reason::Resource
-    );
-    assert_eq!(
-        second.recv_selected_from(&mut socket).unwrap_err().reason(),
-        Reason::Resource
-    );
-    let refused = second.recv_batch(&mut socket, Arrivals::with_capacity(1)).unwrap_err();
-    assert_eq!(refused.reason(), Reason::Resource);
+    for (driver, reason) in [(&mut second, Reason::Resource), (&mut first, Reason::Buffers)] {
+        assert_eq!(driver.recv_selected(&mut stream).unwrap_err().reason(), reason);
+        assert_eq!(driver.recv_selected_from(&mut socket).unwrap_err().reason(), reason);
+        let refused = driver.recv_batch(&mut socket, Arrivals::with_capacity(9)).unwrap_err();
+        assert_eq!(refused.reason(), reason);
+    }
 
     for (driver, listener) in [(&mut first, &mut theirs), (&mut second, &mut ours)] {
         let _peer = std::net::TcpStream::connect(listener.local_addr()).unwrap();
@@ -3147,9 +4944,10 @@ pub(in crate::driver) fn a_resource_of_another_driver_refuses_and_each_driver_ke
     }
 }
 
-/// A batch with more datagrams than the submission queue has entries can never start, so it
-/// refuses with `Reason::Queue` and gives its datagrams back. The socket then sends a datagram.
+/// Only the owner can refuse an oversized batch for lack of queue space.
+/// Both refusals return the batch and leave the socket ready to send.
 pub(in crate::driver) fn a_batch_larger_than_the_submission_queue_refuses_and_gives_its_datagrams_back() {
+    let mut other = driver(Config::new().submissions(8));
     let mut driver = driver(Config::new().submissions(8));
     let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let mut receiver = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
@@ -3160,9 +4958,12 @@ pub(in crate::driver) fn a_batch_larger_than_the_submission_queue_refuses_and_gi
             receiver.local_addr(),
         ));
     }
-    let refused = driver.send_batch(&mut sender, batch).unwrap_err();
-    assert_eq!(refused.reason(), Reason::Queue);
-    assert_eq!(refused.into_inner().len(), 9);
+    for (home, reason) in [(&mut other, Reason::Resource), (&mut driver, Reason::Queue)] {
+        let refused = home.send_batch(&mut sender, batch).unwrap_err();
+        assert_eq!(refused.reason(), reason);
+        batch = refused.into_inner();
+    }
+    assert_eq!(batch.len(), 9);
     let send = driver
         .send_to(
             &mut sender,
@@ -3178,54 +4979,57 @@ pub(in crate::driver) fn a_batch_larger_than_the_submission_queue_refuses_and_gi
 }
 
 /// A batch receive takes the datagrams that wait in one kernel entry, each into a buffer that the
-/// kernel selects, with its own metadata. Its report counts them.
+/// kernel selects, with its own metadata. Its report counts them. A multishot receive gives the
+/// same batch.
 pub(in crate::driver) fn a_batch_receive_returns_several_datagrams_each_with_its_metadata(backend: Backend) {
     let budget = Budget::new(NonZeroU64::new(4096).unwrap());
-    let mut driver = suite::driver(Config::new(), backend);
-    let slot = Layout::from_size_align(64, 64).unwrap();
-    driver
-        .provide(LocalPool::new(&budget, NonZeroU32::new(1).unwrap().saturating_add(3), slot).unwrap())
-        .unwrap();
-    let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
-    let mut receiver = udp(&mut driver, "127.0.0.1:0", METADATA);
-    // Windows refuses to send the CE codepoint (`WSAEINVAL`).
-    #[cfg(unix)]
-    let codepoints = [Ecn::Ect0, Ecn::Ect1, Ecn::Ce];
-    #[cfg(target_os = "windows")]
-    let codepoints = [Ecn::Ect0, Ecn::Ect1, Ecn::Ect0];
-    for (index, ecn) in codepoints.into_iter().enumerate() {
-        let datagram = Datagram {
-            ecn: Some(ecn),
-            ..Datagram::new(Lease::from(numbered(index, 10)), receiver.local_addr())
+    let slot = Layout::from_size_align(256, 64).unwrap();
+    for shot in [Shot::Single, Shot::Multi] {
+        let mut driver = suite::driver(Config::new().datagram_receives(shot), backend);
+        driver
+            .provide(LocalPool::new(&budget, NonZeroU32::new(4).unwrap(), slot).unwrap())
+            .unwrap();
+        let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+        let mut receiver = udp(&mut driver, "127.0.0.1:0", METADATA);
+        // Windows refuses to send the CE codepoint (`WSAEINVAL`).
+        #[cfg(unix)]
+        let codepoints = [Ecn::Ect0, Ecn::Ect1, Ecn::Ce];
+        #[cfg(target_os = "windows")]
+        let codepoints = [Ecn::Ect0, Ecn::Ect1, Ecn::Ect0];
+        for (index, ecn) in codepoints.into_iter().enumerate() {
+            let datagram = Datagram {
+                ecn: Some(ecn),
+                ..Datagram::new(Lease::from(numbered(index, 10)), receiver.local_addr())
+            };
+            let send = driver.send_to(&mut sender, datagram).unwrap();
+            drive(&mut driver, send).unwrap().0.unwrap();
+        }
+        #[cfg(target_vendor = "apple")]
+        wait_datagrams(&mut driver, &mut receiver, 3);
+        let receive = driver.recv_batch(&mut receiver, Arrivals::with_capacity(4)).unwrap();
+        let (count, arrivals) = drive(&mut driver, receive).unwrap();
+        assert_eq!(count.unwrap(), 3);
+        // A refusal gives the datagrams of the batch back: here a queue with fewer entries than the
+        // batch refuses it.
+        let mut small = suite::driver(Config::new().submissions(2), backend);
+        small
+            .provide(LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap())
+            .unwrap();
+        let mut other = udp(&mut small, "127.0.0.1:0", UdpOptions::default());
+        let Err(refused) = small.recv_batch(&mut other, arrivals) else {
+            panic!("a batch above the entries of the queue refuses");
         };
-        let send = driver.send_to(&mut sender, datagram).unwrap();
-        drive(&mut driver, send).unwrap().0.unwrap();
-    }
-    #[cfg(target_vendor = "apple")]
-    wait_datagrams(&mut driver, &mut receiver, 3);
-    let receive = driver.recv_batch(&mut receiver, Arrivals::with_capacity(4)).unwrap();
-    let (count, arrivals) = drive(&mut driver, receive).unwrap();
-    assert_eq!(count.unwrap(), 3);
-    // A refusal gives the datagrams of the batch back: here a queue with fewer entries than the
-    // batch refuses it.
-    let mut small = suite::driver(Config::new().submissions(2), backend);
-    small
-        .provide(LocalPool::new(&budget, NonZeroU32::MIN, slot).unwrap())
-        .unwrap();
-    let mut other = udp(&mut small, "127.0.0.1:0", UdpOptions::default());
-    let Err(refused) = small.recv_batch(&mut other, arrivals) else {
-        panic!("a batch above the entries of the queue refuses");
-    };
-    assert_eq!(refused.reason(), Reason::Queue);
-    let mut arrivals = refused.into_inner();
-    assert_eq!(arrivals.len(), 3, "the refusal gives each datagram of the batch back");
-    for (index, (buffer, received)) in arrivals.drain().enumerate() {
-        assert!(
-            buffer.bytes() == numbered(index, 10),
-            "a datagram arrived with other bytes"
-        );
-        assert_eq!(received.metadata.ecn, Some(codepoints[index]));
-        assert_eq!(received.source, sender.local_addr());
+        assert_eq!(refused.reason(), Reason::Queue);
+        let mut arrivals = refused.into_inner();
+        assert_eq!(arrivals.len(), 3, "the refusal gives each datagram of the batch back");
+        for (index, (buffer, received)) in arrivals.drain().enumerate() {
+            assert!(
+                buffer.bytes() == numbered(index, 10),
+                "a datagram arrived with other bytes"
+            );
+            assert_eq!(received.metadata.ecn, Some(codepoints[index]));
+            assert_eq!(received.source, sender.local_addr());
+        }
     }
 }
 
@@ -3233,31 +5037,211 @@ pub(in crate::driver) fn a_batch_receive_returns_several_datagrams_each_with_its
 /// 5 seconds. The loopback of macOS can deliver a datagram after its send returns, so a case whose
 /// receive takes only the datagrams that wait first waits for them here.
 #[cfg(target_vendor = "apple")]
-#[expect(unsafe_code, reason = "the kernel writes one `int` that lives during the call")]
 fn wait_datagrams(driver: &mut Driver, socket: &mut UdpSocket, count: core::ffi::c_int) {
     const SO_NUMRCVPKT: core::ffi::c_int = 0x1112;
     let read: &mut super::ReadHalf = socket.as_mut();
     let owned = driver.resources.get(read.resource).expect("the driver owns the socket");
-    let fd = owned.fd.as_ref().expect("the slot holds the socket").as_raw_fd();
+    let fd = super::borrow(owned.fd.as_ref().expect("the slot holds the socket"));
     let start = Instant::now();
     loop {
-        let (mut waiting, mut len): (core::ffi::c_int, u32) = (0, 4);
-        // SAFETY: `waiting` is an `int` that lives during the call, and `len` is its size.
-        let result = unsafe {
-            rssocket::sys::getsockopt(
-                fd,
-                rssocket::sys::SOL_SOCKET,
-                SO_NUMRCVPKT,
-                (&raw mut waiting).cast(),
-                &raw mut len,
-            )
-        };
-        assert_eq!(result, 0, "the socket gives its datagram count");
+        let waiting: core::ffi::c_int =
+            rssocket::option::get(fd, rssocket::sys::SOL_SOCKET, SO_NUMRCVPKT).expect("the socket gives its count");
         if waiting >= count {
             return;
         }
         assert!(start.elapsed().as_secs() < 5, "the datagrams did not arrive");
         thread::sleep(core::time::Duration::from_millis(1));
+    }
+}
+
+/// A second drop must not replace the rest of an abandoned batch with its first datagram.
+#[test]
+fn dropped_udp_receives_restore_the_batch_prefix_in_order() {
+    let mut driver = driver(Config::new());
+    let pool = LocalPool::new(
+        &pool_budget(),
+        NonZeroU32::new(3).unwrap(),
+        Layout::from_size_align(64, 64).unwrap(),
+    )
+    .unwrap();
+    driver.provide(pool).unwrap();
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    for byte in 1..=3 {
+        peer.send_to(&[byte], socket.local_addr()).unwrap();
+    }
+    #[cfg(target_vendor = "apple")]
+    wait_datagrams(&mut driver, &mut socket, 3);
+    let first = driver.recv_batch(&mut socket, Arrivals::with_capacity(3)).unwrap();
+    turn_until(&mut driver, "the first batch", |driver| {
+        !driver.table.runs(first.id().op)
+    });
+    drop(first);
+    driver.turn().unwrap();
+    drop(driver.recv_selected_from(&mut socket).unwrap());
+    driver.turn().unwrap();
+    drop(driver.recv_batch(&mut socket, Arrivals::with_capacity(2)).unwrap());
+    driver.turn().unwrap();
+    let next = driver.recv_batch(&mut socket, Arrivals::with_capacity(3)).unwrap();
+    let (count, arrivals) = drive(&mut driver, next).unwrap();
+    assert_eq!(count.unwrap(), 3);
+    for (byte, (buffer, facts)) in (1..=3).zip(arrivals.datagrams()) {
+        assert_eq!(
+            (buffer.bytes(), facts.source),
+            (&[byte][..], peer.local_addr().unwrap())
+        );
+    }
+}
+
+/// A QUIC task keeps a receive pending while it sends. The only slot must reach the
+/// application at its original address, even after exhaustion and a return on another thread.
+#[cfg(movable_io)]
+#[test]
+fn selected_udp_polls_return_the_worker_slot_and_the_datagram_facts() {
+    use core::future::poll_fn;
+
+    use crate::runtime::{ReceiveBuffers, Runtime};
+    use crate::task::with_driver;
+
+    let slot = Layout::from_size_align(65536 + 192, 64).unwrap();
+    let runtime = Runtime::builder()
+        .movable_workers(1)
+        .receive_buffers(ReceiveBuffers::new(NonZeroU32::MIN, slot))
+        .driver(Config::new().datagram_receives(Shot::Multi))
+        .build()
+        .unwrap();
+    let options = UdpOptions {
+        metadata: true,
+        gro: cfg!(linux_kernel),
+        ..UdpOptions::default()
+    };
+    let address = "127.0.0.1:0".parse().unwrap();
+    // Both task types run the same exchange. Only the local multishot form has an in-slot header.
+    macro_rules! exchange {
+        ($mode:ident, $prefix:expr) => {{
+            let mut socket = crate::$mode::UdpSocket::bind(address, options).unwrap().await.unwrap().unwrap();
+            let own = socket.local_addr();
+            let slot = with_driver((), |driver, ()| {
+                driver.resources.shelf.places[0].buffer.as_ref().unwrap().as_ptr().addr()
+            }).unwrap();
+            let first = poll_fn(|cx| Poll::Ready(socket.poll_recv_selected_from(cx))).await;
+            assert!(first.is_pending());
+            let mut held = None;
+            for tag in [7, 9] {
+                let bytes = alloc::vec![tag; if cfg!(linux_kernel) { 48_000 } else { 1200 }];
+                let datagram = Datagram {
+                    segment_size: cfg!(linux_kernel).then_some(1200),
+                    ecn: Some(Ecn::Ect0),
+                    ..Datagram::new(Lease::from(bytes.clone()), own)
+                };
+                socket.send_to(datagram).unwrap().await.unwrap().0.unwrap();
+                if let Some(last) = held.take() {
+                    let pending = poll_fn(|cx| Poll::Ready(socket.poll_recv_selected_from(cx))).await;
+                    assert!(pending.is_pending(), "the only slot still has an owner");
+                    thread::spawn(move || drop(last)).join().unwrap();
+                }
+                let (facts, buffer) = poll_fn(|cx| socket.poll_recv_selected_from(cx)).await.unwrap().unwrap();
+                assert_eq!(buffer.as_ptr().addr(), slot + $prefix, "the worker slot must reach the caller");
+                assert_eq!(facts.source, own);
+                assert_eq!(facts.metadata.destination, Some(own.into()));
+                assert_eq!(facts.metadata.ecn, Some(Ecn::Ect0));
+                assert_eq!(facts.metadata.segment_size, cfg!(linux_kernel).then_some(1200));
+                assert_eq!((facts.len, facts.truncated), (bytes.len(), false));
+                assert_eq!(buffer.bytes(), bytes);
+                held = Some(buffer);
+            }
+            drop(held);
+            let pending = poll_fn(|cx| Poll::Ready(socket.poll_recv_selected_from(cx))).await;
+            assert!(pending.is_pending());
+            let mut spare = Some(Backing::from(Vec::with_capacity(16)));
+            let pending = poll_fn(|cx| Poll::Ready(socket.poll_recv_from(cx, &mut spare))).await;
+            assert!(pending.is_pending() && spare.is_none(), "a different receive must take the caller's buffer");
+            socket.close().unwrap().await.unwrap();
+        }};
+    }
+    runtime
+        .block_on(async { exchange!(local, if cfg!(linux_kernel) { 192 } else { 0 }) })
+        .unwrap();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(async move { exchange!(movable, 0) })
+        .unwrap();
+    assert!(matches!(task.join_blocking(), Ok(())));
+}
+
+/// A dropped receive leaves each datagram in order. An empty datagram can end the kernel
+/// submission. The next selected receive must still get a new datagram.
+#[cfg(linux_kernel)]
+#[test]
+fn multishot_udp_preserves_each_source_and_extent_after_drop() {
+    let mut driver = driver(
+        Config::new()
+            .backend(super::Backend::IoUring)
+            .datagram_receives(Shot::Multi),
+    );
+    assert_eq!(driver.report().datagram_receives(), Shot::Multi);
+    let slot = Layout::from_size_align(192 + 64, 64).unwrap();
+    driver
+        .provide(LocalPool::new(&pool_budget(), NonZeroU32::new(4).unwrap(), slot).unwrap())
+        .unwrap();
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        let mut socket = udp(&mut driver, address, UdpOptions::default());
+        let peer = std::net::UdpSocket::bind(address).unwrap();
+        let other = std::net::UdpSocket::bind(address).unwrap();
+        let local = socket.local_addr();
+        // The ring holds a slot for each of the three datagrams that come at one time.
+        driver.selected.as_mut().unwrap().deepen(3);
+        let pending = driver.recv_selected_from(&mut socket).unwrap();
+        driver.turn().unwrap();
+        peer.send_to(b"first", local).unwrap();
+        other.send_to(&[9; 65], local).unwrap();
+        peer.send_to(b"", local).unwrap();
+        // All three must reach selected slots before the caller can switch to a larger buffer.
+        let bound = Bound::new();
+        let mut completed = 0;
+        while completed < 3 {
+            let turn = driver.turn().unwrap();
+            completed += turn.completed();
+            if completed < 3 && !turn.more() {
+                bound.wait(&mut driver, || "three multishot datagrams".to_owned());
+            }
+        }
+        drop(pending);
+        driver.turn().unwrap();
+        let selected = driver.recv_selected_from(&mut socket).unwrap();
+        let (facts, buffer) = drive(&mut driver, selected)
+            .unwrap()
+            .expect("read the source from the name length");
+        assert_eq!(
+            (facts.source, buffer.bytes()),
+            (peer.local_addr().unwrap(), &b"first"[..])
+        );
+        drop(buffer);
+        let (facts, bytes) = receive(&mut driver, &mut socket, 128);
+        assert_eq!(
+            (facts.source, facts.len, facts.truncated),
+            (other.local_addr().unwrap(), 64, true)
+        );
+        assert_eq!(bytes, [9; 64]);
+        let batch = driver.recv_batch(&mut socket, Arrivals::with_capacity(1)).unwrap();
+        let (count, arrivals) = drive(&mut driver, batch).unwrap();
+        assert_eq!(count.unwrap(), 1);
+        let (empty, facts) = &arrivals.datagrams()[0];
+        assert_eq!(
+            (facts.source, facts.len, facts.truncated),
+            (peer.local_addr().unwrap(), 0, false)
+        );
+        assert!(empty.bytes().is_empty());
+        let next = driver.recv_selected_from(&mut socket).unwrap();
+        other.send_to(b"next", local).unwrap();
+        let (facts, buffer) = drive(&mut driver, next).unwrap().unwrap();
+        assert_eq!(
+            (facts.source, buffer.bytes()),
+            (other.local_addr().unwrap(), &b"next"[..])
+        );
+        let close = driver.close_udp(socket).unwrap();
+        drive(&mut driver, close).unwrap();
     }
 }
 
@@ -3268,26 +5252,34 @@ pub(in crate::driver) fn a_selected_datagram_arrives_in_the_slot_of_the_pool_whi
 ) {
     let budget = pool_budget();
     let mut pool = LocalPool::new(&budget, NonZeroU32::MIN, Layout::from_size_align(64, 64).unwrap()).unwrap();
+    // So the budget pays for no other buffer.
+    let _rest = budget.reserve(budget.available()).unwrap();
     let slot = pool.acquire().unwrap().as_ptr();
     let mut driver = suite::driver(Config::new(), backend);
     driver.provide(pool).unwrap();
     let mut sender = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let mut receiver = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let to = receiver.local_addr();
+    let mut held = None;
     for (bytes, len, truncated) in [(&[7; 65][..], 64, true), (b"second", 6, false)] {
-        let receive = driver.recv_selected_from(&mut receiver).unwrap();
+        let mut receive = driver.recv_selected_from(&mut receiver).unwrap();
         // The turn submits the receive, which finds no datagram and waits for it.
         driver.turn().unwrap();
         let send = driver
             .send_to(&mut sender, Datagram::new(Lease::from(bytes.to_vec()), to))
             .unwrap();
         drive(&mut driver, send).unwrap().0.unwrap();
+        if let Some(previous) = held.take() {
+            waits_for_a_buffer(&mut driver, &mut receive);
+            drop(previous);
+        }
         let (received, buffer) = drive(&mut driver, receive).unwrap().unwrap();
         assert_eq!(
             (received.len, received.truncated, received.source),
             (len, truncated, sender.local_addr())
         );
         assert_eq!((buffer.bytes(), buffer.as_ptr()), (&bytes[..len], slot));
+        held = Some(buffer);
     }
 }
 

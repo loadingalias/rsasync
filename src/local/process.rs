@@ -9,10 +9,10 @@ use std::io;
 use std::os::windows::io::OwnedHandle;
 use std::process::Command;
 
-use super::{Home, Operation, PipeReader, PipeWriter, rewrap, submit};
+use super::{Home, Operation, PipeReader, PipeWriter, submit};
 #[cfg(unix)]
 use crate::driver::Signal;
-use crate::driver::{self, ChildOptions, Cleanup, Driver, Refused, Resource, SignalChildError, Wait};
+use crate::driver::{self, ChildOptions, Cleanup, Driver, Reason, Refused, Resource, SignalChildError, Wait};
 use crate::task::with_driver;
 
 /// A child process whose home is the driver of the owner of this thread.
@@ -58,9 +58,9 @@ impl Child {
         options: ChildOptions,
     ) -> Result<Operation<'static, io::Result<Self>>, Refused<Command>> {
         let spawn = submit(command, |driver, command| driver.spawn(command, options))?;
-        Ok(Operation::home(spawn.with_output(|result, held, spawn| {
+        Ok(Operation::home(spawn.with_output(|result, held, home| {
             driver::spawned_child(result, held)
-                .map(|spawned| spawned.map(|child| Self::new(child, |resource| spawn.cleanup(resource))))
+                .map(|spawned| spawned.map(|child| Self::new(child, |resource| Cleanup::new(home, resource))))
         })))
     }
 
@@ -170,14 +170,10 @@ impl Child {
     ///
     /// # Errors
     ///
-    /// A refusal, with the child, with the reason of [`Driver::close_child`], or
-    /// `Reason::NoDriver` when no driver runs on this thread.
-    #[expect(
-        clippy::result_large_err,
-        reason = "a refusal gives the caller its child back, so its end policy still applies at its drop"
-    )]
-    pub fn close(self) -> Result<(), Refused<Self>> {
-        submit(self.inner, Driver::close_child_state).map_err(|refused| rewrap(refused, |inner| Self { inner, ..self }))
+    /// The reason of [`Driver::close_child`], or `Reason::NoDriver` when no driver runs on this
+    /// thread. The end policy then applies as at the drop of the child.
+    pub fn close(self) -> Result<(), Reason> {
+        submit(self.inner, Driver::close_child_state).map_err(|refused| refused.reason())
     }
 }
 

@@ -1,14 +1,13 @@
 # Shared types
 
-rsasync shares three groups of types with networking libraries and with applications:
+rsasync shares these types with networking libraries and with applications:
 
-| Module | Contents |
+| Module or type | Contents |
 | --- | --- |
 | `rsasync::buffer` | Owned buffers, and the leases and pool buffers that share their backing. See [Buffer ownership](buffer-ownership.md) |
 | `rsasync::capacity` | Capacity permits, and the caller-owned budget that contains them. See [Capacity](capacity.md) |
 | `rsasync::time` | Clock domains, instants and deadlines, and physical-time readings |
-
-rsasync is in development, and its alpha releases are on crates.io.
+| `rsasync::Refused` | The refusal of a call that gives your value back. See [Errors](errors.md#rules-for-each-error) |
 
 ## Use the types through `rsasync`
 
@@ -16,7 +15,7 @@ rsasync is in development, and its alpha releases are on crates.io.
 use rsasync::{buffer, capacity, time};
 ```
 
-The modules come from the `rstypes` crate, and `rsasync` re-exports them. Do not add `rstypes` to
+They come from the `rstypes` crate, and `rsasync` re-exports them. Do not add `rstypes` to
 your dependencies, and do not name it in your code. A library that uses these types in its public
 API re-exports them, so you use them through that library or through `rsasync`. Each path gives
 the same type, so a value goes from a library to the runtime with no conversion.

@@ -7,15 +7,15 @@ use core::ptr;
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 
-use super::{c_uint_len, header, name, region, set};
+use super::{c_uint_len, header, name, region};
 use crate::sys::{self, EINTR, MSG_DONTWAIT, MmsgHdr, MsgHdr, SOL_UDP, UDP_GRO};
-use crate::udp::{BATCH, Received, Refused, Transmit};
-use crate::{Control, SockAddrInet};
+use crate::udp::{BATCH, Received, SendError, Transmit};
+use crate::{Control, SockAddrInet, option};
 
 /// Turns coalesced receive (GRO) on or off. A coalesced receive gives several datagrams of one
 /// peer in one buffer, with their segment size in [`Metadata::segment_size`](crate::udp::Metadata::segment_size).
 pub fn set_gro(socket: BorrowedFd<'_>, on: bool) -> io::Result<()> {
-    set(socket, SOL_UDP, UDP_GRO, c_int::from(on))
+    option::set(socket, SOL_UDP, UDP_GRO, &c_int::from(on))
 }
 
 /// Sends up to [`BATCH`] datagrams or batches of segments in one call (`sendmmsg`), each with its
@@ -61,7 +61,7 @@ pub fn send_batch(socket: BorrowedFd<'_>, transmits: &[Transmit<'_>]) -> io::Res
         }
         match io::Error::last_os_error() {
             error if error.raw_os_error() == Some(EINTR) => {}
-            error => return Err(Refused::of_send(error, segmented)),
+            error => return Err(SendError::of_send(error, segmented)),
         }
     }
 }

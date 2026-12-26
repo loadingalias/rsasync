@@ -43,6 +43,12 @@ impl CpuSet {
         true
     }
 
+    pub(super) fn remove(&mut self, cpu: u32) {
+        if let Some(word) = self.words.get_mut((cpu / 64) as usize) {
+            *word &= !(1 << (cpu % 64));
+        }
+    }
+
     /// Whether the set has `cpu`.
     #[must_use]
     pub fn contains(&self, cpu: u32) -> bool {
@@ -192,7 +198,8 @@ pub enum Fallback {
     OneDomain,
     /// The host gave no CPU set or no topology.
     NoTopology,
-    /// The CPU is not in the CPU set of the process.
+    /// The CPU is not in the CPU set of the process, or a kernel thread polls there
+    /// (`FileWait::PolledOn`).
     NotAllowed(u32),
     /// The system refused the binding, with this error code.
     Refused(i32),
@@ -272,11 +279,12 @@ pub enum PlanError {
     },
     /// `Exact` names this CPU two times.
     DuplicateCpu(u32),
-    /// The local and the movable workers and the compute threads outnumber the CPUs that the
-    /// process can use: the CPUs of its CPU set, and at most the CPU quota of its cgroup, rounded
-    /// up. Give fewer workers or compute threads, or [`Oversubscription::Allow`].
+    /// The local and the movable workers, the compute threads and the kernel thread of
+    /// `FileWait::PolledOn` outnumber the CPUs that the process can use: the CPUs of its CPU set, and
+    /// at most the CPU quota of its cgroup, rounded up. Give fewer workers or compute threads, or
+    /// [`Oversubscription::Allow`].
     Oversubscribed {
-        /// The workers and the compute threads.
+        /// These threads.
         threads: u32,
         /// The CPUs.
         cpus: u32,
@@ -302,7 +310,7 @@ impl fmt::Display for PlanError {
             Self::Oversubscribed { threads, cpus } => {
                 write!(
                     f,
-                    "{threads} workers and compute threads outnumber the {cpus} CPUs of the process"
+                    "{threads} workers and other busy threads outnumber the {cpus} CPUs of the process"
                 )
             }
             Self::NoSuchCpu(cpu) => write!(f, "CPU {cpu} is not below {MAX_CPUS}"),
@@ -391,7 +399,7 @@ fn usable(host: &Host) -> Option<u32> {
     })
 }
 
-/// Refuses `threads` workers and compute threads that outnumber the CPUs that the process can
+/// Refuses `threads` workers and other busy threads that outnumber the CPUs that the process can
 /// use, unless `oversubscription` allows it. A host with no CPU set gives no count, so nothing
 /// refuses.
 pub(super) fn check(threads: u32, host: &Host, oversubscription: Oversubscription) -> Result<(), PlanError> {
@@ -403,16 +411,21 @@ pub(super) fn check(threads: u32, host: &Host, oversubscription: Oversubscriptio
     }
 }
 
-/// For each plan, the CPUs of its worker that another worker of the plans, or one of `unpinned`
-/// other threads such as the compute threads, can also run on. An unpinned thread can run on each
-/// CPU of the process. Empty when the host gave no CPU set.
-pub(super) fn shared(plans: &[Placed], host: &Host, unpinned: u32) -> Result<Vec<CpuSet>, AllocError> {
+/// For each plan, the CPUs of its worker that another worker of the plans, one of `unpinned` other
+/// threads such as the compute threads, or the kernel thread on the CPU `polled`, can also run on. An
+/// unpinned thread can run on each CPU of the process. Empty when the host gave no CPU set.
+pub(super) fn shared(
+    plans: &[Placed],
+    host: &Host,
+    unpinned: u32,
+    polled: Option<u32>,
+) -> Result<Vec<CpuSet>, AllocError> {
     let all = host.allowed.clone().unwrap_or_default();
     let runs_on = |plan: &Placed| plan.target.as_ref().unwrap_or(&all).clone();
     let mut workers = filled(MAX_CPUS as usize, || 0_u32)?;
     for cpu in all.iter() {
         if let Some(count) = workers.get_mut(cpu as usize) {
-            *count = unpinned;
+            *count = unpinned.saturating_add(u32::from(polled == Some(cpu)));
         }
     }
     for plan in plans {

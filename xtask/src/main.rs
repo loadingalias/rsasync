@@ -49,7 +49,8 @@ scheduler.
 
 An exploration test is a unit test in a module named `explore`. The explore
 command builds the unit tests with `--cfg loom`, in target/loom/, and runs only
-the exploration tests.
+the exploration tests. With the whole workspace, check also compiles this build,
+except for iOS.
 
 A model is a directory in models/. The first part of a profile's file name
 names its module: <M>.cfg and <M>.<name>.cfg are TLC profiles of <M>.tla, and
@@ -78,8 +79,15 @@ const NO_STD_PACKAGES: &[&str] = &["rstypes", "rsasync", "rssocket"];
 /// dev-dependency of rssocket, does not compile with it.
 const LOOM_PACKAGES: &[&str] = &["--package", "rstypes", "--package", "rsasync"];
 
-/// The selection of the whole workspace.
-const WORKSPACE: &[&str] = &["--workspace"];
+/// The compiler flags of the exploration build.
+const LOOM_FLAGS: &str = "--cfg loom -C debug-assertions";
+
+/// The selection of the whole workspace, with the features of rsasync that no example turns on.
+const WORKSPACE: &[&str] = &[
+    "--workspace",
+    "--features",
+    "rsasync/futures-io,rsasync/tokio-io,rsasync/ktls,rsasync/xdp,rsasync/replay",
+];
 
 /// The keywords of a TLC configuration file.
 const TLC_KEYWORDS: &[&str] = &[
@@ -259,8 +267,7 @@ impl Repo {
 
     /// Lint each feature with its tests in isolation. Cargo combines the features of a workspace
     /// build, which can hide a dependency on the driver, the scheduler, or the movable pool. The
-    /// kernel TLS of `rssocket` is off by default, so only its own step lints it, on a Linux
-    /// target. Only the target of the caller applies here. Windows has no NTP publisher.
+    /// features `bpf`, `ktls`, and `xdp` have code only on Linux, so lint a Linux target too. Only the target of the caller applies here. Windows has no NTP publisher.
     fn clippy_alone(&self, scope: &[&str]) -> Result<(), Failure> {
         let windows = target(scope).iter().any(|arg| arg.contains("windows"));
         let tests = |feature| ["--package", "rsasync", "--no-default-features", "--features", feature];
@@ -269,9 +276,15 @@ impl Repo {
             ("clippy ntp only", &tests("ntp")),
             ("clippy driver tests", &tests("driver")),
             ("clippy local tests", &tests("local")),
+            ("clippy movable tests", &tests("movable")),
+            ("clippy ktls tests", &tests("ktls")),
+            ("clippy xdp tests", &tests("xdp")),
+            ("clippy replay tests", &tests("replay")),
+            ("clippy futures-io tests", &tests("futures-io")),
+            ("clippy tokio-io tests", &tests("tokio-io")),
             ("clippy driver only", &["--package", "driver_only"]),
             ("clippy local only", &["--package", "local_only"]),
-            ("clippy ktls", &["--package", "rssocket", "--features", "ktls"]),
+            ("clippy bpf", &["--package", "rssocket", "--features", "bpf"]),
         ] {
             if !scope.contains(&"--workspace") {
                 eprintln!("── {name}\n   not run: the arguments select packages; run with no -p or --package");
@@ -302,9 +315,32 @@ impl Repo {
         )?;
         self.clippy_no_std(&scope)?;
         self.clippy_alone(&scope)?;
+        self.check_exploration(&scope)?;
         step(
             "rustdoc",
             self.cargo(&["doc", "--locked", "--no-deps", "--quiet"]).args(&scope),
+        )
+    }
+
+    /// Compiles the exploration build. No other step does, and `explore` runs rarely, mostly on one
+    /// system. The tests need the workers of the movable pool, which iOS does not have.
+    fn check_exploration(&self, scope: &[&str]) -> Result<(), Failure> {
+        let name = "check the exploration build";
+        if !scope.contains(&"--workspace") {
+            eprintln!("── {name}\n   not run: the arguments select packages; run with no -p or --package");
+            return Ok(());
+        }
+        if target(scope).iter().any(|arg| arg.contains("ios")) {
+            eprintln!("── {name}\n   not run: iOS has no movable pool");
+            return Ok(());
+        }
+        step(
+            name,
+            self.cargo(&["check", "--locked", "--quiet", "--lib", "--profile", "test"])
+                .args(["--target-dir", "target/loom"])
+                .args(LOOM_PACKAGES)
+                .args(target(scope))
+                .env("RUSTFLAGS", LOOM_FLAGS),
         )
     }
 
@@ -321,19 +357,13 @@ impl Repo {
         }
         step(
             "doctest",
-            &mut self.cargo(&["test", "--locked", "--doc", "--workspace", "--quiet"]),
+            self.cargo(&["test", "--locked", "--doc", "--quiet", "--no-fail-fast"])
+                .args(WORKSPACE),
         )
     }
 
-    /// Runs the exploration tests, in `LOOM_PACKAGES` unless the arguments
-    /// select packages. `--cfg loom` gives each `sync` module its loom form,
-    /// which works only inside a loom model, so the other unit tests do not
-    /// run. The release build with debug assertions makes each
-    /// model fast and keeps its assertions. Its own target directory keeps the
-    /// builds of the other commands valid. Loom ends a search early at
-    /// `LOOM_MAX_DURATION` or `LOOM_MAX_PERMUTATIONS`, and starts it from
-    /// `LOOM_CHECKPOINT_FILE`. The test then passes after a partial search, so the
-    /// command removes the three variables.
+    /// Run only exploration tests with the Loom shims. Keep assertions in the release build.
+    /// Inherited limits or checkpoints can make a partial search pass.
     fn explore(&self, args: &[String]) -> Result<(), Failure> {
         step(
             "nextest with loom",
@@ -349,9 +379,10 @@ impl Repo {
                 "test(/(^|::)explore::/)",
             ])
             .args(scope(args, LOOM_PACKAGES))
-            .env("RUSTFLAGS", "--cfg loom -C debug-assertions")
+            .env("RUSTFLAGS", LOOM_FLAGS)
             .env_remove("LOOM_MAX_DURATION")
             .env_remove("LOOM_MAX_PERMUTATIONS")
+            .env_remove("LOOM_MAX_PREEMPTIONS")
             .env_remove("LOOM_CHECKPOINT_FILE"),
         )
     }
@@ -1176,7 +1207,7 @@ mod tests {
             &["-E", "test(tlc_complete_search_holds)"],
             &["--exclude", "xtask"],
         ] {
-            assert_eq!(joined(args), [&["--workspace"][..], args].concat().join(" "));
+            assert_eq!(joined(args), [WORKSPACE, args].concat().join(" "));
         }
         for args in [
             &["-p", "rstypes"][..],

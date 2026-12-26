@@ -1,34 +1,44 @@
 # rsasync
 
-rsasync is an async runtime for Rust that makes ownership explicit. It states where each task runs,
-who owns each buffer, what a cancellation does, and what remains after shutdown.
+**DO NOT USE IN PRODUCTION.**
 
-- **One runtime for both models.** Thread-per-core local tasks and work-stealing movable tasks run
-  under one lifecycle and one memory budget. An application does not run two runtimes to get both.
-- **Completion I/O that is safe to cancel.** I/O takes owned buffers. A dropped or forgotten future
-  never frees memory that the kernel can still write: the driver keeps each buffer until the kernel
-  releases it.
-- **Bounded by construction.** Each queue, task slot, timer, registration, and buffer has a limit,
-  and its memory is charged before it grows. A refused spawn gives the future back.
-- **A shutdown that reports.** Shutdown ends each task and each operation, and its report names
-  what remained.
-- **Physical time with a bound.** Each reading of the civil time carries its error bound and its
-  source. On EC2 with the ENA PTP clock, the bound against that clock is about 1 µs, and a read
-  makes no system call.
-- **The driver without the scheduler.** Another runtime, or the loop of a host, can use the I/O
-  driver alone.
-- **Pure Rust.** No C enters a shipped build. rsasync declares only the system calls that it uses.
+rsasync is a Rust async runtime. Local and movable tasks share one resource budget and shut down together.
 
-The workers run on io_uring or epoll on Linux, on kqueue on macOS, and on IOCP on Windows, where
-the movable I/O types are TCP and UDP. The driver alone runs on each of these backends.
-[Platform support](docs/content/platform-support.md) gives the evidence for each
-target. rsasync is in development, and each alpha release can change the API.
+## Choose an interface
 
-rsasync is one part of a family of Rust libraries:
-[rscrypto](https://github.com/loadingalias/rscrypto) (cryptography),
-rsasync (runtime),
-[rsnetwork](https://github.com/loadingalias/rsnetwork) (networking),
-[rsauthnz](https://github.com/loadingalias/rsauthnz) (auth), and
-[rscodec](https://github.com/loadingalias/rscodec) (codecs).
+| Interface | Purpose |
+| --- | --- |
+| [Local tasks](docs/content/tasks.md) | Keep state such as `Rc` on one worker across `.await` |
+| [Movable tasks](docs/content/runtime.md#spawn-movable-work) | Let idle workers take ready `Send` tasks |
+| [Driver only](docs/content/driver-only.md#run-the-example) | Run completion I/O in your own event loop |
 
-License: Apache-2.0.
+Even when a task moves, its pending operations stay with their driver. The driver keeps each buffer until the kernel releases it.
+A refused spawn returns the future or factory.
+
+## Run both kinds of task
+
+Use the [pinned nightly](rust-toolchain.toml) and four available CPUs on a [supported host](docs/content/platform-support.md#native-operations).
+Run the [mixed-mode example](examples/mixed_mode/src/journey.rs) from the repository root.
+
+```sh
+cargo run --locked -p mixed_mode
+```
+
+Look for `[45, 4950, 499500]` and `0 operations of debt` in the [output](docs/content/mixed-mode.md#expected-output-of-mixed_mode).
+On Linux or macOS with one CPU, use the [driver example](docs/content/driver-only.md#run-the-example).
+
+## Add it to your project
+
+1. Pin the `channel` of [`rust-toolchain.toml`](rust-toolchain.toml) in your project. The crate uses [unstable features](docs/content/unstable-features.md) of this nightly.
+2. Add the crate from its repository:
+
+   ```sh
+   cargo add rsasync --git https://github.com/loadingalias/rsasync
+   ```
+
+3. [Write a TCP service](docs/content/service.md), or [port a Tokio application](docs/content/tokio-port.md).
+4. [Test your application](docs/content/testing.md) with simulated time and a simulated network. A failure comes back from its seed.
+
+The API can change during alpha development. Applications supply HTTP and handle TLS handshakes.
+
+[All guides](docs/content/index.md) · [Apache License 2.0](LICENSE)

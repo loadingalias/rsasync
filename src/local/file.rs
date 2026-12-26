@@ -7,11 +7,33 @@
 use std::io;
 use std::path::Path;
 
-use super::{Homed, Operation, rewrap, submit};
+use super::{Homed, Operation, submit};
 use crate::buffer::{Backing, Lease};
 use crate::driver::{
-    self, Alignment, Buffers, Completion, Driver, Length, OpenOptions, Refused, Regions, SyncMode, WriteMode,
+    self, Alignment, Buffers, Cleanup, Driver, Length, OpenOptions, Reason, Refused, Regions, Shared, SyncMode,
+    WriteMode,
 };
+use crate::sync::Arc;
+
+/// Registers the pool on this thread as [`Driver::register_file_pool`] does.
+///
+/// # Errors
+///
+/// As for the driver, plus [`driver::Reason::NoDriver`] when this thread has no driver.
+#[cfg(linux_kernel)]
+pub fn register_pool(pool: driver::FilePool) -> Result<crate::buffer::Pool, Refused<driver::FilePool>> {
+    super::submit_any(pool, Driver::register_file_pool)
+}
+
+/// Unpins the file pool of this thread. Each live slot stays usable.
+///
+/// # Errors
+///
+/// As for [`Driver::unregister_file_pool`], plus `NotFound` when this thread has no driver.
+#[cfg(linux_kernel)]
+pub fn unregister_pool() -> io::Result<()> {
+    super::call(Driver::unregister_file_pool)
+}
 
 /// A file whose home is the driver of the owner of this thread.
 #[derive(Debug)]
@@ -21,8 +43,8 @@ pub struct File {
 
 impl File {
     /// The file that `operation` opened.
-    fn new(file: driver::File, operation: &Completion) -> Self {
-        let cleanup = operation.cleanup(file.resource());
+    fn new(file: driver::File, home: &Arc<Shared>) -> Self {
+        let cleanup = Cleanup::new(home, file.resource());
         Self {
             inner: Homed::new(file, cleanup),
         }
@@ -36,8 +58,8 @@ impl File {
     /// thread. The future gives an error of the system.
     pub fn open(path: &Path, options: OpenOptions) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let open = submit((), |driver, ()| driver.open_file(path, options))?;
-        Ok(Operation::home(open.with_output(|result, held, open| {
-            driver::file_opened(result, held).map(|opened| opened.map(|file| Self::new(file, open)))
+        Ok(Operation::home(open.with_output(|result, held, home| {
+            driver::file_opened(result, held).map(|opened| opened.map(|file| Self::new(file, home)))
         })))
     }
 
@@ -45,6 +67,25 @@ impl File {
     #[must_use]
     pub const fn alignment(&self) -> Option<Alignment> {
         self.inner.resource.alignment()
+    }
+
+    /// How the reads and the writes of the file end, as [`Driver::file_polling`] gives it.
+    #[cfg(linux_kernel)]
+    #[must_use]
+    pub fn polling(&self) -> driver::Polling {
+        super::call(|driver| Ok(driver.file_polling(&self.inner.resource))).unwrap_or_default()
+    }
+
+    /// `range` of the bytes of the file, for the send queue of a stream
+    /// ([`TcpStream::admit_file`](super::TcpStream::admit_file)), as [`Driver::file_range`] gives
+    /// it. The range keeps the descriptor open, also after the close of the file.
+    ///
+    /// # Errors
+    ///
+    /// As for `Driver::file_range`, plus `NotFound` when no driver runs on this thread.
+    #[cfg(unix)]
+    pub fn range(&self, range: core::ops::Range<u64>) -> io::Result<driver::FileRange> {
+        super::call(|driver| driver.file_range(&self.inner.resource, range))
     }
 
     /// Reads into the capacity of `buffer` after its initialized bytes, from `offset`, as
@@ -55,13 +96,25 @@ impl File {
     /// A refusal, with the buffer, when the driver has no room for the operation, when no driver
     /// runs on this thread, with `Reason::Resource` when the file has another home, or with
     /// `Reason::Alignment`.
+    #[inline]
     pub fn read_at(
         &self,
         buffer: Backing,
         offset: u64,
     ) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
+        self.start_read(buffer, offset)
+    }
+
+    /// [`File::read_at`] with no borrow of the file, for an adapter that keeps both. The close of
+    /// the file waits for the operation.
+    #[inline]
+    pub(crate) fn start_read(
+        &self,
+        buffer: Backing,
+        offset: u64,
+    ) -> Result<Operation<'static, (io::Result<usize>, Backing)>, Refused<Backing>> {
         let file = &self.inner.resource;
-        submit(buffer, |driver, buffer| driver.read_at(file, buffer, offset)).map(Operation::home)
+        submit(buffer, |driver, buffer| driver.read_at(file, buffer, offset)).map(Operation::detached)
     }
 
     /// Reads until `buffer` is full, from `offset`, as [`Driver::read_exact_at`] does.
@@ -69,6 +122,7 @@ impl File {
     /// # Errors
     ///
     /// As for [`File::read_at`].
+    #[inline]
     pub fn read_exact_at(
         &self,
         buffer: Backing,
@@ -100,14 +154,26 @@ impl File {
     /// # Errors
     ///
     /// As for [`File::read_at`], with the lease.
+    #[inline]
     pub fn write_at(
         &self,
         lease: Lease,
         offset: u64,
         mode: WriteMode,
     ) -> Result<Operation<'_, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        self.start_write(lease, offset, mode)
+    }
+
+    /// [`File::write_at`] with no borrow of the file, as [`File::start_read`] has none.
+    #[inline]
+    pub(crate) fn start_write(
+        &self,
+        lease: Lease,
+        offset: u64,
+        mode: WriteMode,
+    ) -> Result<Operation<'static, (io::Result<usize>, Lease)>, Refused<Lease>> {
         let file = &self.inner.resource;
-        submit(lease, |driver, lease| driver.write_at(file, lease, offset, mode)).map(Operation::home)
+        submit(lease, |driver, lease| driver.write_at(file, lease, offset, mode)).map(Operation::detached)
     }
 
     /// Writes the bytes of `regions` in order at `offset`, as [`Driver::write_vectored_at`] does.
@@ -188,12 +254,10 @@ impl File {
     ///
     /// # Errors
     ///
-    /// A refusal, with the file, when the driver has no room for the operation or when no driver
-    /// runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, ()>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_file)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The file then closes as at its drop.
+    pub fn close(self) -> Result<Operation<'static, ()>, Reason> {
+        self.inner.close(Driver::close_file)
     }
 }
 
@@ -211,10 +275,10 @@ impl Directory {
     /// As for [`File::open`].
     pub fn open(path: &Path) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let open = submit((), |driver, ()| driver.open_directory(path))?;
-        Ok(Operation::home(open.with_output(|result, held, open| {
+        Ok(Operation::home(open.with_output(|result, held, home| {
             driver::directory_opened(result, held).map(|opened| {
                 opened.map(|directory| {
-                    let cleanup = open.cleanup(directory.resource());
+                    let cleanup = Cleanup::new(home, directory.resource());
                     Self {
                         inner: Homed::new(directory, cleanup),
                     }
@@ -238,10 +302,8 @@ impl Directory {
     /// # Errors
     ///
     /// As for [`File::close`].
-    pub fn close(self) -> Result<Operation<'static, ()>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_directory)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+    pub fn close(self) -> Result<Operation<'static, ()>, Reason> {
+        self.inner.close(Driver::close_directory)
     }
 }
 

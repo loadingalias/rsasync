@@ -52,8 +52,8 @@
 //! with [`Reason::Thread`] and gives the job back. [`Config::started`] starts threads at once, so a
 //! failure of the system shows in [`Service::new`].
 //! - Each submission charges the memory of its job and of its result to the same budget before it
-//!   allocates. The job charge ends when the job returns. The result charge ends when the waiter
-//!   and the job are both done with it.
+//!   allocates. The job charge ends when the job returns. The result charge ends when the job
+//!   ended and the waiter dropped.
 //!
 //! The service cannot measure what a job allocates or the stack that it uses. Count that memory
 //! in the budget of the caller, or keep headroom for it.
@@ -87,15 +87,17 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io;
 use std::panic;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::capacity::{Budget, Exhausted, Permit};
 use crate::channel::{self, Closed, mpmc, oneshot};
 use crate::sync::thread::{self, JoinHandle};
 use crate::sync::{
-    Arc, Mutex, arc_size,
+    Arc, arc_size,
     atomic::{AtomicBool, AtomicU32, Ordering},
     try_arc,
 };
+use crate::wait::list::Join;
 
 /// Blocking work that the service runs on one of its threads.
 ///
@@ -107,7 +109,7 @@ use crate::sync::{
 /// use std::io;
 /// use std::net::{SocketAddr, ToSocketAddrs as _};
 ///
-/// use rsasync::blocking::{Job, Refused, Submitter};
+/// use rsasync::blocking::{Job, Submitter};
 ///
 /// /// A name lookup of a networking library. A refusal gives its host back.
 /// struct Resolve {
@@ -132,7 +134,10 @@ use crate::sync::{
 ///     match submitter.submit(Resolve { host, port }) {
 ///         Ok(mut lookup) => Ok(lookup.wait_blocking()??),
 ///         // The refusal gives the lookup back, so the error can name its host.
-///         Err(Refused { reason, job }) => Err(format!("{}: {reason}", job.host).into()),
+///         Err(refused) => {
+///             let reason = refused.reason();
+///             Err(format!("{}: {reason}", refused.into_inner().host).into())
+///         }
 ///     }
 /// }
 /// # use rsasync::blocking::{Config, Service};
@@ -215,11 +220,7 @@ impl Config {
     }
 
     /// The threads of these limits.
-    #[cfg(all(
-        feature = "local",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(crate) const fn thread_count(self) -> u32 {
         self.threads
     }
@@ -268,6 +269,7 @@ impl core::error::Error for Error {
 
 /// Why a submission is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reason {
     /// Each job slot is occupied. A later submission can succeed after a job returns.
     Full,
@@ -294,32 +296,17 @@ impl fmt::Display for Reason {
     }
 }
 
-impl core::error::Error for Reason {}
-
-/// A refused submission. The job comes back, and the refusal keeps no charge.
-pub struct Refused<J> {
-    /// Why the service refused the job.
-    pub reason: Reason,
-    /// The job, which did not run.
-    pub job: J,
-}
-
-// Not derived: the job need not be `Debug`, and the message does not show it.
-impl<J> fmt::Debug for Refused<J> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Refused")
-            .field("reason", &self.reason)
-            .finish_non_exhaustive()
+impl core::error::Error for Reason {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Budget(refused) => Some(refused),
+            Self::Full | Self::Ended | Self::Allocation | Self::Thread(_) => None,
+        }
     }
 }
 
-impl<J> fmt::Display for Refused<J> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.reason.fmt(f)
-    }
-}
-
-impl<J> core::error::Error for Refused<J> {}
+/// A refused submission: the reason, and the job, which did not run. The refusal keeps no charge.
+pub type Refused<J> = crate::Refused<J, Reason>;
 
 /// Why an admitted job gives no result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,6 +422,7 @@ struct Shared {
     idle: AtomicU32,
     /// The threads that started. Only the holder of `pool` changes it.
     started: AtomicU32,
+    /// A lock of the system: its holder can start a thread, which waits for the lock.
     pool: Mutex<Pool>,
     /// The most threads ([`Config::threads`]).
     threads: u32,
@@ -465,6 +453,10 @@ enum Start {
 }
 
 impl Shared {
+    fn pool(&self) -> MutexGuard<'_, Pool> {
+        self.pool.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Starts one more thread, unless each thread started or the service stopped.
     ///
     /// The start holds the lock of `pool`, so the stop finds each thread that starts, and no
@@ -478,10 +470,8 @@ impl Shared {
             return Ok(());
         }
         let serving = Arc::clone(shared);
-        let thread = thread::Builder::new()
-            .name(shared.name.into())
-            .stack_size(shared.stack)
-            .spawn(move || serve(&serving))?;
+        let builder = thread::Builder::new().name(shared.name.into()).stack_size(shared.stack);
+        let thread = crate::sync::spawn(builder, move || serve(&serving))?;
         // The room of each thread was reserved at the start of the service, so no push allocates.
         pool.threads.push(thread);
         if start == Start::Idle {
@@ -500,7 +490,7 @@ impl Shared {
         if shared.started.load(Ordering::Relaxed) > 0 {
             return Ok(());
         }
-        let mut pool = shared.pool.lock();
+        let mut pool = shared.pool();
         // Another submission can start it first.
         if shared.started.load(Ordering::Relaxed) > 0 {
             return Ok(());
@@ -525,7 +515,7 @@ impl Shared {
             return;
         }
         // A thread lives ([`Shared::live`]), so a start that fails only delays the job.
-        drop(Self::start(shared, &mut shared.pool.lock(), Start::Taken));
+        drop(Self::start(shared, &mut shared.pool(), Start::Taken));
     }
 }
 
@@ -585,13 +575,12 @@ impl Service {
         for _ in 0..threads {
             stacks.push(budget.reserve(stack_units).map_err(Error::Budget)?);
         }
-        // A receiver place for each thread, and one for the service.
-        let (sender, receiver) =
-            mpmc::channel(budget, jobs, 1, threads.saturating_add(1)).map_err(|refused| match refused {
-                channel::Refused::Zero | channel::Refused::TooLarge => Error::Config,
-                channel::Refused::Budget(exhausted) => Error::Budget(exhausted),
-                channel::Refused::Allocation => Error::Allocation,
-            })?;
+        // A job wakes the thread that waited last, whose stack and cache are the warmest.
+        let (sender, receiver) = mpmc::with_join(budget, jobs, Join::First).map_err(|refused| match refused {
+            channel::Error::Zero | channel::Error::TooLarge => Error::Config,
+            channel::Error::Budget(exhausted) => Error::Budget(exhausted),
+            channel::Error::Allocation => Error::Allocation,
+        })?;
         let shared = try_arc(Shared {
             queue: sender,
             slots: Budget::try_new(slots).map_err(|_| Error::Allocation)?,
@@ -612,7 +601,7 @@ impl Service {
         .map_err(|_| Error::Allocation)?;
         let service = Self { shared, config };
         for _ in 0..started {
-            let begun = Shared::start(&service.shared, &mut service.shared.pool.lock(), Start::Idle);
+            let begun = Shared::start(&service.shared, &mut service.shared.pool(), Start::Idle);
             if let Err(error) = begun {
                 service.teardown();
                 return Err(Error::Thread(error));
@@ -658,7 +647,7 @@ impl Service {
         };
         for thread in threads {
             // A thread catches each panic of a job, so its join gives its counts.
-            if let Ok(counts) = thread.join() {
+            if let Ok(counts) = crate::sync::join(thread) {
                 report.running += counts.running;
                 report.dropped += counts.dropped;
                 report.started += counts.started;
@@ -674,7 +663,7 @@ impl Service {
         // Ordering: `Release` orders the stop before each load that sees it, so a submission or a
         // thread that sees the stop also sees each change before it.
         self.shared.stopped.store(true, Ordering::Release);
-        let mut pool = self.shared.pool.lock();
+        let mut pool = self.shared.pool();
         pool.queue.close();
         (mem::take(&mut pool.threads), mem::take(&mut pool.stacks))
     }
@@ -708,12 +697,11 @@ fn serve(shared: &Shared) -> Teardown {
         started: 1,
     };
     let taken = {
-        let mut pool = shared.pool.lock();
+        let mut pool = shared.pool();
         // A stop before this lock took each charge, and the thread then ends at once.
-        pool.stacks.pop().map(|stack| (pool.queue.try_clone(), stack))
+        pool.stacks.pop().map(|stack| (pool.queue.clone(), stack))
     };
-    // The channel has a receiver place for each thread, so the clone succeeds.
-    let Some((Ok(mut queue), _stack)) = taken else {
+    let Some((queue, _stack)) = taken else {
         return counts;
     };
     while let Ok(task) = queue.recv_blocking() {
@@ -749,28 +737,9 @@ impl Submitter {
     /// when no thread lives and the system does not start one, and [`Reason::Ended`] when the
     /// service stopped.
     pub fn submit<J: Job>(&self, job: J) -> Result<Waiter<J::Output>, Refused<J>> {
-        self.submit_with(job, mpmc::WakeOrder::Rotate)
-    }
-
-    /// Reuse a warm worker for serial spawns. Never wait for a busy worker.
-    #[cfg(io_driver)]
-    pub(crate) fn submit_spawn<J: Job>(&self, job: J) -> Result<Waiter<J::Output>, Refused<J>> {
-        let order = if cfg!(any(
-            target_os = "linux",
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "windows", target_arch = "x86_64")
-        )) {
-            mpmc::WakeOrder::PreferLast
-        } else {
-            mpmc::WakeOrder::Rotate
-        };
-        self.submit_with(job, order)
-    }
-
-    fn submit_with<J: Job>(&self, job: J, order: mpmc::WakeOrder) -> Result<Waiter<J::Output>, Refused<J>> {
         match self.reserve() {
-            Ok(reservation) => Ok(reservation.send_with(job, order)),
-            Err(reason) => Err(Refused { reason, job }),
+            Ok(reservation) => Ok(reservation.send(job)),
+            Err(reason) => Refused::err(reason, job),
         }
     }
 
@@ -778,29 +747,39 @@ impl Submitter {
     /// one-shot, and the memory of the job now, so sending the job cannot fail. A drop of the
     /// reservation gives them back. It never waits.
     pub(crate) fn reserve<J: Job>(&self) -> Result<Reservation<J>, Reason> {
-        let shared = &self.0;
         // Ordering: `Acquire` reads the release of the stop.
+        if self.0.stopped.load(Ordering::Acquire) {
+            return Err(Reason::Ended);
+        }
+        let slot = self.0.slots.reserve(1).map_err(|_| Reason::Full)?;
+        let memory = self
+            .0
+            .memory
+            .reserve(Reservation::<J>::SIZE as u64)
+            .map_err(Reason::Budget)?;
+        self.reserve_in(slot, memory)
+    }
+
+    /// A wait for a job slot, in the order of the waits, for [`reserve_in`](Self::reserve_in).
+    /// While it waits, [`reserve`](Self::reserve) gives [`Reason::Full`].
+    #[cfg(all(io_driver, unix))]
+    pub(crate) fn slot(&self) -> crate::capacity::Acquirer {
+        self.0.slots.acquirer()
+    }
+
+    /// Admits one job as [`reserve`](Self::reserve) does, in the job slot `slot` of this service.
+    /// `memory` holds the [`SIZE`](Reservation::SIZE) of the job, or no unit when the caller holds
+    /// that charge while its jobs run.
+    pub(crate) fn reserve_in<J: Job>(&self, slot: Permit, mut memory: Permit) -> Result<Reservation<J>, Reason> {
+        let shared = &self.0;
+        // The stop can come during the wait for the slot.
         if shared.stopped.load(Ordering::Acquire) {
             return Err(Reason::Ended);
         }
         Shared::live(shared)?;
-        let Ok(slot) = shared.slots.reserve(1) else {
-            return Err(Reason::Full);
-        };
-        let size = u64::try_from(size_of::<Task<J>>()).unwrap_or(u64::MAX);
-        let memory = shared.memory.reserve(size).map_err(Reason::Budget)?;
-        let (reply, waiter) = match oneshot::channel(&shared.memory) {
-            Ok(pair) => pair,
-            Err(channel::Refused::Budget(exhausted)) => return Err(Reason::Budget(exhausted)),
-            Err(channel::Refused::Allocation) => return Err(Reason::Allocation),
-            // A one-shot refuses its budget, or a size above `u64::MAX`, which no budget has.
-            Err(_) => {
-                return Err(Reason::Budget(Exhausted {
-                    requested: u64::MAX,
-                    available: shared.memory.available(),
-                }));
-            }
-        };
+        let reply = memory.amount().min(Reservation::<J>::REPLY as u64);
+        let reply = memory.split(reply).map_err(Reason::Budget)?;
+        let (reply, waiter) = oneshot::with_charge(reply).map_err(|_| Reason::Allocation)?;
         let task = Box::try_new_uninit().map_err(|_| Reason::Allocation)?;
         Ok(Reservation {
             shared: Arc::clone(shared),
@@ -826,13 +805,14 @@ pub(crate) struct Reservation<J: Job> {
 }
 
 impl<J: Job> Reservation<J> {
-    /// Sends `job` to the service, and gives the waiter of its result.
-    #[cfg(io_driver)]
-    pub(crate) fn send(self, job: J) -> Waiter<J::Output> {
-        self.send_with(job, mpmc::WakeOrder::Rotate)
-    }
+    /// The memory of the one-shot of a job, which can outlive its task.
+    const REPLY: usize = oneshot::size::<Result<J::Output, Failed>>();
 
-    fn send_with(self, job: J, order: mpmc::WakeOrder) -> Waiter<J::Output> {
+    /// The memory of one job: its task, and the one-shot of its result.
+    pub(crate) const SIZE: usize = size_of::<Task<J>>() + Self::REPLY;
+
+    /// Sends `job` to the service, and gives the waiter of its result.
+    pub(crate) fn send(self, job: J) -> Waiter<J::Output> {
         let task = Box::write(
             self.task,
             Task {
@@ -844,23 +824,15 @@ impl<J: Job> Reservation<J> {
         );
         // The queue has a slot for each job slot, so only the stop refuses the task. The stop came
         // after the reservation: the task drops, and its waiter gives `Failed::Ended`.
-        drop(self.shared.queue.try_send_shared(task, order));
+        drop(self.shared.queue.try_send(task));
         Shared::take_thread(&self.shared);
         Waiter { reply: self.waiter }
     }
 }
 
-impl<J: Job> fmt::Debug for Reservation<J> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Reservation").finish_non_exhaustive()
-    }
-}
+opaque!(impl<J: Job> Reservation<J>);
 
-impl fmt::Debug for Submitter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Submitter").finish_non_exhaustive()
-    }
-}
+opaque!(impl Submitter);
 
 /// The waiter of an admitted job. Its drop ends only the interest in the result: the job runs
 /// until it returns, and its result then drops.
@@ -913,7 +885,12 @@ impl<R> Waiter<R> {
         let alarm = alarm::Alarm::new(clock.domain().suspend(), deadline.as_nanos())
             .map_err(|error| WaitError::Timer(error.kind()))?;
         let alarm = std::sync::Arc::try_new(alarm).map_err(|_| WaitError::Timer(io::ErrorKind::OutOfMemory))?;
-        let waker = core::task::Waker::from(std::sync::Arc::clone(&alarm));
+        // The alarm is a timer of the system, which has no part in a replay.
+        let waker = if crate::sync::replaying() {
+            crate::sync::thread_waker()
+        } else {
+            std::sync::Arc::clone(&alarm).into()
+        };
         let cx = Context::from_waker(&waker);
         loop {
             if let Poll::Ready(received) = self.reply.poll_recv(&cx) {
@@ -922,6 +899,10 @@ impl<R> Waiter<R> {
             if clock.now().compare(deadline).is_ok_and(core::cmp::Ordering::is_ge) {
                 self.reply.unwait();
                 return Err(WaitError::Expired);
+            }
+            #[cfg(replay_io)]
+            if crate::replay::park(deadline.duration_since(clock.now()).ok()) {
+                continue;
             }
             alarm.wait();
         }
@@ -935,11 +916,7 @@ impl<R> Waiter<R> {
     }
 }
 
-impl<R> fmt::Debug for Waiter<R> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Waiter").finish_non_exhaustive()
-    }
-}
+opaque!(impl<R> Waiter<R>);
 
 /// A wait for the result of a job, from [`Waiter::wait`].
 #[must_use = "a future does nothing unless you poll it"]
@@ -953,11 +930,7 @@ impl<R> Future for Wait<'_, R> {
     }
 }
 
-impl<R> fmt::Debug for Wait<'_, R> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Wait").finish_non_exhaustive()
-    }
-}
+opaque!(impl<R> Wait<'_, R>);
 
 /// The result of a wait: a one-shot that closed with no value lost its job at the stop.
 fn result<R>(received: Result<Result<R, Failed>, Closed>) -> Result<R, Failed> {

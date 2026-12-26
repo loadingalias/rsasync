@@ -18,7 +18,7 @@ mod journey;
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn main() -> Result<(), Box<dyn core::error::Error>> {
+fn main() -> Result<(), Box<dyn core::error::Error + Send + Sync>> {
     journey::run(&mut std::io::stdout().lock())
 }
 
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-fn main() -> Result<(), Box<dyn core::error::Error>> {
+fn main() -> Result<(), Box<dyn core::error::Error + Send + Sync>> {
     Err("the mixed-mode example needs Linux, macOS, or Windows on x86_64 or aarch64".into())
 }
 
@@ -44,8 +44,8 @@ handoff: a full channel gave the request back, and the same request then went th
 tcp: the local stream received 8 of the 11 bytes that the movable stream sent: "hello wo"
 tcp: the same buffer then received the rest: "rld"
 state: one Rc kept the 4 notes of the local task on worker 0
-cancel: the local task cancelled the movable task that waited: Cancelled
-handoff: the movable task found that the local task dropped its wait, and the reply came back
+cancel: the local task cancelled the movable task that waited: Err(Cancelled)
+handoff: the local task dropped 1 wait, and its reply came back to the movable task
 shutdown: 1 local and 1 movable task cancelled, 0 operations of debt, 0 compute jobs ran at the end, grace period expired: false
 "#;
 

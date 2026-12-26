@@ -5,20 +5,21 @@ test can hold, fail, or repeat a completion. So each run of a test gets an order
 gives only by chance. Examples are a drop or a cancel before a completion, a late completion, and a
 cancel that finds its operation running. The operation table, the harvest, and the rules of each resource run
 as with native delivery. The control chooses only when each completion reaches the driver, and
-with what result. It is a part of the [driver-only surface](driver-only.md), on each backend.
-rsasync is in development, and this seam is not in a published release yet.
+with what result. Use it with [your own driver](driver-only.md) or [a runtime worker](#control-a-worker).
 
 ## Start a controlled driver
 
 Give `Delivery::Controlled` to `Config::delivery`. `Driver::control()` then gives the `Control` of
 the driver, and under native delivery, the default, it gives `None`.
 
-<!-- The same text as the doctest of `Config::delivery`. Edit both. -->
 ```rust
 use rsasync::driver::{Config, Delivery, Driver};
 
-let mut driver = Driver::new(Config::new().delivery(Delivery::Controlled))?;
-assert!(driver.control().is_some());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new().delivery(Delivery::Controlled))?;
+    assert!(driver.control().is_some());
+    Ok(())
+}
 ```
 
 Under controlled delivery:
@@ -34,59 +35,89 @@ Under controlled delivery:
   stays in the backend for a later turn.
 - `Driver::teardown()` ends each hold first, so it gets each terminal event.
 
+## Control a worker
+
+Use `task::control` to borrow the control during one call. This example holds the accept until the client connects.
+The operating system can finish either operation first. The driver delivers the client completion first.
+
+```rust
+use rsasync::driver::{Config, Delivery, TcpOptions};
+use rsasync::local::{TcpListener, TcpStream};
+use rsasync::runtime::Runtime;
+use rsasync::task::control;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::new().delivery(Delivery::Controlled);
+    let runtime = Runtime::builder().driver(config).build()?;
+    runtime.block_on(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
+        let address = listener.local_addr();
+        let accept = listener.accept()?;
+        let id = accept.id();
+        control(|c| c.hold(id))?;
+        let client = TcpStream::connect(address, TcpOptions::default())?.await??;
+        control(|c| c.deliver(id))?;
+        let (server, _) = accept.await??;
+        server.close()?.await?;
+        client.close()?.await?;
+        listener.close()?.await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
+```
+
+In a local task, the driver stays on the same thread.
+In a movable task, use the operation ID at its home before the task moves.
+A movable operation that completes without a submission can have no ID.
+A call on another worker returns `OtherDriver`. Keep a task that must release a hold on its home worker.
+Return from the closure before you start other I/O.
+
 ## Hold a completion, then drop its future
 
 This example shows that a receive whose future drops after its bytes came leaves the bytes to the
 next receive. With native delivery, the kernel can complete the receive before or after the drop.
 The hold makes the drop come first on each run.
 
-<!-- The same text as the doctest of `Control`. Edit both. -->
 ```rust
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
-use std::pin::pin;
-use std::task::{Context, Poll, Waker};
 
 use rsasync::buffer::{Backing, Buffer as _};
 use rsasync::driver::{Config, Delivery, Driver};
 
-let mut driver = Driver::new(Config::new().delivery(Delivery::Controlled))?;
-let (read, mut write) = std::io::pipe()?;
-let mut reader = driver.adopt_reader(OwnedFd::from(read))?;
-let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
-let id = receive.id();
-driver.control().ok_or("native delivery")?.hold(id)?;
-write.write_all(b"hello")?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = Driver::new(Config::new().delivery(Delivery::Controlled))?;
+    let (read, mut write) = std::io::pipe()?;
+    let mut reader = driver.adopt_reader(OwnedFd::from(read))?;
+    let receive = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+    let id = receive.id();
+    driver.control().ok_or("native delivery")?.hold(id)?;
+    write.write_all(b"hello")?;
 
-// A turn takes the completion into the control, so look after each turn and before each wait.
-loop {
-    let more = driver.turn()?.more();
-    if driver.control().ok_or("native delivery")?.posted(id)?.next().is_some() {
-        break;
+    // A turn takes the completion into the control, so look after each turn and before each wait.
+    loop {
+        let more = driver.turn()?.more();
+        if driver.control().ok_or("native delivery")?.posted(id)?.next().is_some() {
+            break;
+        }
+        if !more {
+            driver.wait()?;
+        }
     }
-    if !more {
-        driver.wait()?;
-    }
+    // The receive completed in the kernel, and its completion waits in the control. Its drop comes
+    // first, so the driver applies the rule of an abandoned receive: the stream keeps the bytes.
+    drop(receive);
+    driver.control().ok_or("native delivery")?.deliver(id)?;
+
+    let next = driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?;
+    let (count, buffer) = driver.block_on(next)??;
+    assert_eq!((count?, buffer.bytes()), (5, &b"hello"[..]));
+    // The next receive gave the kept bytes with one counted copy.
+    assert_eq!(driver.copied(), 5);
+    driver.teardown()?;
+    Ok(())
 }
-// The receive completed in the kernel, and its completion waits in the control. Its drop comes
-// first, so the driver applies the rule of an abandoned receive: the stream keeps the bytes.
-drop(receive);
-driver.control().ok_or("native delivery")?.deliver(id)?;
-
-let mut next = pin!(driver.recv(&mut reader, Backing::from(Vec::with_capacity(64)))?);
-let (count, buffer) = loop {
-    let more = driver.turn()?.more();
-    if let Poll::Ready(output) = next.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        break output?;
-    }
-    if !more {
-        driver.wait()?;
-    }
-};
-assert_eq!((count?, buffer.bytes()), (5, &b"hello"[..]));
-// The next receive gave the kept bytes with one counted copy.
-assert_eq!(driver.copied(), 5);
-driver.teardown()?;
 ```
 
 The example uses a pipe, so it runs on Linux and macOS. On Windows, hold the receive of a TCP
@@ -96,6 +127,10 @@ stream in the same way.
 
 Each call names an operation by its `OperationId`, which `Operation::id()` gives. An identity names
 the operation and its driver, so the control of another driver refuses it.
+
+To delay the release notice of a [UDP](udp.md#request-a-zero-copy-send) or a [TCP](tcp.md#request-a-zero-copy-send) zero-copy send, set `Config::completions_per_turn(1)`.
+Save the send ID before polling. Call `hold(id)` after the send result, before the next turn.
+Use `deliver(id)` to release the notice. `posted(id)` reports only operation results.
 
 | Call | What it does |
 | --- | --- |
@@ -112,6 +147,9 @@ A failed call changes nothing and gives a `ControlError`:
 
 | Error | When | Recovery |
 | --- | --- | --- |
+| `ControlError::NoDriver` | This thread has no available driver, or the call is nested | Call from a runtime task outside another driver call |
+| `ControlError::Native` | The driver uses native delivery | Select `Delivery::Controlled` when you build the runtime |
+| `ControlError::Ended` | A change targets an operation that ended | Get the ID of the new operation. Use `repeat` to test a late completion |
 | `ControlError::OtherDriver` | The identity is of an operation of another driver | Use the control of the driver of the operation |
 | `ControlError::NoCompletion` | `repeat` found no completion of the operation: none reached its future yet, or a later operation of its slot got a completion since | Repeat after the completion, and before the next operation of the slot ends |
 | `ControlError::Full` | `repeat` found the control at its completion room | Turn the driver, or deliver a held operation, then repeat |
@@ -120,9 +158,8 @@ A failed call changes nothing and gives a `ControlError`:
 
 ## Limits
 
-- The workers of `rsasync::runtime` run native delivery. Controlled delivery is a setting of a
-  driver that you own.
-- Controlled delivery changes when each completion arrives and its result, not what the kernel
-  does. Tests with native delivery show the behavior of each kernel and backend.
+- Injection changes delivery. The kernel still performs the operation. An injected failure cannot undo a write.
+  The driver closes a descriptor from an accept or open when a failure replaces its successful result.
+- Native tests check the actual kernel and backend. The control cannot select a task or advance time: a [replay](testing.md) does.
 - A hold that you never end keeps its operation running until `teardown`. While the held
   completions fill the completion room, the driver takes no other completion from the backend.

@@ -1,10 +1,7 @@
 # Buffer ownership
 
-An rsasync I/O operation takes each buffer by value and gives it back when the operation ends. This
-page tells who owns the bytes before, during, and after an operation, and which buffers obey the
-contract. The types are in `rsasync::buffer`. rsasync is in development, and its alpha releases
-are on crates.io. Today the Linux driver (`rsasync::driver`) uses them: its TCP receive takes a
-`Backing`, and its send takes a `Lease`.
+An I/O operation takes ownership of its buffer. The driver keeps it while the kernel can access it.
+A TCP receive takes a `Backing`. A send takes a `Lease`. Both types are in `rsasync::buffer`.
 
 ## Who owns the bytes
 
@@ -41,7 +38,8 @@ with no copy and no allocation.
 
 A `Backing` holds a writable region from any source in one type: a `Vec<u8>`, a `Box<[u8]>`, or
 memory that a library allocates. When the backing drops, it calls its one release hook, on the
-thread that drops it.
+thread that drops it. `Vec::try_from(backing)` gives the `Vec<u8>` back, with no copy and no
+allocation. A backing from another source, or a part of a split, comes back unchanged.
 
 ## The four facts of a buffer
 
@@ -50,7 +48,7 @@ A buffer gives four separate facts. Do not use one in place of another.
 | Fact | Method | Meaning |
 | --- | --- | --- |
 | Capacity | `BufferMut::capacity` | The number of bytes that the buffer can hold |
-| Initialized length | `Buffer::initialized` | The number of bytes from the start that are initialized. `Buffer::bytes` gives them |
+| Initialized length | `Buffer::initialized` | The number of bytes from the start that are initialized. `Buffer::bytes` gives them. A receive records it with the unsafe `BufferMut::set_initialized` |
 | Allocation size | `Buffer::allocation_size` | The size of the allocation that the release of the buffer frees or returns. It can be larger than the capacity. A static region gives zero |
 | Alignment | `Buffer::alignment` | The largest power of two that divides the address of the first byte. Compare it with the alignment that an operation needs, for example for direct I/O |
 
@@ -74,19 +72,21 @@ loan. A driver uses it to give data that it holds already.
 ```rust
 use rsasync::buffer::WriteLoan;
 
-// Before the receive, the caller owns the buffer.
-let mut buf = Vec::with_capacity(64);
-buf.extend_from_slice(b"GET ");
+fn main() {
+    // Before the receive, the caller owns the buffer.
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(b"GET ");
 
-// During the receive, the loan owns the buffer. The backend writes into the capacity after the
-// initialized bytes. Here, a copy does the work of the backend.
-let mut loan = WriteLoan::new(buf);
-assert_eq!(loan.fill_from(b"/index.html"), 11);
-assert_eq!(loan.filled(), b"/index.html");
+    // During the receive, the loan owns the buffer. The backend writes into the capacity after the
+    // initialized bytes. Here, a copy does the work of the backend.
+    let mut loan = WriteLoan::new(buf);
+    assert_eq!(loan.fill_from(b"/index.html"), 11);
+    assert_eq!(loan.filled(), b"/index.html");
 
-// After the receive, the caller owns the buffer again, with exactly the filled bytes.
-let buf = loan.into_inner();
-assert_eq!(buf, b"GET /index.html");
+    // After the receive, the caller owns the buffer again, with exactly the filled bytes.
+    let buf = loan.into_inner();
+    assert_eq!(buf, b"GET /index.html");
+}
 ```
 
 Code that writes into uninitialized memory, for example a cipher, fills a loan with
@@ -106,13 +106,15 @@ initialized:
 ```rust
 use rsasync::buffer::WriteLoan;
 
-let mut loan = WriteLoan::new(Vec::with_capacity(64));
-loan.fill_from(b"HDR|");
+fn main() {
+    let mut loan = WriteLoan::new(Vec::with_capacity(64));
+    loan.fill_from(b"HDR|");
 
-// The closure initializes the first 4 spare bytes, here with a copy, and gives them back.
-let count = loan.fill_with(|spare| spare[..4].write_copy_of_slice(b"BODY"));
-assert_eq!(count, 4);
-assert_eq!(loan.filled(), b"HDR|BODY");
+    // The closure initializes the first 4 spare bytes, here with a copy, and gives them back.
+    let count = loan.fill_with(|spare| spare[..4].write_copy_of_slice(b"BODY"));
+    assert_eq!(count, 4);
+    assert_eq!(loan.filled(), b"HDR|BODY");
+}
 ```
 
 A backend writes through `WriteLoan::as_mut_ptr`, for example from the kernel, and then records
@@ -128,6 +130,8 @@ give the same bytes to more than one owner:
 
 - `Lease::view` gives a lease of a sub-range, for example one record, with no copy. It gives
   `None` if the range is not in the lease.
+- `Lease::narrow` keeps only a sub-range of a lease, in place, for example `lease.narrow(n..)` after a
+  header of `n` bytes. It changes no count, so it costs less than a view that replaces its lease.
 - A clone gives one more lease of the same bytes.
 - Each lease and view keeps the backing alive, also after the first lease, the buffer, and the
   operation drop. The bytes do not change, and their address stays the same.
@@ -153,26 +157,28 @@ allocation early, copy the small part into a new buffer and drop the view.
 ```rust
 use rsasync::buffer::{Backing, Buffer, BufferMut, Lease};
 
-// A received record, changed in place, as a decryption does.
-let mut received = Vec::with_capacity(4096);
-received.extend_from_slice(b"HEAD:BODY");
-let mut record = Backing::from(received);
-record.bytes_mut().make_ascii_lowercase();
+fn main() {
+    // A received record, changed in place, as a decryption does.
+    let mut received = Vec::with_capacity(4096);
+    received.extend_from_slice(b"HEAD:BODY");
+    let mut record = Backing::from(received);
+    record.bytes_mut().make_ascii_lowercase();
 
-// Freeze the record, then give its parts to two owners, with no copy.
-let lease = Lease::from(record);
-let head = lease.view(..4).unwrap();
-let body = lease.view(5..).unwrap();
-drop(lease);
-assert_eq!(head.bytes(), b"head");
+    // Freeze the record, then give its parts to two owners, with no copy.
+    let lease = Lease::from(record);
+    let head = lease.view(..4).unwrap();
+    let body = lease.view(5..).unwrap();
+    drop(lease);
+    assert_eq!(head.bytes(), b"head");
 
-// The view of 4 bytes keeps the whole allocation of 4096 bytes.
-assert!(body.allocation_size() >= 4096);
+    // The view of 4 bytes keeps the whole allocation of 4096 bytes.
+    assert!(body.allocation_size() >= 4096);
 
-// A view can move to a different thread. The last view that drops releases the backing.
-let owner = std::thread::spawn(move || body.bytes() == b"body");
-assert!(owner.join().unwrap());
-drop(head);
+    // A view can move to a different thread. The last view that drops releases the backing.
+    let owner = std::thread::spawn(move || body.bytes() == b"body");
+    assert!(owner.join().unwrap());
+    drop(head);
+}
 ```
 
 ## Freeze a prefix and keep receiving
@@ -182,32 +188,40 @@ drop(head);
 with the start of a region, but the next receive continues in the same region. For example, a
 stream gives one complete record to its parser while the rest of the next record arrives.
 
-- The lease and its views own the prefix. The rest owns the bytes after it: its initialized bytes
+Use `Backing::split_prefix(len)` if you must still write the prefix, for example to decrypt it.
+It gives two independent writable regions. The first has exactly `len` bytes of capacity.
+[Incremental stream receives](driver-only.md#use-incremental-stream-buffers) use this split to keep the kernel's remaining bytes private.
+
+Use `Backing::discard_prefix(len)` when nothing reads the prefix again, for example a header that you already parsed.
+It returns the rest as one writable `Backing`. A pool slot keeps its one owner.
+
+- The lease and its views own the prefix after you freeze it. The rest owns the bytes after it: its initialized bytes
   first, and then the capacity after them.
 - A receive fills the rest. A later `freeze_prefix` or `Lease::from` freezes the next part. Each
   part keeps its address in the one allocation.
 - The allocation is released one time, when the last view and the last rest drop, on any thread.
   Each part reports the allocation size of the whole.
 - A pool slot splits with no allocation. Another backing allocates one reference count at its
-  first split, and each later split of its rest shares it.
-- When `len` is more than the initialized bytes, `freeze_prefix` gives the backing back with no
-  change.
+  first split or discard, and each later split of its rest shares it.
+- Each call returns the original backing if `len` exceeds the initialized length.
 
 ```rust
 use rsasync::buffer::{Backing, Buffer, Lease, WriteLoan};
 
-// A receive filled one record and the start of the next one.
-let mut loan = WriteLoan::new(Backing::from(Vec::with_capacity(64)));
-loan.fill_from(b"RECORD|NE");
-let (record, rest) = loan.into_inner().freeze_prefix(7).unwrap();
-assert_eq!(record.bytes(), b"RECORD|");
+fn main() {
+    // A receive filled one record and the start of the next one.
+    let mut loan = WriteLoan::new(Backing::from(Vec::with_capacity(64)));
+    loan.fill_from(b"RECORD|NE");
+    let (record, rest) = loan.into_inner().freeze_prefix(7).unwrap();
+    assert_eq!(record.bytes(), b"RECORD|");
 
-// The next receive fills the rest of the same allocation while the record is shared.
-let mut loan = WriteLoan::new(rest);
-loan.fill_from(b"XT");
-let next = Lease::from(loan.into_inner());
-assert_eq!(next.bytes(), b"NEXT");
-assert_eq!(next.as_ptr(), record.as_ptr().wrapping_add(7));
+    // The next receive fills the rest of the same allocation while the record is shared.
+    let mut loan = WriteLoan::new(rest);
+    loan.fill_from(b"XT");
+    let next = Lease::from(loan.into_inner());
+    assert_eq!(next.bytes(), b"NEXT");
+    assert_eq!(next.as_ptr(), record.as_ptr().wrapping_add(7));
+}
 ```
 
 ## Receive into pool slots
@@ -225,7 +239,7 @@ Each extra pool costs one more shared state and can have idle slots while anothe
   allocates. The slots take the slot count times the rounded slot size, which is the slot size
   rounded up to its alignment. Each slot also has an entry of 12 bytes, and the pool has one shared
   state. Idle slots stay charged. The charge ends when the memory is freed, after the pool and each
-  of its slots drop. It refuses with a `PoolRefused` value: `Layout` for a slot size of zero or a
+  of its slots drop. It refuses with a `PoolError` value: `Layout` for a slot size of zero or a
   size that is too large, `Budget` when the budget has too few free units, and `Allocation` when
   the allocator gives no memory for one of its allocations. A refusal keeps no charge and no
   memory.
@@ -246,8 +260,11 @@ Each extra pool costs one more shared state and can have idle slots while anothe
 - `Pool::acquire` gives a free slot, or refuses with `PoolEmpty`. It allocates nothing. The backing
   has the capacity of the slot size and the allocation size of the rounded slot size, and none of
   its bytes are initialized.
-- The slot is exclusive: only its backing writes it. A `Lease` of the backing counts its views in
-  the slot, so the lease and its views allocate nothing.
+- Only the backing can write its part of a slot. A lease and its views share a count in the slot and allocate nothing.
+- `pool.owns_exclusively(&mut lease)` checks that only this lease owns a slot of this pool.
+  A clone, a second view or a writable part prevents exclusive use.
+  Move the lease into the operation before you make another view.
+  [Windows Registered I/O](iocp.md#registered-io) checks this for each send.
 - The last backing, lease, or view returns the slot on any thread without an allocation or a lock.
   A slot never waits for an epoch or a reclaimer. The last return can also drop the arena
   on that thread. Include the cost of a wake and the arena's destructor where they apply.
@@ -266,12 +283,19 @@ Each extra pool costs one more shared state and can have idle slots while anothe
   still holds the waker of an earlier wait. Then the home acquires again, and arms again if the
   acquire refuses. `Pool::disarm`, and a drop of the pool, end the wait. A return with no armed
   wait does no work after its compare-exchange.
+- `Pool::acquire_extra(pay)` gives a buffer that is not a slot, for a home that finds none free: one
+  allocation with the layout of a slot. `pay` takes its units from the budget of the pool, or refuses.
+  After its last view, the memory goes back to the allocator, and the units go back to the budget. A pool
+  of `new_in` or `with_arena` gives `None`. A [driver](driver-only.md#receive-with-no-buffer-while-you-wait)
+  uses this call for its receives.
 - `LocalPool` is a pool that stays on the thread that made it, such as the home of a
   thread-per-core worker. It has the same methods, charge, and wait as a `Pool`. A slot that
   returns on that thread goes onto the free list of the home with no atomic operation. A slot that
   returns on another thread takes the return stack, as for a `Pool`. A `LocalPool` is not `Send`,
   but its slots are. Use a `Pool` for an owner that moves to other threads, for example a
   connection on a work-stealing runtime. `Driver::provide` takes a `LocalPool`.
+  `LocalPool::from(pool)` gives it a `Pool` that you made on another thread. Each slot of that pool
+  returns with a compare-exchange, also on the thread of the driver.
 
 ```rust
 use core::alloc::Layout;
@@ -280,28 +304,32 @@ use core::num::{NonZeroU32, NonZeroU64};
 use rsasync::buffer::{Buffer, BufferMut, Lease, Pool, PoolEmpty, WriteLoan};
 use rsasync::capacity::Budget;
 
-let budget = Budget::new(NonZeroU64::new(1024 * 1024).unwrap());
-// 2 slots of 4000 bytes, aligned to 4096 bytes: the pool charges 2 rounded slots, and its
-// entries and shared state.
-let slot = Layout::from_size_align(4000, 4096).unwrap();
-let mut pool = Pool::new(&budget, NonZeroU32::new(2).unwrap(), slot).unwrap();
-assert!(budget.available() < 1024 * 1024 - 2 * 4096);
+fn main() {
+    let budget = Budget::new(NonZeroU64::new(1024 * 1024).unwrap());
+    // 2 slots of 4000 bytes, aligned to 4096 bytes: the pool charges 2 rounded slots, and its
+    // entries and shared state.
+    let slot = Layout::from_size_align(4000, 4096).unwrap();
+    let mut pool = Pool::new(&budget, NonZeroU32::new(2).unwrap(), slot).unwrap();
+    assert!(budget.available() < 1024 * 1024 - 2 * 4096);
 
-// A receive fills a slot. Its lease and views need no allocation.
-let mut loan = WriteLoan::new(pool.acquire().unwrap());
-loan.fill_from(b"HEAD:BODY");
-let lease = Lease::from(loan.into_inner());
-let body = lease.view(5..).unwrap();
-drop(lease);
+    // A receive fills a slot. Its lease and views need no allocation.
+    let mut loan = WriteLoan::new(pool.acquire().unwrap());
+    loan.fill_from(b"HEAD:BODY");
+    let lease = Lease::from(loan.into_inner());
+    let body = lease.view(5..).unwrap();
+    drop(lease);
 
-// The view keeps its slot, so one slot is free.
-let other = pool.acquire().unwrap();
-assert_eq!(pool.acquire().unwrap_err(), PoolEmpty);
+    // The view keeps its slot, so one slot is free.
+    let _other = pool.acquire().unwrap();
+    assert_eq!(pool.acquire().unwrap_err(), PoolEmpty);
 
-// A view can drop on a different thread. Then its slot returns to the pool.
-std::thread::spawn(move || assert_eq!(body.bytes(), b"BODY")).join().unwrap();
-let again = pool.acquire().unwrap();
-assert_eq!((again.capacity(), again.allocation_size()), (4000, 4096));
+    // A view can drop on a different thread. Then its slot returns to the pool.
+    std::thread::spawn(move || assert_eq!(body.bytes(), b"BODY"))
+        .join()
+        .unwrap();
+    let again = pool.acquire().unwrap();
+    assert_eq!((again.capacity(), again.allocation_size()), (4000, 4096));
+}
 ```
 
 A home with no free slot waits for the next return:
@@ -317,22 +345,25 @@ use rsasync::buffer::{Arm, Pool};
 use rsasync::capacity::Budget;
 
 struct Count(AtomicUsize);
+
 impl Wake for Count {
     fn wake(self: Arc<Self>) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
-let mut pool = Pool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 1024]>()).unwrap();
-let slot = pool.acquire().unwrap();
-let count = Arc::new(Count(AtomicUsize::new(0)));
+fn main() {
+    let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+    let mut pool = Pool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 1024]>()).unwrap();
+    let slot = pool.acquire().unwrap();
+    let count = Arc::new(Count(AtomicUsize::new(0)));
 
-// The only slot is in use, so the home waits for its return.
-assert_eq!(pool.arm(&Waker::from(Arc::clone(&count))), Arm::Armed);
-std::thread::spawn(move || drop(slot)).join().unwrap();
-assert_eq!(count.0.load(Ordering::Relaxed), 1);
-assert!(pool.acquire().is_ok());
+    // The only slot is in use, so the home waits for its return.
+    assert_eq!(pool.arm(&Waker::from(Arc::clone(&count))), Arm::Armed);
+    std::thread::spawn(move || drop(slot)).join().unwrap();
+    assert_eq!(count.0.load(Ordering::Relaxed), 1);
+    assert!(pool.acquire().is_ok());
+}
 ```
 
 ## Put your own memory in a backing
@@ -362,6 +393,7 @@ use rsasync::buffer::{Backing, Buffer, BufferMut, Release};
 /// One page, aligned to the page.
 #[repr(C, align(4096))]
 struct Page([u8; 4096]);
+
 const PAGE: Layout = Layout::new::<Page>();
 
 /// The release hook: frees the page. A library can also clear or unlock its memory here.
@@ -376,16 +408,20 @@ unsafe fn free_page(_: *const (), ptr: NonNull<u8>, _: usize) {
 
 /// A backing of 1000 writable bytes in one page.
 fn page() -> Backing {
-    let Ok(page) = Global.allocate(PAGE) else { handle_alloc_error(PAGE) };
+    let Ok(page) = Global.allocate(PAGE) else {
+        handle_alloc_error(PAGE)
+    };
     // SAFETY: the page is valid for reads and writes of 4096 bytes. Only the backing uses
     // it, and `free_page` frees it on any thread.
     unsafe { Backing::from_raw_parts(page.cast(), 1000, 0, PAGE.size(), Release::new(ptr::null(), free_page)) }
 }
 
-let buf = page();
-assert_eq!((buf.capacity(), buf.allocation_size()), (1000, 4096));
-assert!(buf.alignment() >= 4096);
-drop(buf); // calls `free_page` one time
+fn main() {
+    let buf = page();
+    assert_eq!((buf.capacity(), buf.allocation_size()), (1000, 4096));
+    assert!(buf.alignment() >= 4096);
+    drop(buf); // calls `free_page` one time
+}
 ```
 
 The capacity (1000), the allocation size (4096), and the alignment (at least 4096) are separate
@@ -439,34 +475,39 @@ impl AsRef<[u8]> for Charged {
     }
 }
 
-let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-let response = b"HTTP/1.1 200 OK\r\n\r\n";
-// The charge comes before each allocation: the bytes, and then the reference count.
-let charged = response.len() as u64 + Lease::owner_layout::<Charged>().size() as u64;
-let charge = budget.reserve(charged)?;
-let mut bytes = Vec::new();
-bytes.try_reserve_exact(response.len())?;
-bytes.extend_from_slice(response);
-let size = bytes.capacity();
-let lease = Lease::from_owner(Charged { bytes, _charge: charge }, size)?;
-assert_eq!(budget.available(), budget.bound() - charged);
-drop(lease);
-assert_eq!(budget.available(), budget.bound());
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let response = b"HTTP/1.1 200 OK\r\n\r\n";
+    // The charge comes before each allocation: the bytes, and then the reference count.
+    let charged = response.len() as u64 + Lease::owner_layout::<Charged>().size() as u64;
+    let charge = budget.reserve(charged)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(response.len())?;
+    bytes.extend_from_slice(response);
+    let size = bytes.capacity();
+    let lease = Lease::from_owner(Charged { bytes, _charge: charge }, size)?;
+    assert_eq!(budget.available(), budget.bound() - charged);
+    drop(lease);
+    assert_eq!(budget.available(), budget.bound());
+    Ok(())
+}
 ```
 
 ```rust
 use rsasync::buffer::{Buffer, Lease};
 
-let mut text = String::with_capacity(64);
-text.push_str("key=value");
-let (address, capacity) = (text.as_ptr(), text.capacity());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut text = String::with_capacity(64);
+    text.push_str("key=value");
+    let (address, capacity) = (text.as_ptr(), text.capacity());
 
-let lease = Lease::from_owner(text, capacity)?;
-let value = lease.view(4..).unwrap();
-assert_eq!(value.bytes(), b"value");
-assert_eq!(value.as_ptr(), address.wrapping_add(4)); // no copy
-assert_eq!(value.allocation_size(), capacity);
+    let lease = Lease::from_owner(text, capacity)?;
+    let value = lease.view(4..).unwrap();
+    assert_eq!(value.bytes(), b"value");
+    assert_eq!(value.as_ptr(), address.wrapping_add(4)); // no copy
+    assert_eq!(value.allocation_size(), capacity);
+    Ok(())
+}
 ```
 
 ## Convert to and from the `bytes` crate
@@ -483,10 +524,7 @@ the bytes:
 | `bytes::Bytes` | `Backing` | No | A `Bytes` is shared and its bytes cannot change. A `Backing` needs memory that only it can write |
 | `bytes::BytesMut` | `Backing`, or a `BufferMut` | No | `BytesMut` gives no pointer that is valid for its full capacity, and it does not say that its bytes keep their address when it moves |
 
-## Check the examples and the unsafe code
-
-The six examples on this page are doctests of `rsasync::buffer`. From the repository root,
-`cargo xtask test` runs them with the other tests.
+## Check the unsafe code
 
 Miri runs the tests of the buffer code and stops at undefined behavior, for example a read of
 uninitialized bytes or a release that frees memory two times. `rust-toolchain.toml` includes the

@@ -1,7 +1,7 @@
 //! The capability report of a driver: the backend that its caller required and the backend that
 //! runs, the features that its caller required, the features that the probes of its kernel found,
 //! the route of each call that depends on them, and what the driver applied.
-//! [`Driver::new`](super::Driver::new) builds it one time.
+//! [`Driver::report`](super::Driver::report) gives the current settings.
 
 use core::fmt;
 
@@ -31,13 +31,13 @@ pub enum Backend {
     /// kqueue, on macOS: the driver runs each socket and pipe operation as one nonblocking call on
     /// its own thread when kqueue reports its descriptor ready, as on epoll. UDP has no segmentation
     /// offload and no coalesced receive: a send with a segment size gives
-    /// `udp::Refused::NoSegmentation` with no call, and the `gro` option of a UDP socket gives
+    /// `udp::SendError::NoSegmentation` with no call, and the `gro` option of a UDP socket gives
     /// `Unsupported`. A caller learns it as on each system, from the send of a `udp::Probe`.
     /// Each file operation runs on the blocking service ([`Route::BlockingService`]), as on epoll.
     Kqueue,
 }
 
-/// A feature of the kernel that the driver probes on its ring when it starts. A probe runs the
+/// A feature of the kernel that the driver probes when it starts. A probe runs the
 /// feature, or reads it from the kernel: the version of the kernel proves nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -68,10 +68,16 @@ pub enum Feature {
     /// deadline, also after a suspend for a clock that advances in it. With none, the wait counts
     /// the time that is left on `CLOCK_MONOTONIC`, which pauses in a suspend.
     AbsoluteTimer,
+    /// Both zero-copy send opcodes with copy reports on io_uring, or TCP and UDP
+    /// `SO_ZEROCOPY` on epoll. A particular socket can still refuse the option.
+    ZeroCopySend,
+    /// The commands of `driver::nvme` on io_uring. The entries of their ring use two times the memory,
+    /// so only a driver that requires this feature has it ([`Config::require`](super::Config::require)).
+    NvmeCommands,
 }
 
 /// Each feature, in the order of the bits of [`Features`].
-const ALL: [Feature; 10] = [
+const ALL: [Feature; 12] = [
     Feature::ChildWait,
     Feature::Truncate,
     Feature::Bundles,
@@ -82,6 +88,8 @@ const ALL: [Feature; 10] = [
     Feature::ZeroCopyReceive,
     Feature::PipeNowait,
     Feature::AbsoluteTimer,
+    Feature::ZeroCopySend,
+    Feature::NvmeCommands,
 ];
 
 impl Feature {
@@ -149,6 +157,8 @@ impl Features {
             probed.zero_copy_receive,
             probed.pipe_nowait,
             probed.absolute_timer,
+            probed.zero_copy_send,
+            probed.nvme_commands,
         ];
         ALL.into_iter()
             .zip(found)
@@ -161,6 +171,12 @@ impl Features {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Call {
+    /// One buffer on a registered TCP socket or one addressed UDP datagram on Windows.
+    #[cfg(target_os = "windows")]
+    RegisteredSocket,
+    /// Ordinary socket data, including batches, vectored sends and control messages.
+    #[cfg(target_os = "windows")]
+    Socket,
     /// [`Driver::bind`](super::Driver::bind): a bind and a listen of a TCP listener.
     Bind,
     /// `Driver::bind_udp`, on Linux: a bind of a UDP socket.
@@ -175,6 +191,14 @@ pub enum Call {
     PipeData,
     /// The operations on the bytes of a file: the positional and vectored reads and writes.
     FileData,
+    /// [`Driver::admit_file`](super::Driver::admit_file): the send of a range of a file on a
+    /// stream.
+    #[cfg(unix)]
+    SendFile,
+    /// [`Driver::admit_record`](super::Driver::admit_record): the send of a TLS record that is not
+    /// application data. [`ktls::probe`](crate::ktls::probe) tells whether the kernel has kernel TLS.
+    #[cfg(ktls_io)]
+    SendRecord,
     /// [`Driver::punch_hole`](super::Driver::punch_hole): a hole punch in a file.
     PunchHole,
     /// [`Driver::sync`](super::Driver::sync): the sync that makes the writes of a file durable.
@@ -191,6 +215,9 @@ pub enum Call {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Route {
+    /// Winsock Registered I/O. The driver polls the queue and arms a port notification before a wait.
+    #[cfg(target_os = "windows")]
+    Registered,
     /// An entry of the ring: io_uring on Linux, and the I/O ring on Windows ([`Backend::IoRing`]).
     Ring,
     /// System calls on the thread of the driver, which end at once.
@@ -240,13 +267,21 @@ pub enum Durability {
 }
 
 /// Each call, in the order of the report.
-const CALLS: [Call; 10] = [
+const CALLS: &[Call] = &[
+    #[cfg(target_os = "windows")]
+    Call::RegisteredSocket,
+    #[cfg(target_os = "windows")]
+    Call::Socket,
     Call::Bind,
     Call::BindUdp,
     Call::SetFileLen,
     Call::WaitChild,
     Call::PipeData,
     Call::FileData,
+    #[cfg(unix)]
+    Call::SendFile,
+    #[cfg(ktls_io)]
+    Call::SendRecord,
     Call::PunchHole,
     Call::SyncFile,
     Call::SyncDirectory,
@@ -265,33 +300,33 @@ pub enum Files {
     /// The ring uses it only where a probe at its start finds that the kernel frees the file of a
     /// place when the place empties, also while other operations of the table run, so that a
     /// close closes its file at once. Linux 6.1 does not, and the driver then names the plain
-    /// descriptors. A resource whose registration fails keeps its plain descriptor, and the
-    /// operations of a file and of a movable resource use the plain descriptor.
+    /// descriptors. File data, sync, space and length changes can use the table. Path operations,
+    /// blocking jobs, movable resources and failed registrations keep their plain descriptors.
     Registered,
 }
 
-/// How the receives of a stream into kernel-selected buffers run
-/// ([`Config::receives`](super::Config::receives)).
+/// How the driver submits selected receives and TCP accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Shot {
-    /// One submission for each receive.
+    /// One submission per operation. This is the default for UDP and TCP accepts.
     Single,
-    /// One multishot receive for each stream, on io_uring: the first receive arms it, and it stays
+    /// A single submission can produce several results. See [`Config::accepts`](super::Config::accepts)
+    /// and [`Config::datagram_receives`](super::Config::datagram_receives) for TCP accepts and UDP.
+    /// On io_uring, the first selected receive on a stream arms it, and it stays
     /// armed in the read direction of the stream. The kernel takes a provided buffer for each
     /// arrival of bytes, and each filled buffer goes to the receive that waits, or stays in the
     /// direction for the next receive, in order. So a receive in steady state submits nothing, and
     /// a dropped receive loses no byte. A direction that keeps [`KEPT_BUFFERS`](super::KEPT_BUFFERS)
     /// buffers ends its multishot receive, and the next receive that finds none arms it again. A
     /// pipe, a receive into the caller's buffer that finds no armed receive, and each other backend
-    /// use one submission for each receive. It is the default: on the thread-per-core TCP cell it
+    /// use one submission for each receive. This is the stream default. On the thread-per-core TCP cell it
     /// uses less CPU for each request than [`Shot::Single`].
     #[default]
     Multi,
 }
 
-/// What a driver found and applied when it started. The report does not change after
-/// [`Driver::new`](super::Driver::new). Its `Debug` form also gives the route of each call, the
-/// durability calls, and the helper threads.
+/// A snapshot of the driver. Its `Debug` form also gives the route of each call, the durability
+/// calls, and the helper threads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Report {
     requested: Option<Backend>,
@@ -300,38 +335,65 @@ pub struct Report {
     required: Features,
     probed: Features,
     rearms_wake: bool,
-    files: Files,
-    receives: Shot,
+    pub(super) files: Files,
+    pub(super) receives: Shot,
+    pub(super) datagram_receives: Shot,
+    pub(super) accepts: Shot,
+    incremental_streams: bool,
+    pub(super) helper_threads: u32,
+    #[cfg(target_os = "windows")]
+    pub(super) registered: bool,
 }
 
 impl Report {
-    pub(super) const fn new(selection: Selection, required: Features, probed: Features, rearms_wake: bool) -> Self {
+    pub(super) const fn new(selection: Selection, required: Features, probed: Features) -> Self {
         Self {
             requested: selection.requested,
             backend: selection.backend,
             fallback: selection.fallback,
             required,
             probed,
-            rearms_wake,
+            rearms_wake: false,
             files: Files::Plain,
             receives: Shot::Single,
+            datagram_receives: Shot::Single,
+            accepts: Shot::Single,
+            incremental_streams: false,
+            helper_threads: 0,
+            #[cfg(target_os = "windows")]
+            registered: false,
         }
     }
 
-    /// The same report, with the file table `files` in use.
+    /// Only a requested receive can take a stream region. This bounds the number of pending results.
     #[cfg(linux_kernel)]
-    pub(super) const fn with_files(self, files: Files) -> Self {
-        Self { files, ..self }
+    pub(super) const fn with_stream_regions(self) -> Self {
+        Self {
+            receives: Shot::Single,
+            incremental_streams: true,
+            ..self
+        }
     }
 
-    /// The same report, with the receives `receives` in use.
-    #[cfg(linux_kernel)]
-    pub(super) const fn with_receives(self, receives: Shot) -> Self {
-        Self { receives, ..self }
+    /// Whether local stream receives use a separate incremental buffer ring.
+    #[must_use]
+    pub const fn incremental_streams(&self) -> bool {
+        self.incremental_streams
     }
 
-    /// How the receives of a stream into kernel-selected buffers run: [`Shot::Multi`] when the
-    /// caller asked for it on io_uring, and else [`Shot::Single`].
+    /// The TCP accept mode. [`Shot::Multi`] drains a burst only when the kernel signals a backlog.
+    #[must_use]
+    pub const fn accepts(&self) -> Shot {
+        self.accepts
+    }
+
+    /// The selected UDP receive mode for driver and local sockets. Movable sockets use single receives.
+    #[must_use]
+    pub const fn datagram_receives(&self) -> Shot {
+        self.datagram_receives
+    }
+
+    /// How the driver submits selected stream receives. Incremental buffers use [`Shot::Single`].
     #[must_use]
     pub const fn receives(&self) -> Shot {
         self.receives
@@ -386,22 +448,37 @@ impl Report {
         self.probed
     }
 
-    /// The route of `call` on this kernel and backend. A feature probe runs only on io_uring, so on
-    /// epoll no feature is probed.
+    /// The route of `call` on this kernel and backend.
     #[must_use]
     pub const fn route(&self, call: Call) -> Route {
         let uring = matches!(self.backend, Backend::IoUring);
         let ring = match call {
+            #[cfg(target_os = "windows")]
+            Call::RegisteredSocket | Call::Socket => false,
             Call::Bind => self.probed.contains(Feature::Bind) && self.probed.contains(Feature::Listen),
             Call::BindUdp => self.probed.contains(Feature::Bind),
             Call::SetFileLen => self.probed.contains(Feature::Truncate),
             Call::WaitChild => self.probed.contains(Feature::ChildWait),
             Call::PipeData => self.probed.contains(Feature::PipeNowait),
             Call::FileData | Call::SyncFile => uring || matches!(self.backend, Backend::IoRing),
+            // A ring has no entry that sends a file on a socket.
+            #[cfg(unix)]
+            Call::SendFile => false,
+            // The type of a record goes with a call after a poll, on each backend.
+            #[cfg(ktls_io)]
+            Call::SendRecord => false,
             Call::PunchHole | Call::SyncDirectory | Call::File => uring,
         };
         match (ring, call) {
+            #[cfg(target_os = "windows")]
+            (false, Call::RegisteredSocket) if self.registered => Route::Registered,
+            #[cfg(target_os = "windows")]
+            (false, Call::Socket | Call::RegisteredSocket) => Route::Port,
             (true, _) => Route::Ring,
+            #[cfg(unix)]
+            (false, Call::SendFile) => Route::BlockingService,
+            #[cfg(ktls_io)]
+            (false, Call::SendRecord) => Route::Poll,
             (false, Call::FileData | Call::PunchHole) if matches!(self.backend, Backend::Iocp) => Route::Port,
             (false, Call::WaitChild | Call::PipeData) if matches!(self.backend, Backend::Iocp | Backend::IoRing) => {
                 Route::Port
@@ -425,12 +502,13 @@ impl Report {
         }
     }
 
-    /// The threads that the driver starts: none, on each backend. A call on
+    /// The threads that the driver started: none, or on Linux the kernel thread of
+    /// `FileWait::PolledOn`, unless a runtime started it for its workers. A call on
     /// [`Route::BlockingService`] runs on a thread of the service that
     /// [`Driver::use_blocking`](super::Driver::use_blocking) gives, which the caller owns.
     #[must_use]
     pub const fn helper_threads(&self) -> u32 {
-        0
+        self.helper_threads
     }
 
     /// Whether the driver registers its wake descriptor again in each turn that takes a wake. It
@@ -458,7 +536,7 @@ impl fmt::Debug for Report {
         impl fmt::Debug for Routes<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_map()
-                    .entries(CALLS.into_iter().map(|call| (call, self.0.route(call))))
+                    .entries(CALLS.iter().map(|&call| (call, self.0.route(call))))
                     .finish()
             }
         }
@@ -475,6 +553,9 @@ impl fmt::Debug for Report {
             .field("rearms_wake", &self.rearms_wake)
             .field("files", &self.files)
             .field("receives", &self.receives)
+            .field("incremental_streams", &self.incremental_streams)
+            .field("datagram_receives", &self.datagram_receives)
+            .field("accepts", &self.accepts)
             .finish()
     }
 }

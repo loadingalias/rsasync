@@ -1,33 +1,23 @@
-//! The io_uring declarations in use: three system calls, two mapping calls, and the kernel
-//! structures and constants of the ring.
+//! The io_uring declarations in use: three system calls, and the kernel structures and constants of
+//! the ring.
 //!
 //! Each item agrees with `include/uapi/linux/io_uring.h` of Linux 6.1 and of Linux 7.0, the kernel
 //! of Ubuntu 26.04. The system call numbers come from `include/uapi/asm-generic/unistd.h`
 //! (aarch64) and `arch/x86/entry/syscalls/syscall_64.tbl` (x86_64) of Linux 6.1, and they are the
-//! same on both. The mapping and error constants come from `include/uapi/asm-generic/mman.h`,
-//! `mman-common.h`, `errno-base.h`, and `errno.h`, which x86_64 and aarch64 both use. The flag of
-//! a write and the modes of `fallocate` in an entry come from `include/uapi/linux/fs.h` and
-//! `falloc.h`. The C library, glibc or musl, gives the calls.
+//! same on both. The error constants come from `include/uapi/asm-generic/errno-base.h` and
+//! `errno.h`, which x86_64 and aarch64 both use. The flag of a write and the modes of `fallocate` in
+//! an entry come from `include/uapi/linux/fs.h` and `falloc.h`. The C library, glibc or musl, gives
+//! the calls.
 
-use core::ffi::{c_int, c_long, c_void};
+use core::ffi::{c_int, c_long};
 use core::mem::{offset_of, size_of};
 
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
     /// `long syscall(long number, ...)`. It returns -1 and sets `errno` on failure.
     pub(super) fn syscall(number: c_long, ...) -> c_long;
-    /// `void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)`, with a
-    /// 64-bit `off_t` on both targets.
-    pub(super) fn mmap(
-        addr: *mut c_void,
-        length: usize,
-        prot: c_int,
-        flags: c_int,
-        fd: c_int,
-        offset: i64,
-    ) -> *mut c_void;
-    /// `int munmap(void *addr, size_t length)`.
-    pub(super) fn munmap(addr: *mut c_void, length: usize) -> c_int;
+    /// `int getpagesize(void)` from the Linux C library (`unistd.h`).
+    pub(super) fn getpagesize() -> c_int;
 }
 
 pub(super) const SYS_IO_URING_SETUP: c_long = 425;
@@ -41,15 +31,26 @@ pub(super) const ETIME: i32 = 62;
 /// `EAGAIN` (`include/uapi/asm-generic/errno-base.h`): the call would wait.
 pub(super) const EAGAIN: i32 = 11;
 
-pub(super) const PROT_READ: c_int = 0x1;
-pub(super) const PROT_WRITE: c_int = 0x2;
-pub(super) const MAP_SHARED: c_int = 0x01;
-pub(super) const MAP_PRIVATE: c_int = 0x02;
-pub(super) const MAP_ANONYMOUS: c_int = 0x20;
-pub(super) const MAP_POPULATE: c_int = 0x00_8000;
-
+/// The kernel finds the completions of the ring only when it asks the device, in an enter or in
+/// the thread of the ring.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_IOPOLL: u32 = 1 << 0;
+/// A kernel thread takes the entries and asks the device.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_SQPOLL: u32 = 1 << 1;
+/// That thread runs on the CPU of `sq_thread_cpu`.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_SQ_AFF: u32 = 1 << 2;
 pub(super) const IORING_SETUP_CQSIZE: u32 = 1 << 3;
+/// The ring uses the thread of the ring `wq_fd`.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_ATTACH_WQ: u32 = 1 << 5;
 pub(super) const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
+/// The submission entries have 128 bytes, and the completion entries 32.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_SQE128: u32 = 1 << 10;
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_CQE32: u32 = 1 << 11;
 pub(super) const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 pub(super) const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 
@@ -57,10 +58,17 @@ pub(super) const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 pub(super) const IORING_FEAT_NODROP: u32 = 1 << 1;
 /// Send and receive bundles, Linux 6.10.
 pub(super) const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
+/// The minimum time of a wait, Linux 6.12.
+pub(super) const IORING_FEAT_MIN_TIMEOUT: u32 = 1 << 15;
 
+/// The thread of the ring sleeps, and only an enter with [`IORING_ENTER_SQ_WAKEUP`] wakes it.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
 pub(super) const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 pub(super) const IORING_SQ_TASKRUN: u32 = 1 << 2;
 pub(super) const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+#[cfg(linux_kernel)]
+pub(super) const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
 /// The argument of the call is an `io_uring_getevents_arg`, Linux 5.11.
 pub(super) const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
 /// The timeout of the argument is an instant of the clock of the ring, Linux 6.12.
@@ -69,6 +77,8 @@ pub(super) const IORING_ENTER_ABS_TIMER: u32 = 1 << 5;
 pub(super) const IORING_OFF_SQ_RING: i64 = 0;
 pub(super) const IORING_OFF_SQES: i64 = 0x1000_0000;
 
+pub(super) const IORING_REGISTER_BUFFERS: u32 = 0;
+pub(super) const IORING_UNREGISTER_BUFFERS: u32 = 1;
 /// `IORING_UNREGISTER_FILES`: the end of the file table, which drops its references of the files.
 pub(super) const IORING_UNREGISTER_FILES: u32 = 3;
 /// `IORING_REGISTER_FILES_UPDATE` (Linux 5.5): new descriptors for places of the file table.
@@ -105,6 +115,10 @@ pub(crate) const IORING_OP_ASYNC_CANCEL: u8 = 14;
 pub(crate) const IORING_OP_READV: u8 = 1;
 pub(crate) const IORING_OP_WRITEV: u8 = 2;
 pub(crate) const IORING_OP_FSYNC: u8 = 3;
+#[cfg(linux_kernel)]
+pub(super) const IORING_OP_READ_FIXED: u8 = 4;
+#[cfg(linux_kernel)]
+pub(super) const IORING_OP_WRITE_FIXED: u8 = 5;
 pub(crate) const IORING_OP_FALLOCATE: u8 = 17;
 pub(crate) const IORING_OP_OPENAT: u8 = 18;
 pub(crate) const IORING_OP_STATX: u8 = 21;
@@ -119,6 +133,18 @@ pub(crate) const IORING_OP_SHUTDOWN: u8 = 34;
 pub(crate) const IORING_OP_SEND: u8 = 26;
 pub(crate) const IORING_OP_RECV: u8 = 27;
 pub(crate) const IORING_OP_MSG_RING: u8 = 40;
+#[cfg(linux_kernel)]
+pub(super) const IORING_OP_URING_CMD: u8 = 46;
+/// `NVME_URING_CMD_IO`: `_IOWR('N', 0x80, struct nvme_uring_cmd)`.
+#[cfg(linux_kernel)]
+pub(super) const NVME_URING_CMD_IO: u64 = 0xC048_4E80;
+/// The command names a registered buffer, in `rw_flags`.
+#[cfg(linux_kernel)]
+pub(super) const IORING_URING_CMD_FIXED: u32 = 1 << 0;
+#[cfg(linux_kernel)]
+pub(crate) const IORING_OP_SEND_ZC: u8 = 47;
+#[cfg(linux_kernel)]
+pub(crate) const IORING_OP_SENDMSG_ZC: u8 = 48;
 /// Linux 6.7.
 pub(super) const IORING_OP_WAITID: u8 = 50;
 /// Linux 6.9.
@@ -145,28 +171,32 @@ pub(crate) const IORING_RECVSEND_POLL_FIRST: u16 = 1 << 0;
 /// `IORING_RECV_MULTISHOT` (Linux 6.0), in the `ioprio` of a receive: the receive stays armed and
 /// posts one completion with `IORING_CQE_F_MORE` for each buffer that it fills.
 pub(crate) const IORING_RECV_MULTISHOT: u16 = 1 << 1;
+/// The kernel accepts only the connections already waiting on this submission.
+#[cfg(linux_kernel)]
+pub(super) const IORING_ACCEPT_MULTISHOT: u16 = 1;
+#[cfg(linux_kernel)]
+pub(super) const IORING_ACCEPT_DONTWAIT: u16 = 1 << 1;
+#[cfg(linux_kernel)]
+pub(crate) const IORING_CQE_F_SOCK_NONEMPTY: u32 = 1 << 2;
+/// The kernel keeps the rest of this buffer, independently of `IORING_CQE_F_MORE`.
+#[cfg(linux_kernel)]
+pub(crate) const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
 pub(crate) const IORING_CQE_F_BUFFER: u32 = 1 << 0;
 pub(crate) const IORING_CQE_BUFFER_SHIFT: u32 = 16;
-pub(super) const IORING_CQE_F_MORE: u32 = 1 << 1;
+pub(crate) const IORING_CQE_F_MORE: u32 = 1 << 1;
+#[cfg(linux_kernel)]
+pub(crate) const IORING_CQE_F_NOTIF: u32 = 1 << 3;
+#[cfg(linux_kernel)]
+pub(super) const IORING_RECVSEND_FIXED_BUF: u16 = 1 << 2;
+#[cfg(linux_kernel)]
+pub(super) const IORING_SEND_ZC_REPORT_USAGE: u16 = 1 << 3;
+#[cfg(linux_kernel)]
+pub(crate) const IORING_NOTIF_USAGE_ZC_COPIED: u32 = 1 << 31;
 
 /// `POLLIN` (`include/uapi/asm-generic/poll.h`): the descriptor is readable.
 pub(super) const POLLIN: u32 = 0x1;
 /// `POLLOUT` (`include/uapi/asm-generic/poll.h`): the descriptor is writable.
 pub(super) const POLLOUT: u32 = 0x4;
-/// `POLLRDHUP` (`include/uapi/asm-generic/poll.h`): the peer closed its write side.
-#[cfg(all(feature = "movable", linux_kernel))]
-pub(super) const POLLRDHUP: u32 = 0x2000;
-/// `POLLERR` (`include/uapi/asm-generic/poll.h`): the descriptor has an error.
-#[cfg(all(feature = "movable", linux_kernel))]
-pub(super) const POLLERR: u32 = 0x8;
-/// `POLLHUP` (`include/uapi/asm-generic/poll.h`): the descriptor hung up.
-#[cfg(all(feature = "movable", linux_kernel))]
-pub(super) const POLLHUP: u32 = 0x10;
-/// `IORING_POLL_ADD_MULTI` (`include/uapi/linux/io_uring.h`, Linux 5.13), in the `len` of a poll:
-/// the poll stays armed and posts one completion with `IORING_CQE_F_MORE` for each wake of the
-/// file with its events.
-#[cfg(all(feature = "movable", linux_kernel))]
-pub(super) const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
 /// The system call number of `preadv2` (Linux 4.6), which Bionic gives only from API 33.
 pub(super) const SYS_PREADV2: c_long = if cfg!(target_arch = "aarch64") { 286 } else { 327 };
 
@@ -267,6 +297,42 @@ pub(crate) struct Sqe {
     pub(crate) pad2: u64,
 }
 
+/// `struct nvme_uring_cmd` (`include/uapi/linux/nvme_ioctl.h`), 72 bytes, from byte
+/// [`NVME_COMMAND_AT`] of an entry of 128 bytes. Two command words are one field here. Each target is
+/// little-endian, so the first word is the low half.
+#[cfg(linux_kernel)]
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct NvmeCommand {
+    pub(crate) opcode: u8,
+    pub(crate) flags: u8,
+    pub(crate) rsvd1: u16,
+    pub(crate) nsid: u32,
+    pub(crate) cdw2: u64,
+    pub(crate) metadata: u64,
+    pub(crate) addr: u64,
+    pub(crate) metadata_len: u32,
+    pub(crate) data_len: u32,
+    pub(crate) cdw10: u64,
+    pub(crate) cdw12: u64,
+    pub(crate) cdw14: u64,
+    pub(crate) timeout_ms: u32,
+    pub(crate) rsvd2: u32,
+}
+
+/// The offset of `cmd` in `struct io_uring_sqe`.
+#[cfg(linux_kernel)]
+pub(super) const NVME_COMMAND_AT: usize = 48;
+
+#[cfg(linux_kernel)]
+const _: () = {
+    assert!(NVME_COMMAND_AT + size_of::<NvmeCommand>() <= 2 * size_of::<Sqe>());
+    assert!(size_of::<NvmeCommand>() == 72);
+    assert!(offset_of!(NvmeCommand, addr) == 24);
+    assert!(offset_of!(NvmeCommand, cdw10) == 40);
+    assert!(offset_of!(NvmeCommand, timeout_ms) == 64);
+};
+
 /// `struct io_uring_rsrc_register`, the argument of `IORING_REGISTER_FILES2`.
 #[repr(C)]
 #[derive(Debug, Default)]
@@ -359,12 +425,22 @@ pub(super) struct BufReg {
 /// `struct __kernel_timespec`.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
-pub(super) struct KernelTimespec {
+pub(crate) struct KernelTimespec {
     pub(super) tv_sec: i64,
     pub(super) tv_nsec: i64,
 }
 
-/// `struct io_uring_getevents_arg`. Linux 6.12 renamed `pad` to `min_wait_usec`, which stays 0.
+impl From<core::time::Duration> for KernelTimespec {
+    fn from(time: core::time::Duration) -> Self {
+        Self {
+            tv_sec: i64::try_from(time.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(time.subsec_nanos()),
+        }
+    }
+}
+
+/// `struct io_uring_getevents_arg`. Linux 6.12 renamed `pad` to `min_wait_usec`. An earlier kernel
+/// refuses a value other than 0.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct GeteventsArg {

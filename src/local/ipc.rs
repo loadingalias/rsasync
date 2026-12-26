@@ -8,9 +8,10 @@
 use std::io;
 use std::path::Path;
 
-use super::{Each, Home, Homed, Operation, ReadHalf, Transmit, WriteHalf, call, rewrap, submit};
+use super::{Each, Home, Homed, Operation, ReadHalf, Transmit, WriteHalf, call, submit};
 use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Closed, Completion, Driver, Peer, Refused, Regions, Stale};
+use crate::driver::{self, Cleanup, Closed, Driver, Peer, Reason, Refused, Regions, Shared, Stale};
+use crate::sync::Arc;
 
 /// A listening IPC socket at a path, whose home is the driver of the owner of this thread.
 ///
@@ -30,10 +31,10 @@ impl IpcListener {
     /// thread. The future gives an error of the system.
     pub fn bind(path: &Path, stale: Stale) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let bind = submit((), |driver, ()| driver.bind_ipc(path, stale))?;
-        Ok(Operation::home(bind.with_output(|result, held, bind| {
+        Ok(Operation::home(bind.with_output(|result, held, home| {
             driver::ipc_bound(result, held).map(|bound| {
                 bound.map(|listener| {
-                    let cleanup = bind.cleanup(listener.resource());
+                    let cleanup = Cleanup::new(home, listener.resource());
                     Self {
                         inner: Homed::new(listener, cleanup),
                     }
@@ -52,8 +53,8 @@ impl IpcListener {
     pub fn accept(&mut self) -> Result<Operation<'_, io::Result<IpcStream>>, Refused<()>> {
         let listener = &mut self.inner.resource;
         let accept = submit((), |driver, ()| driver.accept_ipc(listener))?;
-        Ok(Operation::home(accept.with_output(|result, held, accept| {
-            driver::ipc_connected(result, held).map(|accepted| accepted.map(|stream| IpcStream::new(stream, accept)))
+        Ok(Operation::home(accept.with_output(|result, held, home| {
+            driver::ipc_connected(result, held).map(|accepted| accepted.map(|stream| IpcStream::new(stream, home)))
         })))
     }
 
@@ -61,12 +62,10 @@ impl IpcListener {
     ///
     /// # Errors
     ///
-    /// A refusal, with the listener, when the driver has no room for the operation or when no
-    /// driver runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_ipc_listener)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The listener then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        self.inner.close(Driver::close_ipc_listener)
     }
 }
 
@@ -80,8 +79,8 @@ pub struct IpcStream {
 
 impl IpcStream {
     /// The stream that `operation` made.
-    fn new(stream: driver::IpcStream, operation: &Completion) -> Self {
-        let cleanup = operation.cleanup(stream.resource());
+    fn new(stream: driver::IpcStream, home: &Arc<Shared>) -> Self {
+        let cleanup = Cleanup::new(home, stream.resource());
         Self {
             inner: Homed::new(stream, cleanup),
         }
@@ -94,8 +93,8 @@ impl IpcStream {
     /// As for [`IpcListener::bind`].
     pub fn connect(path: &Path) -> Result<Operation<'static, io::Result<Self>>, Refused<()>> {
         let connect = submit((), |driver, ()| driver.connect_ipc(path))?;
-        Ok(Operation::home(connect.with_output(|result, held, connect| {
-            driver::ipc_connected(result, held).map(|connected| connected.map(|stream| Self::new(stream, connect)))
+        Ok(Operation::home(connect.with_output(|result, held, home| {
+            driver::ipc_connected(result, held).map(|connected| connected.map(|stream| Self::new(stream, home)))
         })))
     }
 
@@ -188,11 +187,9 @@ impl IpcStream {
     ///
     /// # Errors
     ///
-    /// A refusal, with the stream, when the driver has no room for the operation or when no driver
-    /// runs on this thread.
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        self.inner
-            .close(Driver::close_ipc)
-            .map_err(|refused| rewrap(refused, |inner| Self { inner }))
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The stream then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        self.inner.close(Driver::close_ipc)
     }
 }

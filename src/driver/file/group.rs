@@ -6,8 +6,8 @@
 use alloc::vec::Vec;
 use core::alloc::AllocError;
 
-use super::{Held, Op, Target};
-use crate::driver::{Completion, Driver, ECANCELED, Kind, OpId, Refused, Tag};
+use super::{Op, Target};
+use crate::driver::{Completion, Driver, ECANCELED, OpId, Refused};
 use crate::memory::room;
 
 /// The flushes that run, and the syncs that wait for one: at most one entry for each operation.
@@ -66,19 +66,15 @@ impl Group {
 impl Driver {
     /// Starts a sync of `file` with the entry `flags`: a flush when none of the file runs, else a
     /// sync that waits for the next one.
-    pub(super) fn begin_grouped(&mut self, file: Target, flags: u32) -> Result<Completion, Refused<()>> {
-        self.own_target(&file, ())?;
-        if !self.group.flushes(&file) {
-            let completion = self.begin_fsync(file.clone(), Op::Sync, flags)?;
-            self.group.flushes.push((file, completion.id().op));
+    pub(super) fn begin_grouped(&mut self, file: &Target, flags: u32) -> Result<Completion, Refused<()>> {
+        self.own_target(file, ())?;
+        if !self.group.flushes(file) {
+            let completion = self.begin_fsync(file, Op::Sync, flags)?;
+            self.group.flushes.push((file.clone(), completion.id().op));
             return Ok(completion);
         }
-        let tag = Tag::new(file.resource(), Kind::File(Op::Sync));
-        let id = self
-            .open(tag, 0, (), |()| file.hold(Held::default()))
-            .map_err(|(reason, value)| Refused { reason, value })?;
-        self.count_start(&file);
-        self.group.riders.push((file, id, flags, Ride::Next));
+        let id = self.open_counted(file, Op::Sync, 0, (), |(), _| ())?;
+        self.group.riders.push((file.clone(), id, flags, Ride::Next));
         Ok(self.completion(id, false))
     }
 
@@ -108,7 +104,7 @@ impl Driver {
                 .iter()
                 .filter(next)
                 .fold(u32::MAX, |all, rider| all & rider.2);
-            let Ok(flush) = self.begin_fsync(file.clone(), Op::Sync, flags) else {
+            let Ok(flush) = self.begin_fsync(&file, Op::Sync, flags) else {
                 continue;
             };
             // The flush runs on with no future: its end serves the syncs.

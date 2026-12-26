@@ -33,11 +33,15 @@
 //! A worker that finds no task gives `Pending` from its root future. Its home then runs its local
 //! tasks and its driver, and it parks when they have no work. At that park, and not before, the
 //! worker marks its own park word, and it looks only at its own queue and list (`Pool::park`). So
-//! a worker that runs a local task is not parked, and a park writes no shared line. A worker with
-//! more than `SPREAD_DEPTH` tasks in its queue, and each push to a list, wakes one parked worker
-//! when no worker searches: that worker waits in its home, so it takes the work at once. That wake
-//! only balances the work, and it can miss a worker that parks at the same time: the no-loss rule
-//! above and the monitor do not need it.
+//! a worker that runs a local task is not parked, and a park writes no shared line.
+//!
+//! A worker shares its queue at each push in a turn, after each drive, and after a steal
+//! (`Shared::share`): when its tasks hold more than `WAKE_WORK` of work for each worker that runs, by
+//! the mean time of its polls, it wakes one parked worker. Each push to a list wakes one too. A
+//! worker that searches, or that such a wake has on its way, holds back the next one. The woken
+//! worker waits in its home, so it takes the work at once. That wake only balances the work, and it
+//! can miss a worker that parks at the same time: the no-loss rule above and the monitor do not need
+//! it.
 //!
 //! A spawn on a worker puts its task in the queue of that worker, which polls it next, with no
 //! wake. A spread spawn (`Place::Spread`) takes the mark of a parked worker, as a balance wake
@@ -46,6 +50,21 @@
 //! search (`GIVEN`): the worker of the spawn is idle when its task ends its poll, and it would take
 //! the task back before the woken worker runs. So the first poll, and the first operations of the
 //! task, run at the driver of that worker (R426).
+//!
+//! # The readiness queue
+//!
+//! On Linux, the workers share one queue with the readiness events of the movable sockets
+//! (`driver::ReadyQueue`, R432). Only the worker that holds the seat reads it (`Pool::sit`). A worker
+//! with work asks for the seat at each drive and looks with no wait. A worker that parks waits in the
+//! queue when it gets the seat, and else in its own driver. The holder leaves the seat before it wakes
+//! the tasks of its events, so another worker can read the queue while those tasks run. Each worker
+//! asks for the seat again before it waits, so a pool whose workers all wait has a reader. A worker with
+//! no task reads the queue before it steals (`Shared::reads_first`).
+//!
+//! One look takes the events of at most `LOOK_WORK`. The others stay in the queue, in order, for the
+//! next worker that looks. `FULL_LOOKS` full looks in a row show that more events come than the
+//! workers that run take, so the reader wakes a parked worker (`Pool::rise`). While each worker that
+//! runs holds its thread in a long poll or turn, the monitor wakes one, which reads the queue.
 //!
 //! # The monitor
 //!
@@ -62,11 +81,12 @@
 //! # The harvest
 //!
 //! Only a worker turns its driver, so a completion of its ring or poller waits while that worker
-//! holds its thread in a long poll. The monitor also looks at the gate of each driver (`gate`):
-//! the driver of a worker that is not parked, and that the worker did not use since the last look,
-//! waited a whole interval. The monitor then gives its lane to the first worker that drives or
-//! parks, and it wakes a parked worker for it. That worker turns the driver under the gate
-//! (`Pool::harvest`). While a driver stays held, each look gives it to a harvest again. Each
+//! holds its thread in a long poll or a long turn. The monitor also counts the drives of each worker:
+//! the driver of a worker that ran for `STALE` with no drive waited that long. A call that a poll
+//! makes to its driver takes no completion, so it does not count (R432). The monitor then gives the
+//! lane of the driver to the first worker that drives or parks, and it wakes a parked worker for it.
+//! That worker turns the driver under its gate (`Pool::harvest`), when the busy worker does not use
+//! it. While the worker does not drive, each look gives its driver to a harvest again. Each
 //! completion of the turn wakes its movable task into the queue of the harvester, and a local task
 //! of the busy worker through the remote word of its owner (R537).
 //!
@@ -85,24 +105,24 @@ use core::alloc::AllocError;
 use core::cell::Cell;
 use core::future::Future;
 use core::mem::MaybeUninit;
-use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
 use core::ptr;
 use core::task::{Poll, Waker};
-use std::panic::catch_unwind;
 
 use super::deque::{self, Deque};
 use super::gate::Gate;
 use super::late::{Late, Read};
 use super::owner::{End, Task, TaskCell, discard};
 use super::slot::{self, Shared as Home};
-use super::{CancelHandle, JoinHandle, Outcome, Reason, SpawnRefused, Target};
+use super::{Error, JoinHandle, Outcome, Reason, SpawnRefused, Target};
 use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot::{self, Staged};
+#[cfg(local_io)]
+use crate::clock::NativeClock;
 use crate::memory::init;
 use crate::memory::{items, room};
 use crate::sync::atomic::{self, AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use crate::sync::{Arc, arc_size, thread, thread_local, try_arc};
+use crate::sync::{Arc, arc_size, park, thread, thread_waker, try_arc, unpark};
 
 /// The link that ends a list of slots.
 const END: u32 = u32::MAX;
@@ -112,24 +132,34 @@ const TAKING: u64 = u64::MAX;
 const CLOSED: u64 = 1 << 63;
 /// The tasks that one turn of a worker polls at most, before its driver turns: one full run queue.
 const TURN_TASKS: u32 = deque::CAPACITY;
-/// A push to the queue of a worker wakes a parked worker only above this many tasks: a wake costs
-/// about 8 µs of CPU, more than the poll of a short task, and a deeper limit raised p999 (R428).
-const SPREAD_DEPTH: u32 = 2;
+/// The polls from one turn whose time a worker measures to the next one: two reads of the clock cost
+/// as much as a short poll. The number is a prime, so a task whose polls differ in a short cycle has
+/// each of them measured.
+#[cfg(local_io)]
+const SAMPLE_POLLS: u32 = 13;
+/// The nanoseconds of queued work, for each worker that runs, above which a worker wakes a parked
+/// one (`Shared::share`). A lower value costs more CPU for each request, and a higher one raises
+/// p99 (R432).
+const WAKE_WORK: u32 = 20_000;
+/// The nanoseconds of work that one look at the readiness queue takes at most, by the mean time of a
+/// poll. Without this limit, one worker took 64 polls of 50 µs, and the last one waited for 3 ms (R432).
+#[cfg(any(all(movable_io, linux_kernel), all(test, loom)))]
+const LOOK_WORK: u32 = 10 * WAKE_WORK;
+/// The full looks in a row at the readiness queue after which its reader wakes a parked worker. Two
+/// gave the same p99 with more CPU for each request, and four gave a higher p99 (R432).
+#[cfg(any(all(movable_io, linux_kernel), all(test, loom)))]
+const FULL_LOOKS: u32 = 3;
 /// The interval of the looks of the monitor while a worker runs. A task that stays at the head of
 /// the queue of a busy worker from one look to the next goes to a parked worker, so it waits at
 /// most two of them.
-#[cfg(all(
-    not(all(test, loom)),
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 const INTERVAL: core::time::Duration = core::time::Duration::from_millis(1);
 /// The intervals in a row in which no worker came back from its park, after which the monitor
 /// waits with no deadline until a worker runs again. Fewer let a light load that parks each worker
 /// between its requests pay a wake of the monitor for each request (R425).
 const IDLE_LOOKS: u32 = 4;
-/// The nanoseconds that a driver stays unused while its worker runs, after which the monitor wants
-/// it harvested: one interval of the looks.
+/// The nanoseconds in which a worker runs and does not drive, after which the monitor wants its
+/// driver harvested: one interval of the looks.
 const STALE: u64 = 1_000_000;
 /// The park word of a worker: it runs.
 const AWAKE: u8 = 0;
@@ -139,44 +169,28 @@ const PARKED: u8 = 1;
 /// No other worker takes that list, or counts it as work, until the first take of the list in the
 /// next turn of the worker, or its failure.
 const GIVEN: u8 = 2;
+/// The seat at the readiness queue before the first look, and always with no such queue.
+const UNUSED: u32 = 0;
+/// The seat at the readiness queue: no worker holds it.
+const FREE: u32 = u32::MAX;
 
-thread_local! {
+crate::sync::const_local! {
     /// The pool and the lane of this thread, if it is a worker of a pool. A wake reads only this
     /// value, which needs no destructor, so a wake from a new thread never allocates for it.
-    #[cfg_attr(
-        not(all(test, loom)),
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "the loom form of the macro takes no `const` block, and both forms take this one"
-        )
-    )]
     static LANE: Cell<(*const Shared, u32)> = Cell::new((ptr::null(), 0));
 
     /// The worker of this thread runs a turn of its pool, so a push to its queue needs no wake of
     /// its root future.
-    #[cfg_attr(
-        not(all(test, loom)),
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "the loom form of the macro takes no `const` block, and both forms take this one"
-        )
-    )]
     static TURNING: Cell<bool> = Cell::new(false);
 
     /// The owner of the driver that this thread harvests, or null: a completion of a local task
     /// of that owner wakes it through its remote word.
-    #[cfg_attr(
-        not(all(test, loom)),
-        expect(
-            clippy::missing_const_for_thread_local,
-            reason = "the loom form of the macro takes no `const` block, and both forms take this one"
-        )
-    )]
     static HARVESTED: Cell<*const Home> = Cell::new(ptr::null());
 }
 
 /// Wakes `task` through the remote word of its owner, when this thread harvests the driver of that
 /// owner. Gives `false` when it harvests no driver: the task is then a task of this thread.
+#[inline]
 pub(super) fn wake_harvested(task: crate::driver::LocalTask) -> bool {
     let home = HARVESTED.with(Cell::get);
     #[expect(unsafe_code, reason = "the harvest keeps the owner alive while it sets the pointer")]
@@ -268,18 +282,20 @@ struct Lane {
     /// monitor. Only the monitor writes them.
     seen: AtomicU64,
     listed: AtomicU64,
-    /// The returns of the worker from its park. Only the worker writes it.
+    /// The drives of the worker, and its returns from its park. Only the worker writes it.
     runs: AtomicU32,
     /// `runs` at the last look of the monitor. Only the monitor writes it.
     runs_seen: AtomicU32,
+    /// The mean nanoseconds of a poll of the worker. Only the worker writes it.
+    poll_time: AtomicU32,
+    /// The last look of the worker at the readiness queue found no event. Only the worker writes it.
+    dry: AtomicBool,
     /// The driver of the worker, which a parked worker harvests while the worker runs.
     gate: Gate<Option<crate::driver::Driver>>,
-    /// The word of the gate at the last look of the monitor, and the time of the monitor at the
-    /// look that saw it change, in nanoseconds. Only the monitor writes them.
-    uses_seen: AtomicU64,
+    /// The time of the monitor, in nanoseconds, at the last look that saw the worker drive or park.
+    /// Only the monitor writes it.
     stale_since: AtomicU64,
-    /// The monitor wants a harvest of the driver of the worker: its worker runs, and the driver
-    /// stayed unused for `STALE`.
+    /// The monitor wants a harvest of the driver of the worker, which ran for `STALE` with no drive.
     wanted: AtomicBool,
 }
 
@@ -299,6 +315,24 @@ impl Lane {
         self.queue.len() > 0
             || self.remote.load(Ordering::Relaxed) != END
             || self.oldest.load(Ordering::Relaxed) != u64::from(END)
+    }
+
+    /// Counts a drive of the worker, or a return from its park.
+    fn ran(&self) {
+        // Ordering: `Relaxed`: only this worker writes it.
+        self.runs
+            .store(self.runs.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// Adds a turn of `polls` polls in `nanos` nanoseconds to the mean time of a poll, with a weight of 1/8.
+    #[cfg(local_io)]
+    fn measure(&self, polls: u32, nanos: u64) {
+        if let Some(time) = nanos.checked_div(polls.into()) {
+            // Ordering: `Relaxed`: a hint, which only this worker writes.
+            let mean = self.poll_time.load(Ordering::Relaxed);
+            let time = u32::try_from(time).unwrap_or(u32::MAX);
+            self.poll_time.store(mean - mean / 8 + time / 8, Ordering::Relaxed);
+        }
     }
 
     /// The ends of the list: its newest push, and the oldest slot of its reversed part.
@@ -332,16 +366,22 @@ pub(super) struct Shared {
     idle: AtomicBool,
     /// The lanes whose `wanted` is set: the next worker that drives or parks harvests each one.
     wanted: AtomicU32,
+    /// The monitor found a task that waited for an interval, so the next search steals before it
+    /// reads the readiness queue.
+    overdue: AtomicBool,
+    /// The seat at the readiness queue: the lane of its holder plus one, `FREE`, or `UNUSED`.
+    seat: AtomicU32,
+    /// The looks in a row that took as many events as they can. Only the holder of the seat uses it.
+    #[cfg(any(all(movable_io, linux_kernel), all(test, loom)))]
+    full_looks: AtomicU32,
     /// The thread of the monitor, which the start of the runtime sets before the first worker
     /// starts. The monitor marks the pool idle only while each worker is parked, so each worker
     /// that ends the mark finds the thread.
     monitor: Late<thread::Thread>,
+    /// The last failed worker waits here for a spawn or wake that still owns a slot.
+    cleanup: crate::wait::Waiter,
     /// The number of the pool in the identity of each of its tasks for the hook.
-    #[cfg(all(
-        feature = "hook",
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(all(feature = "hook", local_io))]
     number: u64,
     /// The charge of this part, which a waker can keep after the pool.
     _charge: Permit,
@@ -420,18 +460,34 @@ impl Shared {
         }
     }
 
-    /// Pushes `slot` to the queue of `lane`, the worker of this thread. A wake outside a turn, such
-    /// as from its driver or from a local task, also wakes its root future. A queue of more than
-    /// `SPREAD_DEPTH` tasks wakes a parked worker: the completions of one turn of the driver can
-    /// make many tasks of the worker ready at one time.
+    /// Pushes `slot` to the queue of `lane`, the worker of this thread. In a turn, the worker then
+    /// shares its queue. After a push outside a turn, such as from its driver or from a local task,
+    /// the loop of its owner finds the queue ([`Pool::queued`]), and the worker shares it one time
+    /// after its next drive.
     fn push_local(&self, lane: u32, slot: u32) {
         self.queue(lane, slot);
-        let mine = &self.lanes[lane as usize];
-        if !TURNING.with(Cell::get) {
-            let _ = mine.owner.with(|home| home.wake_root());
+        if TURNING.with(Cell::get) {
+            self.share(lane);
         }
-        if mine.queue.len() > SPREAD_DEPTH {
-            self.balance();
+    }
+
+    /// Wakes a parked worker when the queue of `lane`, the worker of this thread, holds more work
+    /// than `WAKE_WORK` for each worker that runs: each of those can end its own work and come for
+    /// this one with no wake. The worker polls one of its tasks next, so that one needs no other
+    /// worker. It counts too when no worker reads the readiness queue: the next events then wait
+    /// for each task of this queue.
+    fn share(&self, lane: u32) {
+        let mine = &self.lanes[lane as usize];
+        // Ordering: `Relaxed`: this worker wrote the time, and the park words are hints.
+        let time = u64::from(mine.poll_time.load(Ordering::Relaxed));
+        let work = time * u64::from(mine.queue.len());
+        let mut limit = u64::from(WAKE_WORK);
+        if work > limit {
+            let runs = |lane: &&Lane| lane.parked.load(Ordering::Relaxed) != PARKED;
+            limit *= self.lanes.iter().filter(runs).count() as u64;
+            if work > limit && (work - time > limit || self.unread()) {
+                self.balance();
+            }
         }
     }
 
@@ -462,8 +518,9 @@ impl Shared {
                 Err(actual) => head = actual,
             }
         }
-        if signal && head == END {
-            let _ = target.owner.with(|home| home.wake_root());
+        if signal && head == END && target.owner.with(|home| home.wake_root()) == Read::Detached {
+            // A failed worker cannot take the list. Wake a thief or the last worker in cleanup.
+            self.wake_all();
         }
     }
 
@@ -521,13 +578,14 @@ impl Shared {
     fn balance(&self) {
         // Ordering: `Relaxed`: hints. One woken worker at a time, which searches when it runs:
         // else each push of one harvest wakes another worker before the first one runs.
-        if self.searching.load(Ordering::Relaxed) == 0
+        if !self.waking.load(Ordering::Relaxed)
+            && self.searching.load(Ordering::Relaxed) == 0
             && self
                 .lanes
                 .iter()
                 .any(|lane| lane.parked.load(Ordering::Relaxed) == PARKED)
             && !self.waking.swap(true, Ordering::Relaxed)
-            && self.claim_parked(AWAKE).map(|lane| self.wake_lane(lane)).is_none()
+            && self.claim_parked(AWAKE, 0).map(|lane| self.wake_lane(lane)).is_none()
         {
             self.waking.store(false, Ordering::Relaxed);
         }
@@ -535,7 +593,7 @@ impl Shared {
 
     /// Wakes one parked worker, as `claim_parked` selects it.
     fn unpark_one(&self) {
-        if let Some(lane) = self.claim_parked(AWAKE) {
+        if let Some(lane) = self.claim_parked(AWAKE, 0) {
             self.wake_lane(lane);
         }
     }
@@ -552,30 +610,57 @@ impl Shared {
             .with(|home| if now { home.wake_root_now() } else { home.wake_root() });
     }
 
-    /// Takes the mark of one parked worker, from the next lane in turn. The park word of the worker
-    /// becomes `word`. Gives its lane, which the caller wakes.
-    fn claim_parked(&self, word: u8) -> Option<u32> {
-        // Ordering: `Relaxed`: the counter only spreads the wakes, and a load skips a worker that
-        // runs with no write to its line. The wake of the root future orders the work before the
-        // next turn of the worker. The claim is `Release`: the worker whose `unpark` reads its word
-        // with `Acquire` sees the waking mark that a balance set before the claim, and clears it.
-        let count = self.count;
-        let start = self.spread.load(Ordering::Relaxed);
-        let claimed = (0..count)
-            .map(|index| start.wrapping_add(index) % count)
+    /// Takes the mark of one parked worker, the first from lane `start` on. The worker that waits in
+    /// the readiness queue comes last, because the next event wakes it with no signal. The park word
+    /// of the worker becomes `word`. Gives its lane, which the caller wakes.
+    fn claim_parked(&self, word: u8, start: u32) -> Option<u32> {
+        // Ordering: `Relaxed`: a load skips a worker that runs with no write to its line. The wake of
+        // the root future orders the work before the next turn of the worker. The claim is
+        // `Release`: the worker whose `unpark` reads its word with `Acquire` sees the waking mark
+        // that a balance set before the claim, and clears it.
+        let leader = self.leader();
+        (0..self.count)
+            .map(|index| start.wrapping_add(index) % self.count)
+            .filter(|&lane| Some(lane) != leader)
+            .chain(leader)
             .find(|&lane| {
                 let parked = &self.lanes[lane as usize].parked;
                 parked.load(Ordering::Relaxed) == PARKED
                     && parked
                         .compare_exchange(PARKED, word, Ordering::Release, Ordering::Relaxed)
                         .is_ok()
-            })?;
-        self.spread.store(claimed.wrapping_add(1), Ordering::Relaxed);
-        Some(claimed)
+            })
+    }
+
+    /// The worker that holds the seat at the readiness queue.
+    fn leader(&self) -> Option<u32> {
+        // Ordering: `Relaxed`: a hint.
+        match self.seat.load(Ordering::Relaxed) {
+            UNUSED | FREE => None,
+            holder => Some(holder - 1),
+        }
+    }
+
+    /// Whether the workers use the readiness queue, and none of them reads it now.
+    fn unread(&self) -> bool {
+        // Ordering: `Relaxed`: a hint.
+        self.seat.load(Ordering::Relaxed) == FREE
+    }
+
+    /// Whether worker `lane`, which has no task, reads the readiness queue before it steals. A
+    /// thief shares one batch of events with its victim while the next events wait, so the pool
+    /// took fewer events than came (R432). After a look with no event, and for a task that the
+    /// monitor found, the worker steals.
+    fn reads_first(&self, lane: u32) -> bool {
+        // Ordering: `Relaxed`: hints.
+        self.unread()
+            && !self.lanes[lane as usize].dry.swap(false, Ordering::Relaxed)
+            && !(self.overdue.load(Ordering::Relaxed) && self.overdue.swap(false, Ordering::Relaxed))
     }
 
     /// Wakes the root future of each worker: each one looks at the queues and the admission again.
     fn wake_all(&self) {
+        self.cleanup.wake();
         for lane in &self.lanes {
             let _ = lane.owner.with(|home| home.wake_root());
         }
@@ -599,40 +684,22 @@ impl Shared {
         })
     }
 
-    /// Ends the mark of an idle pool, after a fence, and wakes the monitor: a worker runs, so the
-    /// monitor looks at each interval again.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    /// Ends the mark of an idle pool, and wakes the monitor: a worker runs, so the monitor looks at
+    /// each interval again.
+    #[cfg(local_io)]
     fn end_idle(&self) {
-        // Ordering: `Relaxed`: the fence before this look orders it, and one read-modify-write takes
-        // the mark, so one worker wakes the monitor for it.
+        // Ordering: `Relaxed`: the change of the park word before this look orders it, and one
+        // read-modify-write takes the mark, so one worker wakes the monitor for it.
         if self.idle.load(Ordering::Relaxed) && self.idle.swap(false, Ordering::Relaxed) {
             // The unpark of a thread is a system call at once, not a message of the outbox: the
             // worker of this thread can hold it in a long poll before its next drive.
-            let _ = self.monitor.with(|monitor| monitor.unpark());
+            let _ = self.monitor.with(|monitor| unpark(monitor));
         }
     }
 }
 
-/// How a worker of the pool waits in the park of its home ([`Pool::park`]).
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub(crate) enum Wait {
-    /// A queue holds a task, or the pool ended: the worker turns again, with no wait.
-    No,
-    /// The worker waits for a signal.
-    Signal,
-}
-
 /// How the monitor waits after a look ([`Pool::look`]).
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(local_io)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Look {
     /// A worker runs: the monitor looks again after `INTERVAL`.
@@ -651,11 +718,15 @@ pub(crate) struct Pool {
     free: AtomicU64,
     /// The closed bit and the count of the reserved slots.
     admission: AtomicU64,
+    failed: AtomicU32,
     /// The tasks that a worker dropped because the close cancelled them.
     cancelled: AtomicU32,
     slots: u32,
     budget: Budget,
     poll_budget: u32,
+    /// The readiness queue of the movable sockets, and the workers that no longer read it.
+    #[cfg(all(movable_io, linux_kernel))]
+    ready: Option<(Arc<crate::driver::ReadyQueue>, AtomicU32)>,
     _charge: Permit,
 }
 
@@ -680,29 +751,15 @@ pub(crate) enum Turn {
     Ended,
 }
 
-/// Why the pool did not start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PoolRefused {
-    /// The budget has fewer free units than the tables of the pool.
-    Budget(crate::capacity::Exhausted),
-    /// The allocator did not give the memory of the tables.
-    Allocation,
-}
-
 impl Pool {
     /// A pool with `slots` task slots and one lane for each entry of `domains`, the cache domain of
     /// each worker. It charges its tables to `budget`, and each task at its spawn.
-    pub(crate) fn new(
-        budget: &Budget,
-        slots: u32,
-        domains: &[Option<u32>],
-        poll_budget: u32,
-    ) -> Result<Self, PoolRefused> {
+    pub(crate) fn new(budget: &Budget, slots: u32, domains: &[Option<u32>], poll_budget: u32) -> Result<Self, Error> {
         // Before the threads of the runtime start, and before any harvest: the first heavy barrier
         // of a harvest would wait for the registration of the process, which in a process of one
         // thread costs no grace period of the kernel (R537).
         super::gate::prepare();
-        let lanes = u32::try_from(domains.len()).map_err(|_| PoolRefused::Allocation)?;
+        let lanes = u32::try_from(domains.len()).map_err(|_| Error::Allocation)?;
         assert!(lanes > 0 && slots > 0, "a pool has a worker and a slot");
         let per_slot = size_of::<AtomicU64>() + 2 * size_of::<AtomicU32>();
         let shared_size = (per_slot as u64)
@@ -718,11 +775,11 @@ impl Pool {
                     .saturating_add(cells)
                     .saturating_add(size_of::<Self>() as u64),
             )
-            .map_err(PoolRefused::Budget)?;
+            .map_err(Error::Budget)?;
         let shared_charge = charge
             .split(shared_size)
             .expect("the charge of the pool holds its shared part");
-        let refused = |_: AllocError| PoolRefused::Allocation;
+        let refused = |_: AllocError| Error::Allocation;
         // The workers in the order of their domains, and the group of each one.
         let mut order = items(lanes, |lane| lane).map_err(refused)?;
         order.sort_by_key(|&lane| domains[lane as usize]);
@@ -749,8 +806,10 @@ impl Pool {
                 listed: AtomicU64::new(u64::MAX),
                 runs: AtomicU32::new(0),
                 runs_seen: AtomicU32::new(0),
+                // Before its first turn, a worker shares each task that waits.
+                poll_time: AtomicU32::new(2 * WAKE_WORK),
+                dry: AtomicBool::new(false),
                 gate: Gate::new(),
-                uses_seen: AtomicU64::new(0),
                 stale_since: AtomicU64::new(0),
                 wanted: AtomicBool::new(false),
                 group: group(lane),
@@ -772,12 +831,13 @@ impl Pool {
             waking: AtomicBool::new(false),
             idle: AtomicBool::new(false),
             wanted: AtomicU32::new(0),
+            overdue: AtomicBool::new(false),
+            seat: AtomicU32::new(UNUSED),
+            #[cfg(any(all(movable_io, linux_kernel), all(test, loom)))]
+            full_looks: AtomicU32::new(0),
             monitor: Late::new(None),
-            #[cfg(all(
-                feature = "hook",
-                any(linux_kernel, target_os = "macos", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            cleanup: crate::wait::Waiter::new(),
+            #[cfg(all(feature = "hook", local_io))]
             number: crate::hook::home(),
             _charge: shared_charge,
         })
@@ -787,12 +847,79 @@ impl Pool {
             cells: cells::Cells::new(slots).map_err(refused)?,
             free: AtomicU64::new(0),
             admission: AtomicU64::new(0),
+            failed: AtomicU32::new(0),
             cancelled: AtomicU32::new(0),
             slots,
             budget: budget.clone(),
             poll_budget,
+            #[cfg(all(movable_io, linux_kernel))]
+            ready: None,
             _charge: charge,
         })
+    }
+
+    /// Gives the pool the readiness queue of its movable sockets, before its workers start.
+    #[cfg(all(movable_io, linux_kernel))]
+    pub(crate) fn with_ready(self, queue: crate::driver::ReadyQueue) -> Result<Self, AllocError> {
+        Ok(Self {
+            ready: Some((try_arc(queue)?, AtomicU32::new(0))),
+            ..self
+        })
+    }
+
+    /// The readiness queue of the pool.
+    #[cfg(all(movable_io, linux_kernel))]
+    pub(super) fn ready(&self) -> Option<&Arc<crate::driver::ReadyQueue>> {
+        self.ready.as_ref().map(|(queue, _)| queue)
+    }
+
+    /// Worker `lane` takes the seat at the readiness queue. Gives the limit of its look: the events of
+    /// `LOOK_WORK`, at most `most`. Gives `None` when another worker holds the seat. A worker that
+    /// leaves the seat runs, and it asks for the seat again before it waits in its own ring. So when
+    /// each worker waits, one of them holds the seat.
+    #[cfg(any(all(movable_io, linux_kernel), all(test, loom)))]
+    pub(crate) fn sit(&self, lane: u32, most: u32) -> Option<u32> {
+        let seat = &self.shared.seat;
+        // Ordering: `Relaxed`: the order of the word alone gives the seat to one worker. `Acquire`
+        // reads what the last holder wrote.
+        let free = seat.load(Ordering::Relaxed);
+        if !matches!(free, UNUSED | FREE) {
+            return None;
+        }
+        seat.compare_exchange(free, lane + 1, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        // Ordering: `Relaxed`: this worker wrote the time.
+        let time = self.shared.lanes[lane as usize].poll_time.load(Ordering::Relaxed);
+        Some(LOOK_WORK.div_ceil(time.max(1)).min(most))
+    }
+
+    /// Worker `lane`, the holder of the seat, leaves it after a look that took `count` events, with
+    /// the limit of [`Pool::sit`]. The last of `FULL_LOOKS` full looks in a row wakes a parked worker.
+    #[cfg(any(all(movable_io, linux_kernel), all(test, loom)))]
+    pub(crate) fn rise(&self, lane: u32, count: u32, limit: u32) {
+        let shared = &*self.shared;
+        // Ordering: `Relaxed`: only this worker reads it.
+        shared.lanes[lane as usize].dry.store(count == 0, Ordering::Relaxed);
+        // Ordering: `Relaxed`: the seat orders the looks.
+        let full = if count == limit {
+            shared.full_looks.load(Ordering::Relaxed) + 1
+        } else {
+            0
+        };
+        shared.full_looks.store(full % FULL_LOOKS, Ordering::Relaxed);
+        if full == FULL_LOOKS {
+            shared.balance();
+        }
+        // Ordering: `Release` gives what this worker wrote to the next holder.
+        shared.seat.store(FREE, Ordering::Release);
+    }
+
+    /// Worker `lane`, on this thread, ends a drive or a park, which can have given it tasks: it
+    /// counts that for the monitor, and it shares its queue.
+    #[cfg(local_io)]
+    pub(super) fn drove(&self, lane: u32) {
+        self.shared.lanes[lane as usize].ran();
+        self.shared.share(lane);
     }
 
     /// The workers of the pool.
@@ -802,21 +929,9 @@ impl Pool {
 
     /// Gives worker `lane` the shared part of its owner, whose root future runs its turns. Call it
     /// on the thread of the worker, before its first turn.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(super) fn attach(&self, lane: u32, owner: Arc<Home>) {
         self.shared.lanes[lane as usize].owner.set(owner);
-    }
-
-    /// Detaches worker `lane` from its owner at its end: a later wake signals nothing.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(crate) fn detach(&self, lane: u32) {
-        self.shared.lanes[lane as usize].owner.detach();
     }
 
     /// The gate of the driver of worker `lane`, which its owner enters for each use of its driver.
@@ -861,28 +976,20 @@ impl Pool {
         self.shared.monitor.set(monitor);
     }
 
-    /// Reserves what a task of `F` needs before it takes its future: the charge, a slot, and the
-    /// memory of its cell and its identity, with the channel of its outcome. A refusal keeps no
-    /// charge and no reservation.
+    /// Check admission before charging storage. A closed pool always returns `Closed`,
+    /// even when other work holds the entire budget.
     fn reserve<F: Future>(&self) -> Result<Reserved<F>, Reason> {
+        self.admit()?;
+        let slot = core::mem::DropGuard::new(self, Self::release);
         let mut charge = self.budget.reserve(task_size::<F>()).map_err(Reason::Budget)?;
         let outcome = charge
             .split(oneshot::size::<Outcome<F::Output>>() as u64)
             .map_err(Reason::Budget)?;
-        self.admit()?;
-        oneshot::with_charge(outcome)
-            .and_then(|ends| {
-                Ok((
-                    ends,
-                    charge,
-                    Box::try_new_uninit()?,
-                    alloc::sync::Arc::try_new_uninit()?,
-                ))
-            })
-            .map_err(|_| {
-                self.release();
-                Reason::Allocation
-            })
+        let ends = oneshot::with_charge(outcome).map_err(|_| Reason::Allocation)?;
+        let cell = Box::try_new_uninit().map_err(|_| Reason::Allocation)?;
+        let identity = alloc::sync::Arc::try_new_uninit().map_err(|_| Reason::Allocation)?;
+        core::mem::DropGuard::dismiss(slot);
+        Ok((ends, charge, cell, identity))
     }
 
     /// Spawns `future` in `pool`, from any thread: on the worker of this thread if it is one, else
@@ -908,7 +1015,7 @@ impl Pool {
             .and_then(|pool| Ok((pool, pool.reserve::<F>()?)));
         let (pool, ((sender, receiver), mut charge, cell, identity)) = match reserved {
             Ok(reserved) => reserved,
-            Err(reason) => return SpawnRefused::err(future, reason),
+            Err(reason) => return SpawnRefused::err(reason, future),
         };
         let slot = pool.pop_free();
         let identity_charge = charge
@@ -933,9 +1040,13 @@ impl Pool {
             pool.cells.put(slot, task);
         }
         let lane = pool.shared.lane_of_thread();
-        let claimed = lane
-            .filter(|_| place == Place::Spread)
-            .and_then(|_| pool.shared.claim_parked(GIVEN));
+        let claimed = lane.filter(|_| place == Place::Spread).and_then(|_| {
+            // Ordering: `Relaxed`: the counter only spreads the spawns.
+            let start = pool.shared.spread.load(Ordering::Relaxed);
+            let claimed = pool.shared.claim_parked(GIVEN, start)?;
+            pool.shared.spread.store(claimed.wrapping_add(1), Ordering::Relaxed);
+            Some(claimed)
+        });
         let target = claimed.or(lane).unwrap_or_else(|| {
             // Ordering: `Relaxed`: the counter only spreads the spawns.
             pool.shared.spread.fetch_add(1, Ordering::Relaxed) % pool.lanes()
@@ -958,9 +1069,13 @@ impl Pool {
                 pool.shared.push_list(claimed, slot, false);
                 // At once: this thread can hold its worker in a long poll before its next drive,
                 // and the monitor looks at no list.
-                let _ = pool.shared.lanes[claimed as usize]
+                if pool.shared.lanes[claimed as usize]
                     .owner
-                    .with(|home| home.wake_root_now());
+                    .with(|home| home.wake_root_now())
+                    == Read::Detached
+                {
+                    pool.shared.wake_all();
+                }
             }
             (None, Some(lane)) => pool.shared.push_local(lane, slot),
             (None, None) => {
@@ -968,30 +1083,23 @@ impl Pool {
                 pool.shared.balance();
             }
         }
-        Ok(JoinHandle {
-            receiver,
-            cancel: CancelHandle(Target::Movable(identity)),
-        })
+        Ok(JoinHandle::new(receiver, Target::Movable(identity)))
     }
 
     /// Reserves a slot for a spawn.
     fn admit(&self) -> Result<(), Reason> {
-        // Ordering: `Relaxed`: the compare-exchange below reads the latest word.
-        let mut current = self.admission.load(Ordering::Relaxed);
-        loop {
-            if current & CLOSED != 0 {
-                return Err(Reason::Closed);
-            }
-            if current >= u64::from(self.slots) {
-                return Err(Reason::NoSlot);
-            }
-            // Ordering: `AcqRel`: the admissions and the close have one order in this word.
-            match self
-                .admission
-                .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => return Ok(()),
-                Err(actual) => current = actual,
+        // Ordering: `AcqRel`: the admissions and the close have one order in this word. A closed word is
+        // above each number of slots.
+        let admitted = self.admission.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+            (word < u64::from(self.slots)).then_some(word + 1)
+        });
+        match admitted {
+            Ok(_) => Ok(()),
+            Err(word) if word & CLOSED == 0 => Err(Reason::NoSlot),
+            Err(_) => {
+                // A later local spawn must see the deadline published before this close.
+                atomic::fence(Ordering::Acquire);
+                Err(Reason::Closed)
             }
         }
     }
@@ -1053,45 +1161,75 @@ impl Pool {
     /// end when the last task ends.
     pub(crate) fn close(&self) {
         // Ordering: `AcqRel`: see the admission in the module documentation.
-        self.admission.fetch_or(CLOSED, Ordering::AcqRel);
-        for slot in 0..self.slots {
-            if slot::cancel_live(&self.shared.words[slot as usize]) == Some(true) {
-                self.shared.schedule(slot);
+        let before = self.admission.fetch_or(CLOSED, Ordering::AcqRel);
+        if before == CLOSED {
+            return;
+        }
+        if before != 0 {
+            for slot in 0..self.slots {
+                if slot::cancel_live(&self.shared.words[slot as usize]) == Some(true) {
+                    self.shared.schedule(slot);
+                }
             }
         }
         // Each worker looks again, also one that parked while the tasks of a worker that failed
         // wait for a thief. The monitor ends.
         self.shared.wake_all();
-        let _ = self.shared.monitor.with(|monitor| monitor.unpark());
+        let _ = self.shared.monitor.with(|monitor| unpark(monitor));
     }
 
-    /// Worker `lane` of the pool ended with an error: each other worker wakes and looks at the
-    /// queues again, so the tasks of that worker go to a thief, also a task of a spread spawn.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(crate) fn worker_failed(&self, lane: u32) {
-        // Ordering: `Relaxed`: the wake of each root future orders the end of the mark before the
-        // next look of each worker. The end of the park of the worker took its count.
-        let _ended = self.shared.lanes[lane as usize].parked.compare_exchange(
-            GIVEN,
-            AWAKE,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
-        self.shared.wake_all();
+    /// Give a failed worker's queue to thieves. The last failed worker must cancel
+    /// the remaining tasks itself, even if a handle keeps the pool alive.
+    #[cfg(local_io)]
+    pub(super) fn detach(&self, lane: u32) {
+        let shared = &*self.shared;
+        let mine = &shared.lanes[lane as usize];
+        LANE.with(|cell| cell.set((ptr::null(), 0)));
+        mine.owner.detach();
+        #[cfg(all(movable_io, linux_kernel))]
+        if let Some((queue, left)) = &self.ready
+            // Ordering: `Relaxed`: the count only finds the last worker.
+            && left.fetch_add(1, Ordering::Relaxed) + 1 == self.lanes()
+        {
+            queue.end();
+        }
+        if self.ended() {
+            return;
+        }
+        // No later push uses this queue. Even its last task must be available to a thief.
+        mine.parked.store(AWAKE, Ordering::Relaxed);
+        while let Some(slot) = mine.queue.pop() {
+            shared.push_list(lane, slot, false);
+        }
+        // Each failure publishes its queue before the last worker takes all the lists.
+        if self.failed.fetch_add(1, Ordering::AcqRel) + 1 != self.lanes() {
+            shared.wake_all();
+            return;
+        }
+        self.close();
+        while !self.ended() {
+            shared.cleanup.register(&thread_waker());
+            if let Some(slot) = (0..self.lanes()).find_map(|index| shared.take_list(index, None)) {
+                self.run(lane, slot);
+            } else if !self.ended() {
+                // A concurrent admission or wake still has to publish its entry or release its slot.
+                park(None);
+            }
+        }
+        shared.cleanup.cancel();
     }
 
     /// The tasks that a worker dropped because the close cancelled them. A task in its last poll at
     /// the close completes, and it does not count. The count is final when each worker ended.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(local_io)]
     pub(crate) fn cancelled(&self) -> u32 {
         // Ordering: `Relaxed`: the join of each worker orders its counts before this read.
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Read the close that stops admission and wakes the monitor.
+    pub(crate) fn closed(&self) -> bool {
+        self.admission.load(Ordering::Acquire) & CLOSED != 0
     }
 
     /// Whether the pool closed and no task remains.
@@ -1100,81 +1238,65 @@ impl Pool {
         self.admission.load(Ordering::Acquire) == CLOSED
     }
 
-    /// Worker `lane` counts itself parked, at the park of its home, and then looks one last time at
-    /// each queue. Gives `Wait::No`, with the worker not parked, when a queue holds a task or the
-    /// pool ended: the worker then turns again and does not wait.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(crate) fn park(&self, lane: u32) -> Wait {
-        let mine = &self.shared.lanes[lane as usize];
+    /// Whether the queue or the list of worker `lane` holds a task: its root future then turns with
+    /// no wake.
+    #[cfg(movable_io)]
+    #[inline]
+    pub(super) fn queued(&self, lane: u32) -> bool {
+        self.shared.lanes[lane as usize].has_work()
+    }
+
+    /// Worker `lane` counts itself parked, at the park of its home. Its queue and its list are empty.
+    #[cfg(local_io)]
+    pub(crate) fn park(&self, lane: u32) {
         // Ordering: `Relaxed`: the word is a hint for a balance wake (`Shared::balance`). A push to
-        // the list of this worker, and the close, wake its root future.
-        mine.parked.store(PARKED, Ordering::Relaxed);
-        if mine.has_work() || self.ended() {
-            self.unpark(lane);
-            return Wait::No;
-        }
-        Wait::Signal
+        // the list of this worker, and the end of the pool, wake its root future.
+        self.shared.lanes[lane as usize].parked.store(PARKED, Ordering::Relaxed);
     }
 
     /// The loop of the monitor thread of the pool, until the pool closes. While a worker runs, it
     /// looks at the queues at each `INTERVAL` ([`Pool::look`]). In an idle pool it waits with no
     /// deadline, and the first worker that comes back from its park wakes it. It polls no task and
     /// turns no driver.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(crate) fn monitor(&self) {
+    #[cfg(local_io)]
+    pub(crate) fn monitor(&self, clock: NativeClock) {
         let mut quiet = 0;
         let mut look = Look::Busy;
-        let start = std::time::Instant::now();
         loop {
             match look {
-                // The verification form has no timed park, and its models run no monitor loop.
-                #[cfg(all(unix, not(all(test, loom))))]
-                Look::Busy => thread::park_timeout(INTERVAL),
                 // A timed park of Windows ends at the resolution of the system timer, about
                 // 15.6 ms, and a sleep ends at a high-resolution timer. An unpark in the sleep
                 // leaves its token, so the next park returns at once, and a close waits at most
                 // one interval.
                 #[cfg(all(target_os = "windows", not(all(test, loom))))]
                 Look::Busy => thread::sleep(INTERVAL),
-                _ => thread::park(),
+                look => park((look == Look::Busy).then_some(INTERVAL)),
             }
-            // Ordering: `Acquire` reads the close, which unparks this thread after it.
-            if self.admission.load(Ordering::Acquire) & CLOSED != 0 {
+            if self.closed() {
                 return;
             }
-            look = self.look(
-                &mut quiet,
-                u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
+            look = self.look(&mut quiet, clock.now().as_nanos());
         }
     }
 
     /// A look of the monitor. For each queue whose head stayed since the last look while it held a
     /// task, that task waited for the whole interval at a busy worker, and the look wakes a parked
     /// worker at once, which steals it. A task that came after the last look stays with its worker,
-    /// which can run it next. A driver that its running worker did not use for `STALE` until
-    /// `now`, the time of the monitor in nanoseconds, goes to a harvest. `quiet` counts the looks in
-    /// a row in which no worker came back from its park, with each one parked at the look. At
-    /// `IDLE_LOOKS` of them, the look marks the pool idle.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    /// which can run it next. The driver of a worker that ran with no drive for `STALE` until
+    /// `now`, the time of the monitor in nanoseconds, goes to a harvest. That worker did not read
+    /// the readiness queue either, and the worker that wakes for the harvest reads it before it
+    /// waits. `quiet` counts the looks in a row in which no worker came back from its park, with
+    /// each one parked at the look. At `IDLE_LOOKS` of them, the look marks the pool idle.
+    #[cfg(local_io)]
     pub(crate) fn look(&self, quiet: &mut u32, now: u64) -> Look {
         let shared = &*self.shared;
         let mut ran = false;
         for lane in &shared.lanes {
-            // Ordering: `Relaxed`: hints. Only the monitor writes `seen`, `runs_seen`, `uses_seen`,
-            // and `stale_since`, a steal claims each entry again, and the harvest checks the gate
-            // again.
+            // Ordering: `Relaxed`: hints. Only the monitor writes `seen`, `runs_seen`, and
+            // `stale_since`, a steal claims each entry again, and the harvest checks the gate again.
             let runs = lane.runs.load(Ordering::Relaxed);
-            ran |= lane.runs_seen.swap(runs, Ordering::Relaxed) != runs;
+            let drove = lane.runs_seen.swap(runs, Ordering::Relaxed) != runs;
+            ran |= drove;
             let ends = lane.queue.ends();
             let listed = lane.list_ends();
             // A list whose ends stayed while it held a task waited too: no take came. A balance
@@ -1182,13 +1304,10 @@ impl Pool {
             if deque::waited(lane.seen.swap(ends, Ordering::Relaxed), ends)
                 || (lane.listed.swap(listed, Ordering::Relaxed) == listed && listed != u64::MAX)
             {
+                shared.overdue.store(true, Ordering::Relaxed);
                 shared.unpark_one();
             }
-            let uses = lane.gate.word();
-            if lane.uses_seen.swap(uses, Ordering::Relaxed) != uses
-                || uses & 1 != 0
-                || lane.parked.load(Ordering::Relaxed) == PARKED
-            {
+            if drove || lane.gate.used() || lane.parked.load(Ordering::Relaxed) == PARKED {
                 lane.stale_since.store(now, Ordering::Relaxed);
             } else if now.saturating_sub(lane.stale_since.load(Ordering::Relaxed)) >= STALE {
                 // The next worker that drives or parks harvests it, and a parked worker wakes for
@@ -1197,7 +1316,7 @@ impl Pool {
                 if !lane.wanted.swap(true, Ordering::Release) {
                     shared.wanted.fetch_add(1, Ordering::Release);
                 }
-                if let Some(parked) = shared.claim_parked(AWAKE) {
+                if let Some(parked) = shared.claim_parked(AWAKE, 0) {
                     let _ = shared.lanes[parked as usize].owner.with(|home| home.wake_root_now());
                 }
             }
@@ -1216,38 +1335,34 @@ impl Pool {
         if *quiet < IDLE_LOOKS {
             return Look::Busy;
         }
-        // Ordering: `Relaxed`: the fence below orders the mark before the look at the workers.
+        // Ordering: `Relaxed`: the change of each park word below publishes the mark.
         shared.idle.store(true, Ordering::Relaxed);
-        // Ordering: see `unpark`.
-        atomic::fence(Ordering::SeqCst);
-        if shared.lanes.iter().any(|lane| {
-            // Ordering: `Relaxed`: the fence orders it.
-            lane.runs.load(Ordering::Relaxed) != lane.runs_seen.load(Ordering::Relaxed)
+        // The return of a worker from its park changes the same word (`unpark`). When it comes first,
+        // this change fails. Else it reads this one, and the worker sees the mark.
+        if shared.lanes.iter().all(|lane| {
+            lane.parked
+                .compare_exchange(PARKED, PARKED, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
         }) {
-            // A worker came back, and it may not have seen the mark.
-            *quiet = 0;
-            shared.idle.store(false, Ordering::Relaxed);
-            return Look::Busy;
+            return Look::Idle;
         }
-        Look::Idle
+        *quiet = 0;
+        shared.idle.store(false, Ordering::Relaxed);
+        Look::Busy
     }
 
-    /// The park of worker `lane` ended, or did not start. A balance wake that selected the worker
-    /// took its mark already. A worker that runs after the pool was idle wakes the monitor, which
-    /// then looks at each interval again.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    /// The park of worker `lane` ended. A balance wake that selected the worker took its mark
+    /// already. A worker that runs after the pool was idle wakes the monitor, which then looks at
+    /// each interval again.
+    #[cfg(local_io)]
     pub(crate) fn unpark(&self, lane: u32) {
         let shared = &*self.shared;
         let mine = &shared.lanes[lane as usize];
-        // Ordering: `Relaxed`: the word is a hint, and the next turn ends the mark of a spread spawn.
-        // A failure is `Acquire`: it reads the word of a claim, which `claim_parked` wrote with
-        // `Release`.
+        // The next turn ends the mark of a spread spawn. Ordering: `Acquire` reads the release of a
+        // claim (`claim_parked`), and of the look that marked the pool idle.
         if mine
             .parked
-            .compare_exchange(PARKED, AWAKE, Ordering::Relaxed, Ordering::Acquire)
+            .compare_exchange(PARKED, AWAKE, Ordering::Acquire, Ordering::Acquire)
             .is_err()
             && shared.waking.load(Ordering::Relaxed)
         {
@@ -1256,42 +1371,38 @@ impl Pool {
             // would leave the mark with no worker on its way, and no balance would wake one again.
             shared.waking.store(false, Ordering::Relaxed);
         }
-        // Ordering: `Relaxed`: only this worker writes it, and the fence below orders it.
-        mine.runs
-            .store(mine.runs.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
-        // Ordering: this `SeqCst` fence after the count, and the one of `look` after the mark of an
-        // idle pool, order the two: the monitor sees this worker come back, or this worker sees the
-        // mark.
-        atomic::fence(Ordering::SeqCst);
+        mine.ran();
         shared.end_idle();
     }
 
     /// One turn of worker `lane` on this thread: it polls at most `TURN_TASKS` tasks of its queue,
     /// of its list, or of a steal. `start` gives a random value for the order of a steal, which only
-    /// a steal draws.
-    pub(crate) fn turn(&self, lane: u32, start: &mut impl FnMut() -> u32) -> Turn {
+    /// a steal draws. Gives what the turn found, and the number of tasks that it polled.
+    pub(crate) fn turn(&self, lane: u32, start: &mut impl FnMut() -> u32) -> (Turn, u32) {
         LANE.with(|cell| cell.set((Arc::as_ptr(&self.shared), lane)));
         TURNING.with(|cell| cell.set(true));
-        let turn = self.run_turn(lane, start);
+        let mut polled = 0;
+        let turn = loop {
+            if polled == TURN_TASKS {
+                break Turn::Busy;
+            }
+            match self.next(lane, start, polled) {
+                Ok(slot) => self.run(lane, slot),
+                Err(Turn::Idle) if self.ended() => break Turn::Ended,
+                Err(turn) => break turn,
+            }
+            polled += 1;
+        };
         TURNING.with(|cell| cell.set(false));
-        turn
-    }
-
-    fn run_turn(&self, lane: u32, start: &mut impl FnMut() -> u32) -> Turn {
-        for polled in 0..TURN_TASKS {
-            let Some(slot) = self.next(lane, start, polled) else {
-                return if self.ended() { Turn::Ended } else { Turn::Idle };
-            };
-            self.run(lane, slot);
-        }
-        Turn::Busy
+        (turn, polled)
     }
 
     /// The scheduling choice of worker `lane`: the task that it polls next, after the `polled`
     /// tasks of this turn. The first choice of a turn is the oldest entry of its own list, so a
     /// queue that never empties does not starve the list: a spawn or a wake from another thread, or
-    /// a cancel. Then come its queue, its list, and a steal.
-    fn next(&self, lane: u32, start: &mut impl FnMut() -> u32, polled: u32) -> Option<u32> {
+    /// a cancel. Then come its queue, its list, and a steal. Gives the end of the turn when it finds
+    /// none.
+    fn next(&self, lane: u32, start: &mut impl FnMut() -> u32, polled: u32) -> Result<u32, Turn> {
         let shared = &*self.shared;
         let listed = if polled == 0 {
             let listed = shared.take_list(lane, None);
@@ -1309,25 +1420,29 @@ impl Pool {
         listed
             .or_else(|| shared.lanes[lane as usize].queue.pop())
             .or_else(|| shared.take_list(lane, None))
-            .or_else(|| self.search(lane, start))
+            .map_or_else(|| self.search(lane, start), Ok)
     }
 
-    /// Steals a task for `lane`, if fewer than half of the workers search.
-    fn search(&self, lane: u32, start: &mut impl FnMut() -> u32) -> Option<u32> {
+    /// Steals a task for `lane`, if fewer than half of the workers search. Gives `Turn::Busy` when
+    /// the worker drives first, which reads the readiness queue, and `Turn::Idle` with no task.
+    fn search(&self, lane: u32, start: &mut impl FnMut() -> u32) -> Result<u32, Turn> {
         let shared = &*self.shared;
         let lanes = self.lanes();
         // Ordering: `Relaxed`: the count is a hint. A look with loads comes first, so an idle worker
         // that finds no work writes no count.
         if lanes < 2 || 2 * shared.searching.load(Ordering::Relaxed) >= lanes || !shared.has_work(lane) {
-            return None;
+            return Err(Turn::Idle);
+        }
+        if shared.reads_first(lane) {
+            return Err(Turn::Busy);
         }
         shared.searching.fetch_add(1, Ordering::Relaxed);
         let found = self.steal(lane, start());
-        // The last worker that searches and found work wakes another one, so work spreads.
+        // The last worker that searches shares what it stole, so work spreads.
         if shared.searching.fetch_sub(1, Ordering::Relaxed) == 1 && found.is_some() {
-            shared.balance();
+            shared.share(lane);
         }
-        found
+        found.ok_or(Turn::Idle)
     }
 
     /// Steals from the workers of the cache domain of `lane` first, and then from the others, each
@@ -1367,6 +1482,8 @@ impl Pool {
 
     /// Polls the task in `slot`, or drops it at this poll boundary if a cancel was requested.
     fn run(&self, lane: u32, slot: u32) {
+        #[cfg(replay_io)]
+        crate::replay::step();
         let shared = &*self.shared;
         let word = &shared.words[slot as usize];
         let cancel = slot::poll_start(word);
@@ -1397,9 +1514,7 @@ impl Pool {
             return self.finish(slot, movable, outcome);
         }
         hook!(let outer = poll(id));
-        let polled = catch_unwind(AssertUnwindSafe(|| {
-            crate::coop::with_budget(self.poll_budget, || movable.as_mut().poll())
-        }));
+        let polled = crate::coop::with_budget(self.poll_budget, || movable.as_mut().poll());
         hook!(polled(id, outer));
         match polled {
             Ok(Poll::Pending) => {
@@ -1438,34 +1553,37 @@ impl Pool {
 }
 
 /// The root future of worker `lane` of `pool`: it runs the turns of the worker until the pool
-/// closed and no task remains. `start` gives the random start of each steal.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+/// closed and no task remains. `clock` measures the polls, and `start` gives the random start of each
+/// steal.
+#[cfg(local_io)]
 pub(crate) fn serve<'a>(
     pool: &'a Pool,
     lane: u32,
+    clock: NativeClock,
     mut start: impl FnMut() -> u32 + 'a,
 ) -> impl Future<Output = ()> + 'a {
-    core::future::poll_fn(move |cx| match pool.turn(lane, &mut start) {
-        Turn::Busy => {
-            // The driver and the local tasks of the worker turn, and then this future runs again.
-            cx.waker().wake_by_ref();
-            Poll::Pending
+    // The polls since the start of the last measured turn.
+    let mut polls = 0;
+    core::future::poll_fn(move |cx| {
+        let began = (polls == 0).then(|| clock.now().as_nanos());
+        let (turn, polled) = pool.turn(lane, &mut start);
+        if let Some(began) = began {
+            pool.shared.lanes[lane as usize].measure(polled, clock.now().as_nanos().saturating_sub(began));
         }
-        Turn::Idle => Poll::Pending,
-        Turn::Ended => Poll::Ready(()),
+        polls += polled;
+        if polls >= SAMPLE_POLLS {
+            polls = 0;
+        }
+        match turn {
+            Turn::Busy => {
+                // The driver and the local tasks of the worker turn, and then this future runs again.
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Turn::Idle => Poll::Pending,
+            Turn::Ended => Poll::Ready(()),
+        }
     })
-}
-
-impl From<PoolRefused> for super::Refused {
-    fn from(refused: PoolRefused) -> Self {
-        match refused {
-            PoolRefused::Budget(exhausted) => Self::Budget(exhausted),
-            PoolRefused::Allocation => Self::Allocation,
-        }
-    }
 }
 
 impl core::fmt::Debug for Pool {
@@ -1480,9 +1598,5 @@ impl core::fmt::Debug for Pool {
 mod explore;
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).
 #[cfg(test)]
-#[cfg(all(
-    not(loom),
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(not(loom), local_io))]
 mod tests;

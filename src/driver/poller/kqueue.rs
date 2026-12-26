@@ -3,6 +3,7 @@
 //! table uses `EV_ONESHOT` for the direction of its operation. The read
 //! end of the wake pipe has a level-triggered registration of `EVFILT_READ`: another thread, or a
 //! signal handler, writes the pipe. Only the write must be async-signal-safe.
+//! A job of the blocking service wakes the driver through a separate `EVFILT_USER` event.
 //!
 //! A poll of the exit of a process ([`EXITED`]) is a one-shot registration of `EVFILT_PROC` with
 //! `NOTE_EXIT`, whose identifier is the process ID. A process that ended, also one that is a zombie
@@ -15,7 +16,7 @@
 //! `POLLOUT` for `EVFILT_WRITE`, [`EXITED`] for `EVFILT_PROC`, and [`ELAPSED`] for `EVFILT_TIMER`. The declarations agree with `sys/event.h` and
 //! `sys/_types/_timespec.h` of the macOS 27.2 SDK (`MacOSX27.2.sdk`) on aarch64.
 
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use core::ffi::{c_int, c_long, c_uint};
 use core::mem::{offset_of, size_of};
 use core::ptr;
@@ -30,7 +31,7 @@ use crate::time::Suspend;
 
 /// The kqueue of a poller. A clone refers to the same kqueue.
 #[derive(Debug, Clone)]
-pub(super) struct Selector(Rc<OwnedFd>);
+pub(super) struct Selector(Arc<OwnedFd>);
 
 impl Selector {
     /// A new kqueue that closes at an exec, with the read end `wake` of the wake pipe registered,
@@ -52,9 +53,19 @@ impl Selector {
         if unsafe { fcntl(fd.as_raw_fd(), F_SETFD, FD_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let selector = Self(Rc::try_new(fd).map_err(out_of_memory)?);
-        selector.apply(&[registration(wake.as_raw_fd(), EVFILT_READ, EV_ADD, WAKE)])?;
+        let selector = Self(Arc::try_new(fd).map_err(out_of_memory)?);
+        let pipe = registration(wake.as_raw_fd(), EVFILT_READ, EV_ADD, WAKE);
+        let notify = registration(0, EVFILT_USER, EV_ADD | EV_CLEAR, super::NOTIFY);
+        selector.apply(&[pipe, notify])?;
         Ok(selector)
+    }
+
+    /// Wake a waiter without a byte in the pipe. The kernel clears the event on delivery.
+    pub(super) fn notify(&self) -> io::Result<()> {
+        self.apply(&[Event {
+            fflags: NOTE_TRIGGER,
+            ..registration(0, EVFILT_USER, 0, super::NOTIFY)
+        }])
     }
 
     /// The kqueue: it is readable when an event waits.
@@ -225,7 +236,7 @@ pub(super) struct OneShots;
 impl OneShots {
     /// The one-shot registrations of a poller, which need no memory of their own.
     #[expect(clippy::unnecessary_wraps, reason = "the epoll form refuses when the allocator does")]
-    pub(super) const fn new(_entries: u32) -> io::Result<Self> {
+    pub(super) const fn new(_entries: usize) -> io::Result<Self> {
         Ok(Self)
     }
 
@@ -338,6 +349,8 @@ const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
 const EVFILT_PROC: i16 = -5;
 const EVFILT_TIMER: i16 = -7;
+const EVFILT_USER: i16 = -10;
+const NOTE_TRIGGER: u32 = 0x0100_0000;
 const EV_ADD: u16 = 0x0001;
 const EV_DELETE: u16 = 0x0002;
 const EV_ONESHOT: u16 = 0x0010;

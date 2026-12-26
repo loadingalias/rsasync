@@ -10,15 +10,12 @@
 
 use core::mem;
 use core::net::SocketAddr;
-use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io;
 
-use super::{Operation, rewrap, submit_any};
+use super::{Operation, Receive, close, poll_kept, receive, submit_any};
 use crate::buffer::Backing;
-use crate::driver::{
-    self, Closed, Datagram, Datagrams, Direction, Ended, Held, PlainFd, Reason, Refused, UdpOptions, Watched,
-};
+use crate::driver::{self, Closed, Datagram, Datagrams, Direction, Kind, PlainFd, Reason, Refused, UdpOptions};
 use crate::udp::Received;
 
 /// A UDP socket that moves with its task.
@@ -108,7 +105,7 @@ impl UdpSocket {
         &mut self,
         buffer: Backing,
     ) -> Result<Operation<'_, (io::Result<Received>, Backing)>, Refused<Backing>> {
-        recv_from(&self.socket, &mut self.read, buffer)
+        receive(&self.socket, &mut self.read, buffer, &DATAGRAM)
     }
 
     /// Polls a receive of one datagram, as
@@ -129,11 +126,29 @@ impl UdpSocket {
         buffer: &mut Option<Backing>,
     ) -> Poll<Result<driver::ReceivedFrom, Refused<()>>> {
         let socket = &self.socket;
-        poll_kept(&mut self.read, cx, driver::received_datagram, |read| {
+        poll_kept(&mut self.read, Kind::RecvFrom, cx, driver::received_datagram, |read| {
             let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
             submit_any(taken, |driver, taken| read.recv_from(driver, socket, taken))
-                .map_err(|refused| rewrap(refused, |taken| *buffer = Some(taken)))
+                .map_err(|refused| refused.map(|taken| *buffer = Some(taken)))
         })
+    }
+
+    /// Polls a receive into a buffer of the starting worker, as
+    /// [`local::UdpSocket::poll_recv_selected_from`](crate::local::UdpSocket::poll_recv_selected_from) does.
+    /// The task can move between polls. The operation and its buffer stay at their home.
+    ///
+    /// # Errors
+    ///
+    /// A refusal when the worker has no receive buffers or no room for the operation.
+    pub fn poll_recv_selected_from(&mut self, cx: &mut Context<'_>) -> Poll<Result<driver::SelectedFrom, Refused<()>>> {
+        let socket = &self.socket;
+        poll_kept(
+            &mut self.read,
+            Kind::RecvSelectedFrom,
+            cx,
+            driver::selected_datagram,
+            |read| submit_any((), |driver, ()| read.recv_selected_from(driver, socket)),
+        )
     }
 
     /// Polls a send of the datagrams of `datagrams` in one operation, as
@@ -150,11 +165,11 @@ impl UdpSocket {
         datagrams: &mut Datagrams,
     ) -> Poll<Result<io::Result<usize>, Refused<()>>> {
         let socket = &self.socket;
-        let polled = poll_kept(&mut self.write, cx, driver::sent_batch, |write| {
+        let polled = poll_kept(&mut self.write, Kind::SendBatch, cx, driver::sent_batch, |write| {
             submit_any(mem::take(datagrams), |driver, batch| {
                 write.send_batch(driver, socket, batch)
             })
-            .map_err(|refused| rewrap(refused, |batch| *datagrams = batch))
+            .map_err(|refused| refused.map(|batch| *datagrams = batch))
         });
         polled.map_ok(|(sent, batch)| {
             *datagrams = batch;
@@ -167,25 +182,10 @@ impl UdpSocket {
     ///
     /// # Errors
     ///
-    /// A refusal, with the socket, when the driver has no room for the operation or when no driver
-    /// runs on this thread.
-    #[expect(clippy::result_large_err, reason = "a refusal gives the caller its socket back")]
-    pub fn close(self) -> Result<Operation<'static, Closed>, Refused<Self>> {
-        let Self {
-            socket,
-            local,
-            read,
-            write,
-        } = self;
-        match submit_any((socket, read, write, None, Watched::default()), Direction::close) {
-            Ok(place) => Ok(Operation::owned(place, |_, held| held.closed)),
-            Err(refused) => Err(rewrap(refused, |(socket, read, write, _, _)| Self {
-                socket,
-                local,
-                read,
-                write,
-            })),
-        }
+    /// A refusal when the driver has no room for the operation, or when no driver runs on this
+    /// thread. The socket then closes as at its drop, with no report.
+    pub fn close(self) -> Result<Operation<'static, Closed>, Reason> {
+        close((self.socket, self.read, self.write, None))
     }
 }
 
@@ -206,7 +206,7 @@ impl ReadHalf<'_> {
         &mut self,
         buffer: Backing,
     ) -> Result<Operation<'_, (io::Result<Received>, Backing)>, Refused<Backing>> {
-        recv_from(self.socket, self.read, buffer)
+        receive(self.socket, self.read, buffer, &DATAGRAM)
     }
 }
 
@@ -243,35 +243,13 @@ impl WriteHalf<'_> {
     }
 }
 
-/// Polls the operation that `direction` keeps for a poll form, after `start` starts it when the
-/// direction keeps none, and makes its output with `output`. A `Pending` poll leaves the operation
-/// with the direction, with no cancel.
-fn poll_kept<T>(
-    direction: &mut Direction,
-    cx: &mut Context<'_>,
-    output: fn(i32, &mut Held) -> Option<T>,
-    start: impl FnOnce(&mut Direction) -> Result<(), Refused<()>>,
-) -> Poll<Result<T, Refused<()>>> {
-    if !direction.resume_kept() {
-        start(direction)?;
-    }
-    let mut operation = Operation::borrowed(direction, output);
-    let polled = Pin::new(&mut operation).poll(cx);
-    if polled.is_pending() {
-        operation.keep();
-    }
-    polled.map_err(|Ended| Refused::new(Reason::Resource, ()))
-}
-
-/// Starts a receive of one datagram into `buffer` on `socket` in its direction `read`.
-fn recv_from<'a>(
-    socket: &PlainFd,
-    read: &'a mut Direction,
-    buffer: Backing,
-) -> Result<Operation<'a, (io::Result<Received>, Backing)>, Refused<Backing>> {
-    submit_any(buffer, |driver, buffer| read.recv_from(driver, socket, buffer))?;
-    Ok(Operation::borrowed(read, driver::received_datagram))
-}
+/// The receive of one datagram.
+const DATAGRAM: Receive<(io::Result<Received>, Backing)> = Receive {
+    start: Direction::recv_from,
+    output: driver::received_datagram,
+    #[cfg(linux_kernel)]
+    now: driver::recv_from_now,
+};
 
 /// Starts a send of `datagram` on `socket` in its direction `write`.
 fn send_to<'a>(
@@ -279,8 +257,8 @@ fn send_to<'a>(
     write: &'a mut Direction,
     datagram: Datagram,
 ) -> Result<Operation<'a, (io::Result<usize>, Datagram)>, Refused<Datagram>> {
-    submit_any(datagram, |driver, datagram| write.send_to(driver, socket, datagram))?;
-    Ok(Operation::borrowed(write, driver::sent_datagram))
+    let now = submit_any(datagram, |driver, datagram| write.send_to(driver, socket, datagram))?;
+    Ok(Operation::started(write, now, driver::sent_datagram))
 }
 
 /// Starts a send of the datagrams of `datagrams` on `socket` in its direction `write`.

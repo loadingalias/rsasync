@@ -1,23 +1,22 @@
 # Run local and movable work in one runtime
 
-A runtime can have local workers and movable workers at one time (Linux, macOS, and Windows, the
-default features `local` and `movable`). On Windows, a movable task has each type of
-`rsasync::movable`, as on Linux and macOS. A local worker owns its tasks, so they can hold
-`!Send` state and stay on one thread. A movable worker polls the tasks of one pool, and an idle movable worker steals them.
-Use local workers for state that one thread owns, such as the connections of a thread-per-core
-server. Use movable workers for `Send` work whose load is uneven.
+Use a local task for state that one thread owns. It can keep an `Rc` across a wait.
+Use movable tasks for `Send` work with uneven load. An idle worker can take a task from another worker in the pool.
+The default features enable both modes. See [platform support](platform-support.md) for the available I/O on each target.
 
 ## Start both modes
 
 ```rust
 use rsasync::runtime::{Mode, Runtime};
 
-let runtime = Runtime::builder().local_workers(2).movable_workers(2).build()?;
-for (index, worker) in runtime.report().workers().iter().enumerate() {
-    println!("worker {index}: {:?}, shares CPUs {:?}", worker.mode(), worker.shared());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().local_workers(2).movable_workers(2).build()?;
+    for (index, worker) in runtime.report().workers().iter().enumerate() {
+        println!("worker {index}: {:?}, shares CPUs {:?}", worker.mode(), worker.shared());
+    }
+    assert_eq!(runtime.report().workers()[2].mode(), Mode::Movable);
+    Ok(())
 }
-assert_eq!(runtime.report().workers()[2].mode(), Mode::Movable);
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 The local workers come first, so `WorkerId`s 0 and 1 are local and 2 and 3 are movable. One plan
@@ -33,47 +32,49 @@ in a task of either mode. A request can carry the sender of its reply:
 
 ```rust
 use rsasync::capacity::Budget;
-use rsasync::channel::{mpsc, oneshot};
+use rsasync::channel::{mpmc, oneshot};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::Outcome;
 
-let runtime = Runtime::builder().local_workers(1).movable_workers(1).build()?;
-let mut handle = runtime.handle()?;
-let budget = Budget::new(core::num::NonZeroU64::new(1 << 20).unwrap());
-let (mut requests, mut inbox) = mpsc::channel::<(u32, oneshot::Sender<u32>)>(&budget, 4, 1)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::builder().local_workers(1).movable_workers(1).build()?;
+    let mut handle = runtime.handle()?;
+    let budget = Budget::new(core::num::NonZeroU64::new(1 << 20).unwrap());
+    let (requests, inbox) = mpmc::channel::<(u32, oneshot::Sender<u32>)>(&budget, 4)?;
 
-// A movable task serves the requests until the channel closes.
-let server = handle.spawn_movable(async move {
-    while let Ok((value, reply)) = inbox.recv().await {
-        let _sent = reply.send(value * 2);
-    }
-})?;
-// A local task on worker 0 sends a request and waits for its reply.
-let client = handle.spawn_on(WorkerId::new(0), move || async move {
-    let (reply, mut answer) = oneshot::channel(&budget).ok()?;
-    requests.send((21, reply)).await.ok()?;
-    answer.recv().await.ok()
-})?;
-assert!(matches!(client.join_blocking(), Outcome::Completed(Some(42))));
-assert!(matches!(server.join_blocking(), Outcome::Completed(())));
-# Ok::<(), Box<dyn std::error::Error>>(())
+    // A movable task serves the requests until the channel closes.
+    let server = handle.spawn_movable(async move {
+        while let Ok((value, reply)) = inbox.recv().await {
+            let _sent = reply.send(value * 2);
+        }
+    })?;
+    // A local task on worker 0 sends a request and waits for its reply.
+    let client = handle.spawn_on(WorkerId::new(0), move || async move {
+        let (reply, mut answer) = oneshot::channel(&budget).ok()?;
+        requests.send((21, reply)).await.ok()?;
+        answer.recv().await.ok()
+    })?;
+    assert_eq!(client.join_blocking()?, Some(42));
+    server.join_blocking()?;
+    Ok(())
+}
 ```
 
-The channel bounds the requests that wait: a full channel makes `send` wait, and `try_send` gives
-the value back. A resource stays with its mode. A local stream stays on its worker, and a movable
-stream moves with its task (see [TCP](tcp.md#use-tcp-from-a-movable-task)).
+When the channel fills, `send` waits and `try_send` returns the value.
+A local stream stays on its worker.
+A [movable stream](tcp.md#use-tcp-from-a-movable-task) can move while its pending operation stays on the original driver.
 
 ## Stop both modes
 
-`runtime.shutdown()` cancels each task of each mode at once, and it returns one `Shutdown` report:
+`runtime.shutdown()` requests cancellation in both modes and returns one `Shutdown` report.
 
-- `workers()` has one `WorkerShutdown` for each worker, local and movable, in the order of their
-  `WorkerId`s. `cancelled()` counts the local tasks that the worker cancelled, and `debt()` the
-  operations that it still homes at its end.
+- `workers()` lists one `WorkerShutdown` per worker in `WorkerId` order.
+- `cancelled()` counts local tasks that shutdown cancelled, including queued factories that never ran.
+- `debt()` counts operations still running when the grace period ended. Each reached its terminal event before shutdown returned.
 - `movable_cancelled()` counts the movable tasks that the shutdown cancelled.
 
-Each worker exits after its tasks end and each operation that it homes reaches its terminal event,
-so a provider that a consumer needs stays driven until the consumer ends.
+Every worker stays until all local and movable tasks end.
+For example, a local driver can finish a receive for a movable task during its last poll.
+The [shared grace period](runtime.md#stop-a-runtime) limits how long operations can finish before the runtime requests cancellation.
 
 ## A build with one mode
 
@@ -83,22 +84,14 @@ too, because each movable worker, as each `block_on`, is a local owner that runs
 
 ## Run the examples
 
-Two examples run the movable workers on Linux, macOS, and Windows, with the same output on each.
-Each one prints one line for each outcome, and it ends with a shutdown that has no live debt.
+Run from the repository root with the [pinned toolchain](../../rust-toolchain.toml). Both examples use loopback TCP.
 
-- `cargo run -p movable_only` runs a runtime with two movable workers and no local worker. 64 echo
-  tasks and 8 tasks that use the CPU run in the pool at one time, and an accept loop gives each
-  connection to a task of its own. The accept loop joins each of these tasks before it ends: a
-  shutdown cancels each task that still runs, and a join handle that drops does not wait for its
-  task. Then one task shows partial progress, the reuse of a buffer after a success and of a lease
-  after a failed send, and a dropped receive. The shutdown cancels a task whose receive waits.
-- `cargo run -p mixed_mode` runs one local worker, two movable workers, and a compute service. The
-  local task keeps its state in an `Rc`, and it hands typed requests to a movable task, which sums
-  on the compute service and replies. It shows the reuse of a value that a full channel gave back,
-  a wait that drops before its reply, TCP from a movable stream to a local stream with partial
-  progress, and a cancel of a movable task from the local task. The shutdown joins both modes.
+| Command | CPUs | What to check |
+| --- | ---: | --- |
+| `cargo run --locked -p movable_only` | 2 | 64 echo tasks, 8 CPU tasks, buffer reuse and cancellation of a waiting receive |
+| `cargo run --locked -p mixed_mode` | 4 | One local worker, two movable workers and one compute thread. Check the three sums and the shutdown report. |
 
-The expected output of `movable_only`:
+### Expected output of `movable_only`
 
 <!-- The same text as `EXPECTED` of `examples/movable_only/src/main.rs`. Edit both. -->
 ```text
@@ -112,7 +105,7 @@ tcp: closed each stream and the listener
 shutdown: 1 movable task cancelled, 0 operations of debt, grace period expired: false
 ```
 
-The expected output of `mixed_mode`:
+### Expected output of `mixed_mode`
 
 <!-- The same text as `EXPECTED` of `examples/mixed_mode/src/main.rs`. Edit both. -->
 ```text
@@ -122,7 +115,7 @@ handoff: a full channel gave the request back, and the same request then went th
 tcp: the local stream received 8 of the 11 bytes that the movable stream sent: "hello wo"
 tcp: the same buffer then received the rest: "rld"
 state: one Rc kept the 4 notes of the local task on worker 0
-cancel: the local task cancelled the movable task that waited: Cancelled
-handoff: the movable task found that the local task dropped its wait, and the reply came back
+cancel: the local task cancelled the movable task that waited: Err(Cancelled)
+handoff: the local task dropped 1 wait, and its reply came back to the movable task
 shutdown: 1 local and 1 movable task cancelled, 0 operations of debt, 0 compute jobs ran at the end, grace period expired: false
 ```

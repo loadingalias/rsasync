@@ -14,6 +14,10 @@
 #
 #   python3 -I probe/callgrind.py --fit <turns> <evidence>/<tree>/*
 #
+# Two other cells count one operation of the generic path. `udp-<mode>:<rate>` runs the receiver of
+# `probe udp` in `<mode>` under Callgrind, with `<rate>` separate datagrams each second, so each
+# receive has its own wake. `file:<rate>` runs `probe file` with `<rate>` reads at depth 1 for each
+# second of the window. `SERVER_OPTIONS` applies to the TCP cells only.
 # `SERVER_OPTIONS` gives more options of `probe server` (default `--receives multi`; an empty value gives the
 # receive into a pool).
 # `DUMP_INSTR=yes` keeps the count of each instruction, so `probe/callgrind.py` gives the code lines
@@ -60,24 +64,56 @@ for tree in $trees; do
 done | tee "$evidence/binaries.txt"
 echo "built after $(( $(date +%s) - started )) s"
 
+# `probe/udp.py` starts this file as its probe: the receiver runs under Callgrind, and the sender
+# runs as it is.
+on 'cat > ~/cg-udp.py' <<'EOF'
+#!/usr/bin/env python3
+import json, os, runpy, shlex, sys
+if sys.argv[1] == "udp":
+    under = shlex.split(os.environ["CALLGRIND"]) if sys.argv[2] == "receive" else []
+    os.execvp((under + [os.environ["PROBE"]])[0], under + [os.environ["PROBE"], *sys.argv[1:]])
+script, mode, rate, window = sys.argv[1:]
+row = dict(mode=mode, burst="1", slots=128, slot_bytes=4288, warmup=2, window=int(window), seed=1, rate=int(rate))
+runpy.run_path(script)["observe"](row, sys.argv[0])
+print(json.dumps(dict(requests=row["result"]["verified"], achieved=row["rate"])))
+EOF
+on 'chmod +x ~/cg-udp.py; [ -e ~/cg-file ] || fallocate -l 1G ~/cg-file'
+
 for cell in $cells; do
     IFS=: read -r connections rate <<<"$cell"
     for tree in $trees; do
         IFS=: read -r name commit <<<"$tree"
-        out="cg/$name/c$connections-r$rate"
-        echo "== $out"
-        on "set -eu; ulimit -n 65536; rm -rf ~/$out; mkdir -p ~/$out; cd ~/$out
-            for window in 3 9; do
-                valgrind --tool=callgrind --callgrind-out-file=cg.\$window.out --dump-instr=${DUMP_INSTR:-no} $sim \
-                    ~/t-$name/target/release/probe server --workers 1 --port 7000 --completions 64 \
+        probe="\$HOME/t-$name/target/release/probe"
+        callgrind="valgrind --tool=callgrind --callgrind-out-file=cg.\$window.out --dump-instr=${DUMP_INSTR:-no} $sim"
+        case "$connections" in
+        udp-*)
+            out="cg/$name/$connections-r$rate"
+            run="PROBE=$probe CALLGRIND=\"$callgrind\" python3 -I ~/cg-udp.py ~/t-$name/probe/udp.py \
+                ${connections#udp-} $rate \$window > client.\$window.json"
+            ;;
+        file)
+            out="cg/$name/file-r$rate"
+            run="$callgrind $probe file --path ~/cg-file --block 4096 --size 1073741824 \
+                    --count \$(($rate * window)) --seed 1 --depth 1 > file.\$window.json
+                echo \"{\\\"requests\\\": \$(($rate * window)), \\\"achieved\\\": $rate}\" > client.\$window.json"
+            ;;
+        *)
+            out="cg/$name/c$connections-r$rate"
+            run="$callgrind $probe server --workers 1 --port 7000 --completions 64 \
                     ${SERVER_OPTIONS---receives multi} > server.\$window.log 2>&1 &
                 vg=\$!
                 for i in \$(seq 1 120); do grep -q listening server.\$window.log && break; sleep 0.5; done
-                ~/t-$name/target/release/probe client --target 127.0.0.1:7000 --connections $connections \
+                $probe client --target 127.0.0.1:7000 --connections $connections \
                     --rate $rate --workers 2 --warmup 2 --window \$window --seed 1 > client.\$window.json
                 sleep 1
                 kill -TERM \$vg
-                wait \$vg 2> /dev/null || true
+                wait \$vg 2> /dev/null || true"
+            ;;
+        esac
+        echo "== $out"
+        on "set -eu; ulimit -n 65536; rm -rf ~/$out; mkdir -p ~/$out; cd ~/$out
+            for window in 3 9; do
+                $run
                 callgrind_annotate --auto=no --threshold=100 cg.\$window.out > self.\$window.txt 2> /dev/null
                 callgrind_annotate --auto=no --threshold=100 --inclusive=yes cg.\$window.out > inclusive.\$window.txt 2> /dev/null
                 callgrind_annotate --auto=no --threshold=100 --tree=caller cg.\$window.out > callers.\$window.txt 2> /dev/null
@@ -90,8 +126,8 @@ for cell in $cells; do
             done
             [ ${DUMP_INSTR:-no} = yes ] || rm -f cg.3.out cg.9.out
             tail -c 300 client.9.json"
-        mkdir -p "$evidence/$name/c$connections-r$rate"
-        on "tar -C ~/$out -cf - ." | tar -C "$evidence/$name/c$connections-r$rate" -xf -
+        mkdir -p "$evidence/${out#cg/}"
+        on "tar -C ~/$out -cf - ." | tar -C "$evidence/${out#cg/}" -xf -
     done
 done
 echo "windows ended after $(( $(date +%s) - started )) s"

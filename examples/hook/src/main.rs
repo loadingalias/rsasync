@@ -10,7 +10,7 @@
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn main() -> Result<(), Box<dyn core::error::Error>> {
+fn main() -> Result<(), journey::Error> {
     journey::run(&mut std::io::stdout().lock())
 }
 
@@ -33,7 +33,10 @@ mod journey {
 
     use rsasync::hook::{self, Event, Hook, TaskId};
     use rsasync::runtime::Runtime;
-    use rsasync::task::{Outcome, spawn_movable_spread};
+    use rsasync::task::spawn_movable_spread;
+
+    /// An error that a task can give to another thread.
+    pub(super) type Error = Box<dyn core::error::Error + Send + Sync>;
 
     /// The trace of each live task, and the next trace.
     struct Traces(Mutex<(BTreeMap<TaskId, u64>, u64)>);
@@ -74,23 +77,16 @@ mod journey {
 
     /// A task reads its trace, spawns a child on a parked worker, and waits for it. The child
     /// reads the trace on its worker, and the task reads it again after its wait.
-    pub(super) fn run(out: &mut impl Write) -> Result<(), Box<dyn core::error::Error>> {
+    pub(super) fn run(out: &mut impl Write) -> Result<(), Error> {
         hook::install(&TRACES)?;
         let runtime = Runtime::builder().movable_workers(2).build()?;
         let handle = runtime.handle()?;
-        let task = handle
-            .spawn_movable(async {
-                let before = TRACE.get();
-                let child = spawn_movable_spread(async { TRACE.get() }).ok()?;
-                let Outcome::Completed(child) = child.join().await else {
-                    return None;
-                };
-                Some((before, child, TRACE.get()))
-            })
-            .map_err(|_| "the runtime refused the spawn")?;
-        let Outcome::Completed(Some((before, child, after))) = task.join_blocking() else {
-            return Err("the task did not complete".into());
-        };
+        let task = handle.spawn_movable(async {
+            let before = TRACE.get();
+            let child = spawn_movable_spread(async { TRACE.get() })?.await?;
+            Ok::<_, Error>((before, child, TRACE.get()))
+        })?;
+        let (before, child, after) = task.join_blocking()??;
         writeln!(out, "trace of the task: {before:?}")?;
         writeln!(out, "trace of its child on another worker: {child:?}")?;
         writeln!(out, "trace of the task after its wait: {after:?}")?;

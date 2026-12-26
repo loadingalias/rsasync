@@ -6,7 +6,7 @@
 //!
 //! - `send` sends one datagram, or on Linux and Windows a batch of segments that the stack or the
 //!   device sends as one datagram for each segment (GSO, USO). macOS has no segmentation offload,
-//!   so there a segment size gives `Refused::NoSegmentation`.
+//!   so there a segment size gives `SendError::NoSegmentation`.
 //! - `send_batch` sends several datagrams: in one call on Linux (`sendmmsg`), and with one call
 //!   for each datagram on macOS and Windows. `recv_batch` receives several in the same way
 //!   (`recvmmsg` on Linux).
@@ -289,10 +289,11 @@ pub(crate) type Receive<'a> = Result<(&'a mut [u8], Received), (io::Error, &'a m
 pub const BATCH: usize = 32;
 
 /// A send that the kernel refused. It is the payload of the `io::Error` of [`send`] and
-/// [`send_batch`]: get it with [`Refused::of`].
+/// [`send_batch`]: get it with [`SendError::of`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(feature = "std")]
-pub enum Refused {
+#[non_exhaustive]
+pub enum SendError {
     /// The datagram is larger than the path MTU, and the don't-fragment option is on
     /// (`EMSGSIZE`, `WSAEMSGSIZE` on Windows). Send smaller datagrams. macOS also gives it for a datagram that is larger
     /// than the send buffer of the socket.
@@ -306,7 +307,7 @@ pub enum Refused {
 }
 
 #[cfg(feature = "std")]
-impl Refused {
+impl SendError {
     /// The refusal that `error` carries, or `None` for each other error.
     #[must_use]
     pub fn of(error: &io::Error) -> Option<Self> {
@@ -315,7 +316,7 @@ impl Refused {
 }
 
 #[cfg(feature = "std")]
-impl fmt::Display for Refused {
+impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::TooLarge => "the datagram is larger than the path MTU, and it cannot be fragmented",
@@ -325,7 +326,7 @@ impl fmt::Display for Refused {
 }
 
 #[cfg(feature = "std")]
-impl core::error::Error for Refused {}
+impl core::error::Error for SendError {}
 
 /// A received datagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

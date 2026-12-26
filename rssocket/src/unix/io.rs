@@ -1,6 +1,6 @@
 //! The nonblocking datagram calls on a socket that the caller owns.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::mem::MaybeUninit;
 use core::ptr;
 use std::io;
@@ -12,7 +12,8 @@ use super::sys::{
     IPV6_RECVTCLASS, IPV6_V6ONLY, IoVec, MSG_DONTWAIT, MSG_TRUNC, MsgHdr,
 };
 use crate::addr::{AF_INET, AF_INET6, SockAddrInet, SockAddrStorage};
-use crate::udp::{Receive, Received, Refused, Transmit};
+use crate::option::{get, set};
+use crate::udp::{Receive, Received, SendError, Transmit};
 
 #[cfg(linux_kernel)]
 mod linux;
@@ -31,32 +32,32 @@ pub fn configure(socket: BorrowedFd<'_>) -> io::Result<()> {
     // Linux gives the metadata of the IPv4 datagrams of a dual-stack socket through its IPv4
     // options. macOS gives them through its IPv6 options.
     if ipv4 && (cfg!(linux_kernel) || !ipv6) {
-        set(socket, IPPROTO_IP, IP_RECVTOS, 1)?;
-        set(socket, IPPROTO_IP, IP_PKTINFO, 1)?;
+        set(socket, IPPROTO_IP, IP_RECVTOS, &1)?;
+        set(socket, IPPROTO_IP, IP_PKTINFO, &1)?;
     }
     if ipv6 {
-        set(socket, IPPROTO_IPV6, IPV6_RECVTCLASS, 1)?;
-        set(socket, IPPROTO_IPV6, IPV6_RECVPKTINFO, 1)?;
+        set(socket, IPPROTO_IPV6, IPV6_RECVTCLASS, &1)?;
+        set(socket, IPPROTO_IPV6, IPV6_RECVPKTINFO, &1)?;
     }
     Ok(())
 }
 
 /// Turns the don't-fragment option on, which path MTU discovery needs: a datagram above the path
-/// MTU is refused with [`Refused::TooLarge`].
+/// MTU is refused with [`SendError::TooLarge`].
 pub fn set_dont_fragment(socket: BorrowedFd<'_>) -> io::Result<()> {
     let (ipv4, ipv6) = families(socket)?;
     #[cfg(linux_kernel)]
     if ipv4 {
-        set(socket, IPPROTO_IP, sys::IP_MTU_DISCOVER, sys::IP_PMTUDISC_DO)?;
+        set(socket, IPPROTO_IP, sys::IP_MTU_DISCOVER, &sys::IP_PMTUDISC_DO)?;
     }
     #[cfg(target_vendor = "apple")]
     if ipv4 && !ipv6 {
-        set(socket, IPPROTO_IP, sys::IP_DONTFRAG, 1)?;
+        set(socket, IPPROTO_IP, sys::IP_DONTFRAG, &1)?;
     }
     if ipv6 {
         #[cfg(linux_kernel)]
-        set(socket, IPPROTO_IPV6, sys::IPV6_MTU_DISCOVER, sys::IPV6_PMTUDISC_DO)?;
-        set(socket, IPPROTO_IPV6, IPV6_DONTFRAG, 1)?;
+        set(socket, IPPROTO_IPV6, sys::IPV6_MTU_DISCOVER, &sys::IPV6_PMTUDISC_DO)?;
+        set(socket, IPPROTO_IPV6, IPV6_DONTFRAG, &1)?;
     }
     Ok(())
 }
@@ -66,13 +67,13 @@ pub fn set_dont_fragment(socket: BorrowedFd<'_>) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// `WouldBlock` when the socket has no room, a [`Refused`] payload, or another error of
-/// `sendmsg`. On macOS, each segment size gives [`Refused::NoSegmentation`].
+/// `WouldBlock` when the socket has no room, a [`SendError`] payload, or another error of
+/// `sendmsg`. On macOS, each segment size gives [`SendError::NoSegmentation`].
 #[expect(unsafe_code, reason = "the message header names memory that lives during the call")]
 pub fn send(socket: BorrowedFd<'_>, transmit: &Transmit<'_>) -> io::Result<usize> {
     #[cfg(target_vendor = "apple")]
     if transmit.segment_size.is_some() {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, Refused::NoSegmentation));
+        return Err(io::Error::new(io::ErrorKind::Unsupported, SendError::NoSegmentation));
     }
     let (mut name, name_len) = name(transmit);
     let mut region = region(transmit.contents);
@@ -87,7 +88,7 @@ pub fn send(socket: BorrowedFd<'_>, transmit: &Transmit<'_>) -> io::Result<usize
         }
         match io::Error::last_os_error() {
             error if error.raw_os_error() == Some(EINTR) => {}
-            error => return Err(Refused::of_send(error, transmit.segment_size.is_some())),
+            error => return Err(SendError::of_send(error, transmit.segment_size.is_some())),
         }
     }
 }
@@ -211,8 +212,8 @@ impl Received {
     }
 }
 
-impl Refused {
-    /// The error of a send, with its [`Refused`] payload when it has one. `segmented` is whether
+impl SendError {
+    /// The error of a send, with its [`SendError`] payload when it has one. `segmented` is whether
     /// the send had a segment size. A completion backend that makes its own send gives the same
     /// error as [`send`].
     #[must_use]
@@ -231,10 +232,7 @@ impl Refused {
 
 /// The families that `socket` takes: IPv4 for an IPv4 socket, IPv6 for an IPv6 socket, and both
 /// for a dual-stack IPv6 socket.
-#[expect(
-    unsafe_code,
-    reason = "the kernel writes the local address and an option into owned storage"
-)]
+#[expect(unsafe_code, reason = "the kernel writes the local address into owned storage")]
 fn families(socket: BorrowedFd<'_>) -> io::Result<(bool, bool)> {
     let mut name = SockAddrStorage::EMPTY;
     let mut len = SockAddrStorage::LEN;
@@ -244,49 +242,12 @@ fn families(socket: BorrowedFd<'_>) -> io::Result<(bool, bool)> {
     }
     match name.ss_family {
         AF_INET => Ok((true, false)),
-        AF_INET6 => {
-            let mut only: c_int = 0;
-            let mut only_len = c_uint_len(size_of::<c_int>());
-            // SAFETY: the option and its length live during the call, and the kernel writes at most
-            // `only_len`.
-            let result = unsafe {
-                sys::getsockopt(
-                    socket.as_raw_fd(),
-                    IPPROTO_IPV6,
-                    IPV6_V6ONLY,
-                    ptr::from_mut(&mut only).cast::<c_void>(),
-                    &raw mut only_len,
-                )
-            };
-            if result < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok((only == 0, true))
-        }
+        AF_INET6 => Ok((get::<c_int>(socket, IPPROTO_IPV6, IPV6_V6ONLY)? == 0, true)),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the socket is not an IP socket",
         )),
     }
-}
-
-/// Sets the `int` option `name` of `level`.
-#[expect(unsafe_code, reason = "the kernel reads an option from owned storage")]
-pub(crate) fn set(socket: BorrowedFd<'_>, level: c_int, name: c_int, value: c_int) -> io::Result<()> {
-    // SAFETY: the option lives during the call, and the kernel reads `size_of::<c_int>()` bytes.
-    let result = unsafe {
-        sys::setsockopt(
-            socket.as_raw_fd(),
-            level,
-            name,
-            ptr::from_ref(&value).cast::<c_void>(),
-            c_uint_len(size_of::<c_int>()),
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// A length of at most [`BATCH`](crate::udp::BATCH) or a small structure, as a `c_uint`.

@@ -1,20 +1,21 @@
-//! The memory-model substitution point. Each atomic and reference count of this crate comes from
-//! this module, so one algorithm runs in each form. The exceptions are the two
-//! `Arc`s of a trait object, which the loom `Arc` cannot hold: the owner of `Lease::from_owner`,
-//! and the release listener of a `Budget`.
+//! The memory-model substitution point. Each atomic, reference count, and shared cell of this crate
+//! comes from this module, so one algorithm runs in each form. The exception is the `Arc` of a trait
+//! object, which the loom `Arc` cannot hold: the owner of `Lease::from_owner`.
 //!
-//! - Native, with or without `std`: the `core` atomics, `alloc::sync::Arc`, and a
-//!   `core::cell::UnsafeCell` with the access API of loom. On a target with
-//!   one thread, such as `wasm32v1-none`, the atomic operations compile to plain memory operations.
+//! - Native: the `core` atomics, `alloc::sync::Arc`, and a `core::cell::UnsafeCell` with the access
+//!   API of loom. On a target with one thread, such as `wasm32v1-none`, the atomic operations compile
+//!   to plain memory operations.
 //! - Verification: with `--cfg loom`, the unit tests use the loom model of each item. Loom runs
 //!   each test in many thread orders, and gives some loads an older value that the memory model
 //!   permits. `cargo xtask explore` runs these tests.
 
+#[cfg(not(all(test, loom)))]
+use alloc::boxed::Box;
+use core::alloc::{AllocError, Layout};
+use core::ptr::NonNull;
+
 #[cfg(all(test, loom))]
-pub(crate) use loom::{
-    cell::UnsafeCell,
-    sync::{Arc, atomic},
-};
+pub(crate) use loom::{cell::UnsafeCell, sync::Arc};
 #[cfg(not(all(test, loom)))]
 pub(crate) use {alloc::sync::Arc, core::sync::atomic, native::UnsafeCell};
 
@@ -36,17 +37,156 @@ mod native {
     }
 }
 
-/// `Arc::try_new` in each form: a refusal of the allocator gives `AllocError`. The loom `Arc` has no
-/// fallible form, so its allocation never fails.
+/// The atomics of loom, each with a condition variable that every access notifies first.
+///
+/// Loom runs two accesses in the other order only when it sees that they race. It compares an access
+/// only with the last access to the same atomic. So when thread A loads, and thread B loads and then
+/// exchanges, loom misses the race of the exchange with the load of A. The notifications race with each
+/// other, so loom runs each order. No thread waits for one, so they order no data.
+#[cfg(all(test, loom))]
+pub(crate) mod atomic {
+    pub(crate) use loom::sync::atomic::{Ordering, fence};
+    use loom::sync::{Condvar, atomic};
+
+    pub(crate) type AtomicU8 = Raced<atomic::AtomicU8>;
+    pub(crate) type AtomicU32 = Raced<atomic::AtomicU32>;
+    pub(crate) type AtomicU64 = Raced<atomic::AtomicU64>;
+    pub(crate) type AtomicUsize = Raced<atomic::AtomicUsize>;
+
+    #[derive(Debug)]
+    pub(crate) struct Raced<A> {
+        value: A,
+        accesses: Condvar,
+    }
+
+    impl<A> Raced<A> {
+        pub(crate) fn new<V>(value: V) -> Self
+        where
+            A: From<V>,
+        {
+            Self {
+                value: A::from(value),
+                accesses: Condvar::new(),
+            }
+        }
+    }
+
+    impl AtomicU64 {
+        pub(crate) fn into_inner(self) -> u64 {
+            self.value.into_inner()
+        }
+    }
+
+    impl<A> core::ops::Deref for Raced<A> {
+        type Target = A;
+
+        fn deref(&self) -> &A {
+            self.accesses.notify_one();
+            &self.value
+        }
+    }
+}
+
+/// Moves `value` into its own allocation, which [`unbox`] frees. A refusal of the allocator gives
+/// `AllocError`.
 #[cfg(not(all(test, loom)))]
-pub(crate) fn try_arc<T>(value: T) -> Result<Arc<T>, core::alloc::AllocError> {
-    Arc::try_new(value)
+pub(crate) fn try_box<T>(value: T) -> Result<NonNull<T>, AllocError> {
+    Box::try_new(value).map(Box::into_non_null)
+}
+
+/// Moves the value out of the allocation of [`try_box`], and frees the allocation.
+///
+/// # Safety
+///
+/// `value` comes from `try_box`, and the caller has the only access to it, for the last time.
+#[cfg(not(all(test, loom)))]
+#[expect(unsafe_code, reason = "the caller owns the allocation of `try_box`")]
+pub(crate) unsafe fn unbox<T>(value: NonNull<T>) -> T {
+    // SAFETY: `try_box` made the allocation from a `Box`, and the caller owns it.
+    *unsafe { Box::from_non_null(value) }
+}
+
+/// See the native form. Loom tracks the allocation: a model fails when nothing frees it, or when two
+/// uses free it.
+#[cfg(all(test, loom))]
+#[expect(unsafe_code, reason = "loom tracks only the allocations of its own calls")]
+pub(crate) fn try_box<T>(value: T) -> Result<NonNull<T>, AllocError> {
+    // SAFETY: the values of this crate have a size.
+    let memory = unsafe { loom::alloc::alloc(Layout::new::<T>()) };
+    let memory = NonNull::new(memory.cast::<T>()).ok_or(AllocError)?;
+    // SAFETY: the new allocation has the layout of `T`.
+    unsafe { memory.write(value) };
+    Ok(memory)
 }
 
 /// See the native form.
 #[cfg(all(test, loom))]
-pub(crate) fn try_arc<T>(value: T) -> Result<Arc<T>, core::alloc::AllocError> {
-    Ok(Arc::new(value))
+#[expect(unsafe_code, reason = "the caller owns the allocation of `try_box`")]
+pub(crate) unsafe fn unbox<T>(value: NonNull<T>) -> T {
+    // SAFETY: the caller owns the allocation of `try_box`, which holds a value.
+    let moved = unsafe { value.read() };
+    // SAFETY: as above, and no value is left in the allocation. The bytes name no object of loom, so
+    // a model panics when it uses the allocation later.
+    unsafe {
+        value.write_bytes(u8::MAX, 1);
+        loom::alloc::dealloc(value.as_ptr().cast(), Layout::new::<T>());
+    }
+    moved
+}
+
+/// Loads `word` for an exchange that follows.
+///
+/// AArch64 first asks for the cache line for a write. A load alone gives a shared copy, and the exchange then
+/// asks for the line again. When another thread changes the word in between, the exchange fails. The baseline
+/// of x86-64 has no such hint.
+#[inline]
+pub(crate) fn load_to_exchange(word: &atomic::AtomicU64) -> u64 {
+    #[cfg(all(target_arch = "aarch64", not(all(test, loom))))]
+    core::hint::prefetch_write(word.as_ptr(), core::hint::Locality::L1);
+    // Ordering: `Relaxed`: the exchange checks the value.
+    word.load(atomic::Ordering::Relaxed)
+}
+
+/// The longest spin of [`back_off`]: 5 us on AArch64, where a hint takes 10 ns. On x86-64 a hint takes 9 to
+/// 45 ns, so the spin takes 0.6 to 3 us.
+const HINTS_MAX: u32 = if cfg!(target_arch = "x86_64") { 64 } else { 512 };
+
+/// Spins after try `round` of an exchange that failed, because another thread changed the word.
+///
+/// A retry at once only takes the cache line from the threads that make progress. The first spin is one
+/// hint, for two threads that collide one time. Each later one is eight times as long, up to
+/// `HINTS_MAX`, so the threads of a storm take turns of many exchanges.
+#[cold]
+pub(crate) fn back_off(round: u32) {
+    // Loom runs the retry at once too.
+    if cfg!(not(all(test, loom))) {
+        for _ in 0..8_u32.saturating_pow(round).min(HINTS_MAX) {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Waits for a holder of a lock that takes a few instructions, in turn `round` of the loop that waits.
+///
+/// After some turns, the system probably stopped the thread of the holder. A sleep then gives that
+/// thread a core, also when the thread that waits has a higher priority. A build without `std` only
+/// spins.
+#[cold]
+pub fn pause(round: u32) {
+    cfg_select! {
+        all(test, loom) => {
+            let _ = round;
+            loom::hint::spin_loop();
+        }
+        feature = "std" => {
+            if round < 5 {
+                back_off(round);
+            } else {
+                std::thread::sleep(core::time::Duration::from_micros(50));
+            }
+        }
+        _ => back_off(round),
+    }
 }
 
 /// The layout of the allocation of a native `Arc<T>`: its two counts, and then `T` at its
@@ -56,20 +196,10 @@ pub(crate) fn try_arc<T>(value: T) -> Result<Arc<T>, core::alloc::AllocError> {
     clippy::panic,
     reason = "each caller evaluates it in a `const` block, so a panic is a build error, never a run-time one"
 )]
-pub(crate) const fn arc_layout<T>() -> core::alloc::Layout {
-    match core::alloc::Layout::new::<[usize; 2]>().extend(core::alloc::Layout::new::<T>()) {
+pub(crate) const fn arc_layout<T>() -> Layout {
+    match Layout::new::<[usize; 2]>().extend(Layout::new::<T>()) {
         Ok((inner, _)) => inner.pad_to_align(),
         Err(_) => panic!("the type is too large for the allocation of an `Arc`"),
-    }
-}
-
-/// The size of the allocation of a native `Arc<T>`: its two counts, and then `T` at its
-/// alignment. A charge of a shared state counts it. A layout too large for an allocation gives
-/// `usize::MAX`, so the charge is too large for each budget.
-pub(crate) const fn arc_size<T>() -> usize {
-    match core::alloc::Layout::new::<[usize; 2]>().extend(core::alloc::Layout::new::<T>()) {
-        Ok((inner, _)) => inner.pad_to_align().size(),
-        Err(_) => usize::MAX,
     }
 }
 
