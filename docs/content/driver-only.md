@@ -351,17 +351,23 @@ fn request(driver: &mut Driver, stream: &mut TcpStream) -> Result<Lease, Box<dyn
 }
 ```
 
-If no slot is free when the kernel tries the receive, the receive waits until a slot comes back,
-also from another thread, and then receives. The data stays in the socket until then. The return of
-the slot wakes the driver, also in a wait, so the receive needs no new data and no call. Each
-receive that waits takes the next free slot in the order of their waits. A cancel and a close end
-the wait as they end each receive: the cancel gives `ECANCELED`, and the data stays in the socket for
-the next receive. The pool pays for this wake only while a receive waits.
+When each slot is in use, the budget of the pool pays for further buffers of the size of a slot. The
+last view of such a buffer gives its memory and its charge back. The receives that wait for bytes share
+one of them. So the slots set the speed, and the budget sets the limit: code that keeps its buffers,
+such as a long poll, does not stop the other connections.
+
+If the budget has no room, the receive waits until a slot or enough units come back, also from another
+thread. The data stays in the socket until then. The return wakes the driver, also in a wait, so the
+receive needs no new data and no call. The receives that wait go on in the order of their waits. A
+cancel and a close end the wait as they end each receive: the cancel gives `ECANCELED`, and the data
+stays in the socket for the next receive. A pool in your own memory
+([`new_in` and `with_arena`](buffer-ownership.md#receive-into-pool-slots)) has only its slots, so there
+a receive waits for a slot.
 
 The kernel takes the slots of its ring in order, so it uses each slot that the ring holds. The driver
 therefore gives the kernel only as many free slots as receives come at one time. The ring starts with
-one slot. When a receive finds the ring empty, it waits until the next turn, and from then on the ring
-holds two times more slots, up to the whole pool. After 4,096 receives in which half of the ring stayed
+one slot. A receive that finds the ring empty waits until the next turn, and from then on the ring holds
+one slot more for it, up to the number of slots. After 4,096 receives in which half of the ring stayed
 unused, the ring holds half as many. So the memory of a slot comes back to the kernel while it is still in
 the cache, and a large pool uses more memory only after many receives came at one time.
 
@@ -382,8 +388,8 @@ io_uring with `Config::receives(Shot::Single)`.
   its multishot receive, and the kernel keeps the later bytes in the socket. The slots that the
   kernel filled before the end still come. The next receive that finds no kept slot arms it
   again. So one slow stream holds only a few slots of the pool.
-- When the pool has no free slot, the multishot receive ends. A receive that waits then waits for
-  a slot that comes back, and the driver arms the multishot receive again then.
+- When the ring has no buffer, the multishot receive ends. The driver arms it again for a receive that
+  waits, when the ring has a buffer.
 - `Driver::recv` into your buffer ends the multishot receive of its stream. It copies the kept
   slots first, counted in `Driver::copied()`, and then it receives into your buffer with no copy.
   The next `recv_selected` arms the multishot receive again.
@@ -433,9 +439,8 @@ Incremental receives used more CPU per reply on both hosts. Keep whole slots if 
 Linux can fill the rest of the same slot from another stream. A receive can be shorter than the configured slot.
 Read the initialized length. Keep reading until the application record is complete or the stream ends.
 The driver returns the slot only after Linux releases it and the last backing, lease or view drops.
-A 16-byte view can keep a 64 KiB slot in use. Release retained views before waiting on an exhausted pool.
-For example, a parser that keeps the last view until the next read can prevent that read from starting.
-If a view must outlive the read, reserve enough slots for the retained data and the next receive.
+A 16-byte view can keep a 64 KiB slot in use, and the budget then pays for the next one.
+Give the budget room for the views that you keep.
 An empty stream pool still lets datagrams and pipes use the whole slots.
 
 For a runtime, pass `ReceiveBuffers::new(slots, slot).with_stream_regions(stream_slots, stream_slot)` to

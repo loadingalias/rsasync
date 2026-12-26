@@ -1087,8 +1087,9 @@ const NO_PLACE: u32 = u32::MAX;
 /// data and allocates nothing.
 #[derive(Debug, Default)]
 pub(super) struct Shelf {
-    pub(super) places: Box<[Place]>,
-    /// The identifiers with no buffer, which a refill fills from the pool, the last one first.
+    pub(super) places: Vec<Place>,
+    /// The identifiers with no buffer, which a refill fills, the last one first. It has room for each
+    /// identifier.
     free: Vec<u16>,
 }
 
@@ -1100,19 +1101,34 @@ pub(super) struct Place {
     next: u32,
 }
 
+impl Place {
+    const EMPTY: Self = Self {
+        buffer: None,
+        next: NO_PLACE,
+    };
+}
+
 impl Shelf {
-    /// A shelf of `count` free identifiers, which a refill takes from 0. It allocates here, one
-    /// time, or refuses.
+    /// A shelf of `count` free identifiers, which a refill takes from 0, or a refusal of the
+    /// allocator.
     pub(super) fn new(count: u16) -> Result<Self, core::alloc::AllocError> {
         let mut free = crate::memory::room(usize::from(count))?;
         free.extend((0..count).rev());
-        Ok(Self {
-            places: crate::memory::items(u32::from(count), |_| Place {
-                buffer: None,
-                next: NO_PLACE,
-            })?,
-            free,
-        })
+        let places = crate::memory::items(u32::from(count), |_| Place::EMPTY)?.into_vec();
+        Ok(Self { places, free })
+    }
+
+    /// Adds a free identifier when none is left, and gives it. The streams can keep the buffer of each
+    /// one ([`KEPT_BUFFERS`](super::KEPT_BUFFERS)), and another stream still needs one. The identifiers
+    /// of the kernel, 16 bits, bound them.
+    #[cold]
+    fn grow(&mut self) -> Option<u16> {
+        let bid = u16::try_from(self.places.len()).ok()?;
+        self.places.try_reserve(1).ok()?;
+        self.free.try_reserve(self.places.len() + 1).ok()?;
+        self.places.push(Place::EMPTY);
+        self.free.push(bid);
+        Some(bid)
     }
 
     /// Frees `bid` and drops its buffer, which goes back to its pool.
@@ -1128,7 +1144,10 @@ impl Shelf {
     /// identifier is free or `acquire` has no buffer. The refill of each turn calls it inline.
     #[inline(always)]
     pub(super) fn provide(&mut self, acquire: impl FnOnce() -> Option<Backing>) -> Option<(u16, &mut Backing)> {
-        let &bid = self.free.last()?;
+        let bid = match self.free.last() {
+            Some(&bid) => bid,
+            None => self.grow()?,
+        };
         let place = self.places.get_mut(usize::from(bid))?;
         place.buffer = Some(acquire()?);
         self.free.pop();
@@ -1556,9 +1575,9 @@ impl Directions {
     pub(super) fn received(&mut self, bid: Option<u16>, result: i32, more: bool, shelf: &mut Shelf) -> bool {
         let filled = bid.is_some_and(|bid| shelf.put(&mut self.shelved, bid, result));
         // The end of the stream or the error follows the buffers that the direction keeps. An
-        // empty ring ends no stream: a receive that waits then waits for a returned slot, and the
-        // home arms again when one returns ([`Directions::starves`]). A cancel, at the bound or at
-        // a close, gives nothing.
+        // empty ring ends no stream: a receive that waits then waits for a buffer, and the home arms
+        // again when the ring has one ([`Directions::starves`]). A cancel, at the bound or at a close,
+        // gives nothing.
         if !more {
             self.armed = Armed::No;
             if !filled && result <= 0 && result != -ECANCELED && result != -ENOBUFS {
@@ -1579,14 +1598,14 @@ impl Directions {
     }
 
     /// Puts the resource in the pending list of the driver, so the next attend looks at it: for
-    /// example to arm the multishot receive again after a wait for a returned slot. Gives whether
+    /// example to arm the multishot receive again after a wait for a buffer. Gives whether
     /// the caller pushes it: it is not in the list yet.
     pub(super) fn needs_attend(&mut self) -> bool {
         !core::mem::replace(&mut self.pending, true)
     }
 
     /// Whether the multishot receive ended with an empty ring, `ENOBUFS`, while a receive waits
-    /// for it with no buffer kept: that receive then waits until a slot of the pool returns.
+    /// for it with no buffer kept: that receive then waits until the ring has a buffer.
     pub(super) fn starves(&self, result: i32, more: bool) -> bool {
         !more && result == -ENOBUFS && self.waits() && self.shelved.is_empty()
     }
@@ -3376,9 +3395,10 @@ impl Driver {
     /// stays in the ring. The slot returns after the kernel releases it and the last backing,
     /// lease or view drops on any thread. A drop of the future asks for a cancel.
     ///
-    /// When no buffer is free, the receive waits until one returns, also from another thread, and
-    /// then receives: its data stays in the socket until then. A cancel and a close end the wait
-    /// as they end each receive.
+    /// When each buffer is in use, the budget of [`Driver::provide`] pays for another one. When that
+    /// budget has no room, the receive waits until a buffer or units come back, also from another
+    /// thread: its data stays in the socket until then. A cancel and a close end the wait as they end
+    /// each receive.
     ///
     /// # Errors
     ///
@@ -4328,7 +4348,7 @@ impl Driver {
     /// until the terminal completion. Gives `false`, and changes nothing, when the driver has no
     /// provided buffers or the queue has no room.
     fn arm(&mut self, resource: Resource, fd: i32, place: Option<u32>, kind: Kind) -> bool {
-        // An unrelated wake can poll the same receive before a slot returns.
+        // An unrelated wake can poll the same receive before the ring has a buffer.
         if self.starved.contains(&super::Starved::Multishot(resource)) {
             return true;
         }

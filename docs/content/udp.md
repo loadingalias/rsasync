@@ -187,8 +187,8 @@ Use `recv_selected_from` to process a payload in place. The result is `(Received
 Drop the buffer and its views to return the slot. Without a pool, the call returns `Reason::Buffers`.
 A receive that waits holds no slot. On io_uring, a selected buffer cost the same CPU time as your own buffer
 in twelve comparisons on Linux 7.0: from 0.7% less to 1.2% more.
-When all slots are in use, the receive waits until a slot returns. A [batch](#batches) waits only when
-it found no slot for its first datagram. Otherwise it gives the datagrams that found a slot.
+When all slots are in use, [the budget pays for further buffers](driver-only.md#receive-with-no-buffer-while-you-wait).
+A [batch](#batches) gives the datagrams that found a buffer. It waits only when its first datagram found none.
 
 On Linux io_uring, `Config::datagram_receives(Shot::Multi)` enables multishot receives for driver and local sockets.
 Check the [active mode](capability-report.md) with `Report::datagram_receives()`.

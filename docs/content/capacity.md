@@ -52,8 +52,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A `buffer::Pool` charges its slots, their entries, and its shared state when it is made
-(see [Receive into pool slots](buffer-ownership.md#receive-into-pool-slots)).
+A `buffer::Pool` charges its slots, their entries, and its shared state when it is made,
+and each further buffer when it gives it (see [Receive into pool slots](buffer-ownership.md#receive-into-pool-slots)).
 
 A budget is one allocation of `Budget::ALLOCATION_BYTES` bytes. `Budget::new` aborts when the allocator refuses it, as `std` does.
 `Budget::try_new` gives `AllocError` instead.

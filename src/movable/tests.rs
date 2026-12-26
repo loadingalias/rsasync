@@ -395,63 +395,6 @@ fn a_remote_drop_resets_the_peer_without_another_turn_from_the_caller(backend: B
     assert_eq!(report.workers()[0].debt(), 0);
 }
 
-/// R418 on the movable surface: with one worker of 4 receive buffers, 4 streams hold each buffer,
-/// a fifth stream with data waits with no `ENOBUFS`, and the drop of one held buffer on another
-/// thread gives the fifth receive its data.
-fn a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
-    let slot = core::alloc::Layout::from_size_align(64, 64).unwrap();
-    let buffers = crate::runtime::ReceiveBuffers::new(core::num::NonZeroU32::new(4).unwrap(), slot);
-    let runtime = Runtime::builder()
-        .movable_workers(1)
-        .receive_buffers(buffers)
-        .driver(Config::new().backend(backend))
-        .build()
-        .unwrap();
-    let task = runtime
-        .handle()
-        .unwrap()
-        .spawn_movable(async move {
-            let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
-                .unwrap()
-                .await
-                .unwrap()
-                .unwrap();
-            let mut accept = async || {
-                let mut peer = connect(listener.local_addr());
-                let (stream, _) = listener.accept().unwrap().await.unwrap().unwrap();
-                peer.write_all(b"data").unwrap();
-                (stream, peer)
-            };
-            let mut holders = Vec::new();
-            for _ in 0..4 {
-                let (mut stream, peer) = accept().await;
-                let buffer = stream.recv_selected().unwrap().await.unwrap().unwrap();
-                assert_eq!(buffer.bytes(), b"data");
-                holders.push((stream, peer, buffer));
-            }
-            let (mut fifth, _peer) = accept().await;
-            let mut receive = fifth.recv_selected().unwrap();
-            for _ in 0..20 {
-                assert!(
-                    poll_once(&mut receive).await.is_pending(),
-                    "the receive ended with no buffer"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-            let (_stream, _peer, buffer) = holders.pop().unwrap();
-            let returns = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(50));
-                drop(buffer);
-            });
-            let received = receive.await.unwrap().unwrap().bytes().to_vec();
-            returns.join().unwrap();
-            received
-        })
-        .unwrap();
-    let received = task.join_blocking().unwrap();
-    assert_eq!(received, b"data");
-}
-
 #[test]
 fn a_refused_drain_returns_the_lease_and_keeps_the_send_queue_storage() {
     use crate::table::tests::allocations::count;
@@ -2672,7 +2615,6 @@ backends! {
     a_movable_stream_gives_the_addresses_that_its_peer_sees,
     the_drop_of_a_movable_stream_with_the_reset_mode_resets_the_connection,
     a_remote_drop_resets_the_peer_without_another_turn_from_the_caller,
-    a_movable_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
     a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once,
     a_wake_from_no_worker_goes_to_the_worker_that_waits_and_not_to_one_that_runs_a_local_task,
     a_cancel_on_another_worker_ends_the_receive_at_its_home,

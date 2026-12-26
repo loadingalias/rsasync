@@ -61,7 +61,7 @@ Each setting has a default:
 | `compute(config)` | `None` | The compute service of the runtime, for CPU work that cannot yield. The plan counts its threads. See [The compute service](blocking-service.md#the-compute-service) |
 | `grace_period(duration)` | 5 s (`DEFAULT_GRACE`) | The grace period of `shutdown()`. See [Stop a runtime](#stop-a-runtime) |
 | `oversubscription(choice)` | `Oversubscription::Refuse` | Whether the workers and the compute threads together can outnumber the CPUs of the process. See [Share CPUs](#share-cpus) |
-| `receive_buffers(buffers)` | `Some(DEFAULT_RECEIVE_BUFFERS)`: 128 slots of 4096 bytes, 512 KiB | The provided buffers of the driver of each worker and each `block_on`, which `recv_selected` takes when its bytes come. The budget charges them. `None` gives no buffers, and `recv_selected` then refuses with `Reason::Buffers`. A pool that the budget refuses fails the start with `WorkerError::Buffers` |
+| `receive_buffers(buffers)` | `Some(DEFAULT_RECEIVE_BUFFERS)`: 128 slots of 4096 bytes, 512 KiB | The provided buffers of the driver of each worker and each `block_on`, which `recv_selected` takes when its bytes come. The budget charges them, and it [pays for further ones](driver-only.md#receive-with-no-buffer-while-you-wait) when each one is in use. `None` gives no buffers, and `recv_selected` then refuses with `Reason::Buffers`. A pool that the budget refuses fails the start with `WorkerError::Buffers` |
 
 ### Prepare for many open files on Linux
 

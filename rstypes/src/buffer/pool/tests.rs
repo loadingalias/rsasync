@@ -305,6 +305,40 @@ fn a_pool_that_the_allocator_refuses_keeps_no_charge_and_no_memory() {
     }
 }
 
+/// The budget pays for each byte of a buffer that is not a slot, until its last view drops. A refusal
+/// of the budget or of the allocator keeps no charge and no memory. A pool in an allocator of the
+/// caller gives no buffer from another place.
+#[test]
+fn a_buffer_that_is_not_a_slot_is_charged_until_its_last_view_drops() {
+    let budget = budget();
+    let mut pool = pool(&budget, 1);
+    let _slot = pool.acquire().unwrap();
+    let free = budget.available();
+    let pay = |budget: &Budget, units| budget.reserve(units).ok();
+
+    let (extra, bytes) = allocated(|| pool.acquire_extra(pay).unwrap());
+    assert_eq!((extra.capacity(), extra.allocation_size()), (4000, 4096));
+    assert_eq!(extra.as_ptr().addr() % 4096, 0);
+    let mut loan = WriteLoan::new(extra);
+    loan.fill_from(b"HEAD:BODY");
+    let body = Lease::from(loan.into_inner()).view(5..).unwrap();
+    assert_eq!(budget.available(), free - bytes);
+    drop_on_another_thread(body);
+    assert_eq!(budget.available(), free);
+
+    let before = held();
+    assert!(pool.acquire_extra(|_, _| None).is_none());
+    let mut refused = 0;
+    while refused_after(refused, || pool.acquire_extra(pay)).is_none() {
+        assert_eq!((held() - before, budget.available()), (0, free));
+        refused += 1;
+    }
+    assert!((1..16).contains(&refused), "a buffer makes a few allocations");
+
+    let pool = pool_in(&budget, &Arc::new(Record::default())).unwrap();
+    assert!(pool.acquire_extra(pay).is_none());
+}
+
 /// A pool from `new_in` takes each slot from the one block of its allocator, and charges each byte
 /// that it allocates. The allocator gets the block back one time, after the pool and the last slot
 /// drop, also when the last slot drops on another thread.

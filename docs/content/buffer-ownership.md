@@ -283,6 +283,11 @@ Each extra pool costs one more shared state and can have idle slots while anothe
   still holds the waker of an earlier wait. Then the home acquires again, and arms again if the
   acquire refuses. `Pool::disarm`, and a drop of the pool, end the wait. A return with no armed
   wait does no work after its compare-exchange.
+- `Pool::acquire_extra(pay)` gives a buffer that is not a slot, for a home that finds none free: one
+  allocation with the layout of a slot. `pay` takes its units from the budget of the pool, or refuses.
+  After its last view, the memory goes back to the allocator, and the units go back to the budget. A pool
+  of `new_in` or `with_arena` gives `None`. A [driver](driver-only.md#receive-with-no-buffer-while-you-wait)
+  uses this call for its receives.
 - `LocalPool` is a pool that stays on the thread that made it, such as the home of a
   thread-per-core worker. It has the same methods, charge, and wait as a `Pool`. A slot that
   returns on that thread goes onto the free list of the home with no atomic operation. A slot that

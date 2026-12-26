@@ -9,12 +9,14 @@
 //! aborts the connection with no count. The cases after `ktls:` need the `tls` module of Linux. Their
 //! peer is a plain socket, whose records the test opens and seals itself ([`records`]).
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::alloc::Layout;
 #[cfg(unix)]
 use core::future::pending;
 use core::future::{Future, poll_fn};
 use core::net::SocketAddr;
-use core::num::{NonZeroU16, NonZeroUsize};
+use core::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
@@ -25,6 +27,7 @@ use std::net;
 use std::thread;
 
 use crate::buffer::{Backing, Buffer as _, Lease};
+use crate::capacity::Budget;
 #[cfg(unix)]
 use crate::driver::Close;
 #[cfg(unix)]
@@ -35,9 +38,9 @@ use crate::driver::SendCount;
 use crate::driver::tests::{FILL, unnamed_file, until_window_closes};
 use crate::driver::tests::{Log, numbered, recorded, taken};
 use crate::driver::{Backend, Config, Delivery, OperationId, Reason, SendLimits, TcpOptions};
-use crate::runtime::Runtime;
 #[cfg(unix)]
 use crate::runtime::Shutdown;
+use crate::runtime::{ReceiveBuffers, Runtime};
 use crate::task::control;
 use crate::task::tests::wake_after;
 
@@ -147,7 +150,11 @@ macro_rules! surfaces {
 
             /// Runs the future of `make` in the root of `block_on` of a runtime of `config`.
             fn run<F: Future>(config: Config, make: impl FnOnce() -> F) -> F::Output {
-                let runtime = Runtime::builder().driver(config).build().unwrap();
+                run_on(Runtime::builder().driver(config).build().unwrap(), make)
+            }
+
+            /// Runs the future of `make` in the root of `block_on` of `runtime`.
+            fn run_on<F: Future>(runtime: Runtime, make: impl FnOnce() -> F) -> F::Output {
                 runtime.block_on(make()).unwrap()
             }
 
@@ -195,15 +202,23 @@ macro_rules! surfaces {
                 Runtime::builder().movable_workers(2).driver(config).build().unwrap()
             }
 
-            /// Runs the future of `make` in a movable task of a runtime of `config`, and gives its
-            /// output. A case that does not end in 20 s fails with a message: a close that waits
-            /// for an operation that nothing ends would wait until the time limit of the test.
+            /// Runs the future of `make` in a movable task of a runtime of `config`.
             fn run<F>(config: Config, make: impl FnOnce() -> F) -> F::Output
             where
                 F: Future + Send + 'static,
                 F::Output: Send + 'static,
             {
-                let runtime = runtime(config);
+                run_on(runtime(config), make)
+            }
+
+            /// Runs the future of `make` in a movable task of `runtime`, and gives its output. A case
+            /// that does not end in 20 s fails with a message: a close that waits for an operation
+            /// that nothing ends would wait until the time limit of the test.
+            fn run_on<F>(runtime: Runtime, make: impl FnOnce() -> F) -> F::Output
+            where
+                F: Future + Send + 'static,
+                F::Output: Send + 'static,
+            {
                 let task = runtime.handle().unwrap().spawn_movable(make()).unwrap();
                 let (joined, join) = std::sync::mpsc::channel();
                 thread::spawn(move || joined.send(task.join_blocking()));
@@ -247,6 +262,7 @@ surfaces! {
         a_send_queue_sends_more_regions_than_one_kernel_send_takes_each_once_and_in_order,
         a_polled_receive_takes_the_bytes_of_its_buffer_and_loses_none_to_another_receive,
         a_receive_of_an_exact_size_after_a_selected_receive_takes_no_later_byte,
+        a_selected_receive_with_no_free_buffer_waits_for_a_buffer_or_for_the_budget,
     ]
     unix: [
         a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send,
@@ -628,6 +644,51 @@ surfaces! {
                 peer.write_all(b"tailmore").unwrap();
                 assert_eq!(exactly(&mut stream, 4).await, b"tail");
                 assert_eq!(exactly(&mut stream, 4).await, b"more");
+            }
+        });
+    }
+
+    /// The consumer holds each of the 4 receive buffers of the worker, and the budget has no room. So the
+    /// receive of a fifth stream with data waits, with no `ENOBUFS`, until a buffer drops on another
+    /// thread. The receive of a sixth stream waits until the budget has room, and each buffer stays held.
+    fn a_selected_receive_with_no_free_buffer_waits_for_a_buffer_or_for_the_budget(backend: Backend) {
+        let budget = Budget::new(NonZeroU64::new(1 << 30).unwrap());
+        let slot = Layout::from_size_align(64, 64).unwrap();
+        let runtime = Runtime::builder()
+            .movable_workers(1)
+            .receive_buffers(ReceiveBuffers::new(NonZeroU32::new(4).unwrap(), slot))
+            .budget(budget.clone())
+            .driver(Config::new().backend(backend))
+            .build()
+            .unwrap();
+        run_on(runtime, || async move {
+            let (mut streams, mut held) = (Vec::new(), Vec::new());
+            for _ in 0..6 {
+                let (listener, stream, mut peer) = connected().await;
+                peer.write_all(b"data").unwrap();
+                streams.push((listener, stream, peer));
+            }
+            let (holders, waiting) = streams.split_at_mut(4);
+            for (_, stream, _) in holders {
+                held.push(stream.recv_selected().unwrap().await.unwrap().unwrap());
+            }
+            let rest = budget.reserve(budget.available()).unwrap();
+            let returned: [Box<dyn Send>; 2] = [Box::new(held.pop().unwrap()), Box::new(rest)];
+            for ((_, stream, _), returned) in waiting.iter_mut().zip(returned) {
+                let mut receive = stream.recv_selected().unwrap();
+                for _ in 0..20 {
+                    let waits = poll_fn(|cx| Poll::Ready(Pin::new(&mut receive).poll(cx))).await;
+                    assert!(waits.is_pending(), "the receive ended with no buffer");
+                    wake_after(Duration::from_millis(5)).await;
+                }
+                let returns = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(50));
+                    drop(returned);
+                });
+                let buffer = receive.await.unwrap().unwrap();
+                assert_eq!(buffer.bytes(), b"data");
+                held.push(buffer);
+                returns.join().unwrap();
             }
         });
     }

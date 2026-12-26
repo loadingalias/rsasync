@@ -49,7 +49,7 @@ use super::{Call, Feature, Features, Files, KEPT_BUFFERS, Route, eventfd, probe,
 #[cfg(unix)]
 use super::{Ended, PipeReader};
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, LocalPool, Release, WriteLoan};
-use crate::capacity::Budget;
+use crate::capacity::{Budget, Permit};
 #[cfg(linux_kernel)]
 use crate::uring::Ring;
 
@@ -1141,6 +1141,8 @@ fn incremental_streams_never_overwrite_a_live_view_and_wake_at_its_last_drop() {
         return;
     }
     registered.unwrap();
+    // So the budget pays for no other buffer.
+    let _rest = budget.reserve(budget.available()).unwrap();
     assert!(driver.report().incremental_streams());
     assert_eq!(driver.report().receives(), Shot::Single);
     let (mut one, mut first) = connected(&mut driver, "127.0.0.1:0");
@@ -1273,6 +1275,8 @@ fn the_bytes_of_a_stream_cross_its_multishot_receive_in_order_through_its_bound_
     driver
         .provide(LocalPool::new(&budget, NonZeroU32::new(KEPT_BUFFERS * 2).unwrap(), slot).unwrap())
         .unwrap();
+    // So the budget pays for no other buffer.
+    let _rest = budget.reserve(budget.available()).unwrap();
     let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
     let sent = numbered(0, 64 * 48);
     let first = driver.recv_selected(&mut stream).unwrap();
@@ -1341,6 +1345,8 @@ fn a_stream_that_closes_gives_the_buffers_that_it_kept_to_the_ring_again() {
     driver
         .provide(LocalPool::new(&budget, NonZeroU32::new(KEPT_BUFFERS).unwrap(), slot).unwrap())
         .unwrap();
+    // So the budget pays for no other buffer.
+    let _rest = budget.reserve(budget.available()).unwrap();
     // The bytes of each stream fill each slot of the pool: they are in the socket before the
     // first receive, so each slot gets 64 of them.
     let sent = numbered(0, 64 * KEPT_BUFFERS as usize);
@@ -4064,25 +4070,34 @@ pub(in crate::driver) fn a_link_local_destination_keeps_the_index_of_its_interfa
     assert_eq!((received.source, &bytes[..]), (link_local, &b"reply"[..]));
 }
 
-/// A driver of `config` with a pool of 4 slots of 64 bytes, and 4 streams whose receives hold each
-/// slot: the streams, their peers, and the buffers.
-fn starved_pool(config: Config, backend: Backend) -> (Driver, Vec<(TcpStream, std::net::TcpStream, Backing)>) {
-    let budget = pool_budget();
-    let slot = Layout::from_size_align(64, 64).unwrap();
+/// Streams with their peers and with a buffer that the consumer of each one holds.
+type Holders = Vec<(TcpStream, std::net::TcpStream, Backing)>;
+
+/// A driver of `config` with a pool of 4 slots of 4096 bytes, and 4 streams whose receives came at one
+/// time and hold each slot. A permit holds the rest of the budget of the pool, so it pays for no other
+/// buffer.
+fn starved_pool(config: Config, backend: Backend) -> (Driver, Holders, (Budget, Permit)) {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let slot = Layout::from_size_align(4096, 64).unwrap();
+    let pool = LocalPool::new(&budget, NonZeroU32::new(4).unwrap(), slot).unwrap();
+    let rest = budget.reserve(budget.available()).unwrap();
     let mut driver = suite::driver(config, backend);
-    driver
-        .provide(LocalPool::new(&budget, NonZeroU32::new(4).unwrap(), slot).unwrap())
-        .unwrap();
-    let mut holders = Vec::new();
-    for _ in 0..4 {
-        let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    driver.provide(pool).unwrap();
+    let mut streams: Vec<_> = (0..4).map(|_| connected(&mut driver, "127.0.0.1:0")).collect();
+    let mut receives = Vec::new();
+    for (stream, peer) in &mut streams {
         peer.write_all(b"held").unwrap();
-        let receive = driver.recv_selected(&mut stream).unwrap();
-        let buffer = drive(&mut driver, receive).unwrap().unwrap();
-        assert_eq!(buffer.bytes(), b"held");
-        holders.push((stream, peer, buffer));
+        receives.push(driver.recv_selected(stream).unwrap());
     }
-    (driver, holders)
+    let buffers: Vec<_> = receives
+        .into_iter()
+        .map(|receive| drive(&mut driver, receive).unwrap().unwrap())
+        .collect();
+    let holders = streams.into_iter().zip(buffers).map(|((stream, peer), buffer)| {
+        assert_eq!(buffer.bytes(), b"held");
+        (stream, peer, buffer)
+    });
+    (driver, holders.collect(), (budget, rest))
 }
 
 /// Turns `driver` for about 100 ms, and checks that `receive` gives no result in that time.
@@ -4095,12 +4110,91 @@ fn waits_for_a_buffer<T: core::fmt::Debug>(driver: &mut Driver, receive: &mut Op
     }
 }
 
-/// R418: a selected receive that finds no free buffer waits until a buffer returns, with no
-/// `ENOBUFS`. Four streams hold each slot of a pool of 4, a fifth stream with data waits, and the
-/// drop of one held buffer on another thread, while the driver waits, ends the wait: the fifth
-/// receive gives its data.
+/// The consumer holds each slot of the pool, so the budget of the pool pays for the buffer of the next
+/// receive, until that buffer drops. While the budget has no room, the receive waits, and the units
+/// that another thread gives back end its wait.
+pub(in crate::driver) fn a_selected_receive_with_no_free_slot_takes_a_buffer_from_the_budget(backend: Backend) {
+    let (mut driver, _holders, (budget, rest)) = starved_pool(Config::new(), backend);
+    let (mut fifth, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    peer.write_all(b"fifth").unwrap();
+    let mut receive = driver.recv_selected(&mut fifth).unwrap();
+    waits_for_a_buffer(&mut driver, &mut receive);
+    let returns = thread::spawn(move || {
+        thread::sleep(core::time::Duration::from_millis(50));
+        drop(rest);
+    });
+    let buffer = drive(&mut driver, receive).unwrap().unwrap();
+    returns.join().unwrap();
+    assert_eq!(buffer.bytes(), b"fifth");
+
+    let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.send_to(b"datagram", socket.local_addr()).unwrap();
+    let receive = driver.recv_selected_from(&mut socket).unwrap();
+    let (_, datagram) = drive(&mut driver, receive).unwrap().unwrap();
+    assert_eq!(datagram.bytes(), b"datagram");
+
+    let free = budget.available();
+    drop(buffer);
+    assert!(
+        budget.available() >= free + 4096,
+        "the budget pays for a buffer that dropped"
+    );
+}
+
+/// A receive that waits for bytes holds no buffer. So while the consumer holds each slot, the budget
+/// pays for one more buffer, not for one for each receive that waits. Each of them still gets its bytes.
+pub(in crate::driver) fn receives_that_wait_for_bytes_share_one_buffer_of_the_budget(backend: Backend) {
+    let (mut driver, _holders, (budget, rest)) = starved_pool(Config::new(), backend);
+    drop(rest);
+    let free = budget.available();
+    let mut streams: Vec<_> = (0..32).map(|_| connected(&mut driver, "127.0.0.1:0")).collect();
+    let (mut receives, mut peers) = (Vec::new(), Vec::new());
+    for (stream, peer) in &mut streams {
+        receives.push(driver.recv_selected(stream).unwrap());
+        peers.push(peer);
+    }
+    while driver.turn().unwrap().more() {}
+    let paid = free - budget.available();
+    assert!(
+        paid < 2 * 4096,
+        "the budget paid {paid} bytes for receives with no bytes"
+    );
+    for (receive, peer) in receives.into_iter().zip(peers).rev() {
+        peer.write_all(b"bytes").unwrap();
+        assert_eq!(drive(&mut driver, receive).unwrap().unwrap().bytes(), b"bytes");
+    }
+}
+
+/// The multishot receive of a stream that nobody reads can keep each slot of the pool. Another stream
+/// still receives.
+pub(in crate::driver) fn a_stream_that_nobody_reads_stops_no_other_receive(backend: Backend) {
+    let slot = Layout::from_size_align(64, 64).unwrap();
+    let mut driver = suite::driver(Config::new(), backend);
+    driver
+        .provide(LocalPool::new(&pool_budget(), NonZeroU32::MIN, slot).unwrap())
+        .unwrap();
+    let (mut unread, mut unread_peer) = connected(&mut driver, "127.0.0.1:0");
+    let receive = driver.recv_selected(&mut unread).unwrap();
+    driver.turn().unwrap();
+    drop(receive);
+    // No receive waits: the multishot receive fills the one slot, and the stream keeps it.
+    unread_peer.write_all(b"unread").unwrap();
+    for _ in 0..64 {
+        driver.turn().unwrap();
+    }
+    let (mut other, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    peer.write_all(b"other").unwrap();
+    let receive = driver.recv_selected(&mut other).unwrap();
+    assert_eq!(drive(&mut driver, receive).unwrap().unwrap().bytes(), b"other");
+}
+
+/// R418: a selected receive that finds no free buffer, and a budget with no room, waits until a buffer
+/// returns, with no `ENOBUFS`. Four streams hold each slot of a pool of 4, a fifth stream with data
+/// waits, and the drop of one held buffer on another thread, while the driver waits, ends the wait: the
+/// fifth receive gives its data.
 pub(in crate::driver) fn a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
-    let (mut driver, mut holders) = starved_pool(Config::new(), backend);
+    let (mut driver, mut holders, _rest) = starved_pool(Config::new(), backend);
     let (mut fifth, mut peer) = connected(&mut driver, "127.0.0.1:0");
     peer.write_all(b"fifth").unwrap();
     let mut receive = driver.recv_selected(&mut fifth).unwrap();
@@ -4115,11 +4209,29 @@ pub(in crate::driver) fn a_selected_receive_with_no_free_buffer_waits_until_a_bu
     returns.join().unwrap();
 }
 
+/// Receives wait for a buffer, and only the last one has bytes. One buffer returns, and it goes to that
+/// receive: the others wait for their bytes with no buffer.
+pub(in crate::driver) fn a_returned_buffer_goes_to_the_receive_that_has_bytes(backend: Backend) {
+    let (mut driver, mut holders, _rest) = starved_pool(Config::new(), backend);
+    let mut idle: Vec<_> = (0..4).map(|_| connected(&mut driver, "127.0.0.1:0")).collect();
+    let (mut last, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    let _waiting: Vec<_> = idle
+        .iter_mut()
+        .map(|(stream, _)| driver.recv_selected(stream).unwrap())
+        .collect();
+    peer.write_all(b"last").unwrap();
+    let mut receive = driver.recv_selected(&mut last).unwrap();
+    waits_for_a_buffer(&mut driver, &mut receive);
+    drop(holders.pop());
+    let buffer = driver.block_on(receive).unwrap().unwrap().unwrap();
+    assert_eq!(buffer.bytes(), b"last");
+}
+
 /// A receive into the buffer of its caller needs no buffer of the pool, so it waits for none. Here the
 /// stream receives ahead on io_uring and finds no free buffer, and the turn before the receive leaves
 /// that result unread: a program that holds each buffer until this receive ends would wait forever.
 pub(in crate::driver) fn a_receive_into_a_caller_buffer_waits_for_no_buffer_of_the_pool(backend: Backend) {
-    let (mut driver, _holders) = starved_pool(Config::new().completions_per_turn(1), backend);
+    let (mut driver, _holders, _rest) = starved_pool(Config::new().completions_per_turn(1), backend);
     let (mut first, mut first_peer) = connected(&mut driver, "127.0.0.1:0");
     let (mut ahead, mut ahead_peer) = connected(&mut driver, "127.0.0.1:0");
     let mut dropped = driver.recv_selected(&mut ahead).unwrap();
@@ -4139,7 +4251,7 @@ pub(in crate::driver) fn a_receive_into_a_caller_buffer_waits_for_no_buffer_of_t
 /// A batch receive that finds no free buffer waits until a buffer returns, as a receive of one
 /// datagram does. Then it gives the datagram that waited.
 pub(in crate::driver) fn a_batch_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
-    let (mut driver, mut holders) = starved_pool(Config::new(), backend);
+    let (mut driver, mut holders, _rest) = starved_pool(Config::new(), backend);
     let mut socket = udp(&mut driver, "127.0.0.1:0", UdpOptions::default());
     let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.send_to(b"waits", socket.local_addr()).unwrap();
@@ -4152,9 +4264,9 @@ pub(in crate::driver) fn a_batch_receive_with_no_free_buffer_waits_until_a_buffe
 }
 
 /// The kernel uses the slots that the driver gives it in turn. So the driver gives it only as many
-/// as arrive at one time. A burst of 32 receives ends in a few turns, because each turn gives two times
-/// more slots than the one before. After the burst, receives that come one at a time use fewer and fewer
-/// slots of the pool, so their memory stays in the cache.
+/// as arrive at one time. A burst of 32 receives ends in a few turns, because each receive that finds no
+/// slot in the kernel gets one from the next turn. After the burst, receives that come one at a time use
+/// fewer and fewer slots of the pool, so their memory stays in the cache.
 pub(in crate::driver) fn receives_use_only_about_as_many_slots_as_arrive_at_one_time(backend: Backend) {
     let mut driver = suite::driver(Config::new(), backend);
     let budget = Budget::new(NonZeroU64::new(1 << 13).unwrap());
@@ -4181,7 +4293,7 @@ pub(in crate::driver) fn receives_use_only_about_as_many_slots_as_arrive_at_one_
         });
         turns += usize::from(receives.len() < before);
     }
-    assert!(turns <= 8, "a burst of 32 receives took {turns} turns");
+    assert!(turns <= 3, "a burst of 32 receives took {turns} turns");
     let (stream, peer) = &mut streams[0];
     for (receives, most) in [(64, 40), (5 << 12, 40), (64, 4)] {
         let mut used = std::collections::BTreeSet::new();
@@ -4200,16 +4312,28 @@ pub(in crate::driver) fn receives_use_only_about_as_many_slots_as_arrive_at_one_
 
 /// A cancel and a close of a selected receive that waits for a free buffer end it with their
 /// usual results, and its data stays in the socket: after a buffer returns, the next receive
-/// gives it. The close ends with no wait for a buffer.
+/// gives it. The close ends with no wait for a buffer. After each of them, and after the drop of the
+/// driver, the wait has no place in the order of the budget, where it would stop each later wait.
 pub(in crate::driver) fn a_cancel_and_a_close_end_the_wait_of_a_selected_receive_for_a_buffer(backend: Backend) {
-    let (mut driver, mut holders) = starved_pool(Config::new(), backend);
+    let (mut driver, mut holders, (budget, mut rest)) = starved_pool(Config::new(), backend);
+    // One free unit is enough for another wait, and too few for a buffer.
+    drop(rest.split(1).unwrap());
+    let stops_a_later_wait = || {
+        let later = core::pin::pin!(budget.acquire(1));
+        later.poll(&mut Context::from_waker(Waker::noop())).is_pending()
+    };
     let (mut fifth, mut peer) = connected(&mut driver, "127.0.0.1:0");
     peer.write_all(b"fifth").unwrap();
     let mut receive = driver.recv_selected(&mut fifth).unwrap();
     waits_for_a_buffer(&mut driver, &mut receive);
+    assert!(
+        stops_a_later_wait(),
+        "the receive does not wait in the order of the budget"
+    );
     receive.cancel();
     let cancelled = drive(&mut driver, receive).unwrap().unwrap_err();
     assert_eq!(cancelled.raw_os_error(), Some(ECANCELED));
+    assert!(!stops_a_later_wait(), "a cancelled receive waits in the budget");
 
     let (mut sixth, _peer) = connected(&mut driver, "127.0.0.1:0");
     let mut waiting = driver.recv_selected(&mut sixth).unwrap();
@@ -4217,11 +4341,24 @@ pub(in crate::driver) fn a_cancel_and_a_close_end_the_wait_of_a_selected_receive
     drop(waiting);
     let close = driver.close(sixth).unwrap();
     drive(&mut driver, close).unwrap();
+    assert!(
+        !stops_a_later_wait(),
+        "a receive of a closed stream waits in the budget"
+    );
 
     drop(holders.pop());
     let receive = driver.recv_selected(&mut fifth).unwrap();
     let buffer = drive(&mut driver, receive).unwrap().unwrap();
     assert_eq!(buffer.bytes(), b"fifth");
+
+    peer.write_all(b"again").unwrap();
+    let mut waiting = driver.recv_selected(&mut fifth).unwrap();
+    waits_for_a_buffer(&mut driver, &mut waiting);
+    drop(driver);
+    assert!(
+        !stops_a_later_wait(),
+        "a receive of a dropped driver waits in the budget"
+    );
 }
 
 /// The limits of the send queues of the tests: 8 regions and 32 MiB.
@@ -5080,6 +5217,8 @@ pub(in crate::driver) fn a_selected_datagram_arrives_in_the_slot_of_the_pool_whi
 ) {
     let budget = pool_budget();
     let mut pool = LocalPool::new(&budget, NonZeroU32::MIN, Layout::from_size_align(64, 64).unwrap()).unwrap();
+    // So the budget pays for no other buffer.
+    let _rest = budget.reserve(budget.available()).unwrap();
     let slot = pool.acquire().unwrap().as_ptr();
     let mut driver = suite::driver(Config::new(), backend);
     driver.provide(pool).unwrap();

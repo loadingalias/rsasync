@@ -171,11 +171,17 @@ fn a_crate_of_the_tokio_io_traits_runs_with_no_change() {
 }
 
 /// A read of one byte of a message leaves the one receive buffer of its worker to the other streams,
-/// so the read of another stream ends. The next read of the first stream gives the rest.
+/// so the read of another stream ends, also while the budget has no room for another buffer. The next
+/// read of the first stream gives the rest.
 #[test]
 fn a_partial_read_keeps_no_receive_buffer_of_its_worker() {
-    let slot = Layout::from_size_align(4096, 64).unwrap();
-    let one = |backend| native(backend).receive_buffers(ReceiveBuffers::new(NonZeroU32::MIN, slot));
+    let budget = Budget::new(NonZeroU64::new(1 << 30).unwrap());
+    let one = |backend| {
+        let slot = Layout::from_size_align(4096, 64).unwrap();
+        native(backend)
+            .budget(budget.clone())
+            .receive_buffers(ReceiveBuffers::new(NonZeroU32::MIN, slot))
+    };
     each!(one, |mode, _backend| {
         let (mut peer, mut partial) = pair!(mode, TcpOptions::default());
         let (mut other_peer, mut other) = pair!(mode, TcpOptions::default());
@@ -183,9 +189,11 @@ fn a_partial_read_keeps_no_receive_buffer_of_its_worker() {
         assert_eq!(partial.read_u8().await.unwrap(), 0);
 
         other_peer.write_all(b"other").await.unwrap();
+        let charge = budget.reserve(budget.available()).unwrap();
         let mut bytes = [0; 5];
         other.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"other");
+        drop(charge);
 
         let mut rest = [0; 99];
         partial.read_exact(&mut rest).await.unwrap();

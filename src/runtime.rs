@@ -154,7 +154,8 @@ pub struct Builder {
 /// The provided buffers of each worker ([`Builder::receive_buffers`]): a pool of `slots` buffers
 /// with the size and the alignment of `slot`. A receive into a selected buffer, such as
 /// [`local::TcpStream::recv_selected`](crate::local::TcpStream::recv_selected), takes one when its
-/// bytes come, so a receive that waits holds no buffer.
+/// bytes come, so a receive that waits holds no buffer. When each one is in use, the budget of the
+/// runtime pays for further ones, each until it drops ([`driver::Driver::provide`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReceiveBuffers {
     slots: NonZeroU32,

@@ -86,7 +86,7 @@ Measure your workload before you select RIO.
 | Accept | One `AcceptEx` with a socket that the driver makes. The accepted socket then takes the state of its listener (`SO_UPDATE_ACCEPT_CONTEXT`) |
 | Connect | One `ConnectEx`, after a bind of the new socket to the wildcard address of its family |
 | Receive into your buffer | One overlapped `WSARecv` |
-| Receive into a selected buffer (`Driver::provide`) | A receive of zero bytes, which waits for data and holds no buffer. When data comes, one nonblocking `WSARecv` reads into a free slot of the pool |
+| Receive into a selected buffer (`Driver::provide`) | A receive of zero bytes, which waits for data and holds no buffer. When data comes, one nonblocking `WSARecv` reads into a free buffer |
 | Send and vectored send | One overlapped `WSASend` of the lease, or of the `WSABUF` array of the regions |
 | Half-close | One `shutdown` with `SD_SEND`, which ends at its return |
 | Close | The driver cancels each operation of the socket that runs with `CancelIoEx`, waits for each terminal event, and then closes the socket |
@@ -121,7 +121,7 @@ messages of [datagram I/O](datagram-io.md#windows):
 | --- | --- |
 | Bind (`Driver::bind_udp`) | System calls on the thread of the driver. `UdpOptions::gro` turns on coalesced receive (URO) with `UDP_RECV_MAX_COALESCED_SIZE` |
 | One datagram, with its metadata and segment size (USO) | One overlapped `WSASendMsg` or `WSARecvMsg`, with the control messages of `rssocket` |
-| Receive into a selected buffer | A receive of zero bytes with `MSG_PEEK`, which waits for a datagram and holds no buffer. When one waits, one nonblocking `WSARecvMsg` reads it into a free slot of the pool |
+| Receive into a selected buffer | A receive of zero bytes with `MSG_PEEK`, which waits for a datagram and holds no buffer. When one waits, one nonblocking `WSARecvMsg` reads it into a free buffer |
 | Batches: `send_batch` and `recv_batch` | One call for each datagram, one at a time. A send that the stack refuses ends the batch, and the report counts the datagrams before it. A batch receive waits for its first datagram, and then takes only the datagrams that wait |
 
 A datagram larger than its buffer fills the buffer, and the receive reports `truncated`. The stack
@@ -380,8 +380,7 @@ inspection and change, preallocation, sync, rename, unlink, and the NVMe report.
   and `Driver::options` gives `None`. Windows keeps the buffer sizes that you set, with no doubling.
 - The driver has no `AsFd` on Windows: a port handle is not a handle that another reactor can wait
   on. Turn and wait the driver on its own thread.
-- A cancelled operation gives `ERROR_OPERATION_ABORTED` (995), where Linux gives `ECANCELED`. A
-  selecting receive of a stream with no free buffer waits for a returned one, as on Linux.
+- A cancelled operation gives `ERROR_OPERATION_ABORTED` (995), where Linux gives `ECANCELED`.
 
 ## Limits
 

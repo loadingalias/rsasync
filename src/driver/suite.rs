@@ -132,7 +132,11 @@
 //!   - Receive into a selected buffer:
 //!     `a_selected_buffer_is_decrypted_in_place_and_returns_to_its_ring_when_its_last_view_drops_elsewhere`
 //!     and `idle_connections_with_a_waiting_selecting_receive_hold_no_receive_buffer`. With no free
-//!     buffer: `a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns`,
+//!     slot: `a_selected_receive_with_no_free_slot_takes_a_buffer_from_the_budget`,
+//!     `receives_that_wait_for_bytes_share_one_buffer_of_the_budget`, and
+//!     `a_stream_that_nobody_reads_stops_no_other_receive`. Also with no room in the budget:
+//!     `a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns`,
+//!     `a_returned_buffer_goes_to_the_receive_that_has_bytes`,
 //!     `a_receive_into_a_caller_buffer_waits_for_no_buffer_of_the_pool`, and
 //!     `a_cancel_and_a_close_end_the_wait_of_a_selected_receive_for_a_buffer`. The slots in use:
 //!     `receives_use_only_about_as_many_slots_as_arrive_at_one_time`.
@@ -639,7 +643,11 @@ mod operation {
         #[cfg(unix)]
         range::tests => a_teardown_with_queued_file_ranges_ends_and_lets_go_of_the_file,
         tests => a_send_error_of_the_queue_keeps_its_prefix_and_fails_the_write_direction,
+        tests => a_selected_receive_with_no_free_slot_takes_a_buffer_from_the_budget,
+        tests => receives_that_wait_for_bytes_share_one_buffer_of_the_budget,
+        tests => a_stream_that_nobody_reads_stops_no_other_receive,
         tests => a_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
+        tests => a_returned_buffer_goes_to_the_receive_that_has_bytes,
         tests => a_receive_into_a_caller_buffer_waits_for_no_buffer_of_the_pool,
         tests => a_batch_receive_with_no_free_buffer_waits_until_a_buffer_returns,
         tests => receives_use_only_about_as_many_slots_as_arrive_at_one_time,

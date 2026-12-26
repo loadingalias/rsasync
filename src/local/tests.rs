@@ -45,9 +45,9 @@ use crate::driver::{
 use crate::driver::{ChildOptions, End, Escalation, Signal};
 #[cfg(unix)]
 use crate::runtime::GroupError;
+use crate::runtime::Runtime;
 #[cfg(unix)]
 use crate::runtime::WorkerId;
-use crate::runtime::{ReceiveBuffers, Runtime};
 use crate::task;
 use crate::task::yield_now;
 
@@ -142,59 +142,6 @@ fn the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection(backend:
     drop(runtime);
     let next = peer.read(&mut [0; 1]);
     assert_eq!(next.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
-}
-
-/// R418 on the local surface: with 4 receive buffers, 4 streams hold each buffer, a fifth stream
-/// with data waits with no `ENOBUFS`, and the drop of one held buffer on another thread gives the
-/// fifth receive its data.
-fn a_local_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns(backend: Backend) {
-    let slot = core::alloc::Layout::from_size_align(64, 64).unwrap();
-    let buffers = ReceiveBuffers::new(core::num::NonZeroU32::new(4).unwrap(), slot);
-    let runtime = Runtime::builder()
-        .driver(Config::new().backend(backend))
-        .receive_buffers(buffers)
-        .build()
-        .unwrap();
-    runtime
-        .block_on(async {
-            let mut holders = Vec::new();
-            for _ in 0..4 {
-                let (listener, mut server, mut client) = pair().await;
-                client
-                    .send_all(Lease::from(b"held".to_vec()))
-                    .unwrap()
-                    .await
-                    .unwrap()
-                    .0
-                    .unwrap();
-                let buffer = server.recv_selected().unwrap().await.unwrap().unwrap();
-                assert_eq!(buffer.bytes(), b"held");
-                holders.push((listener, server, client, buffer));
-            }
-            let (_listener, mut fifth, mut client) = pair().await;
-            client
-                .send_all(Lease::from(b"fifth".to_vec()))
-                .unwrap()
-                .await
-                .unwrap()
-                .0
-                .unwrap();
-            let mut receive = fifth.recv_selected().unwrap();
-            for _ in 0..20 {
-                let polled = poll_fn(|cx| Poll::Ready(Pin::new(&mut receive).poll(cx))).await;
-                assert!(polled.is_pending(), "the receive ended with no buffer");
-                yield_now().await;
-                thread::sleep(Duration::from_millis(5));
-            }
-            let (_listener, _server, _client, buffer) = holders.pop().unwrap();
-            let returns = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(50));
-                drop(buffer);
-            });
-            assert_eq!(receive.await.unwrap().unwrap().bytes(), b"fifth");
-            returns.join().unwrap();
-        })
-        .unwrap();
 }
 
 /// R419, through the local API on io_uring: the peer reads nothing, the stream admits distinct
@@ -1730,7 +1677,6 @@ macro_rules! backends {
 backends! {
     a_local_stream_gives_the_addresses_that_its_peer_sees,
     the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection,
-    a_local_selected_receive_with_no_free_buffer_waits_until_a_buffer_returns,
     a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call,
     a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte,
     bytes_cross_local_tcp_streams_and_their_halves,

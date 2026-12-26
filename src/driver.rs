@@ -150,6 +150,7 @@ use std::os::windows::io::{BorrowedSocket as Borrowed, OwnedSocket as Handle};
 use rssocket::SockAddrStorage;
 
 use crate::buffer::{Arm, Backing, Buffer as _, BufferMut as _, Lease, LocalPool, WriteLoan};
+use crate::capacity::Acquirer;
 use crate::memory::{items, put, room};
 use crate::sync::{Arc, try_arc};
 use crate::table::{
@@ -2070,10 +2071,11 @@ struct StreamRegions {
 #[derive(Debug)]
 struct Selected {
     pool: LocalPool,
+    /// The wait for units of the budget of the pool, from its first refusal until no receive waits.
+    units: Option<Pin<Box<Acquirer>>>,
     ring: BufferRing,
-    /// The number of buffer identifiers. The shelf of the resources holds the buffer of each one
-    /// ([`tcp::Shelf`]).
-    identifiers: u32,
+    /// The slots of the pool, which bound `depth`.
+    slots: u32,
     /// The capacity of each slot.
     len: u32,
     /// A multishot UDP header can contain padding that the kernel leaves untouched.
@@ -2086,9 +2088,11 @@ struct Selected {
     /// more memory in use, and gives a slot whose memory left the cache. So the ring starts with one
     /// buffer, and follows the load: [`grow`](Self::grow) and [`refill`](Self::refill).
     depth: u32,
-    /// Whether the last refill reached `depth`. An empty ring then needs more depth. Without it,
-    /// the pool has no free slot, and more depth gives none.
+    /// Whether the last refill reached `depth`. Without it, no buffer is free, and more depth gives none.
     full: bool,
+    /// A receive waited while each slot was in use. So the budget of the pool pays for the buffers that
+    /// the slots do not give, also in a turn with no waiter, until a look at the depth finds no need.
+    short: bool,
     /// The buffers that the refills gave since the last look at the depth ([`RING_LOOK`]).
     given: u32,
     /// The fewest buffers that a refill found in the ring since the last look.
@@ -2099,8 +2103,8 @@ struct Selected {
 /// the ring too small and wait one turn, so the looks are rare enough to stay out of p99.9.
 const RING_LOOK: u32 = 4096;
 
-/// A selected receive of a stream that found no free buffer, and waits until a slot of the pool
-/// returns, with no submission.
+/// A selected receive that found no buffer in the ring, and waits with no submission until the ring
+/// has one: a slot of the pool that returned, or a buffer that the budget of the pool pays for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Starved {
     /// The receive operation, which runs with no entry in the kernel.
@@ -2150,17 +2154,19 @@ impl Selected {
         let mut selected = Self {
             ring: queue.provide(count.next_power_of_two(), group)?,
             pool,
-            identifiers: u32::from(count),
+            units: None,
+            slots: u32::from(count),
             len,
             #[cfg(linux_kernel)]
             datagrams,
             provided: 0,
             depth: 1,
             full: false,
+            short: false,
             given: 0,
             unused: u32::MAX,
         };
-        selected.refill(&mut shelf);
+        selected.refill(&mut shelf, None);
         Ok((selected, shelf))
     }
 
@@ -2172,22 +2178,22 @@ impl Selected {
     }
 
     /// Gives slots that came back to the pool to the kernel ring again, up to `depth` in the ring,
-    /// the last free identifier of `shelf` and the last returned slot first. Each turn calls it, so
-    /// it is always inline: with its second caller, `restart_starved`, `#[inline]` gave a call in
-    /// each turn.
+    /// the last free identifier of `shelf` and the last returned slot first. Receives that wait give
+    /// `waker`. Then the budget of the pool pays for the buffers that the slots do not give. Each turn
+    /// calls it, so it is always inline: with its second caller, `restart_starved`, `#[inline]` gave a
+    /// call in each turn.
     #[inline(always)]
-    fn refill(&mut self, shelf: &mut tcp::Shelf) {
+    fn refill(&mut self, shelf: &mut tcp::Shelf, waker: Option<&core::task::Waker>) {
         let found = self.provided;
         self.unused = self.unused.min(found);
-        while self.provided < self.depth
-            && let Some((bid, buffer)) = shelf.provide(|| self.pool.acquire().ok())
-        {
-            #[cfg(linux_kernel)]
-            if self.datagrams == Shot::Multi {
-                udp::multishot::prepare(buffer);
-            }
-            self.ring.add(bid, buffer.as_mut_ptr(), self.len);
-            self.provided += 1;
+        if waker.is_some() && self.short && self.full && found == 0 {
+            // The receives that wait took each buffer that the budget paid for.
+            self.deepen(self.depth.saturating_mul(2));
+        }
+        self.fill(shelf, |selected| selected.pool.acquire().ok());
+        let short = self.provided < self.depth && (self.short || waker.is_some() && self.provided == 0);
+        if short {
+            self.buy(shelf, waker);
         }
         self.full = self.provided >= self.depth;
         if self.provided > found {
@@ -2198,31 +2204,78 @@ impl Selected {
                 if self.unused >= self.depth / 2 {
                     self.depth = (self.depth / 2).max(1);
                 }
-                (self.given, self.unused) = (0, u32::MAX);
+                (self.given, self.unused, self.short) = (0, u32::MAX, short);
             }
         }
     }
 
-    /// Pay for a wake only when this pool has a waiter. A racing return needs another turn.
+    /// Gives the buffers of `acquire` to the kernel ring, up to `depth` in the ring.
+    #[inline(always)]
+    fn fill(&mut self, shelf: &mut tcp::Shelf, mut acquire: impl FnMut(&mut Self) -> Option<Backing>) {
+        while self.provided < self.depth
+            && let Some((bid, buffer)) = shelf.provide(|| acquire(self))
+        {
+            #[cfg(linux_kernel)]
+            if self.datagrams == Shot::Multi {
+                udp::multishot::prepare(buffer);
+            }
+            self.ring.add(bid, buffer.as_mut_ptr(), self.len);
+            self.provided += 1;
+        }
+    }
+
+    /// Fills the ring with buffers that the budget of the pool pays for until their last view drops.
+    /// When the budget refuses, `waker` waits in its order.
+    #[cold]
+    #[inline(never)]
+    fn buy(&mut self, shelf: &mut tcp::Shelf, waker: Option<&core::task::Waker>) {
+        if !core::mem::replace(&mut self.short, true) {
+            // An earlier load set the depth. The receives that wait for bytes share one buffer.
+            self.depth = 1;
+        }
+        self.fill(shelf, |Self { pool, units, .. }| {
+            pool.acquire_extra(|budget, amount| {
+                let Some(waker) = waker else {
+                    return budget.reserve(amount).ok();
+                };
+                if units.is_none() {
+                    *units = Some(Box::into_pin(Box::try_new(budget.acquirer()).ok()?));
+                }
+                let cx = &mut Context::from_waker(waker);
+                match units.as_mut()?.as_mut().poll_acquire(cx, amount) {
+                    Poll::Ready(permit) => permit.ok(),
+                    Poll::Pending => None,
+                }
+            })
+        });
+    }
+
+    /// Whether the receives of `waiting` need another turn, because the ring has a buffer or the pool
+    /// a slot. Else the next returned slot wakes `waker`. A ring with no waiter pays for no wake.
     fn wait(&mut self, waiting: [bool; 2], waker: &core::task::Waker) -> bool {
         if waiting[usize::from(self.ring.group())] {
-            self.grow();
-            return self.pool.arm(waker) == Arm::Returned;
+            return self.provided > 0 || self.pool.arm(waker) == Arm::Returned;
         }
-        self.pool.disarm();
+        self.end_wait();
         false
     }
 
-    /// The ring holds at least `depth` buffers from now on, up to the whole pool.
-    fn deepen(&mut self, depth: u32) {
-        self.depth = self.depth.max(depth).min(self.identifiers);
+    /// Ends the wait for a slot and for units. A wait that stays blocks each later wait of the budget.
+    fn end_wait(&mut self) {
+        self.pool.disarm();
+        self.units = None;
     }
 
-    /// A receive found the kernel ring empty, or still waits after a refill: the ring holds two times
-    /// more buffers from now on. The other receives of the same burst change nothing until the refill.
+    /// The ring holds at least `depth` buffers from now on, up to the slots of the pool.
+    fn deepen(&mut self, depth: u32) {
+        self.depth = self.depth.max(depth).min(self.slots);
+    }
+
+    /// A receive found the kernel ring empty: the ring holds one more buffer from now on. A free slot costs
+    /// no budget. But the budget pays only for buffers that receives take ([`refill`](Self::refill)).
     fn grow(&mut self) {
-        if core::mem::take(&mut self.full) {
-            self.deepen(self.depth.saturating_mul(2));
+        if !self.short {
+            self.deepen(self.depth.saturating_add(1));
         }
     }
 }
@@ -2350,9 +2403,9 @@ pub struct Driver {
     /// The bytes that receives copied from the data that an abandoned receive left.
     copied: u64,
     selected: Option<Selected>,
-    /// The selected receives that found no free buffer, first in first, which wait until a slot of
-    /// the pool returns: at most one for each stream. It is outside `selected`, so the check of
-    /// each turn is one load and a branch. With no provided buffers, it has no room.
+    /// The selected receives that found no buffer, first in first ([`Starved`]): at most one for each
+    /// stream. It is outside `selected`, so the check of each turn is one load and a branch. With no
+    /// provided buffers, it has no room.
     starved: VecDeque<Starved>,
     /// What the driver found and applied when it started.
     report: Report,
@@ -2393,7 +2446,7 @@ pub struct Driver {
     /// ([`Driver::use_blocking`]), and the waker that its jobs wake.
     blocking: Option<crate::blocking::Submitter>,
     /// The waker that wakes this driver, also in a wait: of the jobs of [`Driver::use_blocking`],
-    /// and of the wait for a returned slot of the provided pool.
+    /// and of the waits for a slot and for units of the provided pool.
     waker: core::task::Waker,
     /// The operations that run on the blocking service, which each turn polls.
     jobs: Vec<OpId>,
@@ -2765,6 +2818,10 @@ impl Driver {
     /// receive then takes a buffer only when its data comes. A selected buffer comes back to the
     /// kernel when its last lease or view drops, on any thread, at the next turn.
     ///
+    /// When each slot is in use, the budget of the pool pays for further buffers of the size of a slot,
+    /// each until its last view drops ([`LocalPool::acquire_extra`]). A receive waits for a buffer only
+    /// when that budget has no room, or when the pool is in memory of its caller.
+    ///
     /// For example:
     ///
     /// ```no_run
@@ -2918,11 +2975,14 @@ impl Driver {
     #[inline(always)]
     fn begin_turn(&mut self) {
         self.take_requests();
-        if let Some(selected) = &mut self.selected {
-            selected.refill(&mut self.resources.shelf);
+        // While receives wait, `restart_starved` refills the rings.
+        if self.starved.is_empty()
+            && let Some(selected) = &mut self.selected
+        {
+            selected.refill(&mut self.resources.shelf, None);
             #[cfg(linux_kernel)]
             if let Some(regions) = &mut self.resources.regions {
-                regions.buffers.refill(&mut regions.shelf);
+                regions.buffers.refill(&mut regions.shelf, None);
             }
         }
     }
@@ -2960,7 +3020,10 @@ impl Driver {
         // A job can release a close, so the jobs come before the rest. The first look at a job also
         // registers the waker that its end wakes, so no wait can come before it.
         self.poll_jobs();
-        let mut more = self.attend_left();
+        // Not in `attend_left`: the tasks that run after a harvest first give their buffers back, and the
+        // harvest before this look tells how many buffers the last receives took.
+        let mut more = !self.starved.is_empty() && self.restart_starved();
+        more |= self.attend_left();
         // A completion can start a close or give the last release in this turn.
         let deadline = cfg_select! {
             linux_kernel => self.drain_detached(),
@@ -2979,23 +3042,19 @@ impl Driver {
     }
 
     /// Goes on with what an operation that ended left: the next poll of a child, the next step of a
-    /// file range or a pipe, a receive that waits for a buffer, the next operation of a direction or
-    /// of a file, and the next send of a queue. Each look is inline, and the work after it is a call
-    /// of its own. Gives whether work remains for the next turn.
+    /// file range or a pipe, the next operation of a direction or of a file, and the next send of a
+    /// queue. Each look is inline, and the work after it is a call of its own. Gives whether work
+    /// remains for the next turn.
     #[inline(always)]
     fn attend_left(&mut self) -> bool {
-        let mut more = false;
         self.poll_again();
         // The end of a step starts the next send of its queue, so the steps come before the queues.
         #[cfg(unix)]
         self.send_files();
-        #[cfg(linux_kernel)]
-        if !self.stepping.is_empty() {
-            more |= self.step_pipes();
-        }
-        if !self.starved.is_empty() {
-            more |= self.restart_starved();
-        }
+        let more = cfg_select! {
+            linux_kernel => !self.stepping.is_empty() && self.step_pipes(),
+            _ => false,
+        };
         self.attend();
         #[cfg(movable_io)]
         if !self.following.is_empty() {
@@ -3233,6 +3292,7 @@ impl Driver {
                 self.complete_now(id, -ECANCELED);
             }
         }
+        self.end_buffer_waits();
         for index in 0..self.resources.slots.len() {
             let Some((resource, owned)) = self.resources.at(index) else {
                 continue;
@@ -3668,18 +3728,19 @@ impl Driver {
         tcp::after(&mut self.resources, &mut self.pending, tag.resource);
     }
 
-    /// Restart waits in order within each ring. A full stream pool must not block a UDP reader.
+    /// Restart waits in order within each ring. A full stream pool must not block a UDP reader. Gives
+    /// whether the next turn can restart more of them.
     #[cold]
     #[inline(never)]
     fn restart_starved(&mut self) -> bool {
         let Some(selected) = self.selected.as_mut() else {
             return false;
         };
-        selected.refill(&mut self.resources.shelf);
+        selected.refill(&mut self.resources.shelf, Some(&self.waker));
         let mut room = [selected.provided, 0];
         #[cfg(linux_kernel)]
         if let Some(regions) = &mut self.resources.regions {
-            regions.buffers.refill(&mut regions.shelf);
+            regions.buffers.refill(&mut regions.shelf, Some(&self.waker));
             room[1] = regions.buffers.provided;
             // Another socket can keep the worker busy while every waiter still lacks a slot.
             if let Some(waiting) = regions.waiting
@@ -3737,7 +3798,24 @@ impl Driver {
             regions.waiting = Some(waiting);
             full |= regions.buffers.wait(waiting, &self.waker);
         }
+        if full {
+            // A receive that finds no byte leaves its buffer in the ring. So the kernel takes these
+            // receives before the next turn counts the buffers for the ones that still wait.
+            self.attend();
+            drop(self.queue.submit(0));
+        }
         full
+    }
+
+    /// Ends the waits for a buffer of both rings: no receive waits for one now.
+    fn end_buffer_waits(&mut self) {
+        if let Some(selected) = &mut self.selected {
+            selected.end_wait();
+        }
+        #[cfg(linux_kernel)]
+        if let Some(regions) = &mut self.resources.regions {
+            regions.buffers.end_wait();
+        }
     }
 
     /// Submits the running receive `id` again, after a wait for a free buffer. Gives `false`, and
@@ -3765,14 +3843,8 @@ impl Driver {
         if let Some(regions) = &mut self.resources.regions {
             regions.waiting = None;
         }
-        if self.starved.is_empty()
-            && let Some(selected) = self.selected.as_mut()
-        {
-            selected.pool.disarm();
-            #[cfg(linux_kernel)]
-            if let Some(regions) = &mut self.resources.regions {
-                regions.buffers.pool.disarm();
-            }
+        if self.starved.is_empty() {
+            self.end_buffer_waits();
         }
         true
     }
@@ -4182,8 +4254,8 @@ impl Driver {
             selected.grow();
         }
         // A receive that found no free buffer, or a batch whose first receive found none, waits
-        // until a slot of the pool returns, with no result. A cancel ends it, and a receive whose
-        // cancel came first ends with the cancel.
+        // until the ring has one, with no result. A cancel ends it, and a receive whose cancel came
+        // first ends with the cancel.
         if event.result == -tcp::ENOBUFS && !event.more {
             let mut cancelled = false;
             slot.update(id, |held| cancelled = held.as_ref().is_some_and(|held| held.cancelled));
@@ -4238,9 +4310,8 @@ impl Driver {
         if owned.directions.received(bid, result, more, shelf) {
             self.pending.push(resource);
         } else if owned.directions.starves(result, more) {
-            // The receive that waits waits on for a returned slot, and the home arms the multishot
-            // receive again then. A local reader must wake on a returned slot. Waking now would
-            // rearm an empty ring.
+            // The receive waits on until the ring has a buffer. The home then arms the multishot
+            // receive again, and a local reader wakes. A wake now would arm it on an empty ring.
             self.resources.starve(&mut self.starved, Starved::Multishot(resource));
             self.resources.in_flight -= 1;
             return;
@@ -4638,6 +4709,8 @@ impl Drop for Driver {
             }
         }
         signal::end(&self.signals);
+        // Before the leaks below: a leaked wait keeps its place in the order of the budget.
+        self.end_buffer_waits();
         #[cfg(linux_kernel)]
         if let Some(regions) = self.resources.regions.take() {
             if busy {

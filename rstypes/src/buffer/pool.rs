@@ -99,6 +99,9 @@ const MOVES: usize = 0;
 pub struct Pool {
     /// The shared state. The pool keeps it until its drop, which frees it when no slot is in use.
     shared: NonNull<Shared>,
+    /// The budget and the slot layout of a pool in the global allocator, for
+    /// [`acquire_extra`](Self::acquire_extra).
+    extra: Option<(Budget, Layout)>,
 }
 
 /// The memory and the slots of a pool. Its pool frees it, or the last slot that returns after the
@@ -408,7 +411,14 @@ impl Pool {
     /// each allocation of the pool to `budget` before it allocates: all of the slots at their
     /// rounded size, their entries, and its shared state.
     pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolError> {
-        Self::new_in(budget, slots, slot, Global)
+        Self::global(budget, slots, slot, MOVES)
+    }
+
+    /// Makes a pool in the global allocator, for the home thread `home`.
+    fn global(budget: &Budget, slots: NonZeroU32, slot: Layout, home: usize) -> Result<Self, PoolError> {
+        let mut pool = Self::make(paid_by(budget), slots, slot, allocated(Global), home)?;
+        pool.extra = Some((budget.clone(), slot));
+        Ok(pool)
     }
 
     /// Makes a pool as [`new`](Self::new) does, with all of its slots in one block from
@@ -425,7 +435,7 @@ impl Pool {
         slot: Layout,
         allocator: A,
     ) -> Result<Self, PoolError> {
-        Self::make(budget, slots, slot, allocated(allocator), MOVES)
+        Self::make(paid_by(budget), slots, slot, allocated(allocator), MOVES)
     }
 
     /// Makes a pool as [`new`](Self::new) does, with its slots in the block of `arena`, which
@@ -438,14 +448,14 @@ impl Pool {
     /// As for [`new`](Self::new), and [`PoolError::Layout`] for a block that is too small or
     /// that does not have the alignment of `slot`.
     pub fn with_arena<A: Arena>(budget: &Budget, slots: NonZeroU32, slot: Layout, arena: A) -> Result<Self, PoolError> {
-        Self::make(budget, slots, slot, charged(arena), MOVES)
+        Self::make(paid_by(budget), slots, slot, charged(arena), MOVES)
     }
 
-    /// Makes a pool of the slots that `own` gives, for the home thread `home`. `own` gives the
-    /// size of its owner and whether the pool charges the arena, and then the owner of an arena of
-    /// the layout of the slots.
+    /// Makes a pool of the slots that `own` gives, for the home thread `home`. `pay` gives the permit
+    /// of the units of the pool. `own` gives the size of its owner and whether the pool charges the
+    /// arena, and then the owner of an arena of the layout of the slots.
     fn make<F: FnOnce(Layout) -> Owned>(
-        budget: &Budget,
+        pay: impl FnOnce(u64) -> Result<Permit, PoolError>,
         slots: NonZeroU32,
         slot: Layout,
         (owner_size, charges_arena, own): (usize, bool, F),
@@ -480,7 +490,7 @@ impl Pool {
             .and_then(|size| size.checked_add(size_of::<Shared>()))
             .and_then(|size| u64::try_from(size).ok())
             .ok_or(PoolError::Layout)?;
-        let charge = budget.reserve(charge).map_err(PoolError::Budget)?;
+        let charge = pay(charge)?;
 
         let counts = filled(count, |_| AtomicU64::new(0))?;
         // At first, each slot is free at the home, and the first slot comes first. No index is
@@ -510,6 +520,7 @@ impl Pool {
         .map_err(|_| PoolError::Allocation)?;
         Ok(Self {
             shared: NonNull::from(Box::leak(shared)),
+            extra: None,
         })
     }
 
@@ -550,6 +561,43 @@ impl Pool {
             self.take_returned()?;
         }
         Ok(self.pop())
+    }
+
+    /// Gives a buffer that is not a slot, for a home that finds no free slot: one allocation with the
+    /// layout of a slot. `pay` gets the budget of the pool and the units of the buffer, and gives
+    /// their permit or refuses. After the last view of the buffer drops, its memory goes back to the
+    /// allocator, and its units go back to the budget.
+    ///
+    /// Gives `None` when `pay` or the allocator refuses, and for a pool in memory of the caller
+    /// ([`new_in`](Self::new_in), [`with_arena`](Self::with_arena)).
+    ///
+    /// ```
+    /// # extern crate rstypes as rsasync;
+    /// use core::alloc::Layout;
+    /// use core::num::{NonZeroU32, NonZeroU64};
+    ///
+    /// use rsasync::buffer::Pool;
+    /// use rsasync::capacity::Budget;
+    ///
+    /// let budget = Budget::new(NonZeroU64::new(64 * 1024).unwrap());
+    /// let mut pool = Pool::new(&budget, NonZeroU32::MIN, Layout::new::<[u8; 1024]>()).unwrap();
+    /// let slot = pool.acquire().unwrap();
+    /// let free = budget.available();
+    ///
+    /// // The only slot is in use, so the budget pays for one more buffer until it drops.
+    /// assert!(pool.acquire().is_err());
+    /// let extra = pool.acquire_extra(|budget, units| budget.reserve(units).ok()).unwrap();
+    /// assert!(budget.available() < free - 1024);
+    /// drop(extra);
+    /// assert_eq!(budget.available(), free);
+    /// # drop(slot);
+    /// ```
+    pub fn acquire_extra(&self, pay: impl FnOnce(&Budget, u64) -> Option<Permit>) -> Option<Backing> {
+        let (budget, slot) = self.extra.as_ref()?;
+        let pay = |units| pay(budget, units).ok_or(PoolError::Allocation);
+        // The buffer is the only slot of a pool that ends here, so its last view frees that pool.
+        let mut pool = Self::make(pay, NonZeroU32::MIN, *slot, allocated(Global), MOVES).ok()?;
+        pool.acquire().ok()
     }
 
     /// Takes the return stack as the free list of the home, or refuses when the stack is empty. It
@@ -700,6 +748,11 @@ impl Pool {
     }
 }
 
+/// The charge of a pool to `budget`, for [`Pool::make`].
+fn paid_by(budget: &Budget) -> impl FnOnce(u64) -> Result<Permit, PoolError> {
+    |units| budget.reserve(units).map_err(PoolError::Budget)
+}
+
 /// The owner of an arena that [`Pool::make`] keeps, or the refusal of the pool.
 type Owned = Result<Box<dyn Arena>, PoolError>;
 
@@ -824,7 +877,7 @@ pub struct LocalPool {
 impl LocalPool {
     /// Makes a pool of the current thread, as [`Pool::new`] does.
     pub fn new(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<Self, PoolError> {
-        Self::new_in(budget, slots, slot, Global)
+        Pool::global(budget, slots, slot, crate::sync::thread()).map(Self::from)
     }
 
     /// Makes a pool of the current thread, as [`Pool::new_in`] does.
@@ -834,10 +887,14 @@ impl LocalPool {
         slot: Layout,
         allocator: A,
     ) -> Result<Self, PoolError> {
-        Ok(Self {
-            pool: Pool::make(budget, slots, slot, allocated(allocator), crate::sync::thread())?,
-            _home: PhantomData,
-        })
+        Pool::make(
+            paid_by(budget),
+            slots,
+            slot,
+            allocated(allocator),
+            crate::sync::thread(),
+        )
+        .map(Self::from)
     }
 
     /// Makes a pool of the current thread, as [`Pool::with_arena`] does.
@@ -846,16 +903,18 @@ impl LocalPool {
     ///
     /// As for [`Pool::with_arena`].
     pub fn with_arena<A: Arena>(budget: &Budget, slots: NonZeroU32, slot: Layout, arena: A) -> Result<Self, PoolError> {
-        Ok(Self {
-            pool: Pool::make(budget, slots, slot, charged(arena), crate::sync::thread())?,
-            _home: PhantomData,
-        })
+        Pool::make(paid_by(budget), slots, slot, charged(arena), crate::sync::thread()).map(Self::from)
     }
 
     /// Gives a free slot as an exclusive backing, as [`Pool::acquire`] does.
     #[inline]
     pub fn acquire(&mut self) -> Result<Backing, PoolEmpty> {
         self.home().acquire()
+    }
+
+    /// Gives a buffer that is not a slot, as [`Pool::acquire_extra`] does.
+    pub fn acquire_extra(&self, pay: impl FnOnce(&Budget, u64) -> Option<Permit>) -> Option<Backing> {
+        self.pool.acquire_extra(pay)
     }
 
     /// Asks the next return of a slot to wake `waker` one time, as [`Pool::arm`] does.
