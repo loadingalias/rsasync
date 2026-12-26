@@ -23,7 +23,7 @@ The [file system table](files.md#file-systems) gives the results for space alloc
 For a socket you already own, use [datagram I/O](datagram-io.md).
 The [I/O trait adapters](io-traits.md) for TCP streams and files and the [event hook](hook.md) are optional features on Linux, macOS and Windows.
 A [replay](testing.md) of a test runs on Linux and macOS, over readiness and sockets in memory.
-Linux also supports [kernel TLS](kernel-tls.md) and [packet steering](packet-steering.md) through optional features.
+Linux also supports [kernel TLS](kernel-tls.md), [packet steering](packet-steering.md) and [AF_XDP](af-xdp.md) through optional features.
 
 ## Evidence today
 
@@ -70,7 +70,7 @@ Select one group at a time. For example, on macOS, run the disk images in sequen
 cargo xtask test --run-ignored ignored-only -E 'test(driver::file::tests::on_)' -j 1 --no-fail-fast
 ```
 
-The optional [packet steering](packet-steering.md) tests need a private network namespace and BPF privileges.
+The optional [packet steering](packet-steering.md) and [AF_XDP](af-xdp.md) tests need root. Run each one in its own network namespace.
 On Linux, load the module of [kernel TLS](kernel-tls.md) before the default run: `sudo modprobe tls`.
 The refusal test of kernel TLS needs an unprivileged process with the `tls` module absent at run time.
 A test outside the selected group counts as skipped.

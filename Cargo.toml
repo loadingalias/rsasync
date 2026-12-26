@@ -35,6 +35,9 @@ movable = ["local"]
 # kernel then seals and opens the records, an exception of the dependency contract of the family, so
 # the feature is off by default. It has no effect on another target.
 ktls = ["driver", "rssocket?/ktls"]
+# Whole packets of a network interface on Linux: the AF_XDP sockets of `rsasync::xdp`, and the packet
+# programs of `rsasync::bpf`. It has no effect on another target.
+xdp = ["driver", "rssocket?/xdp"]
 # The instrumentation hook of `rsasync::hook`: the events of the runtime for one consumer of the
 # process. Without it, the runtime has no hook code.
 hook = ["local"]
@@ -95,6 +98,10 @@ rscrypto = { workspace = true, features = ["alloc", "aes-gcm", "chacha20poly1305
 [[test]]
 name = "replay"
 required-features = ["replay", "movable", "hook"]
+
+[[test]]
+name = "xdp"
+required-features = ["xdp"]
 
 # The measurement of the poll budget of a local owner, with no other crate.
 [[bench]]

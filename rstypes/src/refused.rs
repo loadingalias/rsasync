@@ -6,24 +6,26 @@ use core::sync::SyncView;
 
 /// A refused call: the reason, and the value that the caller gave, which it gets back.
 ///
-/// Each module names it with its own reason: [`task::SpawnRefused`](crate::task::SpawnRefused) for a
-/// future, `driver::Refused` for the buffer or the resource of an operation, and `blocking::Refused`
-/// for a job.
+/// Each module names it with its own reason: `task::SpawnRefused` for a future, `driver::Refused` for
+/// the buffer or the resource of an operation, and `blocking::Refused` for a job.
 ///
 /// It is `Sync` for each value, so `?` turns the refusal of a `Send` value into a
 /// `Box<dyn Error + Send + Sync>`:
 ///
 /// ```
+/// # extern crate rstypes as rsasync;
 /// use std::cell::Cell;
 /// use std::error::Error;
+/// use std::io::ErrorKind;
 ///
-/// use rsasync::task;
+/// use rsasync::Refused;
 ///
-/// // The `Cell` makes the future `Send` and not `Sync`.
+/// // The `Cell` is `Send` and not `Sync`.
 /// fn start(seen: Cell<u32>) -> Result<(), Box<dyn Error + Send + Sync>> {
-///     let _task = task::spawn_local(async move { seen.set(seen.get() + 1) })?;
-///     Ok(())
+///     Refused::err(std::io::Error::from(ErrorKind::ResourceBusy), seen)?
 /// }
+///
+/// assert_eq!(start(Cell::new(0)).unwrap_err().to_string(), "refused: resource busy");
 /// ```
 pub struct Refused<T, R> {
     reason: R,
@@ -32,7 +34,7 @@ pub struct Refused<T, R> {
 
 impl<T, R> Refused<T, R> {
     /// A refusal with `reason` that gives `value` back.
-    pub(crate) const fn new(reason: R, value: T) -> Self {
+    pub const fn new(reason: R, value: T) -> Self {
         Self {
             reason,
             value: SyncView::new(value),
@@ -42,7 +44,7 @@ impl<T, R> Refused<T, R> {
     /// The refusal as the result of its call. A spawn gives its future to this call, and to no
     /// literal of its own: in a debug build, the literal after another call holds two copies of the
     /// future in the frame of the spawn, and this call one.
-    pub(crate) fn err<O>(reason: R, value: T) -> Result<O, Self> {
+    pub fn err<O>(reason: R, value: T) -> Result<O, Self> {
         Err(Self::new(reason, value))
     }
 
@@ -62,8 +64,7 @@ impl<T, R> Refused<T, R> {
     }
 
     /// The refusal with `wrap` applied to its value.
-    #[cfg(any(local_io, all(io_driver, unix)))]
-    pub(crate) fn map<U>(self, wrap: impl FnOnce(T) -> U) -> Refused<U, R> {
+    pub fn map<U>(self, wrap: impl FnOnce(T) -> U) -> Refused<U, R> {
         Refused::new(self.reason, wrap(self.value.into_inner()))
     }
 }

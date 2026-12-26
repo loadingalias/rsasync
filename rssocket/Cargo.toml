@@ -18,6 +18,8 @@ default = ["std"]
 std = []
 # Linux packet steering on sockets and interfaces that the caller owns.
 bpf = ["std"]
+# Linux AF_XDP sockets: whole packets of one queue of an interface, past the network stack.
+xdp = ["bpf", "dep:rstypes"]
 # On macOS, `udp::send_batch` and `udp::recv_batch` use one system call for the batch: the private calls
 # `sendmsg_x` and `recvmsg_x`. It has no effect on another target, so iOS never builds them.
 macos-private-batch = ["std"]
@@ -26,6 +28,9 @@ macos-private-batch = ["std"]
 # opens the records, an exception of the dependency contract of the family, so the feature is off by
 # default, and the feature graph of a build shows its absence. It has no effect on another target.
 ktls = ["std"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rstypes = { path = "../rstypes", version = "=0.1.0-alpha.3", default-features = false, optional = true }
 
 # The tests of datagram I/O through a socket that Tokio owns.
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "windows"))'.dev-dependencies]

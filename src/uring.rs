@@ -31,15 +31,13 @@ mod table_tests;
 pub(crate) mod tests;
 
 #[cfg(linux_kernel)]
-use core::ffi::{c_int, c_long, c_void};
-#[cfg(linux_kernel)]
-use core::mem::size_of;
-#[cfg(linux_kernel)]
-use core::ptr::{self, NonNull};
-#[cfg(linux_kernel)]
-use core::sync::atomic::{AtomicU32, Ordering};
-#[cfg(linux_kernel)]
-use core::time::Duration;
+use core::{
+    ffi::{c_long, c_void},
+    marker::PhantomData,
+    ptr,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
 use std::io;
 #[cfg(target_vendor = "apple")]
 use std::os::fd::RawFd;
@@ -60,9 +58,9 @@ use rssocket::sys::{WsaBuf as Region, WsaMsg as Message};
 pub(crate) use buffers::{BufferRing, Group, REGIONS};
 pub(crate) use sys::{Cqe, Sqe};
 
-#[cfg(linux_kernel)]
-use crate::driver::Issuers;
 use crate::table::Event;
+#[cfg(linux_kernel)]
+use {crate::driver::Issuers, rssocket::Mapping};
 
 /// The setup flags of a ring of [`Issuers::Owner`]. A ring of [`Issuers::Any`] has only
 /// `IORING_SETUP_CQSIZE`: the kernel refuses `IORING_SETUP_TASKRUN_FLAG` with no deferred or
@@ -643,15 +641,11 @@ impl Sqe {
     }
 }
 
-/// A shared mapping of a ring descriptor. It unmaps on drop. On macOS and Windows, it is only the
-/// memory of a buffer ring that no kernel ring reads, and it frees on drop.
+/// The memory of a buffer ring that no kernel ring reads. It frees on drop.
+#[cfg(not(linux_kernel))]
 #[derive(Debug)]
 struct Mapping {
     base: core::ptr::NonNull<u8>,
-    #[cfg(linux_kernel)]
-    len: usize,
-    /// The layout of the allocation, which its release needs.
-    #[cfg(not(linux_kernel))]
     layout: core::alloc::Layout,
 }
 
@@ -674,6 +668,11 @@ impl Mapping {
             layout,
         })
     }
+
+    /// The address of the first byte.
+    const fn base(&self) -> core::ptr::NonNull<u8> {
+        self.base
+    }
 }
 
 #[cfg(not(linux_kernel))]
@@ -685,52 +684,6 @@ impl Drop for Mapping {
         // SAFETY: `anonymous` allocated `base` from `Global` with `layout`, and no reference into
         // it outlives its owner.
         unsafe { alloc::alloc::Global.deallocate(self.base, self.layout) };
-    }
-}
-
-#[cfg(linux_kernel)]
-impl Mapping {
-    /// A shared mapping of the ring descriptor `fd`.
-    fn new(fd: &OwnedFd, len: usize, offset: i64) -> io::Result<Self> {
-        Self::map(len, sys::MAP_SHARED | sys::MAP_POPULATE, fd.as_raw_fd(), offset)
-    }
-
-    /// New zero memory of `len` bytes that starts at a page boundary.
-    fn anonymous(len: usize) -> io::Result<Self> {
-        Self::map(len, sys::MAP_PRIVATE | sys::MAP_ANONYMOUS, -1, 0)
-    }
-
-    #[expect(unsafe_code, reason = "a new mapping changes no memory that Rust code uses")]
-    fn map(len: usize, flags: c_int, fd: RawFd, offset: i64) -> io::Result<Self> {
-        // SAFETY: with no requested address, the kernel puts the mapping in unused address space,
-        // so the call changes no memory that Rust code uses.
-        let base = unsafe {
-            sys::mmap(
-                ptr::null_mut(),
-                len,
-                sys::PROT_READ | sys::PROT_WRITE,
-                flags,
-                fd,
-                offset,
-            )
-        };
-        // `MAP_FAILED` is the address `-1`.
-        if base.addr() == usize::MAX {
-            return Err(io::Error::last_os_error());
-        }
-        NonNull::new(base.cast())
-            .map(|base| Self { base, len })
-            .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
-    }
-}
-
-#[cfg(linux_kernel)]
-impl Drop for Mapping {
-    #[expect(unsafe_code, reason = "the mapping ends with its owner")]
-    fn drop(&mut self) {
-        // SAFETY: `base` and `len` are a mapping that `new` made, and no reference into it outlives
-        // its owner. The kernel keeps the ring until the last mapping and the descriptor close.
-        unsafe { sys::munmap(self.base.as_ptr().cast(), self.len) };
     }
 }
 
@@ -770,6 +723,8 @@ pub(crate) struct Ring {
     /// The clock of the absolute timeouts of the waits (`IORING_REGISTER_CLOCK`), or `None` before
     /// the probe and on a kernel with no absolute timeout, before Linux 6.12.
     clock: Option<crate::time::Suspend>,
+    /// Only the thread that made the ring submits to it.
+    _home: PhantomData<*const ()>,
 }
 
 #[cfg(linux_kernel)]
@@ -833,6 +788,7 @@ impl Ring {
             cq_given: 0,
             cq_seen: 0,
             clock: None,
+            _home: PhantomData,
         };
         // Queue position `i` names entry `i` for the life of the ring, so a push only moves the
         // tail. The kernel reads the array only at a submit.
@@ -872,7 +828,7 @@ impl Ring {
         // SAFETY: `index` is less than the number of entries in `sqes`. The entry is free: the
         // kernel copied each entry before `sq_taken` before it released that head, and it reads no
         // entry after the published tail.
-        unsafe { self.sqes.base.cast::<Sqe>().add(index).write(entry) };
+        unsafe { self.sqes.base().cast::<Sqe>().add(index).write(entry) };
         self.sq_pushed = self.sq_pushed.wrapping_add(1);
         Ok(())
     }
@@ -1246,7 +1202,7 @@ impl Ring {
         // word of `struct io_rings` and each array entry at a multiple of 4 from the page-aligned
         // base. The mapping lives as long as `self`, and the kernel accesses the words only with
         // atomic operations.
-        unsafe { AtomicU32::from_ptr(self.rings.base.as_ptr().add(offset).cast()) }
+        unsafe { AtomicU32::from_ptr(self.rings.base().as_ptr().add(offset).cast()) }
     }
 
     /// The completion entry at the queue position `at`, which the kernel has published.
@@ -1257,7 +1213,7 @@ impl Ring {
         // from the 8-aligned offset `cqes`. The kernel wrote the entry before it released the tail
         // that `Completions` acquired, and it does not write the entry again before the head
         // passes it.
-        unsafe { self.rings.base.add(self.cqes).cast::<Cqe>().add(index).read() }
+        unsafe { self.rings.base().add(self.cqes).cast::<Cqe>().add(index).read() }
     }
 }
 

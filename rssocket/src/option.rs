@@ -49,7 +49,7 @@ macro_rules! values {
     };
 }
 
-values!(u8, i32, u32, u64, sys::Linger);
+values!(u8, i32, u32, u64, usize, sys::Linger);
 #[cfg(windows)]
 values!(sys::WsaProtocolInfoW);
 #[cfg(all(feature = "ktls", linux_kernel))]

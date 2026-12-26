@@ -26,6 +26,7 @@
 //! | `blocking` | Run blocking calls and compute jobs on a bounded number of threads |
 //! | `driver`, `udp` | Drive the I/O in a loop of your own, or do datagram I/O on any socket |
 //! | `ktls` | Let the Linux kernel seal and open the TLS records of a TCP stream |
+//! | `xdp`, `bpf` | Send and receive the packets of a Linux interface past its network stack, and steer them with a program |
 //! | `adapter` | Give a TCP stream or a file to a crate that needs the I/O traits of `futures-io` or Tokio |
 //! | `hook` | Take the events of the runtime, for example for traces and metrics |
 //! | `replay` | Run a test again from its seed, with simulated time and a simulated network |
@@ -45,6 +46,7 @@
 //! | `local` | `runtime`, `task`, and `local`. It turns on `driver` |
 //! | `movable` | `movable`, the movable workers of `runtime`, and the movable tasks of `task`. It turns on `local` |
 //! | `ktls` | `ktls`, and the kernel TLS calls of the TCP streams, on Linux. It turns on `driver` |
+//! | `xdp` | `xdp` and `bpf`, on Linux. It turns on `driver` |
 //! | `hook` | `hook` |
 //! | `replay` | `replay`, on Linux and macOS, for tests |
 //! | `futures-io`, `tokio-io` | `adapter`, with the traits of that crate |
@@ -141,8 +143,6 @@ pub mod once;
 // The cache hints of the driver and of the scheduler of a local owner.
 #[cfg(any(feature = "local", io_driver))]
 mod prefetch;
-#[cfg(feature = "std")]
-mod refused;
 mod sync;
 #[cfg_attr(
     not(io_driver),
@@ -192,10 +192,7 @@ mod uring;
 // compile error, not a module that hides the shared one.
 use rstypes::coop;
 #[doc(inline)]
-pub use rstypes::{buffer, capacity, time};
-
-#[cfg(feature = "std")]
-pub use refused::Refused;
+pub use rstypes::{Refused, buffer, capacity, time};
 
 // The datagram types of the UDP operations of the driver, and datagram I/O on any socket with no
 // driver, so that their users add no dependency on `rssocket`. They have the targets of the driver,
@@ -208,6 +205,11 @@ pub use rssocket::udp;
 #[cfg(ktls_io)]
 #[doc(inline)]
 pub use rssocket::ktls;
+
+// The packets of an interface, as above.
+#[cfg(xdp_io)]
+#[doc(inline)]
+pub use rssocket::{bpf, xdp};
 
 /// The doctest lane compiles and runs each example of the guides that its target and features have.
 #[cfg(all(doctest, unix))]
@@ -228,6 +230,8 @@ mod guides {
         #[cfg(feature = "hook")] "hook"
         #[cfg(feature = "tokio-io")] "io-traits"
         #[cfg(all(feature = "ktls", target_os = "linux"))] "kernel-tls"
+        #[cfg(all(feature = "xdp", target_os = "linux"))] "af-xdp"
+        #[cfg(all(feature = "xdp", target_os = "linux"))] "packet-steering"
         #[cfg(feature = "replay")] "testing"
     }
 }

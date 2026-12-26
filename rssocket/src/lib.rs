@@ -5,12 +5,16 @@
 //! - `udp` sends and receives datagrams with no wait, with segmentation offload, ECN, packet
 //!   information, and truncation.
 //! - `bpf`, with the `bpf` feature on Linux, attaches a packet program to a socket group or an interface.
+//! - `xdp`, with the `xdp` feature on Linux, sends and receives the packets of one queue of an
+//!   interface in frames that the process shares with the kernel (`AF_XDP`). Its buffers and its
+//!   budget are those of `buffer` and `capacity`, which the family shares.
 //! - `ktls`, with the `ktls` feature on Linux, installs the TLS 1.3 record layer of a TCP socket in
 //!   the kernel, and sends and receives records of a content type.
 //! - `SockAddrStorage`, `SockAddrInet`, `SockAddrIn`, and `SockAddrIn6` are the socket addresses
 //!   of the kernel, with their conversions to and from `SocketAddr`.
 //! - `option` reads and sets an option of a socket by the type of its value.
 //! - `Control` is the one encoding of the control messages, which a completion backend also uses.
+//! - `Mapping`, on Linux, is memory that the process shares with the kernel, such as a ring.
 //! - `sys` declares the socket calls, their message headers, and their control messages.
 //!
 //! The declarations, the addresses, and `Control` need only `core`. The calls need the `std`
@@ -30,52 +34,39 @@
 
 #![no_std]
 
+#[cfg(feature = "xdp")]
+extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "ios", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(socket_io)]
 mod addr;
-#[cfg(all(
-    feature = "bpf",
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "bpf", linux_kernel, target_os = "linux"))]
 pub mod bpf;
-#[cfg(all(feature = "ktls", linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "ktls", linux_kernel))]
 pub mod ktls;
-#[cfg(all(
-    feature = "std",
-    any(linux_kernel, target_os = "macos", target_os = "ios", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "std", linux_kernel))]
+mod mapping;
+#[cfg(all(feature = "std", socket_io))]
 pub mod option;
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "ios", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(socket_io)]
 pub mod udp;
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "ios"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(socket_io, unix))]
 mod unix;
-#[cfg(all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(socket_io, windows))]
 mod windows;
+#[cfg(all(feature = "xdp", linux_kernel, target_os = "linux"))]
+pub mod xdp;
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "ios", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(socket_io)]
 pub use addr::{AF_INET, AF_INET6, SaFamily, SockAddrIn, SockAddrIn6, SockAddrInet, SockAddrStorage};
-#[cfg(all(
-    any(linux_kernel, target_os = "macos", target_os = "ios"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "std", linux_kernel))]
+pub use mapping::Mapping;
+#[cfg(all(feature = "xdp", linux_kernel, target_os = "linux"))]
+pub use rstypes::{buffer, capacity};
+#[cfg(all(socket_io, unix))]
 pub use unix::{Control, sys};
-#[cfg(all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(socket_io, windows))]
 pub use windows::{Control, sys};
 
 /// The doctest lane compiles and runs each example of the guide.

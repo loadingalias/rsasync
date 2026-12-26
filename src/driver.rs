@@ -90,6 +90,8 @@ mod process;
 mod queue;
 #[cfg(unix)]
 mod range;
+#[cfg(unix)]
+mod readiness;
 #[cfg(all(movable_io, linux_kernel))]
 mod ready;
 mod signal;
@@ -172,6 +174,8 @@ pub use pipe::{PipeReader, PipeWriter};
 pub use process::{Child, ChildOptions, End, SignalChildError, Tree, Wait};
 #[cfg(unix)]
 pub use range::FileRange;
+#[cfg(unix)]
+pub use readiness::Readiness;
 pub use signal::{Escalation, Recv, Signal, SignalError, SignalStream};
 pub use tcp::{
     Accepted, Close, Closed, ReadHalf, Regions, SendCount, SendLimits, Socket, TcpListener, TcpOptions, TcpStream,
@@ -753,6 +757,9 @@ pub(crate) enum Payload {
     /// The step of a part of the send queue of a stream of the driver that goes alone.
     #[cfg(unix)]
     Part(range::PartSend),
+    /// The descriptor of a wait for readiness, which stays open until the wait ended.
+    #[cfg(unix)]
+    Descriptor { _fd: alloc::sync::Arc<OwnedFd> },
     /// What the drain of the send queue of a movable stream sends now, and that queue. The end of
     /// each send of the drain updates both ([`plain::drained`]).
     #[cfg(movable_io)]

@@ -103,6 +103,7 @@ Another driver checks ownership first and leaves the resource unchanged.
 | `Driver::wait_until(deadline, clock)` | Blocks as `wait()` does, but at most until `deadline`, an instant of the `NativeClock` `clock`. See [Wait until a deadline](#wait-until-a-deadline) |
 | The wake descriptor (`AsFd` of the driver) | Becomes readable when work comes: a completion, deferred work of the kernel, or a request or a wake from another thread. On io_uring, the first `as_fd()` registers it. Some kernels signal deferred work only one time; see [Drive it from another reactor](#drive-it-from-another-reactor) |
 | `Driver::block_on(future)` | Drives the driver until `future` gives its output, with one kernel entry for each wait. It applies the drain limits, and a wake of the future from another thread ends its wait |
+| `Driver::readable(&mut readiness)`, `Driver::writable(&mut readiness)` | Waits for the readiness of a [descriptor of another crate](io-traits.md#wait-for-a-descriptor-of-another-crate) |
 | `Driver::wake_handle()` | A `WakeHandle` that any thread can use to make the wake descriptor readable and to end a wait. A turn takes a wake that came before it |
 | `Driver::teardown()` | Cancels each running operation, drives until each terminal event, closes each resource, and reports the cancelled operations |
 

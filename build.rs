@@ -8,7 +8,7 @@ fn main() {
     if matches!(os.as_str(), "linux" | "android") {
         println!("cargo::rustc-cfg=linux_kernel");
     }
-    println!("cargo::rustc-check-cfg=cfg(io_driver, ktls_io, local_io, movable_io, adapter_io, replay_io)");
+    println!("cargo::rustc-check-cfg=cfg(io_driver, ktls_io, xdp_io, local_io, movable_io, adapter_io, replay_io)");
     if !cfg!(feature = "driver")
         || !matches!(os.as_str(), "linux" | "android" | "macos" | "ios" | "windows")
         || !matches!(arch.as_str(), "x86_64" | "aarch64")
@@ -18,6 +18,9 @@ fn main() {
     println!("cargo::rustc-cfg=io_driver");
     if cfg!(feature = "ktls") && matches!(os.as_str(), "linux" | "android") {
         println!("cargo::rustc-cfg=ktls_io");
+    }
+    if cfg!(feature = "xdp") && os == "linux" {
+        println!("cargo::rustc-cfg=xdp_io");
     }
     if os != "ios" && cfg!(feature = "local") {
         println!("cargo::rustc-cfg=local_io");

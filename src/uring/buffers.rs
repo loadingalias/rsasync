@@ -37,7 +37,7 @@ impl BufferRing {
     pub(crate) fn register(ring: &Ring, entries: u16, group: u16) -> io::Result<Self> {
         let memory = Mapping::anonymous(usize::from(entries) * sys::BUF_SIZE)?;
         let mut registration = sys::BufReg {
-            ring_addr: memory.base.as_ptr().addr() as u64,
+            ring_addr: memory.base().as_ptr().addr() as u64,
             ring_entries: u32::from(entries),
             bgid: group,
             flags: if group == REGIONS { sys::IOU_PBUF_RING_INC } else { 0 },
@@ -75,7 +75,7 @@ impl BufferRing {
 
     /// The start of the memory of the ring.
     pub(crate) fn base(&self) -> core::ptr::NonNull<u8> {
-        self.memory.base
+        self.memory.base()
     }
 
     /// Frees the memory of a ring of [`BufferRing::unregistered`], after its poller ended its use.
@@ -98,7 +98,7 @@ impl BufferRing {
     )]
     pub(crate) fn add(&mut self, bid: u16, address: *mut u8, len: u32) {
         let entry = usize::from(self.tail & (self.entries - 1)) * sys::BUF_SIZE;
-        let base = self.memory.base.as_ptr();
+        let base = self.memory.base().as_ptr();
         // SAFETY: the entry is in the mapping. The kernel reads no entry at or after the published
         // tail, so these writes race with no read. They do not touch the `resv` field, which is
         // the tail in the first entry. The address exposes its provenance, because the poller and
@@ -116,7 +116,7 @@ impl BufferRing {
     pub(crate) fn publish(&self) {
         // SAFETY: the tail is a `u16` at a 2-aligned offset of the page-aligned mapping, which
         // lives as long as `self`. The kernel reads it only with an acquire load.
-        let tail = unsafe { AtomicU16::from_ptr(self.memory.base.as_ptr().add(sys::BUF_RING_TAIL).cast()) };
+        let tail = unsafe { AtomicU16::from_ptr(self.memory.base().as_ptr().add(sys::BUF_RING_TAIL).cast()) };
         // Release: the kernel reads each added entry after its acquire of the tail.
         tail.store(self.tail, Ordering::Release);
     }

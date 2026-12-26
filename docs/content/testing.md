@@ -142,7 +142,8 @@ turns. The order of the tasks of one worker stays [the order of their wakes](sch
 - Only the threads that rsasync starts are a part of the replay. The wake of a `std::thread::spawn` thread is lost.
 - `std::time` and `std::thread::sleep` use the real time. Read a [`NativeClock`](clocks.md), and wait with `task::sleep`.
 - A `HashMap` of `std` has random keys, so its order can change the run. Use a `BTreeMap`, or a hasher with a fixed seed.
-- The files are real. Pipes, IPC streams, children, and signals are too, and the kernel selects when they are ready.
+- The files are real. Pipes, IPC streams, children, signals, and the descriptor of a `driver::Readiness` are too, and
+  the kernel selects when they are ready.
 - `TcpStream::into_fd` gives a descriptor with no connection. The replay has no kernel TLS and no packet steering, and a
   zero-copy send copies.
 - A replay runs the [epoll](epoll.md) or the [kqueue](kqueue.md) backend, so `Config::backend(Backend::IoUring)` is

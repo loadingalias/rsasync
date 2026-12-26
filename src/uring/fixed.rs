@@ -25,17 +25,6 @@ pub(crate) struct Pages {
     _charge: Permit,
 }
 
-#[expect(
-    unsafe_code,
-    clippy::non_send_fields_in_send_ty,
-    reason = "the mapping has no thread affinity and only pool slots access its bytes"
-)]
-// SAFETY: only the last owner unmaps the block. That owner can run on any thread.
-unsafe impl Send for Pages {}
-#[expect(unsafe_code, reason = "only pool slots access the mapped bytes")]
-// SAFETY: a shared reference gives the ring only the address and extent of the block.
-unsafe impl Sync for Pages {}
-
 struct Arena(Arc<Pages>);
 
 #[expect(unsafe_code, reason = "one pool divides the mapping into disjoint slots")]
@@ -43,8 +32,7 @@ struct Arena(Arc<Pages>);
 // through a loan or lease of the pool. Each owner keeps the mapping and its charge alive.
 unsafe impl buffer::Arena for Arena {
     fn memory(&self) -> NonNull<[u8]> {
-        let mapping = &self.0.mapping;
-        NonNull::slice_from_raw_parts(mapping.base, mapping.len)
+        self.0.mapping.memory()
     }
 }
 
@@ -71,8 +59,7 @@ impl FilePool {
             .size();
         let size = len.checked_add(arc_size::<Pages>()).ok_or(PoolError::Layout)?;
         let charge = budget.reserve(size as u64).map_err(PoolError::Budget)?;
-        let mapping =
-            Mapping::map(len, sys::MAP_ANONYMOUS | sys::MAP_SHARED, -1, 0).map_err(|_| PoolError::Allocation)?;
+        let mapping = Mapping::anonymous(len).map_err(|_| PoolError::Allocation)?;
         let pages = try_arc(Pages {
             mapping,
             _charge: charge,
@@ -85,7 +72,7 @@ impl FilePool {
     /// The whole pages, in bytes, that registration pins on success.
     #[must_use]
     pub fn mapped_bytes(&self) -> usize {
-        self.pages.mapping.len
+        self.pages.mapping.memory().len()
     }
 
     /// Gives the pool without pinning its pages.
@@ -97,9 +84,9 @@ impl FilePool {
 
 impl Ring {
     pub(crate) fn file_region(&self) -> Option<Range<u64>> {
-        let mapping = &self.fixed.as_ref()?.mapping;
-        let start = mapping.base.addr().get() as u64;
-        Some(start..start.checked_add(mapping.len as u64)?)
+        let memory = self.fixed.as_ref()?.mapping.memory();
+        let start = memory.addr().get() as u64;
+        Some(start..start.checked_add(memory.len() as u64)?)
     }
 
     pub(crate) fn registered(&self, bytes: &[u8]) -> bool {
@@ -108,10 +95,10 @@ impl Ring {
 
     #[expect(unsafe_code, reason = "the ring retains the registered mapping")]
     pub(crate) fn register_pool(&mut self, pool: FilePool) -> Result<Pool, FilePool> {
-        let mapping = &pool.pages.mapping;
+        let memory = pool.pages.mapping.memory();
         let mut region = Region {
-            iov_base: mapping.base.as_ptr().cast(),
-            iov_len: mapping.len,
+            iov_base: memory.as_ptr().cast(),
+            iov_len: memory.len(),
         };
         // SAFETY: the kernel copies one iovec during the call. The ring keeps the pages on success.
         let result = unsafe {

@@ -183,6 +183,9 @@
 //!     their waits, which hold no thread:
 //!     `waiting_receives_of_256_children_hold_no_kernel_worker_and_each_output_arrives_in_order` (Linux)
 //!     and `a_cancel_ends_a_waiting_pipe_receive_at_once_and_the_next_receive_gets_the_later_bytes`.
+//! - Readiness of a descriptor of the caller:
+//!   `the_waits_for_the_two_directions_of_a_socket_end_each_at_its_own_event` and
+//!   `a_wait_after_a_dropped_wait_ends_at_the_data`.
 //! - Child process
 //!   - Spawn and wait:
 //!     `a_child_exit_status_is_reported_once_with_no_sigchld_handler_and_no_helper_thread` and
@@ -726,6 +729,11 @@ mod operation {
         pipe::tests => a_half_close_of_a_pipe_writer_refuses_and_changes_nothing,
         #[cfg(linux_kernel)]
         pipe::tests => a_send_of_more_than_a_pipe_holds_ends_with_the_count_that_fits_and_holds_no_kernel_worker,
+        // Readiness of a descriptor of the caller.
+        #[cfg(unix)]
+        readiness::tests => the_waits_for_the_two_directions_of_a_socket_end_each_at_its_own_event,
+        #[cfg(unix)]
+        readiness::tests => a_wait_after_a_dropped_wait_ends_at_the_data,
         // Child process.
         #[cfg(unix)]
         process::tests => a_child_exit_status_is_reported_once_with_no_sigchld_handler_and_no_helper_thread,

@@ -3,6 +3,7 @@
 Use `rssocket::bpf` to attach a trusted eBPF program to a reuse-port group or a network interface.
 The program runs in the kernel. Your application supplies the instructions and owns the routing rules.
 The `bpf` feature is **opt-in, no default**. It needs no runtime, libbpf or C compiler.
+With the `xdp` feature, rsasync gives this module as `rsasync::bpf`.
 
 Before loading a network program, check the host policy and the `CAP_BPF` and `CAP_NET_ADMIN` capabilities.
 An AF_XDP socket also needs `CAP_NET_RAW`.
@@ -35,15 +36,16 @@ use rssocket::bpf::{Error, Instruction, Program, Xdp};
 
 pub fn attach(index: NonZeroU32, log: &mut [u8]) -> Result<OwnedFd, Error> {
     let instructions = [
-        Instruction { code: 0xb7, immediate: 2, ..Default::default() }, // r0 = XDP_PASS
-        Instruction { code: 0x95, ..Default::default() },              // exit
+        Instruction::new(0xb7, 0, 0, 2), // r0 = XDP_PASS
+        Instruction::new(0x95, 0, 0, 0), // exit
     ];
     Program { instructions: &instructions, license: c"GPL" }.xdp(index, Xdp::Generic, log)
 }
 ```
 
 `Xdp::Generic` runs in the network stack. `Xdp::Driver` requests native driver support and returns an error if unavailable.
-A redirect program selects the receive queue. Use `Sockets::Xsk` for the table of AF_XDP sockets.
+A redirect program gives packets to [AF_XDP sockets](af-xdp.md). Use `Sockets::Xsk` for their table.
+`SocketMap::redirect_udp(port)` gives the instructions for the datagrams of one port.
 
 ## Diagnose a refusal
 

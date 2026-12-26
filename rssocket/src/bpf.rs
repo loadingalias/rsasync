@@ -81,6 +81,19 @@ pub struct Instruction {
     pub immediate: i32,
 }
 
+impl Instruction {
+    /// The instruction with these fields, in their order.
+    #[must_use]
+    pub const fn new(code: u8, registers: u8, offset: i16, immediate: i32) -> Self {
+        Self {
+            code,
+            registers,
+            offset,
+            immediate,
+        }
+    }
+}
+
 /// A bounded kernel hash map. `K` and `V` count bytes. The program defines their encoding.
 #[derive(Debug)]
 pub struct Map<const K: usize, const V: usize>(OwnedFd);
@@ -105,12 +118,7 @@ impl<const K: usize, const V: usize> Map<K, V> {
     pub fn load(&self, dst: u8) -> [Instruction; 2] {
         // BPF_LD | BPF_DW | BPF_IMM, with BPF_PSEUDO_MAP_FD as the source.
         [
-            Instruction {
-                code: 0x18,
-                registers: 0x10 | dst,
-                offset: 0,
-                immediate: self.0.as_raw_fd(),
-            },
+            Instruction::new(0x18, 0x10 | dst, 0, self.0.as_raw_fd()),
             Instruction::default(),
         ]
     }
@@ -153,6 +161,59 @@ impl SocketMap {
     /// The two instructions to load this map into register `dst` of a program.
     pub fn load(&self, dst: u8) -> [Instruction; 2] {
         self.0.load(dst)
+    }
+
+    /// The instructions of an XDP program that gives each UDP datagram for `port` to a socket of
+    /// this table, a table of [`Sockets::Xsk`]. The socket is the one at the index of the receive
+    /// queue, and it gets the whole packet. All other packets go to the network stack: another
+    /// port or protocol, a queue with no socket, a VLAN tag, an IPv4 fragment, and an IP header
+    /// with an option or an extension. The program needs no GPL license.
+    #[must_use]
+    pub fn redirect_udp(&self, port: u16) -> [Instruction; 32] {
+        const ETHERTYPE_IPV4: u16 = 0x0800;
+        const ETHERTYPE_IPV6: u16 = 0x86dd;
+        const UDP: i32 = 17;
+        // The packet has its numbers in network order.
+        let network = |number: u16| i32::from(number.to_be());
+        let [table, high] = self.load(1);
+        let insn = Instruction::new;
+        [
+            insn(0xbf, 0x16, 0, 0), // r6 = the context
+            insn(0x61, 0x12, 0, 0), // r2 = the start of the packet
+            insn(0x61, 0x13, 4, 0), // r3 = its end
+            // IPv4 with a header of 20 bytes, and no fragment.
+            insn(0xbf, 0x24, 0, 0),
+            insn(0x07, 0x04, 0, 14 + 20 + 8),
+            insn(0x2d, 0x34, 24, 0), // too short: pass
+            insn(0x69, 0x25, 12, 0),
+            insn(0x15, 0x05, 9, network(ETHERTYPE_IPV6)),
+            insn(0x55, 0x05, 21, network(ETHERTYPE_IPV4)),
+            insn(0x71, 0x25, 14, 0), // the version and the length of the header
+            insn(0x55, 0x05, 19, 0x45),
+            insn(0x69, 0x25, 14 + 6, 0), // the flags and the offset of the fragment
+            insn(0x57, 0x05, 0, network(0x3fff)),
+            insn(0x55, 0x05, 16, 0),
+            insn(0x71, 0x25, 14 + 9, 0),  // r5 = the protocol
+            insn(0x69, 0x27, 14 + 22, 0), // r7 = the destination port
+            insn(0x05, 0x00, 5, 0),
+            // IPv6 with no extension header.
+            insn(0xbf, 0x24, 0, 0),
+            insn(0x07, 0x04, 0, 14 + 40 + 8),
+            insn(0x2d, 0x34, 10, 0), // too short: pass
+            insn(0x71, 0x25, 14 + 6, 0),
+            insn(0x69, 0x27, 14 + 42, 0),
+            // The socket of the queue, or the action XDP_PASS where the table has none.
+            insn(0x55, 0x05, 7, UDP),
+            insn(0x55, 0x07, 6, network(port)),
+            insn(0x61, 0x62, 16, 0), // r2 = the receive queue
+            table,
+            high,
+            insn(0xb7, 0x03, 0, 2),
+            insn(0x85, 0x00, 0, 51), // bpf_redirect_map
+            insn(0x95, 0x00, 0, 0),
+            insn(0xb7, 0x00, 0, 2), // XDP_PASS
+            insn(0x95, 0x00, 0, 0),
+        ]
     }
 }
 

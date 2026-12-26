@@ -13,17 +13,8 @@ use super::{Error, Instruction, Map, Program, SocketMap, Sockets, Xdp};
 use crate::option::set;
 use crate::sys;
 
-const fn insn(code: u8, registers: u8, offset: i16, immediate: i32) -> Instruction {
-    Instruction {
-        code,
-        registers,
-        offset,
-        immediate,
-    }
-}
-
 const PASS: Program<'static> = Program {
-    instructions: &[insn(0xb7, 0, 0, 2), insn(0x95, 0, 0, 0)], // return XDP_PASS
+    instructions: &[Instruction::new(0xb7, 0, 0, 2), Instruction::new(0x95, 0, 0, 0)], // return XDP_PASS
     license: c"GPL",
 };
 
@@ -40,7 +31,7 @@ fn a_load_without_network_privilege_returns_the_permission_refusal() {
 fn the_verifier_reports_an_unknown_instruction_in_the_supplied_log() {
     let invalid = Program {
         // Linux checks the final exit before it checks for unknown instructions.
-        instructions: &[insn(0xff, 0, 0, 0), insn(0x95, 0, 0, 0)],
+        instructions: &[Instruction::new(0xff, 0, 0, 0), Instruction::new(0x95, 0, 0, 0)],
         ..PASS
     };
     let mut log = [0; 4096];
@@ -124,6 +115,7 @@ fn a_route_change_at_capacity_moves_the_next_datagram_and_drop_detaches() {
     // Look up the worker for key 0, then use its socket. Drop on a miss or a failed selection.
     let [routes_fd, high] = routes.load(1);
     let [sockets_fd, upper] = sockets.load(2);
+    let insn = Instruction::new;
     let program = Program {
         license: c"GPL",
         instructions: &[

@@ -8,8 +8,8 @@ its recovery.
 - Match the type and its variant. The `Display` text and the Rust type path are not stable
   identities, so do not match them.
 - The name tells what you get. A `Refused` gives your value back with the `Reason`. `SpawnRefused`,
-  `driver::Refused` and `blocking::Refused` are one type, `rsasync::Refused`: `reason` gives the cause,
-  and `into_inner` gives your value back. A `Reason` tells why a call was refused. Each other error is
+  `driver::Refused`, `blocking::Refused` and `xdp::Refused` are one type, `rsasync::Refused`: `reason`
+  gives the cause, and `into_inner` gives your value back. A `Reason` tells why a call was refused. Each other error is
   an `Error`, or has the name of its call or of its state, such as `JoinError` and `Closed`.
 - A refusal keeps no new runtime charge.
   `TrySendError` and `SendError` hold the value of a send.

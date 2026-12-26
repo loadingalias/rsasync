@@ -24,8 +24,8 @@ Each Rust example is a whole program for `src/main.rs`, or a function. `cargo xt
 | Network | [TCP](tcp.md), [kernel TLS of a TCP stream](kernel-tls.md#use-kernel-tls-on-a-stream), [UDP](udp.md), [UDP receive buffers](udp.md#select-a-buffer-on-arrival) |
 | Files and local communication | [Files and durability](files.md), [IPC streams](ipc-streams.md), [pipes](pipes.md) |
 | Processes | [Child processes](processes.md), [signals](signals.md) |
-| Other crates | [Crates with the I/O traits of futures-io or Tokio](io-traits.md) |
-| Sockets you own | [Datagrams](datagram-io.md), [packet steering](packet-steering.md), [kernel TLS](kernel-tls.md) |
+| Other crates | [Crates with the I/O traits of futures-io or Tokio](io-traits.md), [a descriptor of another crate](io-traits.md#wait-for-a-descriptor-of-another-crate) |
+| Sockets you own | [Datagrams](datagram-io.md), [packet steering](packet-steering.md), [packets past the network stack](af-xdp.md), [kernel TLS](kernel-tls.md) |
 | Backends | [Linux io_uring](platform-support.md#the-io_uring-driver-on-linux), [epoll](epoll.md), [macOS kqueue](kqueue.md), [Windows IOCP and IoRing](iocp.md) |
 
 ## Test and inspect

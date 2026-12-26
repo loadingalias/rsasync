@@ -93,6 +93,18 @@ With `receive_buffers(None)`, the driver refuses each read with `Reason::Buffers
 
 A file that `Cache::Direct` opened refuses the operations of an adapter, because their buffers do not have the alignment of [direct I/O](files.md#direct-io).
 
+## Wait for a descriptor of another crate
+
+Some crates give you a descriptor and make the calls on it themselves, such as a netlink socket, a `timerfd`, or an
+[`AF_XDP` socket](af-xdp.md). On Linux, Android, macOS, and iOS, `driver::Readiness` waits for one in a local or a movable task:
+
+1. Set the descriptor to nonblocking.
+2. Make one `Readiness::new(&descriptor)?`. It owns a duplicate of the descriptor.
+3. Make the call of the crate. When it gives `WouldBlock`, wait with `readiness.readable()?.await??`. Then make the call again.
+
+`writable` waits for room in the same way. A `Readiness` has one wait at a time, so make one for each direction that waits
+at the same time. In [your own event loop](driver-only.md), wait with `driver.readable(&mut readiness)?`.
+
 ## Copies
 
 The traits lend the memory of the caller for one call only, and the kernel can use the buffer of an operation for a longer time.

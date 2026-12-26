@@ -1,35 +1,23 @@
-//! The io_uring declarations in use: three system calls, two mapping calls, and the kernel
-//! structures and constants of the ring.
+//! The io_uring declarations in use: three system calls, and the kernel structures and constants of
+//! the ring.
 //!
 //! Each item agrees with `include/uapi/linux/io_uring.h` of Linux 6.1 and of Linux 7.0, the kernel
 //! of Ubuntu 26.04. The system call numbers come from `include/uapi/asm-generic/unistd.h`
 //! (aarch64) and `arch/x86/entry/syscalls/syscall_64.tbl` (x86_64) of Linux 6.1, and they are the
-//! same on both. The mapping and error constants come from `include/uapi/asm-generic/mman.h`,
-//! `mman-common.h`, `errno-base.h`, and `errno.h`, which x86_64 and aarch64 both use. The flag of
-//! a write and the modes of `fallocate` in an entry come from `include/uapi/linux/fs.h` and
-//! `falloc.h`. The C library, glibc or musl, gives the calls.
+//! same on both. The error constants come from `include/uapi/asm-generic/errno-base.h` and
+//! `errno.h`, which x86_64 and aarch64 both use. The flag of a write and the modes of `fallocate` in
+//! an entry come from `include/uapi/linux/fs.h` and `falloc.h`. The C library, glibc or musl, gives
+//! the calls.
 
-use core::ffi::{c_int, c_long, c_void};
+use core::ffi::{c_int, c_long};
 use core::mem::{offset_of, size_of};
 
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
     /// `long syscall(long number, ...)`. It returns -1 and sets `errno` on failure.
     pub(super) fn syscall(number: c_long, ...) -> c_long;
-    /// `void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)`, with a
-    /// 64-bit `off_t` on both targets.
-    pub(super) fn mmap(
-        addr: *mut c_void,
-        length: usize,
-        prot: c_int,
-        flags: c_int,
-        fd: c_int,
-        offset: i64,
-    ) -> *mut c_void;
     /// `int getpagesize(void)` from the Linux C library (`unistd.h`).
     pub(super) fn getpagesize() -> c_int;
-    /// `int munmap(void *addr, size_t length)`.
-    pub(super) fn munmap(addr: *mut c_void, length: usize) -> c_int;
 }
 
 pub(super) const SYS_IO_URING_SETUP: c_long = 425;
@@ -42,13 +30,6 @@ pub(crate) const ENOSYS: i32 = 38;
 pub(super) const ETIME: i32 = 62;
 /// `EAGAIN` (`include/uapi/asm-generic/errno-base.h`): the call would wait.
 pub(super) const EAGAIN: i32 = 11;
-
-pub(super) const PROT_READ: c_int = 0x1;
-pub(super) const PROT_WRITE: c_int = 0x2;
-pub(super) const MAP_SHARED: c_int = 0x01;
-pub(super) const MAP_PRIVATE: c_int = 0x02;
-pub(super) const MAP_ANONYMOUS: c_int = 0x20;
-pub(super) const MAP_POPULATE: c_int = 0x00_8000;
 
 pub(super) const IORING_SETUP_CQSIZE: u32 = 1 << 3;
 pub(super) const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;

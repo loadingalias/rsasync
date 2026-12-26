@@ -64,6 +64,7 @@ Use `rsasync::movable` for the I/O of a movable task, and `rsasync::local` for t
 | `TcpListener`, `TcpStream`, `UdpSocket` | [`TcpListener`, `TcpStream`](tcp.md#use-tcp-from-a-movable-task), [`UdpSocket`](udp.md) | A call owns its buffer until it ends |
 | `UnixListener`, `UnixStream` | [`IpcListener`, `IpcStream`](ipc-streams.md) | They also work on Windows |
 | `tokio::fs::File` | [`File`](files.md) | Each read and write gives its offset |
+| `AsyncFd` | [`driver::Readiness`](io-traits.md#wait-for-a-descriptor-of-another-crate) | It owns a duplicate of the descriptor, so its constructor is safe |
 | `read_buf(&mut bytes)` | `stream.recv_selected()?.await??` | The driver gives a buffer when data comes, so an idle connection holds none |
 | `into_split()` | `stream.split()` | The halves borrow the stream, so one task runs both directions |
 | `write_all(&bytes)` | `stream.send_all(lease)?.await?.0?` | The driver sends the rest of a partial send itself. `stream.send(lease)` is one `write` |

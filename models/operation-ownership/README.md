@@ -291,7 +291,9 @@ with the multishot receive is outside the model (Limits). A send of each byte (`
 before its last are no terminal events: a completion that sent part of the bytes goes again with
 the rest (`tcp::sent_part`, `Driver::resend`), as the items of a multishot accept do. Its terminal
 event gives each byte, or part of them with a failure or a cancel, which are the `full` and `part`
-progress of the model, so its rules are those of a send. The place of a movable stream in the
+progress of the model, so its rules are those of a send. A wait of `driver::Readiness` (R607,
+`Driver::ready`) is an operation that names no memory: its payload keeps the descriptor open until the
+terminal event. The place of a movable stream in the
 readiness queue of its pool (R432, `driver::ready`) is no operation and names no memory. The last
 holder of the descriptor frees it (`Registration::remove`), so a close waits for no home, and an
 event of the earlier generation changes nothing (`wait::Mark`). A receive that waits for that
@@ -517,6 +519,7 @@ The model does not cover these items. Each one is outside the task, or a later t
   rings, and bundles. Positional file operations. A movable receive that waits for readiness
   (R429, R432): its mark has the loom model of `src/wait/explore.rs`, and the seat of the readiness
   queue has that of `src/task/pool/explore.rs`.
+- The frames of an `AF_XDP` socket (R607), which no driver runs. `tests/xdp.rs` checks who owns them.
 - The Windows IoRing, Registered I/O, and blocking-service rows of the terminal-event table have
   no profile of their own, and epoll and kqueue run under the io_uring profiles (the backend
   table of [Correspondence](#correspondence)). Their shapes are modeled shapes: a return
