@@ -185,7 +185,7 @@ that the kernel ran and that failed gives the `io::Error` of the kernel.
 | `SignalChildError::NoTree` | A tree call on a child with no process tree (`Tree::Alone`) | Spawn with `ChildOptions::tree(Tree::New)`, give a tree that your hook made with `Tree::Made`, or signal the child alone |
 | `SignalChildError::System(io::Error)` | The system refused the signal, for example a number that is not a signal | Read the `io::Error` |
 | `Incomplete` | An exact read ended before the end of its buffer | Continue at the offset of the read plus `Incomplete::read` |
-| `WriteFailed` | A send whose future dropped failed, so the framing of the stream is unknown | Close the stream. `WriteFailed::of` finds it in the `io::Error` of a send, and `WriteFailed::sent` gives the `SendCount` of the dropped sends (see [A failed write direction](tcp.md#a-failed-write-direction)) |
+| `WriteFailed` | A `send_all` failed after some bytes, or a send whose future dropped failed. So the framing of the stream is unknown | Close the stream. The `io::Error` has the kind of the kernel error. `WriteFailed::of` finds it there, and `WriteFailed::sent` gives the `SendCount` (see [A failed write direction](tcp.md#a-failed-write-direction)) |
 
 ## I/O trait adapters
 

@@ -720,9 +720,11 @@ impl From<Vec<Lease>> for Regions {
     }
 }
 
-/// The write direction of a stream failed, because a send whose future dropped failed, sent only
-/// part of its bytes, or was cancelled. The caller no longer knows the framing of its stream. It
-/// is the payload of the `io::Error` of a send: get it with [`WriteFailed::of`].
+/// The write direction of a stream failed: a [`Driver::send_all`] stopped after some bytes, or a send
+/// whose future dropped failed, sent only part of its bytes, or was cancelled. The caller no longer
+/// knows the framing of its stream. It is the payload of the `io::Error` of a send: get it with
+/// [`WriteFailed::of`]. That `io::Error` has the kind of the kernel error that ended the send, such
+/// as [`io::ErrorKind::ConnectionReset`], or `Other` when no error ended it.
 ///
 /// For example:
 ///
@@ -752,6 +754,8 @@ impl From<Vec<Lease>> for Regions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteFailed {
     sent: SendCount,
+    /// The error of the kernel that ended the send, or `None` after a partial send or a cancel.
+    error: Option<NonZeroI32>,
 }
 
 impl WriteFailed {
@@ -773,19 +777,31 @@ impl WriteFailed {
 impl fmt::Display for WriteFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.sent {
-            SendCount::Sent(sent) => write!(
-                f,
-                "the write direction failed after a dropped send, which sent {sent} bytes"
-            ),
-            SendCount::Unknown => f.write_str(
-                "the write direction failed after a dropped send, and the kernel gave no count of its bytes",
-            ),
-            SendCount::Settled => f.write_str("the write direction failed after a dropped send"),
+            SendCount::Sent(sent) => write!(f, "the write direction failed after {sent} bytes")?,
+            SendCount::Unknown => f.write_str("the write direction failed after an unknown count of bytes")?,
+            SendCount::Settled => f.write_str("the write direction failed at an earlier send")?,
         }
+        self.error.map_or(Ok(()), |error| {
+            write!(f, ": {}", io::Error::from_raw_os_error(error.get()))
+        })
     }
 }
 
 impl core::error::Error for WriteFailed {}
+
+impl From<WriteFailed> for io::Error {
+    fn from(failed: WriteFailed) -> Self {
+        let kind = failed.error.map_or(io::ErrorKind::Other, |error| {
+            Self::from_raw_os_error(error.get()).kind()
+        });
+        Self::new(kind, failed)
+    }
+}
+
+/// The error of the kernel in the result of an operation: none for a count and for a cancel.
+fn failure(result: i32) -> Option<NonZeroI32> {
+    NonZeroI32::new(result.saturating_neg()).filter(|error| error.get() > 0 && error.get() != ECANCELED)
+}
 
 /// What a close did, after each operation of its socket ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1753,8 +1769,8 @@ impl Directions {
         let head = &mut self.head;
         head.progress.regions -= 1;
         head.runs = false;
-        if result < 0 && result != -ECANCELED {
-            head.error = NonZeroI32::new(result.saturating_neg());
+        if let Some(error) = failure(result) {
+            head.error = Some(error);
             self.sent = Sent::Reported;
         }
         // With no send that runs, the regions of the queue wait.
@@ -1909,6 +1925,7 @@ impl Directions {
     pub(super) fn inherit(&mut self, earlier: &mut Self, kind: Kind) {
         if kind.writes() {
             (self.sent, self.unreported, self.counted) = (earlier.sent, earlier.unreported, earlier.counted);
+            self.head.error = earlier.head.error;
         } else {
             self.kept = earlier.kept.take();
         }
@@ -2016,8 +2033,8 @@ impl Directions {
         }
         head.progress.regions = queue.len();
         head.runs = false;
-        if result < 0 && result != -ECANCELED {
-            head.error = NonZeroI32::new(result.saturating_neg());
+        if let Some(error) = failure(result) {
+            head.error = Some(error);
             self.sent = Sent::Reported;
         }
         if head.progress.regions == 0 && self.sent == Sent::Queued {
@@ -2060,6 +2077,7 @@ impl Directions {
             Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Shutdown => {
                 if let Some(failed) = held.failed {
                     // The future did not take the failure: the next send gives it.
+                    self.head.error = failed.error;
                     match failed.sent {
                         SendCount::Sent(sent) => {
                             self.count_unreported(sent);
@@ -2082,6 +2100,7 @@ impl Directions {
                 };
                 let len = held.payload.sent_len();
                 self.count_unreported(sent);
+                self.head.error = self.head.error.or_else(|| failure(result));
                 #[cfg(target_os = "windows")]
                 if result == -sys::WSAECONNABORTED {
                     self.sent = Sent::Lost;
@@ -2203,7 +2222,10 @@ impl Directions {
                     #[cfg(target_os = "windows")]
                     Sent::Lost if !interest() => Some(-ECANCELED),
                     _ => {
-                        held.failed = Some(WriteFailed { sent: self.count() });
+                        held.failed = Some(WriteFailed {
+                            sent: self.count(),
+                            error: self.head.error,
+                        });
                         self.sent = Sent::Reported;
                         self.clear_unreported();
                         Some(0)
@@ -2370,9 +2392,7 @@ pub(crate) fn received(result: i32, held: &mut Held) -> Option<ReceivedBytes> {
 /// The output of a vectored send: the count of sent bytes, or the failure of the write direction,
 /// and the regions.
 pub(crate) fn sent_regions(result: i32, held: &mut Held) -> Option<(io::Result<usize>, Regions)> {
-    let sent = held
-        .failed
-        .map_or_else(|| count(result), |failed| Err(io::Error::other(failed)));
+    let sent = held.failed.map_or_else(|| count(result), |failed| Err(failed.into()));
     let Payload::Regions(regions) = core::mem::take(&mut held.payload) else {
         return None;
     };
@@ -2382,7 +2402,7 @@ pub(crate) fn sent_regions(result: i32, held: &mut Held) -> Option<(io::Result<u
 /// The output of a half-close: its result, or the failure of the write direction.
 pub(crate) fn shut(result: i32, held: &mut Held) -> Option<io::Result<()>> {
     Some(match held.failed {
-        Some(failed) => Err(io::Error::other(failed)),
+        Some(failed) => Err(failed.into()),
         None => count(result).map(|_| ()),
     })
 }
@@ -2401,32 +2421,31 @@ pub(crate) fn received_selected(result: i32, held: &mut Held) -> Option<io::Resu
 /// The output of a send: the count of sent bytes, or the failure of the write direction, and the
 /// lease.
 pub(crate) fn sent(result: i32, held: &mut Held) -> Option<(io::Result<usize>, Lease)> {
-    let sent = held
-        .failed
-        .map_or_else(|| count(result), |failed| Err(io::Error::other(failed)));
+    let sent = held.failed.map_or_else(|| count(result), |failed| Err(failed.into()));
     Some((sent, held.payload.take_lease()?))
 }
 
 /// The output of a send of each byte ([`Kind::SendAll`]): the count of the bytes that went, or the
 /// failure of the write direction, and the lease.
 pub(crate) fn sent_all(result: i32, held: &mut Held) -> Option<(io::Result<usize>, Lease)> {
-    let sent = held.failed.map_or_else(
-        || all_count(result, held.copied),
-        |failed| Err(io::Error::other(failed)),
-    );
+    let sent = held
+        .failed
+        .map_or_else(|| all_count(result, held.copied), |failed| Err(failed.into()));
     Some((sent, held.payload.take_lease()?))
 }
 
 /// The output of a send of each byte that ended with `result` after `went` bytes: the count of the
 /// bytes, which is each byte when `result` is 0, or the count that a cancel left. A failure after
-/// some bytes gives [`WriteFailed`] with their count, and else the error of the kernel.
+/// some bytes gives [`WriteFailed`] with their count and the error, and else the error of the kernel.
 fn all_count(result: i32, went: usize) -> io::Result<usize> {
     if result >= 0 || went > 0 && result == -ECANCELED {
         Ok(went)
     } else if went > 0 {
-        Err(io::Error::other(WriteFailed {
+        Err(WriteFailed {
             sent: SendCount::Sent(went),
-        }))
+            error: failure(result),
+        }
+        .into())
     } else {
         count(result)
     }

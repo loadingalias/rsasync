@@ -332,7 +332,7 @@ impl Driver {
 fn progress(result: i32, held: &mut Held) -> Option<io::Result<usize>> {
     Some(match held.failed {
         None => tcp::count(result),
-        Some(failed) => Err(io::Error::other(failed)),
+        Some(failed) => Err(failed.into()),
     })
 }
 

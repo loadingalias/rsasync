@@ -1787,8 +1787,8 @@ pub(in crate::driver) fn a_send_of_each_byte_sends_each_byte_also_after_its_drop
 }
 
 /// A send of each byte that a reset of the connection ends after some bytes gives the exact count
-/// of the bytes that went, in a [`WriteFailed`]. When its future dropped, the write direction fails,
-/// and the next send gives that count.
+/// of the bytes that went, in a [`WriteFailed`], and the kind of the kernel error. When its future
+/// dropped, the write direction fails, and the next send gives that count and that kind.
 #[cfg(unix)]
 pub(in crate::driver) fn a_send_of_each_byte_that_a_reset_ends_gives_the_count_of_the_bytes_that_went(
     backend: Backend,
@@ -1823,6 +1823,13 @@ pub(in crate::driver) fn a_send_of_each_byte_that_a_reset_ends_gives_the_count_o
             panic!("the send gives the count of the bytes that went: {failed}");
         };
         assert!(0 < went && went < 64 << 20, "the send sent all or nothing: {went}");
+        assert!(
+            matches!(
+                failed.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+            ),
+            "{failed:?}"
+        );
         let close = driver.close(stream).unwrap();
         drive(&mut driver, close).unwrap();
     }

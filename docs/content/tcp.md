@@ -134,8 +134,9 @@ kernel as it takes, and the driver sends the rest itself. Its future gives the l
 - After `cancel()`, the future gives the count of the bytes that went before the cancel took
   effect, or `ECANCELED` if none went.
 - If the stream fails after some bytes, for example at a reset of the peer, the future gives a
-  `WriteFailed` with the exact count of the bytes that went. If no byte went, it gives the error of
-  the kernel.
+  `WriteFailed` with the exact count of the bytes that went. Its `io::Error` has the kind of the
+  kernel error, such as `ErrorKind::ConnectionReset`. If no byte went, it gives the error of the
+  kernel.
 - A drop of the future does not stop the send. It runs on until each byte went or it failed, and
   the next send of the stream starts after it. If it fails, the write direction fails, and the next
   send gives the count, as [A failed write direction](#a-failed-write-direction) tells.
@@ -495,7 +496,8 @@ After a dropped send fails or sends only part of its bytes, you no longer know t
 stream. The next send does not submit. It gives an `io::Error` whose payload is `WriteFailed`, with
 `WriteFailed::sent()`: a `SendCount`, the count of the bytes that the dropped sends sent, from the
 first byte of the first send whose result no future took. Each later send gives `WriteFailed` with
-`SendCount::Settled`. Close the stream.
+`SendCount::Settled`. The kind of each of these errors is the kind of the kernel error that ended the
+dropped send, or `ErrorKind::Other` when no error ended it. Close the stream.
 
 | `SendCount` | Meaning for you |
 | --- | --- |
