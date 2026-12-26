@@ -13,6 +13,7 @@
 //!
 //! With `--connect-burst N`, groups of N slots start TCP connections at each scheduled instant.
 //! Each connection exchanges one unique 16-byte request. Latency includes the handshake and close.
+//! With `--rate saturate`, each slot connects again when its connection closes.
 //!
 //! The client uses epoll on Linux, kqueue on macOS and IOCP on Windows.
 //! One pacer per worker wakes each connection at its next instant.
@@ -107,8 +108,12 @@ impl Plan {
         {
             return Err("give at least one worker, a connection for each worker, a rate and a valid window".to_owned());
         }
-        if plan.rate.is_none() && (plan.bytes.is_none() || plan.per_stream != 0 || !plan.slice.is_zero()) {
-            return Err("use --rate saturate with --bytes and persistent streams without slices".into());
+        if plan.rate.is_none()
+            && (plan.bytes.is_none() && plan.connect_burst.is_none() || plan.per_stream != 0 || !plan.slice.is_zero())
+        {
+            return Err(
+                "use --rate saturate with --bytes or --connect-burst, and without --per-stream or slices".into(),
+            );
         }
         if let Some(bytes) = plan.bytes
             && (!(16..=4096).contains(&bytes) || plan.connect_burst.is_some())
@@ -330,7 +335,7 @@ struct Schedule {
     warm: u64,
     /// The end of the window, and of the schedule.
     end: u64,
-    /// The mean gap between two requests of one connection.
+    /// The mean gap between two requests of one connection, or 0 at saturation.
     mean: f64,
     /// The nanoseconds of each slice of the window, or 0 for no slices.
     slice: u64,
@@ -459,8 +464,12 @@ impl Connection {
                 .map_err(|error| format!("close: {error:?}"))?
                 .await
                 .map_err(|error| format!("close: {error:?}"))?;
-            self.reply(at, elapsed(self.schedule.start));
+            let now = elapsed(self.schedule.start);
+            self.reply(at, now);
             at = at.saturating_add(self.schedule.gap(&mut rng).max(1));
+            if self.schedule.mean == 0.0 {
+                at = at.max(now);
+            }
         }
         self.pacer.finish();
         Ok(())

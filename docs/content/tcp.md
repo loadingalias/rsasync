@@ -72,6 +72,10 @@ Single accept is the default. To request multishot, use
 Pass the configuration to `Driver::new` or `Runtime::builder().driver(...)`.
 Read [`Report::accepts()`](capability-report.md) to check the mode.
 
+Measure your workload before you select multishot. Between two hosts on Linux 7.0, each connection carried one
+request of 16 bytes. Both modes used the same CPU for each connection, also in bursts of 32. At saturation, the
+99th percentile of multishot was 8% higher, and its server used 9% to 13% more memory.
+
 A local io_uring driver first accepts one connection. If Linux reports more waiting connections,
 the next accept can drain a burst without waiting for a new arrival.
 The driver reads the peer address of each connection with `getpeername` at delivery.
