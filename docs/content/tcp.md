@@ -263,6 +263,9 @@ whose slots all wait for a release gives no slot, and the next send waits for a 
 - Close does not wait for a release. See [Close with a pending release](#close-with-a-pending-release).
 - Use ordinary sends for Unix-domain streams. On epoll, also use them for adopted TCP descriptors.
 - On `Reason::Unsupported`, take the payload with `into_inner()`. Use `send` or `send_vectored`.
+- `ENOMEM` on io_uring and `ENOBUFS` on epoll: the kernel took no byte, for example because the
+  locked memory of the user passes `RLIMIT_MEMLOCK` (8 MiB by default). Take the payload from
+  `release`. Use `send` or `send_vectored`.
 
 ### Close with a pending release
 

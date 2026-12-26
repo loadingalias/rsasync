@@ -3091,10 +3091,16 @@ pub(in crate::driver) fn zero_copy_stream_cancellation_before_submission_gives_t
 /// after the peer read the bytes that went.
 #[cfg(linux_kernel)]
 pub(in crate::driver) fn a_dropped_partial_zero_copy_send_fails_the_write_direction_with_its_count(backend: Backend) {
-    // Below the default locked-memory limit of 8 MiB, and above the largest send buffer of Linux.
-    const LEN: usize = 6 << 20;
+    // More than the buffers of both sockets hold. The tests share the 8 MiB of memory that Linux
+    // lets a user lock, so a larger send fails while other tests lock pages.
+    const LEN: usize = 1 << 20;
     let mut driver = suite::driver(Config::new().delivery(Delivery::Controlled), backend);
     let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    let options = TcpOptions {
+        send_buffer: Some(256 << 10),
+        ..TcpOptions::default()
+    };
+    driver.set_options(&stream, options).unwrap();
     let (send, release) = driver
         .send_zero_copy(&mut stream, Lease::from(numbered(0, LEN)))
         .unwrap();
