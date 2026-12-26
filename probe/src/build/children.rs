@@ -226,9 +226,9 @@ async fn start(polls: &Rc<Polls>, cpu: &mut Cpu) -> Result<(Waiting, u64)> {
     let elapsed = nanos(started.elapsed());
     cpu.end("spawn")?;
     let pid = child.id();
-    let input = child.stdin.take().ok_or("missing stdin")?;
-    let stdout = ready(child.stdout.take().ok_or("missing stdout")?, b'o', polls.clone()).await?;
-    let stderr = ready(child.stderr.take().ok_or("missing stderr")?, b'e', polls.clone()).await?;
+    let input = child.stdin.take().ok_or("missing stdin")??;
+    let stdout = ready(child.stdout.take().ok_or("missing stdout")??, b'o', polls.clone()).await?;
+    let stderr = ready(child.stderr.take().ok_or("missing stderr")??, b'e', polls.clone()).await?;
     let polls = polls.clone();
     let wait = spawn_local(async move {
         let mut wait = pin!(child.wait());

@@ -754,6 +754,8 @@ mod operation {
         #[cfg(unix)]
         process::tests => a_full_child_table_and_a_full_blocking_service_give_the_command_back,
         #[cfg(unix)]
+        process::tests => one_turn_collects_both_spawn_replies_after_the_worker_wakes_it,
+        #[cfg(unix)]
         process::tests => the_driver_never_reaps_a_child_that_the_test_starts_itself,
         #[cfg(unix)]
         process::tests => a_kill_ends_the_child_and_a_signal_after_the_reap_refuses,

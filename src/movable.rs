@@ -924,11 +924,11 @@ impl PipeWriter {
 #[derive(Debug)]
 pub struct Child {
     /// The write end of the standard input, when the command piped it.
-    pub stdin: Option<PipeWriter>,
+    pub stdin: driver::ChildPipe<PipeWriter>,
     /// The read end of the standard output, when the command piped it.
-    pub stdout: Option<PipeReader>,
+    pub stdout: driver::ChildPipe<PipeReader>,
     /// The read end of the standard error, when the command piped it.
-    pub stderr: Option<PipeReader>,
+    pub stderr: driver::ChildPipe<PipeReader>,
     pid: u32,
     exit: driver::MovableExit,
 }
@@ -943,43 +943,37 @@ impl Child {
         Ok([stdin?, stdout?, stderr?])
     }
 
-    /// The child of `parts`, whose pipe ends take the memory of `rooms`.
+    /// Adoption reserves memory first. After launch, a refusal affects only that pipe.
     fn with_rooms(parts: MovableChild, rooms: Rooms) -> Self {
-        let MovableChild {
-            pid,
-            exit,
-            stdin,
-            stdout,
-            stderr,
-        } = parts;
-        let [stdin_room, stdout_room, stderr_room] = rooms;
-        let pipe = |fd: Option<PipeEnd>, room: Option<Room>| fd.zip(room).map(|(fd, room)| room.pipe(fd));
+        let [stdin, stdout, stderr] = parts.pipes;
+        let [input, output, error] = rooms;
+        let pipe = |end: Result<PipeEnd, _>, room: Option<Room>| {
+            let end = end?;
+            let room = room
+                .map_or_else(Room::new, Ok)
+                .map_err(|reason| Refused::new(reason, ()))?;
+            Ok(room.pipe(end))
+        };
         let reader = |pipe| PipeReader {
             pipe,
             read: Direction::default(),
         };
         Self {
-            stdin: pipe(stdin, stdin_room).map(|pipe| PipeWriter {
-                pipe,
-                write: Direction::default(),
+            stdin: stdin.map(|end| {
+                pipe(end, input).map(|pipe| PipeWriter {
+                    pipe,
+                    write: Direction::default(),
+                })
             }),
-            stdout: pipe(stdout, stdout_room).map(reader),
-            stderr: pipe(stderr, stderr_room).map(reader),
-            pid,
-            exit,
+            stdout: stdout.map(|end| pipe(end, output).map(reader)),
+            stderr: stderr.map(|end| pipe(end, error).map(reader)),
+            pid: parts.pid,
+            exit: parts.exit,
         }
     }
 
-    /// The output of a spawn: the child, whose pipe ends take memory of the budget of the runtime
-    /// now. A refusal of that memory drops the child, so its end policy applies.
     fn spawned(result: i32, held: &mut Held) -> Option<io::Result<Self>> {
-        driver::spawned_movable(result, held).map(|spawned| {
-            spawned.and_then(|parts| {
-                let piped = [parts.stdin.is_some(), parts.stdout.is_some(), parts.stderr.is_some()];
-                let rooms = Self::rooms(piped).map_err(driver::unroomed)?;
-                Ok(Self::with_rooms(parts, rooms))
-            })
-        })
+        Some(driver::spawned_movable(result, held)?.map(|parts| Self::with_rooms(parts, [None, None, None])))
     }
 
     /// Spawns `command` with `options`, as [`local::Child::spawn`](crate::local::Child::spawn)
@@ -991,8 +985,9 @@ impl Child {
     ///
     /// A refusal, with `command`, with the reasons of `Driver::spawn` other than
     /// `Reason::Resources`, `Reason::Blocking` when the runtime has no blocking service, or
-    /// `Reason::NoDriver` when no driver runs on this thread. The future gives an error of the
-    /// system, or `OutOfMemory` when the budget of the runtime refuses the memory of a pipe end.
+    /// `Reason::NoDriver` when no driver runs on this thread. The future reports a launch error.
+    /// After launch, each [`driver::ChildPipe`] reports its own failure, including `Reason::Budget`
+    /// or `Reason::Allocation`. The caller still receives the child.
     #[expect(clippy::result_large_err, reason = "a refusal gives the caller its `Command` back")]
     pub fn spawn(
         command: Command,

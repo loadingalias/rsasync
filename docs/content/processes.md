@@ -42,8 +42,10 @@ Free a descriptor before you submit the returned command again. The driver remem
 With `Tree::Made`, the driver checks that the child leads its process group after the exec. If it
 does not, the driver kills and reaps the child, and the future gives `EINVAL` (`InvalidInput`).
 
-A drop of the future of a spawn ends only the interest: the child starts, and its end policy
-applies as at a drop of the `Child`.
+Dropping the spawn future leaves the job running. A drop on another thread wakes the driver.
+When the driver discards the result, it closes the unclaimed pipe ends and applies the end policy.
+A kept child can then read the end of its input.
+If you take the `Child`, [close its pipe ends](#standard-streams) yourself.
 
 This example runs `echo`, receives its output, and waits for its exit.
 It runs on Linux and macOS: on Windows, `echo` is a command of `cmd.exe`, not a
@@ -68,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let spawn = driver.spawn(command, ChildOptions::new())?;
     let mut child = driver.block_on(spawn)???;
 
-    let mut stdout = child.stdout.take().unwrap();
+    let mut stdout = child.stdout.take().expect("the command pipes its output")?;
     let receive = driver.recv(&mut stdout, Backing::from(Vec::with_capacity(64)))?;
     let (received, buffer) = driver.block_on(receive)??;
     assert_eq!((received?, buffer.bytes()), (6, &b"hello\n"[..]));
@@ -91,7 +93,9 @@ On Linux, it takes the pidfd if the child already has one. Otherwise it opens on
 If that fails, the refusal returns the child with all its pipes.
 On Unix, the [pipe backend](pipes.md#backends) determines the mode of each end.
 The driver sets `O_NONBLOCK` for readiness polling and clears it for direct io_uring reads and writes.
-On Windows, the driver needs pipe handles that support overlapped I/O.
+On Windows, the driver requests overlapped I/O when it starts a command.
+When you give it an existing child, the driver checks each pipe handle.
+It closes an end that cannot use overlapped I/O. That [stream](#standard-streams) reports `Reason::Unsupported`.
 Use `Tree::Alone` or, on Linux and macOS, `Tree::Made` if your hook made the child lead a group.
 
 An adoption refuses, gives the `std::process::Child` back, and changes nothing:
@@ -175,7 +179,7 @@ child:
 | io_uring on Linux 6.7 and later | `Route::Ring` | `IORING_OP_WAITID` on the process descriptor, which reaps the child and writes the status |
 | io_uring on Linux 6.1 to 6.6 | `Route::Poll` | A poll of the process descriptor on the ring. When the descriptor is readable, the driver reaps the child with one nonblocking `waitid` |
 | [epoll](epoll.md) | `Route::Poll` | epoll waits for the process descriptor to become readable, then the driver reaps the child with one nonblocking `waitid` |
-| [kqueue](kqueue.md), on macOS | `Route::Poll` | kqueue waits for the exit event of the process (`EVFILT_PROC` with `NOTE_EXIT`), then the driver reaps the child with one nonblocking `waitid` of its process ID. A registration that finds no process, because the child ended first, is the exit event |
+| [kqueue](kqueue.md), on macOS | `Route::Poll` | `EVFILT_PROC` with `NOTE_EXIT` tells the driver to check the status with nonblocking `waitid`. If the child already exited, the driver checks immediately. An early event starts the timer below only if the status is unavailable. |
 | [IOCP](iocp.md) and IoRing, on Windows | `Route::Port` | A wait completion packet associates the process handle with the port, and the port takes one packet at the exit. Then the driver takes the exit code (`GetExitCodeProcess`) and closes the handle. A system that refuses the association ends the wait with its error |
 
 - A child that ended before the operation started gives its status at once.
@@ -199,11 +203,25 @@ child:
 
 ## Standard streams
 
-A stream that the command pipes (`Stdio::piped()`) is a pipe end of the driver: `child.stdin` is a
-`PipeWriter`, and `child.stdout` and `child.stderr` are `PipeReader`s. Each one is a resource of its
-own, under the rules of [Pipes on the driver](pipes.md). So you write the input while both outputs
-drain, and no full pipe stops the child. Close each pipe end that you take: a dropped pipe end
-keeps its descriptor until teardown.
+Each child has three `driver::ChildPipe<T>` fields. The input holds a `PipeWriter`. Each output holds a `PipeReader`.
+The same rules apply to driver, local and movable children.
+
+| Field value | Meaning |
+| --- | --- |
+| `None` | The command did not pipe this stream, or you already took it |
+| `Some(Ok(pipe))` | You can use the pipe |
+| `Some(Err(failure))` | The runtime closed this end. Call `failure.reason()` for the cause |
+
+A pipe failure can occur after the child starts. Keep the child and handle its other streams.
+Wait for its status or end it according to your policy. A second launch can repeat work.
+
+To migrate from `Option<T>`, use `child.stdout.take().transpose()?` for an optional output.
+For a required output, use `child.stdout.take().ok_or("missing stdout")??`.
+Handle the error before you leave the scope if you need the child's status.
+
+Write the input while you drain both outputs. This prevents a full pipe from stopping the child.
+On the [driver](pipes.md), close each successful end. A dropped driver pipe holds its descriptor until teardown.
+Local and movable ends close on drop.
 
 ## Signals and kill
 
@@ -277,11 +295,13 @@ The end policy is stated at the spawn or the adoption:
 | `End::Keep` (the default) | The child runs on, and the driver reaps it when it ends | The child runs on. `Teardown::kept()` counts it |
 | `End::Kill` | The driver kills the child, or each process of its tree, and then reaps it | The same, and teardown waits for the reap |
 
-`Driver::close_child` applies the policy at once. A drop applies it at the next turn. A close on
-a driver that did not make the child refuses with `Reason::Resource` and gives the `Child` back:
-close or drop it on its own driver. After
-teardown, nothing reaps a kept child: it stays a zombie after its end until this process ends. On
-Windows, teardown closes the handle of a kept child, and the system frees the child at its end.
+`Driver::close_child` applies the policy at once. A drop applies it at the next turn.
+A different driver refuses the close with `Reason::Resource`. It returns the `Child` with each
+pipe end that the child still holds. Close or drop the child on its own driver.
+
+After teardown on Unix, nothing reaps a kept child. When the child exits, it stays a zombie until
+this process ends. On Windows, teardown closes the handle of a kept child, and the system frees
+the child at its end.
 
 ## Capacity
 
@@ -350,7 +370,7 @@ A movable child waits for its exit with a poll and one nonblocking `waitid` at i
 io_uring with `Route::Ring` for `Call::WaitChild`. `IORING_OP_WAITID` reaps in the kernel, under no
 lock that a signal on another worker can take. The cost is one system call for each exit.
 
-A movable child takes no resource slot of a driver for its pipe ends. The memory of each pipe end
-is charged to the budget of the runtime. A spawn takes it when the spawn ends, and a refusal gives
-`OutOfMemory` from the future and drops the child, so its end policy applies. An adoption takes it
+A movable child uses no driver resource slots for its pipes. The runtime charges each end to its budget.
+After launch, a failed charge reports `Reason::Budget` or `Reason::Allocation` on that stream.
+The spawn still gives you the child and its other streams. An adoption reserves the memory
 first, and a refusal gives the child back with `Reason::Budget` or `Reason::Allocation`.

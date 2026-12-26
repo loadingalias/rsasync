@@ -263,7 +263,7 @@ fn adoption_at_the_file_limit_takes_the_existing_pidfd_and_pipe() {
             with_driver((), |_, ()| ()).unwrap();
             let mut child =
                 with_descriptor_limit(0, || crate::local::Child::adopt(child, driver::ChildOptions::new())).unwrap();
-            drop(child.stdin.take().unwrap());
+            drop(child.stdin.take().unwrap().unwrap());
             assert_eq!(child.wait().await.unwrap().unwrap().code(), Some(7));
         })
         .unwrap();

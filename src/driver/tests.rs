@@ -34,6 +34,8 @@ use core::net::IpAddr;
 
 use rssocket::udp::{Ecn, Received};
 
+#[cfg(all(unix, local_io))]
+pub(crate) use super::process::tests::{State as ChildState, state as child_state};
 // The console and the pipes of the movable tests, and the children of both worker types.
 #[cfg(all(movable_io, target_os = "windows"))]
 pub(crate) use super::process::windows_tests::{CREATE_NEW_PROCESS_GROUP, ROLE, console, overlapped_pipe, send_break};
@@ -292,6 +294,39 @@ impl Bound {
             driver.queue.ready()
         );
     }
+}
+
+/// Drive the child until the caller observes the result or the deadline expires.
+pub(super) fn drive_until<T>(driver: &mut Driver, mut observe: impl FnMut(&mut Driver) -> Option<T>) -> Option<T> {
+    let bound = Bound::new();
+    loop {
+        let more = driver.turn().unwrap().more();
+        if let Some(result) = observe(driver) {
+            return Some(result);
+        }
+        if bound.deadline.is_reached(bound.clock.now()).unwrap() {
+            return None;
+        }
+        if !more {
+            driver.wait_until(bound.deadline, bound.clock).unwrap();
+        }
+    }
+}
+
+/// Drop a ready spawn on another thread. The child waits for the end of its input.
+pub(super) fn drop_ready_spawn(driver: &mut Driver, command: std::process::Command) {
+    let ready = driver
+        .spawn(command, super::ChildOptions::new())
+        .expect("room for the pipes");
+    drive_until(driver, |driver| (!driver.spawns()).then_some(())).expect("the spawn finished");
+    // Consume the worker wake. Only the other thread knows that the result can go.
+    let _turn = driver.turn().unwrap();
+    assert!(driver.busy(), "the driver must still wait for the child");
+    thread::spawn(move || drop(ready)).join().unwrap();
+    Bound::new().wait(driver, || {
+        String::from("the wait after the other thread dropped the spawn")
+    });
+    drive_until(driver, |driver| (!driver.busy()).then_some(())).expect("the kept child could not finish");
 }
 
 /// Check that the operation still waits for submission after a turn at its home.

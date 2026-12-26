@@ -125,9 +125,9 @@ async fn spawn(script: &str) -> Result<Child, Box<dyn Error>> {
 /// Writes `input` to the standard input of `child` while both of its outputs drain, in one join,
 /// and gives both outputs.
 async fn exchange(child: &mut Child, input: &Lease) -> Result<(Backing, Backing), Box<dyn Error>> {
-    let stdin = child.stdin.take().ok_or("the child has no standard input")?;
-    let stdout = child.stdout.take().ok_or("the child has no standard output")?;
-    let stderr = child.stderr.take().ok_or("the child has no standard error")?;
+    let stdin = child.stdin.take().ok_or("the child has no standard input")??;
+    let stdout = child.stdout.take().ok_or("the child has no standard output")??;
+    let stderr = child.stderr.take().ok_or("the child has no standard error")??;
     let capacity = input.bytes().len().checked_add(1).ok_or("the input is too large")?;
     let (fed, stdout, stderr) = join!(feed(stdin, input), drain(stdout, capacity), drain(stderr, capacity)).await;
     fed?;

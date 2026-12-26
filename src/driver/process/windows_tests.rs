@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use super::super::iocp::sys::{Handle, WaitForSingleObject};
-use super::super::tests::{Bound, drive, numbered};
+use super::super::tests::{Bound, drive, drop_ready_spawn, numbered};
 use super::super::{Call, Config, Driver, Escalation, PipeReader, Reason, Route, Signal};
 use super::{Child, ChildOptions, End, Tree};
 use crate::blocking::{self, Service};
@@ -426,7 +426,7 @@ fn a_child_exit_status_is_reported_once_through_the_wait_packet_with_no_thread()
     // A loader thread of the process can end meanwhile, so the count can fall.
     assert!(threads() <= before, "no thread waits for the child");
 
-    let stdin = child.stdin.take().expect("the command pipes its input");
+    let stdin = child.stdin.take().expect("the command pipes its input").unwrap();
     let close = driver.close_writer(stdin).expect("the test driver has room");
     drive(&mut driver, close).expect("the driver runs");
     let status = drive(&mut driver, child.wait())
@@ -581,9 +581,9 @@ fn the_caller_writes_the_input_while_both_outputs_drain() {
         .stderr(Stdio::piped());
     let mut child = spawn(&mut driver.borrow_mut(), command, ChildOptions::new());
     let input = numbered(0, 1 << 20);
-    let mut stdin = child.stdin.take().expect("the command pipes its input");
-    let mut stdout = child.stdout.take().expect("the command pipes its output");
-    let mut stderr = child.stderr.take().expect("the command pipes its error");
+    let mut stdin = child.stdin.take().expect("the command pipes its input").unwrap();
+    let mut stdout = child.stdout.take().expect("the command pipes its output").unwrap();
+    let mut stderr = child.stderr.take().expect("the command pipes its error").unwrap();
     let write = async {
         let mut sent = 0;
         while sent < input.len() {
@@ -618,6 +618,19 @@ fn the_caller_writes_the_input_while_both_outputs_drain() {
     assert!(error.as_ref() == Some(&input), "the error stream is the input");
     let status = drive(&mut driver.borrow_mut(), child.wait()).expect("the driver runs");
     assert!(status.expect("the wait works").success());
+}
+
+/// Dropping the result must wake the port, close the input and free both the child and pipe slots.
+#[test]
+fn a_dropped_spawn_wakes_the_port_and_returns_the_pipes() {
+    run_role();
+    let (mut driver, _service) = with_service(Config::new().children(1).resources(3));
+    let case = name("a_dropped_spawn_wakes_the_port_and_returns_the_pipes");
+    let mut command = role(&case, "exit");
+    command.stdin(Stdio::piped()).stderr(Stdio::piped());
+    drop_ready_spawn(&mut driver, command);
+    let mut next = spawn(&mut driver, role(&case, "exit"), ChildOptions::new());
+    assert_eq!(drive(&mut driver, next.wait()).unwrap().unwrap().code(), Some(3));
 }
 
 /// A spawn that finds each child slot in use refuses and gives the command back.
@@ -681,8 +694,8 @@ fn waiting_receives_of_64_children_add_no_thread() {
     let mut ends = Vec::new();
     let mut receives = Vec::new();
     for mut child in children {
-        ends.push(child.stdin.take().expect("the command pipes its input"));
-        receives.push(child.stderr.take().expect("the command pipes its error"));
+        ends.push(child.stdin.take().expect("the command pipes its input").unwrap());
+        receives.push(child.stderr.take().expect("the command pipes its error").unwrap());
     }
     // Process creation can start a system thread. Measure only the threads that the reads add.
     let before = threads_of(std::process::id());
@@ -722,6 +735,24 @@ fn an_adoption_refuses_a_read_end_with_no_overlapped_io_and_a_wrong_direction() 
     let refused = driver.adopt_reader(OwnedHandle::from(writer)).expect_err("a write end");
     assert_eq!(refused.reason(), Reason::Direction);
     let _handle: OwnedHandle = refused.into_inner();
+}
+
+/// The input refusal closes that end. The same child reads EOF and gives its status.
+#[test]
+fn a_child_survives_a_refused_port_association() {
+    use crate::driver::{Backend, Delivery};
+
+    run_role();
+    let config = Config::new().backend(Backend::Iocp).delivery(Delivery::Controlled);
+    let mut driver = Driver::new(config).unwrap();
+    let child = role(&name("a_child_survives_a_refused_port_association"), "exit")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    driver.control().unwrap().fail_next_registration().unwrap();
+    let mut child = driver.adopt_child(child, ChildOptions::new()).unwrap();
+    assert_eq!(child.stdin.take().unwrap().unwrap_err().reason(), Reason::Register);
+    assert_eq!(drive(&mut driver, child.wait()).unwrap().unwrap().code(), Some(3));
 }
 
 /// A refused port association returns the same open handle. The caller can still use it
@@ -788,8 +819,8 @@ fn a_local_worker_gets_the_exit_code_after_the_child_receives_a_break() {
                 .await
                 .unwrap()
                 .unwrap();
-            let mut input = child.stdin.take().unwrap();
-            let mut output = child.stderr.take().unwrap();
+            let mut input = child.stdin.take().unwrap().unwrap();
+            let mut output = child.stderr.take().unwrap().unwrap();
             let (sent, _) = input.send(Lease::from(alloc::vec![37])).unwrap().await.unwrap();
             assert_eq!(sent.unwrap(), 1);
             let (read, ready) = output

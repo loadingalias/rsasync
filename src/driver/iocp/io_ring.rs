@@ -50,7 +50,6 @@
 use core::ffi::{c_int, c_void};
 use core::mem::{offset_of, size_of};
 use core::ptr;
-use std::os::windows::io::AsRawHandle as _;
 use std::sync::OnceLock;
 
 use super::sys::{self, Handle};
@@ -371,8 +370,9 @@ impl Ring {
         if OPERATIONS.iter().any(|&op| unsafe { (api.supported)(handle, op) } == 0) {
             return Err(NOT_SUPPORTED);
         }
+        let event = ring.wait.event().map_err(hresult)?;
         // SAFETY: the ring and the event are open, and the kernel takes a duplicate of the event.
-        check(unsafe { (api.set_event)(handle, ring.wait.event.as_raw_handle()) })?;
+        check(unsafe { (api.set_event)(handle, event) })?;
         ring.arm(port)?;
         Ok(ring)
     }
@@ -386,7 +386,7 @@ impl Ring {
     /// Associates the wait completion packet with the event again, after the port took each entry
     /// of the completion queue: the next signal queues one packet with the key of the ring on
     /// `port`. Gives the error as an `HRESULT`.
-    pub(crate) fn arm(&self, port: Handle) -> Result<(), i32> {
+    pub(crate) fn arm(&mut self, port: Handle) -> Result<(), i32> {
         self.wait.arm(port, self.key, ptr::null_mut()).map_err(hresult)
     }
 

@@ -2346,7 +2346,7 @@ pub(super) fn count(result: i32) -> io::Result<usize> {
 }
 
 /// The abandoned rule: the home applies it to the result of an operation of `tag` whose consumer
-/// ended its interest. It closes the socket or the file that the operation made, and the
+/// ended its interest. It closes the socket, file or child pipe ends that the operation made. The
 /// directions of the resource of `tag` take the rest ([`Directions::abandon`]). An operation of a
 /// movable resource has no resource of the driver: its consumer is its direction, so the resource
 /// dropped. Gives the bytes that the dropped sends of that resource sent, for the shutdown report,
@@ -2365,6 +2365,10 @@ pub(super) fn abandon(resources: &mut Resources, tag: Tag, result: i32, mut held
         return 0;
     }
     let Some(resource) = tag.resource else {
+        if matches!(tag.kind, Kind::Spawn(_)) {
+            super::process::abandon(resources, held);
+            return 0;
+        }
         return cfg_select! {
             movable_io => super::plain::dropped_sent(tag.kind, result, held),
             _ => 0,

@@ -426,7 +426,7 @@ impl Room {
 
 /// The error of the output of an operation whose movable descriptor got no memory: `NotFound` when
 /// the thread has no owner, and else `OutOfMemory`.
-pub(crate) fn unroomed(reason: Reason) -> io::Error {
+fn unroomed(reason: Reason) -> io::Error {
     match reason {
         Reason::NoDriver => io::ErrorKind::NotFound.into(),
         _ => io::ErrorKind::OutOfMemory.into(),
@@ -681,7 +681,7 @@ impl Tail {
     /// A final drop ends interest and cancels even a send. A dropped future alone leaves the
     /// operation in the direction for its next consumer.
     const fn new(mut completion: Completion, kind: Kind) -> Self {
-        if !runs_alone(kind) {
+        if !kind.runs_alone() {
             completion.close_on_drop();
         }
         Self {
@@ -689,18 +689,6 @@ impl Tail {
             kind,
             kept: false,
         }
-    }
-}
-
-/// Whether an operation of `kind` runs on with no consumer, and gets no cancel: a close ends by
-/// itself, and a spawn runs on, as at the drop of the future of a local spawn. The end policy of
-/// its child applies when the child drops at its home.
-const fn runs_alone(kind: Kind) -> bool {
-    match kind {
-        Kind::Close => true,
-        #[cfg(unix)]
-        Kind::Spawn(_) => true,
-        _ => false,
     }
 }
 
@@ -1695,7 +1683,7 @@ impl Direction {
     pub(crate) fn forgo(&mut self, cancelled: bool) {
         if let Some(tail) = &mut self.tail
             && !tail.kind.writes()
-            && !runs_alone(tail.kind)
+            && !tail.kind.runs_alone()
         {
             if tail.kind == Kind::Selected && !cancelled {
                 tail.kept = true;

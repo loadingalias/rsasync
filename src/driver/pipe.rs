@@ -16,7 +16,7 @@ use std::os::windows::io::AsRawHandle as _;
 pub(crate) use std::os::windows::io::OwnedHandle as End;
 
 use super::tcp::{Closed, ReadHalf, WriteHalf};
-use super::{Driver, Operation, Reason, Refused, Resource};
+use super::{Driver, Half, Operation, Reason, Refused, Resource};
 
 /// The read end of a pipe, which the driver owns. [`Driver::recv`] and [`Driver::recv_selected`]
 /// borrow it, as they borrow a [`TcpStream`](super::TcpStream), under the same rules: one
@@ -135,7 +135,7 @@ impl Driver {
     /// no overlapped I/O from [`std::io::pipe`] on Windows, [`Reason::Resources`], or
     /// [`Reason::Register`] on epoll, kqueue, and the port.
     pub fn adopt_reader(&mut self, end: End) -> Result<PipeReader, Refused<End>> {
-        let resource = self.adopt_pipe(end, true)?;
+        let resource = self.adopt_pipe(end, Half::Read)?;
         Ok(PipeReader {
             read: ReadHalf::new(resource),
         })
@@ -154,7 +154,7 @@ impl Driver {
     ///
     /// As for [`Driver::adopt_reader`], with [`Reason::Direction`] for a read end.
     pub fn adopt_writer(&mut self, end: End) -> Result<PipeWriter, Refused<End>> {
-        let resource = self.adopt_pipe(end, false)?;
+        let resource = self.adopt_pipe(end, Half::Write)?;
         Ok(PipeWriter {
             write: WriteHalf::new(resource),
         })
@@ -185,15 +185,14 @@ impl Driver {
         Ok(Operation::new(completion, |_, held| held.closed))
     }
 
-    /// Takes the pipe end `end`, which must be readable when `read` holds, and writable when it
-    /// does not.
-    fn adopt_pipe(&mut self, end: End, read: bool) -> Result<Resource, Refused<End>> {
-        let end = match checked(end, read) {
+    /// Check and register the direction that the caller requests.
+    fn adopt_pipe(&mut self, end: End, half: Half) -> Result<Resource, Refused<End>> {
+        let end = match checked(end, half == Half::Read) {
             Ok(end) => end,
             Err((reason, end)) => return Refused::err(reason, end),
         };
         self.resources
-            .adopt_pipe(end)
+            .adopt_pipe(end, half)
             .or_else(|(reason, end)| Refused::err(reason, end))
     }
 }
@@ -217,8 +216,7 @@ pub(super) fn checked(fd: End, read: bool) -> Result<End, (Reason, End)> {
     Ok(fd)
 }
 
-/// Gives `handle` back when it is a pipe that is readable when `read` holds, and writable when it
-/// does not. Else it gives [`Reason::NotPipe`] or [`Reason::Direction`], with `handle`.
+/// Check the type, direction and overlapped mode before either kind of owner takes the handle.
 #[cfg(target_os = "windows")]
 #[expect(unsafe_code, reason = "the call takes an open handle and names no memory")]
 pub(super) fn checked(handle: End, read: bool) -> Result<End, (Reason, End)> {
@@ -234,7 +232,13 @@ pub(super) fn checked(handle: End, read: bool) -> Result<End, (Reason, End)> {
         sys::FILE_WRITE_DATA
     };
     match query(raw, sys::FILE_ACCESS_INFORMATION) {
-        Ok(access) if access & wanted != 0 => Ok(handle),
+        Ok(access) if access & wanted != 0 => {
+            if waits(&handle) {
+                Ok(handle)
+            } else {
+                Err((Reason::Unsupported, handle))
+            }
+        }
         _ => Err((Reason::Direction, handle)),
     }
 }

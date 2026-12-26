@@ -258,10 +258,9 @@ stream (`ERROR_BROKEN_PIPE`), and a write that moved bytes before it failed give
 - A [pipe end](pipes.md#backends) is a handle of a pipe that is open for overlapped I/O. Its
   receives and sends are the overlapped calls of an IPC stream. An adoption refuses a handle with
   no overlapped I/O, such as an end of `std::io::pipe()`, with `Reason::Unsupported`.
-- A [child](processes.md#wait-for-the-exit) has its process handle on the port: a wait
-  completion packet takes one packet at its exit, and no thread waits. Its piped standard streams
-  are pipe ends. A kill is `TerminateProcess`, and a tree is a Job Object that the child joins at
-  its creation ([A tree on Windows](processes.md#a-tree-on-windows)).
+- A wait completion packet watches the [child](processes.md#wait-for-the-exit) process handle directly.
+  Exit queues one packet. The wait needs no separate event handle or waiting thread.
+  A kill uses `TerminateProcess`. The child joins its [Job Object](processes.md#a-tree-on-windows) at creation when you request a tree.
 - A [signal stream](signals.md) takes a console control event. The console control handler posts
   a wake packet to the port of the home of each stream of the event.
 

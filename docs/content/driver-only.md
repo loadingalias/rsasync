@@ -109,7 +109,10 @@ Another driver checks ownership first and leaves the resource unchanged.
 
 ## Drive it from your own loop
 
-Turn while work remains, and wait when no work remains:
+Call `turn()` after you submit work and before you wait.
+For example, the first turn after a spawn registers the driver for the reply from the blocking service.
+One wake can cover several replies. Check all your pending results after the turn.
+If `more()` returns `true`, turn again before you wait.
 
 ```rust,no_run
 use rsasync::driver::{Config, Driver};

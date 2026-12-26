@@ -202,6 +202,9 @@ python3 -I probe/compare-build.py target/child-records
 ```
 
 The command reads the records in each series by start time. It starts no processes under test.
+It checks the result against the original probe output.
+At each phase it checks the process list and both memory totals against the OS readings.
+A conflict invalidates the comparison. Keep the original record and report the conflict.
 Each process contributes its arithmetic mean per child. The [common method](#common-method) gives the interval on the 12 paired ratios.
 The report gives mean times in nanoseconds. Windows CPU uses `candidate_cycles` and `floor_cycles` per child.
 Divide the floor by the candidate within each pair. The same 0.97 lower bound applies to CPU on every platform.

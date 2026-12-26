@@ -166,6 +166,7 @@ impl Cleanup {
     /// The home of `resource`, a resource of the driver with the state `shared`, for the local type
     /// that owns it.
     pub(crate) fn new(shared: &Arc<Shared>, resource: Resource) -> Self {
+        assert_eq!(shared.driver, resource.driver);
         Self {
             shared: Arc::clone(shared),
             resource,
@@ -300,7 +301,7 @@ impl Driver {
         if !Arc::ptr_eq(&cleanup.shared, &self.shared) {
             return Err(cleanup);
         }
-        self.close_dropped_resource(cleanup.resource);
+        self.close_dropped_resource(cleanup.resource());
         Ok(())
     }
 

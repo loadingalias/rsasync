@@ -198,26 +198,33 @@ byte.
 
 ## Registrations
 
-The driver registers each socket and pipe end in its kqueue when it takes the descriptor: one
-edge-triggered registration (`EV_CLEAR`) for reads (`EVFILT_READ`) and one for writes
-(`EVFILT_WRITE`). It removes both before the close. A pipe end gets `O_NONBLOCK` at the
-registration. The exit of a child and the timer after it have one-shot registrations, and so does the one timer of the driver for refused stream sends. A file has no registration. When kqueue refuses a registration, for
-example with no kernel memory, the operation gives `OutOfMemory`, as with no free resource slot, and
-an accepted connection stays with its listener for the next accept.
+The driver registers both directions of a socket for edge-triggered events (`EV_CLEAR`).
+It removes both filters before it releases the socket.
+For a [pipe end](pipes.md#backends), the driver sets `O_NONBLOCK` and registers only the direction you use.
+A reader uses `EVFILT_READ`. A writer uses `EVFILT_WRITE`. Closing the descriptor removes the filter.
+
+A [child exit](processes.md#wait-for-the-exit) and each later status check use one-shot registrations.
+The driver also uses one timer for refused stream sends. A file needs no registration.
+If kqueue refuses a pipe end, adoption returns the end with `Reason::Register`.
+If kqueue refuses an accepted connection, the accept returns `OutOfMemory`. The listener keeps the connection for the next accept.
 
 ## Drive it
 
-`turn`, `wait`, and `teardown` work as on io_uring ([driver-only use](driver-only.md)). Each turn
-takes the events of the kqueue with no wait.
+`turn`, `wait`, and `teardown` work as in [driver-only use](driver-only.md).
+Each turn calls `kevent64` with `KEVENT_FLAG_IMMEDIATE` to take ready events without a wait.
+A zero timeout can suspend the thread on an empty queue. Each driver reserves 6 KiB for 128 events.
+
 A completed service job or a returned buffer triggers a user event (`EVFILT_USER`).
 The kernel clears this event when it delivers it. If the trigger fails, the driver uses its wake pipe.
 
 A `WakeHandle`, a request from a future on another thread, and a [signal handler](signals.md) write the wake pipe.
-The read end stays ready until the driver reads the bytes. A signal handler can call `write` safely.
-The pipe uses two descriptors. Both ends stay open while a `WakeHandle` or a signal stream of
-the driver lives, so a write after the drop of the driver raises no `SIGPIPE`. The wake descriptor (`AsFd` of the driver) is the
-kqueue: it is readable when an event waits or another thread wakes the driver, so a host reactor
-watches it, for example with `poll`.
+The pipe lets the handler use the async-signal-safe `write` call. It costs two descriptors per driver.
+The read end stays ready until the driver reads the bytes. A write ends a wait, and a turn drains the pipe.
+Both ends stay open while a `WakeHandle` or a signal stream of the driver lives.
+Thus a write after the driver drops raises no `SIGPIPE`.
+
+Use `poll` or your own reactor to watch the wake descriptor (`driver.as_fd()`) for readability.
+It is the driver's kqueue. Leave its registrations and events to the driver.
 
 `Driver::wait_until` uses a one-shot timer on the clock of the deadline.
 If a wake or an I/O event ends the wait early, the timer stays armed.

@@ -20,6 +20,7 @@ use core::alloc::AllocError;
 #[cfg(unix)]
 use core::ffi::{c_int, c_void};
 use core::fmt;
+use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
 #[cfg(unix)]
 use std::ffi::CString;
@@ -1293,6 +1294,9 @@ impl alloc::task::Wake for DriverWaker {
     }
 
     fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
+        // Release each reply before the wake. The read-modify-write keeps the release
+        // sequence of other jobs that finished before the same check.
+        self.wake.0.jobs_woken.fetch_or(true, Ordering::Release);
         #[cfg(target_vendor = "apple")]
         if self.registrar.notify().is_ok() {
             return;
@@ -1967,22 +1971,27 @@ impl Driver {
         }))
     }
 
-    /// Polls the job of each operation that runs on the blocking service, and gives the result
-    /// of each job that ended to its operation as its terminal event. Each turn calls it, so the
-    /// look at the list is inline.
+    /// Poll new jobs on their first turn. After a wake, check all pending replies.
     #[inline(always)]
     pub(super) fn poll_jobs(&mut self) {
-        if !self.jobs.is_empty() {
-            self.poll_each_job();
+        if self.jobs.is_empty() {
+            return;
+        }
+        // Acquire the replies before looking. A later wake sets the flag again.
+        if self.shared.jobs_woken.swap(false, Ordering::Acquire) {
+            self.armed_jobs = 0;
+        }
+        if self.armed_jobs < self.jobs.len() {
+            self.poll_each_job(self.armed_jobs);
         }
     }
 
-    /// The work of [`poll_jobs`](Self::poll_jobs) for a list with a job.
+    /// A removal moves the last job into the current position. Check it before advancing.
     #[inline(never)]
-    fn poll_each_job(&mut self) {
+    fn poll_each_job(&mut self, mut index: usize) {
         let waker = self.waker.clone();
         let cx = Context::from_waker(&waker);
-        let mut index = 0;
+        let mut first_unarmed = usize::MAX;
         while let Some(&id) = self.jobs.get(index) {
             if let Some(&Tag {
                 kind: Kind::Spawn(child),
@@ -1991,7 +2000,12 @@ impl Driver {
             {
                 // The end of a spawn pushes the entry of the exit operation of its child, so its
                 // result waits for room in the queue.
-                match self.room(1).then(|| self.poll_spawn(id, &cx)).flatten() {
+                if !self.room(1) {
+                    first_unarmed = first_unarmed.min(index);
+                    index += 1;
+                    continue;
+                }
+                match self.poll_spawn(id, &cx) {
                     Some(spawned) => {
                         self.jobs.swap_remove(index);
                         self.spawn_ended(id, child, spawned);
@@ -2012,6 +2026,7 @@ impl Driver {
                 None => index += 1,
             }
         }
+        self.armed_jobs = first_unarmed.min(self.jobs.len());
     }
 
     /// Starts the open `opening` relative to `base`, or an operation that fails at once with

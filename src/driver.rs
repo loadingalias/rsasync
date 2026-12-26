@@ -154,7 +154,7 @@ use rssocket::SockAddrStorage;
 use crate::buffer::{Arm, Backing, Buffer as _, BufferMut as _, Lease, LocalPool, WriteLoan};
 use crate::capacity::Acquirer;
 use crate::memory::{items, put, room};
-use crate::sync::{Arc, try_arc};
+use crate::sync::{Arc, atomic::AtomicBool, try_arc};
 use crate::table::{
     CONTROL, Cause, Ended as Done, Event, MAX_SLOTS, OpId, Outcome, Request, Requests, Shape, Table, Taken,
 };
@@ -178,7 +178,7 @@ pub use ipc::{IpcListener, IpcStream, Peer, Stale};
 pub use pipe::{PipeReader, PipeWriter};
 #[cfg(linux_kernel)]
 pub use polled::Polling;
-pub use process::{Child, ChildOptions, End, SignalChildError, Tree, Wait};
+pub use process::{Child, ChildOptions, ChildPipe, End, SignalChildError, Tree, Wait};
 #[cfg(unix)]
 pub use range::FileRange;
 #[cfg(unix)]
@@ -193,7 +193,7 @@ pub use udp::{Arrivals, Datagram, Datagrams, UdpOptions, UdpSocket};
 pub use zero_copy::{Release, SendUsage, ZeroCopy};
 // The outputs of the operations that make a resource, which the local I/O types wrap.
 #[cfg(local_io)]
-pub(crate) use process::spawned_child;
+pub(crate) use process::{ChildState, spawned_child};
 #[cfg(local_io)]
 pub(crate) use tcp::{Want, accepted, bound as tcp_bound, connected};
 #[cfg(local_io)]
@@ -223,13 +223,13 @@ pub(crate) use ktls::{install_plain, plain_record};
 #[cfg(movable_io)]
 pub(crate) use pipe::End as PipeEnd;
 #[cfg(movable_io)]
+pub(crate) use plain::Room;
+#[cfg(movable_io)]
 pub(crate) use plain::{
     CloseParts, Direction, PlainFd, QueueHandle, adopt_stream as adopt_plain_stream, local_addr as plain_local_addr,
     options as plain_options, peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
     udp_socket as plain_udp_socket,
 };
-#[cfg(movable_io)]
-pub(crate) use plain::{Room, unroomed};
 #[cfg(movable_io)]
 pub(crate) use plain::{Single, opened_file as plain_opened_file};
 #[cfg(movable_io)]
@@ -1055,6 +1055,11 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// A close or spawn runs to completion even if the caller cancels or drops its future.
+    const fn runs_alone(self) -> bool {
+        matches!(self, Self::Close | Self::Spawn(_))
+    }
+
     /// Whether the operation uses the write direction of a stream. A drop of its future does not
     /// cancel it.
     pub(crate) const fn writes(self) -> bool {
@@ -1281,7 +1286,7 @@ pub enum Reason {
     #[cfg(target_os = "windows")]
     NoJob,
     /// The kernel refused to register the file pool or descriptor. On epoll, `epoll_ctl` failed, for example at the
-    /// limit of `fs.epoll.max_user_watches`. On kqueue, `kevent` refused a registration, for
+    /// limit of `fs.epoll.max_user_watches`. On kqueue, `kevent64` refused a registration, for
     /// example with no kernel memory. On IOCP, the association of the socket with the port failed
     /// (`CreateIoCompletionPort`), or the socket handle has significant bits above the low 32.
     Register,
@@ -1790,10 +1795,7 @@ impl Resources {
     /// slot that no spawn keeps is in use, or with [`Reason::Register`] when the poller does not
     /// take it.
     fn adopt(&mut self, fd: Handle, medium: Medium) -> Result<Resource, (Reason, Handle)> {
-        if self.reserved > 0 && self.free() <= self.reserved {
-            return Err((Reason::Resources, fd));
-        }
-        self.take(fd, medium)
+        self.take(fd, medium, None)
     }
 
     /// Takes the connection `fd`, which `listener` accepted, as [`Resources::adopt`] does.
@@ -1822,15 +1824,11 @@ impl Resources {
         Ok(resource)
     }
 
-    /// Takes the pipe end `end`, as [`Resources::adopt`] takes a descriptor: on Windows, a handle
-    /// that the port holds.
-    fn adopt_pipe(&mut self, end: pipe::End) -> Result<Resource, (Reason, pipe::End)> {
+    /// Takes a pipe end. On Windows, creation or adoption already ensured overlapped I/O.
+    fn adopt_pipe(&mut self, end: pipe::End, _half: Half) -> Result<Resource, (Reason, pipe::End)> {
         cfg_select! {
-            unix => self.adopt(end, Medium::Pipe),
+            unix => self.take(end, Medium::Pipe, Some(_half)),
             _ => {
-                if !pipe::waits(&end) {
-                    return Err((Reason::Unsupported, end));
-                }
                 let handles = file::Handles {
                     file: end,
                     through: None,
@@ -1865,7 +1863,10 @@ impl Resources {
     /// Takes `fd` into the first free slot, and registers it in the poller on the epoll and kqueue
     /// backends, or associates it with the port on IOCP. A file has no readiness, so it has no
     /// registration.
-    fn take(&mut self, fd: Handle, medium: Medium) -> Result<Resource, (Reason, Handle)> {
+    fn take(&mut self, fd: Handle, medium: Medium, _pipe: Option<Half>) -> Result<Resource, (Reason, Handle)> {
+        if self.reserved > 0 && self.free() <= self.reserved {
+            return Err((Reason::Resources, fd));
+        }
         let index = self.first_free;
         let Some(slot) = self.slots.get_mut(index as usize) else {
             return Err((Reason::Resources, fd));
@@ -1885,7 +1886,7 @@ impl Resources {
             if medium == Medium::Pipe && !pipe::set_nonblocking(fd.as_fd(), true) {
                 return Err((Reason::Register, fd));
             }
-            if mem::take(&mut self.fail_registration) || registrar.add(fd.as_fd(), token).is_err() {
+            if mem::take(&mut self.fail_registration) || registrar.add(fd.as_fd(), token, _pipe).is_err() {
                 return Err((Reason::Register, fd));
             }
         }
@@ -2086,6 +2087,12 @@ impl Resources {
             drop(crate::uring::update_file(ring, resource.index(), -1));
         }
         let fd = slot.fd.take()?;
+        // A pipe never leaves the driver open. On Darwin close removes the filter for this
+        // descriptor, even when another descriptor refers to the same pipe.
+        #[cfg(target_vendor = "apple")]
+        if slot.medium == Medium::Pipe {
+            return None;
+        }
         // A socket stays associated with its port until its close, and no system call ends the
         // association.
         #[cfg(unix)]
@@ -2133,12 +2140,10 @@ const RECORD_CANCEL: u64 = CONTROL | 2;
 /// record.
 const MAX_RESOURCES: u32 = 1 << 28;
 
-/// A half of a stream, whose record has a completion of its own.
+/// One direction of a stream or a pipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Half {
-    /// The multishot receive.
     Read,
-    /// The send of a local stream.
     Write,
 }
 
@@ -2394,6 +2399,8 @@ pub(crate) struct Shared {
     driver: DriverId,
     entries: Box<[Entry<Held>]>,
     requests: Requests,
+    /// The waker of a job ran since the last check. Other users of that waker can also set it.
+    jobs_woken: AtomicBool,
     /// The closes that the drops of local resources record ([`home::Cleanup`]).
     #[cfg(local_io)]
     closes: home::Closes,
@@ -2403,7 +2410,7 @@ pub(crate) struct Shared {
     /// completion and for its deferred work (`Driver::use_wake`). So a wake needs no flag and no
     /// order with that first use: it writes the descriptor in each case. On macOS, the write end
     /// of the wake pipe, whose read end the kqueue watches: a pipe, because a signal handler wakes
-    /// the home too, and `write` is async-signal-safe, which `kevent` is not.
+    /// the home too, and `write` is async-signal-safe.
     #[cfg(unix)]
     wake: fs::File,
     /// The read end of the wake pipe, which each turn clears. It lives as long as the write end,
@@ -2556,8 +2563,10 @@ pub struct Driver {
     /// The waker that wakes this driver, also in a wait: of the jobs of [`Driver::use_blocking`],
     /// and of the waits for a slot and for units of the provided pool.
     waker: core::task::Waker,
-    /// The operations that run on the blocking service, which each turn polls.
+    /// The operations that run on the blocking service. New operations go at the end.
     jobs: Vec<OpId>,
+    /// The prefix that registered the waker and needs no poll until it wakes.
+    armed_jobs: usize,
     /// The steps of the file ranges of the send queues, which run on the blocking service.
     #[cfg(unix)]
     file_sends: range::Sends,
@@ -2801,6 +2810,7 @@ impl Driver {
             driver,
             entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
             requests: table.requests(),
+            jobs_woken: AtomicBool::new(false),
             #[cfg(local_io)]
             closes: home::Closes::new(config.resources).map_err(refused)?,
             wake,
@@ -2865,6 +2875,7 @@ impl Driver {
             children: process::Children::new(config.children, driver).map_err(Error::System)?,
             blocking: None,
             jobs: room(operations).map_err(refused)?,
+            armed_jobs: 0,
             #[cfg(unix)]
             file_sends: range::Sends::new(operations).map_err(refused)?,
             group: file::Group::new(config.operations).map_err(refused)?,
@@ -3195,6 +3206,9 @@ impl Driver {
     /// Blocks in the kernel until a completion is ready, or a request or wake from another thread
     /// came. The kernel runs its deferred work during the wait, so the wait does not depend on a
     /// signal of the wake descriptor for that work. A handled signal also ends the wait.
+    ///
+    /// Call [`turn`](Self::turn) after submission and before waiting. A turn registers the
+    /// waker for a pending spawn. One wake can cover several replies.
     ///
     /// On io_uring, the driver measures the CPU time of its thread for each completion, and it uses
     /// the wait that costs the least. It blocks at once, or it first looks at the queue for at most
@@ -4035,7 +4049,7 @@ impl Driver {
         let Some(&tag) = self.table.resources(id) else {
             return;
         };
-        if tag.kind == Kind::Close {
+        if tag.kind.runs_alone() {
             return;
         }
         #[cfg(all(movable_io, linux_kernel))]

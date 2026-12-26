@@ -902,7 +902,7 @@ fn a_dropped_partial_local_send_fails_the_write_direction_with_its_count(backend
 /// A stream that leaves its `block_on` refuses each call and gives the buffer back: with no owner
 /// on the thread with `Reason::NoDriver`, and in the next `block_on`, whose driver has its own
 /// stream in the same slot, with `Reason::Resource`. An option read with no owner gives an error
-/// of the kind `NotFound`, which allocates nothing.
+/// of the kind `NotFound`, which allocates nothing. Dropping the old stream must leave the new one open.
 fn a_stream_after_its_block_on_refuses_and_gives_its_buffer_back(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -919,12 +919,17 @@ fn a_stream_after_its_block_on_refuses_and_gives_its_buffer_back(backend: Backen
 
     runtime
         .block_on(async {
-            let (_listener, _server, _client) = pair().await;
+            let (_listener, mut server, mut client) = pair().await;
             let given = buffer();
             let address = given.as_ptr();
             let refused = stream.recv(given).unwrap_err();
             assert_eq!(refused.reason(), Reason::Resource);
             assert_eq!(refused.into_inner().as_ptr(), address);
+            drop(stream);
+            let (sent, _lease) = client.send_all(Lease::from(b"x".to_vec())).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap(), 1);
+            let (count, bytes) = server.recv(buffer()).unwrap().await.unwrap();
+            assert_eq!((count.unwrap(), bytes.bytes()), (1, &b"x"[..]));
         })
         .unwrap();
 }
@@ -1480,10 +1485,13 @@ fn a_pipe_carries_bytes_and_the_close_of_its_writer_ends_its_reader(backend: Bac
 }
 
 /// On a worker, a child spawns on the blocking service of the runtime with no driver argument, its
-/// piped output arrives, and its exit wakes the task that waits for its status. A child with the
-/// kill policy dies at its close, and the driver reaps it, so its process entry goes.
+/// piped output arrives, its exit wakes the task that waits for its status, and the status survives a
+/// second wait. A child with the kill policy dies at its close, and the driver reaps it, so its process
+/// entry goes.
 #[cfg(unix)]
 fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at_its_close(backend: Backend) {
+    use crate::driver::tests::{ChildState, child_state};
+
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
         .local_workers(1)
@@ -1493,14 +1501,14 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
     let task = handle
         .spawn_on(WorkerId::new(0), || async {
             let mut command = Command::new("sh");
-            command.args(["-c", "printf out; cat"]);
+            command.args(["-c", "printf out; cat; exit 17"]);
             command.stdin(Stdio::piped()).stdout(Stdio::piped());
             let mut child = Child::spawn(command, ChildOptions::new())
                 .unwrap()
                 .await
                 .unwrap()
                 .unwrap();
-            let (stdin, mut stdout) = (child.stdin.take(), child.stdout.take().unwrap());
+            let (stdin, mut stdout) = (child.stdin.take(), child.stdout.take().unwrap().unwrap());
             let mut output = Vec::new();
             while output.len() < 3 {
                 let (received, bytes) = stdout.recv(buffer()).unwrap().await.unwrap();
@@ -1512,7 +1520,9 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
             let mut wait = child.wait();
             assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut wait).poll(cx).is_pending())).await);
             drop(stdin);
-            assert!(wait.await.unwrap().unwrap().success());
+            assert_eq!(wait.await.unwrap().unwrap().code(), Some(17));
+            assert_eq!(child.wait().await.unwrap().unwrap().code(), Some(17));
+            assert_matches!(child.kill(), Err(crate::driver::SignalChildError::Reaped));
 
             let mut command = Command::new("sleep");
             command.arg("600");
@@ -1521,13 +1531,14 @@ fn a_child_on_a_worker_gives_its_output_and_a_child_with_the_kill_policy_dies_at
                 .await
                 .unwrap()
                 .unwrap();
-            let entry = PathBuf::from(alloc::format!("/proc/{}", child.id()));
+            let pid = child.id();
+            assert_eq!(child_state(pid), ChildState::Running);
             child.close().unwrap();
             let start = Instant::now();
-            while entry.exists() {
+            while child_state(pid) != ChildState::Reaped {
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
-                    "the child of the kill policy runs on"
+                    "the driver did not kill and reap the child"
                 );
                 yield_now().await;
             }

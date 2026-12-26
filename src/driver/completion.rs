@@ -9,6 +9,17 @@ use crate::table::{Cause, OpId, Request};
 
 use super::{Consumer, DriverId, Held, OperationId, Shared};
 
+/// What a consumer that drops before it takes the result asks of the home.
+#[derive(Debug, Clone, Copy)]
+enum OnDrop {
+    /// Nothing more: the operation runs on, such as a send.
+    Finish,
+    /// A wake: the job of a spawn runs on, and the home closes the pipe ends that nobody took.
+    Wake,
+    /// A cancel for this cause.
+    Cancel(Cause),
+}
+
 /// The future of one operation: it gives the result and the resources after the terminal event.
 /// It can move to another thread while the home stays driven, and it wakes the waker of its latest
 /// poll.
@@ -21,9 +32,9 @@ pub(crate) struct Completion {
 /// What a [`Completion`] keeps of the home of its operation.
 #[derive(Debug)]
 enum State {
-    /// Before this consumer takes the result: the state of the home, and the cause to send with the
-    /// end of interest when this consumer drops.
-    Waits(Arc<Shared>, Option<Cause>),
+    /// Before this consumer takes the result: the state of the home, and what a drop of this consumer
+    /// asks for with its end of interest.
+    Waits(Arc<Shared>, OnDrop),
     /// After it: the identity of the driver.
     Took(DriverId),
 }
@@ -31,8 +42,23 @@ enum State {
 impl Completion {
     #[inline(always)]
     pub(super) fn new(shared: Arc<Shared>, op: OpId, cancel_on_drop: bool) -> Self {
-        let state = State::Waits(shared, cancel_on_drop.then_some(Cause::Consumer));
-        Self { op, state }
+        let on_drop = if cancel_on_drop {
+            OnDrop::Cancel(Cause::Consumer)
+        } else {
+            OnDrop::Finish
+        };
+        Self {
+            op,
+            state: State::Waits(shared, on_drop),
+        }
+    }
+
+    /// The same future, whose drop also wakes the home.
+    pub(super) const fn wake_on_drop(mut self) -> Self {
+        if let State::Waits(_, on_drop) = &mut self.state {
+            *on_drop = OnDrop::Wake;
+        }
+        self
     }
 
     /// The identity of the operation and its driver.
@@ -47,8 +73,8 @@ impl Completion {
     /// The drop of this consumer closes its direction, so it cancels also a send.
     #[cfg(movable_io)]
     pub(super) const fn close_on_drop(&mut self) {
-        if let State::Waits(_, cancel) = &mut self.state {
-            *cancel = Some(Cause::Close);
+        if let State::Waits(_, on_drop) = &mut self.state {
+            *on_drop = OnDrop::Cancel(Cause::Close);
         }
     }
 
@@ -146,15 +172,19 @@ impl Completion {
 impl Drop for Completion {
     #[inline]
     fn drop(&mut self) {
-        if let State::Waits(shared, cancel) = &self.state {
-            forgo(shared, self.op, *cancel);
+        if let State::Waits(shared, on_drop) = &self.state {
+            forgo(shared, self.op, *on_drop);
         }
     }
 }
 
-/// The consumer of the operation `id` ends its interest before it took the result, and asks for a
-/// cancel for the cause `cancel`.
-fn forgo(shared: &Arc<Shared>, id: OpId, cancel: Option<Cause>) {
+/// The consumer of the operation `id` ends its interest before it took the result, and asks for
+/// `on_drop`.
+fn forgo(shared: &Arc<Shared>, id: OpId, on_drop: OnDrop) {
+    let cancel = match on_drop {
+        OnDrop::Cancel(cause) => Some(cause),
+        OnDrop::Finish | OnDrop::Wake => None,
+    };
     // The waiter of a home operation is at its driver, which the end of interest clears.
     if let Some(entry) = shared.entries.get(id.index() as usize) {
         entry.cancel_wait();
@@ -167,7 +197,7 @@ fn forgo(shared: &Arc<Shared>, id: OpId, cancel: Option<Cause>) {
     }
     // The home can finish cancellation and park as soon as it sees the wake.
     shared.requests.end_interest(id, cancel);
-    if cancel.is_some() {
+    if !matches!(on_drop, OnDrop::Finish) {
         shared.wake();
     }
 }

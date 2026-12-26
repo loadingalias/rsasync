@@ -16,39 +16,31 @@ use crate::driver::{self, ChildOptions, Cleanup, Driver, Reason, Refused, Resour
 use crate::task::with_driver;
 
 /// A child process whose home is the driver of the owner of this thread.
+/// Each [`driver::ChildPipe`] reports its own result. A pipe failure leaves the child with you.
 ///
 /// Its end policy applies at [`Child::close`], at its drop, and at the end of its home: a child with
 /// `End::Kill` dies, and a child with `End::Keep` runs on, and the driver still reaps it.
 #[derive(Debug)]
 pub struct Child {
     /// The write end of the standard input, when the command piped it.
-    pub stdin: Option<PipeWriter>,
+    pub stdin: driver::ChildPipe<PipeWriter>,
     /// The read end of the standard output, when the command piped it.
-    pub stdout: Option<PipeReader>,
+    pub stdout: driver::ChildPipe<PipeReader>,
     /// The read end of the standard error, when the command piped it.
-    pub stderr: Option<PipeReader>,
-    inner: driver::Child,
+    pub stderr: driver::ChildPipe<PipeReader>,
+    inner: driver::ChildState,
     _home: Home,
 }
 
 impl Child {
     /// The child `child`, whose pipe ends get the home that `cleanup` gives.
-    fn new(mut child: driver::Child, cleanup: impl Fn(Resource) -> Cleanup) -> Self {
-        let stdin = child.stdin.take().map(|end| {
-            let home = cleanup(end.resource());
-            PipeWriter::new(end, home)
-        });
-        let [stdout, stderr] = [child.stdout.take(), child.stderr.take()].map(|end| {
-            end.map(|end| {
-                let home = cleanup(end.resource());
-                PipeReader::new(end, home)
-            })
-        });
+    fn new(child: driver::Child, cleanup: impl Fn(Resource) -> Cleanup) -> Self {
+        let reader = |pipe: driver::ChildPipe<_>| pipe.map(|end| end.map(|end| PipeReader::new(end, &cleanup)));
         Self {
-            stdin,
-            stdout,
-            stderr,
-            inner: child,
+            stdin: child.stdin.map(|end| end.map(|end| PipeWriter::new(end, &cleanup))),
+            stdout: reader(child.stdout),
+            stderr: reader(child.stderr),
+            inner: child.state,
             _home: Home::default(),
         }
     }
@@ -126,7 +118,7 @@ impl Child {
     /// The process ID of the child.
     #[must_use]
     pub const fn id(&self) -> u32 {
-        self.inner.id()
+        self.inner.pid
     }
 
     /// Gives a future of the exit status of the child, as [`driver::Child::wait`] does.
@@ -141,7 +133,7 @@ impl Child {
     /// As for [`Child::kill`].
     #[cfg(unix)]
     pub fn signal(&self, signal: Signal) -> Result<(), SignalChildError> {
-        to_home(|driver| driver.signal_child(&self.inner, signal))
+        to_home(|driver| self.inner.signal(driver, signal))
     }
 
     /// Kills the child, as [`Driver::kill_child`] does.
@@ -151,7 +143,7 @@ impl Child {
     /// The [`SignalChildError`] of the driver, and `OtherDriver` when no driver of this thread owns
     /// the child.
     pub fn kill(&self) -> Result<(), SignalChildError> {
-        to_home(|driver| driver.kill_child(&self.inner))
+        to_home(|driver| self.inner.kill(driver))
     }
 
     /// Sends `signal` to the process tree of the child, as [`Driver::signal_tree`] does.
@@ -161,7 +153,7 @@ impl Child {
     /// As for [`Child::kill`].
     #[cfg(unix)]
     pub fn signal_tree(&self, signal: Signal) -> Result<(), SignalChildError> {
-        to_home(|driver| driver.signal_tree(&self.inner, signal))
+        to_home(|driver| self.inner.signal_tree(driver, signal))
     }
 
     /// Kills the process tree of the child, as [`Driver::kill_tree`] does.
@@ -170,7 +162,7 @@ impl Child {
     ///
     /// As for [`Child::kill`].
     pub fn kill_tree(&self) -> Result<(), SignalChildError> {
-        to_home(|driver| driver.kill_tree(&self.inner))
+        to_home(|driver| self.inner.kill_tree(driver))
     }
 
     /// Closes the child by its end policy, as [`Driver::close_child`] does. Its pipe ends stay
@@ -181,7 +173,7 @@ impl Child {
     /// The reason of [`Driver::close_child`], or `Reason::NoDriver` when no driver runs on this
     /// thread. The end policy then applies as at the drop of the child.
     pub fn close(self) -> Result<(), Reason> {
-        submit(self.inner, Driver::close_child).map_err(|refused| refused.reason())
+        submit(self.inner, Driver::close_child_state).map_err(|refused| refused.reason())
     }
 }
 

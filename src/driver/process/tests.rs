@@ -25,7 +25,7 @@ use std::time::Instant;
 use super::super::suite::{self, Backend};
 #[cfg(linux_kernel)]
 use super::super::tests::driver;
-use super::super::tests::{Bound, drive, numbered};
+use super::super::tests::{Bound, drive, drive_until, drop_ready_spawn, numbered};
 #[cfg(linux_kernel)]
 use super::super::{Call, Route};
 use super::super::{Config, Driver, ECANCELED, PipeReader, Reason, Signal};
@@ -38,6 +38,7 @@ use crate::capacity::Budget;
 /// each child, and of one process ID.
 const P_ALL: c_int = 0;
 const P_PID: c_int = 1;
+const ECHILD: i32 = 10;
 
 /// `ESRCH` (`include/uapi/asm-generic/errno-base.h`).
 #[cfg(linux_kernel)]
@@ -85,7 +86,7 @@ fn spawn(driver: &mut Driver, command: Command, options: ChildOptions) -> Child 
 
 /// The state of the process `pid` for this process, as `waitid` shows it with no reap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub(crate) enum State {
     Running,
     Zombie,
     /// No child of this process has the process ID: something reaped it.
@@ -93,14 +94,17 @@ enum State {
 }
 
 #[expect(unsafe_code, reason = "the call writes only the structure that it gets")]
-fn state(pid: u32) -> State {
+pub(crate) fn state(pid: u32) -> State {
     let mut info = sys::SigInfo::default();
     let options = sys::WEXITED | sys::WNOHANG | sys::WNOWAIT;
     // SAFETY: the call writes only `info`.
     match unsafe { sys::waitid(P_PID, pid, &raw mut info, options) } {
         0 if info.pid == 0 => State::Running,
         0 => State::Zombie,
-        _ => State::Reaped,
+        _ => {
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(ECHILD));
+            State::Reaped
+        }
     }
 }
 
@@ -226,24 +230,6 @@ fn ends(pid: u32) -> bool {
     wait_until(|| unsafe { sys::kill(pid, 0) } != 0)
 }
 
-/// Drive the child until the caller observes the result or the deadline expires.
-fn drive_until<T>(driver: &mut Driver, mut observe: impl FnMut(&mut Driver) -> Option<T>) -> Option<T> {
-    let clock = crate::clock::NativeClock::new(crate::time::Suspend::Pauses).unwrap();
-    let deadline = crate::time::Deadline::at(clock.now().checked_add(Duration::from_secs(10)).unwrap());
-    loop {
-        let more = driver.turn().unwrap().more();
-        if let Some(result) = observe(driver) {
-            return Some(result);
-        }
-        if deadline.is_reached(clock.now()).unwrap() {
-            return None;
-        }
-        if !more {
-            driver.wait_until(deadline, clock).unwrap();
-        }
-    }
-}
-
 fn drive_to_reap(driver: &mut Driver, pid: u32) {
     drive_until(driver, |_| (state(pid) == State::Reaped).then_some(()))
         .unwrap_or_else(|| panic!("the child stays {:?}", state(pid)));
@@ -287,7 +273,7 @@ pub(in crate::driver) fn a_child_exit_status_is_reported_once_with_no_sigchld_ha
     assert_eq!(threads(), before, "no thread waits for the child");
     assert!(!sigchld_changed(), "the disposition of SIGCHLD is the default");
 
-    let stdin = child.stdin.take().expect("the command pipes its input");
+    let stdin = child.stdin.take().expect("the command pipes its input").unwrap();
     let close = driver.close_writer(stdin).expect("the test driver has room");
     drive(&mut driver, close).expect("the driver runs");
     let status = drive(&mut driver, child.wait()).expect("the driver runs");
@@ -308,7 +294,7 @@ pub(in crate::driver) fn a_dropped_wait_and_child_leave_no_zombie_after_the_exit
     command.stdin(Stdio::piped());
     let mut child = spawn(&mut driver, command, ChildOptions::new());
     let pid = child.id();
-    let stdin = child.stdin.take().expect("the command pipes its input");
+    let stdin = child.stdin.take().expect("the command pipes its input").unwrap();
     assert!(poll_ready(pin!(child.wait()), &mut Context::from_waker(Waker::noop())).is_none());
     drop(child);
     // The home applies the requests of the drop while the child still runs.
@@ -323,15 +309,15 @@ pub(in crate::driver) fn a_dropped_wait_and_child_leave_no_zombie_after_the_exit
 /// A drop of a spawn ends the interest only: the job of the blocking service still starts the
 /// child, and the return of the job is the terminal event of the spawn. The driver then applies the
 /// end policy of the child, as at a drop of the child: with [`End::Kill`], it kills the child and
-/// reaps it.
+/// reaps it. With either policy the driver must release the pipes that no caller received.
 pub(in crate::driver) fn a_dropped_spawn_ends_at_the_return_of_its_job_and_its_child_ends_by_its_policy(
     backend: Backend,
 ) {
-    let (mut driver, _service) = with_service(Config::new(), 4, backend);
+    let (mut driver, _service) = with_service(Config::new().resources(3), 4, backend);
     // The child writes its process ID into a pipe of the test, not into a pipe end of the driver.
     let (reader, writer) = std::io::pipe().expect("the test host makes a pipe");
     let mut command = sh("echo $$; exec sleep 600");
-    command.stdout(writer);
+    command.stdin(Stdio::piped()).stdout(writer).stderr(Stdio::piped());
     let options = ChildOptions::new().end(End::Kill);
     drop(
         driver
@@ -344,6 +330,23 @@ pub(in crate::driver) fn a_dropped_spawn_ends_at_the_return_of_its_job_and_its_c
         .expect("the child writes its process ID");
     let pid = line.trim().parse::<u32>().expect("the child gives a process ID");
     drive_to_reap(&mut driver, pid);
+
+    // This time the result is ready before the drop. Closing the input must let the kept child finish.
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut command = sh("echo $$ >&2; read line || echo eof >&2");
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(writer);
+    drop_ready_spawn(&mut driver, command);
+    let mut reader = BufReader::new(reader);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let pid = line.trim().parse().unwrap();
+    assert_eq!(state(pid), State::Reaped);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "eof\n");
+
+    let mut next = spawn(&mut driver, sh("exit 19"), ChildOptions::new());
+    assert_eq!(drive(&mut driver, next.wait()).unwrap().unwrap().code(), Some(19));
     assert_eq!(driver.teardown().expect("the teardown works").kept(), 0);
 }
 
@@ -385,7 +388,7 @@ fn a_failed_pipe_registration_preserves_another_spawns_reservations() {
     let backend = Backend::Epoll;
     #[cfg(target_vendor = "apple")]
     let backend = Backend::Kqueue;
-    let config = Config::new().resources(4).delivery(super::super::Delivery::Controlled);
+    let config = Config::new().resources(5).delivery(super::super::Delivery::Controlled);
     let (mut driver, _service) = with_service(config, 1, backend);
     let mut command = sh("exit 0");
     command
@@ -396,16 +399,29 @@ fn a_failed_pipe_registration_preserves_another_spawns_reservations() {
     let pending = driver.spawn(command, options).unwrap();
 
     // No turn can collect the spawn before the adoption. Closing the refused input releases the child.
-    let child = sh("read line; exit 0").stdin(Stdio::piped()).spawn().unwrap();
+    let child = sh("read line; printf k")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     driver.control().unwrap().fail_next_registration().unwrap();
     let mut adopted = driver.adopt_child(child, options).unwrap();
+    assert_eq!(adopted.stdin.take().unwrap().unwrap_err().reason(), Reason::Register);
+    assert!(adopted.stderr.is_none(), "the child inherited its error stream");
     let (read, write) = std::io::pipe().unwrap();
     let _reader = driver.adopt_reader(read.into()).unwrap();
     let refused = driver.adopt_writer(write.into()).unwrap_err();
     assert_eq!(refused.reason(), Reason::Resources);
 
     let mut spawned = drive(&mut driver, pending).unwrap().unwrap();
-    assert!(spawned.stdin.is_some() && spawned.stdout.is_some() && spawned.stderr.is_some());
+    assert_matches!(
+        (&spawned.stdin, &spawned.stdout, &spawned.stderr),
+        (Some(Ok(_)), Some(Ok(_)), Some(Ok(_)))
+    );
+    let mut output = adopted.stdout.take().unwrap().unwrap();
+    let read = driver.recv(&mut output, Backing::from(Vec::with_capacity(1))).unwrap();
+    let (count, bytes) = drive(&mut driver, read).unwrap();
+    assert_eq!((count.unwrap(), bytes.bytes()), (1, &b"k"[..]));
     for child in [&mut spawned, &mut adopted] {
         assert!(drive(&mut driver, child.wait()).unwrap().unwrap().success());
     }
@@ -439,6 +455,34 @@ pub(in crate::driver) fn a_full_child_table_and_a_full_blocking_service_give_the
     assert_eq!(refused.into_inner().get_program(), "false");
     release.send(()).expect("the job waits");
     job.wait_blocking().expect("the job returns");
+}
+
+/// Two spawns finish before the next turn. Each caller must get its own child after the driver clears the wake.
+pub(in crate::driver) fn one_turn_collects_both_spawn_replies_after_the_worker_wakes_it(backend: Backend) {
+    let (mut driver, service) = with_service(Config::new(), 4, backend);
+    let worker = service.submitter();
+    let (release, held) = mpsc::channel::<()>();
+    let mut blocker = worker
+        .submit(move || held.recv_timeout(Duration::from_secs(10)))
+        .unwrap();
+    let options = ChildOptions::new().end(End::Kill);
+    let first = driver.spawn(sh("exit 17"), options).unwrap();
+    driver.turn().unwrap();
+    let second = driver.spawn(sh("exit 23"), options).unwrap();
+    driver.turn().unwrap();
+
+    // The only worker runs this job after it sends both replies.
+    let mut last = worker.submit(|| ()).unwrap();
+    release.send(()).unwrap();
+    blocker.wait_blocking().unwrap().unwrap();
+    last.wait_blocking().unwrap();
+    driver.turn().unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut children =
+        [first, second].map(|mut spawn| poll_ready(Pin::new(&mut spawn), &mut cx).unwrap().unwrap().unwrap());
+    for (child, code) in children.iter_mut().zip([17, 23]) {
+        assert_eq!(drive(&mut driver, child.wait()).unwrap().unwrap().code(), Some(code));
+    }
 }
 
 /// A failed spawn returns the only slot. A signal to a reaped child cannot reach its replacement.
@@ -489,13 +533,22 @@ pub(in crate::driver) fn a_child_of_another_driver_refuses_and_no_child_gets_the
         }
     });
     let [first, second] = &mut *drivers;
-    let theirs = spawn(first, sleeper(), ChildOptions::new().end(End::Kill));
+    let mut command = sleeper();
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let theirs = spawn(first, command, ChildOptions::new().end(End::Kill));
     let mut ours = spawn(second, sleeper(), ChildOptions::new().end(End::Kill));
 
     assert_matches!(second.kill_child(&theirs), Err(SignalChildError::OtherDriver));
     let refused = second.close_child(theirs).unwrap_err();
     assert_eq!(refused.reason(), Reason::Resource);
     let mut theirs = refused.into_inner();
+    assert_matches!(
+        (&theirs.stdin, &theirs.stdout, &theirs.stderr),
+        (Some(Ok(_)), Some(Ok(_)), Some(Ok(_)))
+    );
     // A turn of the first driver applies a kill that a drop asked for.
     let _turn = first.turn().expect("a turn works");
     assert_eq!([theirs.id(), ours.id()].map(state), [State::Running; 2]);
@@ -516,7 +569,7 @@ fn with_grandchild() -> Command {
 
 /// The process ID of the grandchild that the shell of [`with_grandchild`] gives on its output.
 fn grandchild(driver: &mut Driver, child: &mut Child) -> u32 {
-    let mut stdout = child.stdout.take().expect("the command pipes its output");
+    let mut stdout = child.stdout.take().expect("the command pipes its output").unwrap();
     let mut line = Vec::new();
     while !line.ends_with(b"\n") {
         let receive = driver
@@ -559,9 +612,9 @@ pub(in crate::driver) fn the_caller_writes_the_input_while_both_outputs_drain(ba
         .stderr(Stdio::piped());
     let mut child = spawn(&mut driver.borrow_mut(), command, ChildOptions::new());
     let input = numbered(0, 1 << 20);
-    let mut stdin = child.stdin.take().expect("the command pipes its input");
-    let mut stdout = child.stdout.take().expect("the command pipes its output");
-    let mut stderr = child.stderr.take().expect("the command pipes its error");
+    let mut stdin = child.stdin.take().expect("the command pipes its input").unwrap();
+    let mut stdout = child.stdout.take().expect("the command pipes its output").unwrap();
+    let mut stderr = child.stderr.take().expect("the command pipes its error").unwrap();
     let write = async {
         let mut sent = 0;
         while sent < input.len() {
@@ -677,18 +730,17 @@ pub(in crate::driver) fn a_child_that_ends_before_its_registration_has_its_exit_
 /// macOS, the exit event can come before the kernel reaps the child, so the driver waits again
 /// with its bound.
 pub(in crate::driver) fn an_ignored_sigchld_ends_the_wait_with_echild(backend: Backend) {
-    /// `SIGCHLD` and `ECHILD`.
+    /// `SIGCHLD`.
     #[cfg(linux_kernel)]
     const SIGCHLD: c_int = 17;
     #[cfg(target_vendor = "apple")]
     const SIGCHLD: c_int = 20;
-    const ECHILD: i32 = 10;
     crate::driver::signal::tests::ignore(SIGCHLD);
     let (mut driver, _service) = with_service(Config::new(), 4, backend);
     let mut command = sh("read line; exit 3");
     command.stdin(Stdio::piped());
     let mut child = spawn(&mut driver, command, ChildOptions::new());
-    let stdin = child.stdin.take().expect("the command pipes its input");
+    let stdin = child.stdin.take().expect("the command pipes its input").unwrap();
     let close = driver.close_writer(stdin).expect("the test driver has room");
     drive(&mut driver, close).expect("the driver runs");
     let status = drive(&mut driver, child.wait()).expect("the driver runs");
@@ -822,7 +874,7 @@ pub(in crate::driver) fn a_child_whose_status_a_tracer_holds_does_not_make_the_d
     let (mut child, mut tracer) = traced(&mut driver, ChildOptions::new());
 
     // The child ends, and the tracer holds its status.
-    let stdin = child.stdin.take().expect("the command pipes its input");
+    let stdin = child.stdin.take().expect("the command pipes its input").unwrap();
     let close = driver.close_writer(stdin).expect("the test driver has room");
     drive(&mut driver, close).expect("the driver runs");
     let deadline = Instant::now() + Duration::from_millis(WINDOW_MS);
@@ -963,7 +1015,7 @@ pub(in crate::driver) fn waiting_receives_of_256_children_hold_no_kernel_worker_
     let mut outputs: Vec<PipeReader> = children
         .iter_mut()
         .flat_map(|child| [child.stdout.take(), child.stderr.take()])
-        .map(|end| end.expect("the command pipes its outputs"))
+        .map(|end| end.expect("the command pipes its outputs").unwrap())
         .collect();
     let mut receives: Vec<Task<'_, Vec<u8>>> = outputs
         .iter_mut()
@@ -1010,8 +1062,8 @@ pub(in crate::driver) fn a_cancel_ends_a_waiting_pipe_receive_at_once_and_the_ne
     let mut command = sh("read line; echo \"$line\"");
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = spawn(&mut driver, command, ChildOptions::new());
-    let mut stdin = child.stdin.take().expect("the command pipes its input");
-    let mut stdout = child.stdout.take().expect("the command pipes its output");
+    let mut stdin = child.stdin.take().expect("the command pipes its input").unwrap();
+    let mut stdout = child.stdout.take().expect("the command pipes its output").unwrap();
     let receive = driver
         .recv(&mut stdout, Backing::from(Vec::with_capacity(64)))
         .expect("the test driver has room");

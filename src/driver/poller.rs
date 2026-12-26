@@ -5,8 +5,8 @@
 //! Only the selector, the kernel interface that reports the ready descriptors, is different for
 //! each system: the `epoll` module on Linux and the `kqueue` module on macOS.
 //!
-//! The driver registers each resource one time, at its adoption, edge-triggered for reads and
-//! writes, with the index and the generation of its slot as the data ([`Registrar`]). An entry
+//! The driver registers each socket and pipe end at adoption. Edge-triggered events carry
+//! the index and generation of the slot ([`Registrar`]). An entry
 //! runs at once when its direction is ready. When its call gives `EAGAIN`, the direction is not
 //! ready, and the entry waits in the list of that direction until the next edge. An entry of a
 //! descriptor that is not a resource, such as a process descriptor or the socket of a movable
@@ -168,12 +168,12 @@ impl Registrar {
         self.selector.notify()
     }
 
-    /// Registers the resource `fd` of `token`, edge-triggered for reads and writes.
+    /// Register a socket or one end of a pipe for edge-triggered events.
     ///
     /// # Errors
     ///
     /// The error of the registration. Nothing changed then.
-    pub(crate) fn add(&self, fd: BorrowedFd<'_>, token: Token) -> io::Result<()> {
+    pub(super) fn add(&self, fd: BorrowedFd<'_>, token: Token, _pipe: Option<super::Half>) -> io::Result<()> {
         #[cfg(replay_io)]
         if crate::replay::watch(
             self.selector.fd(),
@@ -184,7 +184,12 @@ impl Registrar {
         ) {
             return Ok(());
         }
-        self.selector.add(fd.as_raw_fd(), token.data())
+        self.selector.add(
+            fd.as_raw_fd(),
+            token.data(),
+            #[cfg(target_vendor = "apple")]
+            _pipe,
+        )
     }
 
     /// Ends the registration of `fd`, before its close. The poller then reports no event of it,
