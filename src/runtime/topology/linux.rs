@@ -14,7 +14,7 @@ use std::io::{self, Read as _, Write as _};
 
 use super::super::placement::{CpuSet, MAX_CPUS};
 use super::super::sys;
-use super::{Host, Quota};
+use super::{Host, Memory, Quota};
 use crate::memory::items;
 
 /// The most bytes of one file of `/sys` or `/proc` that the discovery reads. A list of 4096 CPUs
@@ -185,18 +185,22 @@ fn quota(buffer: &mut Vec<u8>) -> Result<Quota, AllocError> {
     Ok(quota)
 }
 
-/// The smallest of the physical memory and each `memory.max` and `memory.high` on the cgroup v2 path
-/// of the process, in bytes.
-pub(in crate::runtime) fn memory_limit() -> Result<Option<u64>, AllocError> {
+/// The physical memory, and the smallest `memory.max` or `memory.high` on the cgroup v2 path of the
+/// process, when it is below the physical memory.
+pub(in crate::runtime) fn memory() -> Result<Memory, AllocError> {
     let mut buffer = Vec::new();
     // The first line is `MemTotal:`, in KiB.
-    let mut smallest = read(&mut buffer, "/proc/meminfo")?
+    let machine = read(&mut buffer, "/proc/meminfo")?
         .and_then(|text| text.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(1024));
+    let mut group: Option<u64> = None;
     // A level with no limit has the text `max`.
     limits(&mut buffer, &["/memory.max", "/memory.high"], |limit| {
-        smallest = smallest.into_iter().chain(limit.parse().ok()).min();
+        group = group.into_iter().chain(limit.parse().ok()).min();
     })?;
-    Ok(smallest)
+    Ok(Memory {
+        machine,
+        group: group.filter(|group| machine.is_none_or(|machine| *group < machine)),
+    })
 }
 
 /// Gives `each` the text of each of `files` at each level of the cgroup v2 path of the process that

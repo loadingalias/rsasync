@@ -3045,8 +3045,9 @@ impl Driver {
                         )
                     }
                 };
-                let loan = self.table.begin(Tag::new(Some(resource), Kind::Other), Shape::Notice)?;
-                self.shared.entries[loan.index() as usize].start(loan).fill().payload = payload;
+                let tag = Tag::new(Some(resource), Kind::Other);
+                let loan = super::begin(&mut self.table, &self.shared, tag, Shape::Notice)?;
+                self.shared.entries[loan.index()].start(loan).fill().payload = payload;
                 let _live = self.table.end_interest(loan);
                 Some((loan, form))
             });
@@ -3059,7 +3060,7 @@ impl Driver {
             #[cfg(linux_kernel)]
             if let Some((loan, _)) = release {
                 self.table.withdraw(loan);
-                self.shared.entries[loan.index() as usize].reclaim(loan);
+                self.shared.entries[loan.index()].reclaim(loan);
             }
             if let Some(owned) = self.resources.get(resource)
                 && let Some(queue) = owned.directions.queue.as_deref_mut()
@@ -3260,7 +3261,7 @@ impl Driver {
 
     /// Changes the resources of the running operation `id`, at the home.
     pub(super) fn hold(&self, id: OpId, change: impl FnOnce(&mut Held)) {
-        if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+        if let Some(slot) = self.shared.entries.get(id.index()) {
             slot.update(id, |held| {
                 if let Some(held) = held {
                     change(held);
@@ -3581,11 +3582,7 @@ impl Driver {
                 break 'usual;
             };
             let tag = tag.grouped(owned.medium, &self.report);
-            let Some(id) = table.begin(tag, tag.shape()) else {
-                break 'usual;
-            };
-            let Some(slot) = shared.entries.get(id.index() as usize) else {
-                table.withdraw(id);
+            let Some(id) = super::begin(table, shared, tag, tag.shape()) else {
                 break 'usual;
             };
             direction.current = Some(id);
@@ -3596,7 +3593,7 @@ impl Driver {
                     op: id
                 }
             }));
-            let mut started = slot.start(id);
+            let mut started = shared.entries[id.index()].start(id);
             let held = started.fill();
             fill(value, held);
             let sqe = entry(held, &tag, fd, path, slot_len).with_user_data(id.user_data());
@@ -3715,7 +3712,7 @@ impl Driver {
     /// The operation that waits after `id` in its direction.
     fn next(&self, id: OpId) -> Option<OpId> {
         let mut next = None;
-        if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+        if let Some(slot) = self.shared.entries.get(id.index()) {
             slot.update(id, |held| next = held.as_ref().and_then(|held| held.next));
         }
         next
@@ -3723,7 +3720,7 @@ impl Driver {
 
     /// Links `next` after the waiting operation `id`.
     fn link(&self, id: OpId, next: Option<OpId>) {
-        if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+        if let Some(slot) = self.shared.entries.get(id.index()) {
             slot.update(id, |held| {
                 if let Some(held) = held {
                     held.next = next;
@@ -3857,7 +3854,7 @@ impl Driver {
     ) -> core::task::Poll<Result<crate::completion::Taken<'s, Held>, crate::completion::Gone>> {
         let slot = shared
             .entries
-            .get(id.index() as usize)
+            .get(id.index())
             .filter(|_| Arc::ptr_eq(shared, &self.shared));
         let Some(slot) = slot else {
             return core::task::Poll::Ready(Err(crate::completion::Gone));
@@ -4090,7 +4087,7 @@ impl Driver {
         };
         let (path, place) = (owned.path(kind, polls), owned.place(resource));
         let pipe = owned.medium == Medium::Pipe;
-        let Some(slot) = self.shared.entries.get(id.index() as usize) else {
+        let Some(slot) = self.shared.entries.get(id.index()) else {
             return true;
         };
         let directions = &mut owned.directions;
@@ -4754,7 +4751,7 @@ impl Driver {
     }
 
     fn publish_close(&mut self, id: OpId, closed: Closed) {
-        self.shared.entries[id.index() as usize].update(id, |held| {
+        self.shared.entries[id.index()].update(id, |held| {
             if let Some(held) = held {
                 held.closed = Some(closed);
             }

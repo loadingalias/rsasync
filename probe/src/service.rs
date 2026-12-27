@@ -1,12 +1,13 @@
 //! The service and the loads of the overload probe (`probe/overload.py`), on Linux.
 //!
-//! `probe service --mode local|movable --workers N --port P [--limit N] [--buffers BYTES]` is an echo with
-//! the default budget, as in the service guide. `--limit` sets the connections, the tasks and the timers of
-//! each owner in place of their defaults, and `--buffers` the two socket buffers of each connection. A
-//! connection that sends nothing for 10 seconds closes. A request that starts with `S` gets its reply from a
-//! task with 64 KiB of state, which lives for 100 ms. A request that starts with `C` gets its reply when a
-//! child process ended. Each line of the standard input gives one line of JSON: the charged bytes, and each
-//! refusal and error with its count. The end of the input stops the service, which then reports its shutdown.
+//! `probe service --mode local|movable --workers N --port P [--limit N] [--buffers BYTES] [--epoll]` is an
+//! echo with the default budget, as in the service guide. `--limit` sets the connections, the tasks and the
+//! timers of each owner in place of their defaults, `--buffers` the two socket buffers of each connection, and
+//! `--epoll` the backend that a container without io_uring gets. A connection that sends nothing for 10
+//! seconds closes. A request that starts with `S` gets its reply from a task with 64 KiB of state, which lives
+//! for 100 ms. A request that starts with `C` gets its reply when a child process ended. Each line of the
+//! standard input gives one line of JSON: the charged bytes, and each refusal and error with its count. The
+//! end of the input stops the service, which then reports its shutdown.
 //!
 //! `probe overload --target ADDRESS --load NAME --connections N --seconds N` keeps N peers at a
 //! service. A peer whose connection closes connects again after 1 second. The next loopback address
@@ -25,8 +26,8 @@ use std::sync::{Mutex, PoisonError};
 use rsasync::buffer::{Buffer as _, Lease};
 use rsasync::capacity::Budget;
 use rsasync::channel::oneshot;
-use rsasync::driver::{ChildOptions, Config, TcpOptions};
-use rsasync::runtime::{DEFAULT_BUDGET, DEFAULT_TIMER_RESOLUTION, Runtime, WorkerId, memory_limit};
+use rsasync::driver::{Backend, ChildOptions, Config, TcpOptions};
+use rsasync::runtime::{DEFAULT_TIMER_RESOLUTION, Runtime, WorkerId};
 use rsasync::task::{First, select, sleep, spawn_local, spawn_movable, spawn_movable_spread};
 use rsasync::{local, movable};
 
@@ -125,29 +126,28 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), Error> {
     };
     let workers = value(arguments, "workers")?;
     let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, value(arguments, "port")?));
-    // The default budget of the runtime. The probe makes it, because it reads the charge.
-    let bytes = DEFAULT_BUDGET.min(memory_limit().unwrap_or(u64::MAX) / 2);
-    let budget = Budget::new(NonZeroU64::new(bytes).ok_or("no memory")?);
-    let mut builder = Runtime::builder().budget(budget.clone());
-    builder = if is_local {
-        builder.local_workers(workers)
+    let mut builder = if is_local {
+        Runtime::builder().local_workers(workers)
     } else {
-        builder.movable_workers(workers)
+        Runtime::builder().movable_workers(workers)
     };
     let given = |name: &str| arguments.iter().any(|argument| argument == name);
+    let mut driver = Config::new();
     if given("--limit") {
         let limit: NonZeroU32 = value(arguments, "limit")?;
-        builder = builder
-            .task_slots(limit.get())
-            .timers(limit, DEFAULT_TIMER_RESOLUTION)
-            .driver(Config::new().resources(limit.get()).operations(limit.get()));
+        builder = builder.task_slots(limit.get()).timers(limit, DEFAULT_TIMER_RESOLUTION);
+        driver = driver.resources(limit.get());
+    }
+    if given("--epoll") {
+        driver = driver.backend(Backend::Epoll);
     }
     let mut options = TcpOptions::default();
     if given("--buffers") {
         options.send_buffer = Some(value(arguments, "buffers")?);
         options.receive_buffer = options.send_buffer;
     }
-    let runtime = builder.build()?;
+    let runtime = builder.driver(driver).build()?;
+    let budget = runtime.budget().clone();
     let mut handle = runtime.handle()?;
     let (stop, mut stopped) = oneshot::channel::<()>(&budget)?;
     let charged = budget.clone();
@@ -228,7 +228,7 @@ pub(crate) fn overload(arguments: &[String]) -> Result<(), Error> {
         .budget(Budget::new(NonZeroU64::new(4 << 30).ok_or("no memory")?))
         .task_slots(slots.get())
         .timers(slots, DEFAULT_TIMER_RESOLUTION)
-        .driver(Config::new().resources(slots.get()).operations(slots.get()))
+        .driver(Config::new().resources(slots.get()))
         .build()?;
     let peers = move || async move {
         for index in 0..connections {

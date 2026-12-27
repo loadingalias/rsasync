@@ -205,7 +205,6 @@ pub(crate) fn run(plan: Plan) -> Result<(), String> {
                     _ => Backend::Iocp,
                 })
                 .resources(slots)
-                .operations(slots.saturating_mul(2))
                 .submissions(1024),
         )
         .seed(seed)

@@ -507,7 +507,7 @@ pub(super) fn accepted(
     let Some(listener) = tag.resource.filter(|_| result >= 0 && !abandoned) else {
         return;
     };
-    if resources.free() <= resources.reserved {
+    if resources.free <= resources.reserved {
         return;
     }
     let waiting = resources

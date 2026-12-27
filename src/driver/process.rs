@@ -1854,7 +1854,7 @@ impl Driver {
         let reserved = self.children.owner(index).streams(STREAMS);
         let registration = self.register(index, exit, spawned);
         let child = self.registered(registration, reserved);
-        if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+        if let Some(slot) = self.shared.entries.get(id.index()) {
             slot.update(id, |held| {
                 if let Some(Held {
                     payload: Payload::Spawn { child: place, .. },
@@ -1871,7 +1871,7 @@ impl Driver {
     /// Polls the job of the spawn `id`.
     pub(super) fn poll_spawn(&mut self, id: OpId, cx: &Context<'_>) -> Option<Result<io::Result<Spawned>, Failed>> {
         let mut ended = None;
-        if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+        if let Some(slot) = self.shared.entries.get(id.index()) {
             slot.update(id, |held| {
                 if let Some(Held {
                     payload: Payload::Spawn { waiter, .. },

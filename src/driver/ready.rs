@@ -42,7 +42,7 @@ use super::{Config, Driver, FILE_WAIT, out_of_memory, retryable};
 use crate::capacity::Permit;
 use crate::clock::Until;
 use crate::completion::Gone;
-use crate::memory::items;
+use crate::memory::{Groups, items, room};
 use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::{Arc, Mutex};
 use crate::uring::sys::KernelTimespec;
@@ -102,9 +102,10 @@ struct Slot(Mark);
 /// The readiness queue of a movable pool.
 pub(crate) struct ReadyQueue {
     epoll: OwnedFd,
-    slots: Box<[Slot]>,
-    /// The slots that no socket has.
-    free: Mutex<Vec<u32>>,
+    slots: Groups<Slot>,
+    /// The slots that sockets left, and the first of those that no socket used yet, up to `limit`.
+    free: Mutex<(Vec<u32>, u32)>,
+    limit: u32,
     /// Whether the registration of the ring of each worker gives an event.
     armed: Box<[AtomicBool]>,
     /// A socket joined the queue, so the workers read it from now on.
@@ -136,12 +137,9 @@ impl ReadyQueue {
         assert!(sockets <= LANE, "a slot fits in the bits below `LANE`");
         Ok(Self {
             epoll: epoll::create()?,
-            slots: items(sockets, |_| Slot(Mark::new())).map_err(out_of_memory)?,
-            free: Mutex::new(
-                items(sockets, |index| sockets - 1 - index)
-                    .map_err(out_of_memory)?
-                    .into_vec(),
-            ),
+            slots: Groups::new(sockets).map_err(out_of_memory)?,
+            free: Mutex::new((room(sockets as usize).map_err(out_of_memory)?, 0)),
+            limit: sockets,
             armed: items(lanes, |_| AtomicBool::new(false)).map_err(out_of_memory)?,
             used: AtomicBool::new(false),
             ended: AtomicBool::new(false),
@@ -159,20 +157,31 @@ impl ReadyQueue {
     /// Adds the socket `fd`. Gives `None` when no slot is free, or when the kernel refuses it.
     // `this`: the `Arc` of the exploration build cannot be a `self`.
     fn add(this: &Arc<Self>, fd: RawFd) -> Option<Registration> {
-        let slot = this.free.lock().pop()?;
-        let registration = Registration {
-            queue: Arc::clone(this),
-            slot,
+        let slot = {
+            let (left, unused) = &mut *this.free.lock();
+            left.pop().or_else(|| {
+                let slot = *unused;
+                (slot < this.limit).then(|| {
+                    *unused += 1;
+                    slot
+                })
+            })?
         };
-        let data = registration.mark().generation() << 32 | u64::from(slot);
-        if let Err(_refused) = epoll::control(this.epoll.as_fd(), EPOLL_CTL_ADD, fd, READS, data) {
-            this.free.lock().push(slot);
+        let added = this.slots.reach(slot, || Slot(Mark::new())).is_some_and(|Slot(mark)| {
+            let data = mark.generation() << 32 | u64::from(slot);
+            epoll::control(this.epoll.as_fd(), EPOLL_CTL_ADD, fd, READS, data).is_ok()
+        });
+        if !added {
+            this.free.lock().0.push(slot);
             return None;
         }
         if !this.used() {
             this.used.store(true, Ordering::Relaxed);
         }
-        Some(registration)
+        Some(Registration {
+            queue: Arc::clone(this),
+            slot,
+        })
     }
 
     /// Changes the events of the ring `fd` of worker `lane`.
@@ -202,7 +211,7 @@ impl ReadyQueue {
     fn publish(&self, events: &mut Events) {
         let publish = |(slot, generation, events)| {
             // The lane of a ring is above each slot.
-            if let Some(Slot(mark)) = self.slots.get(slot as usize) {
+            if let Some(Slot(mark)) = self.slots.get(slot) {
                 mark.publish(generation, events & ENDS != 0);
             }
         };
@@ -219,8 +228,8 @@ impl ReadyQueue {
     pub(crate) fn end(&self) {
         // Ordering: `Relaxed`: the state word of each waiter orders it before a recheck.
         self.ended.store(true, Ordering::Relaxed);
-        for slot in &self.slots {
-            slot.0.wake();
+        for Slot(mark) in self.slots.iter() {
+            mark.wake();
         }
     }
 }
@@ -233,7 +242,7 @@ pub(super) struct Registration {
 
 impl Registration {
     fn mark(&self) -> &Mark {
-        &self.queue.slots[self.slot as usize].0
+        &self.queue.slots[self.slot].0
     }
 
     /// Whether the workers of the pool still read the queue.
@@ -274,7 +283,7 @@ impl Registration {
             drop(epoll::control(self.queue.epoll.as_fd(), EPOLL_CTL_DEL, fd, 0, 0));
         }
         self.mark().renew();
-        self.queue.free.lock().push(self.slot);
+        self.queue.free.lock().0.push(self.slot);
     }
 }
 

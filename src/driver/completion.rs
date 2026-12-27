@@ -109,7 +109,7 @@ impl Completion {
         let State::Waits(shared, _) = &self.state else {
             return Poll::Ready(Err(Gone));
         };
-        let Some(entry) = shared.entries.get(self.op.index() as usize) else {
+        let Some(entry) = shared.entries.get(self.op.index()) else {
             return Poll::Ready(Err(Gone));
         };
         let output = ready!(entry.poll_take(cx, self.op, |result, held| take(result, held, shared)));
@@ -186,7 +186,7 @@ fn forgo(shared: &Arc<Shared>, id: OpId, on_drop: OnDrop) {
         OnDrop::Finish | OnDrop::Wake => None,
     };
     // The waiter of a home operation is at its driver, which the end of interest clears.
-    if let Some(entry) = shared.entries.get(id.index() as usize) {
+    if let Some(entry) = shared.entries.get(id.index()) {
         entry.cancel_wait();
     }
     // On the thread of the home, outside a turn, the driver ends the interest now, and the cancel

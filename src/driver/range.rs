@@ -411,7 +411,7 @@ impl Driver {
         {
             // A driver with no service admits no file range.
             let mut step = Poll::Ready(Some(-EIO));
-            if let Some(slot) = self.shared.entries.get(id.index() as usize)
+            if let Some(slot) = self.shared.entries.get(id.index())
                 && let Some(service) = &self.blocking
                 && let Some(slots) = self.file_sends.slots.as_mut().as_pin_mut()
             {

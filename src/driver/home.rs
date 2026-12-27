@@ -2,9 +2,8 @@
 //! such homes, and the closes that the drops of local resources record at their home. Only the
 //! local owner of `rsasync::task` and the types of `rsasync::local` (the `local` feature) use them.
 
-use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::alloc::AllocError;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
@@ -13,50 +12,26 @@ use std::os::fd::{AsRawFd as _, OwnedFd};
 use super::queue::Queue;
 use super::{Consumer, Driver, Resource, Shared};
 use crate::driver::out_of_memory;
-use crate::memory::items;
+use crate::memory::{reach, room};
 use crate::sync::{Arc, try_arc};
 use crate::table::OpId;
 #[cfg(unix)]
 use crate::uring::Sqe;
 
-/// The mark of a word of [`Closes`] that holds a close, above the generation of its resource.
-const POSTED: u64 = 1 << 32;
-
-/// A mark of a word of [`Closes`] other than a close, above the generation of its resource: what a
-/// future of the record of the stream did in a turn of the driver ([`Cleanup::post_mark`]).
+/// What a local type records at the home of its resource when it cannot reach the driver, in a turn
+/// of the driver ([`Cleanup::post`]). The home keeps the records as it keeps the requests for its
+/// operations, with an entry for each resource slot, so a record needs no free slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
 pub(crate) enum Mark {
+    /// The owner of the resource dropped it.
+    Closed = 1,
     /// The local receive ended its wait.
-    Reader = 1 << 33,
+    Reader = 1 << 1,
     /// The future of the send dropped.
-    SendDropped = 1 << 34,
+    SendDropped = 1 << 2,
     /// The future of the send asked for a cancel.
-    SendCancelled = 1 << 35,
-}
-
-/// The closes that the drops of local resources record when they cannot reach the driver, and the
-/// marks of the futures of their records: one word for each resource slot, 0 or the generation of
-/// its resource with [`POSTED`], marks, or both. The driver makes the words at its start, so a
-/// record needs no free slot.
-pub(super) struct Closes {
-    posted: AtomicBool,
-    words: Box<[AtomicU64]>,
-}
-
-impl Closes {
-    /// No record, with a word for each of `resources` slots.
-    pub(super) fn new(resources: u32) -> Result<Self, AllocError> {
-        Ok(Self {
-            posted: AtomicBool::new(false),
-            words: items(resources, |_| AtomicU64::new(0))?,
-        })
-    }
-
-    /// Whether a record waits for the driver.
-    pub(super) fn posted(&self) -> bool {
-        self.posted.load(Ordering::Relaxed)
-    }
+    SendCancelled = 1 << 3,
 }
 
 /// A task of the local owner of a driver: its slot and its generation. A completion wakes it in the
@@ -110,7 +85,7 @@ pub(super) struct Consumers {
     /// The consumer of each operation that starts now: at the home while a local type calls the
     /// driver.
     pub(super) consumer: Consumer,
-    waiters: Box<[Waiter]>,
+    waiters: Vec<Waiter>,
 }
 
 impl Consumers {
@@ -118,14 +93,14 @@ impl Consumers {
     pub(super) fn new(operations: u32) -> Result<Self, AllocError> {
         Ok(Self {
             consumer: Consumer::Any,
-            waiters: items(operations, |_| Waiter::None)?,
+            waiters: room(operations as usize)?,
         })
     }
 
     /// Records the waiter of the home operation `id` ([`Waiter::set`]).
     #[inline]
     pub(super) fn wait(&mut self, id: OpId, task: Option<LocalTask>, waker: &core::task::Waker) {
-        if let Some(waiter) = self.waiters.get_mut(id.index() as usize) {
+        if let Some(waiter) = reach(&mut self.waiters, id.index(), Waiter::default) {
             waiter.set(task, waker);
         }
     }
@@ -173,33 +148,17 @@ impl Cleanup {
         }
     }
 
-    /// Records the close at the home. The drop runs on the thread of the home, whose owner turns
-    /// its driver before it waits, and that turn starts the close. A home that ended closed the
-    /// resource at its teardown, and nothing reads the record.
-    pub(crate) fn post(self) {
-        let closes = &self.shared.closes;
-        if let Some(word) = closes.words.get(self.resource.index() as usize) {
-            word.store(POSTED | u64::from(self.resource.generation()), Ordering::Relaxed);
-            closes.posted.store(true, Ordering::Release);
-        }
-    }
-
     /// The resource of the home.
     pub(crate) const fn resource(&self) -> Resource {
         self.resource
     }
 
-    /// Records `mark` at the home, when a future of the record of the stream cannot reach the
-    /// driver, in a turn of the driver: the next turn applies it ([`Driver::take_closes`]).
-    pub(crate) fn post_mark(&self, mark: Mark) {
-        let closes = &self.shared.closes;
-        if let Some(word) = closes.words.get(self.resource.index() as usize) {
-            // A close of the resource that waits in the word keeps its mark. The next turn takes
-            // each word before a new resource can take the slot, so the word holds no other
-            // generation.
-            word.fetch_or(mark as u64 | u64::from(self.resource.generation()), Ordering::Relaxed);
-            closes.posted.store(true, Ordering::Release);
-        }
+    /// Records `mark` at the home. The caller runs on the thread of the home, whose owner turns its
+    /// driver before it waits, and that turn applies the mark ([`Driver::take_closes`]). A home that
+    /// ended closed the resource at its teardown, and nothing reads the record.
+    pub(crate) fn post(&self, mark: Mark) {
+        let id = OpId::new(self.resource.index(), self.resource.generation());
+        self.shared.closes.post_bits(id, mark as u64);
     }
 }
 
@@ -305,13 +264,11 @@ impl Driver {
         Ok(())
     }
 
-    /// Starts each close that a drop recorded ([`Cleanup::post`]), and applies each mark of a future
-    /// of a record ([`Cleanup::post_mark`]).
+    /// Applies each mark that a local type recorded ([`Cleanup::post`]).
     #[inline(always)]
     pub(super) fn take_closes(&mut self) {
         // A load first: a turn with no record changes no shared line.
-        if self.shared.closes.posted.load(Ordering::Relaxed) && self.shared.closes.posted.swap(false, Ordering::Acquire)
-        {
+        if !self.shared.closes.is_empty() {
             self.apply_closes();
         }
     }
@@ -319,40 +276,26 @@ impl Driver {
     /// The work of [`take_closes`](Self::take_closes) after a record.
     #[inline(never)]
     fn apply_closes(&mut self) {
-        for index in 0..self.resources.slots.len() {
-            let word = self
-                .shared
-                .closes
-                .words
-                .get(index)
-                .map_or(0, |word| word.swap(0, Ordering::Relaxed));
-            let resource = Resource {
-                driver: self.resources.driver,
-                slot: (index as u64) << 32 | word & u64::from(u32::MAX),
-            };
+        let closes = self.shared.closes.clone();
+        closes.take_bits(|id, bits| {
+            let resource = Resource::new(self.resources.driver, id.index(), id.generation());
+            let has = |mark: Mark| bits & mark as u64 != 0;
             // A close ends the wait of a receive and the interest of a send too.
-            if word & POSTED != 0 {
+            if has(Mark::Closed) {
                 self.close_dropped_resource(resource);
-                continue;
+                return;
             }
-            if word & Mark::Reader as u64 != 0 {
+            if has(Mark::Reader) {
                 self.end_reading(resource).wake();
             }
             // A full queue asks again at the next turn.
-            if word & Mark::SendCancelled as u64 != 0
-                && self.cancel_record_send(resource).is_err()
-                && let Some(word) = self.shared.closes.words.get(index)
-            {
-                word.fetch_or(
-                    Mark::SendCancelled as u64 | u64::from(resource.generation()),
-                    Ordering::Relaxed,
-                );
-                self.shared.closes.posted.store(true, Ordering::Release);
+            if has(Mark::SendCancelled) && self.cancel_record_send(resource).is_err() {
+                closes.post_bits(id, Mark::SendCancelled as u64);
             }
-            if word & Mark::SendDropped as u64 != 0 {
+            if has(Mark::SendDropped) {
                 self.end_send(resource);
             }
-        }
+        });
     }
 
     /// Calls `f` with this driver in the mode of a call of a local type: each operation that

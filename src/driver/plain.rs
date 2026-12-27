@@ -1979,7 +1979,7 @@ impl Driver {
         let Some(&Tag { kind, .. }) = self.table.resources(id) else {
             return true;
         };
-        let Some(slot) = self.shared.entries.get(id.index() as usize) else {
+        let Some(slot) = self.shared.entries.get(id.index()) else {
             return true;
         };
         let polls = self.resources.waits_for_pipes();
@@ -2033,10 +2033,10 @@ impl Driver {
             form: Some(form),
             ..Tag::new(None, Kind::Queued)
         };
-        let Some(loan) = self.table.begin(tag, Shape::Notice) else {
+        let Some(loan) = super::begin(&mut self.table, &self.shared, tag, Shape::Notice) else {
             return false;
         };
-        self.shared.entries[loan.index() as usize].start(loan).fill().payload = Payload::Lent(lent);
+        self.shared.entries[loan.index()].start(loan).fill().payload = Payload::Lent(lent);
         // No future owns the release.
         let _live = self.table.end_interest(loan);
         let mut entry = Sqe::nop();

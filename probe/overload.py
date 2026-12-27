@@ -2,7 +2,7 @@
 
 Run it as root on a Linux host with cgroup v2 and four CPUs:
 
-    python3 -I probe/overload.py <evidence directory> <probe> [--limit N] [--buffers BYTES] [--only SERVICE,...]
+    python3 -I probe/overload.py <evidence directory> <probe> [--limit N] [--buffers BYTES] [--epoll] [--only SERVICE,...]
     python3 -I probe/overload.py <evidence directory> <probe> --hours 8
 
 Each service runs in a new control group with 256 MiB of memory and no swap, on CPUs 0 and 1. A client on CPU 2
@@ -222,6 +222,7 @@ def main():
     parser.add_argument("--rivals")
     parser.add_argument("--limit")
     parser.add_argument("--buffers")
+    parser.add_argument("--epoll", action="store_true")
     parser.add_argument("--only")
     parser.add_argument("--hours", type=float)
     options = parser.parse_args()
@@ -236,6 +237,7 @@ def main():
         mode: [options.probe, "service", "--mode", mode, "--workers", str(workers)]
         + (["--limit", options.limit] if options.limit else [])
         + (["--buffers", options.buffers] if options.buffers else [])
+        + (["--epoll"] if options.epoll else [])
         for mode in ("local", "movable")
     }
     if options.rivals:

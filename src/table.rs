@@ -23,9 +23,9 @@
 //! The backends give each completion to [`Table::complete`] as a backend-neutral [`Event`]. A test
 //! gives the same transitions its own events, in any order, and any cancel result.
 //!
-//! A slot holds `T` inline, in a slice that the table allocates once, so `T` keeps its address
-//! while the operation runs. The table of a driver holds a caller's buffer in `T` as a
-//! [`Backing`](crate::buffer::Backing) or a [`Lease`](crate::buffer::Lease), with no allocation.
+//! A slot holds `T` inline, in memory that the table allocates once, so `T` keeps its address
+//! while the operation runs. The table makes a slot at its first use, so a large limit costs no
+//! memory before the operations need it.
 
 #[cfg(all(test, loom))]
 mod explore;
@@ -33,11 +33,12 @@ mod explore;
 pub(crate) mod tests;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::alloc::AllocError;
 use core::mem::{self, ManuallyDrop};
 use core::num::NonZeroU64;
 
-use crate::memory::items;
+use crate::memory::{items, room};
 use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::sync::{Arc, try_arc};
 
@@ -66,7 +67,7 @@ const QUEUED: u64 = 1 << 31;
 pub(crate) struct OpId(NonZeroU64);
 
 impl OpId {
-    fn new(index: u32, generation: u32) -> Self {
+    pub(crate) fn new(index: u32, generation: u32) -> Self {
         Self::of(u64::from(index) << 32 | u64::from(generation))
     }
 
@@ -282,7 +283,10 @@ impl<T> Slot<T> {
 
 /// The operation table of one home driver. It stays on that thread.
 pub(crate) struct Table<T> {
-    slots: Box<[Slot<T>]>,
+    /// The slots that operations used, with room for `limit`.
+    slots: Vec<Slot<T>>,
+    limit: u32,
+    /// The slot that freed last.
     free: u32,
     /// The slots that are not free.
     used: u32,
@@ -299,12 +303,9 @@ impl<T> Table<T> {
     pub(crate) fn new(slots: u32) -> Result<Self, AllocError> {
         assert!(slots <= MAX_SLOTS, "an operation table has at most 2^30 slots");
         Ok(Self {
-            slots: items(slots, |index| Slot {
-                generation: 0,
-                next_free: if index + 1 < slots { index + 1 } else { NIL },
-                state: State::Free,
-            })?,
-            free: if slots > 0 { 0 } else { NIL },
+            slots: room(slots as usize)?,
+            limit: slots,
+            free: NIL,
             used: 0,
             requests: Requests::new(slots)?,
         })
@@ -315,15 +316,28 @@ impl<T> Table<T> {
         self.requests.clone()
     }
 
+    /// The most slots.
+    pub(crate) const fn limit(&self) -> u32 {
+        self.limit
+    }
+
     /// Whether no slot is free.
     pub(crate) const fn is_full(&self) -> bool {
-        self.free == NIL
+        self.used == self.limit
     }
 
     /// Records an operation before its submission: its resources and its shape. Its consumer has
     /// interest. Refuses when no slot is free.
     #[inline(always)]
     pub(crate) fn begin(&mut self, resources: T, shape: Shape) -> Option<OpId> {
+        if self.free == NIL && !self.is_full() {
+            self.free = self.used;
+            self.slots.push(Slot {
+                generation: 0,
+                next_free: NIL,
+                state: State::Free,
+            });
+        }
         let index = self.free;
         let slot = self.slots.get_mut(index as usize)?;
         self.free = slot.next_free;
@@ -583,8 +597,8 @@ impl<T> Table<T> {
     /// Whether more than half of the slots are free. A send that the driver selects on its own
     /// starts only then, so that it leaves slots for the operations of the caller.
     #[cfg(linux_kernel)]
-    pub(crate) fn mostly_free(&self) -> bool {
-        (self.used as usize) < self.slots.len() / 2
+    pub(crate) const fn mostly_free(&self) -> bool {
+        self.used < self.limit / 2
     }
 }
 
@@ -636,6 +650,22 @@ impl Requests {
     /// names with each of its requests: an end of interest first, then the cancel of the consumer,
     /// then the cancel of a close. The home checks that the identity is still live.
     pub(crate) fn take(&self, mut on: impl FnMut(OpId, Request)) {
+        self.take_bits(|id, bits| {
+            if bits & END_INTEREST != 0 {
+                on(id, Request::EndInterest);
+            }
+            if bits & CANCEL != 0 {
+                on(id, Request::Cancel(Cause::Consumer));
+            }
+            if bits & CLOSE != 0 {
+                on(id, Request::Cancel(Cause::Close));
+            }
+        });
+    }
+
+    /// Takes each entry that holds requests, and gives `on` its identity and its bits
+    /// ([`Requests::post_bits`]).
+    pub(crate) fn take_bits(&self, mut on: impl FnMut(OpId, u64)) {
         // Acquire: each poster wrote the `next` of its entry before its release of the head.
         let mut index = self.0.head.swap(NIL, Ordering::Acquire);
         while let Some(entry) = self.0.entries.get(index as usize) {
@@ -644,16 +674,7 @@ impl Requests {
             // AcqRel: a poster that sees the entry empty after this swap links it again, and the
             // read of `next` above happens before that link.
             let word = entry.word.swap(0, Ordering::AcqRel);
-            let id = OpId::of(u64::from(index) << 32 | word >> 32);
-            if word & END_INTEREST != 0 {
-                on(id, Request::EndInterest);
-            }
-            if word & CANCEL != 0 {
-                on(id, Request::Cancel(Cause::Consumer));
-            }
-            if word & CLOSE != 0 {
-                on(id, Request::Cancel(Cause::Close));
-            }
+            on(OpId::of(u64::from(index) << 32 | word >> 32), word);
             index = next;
         }
     }
@@ -678,8 +699,9 @@ impl Requests {
         );
     }
 
-    /// Combine requests for the same operation. Ignore a request for an older generation.
-    fn post_bits(&self, id: OpId, bits: u64) {
+    /// Combine requests for the same operation. Ignore a request for an older generation. `bits` is
+    /// below [`QUEUED`].
+    pub(crate) fn post_bits(&self, id: OpId, bits: u64) {
         let Some(entry) = self.0.entries.get(id.index() as usize) else {
             return;
         };

@@ -115,7 +115,7 @@ use sys::{Overlapped, OverlappedEntry};
 
 use super::queue::Queues;
 use crate::driver::{Delivery, filled, out_of_memory};
-use crate::memory::{Arc, room};
+use crate::memory::{Arc, reach, room};
 use crate::uring::sys as ring;
 use crate::uring::{Cqe, Sqe};
 
@@ -717,7 +717,7 @@ impl Port {
             unarmed: room(slots).map_err(out_of_memory)?,
             #[cfg(feature = "movable")]
             fail_association: false,
-            slots: filled(slots, || None).map_err(out_of_memory)?,
+            slots: room(slots).map_err(out_of_memory)?,
             events: filled(EVENTS, || OverlappedEntry {
                 key: 0,
                 overlapped: ptr::null_mut(),
@@ -732,7 +732,7 @@ impl Port {
     /// Starts the ring of the files, with a completion queue entry for each slot. Gives the
     /// `HRESULT` of the step of the probe that refused it ([`io_ring::Ring::new`]).
     pub(crate) fn start_ring(&mut self) -> Result<(), i32> {
-        let slots = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+        let slots = u32::try_from(self.overlapped.len()).unwrap_or(u32::MAX);
         self.ring = Some(io_ring::Ring::new(self.shared.handle(), slots, RING)?);
         Ok(())
     }
@@ -824,7 +824,7 @@ impl Port {
     fn take(&mut self) -> u32 {
         let (pushed, mut linked) = (self.queues.unsubmitted(), false);
         while let Some(head) = self.queues.take(|index, sqe, token, link| {
-            self.slots[index as usize] = Some(Slot {
+            *reach(&mut self.slots, index, || None).expect("each entry in flight has a slot") = Some(Slot {
                 sqe,
                 // A call on a socket of another port queues no packet when it ends at once.
                 skips: token.is_none_or(|token| token.skips),

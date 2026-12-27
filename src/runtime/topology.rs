@@ -19,7 +19,7 @@ use crate::memory::push;
 mod linux;
 
 #[cfg(linux_kernel)]
-pub(super) use linux::{discover, memory_limit};
+pub(super) use linux::{discover, memory};
 
 /// The CPU limit of the cgroup of the process (`cpu.max` of cgroup v2), the smallest on its path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,15 @@ pub enum Quota {
     Millis(u64),
     /// The host gave no cgroup v2 limit to read.
     Unknown,
+}
+
+/// The memory that this process can use, in bytes. macOS and Windows give none of it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Memory {
+    /// The physical memory.
+    pub(super) machine: Option<u64>,
+    /// The smallest memory limit of the control groups of the process.
+    pub(super) group: Option<u64>,
 }
 
 /// The facts of the host that a start read.
@@ -208,8 +217,8 @@ fn labelled(labels: &[Option<u32>], label: u32) -> CpuSet {
 /// The runtime does not read the memory of the host.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[expect(clippy::unnecessary_wraps, reason = "the reader of Linux allocates")]
-pub(super) const fn memory_limit() -> Result<Option<u64>, AllocError> {
-    Ok(None)
+pub(super) fn memory() -> Result<Memory, AllocError> {
+    Ok(Memory::default())
 }
 
 /// Reads the facts of this host: the online CPUs, which `std` counts (`sysctl` on macOS, and the

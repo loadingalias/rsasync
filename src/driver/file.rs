@@ -2012,7 +2012,7 @@ impl Driver {
                 continue;
             }
             let mut ended = None;
-            if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+            if let Some(slot) = self.shared.entries.get(id.index()) {
                 slot.update(id, |held| ended = poll_job(held.as_mut(), &cx));
             }
             match ended {
@@ -2503,7 +2503,7 @@ impl Driver {
     /// `OutOfMemory`.
     #[cfg(all(movable_io, any(target_vendor = "apple", target_os = "windows")))]
     fn pass_gate(&mut self, id: OpId, op: Op) -> Admission {
-        let Some(slot) = self.shared.entries.get(id.index() as usize) else {
+        let Some(slot) = self.shared.entries.get(id.index()) else {
             return Admission::Start;
         };
         let cx = Context::from_waker(&self.waker);

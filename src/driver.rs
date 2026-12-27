@@ -84,6 +84,8 @@ pub mod nvme;
 mod pipe;
 #[cfg(movable_io)]
 mod plain;
+#[cfg(any(linux_kernel, all(test, not(loom), unix, local_io)))]
+pub(crate) mod plan;
 #[cfg(linux_kernel)]
 mod polled;
 #[cfg(unix)]
@@ -155,7 +157,7 @@ use crate::buffer::{Arm, Backing, Buffer as _, BufferMut as _, Lease, LocalPool,
 use crate::capacity::Acquirer;
 #[cfg(linux_kernel)]
 use crate::memory::try_uninit;
-use crate::memory::{items, put, room, try_box};
+use crate::memory::{Groups, put, room, try_box};
 use crate::sync::{Arc, atomic::AtomicBool, try_arc};
 use crate::table::{
     CONTROL, Cause, Ended as Done, Event, MAX_SLOTS, OpId, Outcome, Request, Requests, Shape, Table, Taken,
@@ -263,12 +265,14 @@ pub(crate) enum Owner {
     Movable,
 }
 
-/// The limits of a driver, each of which bounds memory that the driver allocates when it starts,
-/// and the features that it requires.
+/// The limits of a driver, each of which bounds memory that the driver reserves when it starts, and
+/// the features that it requires. The system gives the memory of an operation or of a resource only
+/// at its first use, so a large limit costs little.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     submissions: u32,
-    operations: u32,
+    /// `None` for two for each resource ([`Config::operation_slots`]).
+    operations: Option<u32>,
     resources: u32,
     children: u32,
     completions_per_turn: u32,
@@ -340,15 +344,16 @@ pub(crate) enum Issuers {
 }
 
 impl Config {
-    /// 64 submission entries, 256 operations, 256 resources, 64 children, 64 completions per turn,
-    /// no required feature, the permissive selection of the backend, native delivery, plain
-    /// descriptors, multishot stream receives on io_uring, and single UDP receives.
+    /// 64 submission entries, 4096 resources, two operations for each resource and 64 more, 64
+    /// children, 64 completions per turn, no required feature, the permissive selection of the
+    /// backend, native delivery, plain descriptors, multishot stream receives on io_uring, and
+    /// single UDP receives.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             submissions: 64,
-            operations: 256,
-            resources: 256,
+            operations: None,
+            resources: 4096,
             children: 64,
             completions_per_turn: 64,
             required: Features::NONE,
@@ -449,11 +454,24 @@ impl Config {
         Self { submissions, ..self }
     }
 
-    /// The number of operation slots. A zero-copy send reserves two until the kernel releases it.
-    /// The driver refuses a submission that needs more slots than are free.
+    /// The number of operation slots: by default, two for each of the [`Config::resources`] and 64
+    /// more, so each connection can wait for its next request while it sends a reply. A zero-copy
+    /// send reserves two until the kernel releases it. The driver refuses a submission that needs
+    /// more slots than are free.
     #[must_use]
     pub const fn operations(self, operations: u32) -> Self {
-        Self { operations, ..self }
+        Self {
+            operations: Some(operations),
+            ..self
+        }
+    }
+
+    /// The number of operation slots of a driver of this value.
+    pub(crate) const fn operation_slots(&self) -> u32 {
+        match self.operations {
+            Some(operations) => operations,
+            None => self.resources.saturating_mul(2).saturating_add(64),
+        }
     }
 
     /// The descriptors that the operations of the resources name: [`Files::Plain`], the default,
@@ -1668,11 +1686,12 @@ impl Owned {
 struct Resources {
     /// The driver of the resources.
     driver: DriverId,
-    slots: Box<[Owned]>,
-    /// The first free slot, or `NO_SLOT`: a release puts its slot first, so a new resource gets
-    /// the slot that freed last, with no search.
+    /// The slots that resources used, with room for each one of the limit.
+    slots: Vec<Owned>,
+    /// The first free slot of these, or `NO_SLOT`: a release puts its slot first, so a new resource
+    /// gets the slot that freed last, with no search.
     first_free: u32,
-    /// The number of free slots.
+    /// The number of free slots, with those that no resource used yet.
     free: u32,
     /// The file operations that run, also those of a path or a movable file. A wait of the ring can
     /// bound each entry of the kernel while one runs (`FILE_WAIT`).
@@ -1723,15 +1742,12 @@ type Registrar = Option<poller::Registrar>;
 type Registrar = iocp::Registrar;
 
 impl Resources {
-    /// The `count` resource slots of `driver`, each free. It allocates here, one time.
+    /// Room for `count` resource slots of `driver`. It allocates here, one time.
     fn new(driver: DriverId, count: u32, registrar: Registrar) -> Result<Self, AllocError> {
         Ok(Self {
             driver,
-            slots: items(count, |index| Owned {
-                next_free: if index + 1 < count { index + 1 } else { NO_SLOT },
-                ..Owned::default()
-            })?,
-            first_free: if count > 0 { 0 } else { NO_SLOT },
+            slots: room(count as usize)?,
+            first_free: NO_SLOT,
             free: count,
             file_operations: 0,
             #[cfg(linux_kernel)]
@@ -1827,9 +1843,24 @@ impl Resources {
         }
     }
 
+    /// The free slot of the next resource, or `None` when only the slots that spawns keep are free.
+    fn vacant(&mut self) -> Option<u32> {
+        if self.free <= self.reserved {
+            return None;
+        }
+        if self.first_free == NO_SLOT {
+            self.first_free = u32::try_from(self.slots.len()).ok()?;
+            self.slots.push(Owned {
+                next_free: NO_SLOT,
+                ..Owned::default()
+            });
+        }
+        Some(self.first_free)
+    }
+
     /// Keeps `count` free slots for the pipes of one child.
     fn reserve(&mut self, count: u32) -> bool {
-        let free = self.free().saturating_sub(self.reserved);
+        let free = self.free.saturating_sub(self.reserved);
         if free < count {
             return false;
         }
@@ -1843,22 +1874,14 @@ impl Resources {
         self.reserved -= count;
     }
 
-    /// The free slots.
-    fn free(&self) -> u32 {
-        self.free
-    }
-
     /// Takes `fd` into the first free slot, and registers it in the poller on the epoll and kqueue
     /// backends, or associates it with the port on IOCP. A file has no readiness, so it has no
     /// registration.
     fn take(&mut self, fd: Handle, medium: Medium, _pipe: Option<Half>) -> Result<Resource, (Reason, Handle)> {
-        if self.reserved > 0 && self.free() <= self.reserved {
-            return Err((Reason::Resources, fd));
-        }
-        let index = self.first_free;
-        let Some(slot) = self.slots.get_mut(index as usize) else {
+        let Some(index) = self.vacant() else {
             return Err((Reason::Resources, fd));
         };
+        let slot = &mut self.slots[index as usize];
         #[cfg(unix)]
         let registers = medium != Medium::File;
         #[cfg(unix)]
@@ -1917,13 +1940,10 @@ impl Resources {
         medium: Medium,
         #[cfg(target_os = "windows")] associate: bool,
     ) -> Result<Resource, (Reason, file::Handles)> {
-        if self.reserved > 0 && self.free() <= self.reserved {
-            return Err((Reason::Resources, file));
-        }
-        let index = self.first_free;
-        let Some(slot) = self.slots.get_mut(index as usize) else {
+        let Some(index) = self.vacant() else {
             return Err((Reason::Resources, file));
         };
+        let slot = &mut self.slots[index as usize];
         #[cfg(target_os = "windows")]
         {
             if associate && medium == Medium::Pipe && mem::take(&mut self.fail_registration) {
@@ -2102,6 +2122,11 @@ pub const KEPT_BUFFERS: u32 = 4;
 /// The user data of the poll of the wake descriptor that a wait keeps in the ring.
 #[cfg(linux_kernel)]
 const WAKE: u64 = CONTROL;
+
+/// The most entries of the completion queue of a ring: 64 KiB that the kernel gives at the start. The
+/// kernel keeps each completion above it in a list, until the driver takes the first ones.
+#[cfg(linux_kernel)]
+const RING_COMPLETIONS_MAX: u32 = 4096;
 
 /// The most completions whose records a harvest asks the CPU to load before it reads the first.
 #[cfg(linux_kernel)]
@@ -2384,13 +2409,13 @@ impl Selected {
 pub(crate) struct Shared {
     /// The driver of the operations: their identity names it ([`Operation::id`]).
     driver: DriverId,
-    entries: Box<[Entry<Held>]>,
+    entries: Groups<Entry<Held>>,
     requests: Requests,
     /// The waker of a job ran since the last check. Other users of that waker can also set it.
     jobs_woken: AtomicBool,
-    /// The closes that the drops of local resources record ([`home::Cleanup`]).
+    /// What local types record for their resources in a turn of the driver ([`home::Mark`]).
     #[cfg(local_io)]
-    closes: home::Closes,
+    closes: Requests,
     /// The wake descriptor: the one descriptor that a wake of another thread writes, and a signal
     /// handler. On Linux, an `eventfd`. The poller watches it. A ring polls it during a wait, and
     /// registers it at its first use by a host, so that the kernel also signals it at each
@@ -2421,6 +2446,17 @@ pub(crate) struct Shared {
 /// a new one.
 fn share(spare: &mut Option<Arc<Shared>>, shared: &Arc<Shared>) -> Arc<Shared> {
     spare.take().unwrap_or_else(|| Arc::clone(shared))
+}
+
+/// Takes a slot of `table` for a new operation, with its entry in `shared`.
+#[inline(always)]
+fn begin(table: &mut Table<Tag>, shared: &Shared, tag: Tag, shape: Shape) -> Option<OpId> {
+    let id = table.begin(tag, shape)?;
+    if shared.entries.reach(id.index(), Entry::new).is_none() {
+        table.withdraw(id);
+        return None;
+    }
+    Some(id)
 }
 
 impl Shared {
@@ -2480,9 +2516,7 @@ impl Shared {
 
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Shared")
-            .field("operations", &self.entries.len())
-            .finish_non_exhaustive()
+        f.debug_struct("Shared").finish_non_exhaustive()
     }
 }
 
@@ -2621,8 +2655,9 @@ impl Driver {
     /// drivers of the process, it gives the kind `QuotaExceeded`, so no two drivers have one
     /// identity.
     pub fn new(config: Config) -> Result<Self, Error> {
-        if config.operations == 0
-            || config.operations > MAX_SLOTS
+        let operations = config.operation_slots();
+        if operations == 0
+            || operations > MAX_SLOTS
             || config.resources == 0
             || config.resources > MAX_RESOURCES
             || config.submissions == 0
@@ -2630,10 +2665,10 @@ impl Driver {
         {
             return Err(Error::Config);
         }
-        let completions = config.operations.max(config.submissions).saturating_mul(2).min(1 << 16);
+        let completions = operations.max(config.submissions).saturating_mul(2).min(1 << 16);
         let mut driver = Self::start_backend(config, completions)?;
         if config.delivery == Delivery::Controlled {
-            driver.control = Some(control::Controlled::new(config.operations, completions).map_err(refused)?);
+            driver.control = Some(control::Controlled::new(operations, completions).map_err(refused)?);
             driver.indirect = true;
         }
         Ok(driver)
@@ -2649,7 +2684,8 @@ impl Driver {
         {
             return Err(Error::Refused(io::ErrorKind::Unsupported.into()));
         }
-        let mut port = iocp::Port::new(config.submissions, completions, config.operations).map_err(start_error)?;
+        let mut port =
+            iocp::Port::new(config.submissions, completions, config.operation_slots()).map_err(start_error)?;
         let mut selection = capability::Selection {
             requested: config.backend,
             backend: Backend::IoRing,
@@ -2708,10 +2744,11 @@ impl Driver {
         } else {
             Entries::Narrow
         };
+        let ring_completions = completions.min(RING_COMPLETIONS_MAX);
         let ring = match config.backend {
             Some(Backend::Epoll) => None,
             _ if !rings => None,
-            requested => match Ring::new(config.submissions, completions, config.issuers, entries) {
+            requested => match Ring::new(config.submissions, ring_completions, config.issuers, entries) {
                 Ok(ring) => Some(ring),
                 // The permissive selection runs epoll where the kernel refuses io_uring.
                 Err(SetupError::Refused(error)) if requested.is_none() => {
@@ -2738,10 +2775,12 @@ impl Driver {
         // (`Driver::use_wake`).
         let probed = Features::probed(ring.probe(&wake).map_err(Error::System)?);
         // A ring that cannot register its table, or whose kernel keeps the file of an emptied place
-        // open, names the plain descriptors.
-        let registered = config.files == Files::Registered && ring.register_files(config.resources).is_ok();
+        // open, names the plain descriptors. The kernel refuses a table with more places than this process
+        // can have descriptors.
+        let places = config.resources.min(plan::descriptors());
+        let registered = config.files == Files::Registered && ring.register_files(places).is_ok();
         let native = config.issuers == Issuers::Owner && config.delivery == Delivery::Native;
-        let polled = polled::Polled::new(&config, completions, entries, &wake)?;
+        let polled = polled::Polled::new(&config, ring_completions, entries, &wake)?;
         // The CPU time of the polls would hide what a sleep costs.
         let idle = if native && polled.is_none() {
             idle::Idle::new(&ring)
@@ -2781,16 +2820,17 @@ impl Driver {
         if !missing.is_empty() {
             return Err(Error::Unsupported(missing));
         }
-        let operations = config.operations as usize;
-        let table = Table::new(config.operations).map_err(refused)?;
+        let slots = config.operation_slots();
+        let operations = slots as usize;
+        let table = Table::new(slots).map_err(refused)?;
         let driver = DriverId::next()?;
         let shared = try_arc(Shared {
             driver,
-            entries: items(config.operations, |_| Entry::new()).map_err(refused)?,
+            entries: Groups::new(slots).map_err(refused)?,
             requests: table.requests(),
             jobs_woken: AtomicBool::new(false),
             #[cfg(local_io)]
-            closes: home::Closes::new(config.resources).map_err(refused)?,
+            closes: Requests::new(config.resources).map_err(refused)?,
             wake,
             #[cfg(target_vendor = "apple")]
             wake_read,
@@ -2856,7 +2896,7 @@ impl Driver {
             armed_jobs: 0,
             #[cfg(unix)]
             file_sends: range::Sends::new(operations).map_err(refused)?,
-            group: file::Group::new(config.operations).map_err(refused)?,
+            group: file::Group::new(slots).map_err(refused)?,
             #[cfg(any(target_vendor = "apple", target_os = "windows"))]
             waiting: room(operations).map_err(refused)?,
             #[cfg(movable_io)]
@@ -2866,7 +2906,7 @@ impl Driver {
             #[cfg(linux_kernel)]
             stepping: room(operations).map_err(refused)?,
             #[cfg(local_io)]
-            consumers: home::Consumers::new(config.operations).map_err(refused)?,
+            consumers: home::Consumers::new(slots).map_err(refused)?,
             control: None,
             indirect: false,
         })
@@ -2971,7 +3011,7 @@ impl Driver {
         let mut starved = VecDeque::new();
         starved
             // Movable operations have no resource slot. A local record can wait without an operation.
-            .try_reserve_exact(self.resources.slots.len().saturating_add(self.shared.entries.len()))
+            .try_reserve_exact(self.resources.slots.capacity() + self.table.limit() as usize)
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         let (selected, shelf) = Selected::new(&mut self.queue, pool, self.report.datagram_receives(), GROUP)?;
         self.resources.shelf = shelf;
@@ -3152,7 +3192,7 @@ impl Driver {
         // again before it waits, so the close needs no wake.
         #[cfg(local_io)]
         {
-            more |= self.shared.closes.posted();
+            more |= !self.shared.closes.is_empty();
         }
         Ok((more, deadline))
     }
@@ -3632,7 +3672,7 @@ impl Driver {
         if self.table.is_full() {
             self.take_requests();
         }
-        self.table.begin(tag, shape)
+        begin(&mut self.table, &self.shared, tag, shape)
     }
 
     /// Takes the slot of a new operation and room in the queue for its `entries` entries. Gives the
@@ -3648,17 +3688,13 @@ impl Driver {
             self.table.withdraw(id);
             return Err(Reason::Queue);
         }
-        let Some(slot) = self.shared.entries.get(id.index() as usize) else {
-            self.table.withdraw(id);
-            return Err(Reason::Operations);
-        };
         hook!(emit(crate::hook::Event::Submit {
             operation: OperationId {
                 driver: self.shared.driver,
                 op: id
             }
         }));
-        Ok((id, slot.start(id)))
+        Ok((id, self.shared.entries[id.index()].start(id)))
     }
 
     /// Submits the operation `id`: `entry` makes its submission from its resources at the home.
@@ -3670,7 +3706,7 @@ impl Driver {
     #[expect(unsafe_code, reason = "the kernel uses the memory that the entry names")]
     pub(crate) unsafe fn push(&mut self, id: OpId, entry: impl FnOnce(&mut Held) -> Sqe) {
         let mut sqe = None;
-        if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+        if let Some(slot) = self.shared.entries.get(id.index()) {
             slot.update(id, |held| sqe = held.as_mut().map(entry));
         }
         if let Some(sqe) = sqe {
@@ -3699,7 +3735,7 @@ impl Driver {
             let mut made = None;
             #[cfg(all(movable_io, target_os = "windows"))]
             let mut joined = None;
-            self.shared.entries[id.index() as usize].update(id, |held| {
+            self.shared.entries[id.index()].update(id, |held| {
                 let Some(held) = held else { return };
                 made = held.accepted;
                 #[cfg(all(movable_io, target_os = "windows"))]
@@ -3773,7 +3809,7 @@ impl Driver {
             }
             self.stepping.pop();
             let mut entry = None;
-            if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+            if let Some(slot) = self.shared.entries.get(id.index()) {
                 slot.update(id, |held| {
                     let Some(held) = held.as_mut().filter(|held| !held.cancelled) else {
                         return;
@@ -3885,11 +3921,7 @@ impl Driver {
     /// The operation `id` ended, and its consumer ended its interest. If the consumer took the
     /// result, the home only frees the slot. If it did not, the home applies the abandoned rule.
     fn claimed(&mut self, id: OpId, ended: Done<Tag>) {
-        let held = self
-            .shared
-            .entries
-            .get(id.index() as usize)
-            .and_then(|slot| slot.reclaim(id));
+        let held = self.shared.entries.get(id.index()).and_then(|slot| slot.reclaim(id));
         let tag = ended.resources;
         match held {
             Some(held) => self
@@ -4068,7 +4100,7 @@ impl Driver {
             return;
         }
         let (mut first, mut target) = (false, id);
-        if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+        if let Some(slot) = self.shared.entries.get(id.index()) {
             slot.update(id, |held| {
                 if let Some(held) = held {
                     first = !held.cancelled;
@@ -4079,7 +4111,7 @@ impl Driver {
         }
         if first && push_cancel(&mut self.queue, target).is_err() {
             // The queue stays full: the next turn takes the request again.
-            if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+            if let Some(slot) = self.shared.entries.get(id.index()) {
                 slot.update(id, |held| {
                     if let Some(held) = held {
                         held.cancelled = false;
@@ -4118,7 +4150,7 @@ impl Driver {
         cfg_select! {
             movable_io => {
                 let mut stream = false;
-                if let Some(slot) = self.shared.entries.get(id.index() as usize) {
+                if let Some(slot) = self.shared.entries.get(id.index()) {
                     slot.update(id, |held| {
                         stream = held
                             .as_ref()
@@ -4284,7 +4316,7 @@ impl Driver {
                 .map(|res| Cqe { res, ..*cqe }),
             _ => None,
         };
-        let Some(slot) = self.shared.entries.get(id.index() as usize) else {
+        let Some(slot) = self.shared.entries.get(id.index()) else {
             return;
         };
         slot.update(id, |held| {
@@ -4316,7 +4348,7 @@ impl Driver {
     /// Gives the `result` of the operation `id`, which ended, to `consumer`.
     #[inline(always)]
     fn give(&mut self, id: OpId, consumer: Consumer, result: i32) {
-        let Some(slot) = self.shared.entries.get(id.index() as usize) else {
+        let Some(slot) = self.shared.entries.get(id.index()) else {
             return;
         };
         match consumer {
@@ -4343,12 +4375,7 @@ impl Driver {
         if tag.kind == Kind::Queued && self.table.runs(id) && self.polled(id, event) {
             return false;
         }
-        let Some(slot) = self
-            .shared
-            .entries
-            .get(id.index() as usize)
-            .filter(|_| self.table.runs(id))
-        else {
+        let Some(slot) = self.shared.entries.get(id.index()).filter(|_| self.table.runs(id)) else {
             return true;
         };
         #[cfg(linux_kernel)]
@@ -4601,7 +4628,7 @@ fn pipe_step(
         return false;
     }
     let mut called = None;
-    if let Some(slot) = shared.entries.get(id.index() as usize) {
+    if let Some(slot) = shared.entries.get(id.index()) {
         slot.update(id, |held| {
             if owned.is_some() || held.as_ref().and_then(plain_pipe).is_some() {
                 called = Some(held.as_mut().is_some_and(|held| core::mem::take(&mut held.called)));
@@ -4864,7 +4891,7 @@ impl Drop for Driver {
                 *self.home().fixed.lock() = Some(pages);
             }
         }
-        for entry in &self.shared.entries {
+        for entry in self.shared.entries.iter() {
             entry.close();
         }
         #[cfg(local_io)]

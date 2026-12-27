@@ -186,13 +186,13 @@ fn a_command_that_the_file_system_lacks_gives_unsupported() {
     assert_eq!(kind(EPERM), io::ErrorKind::PermissionDenied);
 }
 
-/// The selector of a case, with room for the one-shot waits of `entries` entries. The first end of
-/// the pair is its wake, which no case writes.
+/// The selector of a case, with no one-shot wait. The first end of the pair is its wake, which no
+/// case writes.
 #[cfg(linux_kernel)]
-fn one_shots(entries: usize) -> (super::epoll::Selector, super::epoll::OneShots, [UnixStream; 2]) {
+fn one_shots() -> (super::epoll::Selector, super::epoll::OneShots, [UnixStream; 2]) {
     let (wake, writer) = UnixStream::pair().unwrap();
     let selector = super::epoll::Selector::new(std::os::fd::AsFd::as_fd(&wake)).unwrap();
-    (selector, super::epoll::OneShots::new(entries).unwrap(), [wake, writer])
+    (selector, super::epoll::OneShots::default(), [wake, writer])
 }
 
 /// The data of each wait that ends in one wait of the selector, of at most 100 ms, in order.
@@ -215,7 +215,7 @@ fn ended(selector: &super::epoll::Selector, one_shots: &mut super::epoll::OneSho
 #[test]
 #[cfg(linux_kernel)]
 fn a_wait_of_one_direction_ends_after_the_cancel_of_the_wait_of_the_other() {
-    let (selector, mut one_shots, _wake) = one_shots(4);
+    let (selector, mut one_shots, _wake) = one_shots();
     let (socket, mut peer) = UnixStream::pair().unwrap();
     let fd = socket.as_raw_fd();
     let read = Sqe::poll_readable(fd);
@@ -228,33 +228,4 @@ fn a_wait_of_one_direction_ends_after_the_cancel_of_the_wait_of_the_other() {
     one_shots.arm(&selector, &read, super::POLLIN, 3).unwrap();
     peer.write_all(b"x").unwrap();
     assert_eq!(ended(&selector, &mut one_shots), [3]);
-}
-
-/// The waits of descriptors at one place of the table each end after the first of them left it.
-/// The table has room for 4 entries, so 8 places, and descriptors whose numbers differ by 8 share
-/// a place. A removal that only empties its place would end the probe of each later descriptor
-/// there, and their events would end no wait.
-#[test]
-#[cfg(linux_kernel)]
-fn each_wait_of_descriptors_at_one_place_ends_after_the_first_of_them_left() {
-    let (selector, mut one_shots, _wake) = one_shots(4);
-    // Each pair takes the next two numbers, so each fourth pair has the residue of the first.
-    let pairs: Vec<_> = (0..12).map(|_| UnixStream::pair().unwrap()).collect();
-    let residue = pairs[0].0.as_raw_fd() % 8;
-    let sharing: Vec<_> = pairs
-        .iter()
-        .filter(|(socket, _)| socket.as_raw_fd() % 8 == residue)
-        .take(3)
-        .collect();
-    assert_eq!(sharing.len(), 3, "three descriptors share a place");
-    for (data, (socket, _)) in (10..).zip(&sharing) {
-        one_shots
-            .arm(&selector, &Sqe::poll_readable(socket.as_raw_fd()), super::POLLIN, data)
-            .unwrap();
-    }
-    one_shots.disarm(&selector, sharing[0].0.as_raw_fd(), super::POLLIN);
-    for (_, peer) in &sharing[1..] {
-        (&*peer).write_all(b"x").unwrap();
-    }
-    assert_eq!(ended(&selector, &mut one_shots), [11, 12]);
 }

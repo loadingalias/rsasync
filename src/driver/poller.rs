@@ -57,7 +57,7 @@ use super::queue::Queues;
 #[cfg(linux_kernel)]
 use super::sys::{PollFd, poll};
 use crate::driver::{Config, filled, out_of_memory};
-use crate::memory::room;
+use crate::memory::{reach, room};
 use crate::uring::sys as ring;
 use crate::uring::{Cqe, Sqe};
 
@@ -289,20 +289,15 @@ impl Poller {
     /// The error of the creation of the selector or of the registration of the wake, or the error of
     /// [`Queues::new`].
     pub(crate) fn new(config: &Config, completions: u32, wake: BorrowedFd<'_>) -> io::Result<Self> {
-        let queues = Queues::new(config.submissions, completions, config.operations)?;
+        let queues = Queues::new(config.submissions, completions, config.operation_slots())?;
         let (entries, slots) = (queues.entries as usize, queues.free.len());
         Ok(Self {
             selector: Selector::new(wake)?,
-            one_shots: OneShots::new(slots)?,
+            one_shots: Default::default(),
             timer: Timer::new(),
             queues,
-            slots: filled(slots, || None).map_err(out_of_memory)?,
-            // No generation of a slot is `u32::MAX`, so the first use of each slot starts it ready.
-            readiness: filled(config.resources as usize, || Readiness {
-                generation: u32::MAX,
-                ..Readiness::default()
-            })
-            .map_err(out_of_memory)?,
+            slots: room(slots).map_err(out_of_memory)?,
+            readiness: room(config.resources as usize).map_err(out_of_memory)?,
             batch: room(entries).map_err(out_of_memory)?,
             chain: room(entries).map_err(out_of_memory)?,
             events: filled(EVENTS, Event::default).map_err(out_of_memory)?,
@@ -376,7 +371,7 @@ impl Poller {
     fn take(&mut self) -> u32 {
         let pushed = self.queues.unsubmitted();
         while let Some(head) = self.queues.take(|index, sqe, token, link| {
-            self.slots[index as usize] = Some(Slot {
+            *reach(&mut self.slots, index, || None).expect("each entry in flight has a slot") = Some(Slot {
                 sqe,
                 token,
                 link,
@@ -458,8 +453,11 @@ impl Poller {
     /// The index of the readiness of `token`. A new generation of its slot starts with each
     /// direction ready.
     fn readiness_of(&mut self, token: Token) -> Option<usize> {
-        let index = token.index as usize;
-        let readiness = self.readiness.get_mut(index)?;
+        // No generation of a slot is `u32::MAX`, so the first use of each slot starts it ready.
+        let readiness = reach(&mut self.readiness, token.index, || Readiness {
+            generation: u32::MAX,
+            ..Readiness::default()
+        })?;
         let generation = token.generation & 0x7FFF_FFFF;
         if readiness.generation != generation {
             *readiness = Readiness {
@@ -468,7 +466,7 @@ impl Poller {
                 ..Readiness::default()
             };
         }
-        Some(index)
+        Some(token.index as usize)
     }
 
     /// Adds the entry of `index` after the others that wait in `direction` of the resource.

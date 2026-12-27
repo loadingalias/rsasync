@@ -21,6 +21,8 @@ use super::*;
 use crate::capacity::Budget;
 use crate::channel::oneshot;
 #[cfg(unix)]
+use crate::driver::plan::{Limit, RLIMIT_NOFILE, getrlimit};
+#[cfg(unix)]
 use crate::driver::tests::pipe;
 use crate::driver::tests::{Log, recorded, taken};
 use crate::driver::{Backend, Config};
@@ -171,21 +173,8 @@ fn assert_no_new_thread(before: &[(String, String)]) {
 }
 
 #[cfg(unix)]
-#[repr(C)]
-struct Limit {
-    current: u64,
-    max: u64,
-}
-
-/// `RLIMIT_NOFILE`: of `include/uapi/asm-generic/resource.h` on Linux, which x86_64 and aarch64
-/// use, and of `sys/resource.h` of the macOS 27.2 SDK, where 7 is `RLIMIT_NPROC`.
-#[cfg(unix)]
-const RLIMIT_NOFILE: c_int = if cfg!(linux_kernel) { 7 } else { 8 };
-
-#[cfg(unix)]
-#[expect(unsafe_code, reason = "the C library of each target gives these functions")]
+#[expect(unsafe_code, reason = "the C library of each target gives this function")]
 unsafe extern "C" {
-    fn getrlimit(resource: c_int, limit: *mut Limit) -> c_int;
     fn setrlimit(resource: c_int, limit: *const Limit) -> c_int;
 }
 

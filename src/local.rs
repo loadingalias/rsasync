@@ -178,7 +178,7 @@ impl<R> Homed<R> {
             resource,
             cleanup: DropGuard::new(cleanup, |cleanup| {
                 if let Err(cleanup) | Ok(Err(cleanup)) = with_driver(cleanup, Driver::close_dropped) {
-                    cleanup.post();
+                    cleanup.post(driver::Mark::Closed);
                 }
             }),
             _home: Home::default(),
@@ -407,7 +407,7 @@ impl<'a> Transmit<'a> {
                 let cancel = with_driver(home.resource(), |driver, resource| driver.cancel_record_send(resource));
                 // In a turn of the driver, or with a full queue, the next turn asks.
                 if !matches!(cancel, Ok(Ok(()))) {
-                    home.post_mark(driver::Mark::SendCancelled);
+                    home.post(driver::Mark::SendCancelled);
                 }
             }
             Sending::Record { done: true, .. } => {}
@@ -447,7 +447,7 @@ impl Drop for Transmit<'_> {
         if let Sending::Record { home, done: false } = &self.form
             && with_driver(home.resource(), |driver, resource| driver.end_send(resource)).is_err()
         {
-            home.post_mark(driver::Mark::SendDropped);
+            home.post(driver::Mark::SendDropped);
         }
     }
 }
@@ -459,7 +459,7 @@ fn end_wait(home: &Cleanup, wake: bool) {
     match with_driver(home.resource(), |driver, resource| driver.end_reading(resource)) {
         Ok(waiter) if wake => waiter.wake(),
         Ok(_) => {}
-        Err(_) => home.post_mark(driver::Mark::Reader),
+        Err(_) => home.post(driver::Mark::Reader),
     }
 }
 

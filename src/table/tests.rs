@@ -149,7 +149,9 @@ fn a_stale_request_cannot_hide_a_cancel_across_generation_rollover() {
     const REUSES: u32 = 4096;
     let mut table = Table::new(1).unwrap();
     // Start the free slot one operation before rollover.
-    table.slots.first_mut().unwrap().generation = u32::MAX;
+    let first = table.begin(0, Shape::Single).unwrap();
+    table.withdraw(first);
+    table.slots[0].generation = u32::MAX;
     let old = table.begin(u32::MAX, Shape::Single).unwrap();
     assert_eq!(table.complete(old.user_data(), done(1)), Outcome::Ready);
     assert_eq!(table.claim(old).unwrap().result, 1);

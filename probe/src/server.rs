@@ -235,7 +235,6 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     let provided = core::alloc::Layout::from_size_align(PROVIDED_BYTES, 64).map_err(|error| error.to_string())?;
     let mut driver = Config::new()
         .resources(slots)
-        .operations(2 * slots)
         .submissions(1024)
         .completions_per_turn(plan.completions)
         .files(plan.files)

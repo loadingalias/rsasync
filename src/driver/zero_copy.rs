@@ -336,7 +336,7 @@ impl Driver {
         let Some(loan) = self.reserve_operation(release, Shape::Notice) else {
             return Refused::err(Reason::Operations, value);
         };
-        self.shared.entries[loan.index() as usize].start(loan).fill();
+        self.shared.entries[loan.index()].start(loan).fill();
         match self.begin_tagged(tag.zero_copy(loan, form), 1, value, fill, output) {
             Ok(send) => {
                 let release = Completion::new(Arc::clone(&self.shared), loan, false);
@@ -344,7 +344,7 @@ impl Driver {
             }
             Err(refused) => {
                 self.table.withdraw(loan);
-                self.shared.entries[loan.index() as usize].reclaim(loan);
+                self.shared.entries[loan.index()].reclaim(loan);
                 Err(refused)
             }
         }
@@ -371,9 +371,9 @@ pub(in crate::driver) fn completed(
     event: Event,
 ) {
     let loan = table.release(tag.release).expect("the send reserved the release slot");
-    shared.entries[send.index() as usize].update(send, |held| {
+    shared.entries[send.index()].update(send, |held| {
         let held = held.as_mut().expect("a send owns its payload until the send result");
-        shared.entries[loan.index() as usize].update(loan, |slot| {
+        shared.entries[loan.index()].update(loan, |slot| {
             let slot = slot.as_mut().expect("the send reserved the release slot");
             let release = &mut slot.payload;
             if let Payload::Regions(regions) = &mut held.payload
@@ -422,7 +422,7 @@ pub(in crate::driver) fn notified(
     let usage = if copied { SendUsage::Copied } else { SendUsage::ZeroCopy };
     #[cfg(movable_io)]
     if tag.lent() {
-        shared.entries[loan.index() as usize].update(loan, |slot| {
+        shared.entries[loan.index()].update(loan, |slot| {
             if let Some(Held {
                 copied: bytes,
                 payload: Payload::Lent(lent),
@@ -440,7 +440,7 @@ pub(in crate::driver) fn notified(
         .expect("the descriptor lives through the last notice");
     socket.running -= 1;
     let mut bytes = 0;
-    shared.entries[loan.index() as usize].update(loan, |slot| {
+    shared.entries[loan.index()].update(loan, |slot| {
         bytes = slot.as_ref().map_or(0, |slot| slot.copied);
     });
     socket.directions.released(bytes, copied);
@@ -450,7 +450,7 @@ pub(in crate::driver) fn notified(
 
 /// Ends the release slot `loan` of a send with `usage`.
 pub(super) fn released(shared: &Shared, table: &mut Table<Tag>, loan: OpId, usage: SendUsage) {
-    let slot = &shared.entries[loan.index() as usize];
+    let slot = &shared.entries[loan.index()];
     let result = usage.code();
     match table.complete(loan.user_data(), Event { result, more: false }) {
         Outcome::Ready => slot.publish(loan, result),
@@ -773,9 +773,8 @@ impl Driver {
             self.reset(Orphan::Driver(resource));
         }
         #[cfg(movable_io)]
-        for index in 0..self.shared.entries.len() {
-            let loan = u32::try_from(index).ok().and_then(|index| self.table.release(index));
-            if let Some(loan) = loan
+        for index in 0..self.table.limit() {
+            if let Some(loan) = self.table.release(index)
                 && let Some((_, open)) = self.leave(loan)
             {
                 if open {

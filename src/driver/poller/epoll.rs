@@ -9,23 +9,22 @@
 //! x86_64 (`EPOLL_PACKED`) and has its natural layout on aarch64. The event bits of epoll are the
 //! `poll` bits that the poller reads.
 
-use alloc::boxed::Box;
 use core::ffi::c_int;
 use core::mem::{offset_of, size_of};
 use core::time::Duration;
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 
 use super::{DEADLINE, ONE_SHOT, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, WAKE};
 use crate::blocking::alarm::Alarm;
-use crate::driver::{filled, out_of_memory};
+use crate::driver::out_of_memory;
 use crate::memory::Rc;
 use crate::time::Suspend;
 use crate::uring::{Sqe, sys::IORING_OP_POLL_ADD};
 
-/// `EBUSY` and `ENOSPC` (`include/uapi/asm-generic/errno-base.h`).
+/// `EBUSY` (`include/uapi/asm-generic/errno-base.h`).
 const EBUSY: i32 = 16;
-const ENOSPC: i32 = 28;
 
 /// The events of a resource: each edge of its reads and its writes, and the end of the read side
 /// of its peer.
@@ -191,29 +190,16 @@ impl Timer {
 /// time share it: it waits for the events of both, and an event goes to each entry whose
 /// direction it makes ready. So each entry waits as with a one-shot registration of its own, as
 /// with a filter of kqueue.
-#[derive(Debug)]
-pub(super) struct OneShots {
-    /// The entries that wait on each descriptor, at the place of its number, with linear probing.
-    /// It has room for twice the entries in flight, so a probe always ends at an empty place.
-    places: Box<[Option<Waiting>]>,
-}
+#[derive(Debug, Default)]
+pub(super) struct OneShots(HashMap<RawFd, Waiting>);
 
 /// The entries that wait on one descriptor: the data and the events of the entry of each
 /// direction, read and write.
-#[derive(Debug, Clone, Copy)]
-struct Waiting {
-    fd: RawFd,
-    entries: [Option<(u64, u32)>; 2],
-}
+type Waiting = [Option<(u64, u32)>; 2];
 
-impl Waiting {
-    /// The events that the registration of the descriptor waits for.
-    fn events(&self) -> u32 {
-        self.entries
-            .iter()
-            .flatten()
-            .fold(0, |events, &(_, entry)| events | entry)
-    }
+/// The events that the registration of the descriptor of `waiting` waits for.
+fn interest(waiting: &Waiting) -> u32 {
+    waiting.iter().flatten().fold(0, |events, &(_, entry)| events | entry)
 }
 
 /// The direction of a wait for `events`: the read direction for `POLLIN`, else the write
@@ -223,74 +209,30 @@ const fn direction(events: u32) -> usize {
 }
 
 impl OneShots {
-    /// Room for the one-shot waits of `entries` entries in flight.
-    ///
-    /// # Errors
-    ///
-    /// `OutOfMemory` when the allocator does not give the memory.
-    pub(super) fn new(entries: usize) -> io::Result<Self> {
-        let places = entries.saturating_mul(2).next_power_of_two();
-        Ok(Self {
-            places: filled(places, || None).map_err(out_of_memory)?.into_boxed_slice(),
-        })
-    }
-
-    /// The place of `fd`, or the empty place where it goes. `None` only when each place holds
-    /// another descriptor.
-    fn place(&self, fd: RawFd) -> Option<usize> {
-        let mask = self.places.len() - 1;
-        let mut place = fd.cast_unsigned() as usize & mask;
-        for _ in 0..self.places.len() {
-            match &self.places[place] {
-                Some(waiting) if waiting.fd != fd => place = (place + 1) & mask,
-                _ => return Some(place),
-            }
-        }
-        None
-    }
-
-    /// Empties `place`, and moves back each later entry of its probe, so that each probe still
-    /// finds its descriptor.
-    fn remove(&mut self, mut place: usize) {
-        let mask = self.places.len() - 1;
-        self.places[place] = None;
-        let mut next = (place + 1) & mask;
-        while let Some(waiting) = self.places[next] {
-            let home = waiting.fd.cast_unsigned() as usize & mask;
-            if next.wrapping_sub(home) & mask >= next.wrapping_sub(place) & mask {
-                self.places[place] = self.places[next].take();
-                place = next;
-            }
-            next = (next + 1) & mask;
-        }
-    }
-
     /// Waits once for `events` on the descriptor of `sqe`. The other direction can wait with it.
     ///
     /// # Errors
     ///
-    /// `EBUSY` when another entry of the same direction waits on `fd`, else the error of
+    /// `EBUSY` when another entry of the same direction waits on `fd`, `OutOfMemory`, or the error of
     /// `epoll_ctl`. Nothing changes then.
     pub(super) fn arm(&mut self, selector: &Selector, sqe: &Sqe, events: u32, data: u64) -> io::Result<()> {
         let fd = sqe.fd;
-        let place = self.place(fd).ok_or_else(|| io::Error::from_raw_os_error(ENOSPC))?;
-        let mut waiting = self.places[place].unwrap_or(Waiting {
-            fd,
-            entries: [None, None],
-        });
-        let entry = &mut waiting.entries[direction(events)];
+        self.0.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let known = self.0.get(&fd).copied();
+        let mut waiting = known.unwrap_or_default();
+        let entry = &mut waiting[direction(events)];
         if entry.is_some_and(|(other, _)| other != data) {
             return Err(io::Error::from_raw_os_error(EBUSY));
         }
         *entry = Some((data, events));
         // A child poll brings a new process descriptor. A stream usually waits again on the same descriptor.
-        let first = if sqe.opcode == IORING_OP_POLL_ADD && self.places[place].is_none() {
+        let first = if sqe.opcode == IORING_OP_POLL_ADD && known.is_none() {
             EPOLL_CTL_ADD
         } else {
             EPOLL_CTL_MOD
         };
-        selector.arm(first, fd, waiting.events(), ONE_SHOT | u64::from(fd.cast_unsigned()))?;
-        self.places[place] = Some(waiting);
+        selector.arm(first, fd, interest(&waiting), ONE_SHOT | u64::from(fd.cast_unsigned()))?;
+        self.0.insert(fd, waiting);
         Ok(())
     }
 
@@ -298,16 +240,13 @@ impl OneShots {
     /// the registration keeps the events of both, and an event of only the ended ones arms it
     /// again ([`OneShots::decode`]).
     pub(super) fn disarm(&mut self, selector: &Selector, fd: RawFd, events: u32) {
-        let Some(place) = self.place(fd) else {
+        let Some(waiting) = self.0.get_mut(&fd) else {
             return;
         };
-        let Some(waiting) = &mut self.places[place] else {
-            return;
-        };
-        waiting.entries[direction(events)] = None;
-        if waiting.entries.iter().all(Option::is_none) {
+        waiting[direction(events)] = None;
+        if *waiting == [None; 2] {
             selector.delete(fd);
-            self.remove(place);
+            self.0.remove(&fd);
         }
     }
 
@@ -323,14 +262,11 @@ impl OneShots {
         let fd = u32::try_from(data & u64::from(u32::MAX))
             .unwrap_or(u32::MAX)
             .cast_signed();
-        let Some(place) = self.place(fd) else {
-            return [None, None];
-        };
-        let Some(waiting) = &mut self.places[place] else {
+        let Some(waiting) = self.0.get_mut(&fd) else {
             return [None, None];
         };
         let mut ended = [None, None];
-        for (end, entry) in ended.iter_mut().zip(&mut waiting.entries) {
+        for (end, entry) in ended.iter_mut().zip(waiting.iter_mut()) {
             if let Some((own, interest)) = *entry
                 && events & (interest | POLLHUP | POLLERR) != 0
             {
@@ -338,14 +274,14 @@ impl OneShots {
                 *entry = None;
             }
         }
-        let rest = waiting.events();
+        let rest = interest(waiting);
         if rest != 0 && selector.arm(EPOLL_CTL_MOD, fd, rest, data).is_err() {
-            for (end, entry) in ended.iter_mut().zip(&mut waiting.entries) {
+            for (end, entry) in ended.iter_mut().zip(waiting.iter_mut()) {
                 *end = entry.take().or(*end);
             }
         }
-        if waiting.entries.iter().all(Option::is_none) {
-            self.remove(place);
+        if *waiting == [None; 2] {
+            self.0.remove(&fd);
         }
         ended
     }

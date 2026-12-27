@@ -104,15 +104,18 @@ use crate::task::Pool;
 use crate::task::{self, Drain, Ended, Job, JoinHandle, Placer, RingOwner, SpawnRefused};
 use crate::time::Suspend;
 use crate::timer;
+use topology::Memory;
 use worker::Role;
 
-/// The task slots of each owner that [`Builder::task_slots`] did not change.
-pub const DEFAULT_TASK_SLOTS: u32 = 1024;
-/// The most bytes of the budget that [`Builder::budget`] did not change: 256 MiB. It is at most half
-/// of the [`memory_limit`].
-pub const DEFAULT_BUDGET: u64 = 256 << 20;
-/// The timers of each owner that [`Builder::timers`] did not change.
-pub const DEFAULT_TIMERS: u32 = 1024;
+/// The task slots of each owner that [`Builder::task_slots`] did not change: one for each resource of
+/// its driver ([`Config::new`]).
+pub const DEFAULT_TASK_SLOTS: u32 = 4096;
+/// The bytes of the budget that [`Builder::budget`] did not change, on a system that does not give its
+/// memory: 1 GiB. On Linux, that budget is half of the physical memory, or a quarter of the limit of
+/// the control group of the process.
+pub const DEFAULT_BUDGET: u64 = 1 << 30;
+/// The timers of each owner that [`Builder::timers`] did not change: one for each of its task slots.
+pub const DEFAULT_TIMERS: u32 = 4096;
 /// The resolution of the timers that [`Builder::timers`] did not change: 1 ms.
 pub const DEFAULT_TIMER_RESOLUTION: Duration = Duration::from_millis(1);
 /// The handles that [`Builder::handles`] did not change.
@@ -141,7 +144,12 @@ pub const MAX_WORKERS: u32 = placement::MAX_CPUS;
 /// charges: the heap of the application, the buffers of the kernel and the touched stacks.
 #[must_use]
 pub fn memory_limit() -> Option<u64> {
-    topology::memory_limit().ok().flatten()
+    topology::memory().ok().and_then(limit)
+}
+
+/// The smaller of the memory of the machine and the limit of the group.
+fn limit(memory: Memory) -> Option<u64> {
+    memory.group.or(memory.machine)
 }
 
 /// The settings of a runtime, from [`Runtime::builder`].
@@ -427,17 +435,21 @@ impl Builder {
         if workers > MAX_WORKERS {
             return Err(fail(Cause::Plan(PlanError::TooManyWorkers)));
         }
-        let memory = topology::memory_limit()
-            .map_err(|_| fail(Cause::Allocation))?
-            .unwrap_or(u64::MAX);
-        let budget = match self.budget {
-            Some(budget) if budget.bound() > memory => {
+        let memory = topology::memory().map_err(|_| fail(Cause::Allocation))?;
+        let budget = match (self.budget, limit(memory)) {
+            (Some(budget), Some(memory)) if budget.bound() > memory => {
                 let budget = budget.bound();
                 return Err(fail(Cause::Plan(PlanError::BudgetAboveMemory { budget, memory })));
             }
-            Some(budget) => budget,
-            None => Budget::try_new(NonZeroU64::new(DEFAULT_BUDGET.min(memory / 2)).unwrap_or(NonZeroU64::MIN))
-                .map_err(|_| fail(Cause::Allocation))?,
+            (Some(budget), _) => budget,
+            (None, _) => {
+                let bytes = match memory {
+                    Memory { group: Some(limit), .. } => limit / 4,
+                    Memory { machine, .. } => machine.map_or(DEFAULT_BUDGET, |machine| machine / 2),
+                };
+                Budget::try_new(NonZeroU64::new(bytes).unwrap_or(NonZeroU64::MIN))
+                    .map_err(|_| fail(Cause::Allocation))?
+            }
         };
         // The clock of the timers, of the pool, and of the grace period of the shutdown.
         let clock = NativeClock::new(Suspend::Pauses).map_err(|error| fail(Cause::Clock(error)))?;
@@ -907,6 +919,13 @@ impl Runtime {
     #[must_use]
     pub fn builder() -> Builder {
         Builder::new()
+    }
+
+    /// The budget that the owners charge ([`Builder::budget`]). Share it with the channels and the
+    /// caches of the application, so that one bound holds for all of them.
+    #[must_use]
+    pub const fn budget(&self) -> &Budget {
+        &self.budget
     }
 
     /// What the start found and applied: the host, and the placement and the driver of each worker.
