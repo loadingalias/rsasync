@@ -27,21 +27,21 @@ Linux also supports [kernel TLS](kernel-tls.md), [packet steering](packet-steeri
 
 ## Evidence today
 
-`74ba3c6` passed on each host. The later change of the [memory limit](runtime.md#stay-below-the-memory-limit) passed on
-Linux 7.0 x86_64 (`20261226T224259Z-18498`) and 6.1 ARM64 (`20261226T224259Z-18522`), each with 169 doctests, and on macOS.
-The Loom run used `23d5823`. The later changes are outside the modules that Loom tests.
+`0ae0f02` passed on each host, except on Windows 11 ARM64, which CI tests after each push.
+Each run with an ID used the pinned nightly and Rust 1.101.0, but on musl only the nightly.
+The complete Loom run used `23d5823`. The count of the shared pointers is newer, and its own Loom test passed.
 The counts exclude [tests with additional host requirements](#tests-that-need-a-host-setup).
 
 | Host | Run | Passed |
 | --- | --- | --- |
-| Linux x86_64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261226T210826Z-58069` | 1,320 tests, 168 doctests. On musl, 1,320 tests |
-| Linux x86_64, `6.1.0-59` (Debian 12) | `20261226T210827Z-58180` | 1,320 tests, 168 doctests |
-| Linux ARM64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261226T210827Z-58092` | 1,320 tests, 168 doctests |
-| Linux ARM64, `6.1.0-59` (Debian 12) | `20261226T210827Z-58238` | 1,320 tests, 168 doctests. On musl, 1,320 tests |
-| macOS 27.2 ARM64 | Local | 665 tests, 162 doctests, 86 [Loom tests](concurrency-exploration.md) |
-| Windows Server 2025 x86_64 | `20261226T210823Z-58354` | 642 tests, 75 doctests |
-| Windows 11 ARM64 | [CI at `fd93671`](https://github.com/loadingalias/rsasync/actions/runs/52017030217/job/160832364640), the same code | 642 tests, 75 doctests |
-| WebAssembly in Wasmtime 51.0.0 | Local | 117 tests |
+| Linux x86_64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261227T053025Z-40926` | 1,322 tests, 170 doctests |
+| Linux x86_64, `6.1.0-59` (Debian 12) | `20261227T053823Z-83289` | 1,322 tests, 170 doctests. On musl, 1,322 tests |
+| Linux ARM64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261227T053839Z-84324` | 1,322 tests, 170 doctests. On musl, 1,322 tests |
+| Linux ARM64, `6.1.0-59` (Debian 12) | `20261227T050307Z-98834` | 1,322 tests, 170 doctests |
+| macOS 27.2 ARM64 | Local | 667 tests, 164 doctests, 86 [Loom tests](concurrency-exploration.md) |
+| Windows Server 2025 x86_64 | `20261227T053821Z-83312` | 644 tests, 76 doctests |
+| Windows 11 ARM64 | [CI at `3b8ec59`](https://github.com/loadingalias/rsasync/actions/runs/52048958595/job/160935172116) | 642 tests, 75 doctests |
+| WebAssembly in Wasmtime 51.0.0 | Local | 118 tests |
 
 ### Tests that need a host setup
 

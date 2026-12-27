@@ -507,6 +507,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+A peer that reads no reply fills the socket buffers of its connection. Linux grows them above the limit of the
+container, and then it kills the process. In a container of 256 MiB, 2,000 such peers killed an echo service.
+Set `send_buffer` and `receive_buffer` of the [listener](tcp.md#socket-options), and its connections take both.
+With 32 KiB for each, the same service used at most 133 MiB. Small buffers slow down a transfer over a long network.
+
 ### Read the placement report
 
 `runtime.report().workers()[i]` is the `WorkerReport` of worker `i`. Its `placement()` is a `Placed`, with

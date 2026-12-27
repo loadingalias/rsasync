@@ -30,7 +30,7 @@ An empty selection fails. Check the count of tests that ran. Nextest excludes or
 | Wrong operation or duplicate release | [Operation table](../../src/table/explore.rs), [completion](../../src/completion/explore.rs), [file access](../../src/driver/plain/gate/explore.rs) |
 | A movable send blocks in a lease destructor or misses a wake | [Send queue](../../src/driver/plain/explore.rs) |
 | Lost wake or stale time | [Waiters](../../src/wait/explore.rs), [movable pool](../../src/task/pool/explore.rs), [channels](../../src/channel), [events](../../src/event/explore.rs), [permits](../../rstypes/src/capacity/order/explore.rs), [timers](../../src/timer/explore.rs), [clock readers](../../src/clock/measured/sequence/explore.rs) |
-| A charge or buffer returns twice | [Capacity](../../rstypes/src/capacity/explore.rs), [leases](../../rstypes/src/buffer/explore.rs), [pools](../../rstypes/src/buffer/pool/explore.rs) |
+| A charge, buffer or shared value returns twice | [Capacity](../../rstypes/src/capacity/explore.rs), [leases](../../rstypes/src/buffer/explore.rs), [pools](../../rstypes/src/buffer/pool/explore.rs), [counted pointers](../../rstypes/src/memory/explore.rs) |
 
 ## Write an exploration test
 

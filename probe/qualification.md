@@ -417,6 +417,32 @@ The child and root use [precise UTC](https://learn.microsoft.com/en-us/windows/w
 Reject an exit outside its release window or out of order. A clock adjustment can invalidate a run.
 Only the exit comparison uses these records. Keep the normal spawn, CPU and memory observations free of observer handles at release.
 
+## R816 — Overload in a container
+
+Run each service in a new control group with 256 MiB of memory and no swap, on two CPUs, with the default budget.
+A client outside of the group offers 10,000 requests/s on 100 connections, first alone and then beside each load.
+
+| Load | Peers | What each peer does |
+| --- | ---: | --- |
+| `connections` | 50,000 | Sends 64 bytes every 5 s |
+| `unread` | 2,000 | Sends requests of 64 KiB and reads no reply |
+| `trickle` | 20,000 | Sends 1 byte each second |
+| `state` | 5,000 | Asks for a task that holds 64 KiB for 100 ms |
+
+A kill is the verdict, so one trial for each cell is enough. The kernel must kill no rsasync service.
+The client must get at least 90% of the replies that it gets alone. After each load, the charge returns to its first value.
+Then repeat all loads for 8 hours, with silent peers and with a child process for each request.
+The memory at idle can grow by at most 1 MiB for each hour, as the upper bound of its 95% interval.
+
+```sh
+cargo build --locked --release -p probe
+sudo python3 -I probe/overload.py ~/overload target/release/probe
+sudo python3 -I probe/overload.py ~/overload target/release/probe --hours 8
+```
+
+`--limit` raises the limits of the service, and `--buffers` sets the size of its socket buffers.
+The services of the rivals are outside of this repository. `--rivals` takes their binary.
+
 ## R615 — UDP receive modes
 
 Use a quiet Linux host with io_uring and perf. Reserve separate physical cores for the recorder, each generator and each worker.

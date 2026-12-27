@@ -32,6 +32,7 @@
 //! `probe udp` sends scheduled loopback bursts or verifies each received segment (`probe/udp.py`).
 //! `probe send` sends one payload size to a `probe sink` on another host with a copy send or a
 //! zero-copy send, and prints the bytes and the busy time of its host (`probe/run-send.sh`).
+//! `probe service` serves an echo, and `probe overload` puts more load on it than fits (`probe/overload.py`).
 
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
@@ -62,6 +63,8 @@ mod send;
 ))]
 mod server;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod service;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod time;
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
@@ -88,6 +91,10 @@ fn main() -> Result<(), String> {
         Some((command, rest)) if command == "sink" => send::sink(rest).map_err(|error| error.to_string()),
         #[cfg(target_os = "linux")]
         Some((command, rest)) if command == "file" => file::run(&file::Plan::parse(rest)?),
+        #[cfg(target_os = "linux")]
+        Some((command, rest)) if command == "service" => service::run(rest).map_err(|error| error.to_string()),
+        #[cfg(target_os = "linux")]
+        Some((command, rest)) if command == "overload" => service::overload(rest).map_err(|error| error.to_string()),
         _ => Err(
             "usage: probe build | probe server --workers N --port P --completions N \
                   [--receives pool|single|multi] [--record] [--movable N --bursts none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND|saturate \
@@ -96,7 +103,9 @@ fn main() -> Result<(), String> {
                   --count N --seed N [--depth N] [--host-idle | --polled | --polled-on CPU] [--fixed | --pool plain|registered] \
                   [--files plain|registered] | probe udp send|receive | \
                   probe send --target ADDRESS [--backend io_uring|epoll] --protocol tcp|udp --mode copy|plain|registered --bytes N \
-                  [--segment BYTES] --warmup SECONDS --window SECONDS | probe sink --port P"
+                  [--segment BYTES] --warmup SECONDS --window SECONDS | probe sink --port P | \
+                  probe service --mode local|movable --workers N --port P [--limit N] [--buffers BYTES] | \
+                  probe overload --target ADDRESS --load NAME --connections N --seconds N"
                 .to_owned(),
         ),
     }

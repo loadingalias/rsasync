@@ -29,10 +29,10 @@ On Linux or macOS with one CPU, use the [driver example](docs/content/driver-onl
 
 ## Add it to your project
 
-1. Add the crate. It needs stable Rust 1.101 or later.
+1. Add the crate. It needs stable Rust 1.101 or later. Version 0.1.0 is not on crates.io yet, so take it from Git.
 
    ```sh
-   cargo add rsasync
+   cargo add rsasync --git https://github.com/loadingalias/rsasync
    ```
 
 2. [Write a TCP service](docs/content/service.md), or [port a Tokio application](docs/content/tokio-port.md).
