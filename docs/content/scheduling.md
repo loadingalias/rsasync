@@ -75,14 +75,13 @@ with Linux 7.0. Each number is the mean of 3 runs. At a depth of 16 or less, the
 
 A movable worker of a [runtime](runtime.md#spawn-movable-work) is a local owner whose root future
 runs the movable pool. In each poll of that root, the worker polls at most 256 movable tasks, one
-full queue. It polls first the oldest task that another thread spawned or woke on it, so a busy
-queue cannot hold those tasks back. Then it polls the tasks of its own queue, the other tasks
-that other threads woke on it, and then the tasks that it steals. Each task poll has the same poll
-budget as a local task. When the worker polled 256 tasks, its owner runs steps 2 to 5 above, and
-the pool runs again. When the worker found no task, it waits as step 6 says, until
-a wake, a spawn, or another worker ends the wait. Only a worker that waits is idle. A worker that
-runs a local task is not idle, so a wake of the pool goes to a worker that waits, and that worker
-can steal the movable tasks of the busy one.
+full queue. It polls its tasks in the order in which they became ready, also those that another
+thread spawned or woke on it. So tasks that are always ready hold back no other task. When the
+worker has no ready task, it steals. Each task poll has the same poll budget as a local task. When
+the worker polled 256 tasks, its owner runs steps 2 to 5 above, and the pool runs again. When the
+worker found no task, it waits as step 6 says, until a wake, a spawn, or another worker ends the
+wait. Only a worker that waits is idle. A worker that runs a local task is not idle, so a wake of
+the pool goes to a worker that waits, and that worker can steal the movable tasks of the busy one.
 
 On Linux, the movable workers share one queue of the readiness events of their sockets. One worker
 reads it at a time. A worker that runs tasks looks there when it turns its driver. A worker with no

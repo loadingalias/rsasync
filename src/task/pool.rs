@@ -19,6 +19,9 @@
 //! park. So each push reaches a worker that runs or that its signal wakes, and no wake is lost. A
 //! full queue gives its overflow to the list of its own worker, so no queue grows past its slots.
 //!
+//! At each poll, a worker moves its list behind its queue (`Pool::next`). So it polls the tasks in the
+//! order in which they became ready, and tasks that are always ready hold back no task of another thread.
+//!
 //! # Steals
 //!
 //! A worker with no task searches. It steals from the workers of its cache domain first, and then
@@ -518,52 +521,53 @@ impl Shared {
         }
     }
 
-    /// Takes the oldest slot. A thief can also take a bounded prefix into its own queue.
-    fn take_list(&self, lane: u32, into: Option<&Deque>) -> Option<u32> {
+    /// Moves the oldest slots of the list of `lane` to `queue`, the queue of this worker, in their order: as
+    /// many as it has room for, and at most half of a queue.
+    fn take_list(&self, lane: u32, queue: &Deque) {
         let lane = &self.lanes[lane as usize];
         // Ordering: these loads only skip an empty or claimed list. `TAKING` is not a slot: another
         // taker holds the links.
         let observed = lane.oldest.load(Ordering::Relaxed);
-        let mut first = u32::try_from(observed).ok()?;
-        if first == END && lane.remote.load(Ordering::Relaxed) == END {
-            return None;
+        let Ok(mut oldest) = u32::try_from(observed) else {
+            return;
+        };
+        if oldest == END && lane.remote.load(Ordering::Relaxed) == END {
+            return;
         }
         // The exchange claims the links from the value that this taker read. A taker that loses
         // writes nothing and skips this lane, so the release of the holder is the last write of the
         // word. A blind swap of `TAKING` is a write that loom can order after that release: it has
         // no rule for the atomicity of a read-modify-write, and the list then stays claimed.
         // Ordering: `Acquire` reads the release of the last taker.
-        lane.oldest
+        if (lane.oldest)
             .compare_exchange(observed, TAKING, Ordering::AcqRel, Ordering::Relaxed)
-            .ok()?;
-        if first == END {
+            .is_err()
+        {
+            return;
+        }
+        if oldest == END {
             // Acquire reads the published links. Producers can push the next group during this reversal.
             let mut head = lane.remote.swap(END, Ordering::AcqRel);
             while head != END {
                 let next = self.next[head as usize].load(Ordering::Relaxed);
-                self.next[head as usize].store(first, Ordering::Relaxed);
-                first = head;
+                self.next[head as usize].store(oldest, Ordering::Relaxed);
+                oldest = head;
                 head = next;
             }
         }
-        let first = (first != END).then_some(first);
-        let mut rest = first.map_or(END, |slot| self.next[slot as usize].load(Ordering::Relaxed));
-        if let Some(queue) = into {
-            for _ in 1..deque::CAPACITY / 2 {
-                if rest == END {
-                    break;
-                }
-                // A thief of this queue can run the slot as soon as the push publishes it.
-                let next = self.next[rest as usize].load(Ordering::Relaxed);
-                if queue.push(rest).is_err() {
-                    break;
-                }
-                rest = next;
+        for _ in 0..deque::CAPACITY / 2 {
+            if oldest == END {
+                break;
             }
+            // A thief of this queue can run the slot as soon as the push publishes it.
+            let next = self.next[oldest as usize].load(Ordering::Relaxed);
+            if queue.push(oldest).is_err() {
+                break;
+            }
+            oldest = next;
         }
         // Release publishes the suffix before this worker polls a task. Each link is reversed only once.
-        lane.oldest.store(u64::from(rest), Ordering::Release);
-        first
+        lane.oldest.store(u64::from(oldest), Ordering::Release);
     }
 
     /// Wakes one parked worker when no worker searches, after a push: work spreads. A worker that
@@ -1206,7 +1210,10 @@ impl Pool {
             if let Some(waker) = &waker {
                 shared.cleanup.register(waker);
             }
-            if let Some(slot) = (0..self.lanes()).find_map(|index| shared.take_list(index, None)) {
+            for index in 0..self.lanes() {
+                shared.take_list(index, &mine.queue);
+            }
+            if let Some(slot) = mine.queue.pop() {
                 self.run(lane, slot);
             } else if !self.ended() {
                 // A concurrent admission or wake still has to publish its entry or release its slot.
@@ -1378,12 +1385,17 @@ impl Pool {
     pub(crate) fn turn(&self, lane: u32, start: &mut impl FnMut() -> u32) -> (Turn, u32) {
         LANE.with(|cell| cell.set((Arc::as_ptr(&self.shared), lane)));
         TURNING.with(|cell| cell.set(true));
+        let parked = &self.shared.lanes[lane as usize].parked;
+        // This turn takes the task of a spread spawn. Ordering: `Relaxed`: the mark is a hint.
+        if parked.load(Ordering::Relaxed) == GIVEN {
+            parked.store(AWAKE, Ordering::Relaxed);
+        }
         let mut polled = 0;
         let turn = loop {
             if polled == TURN_TASKS {
                 break Turn::Busy;
             }
-            match self.next(lane, start, polled) {
+            match self.next(lane, start) {
                 Ok(slot) => self.run(lane, slot),
                 Err(Turn::Idle) if self.ended() => break Turn::Ended,
                 Err(turn) => break turn,
@@ -1394,29 +1406,16 @@ impl Pool {
         (turn, polled)
     }
 
-    /// The scheduling choice of worker `lane`: the task that it polls next, after the `polled`
-    /// tasks of this turn. The first choice of a turn is the oldest entry of its own list, so a
-    /// queue that never empties does not starve the list: a spawn or a wake from another thread, or
-    /// a cancel. Then come its queue, its list, and a steal. Gives the end of the turn when it finds
-    /// none.
-    fn next(&self, lane: u32, start: &mut impl FnMut() -> u32, polled: u32) -> Result<u32, Turn> {
-        let shared = &*self.shared;
-        let listed = if polled == 0 {
-            let listed = shared.take_list(lane, None);
-            // The task of a spread spawn is in the hands of this worker, or it came before the
-            // taken one: each worker can take the list again. Only this worker ends the mark.
-            let mine = &shared.lanes[lane as usize];
-            // Ordering: `Relaxed`: the mark is a hint.
-            if mine.parked.load(Ordering::Relaxed) == GIVEN {
-                mine.parked.store(AWAKE, Ordering::Relaxed);
-            }
-            listed
-        } else {
-            None
-        };
-        listed
-            .or_else(|| shared.lanes[lane as usize].queue.pop())
-            .or_else(|| shared.take_list(lane, None))
+    /// The scheduling choice of worker `lane`: its oldest ready task, and then a steal. Gives the end of the
+    /// turn when it finds none.
+    fn next(&self, lane: u32, start: &mut impl FnMut() -> u32) -> Result<u32, Turn> {
+        let queue = &self.shared.lanes[lane as usize].queue;
+        // The pop comes first, so a full queue has room for the oldest task of the list. The task of this
+        // poll then goes behind it.
+        let oldest = queue.pop();
+        self.shared.take_list(lane, queue);
+        oldest
+            .or_else(|| queue.pop())
             .map_or_else(|| self.search(lane, start), Ok)
     }
 
@@ -1474,7 +1473,9 @@ impl Pool {
         if target.parked.load(Ordering::Relaxed) == GIVEN {
             return None;
         }
-        shared.take_list(victim, Some(&shared.lanes[lane as usize].queue))
+        let queue = &shared.lanes[lane as usize].queue;
+        shared.take_list(victim, queue);
+        queue.pop()
     }
 
     /// Polls the task in `slot`, or drops it at this poll boundary if a cancel was requested.

@@ -177,42 +177,44 @@ fn a_movable_task_ends_with_each_outcome_of_a_local_task() {
     );
 }
 
-/// A task that another thread spawns runs on the one worker while the queue of that worker never
-/// empties: a task there wakes itself at each poll, and the spawn waits in the list of the worker.
+/// A worker polls its ready tasks in the order in which they became ready. So a spawn from another thread waits only
+/// for the tasks before it, also when these tasks are ready again at each poll and fill the queue.
 #[test]
-fn a_spawn_from_another_thread_runs_while_the_queue_of_its_worker_never_empties() {
-    let runtime = Runtime::builder().movable_workers(1).build().unwrap();
-    let handle = runtime.handle().unwrap();
-    let (polls, done) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
-    let busy = {
-        let (polls, done) = (Arc::clone(&polls), Arc::clone(&done));
-        handle
-            .spawn_movable(poll_fn(move |cx| {
-                polls.fetch_add(1, Ordering::Relaxed);
-                if done.load(Ordering::Acquire) == 1 {
-                    return Poll::Ready(());
-                }
+fn tasks_that_are_always_ready_hold_back_no_spawn_from_another_thread() {
+    const SPAWNS: u32 = 100;
+    for busy in [1, super::TURN_TASKS + 1] {
+        let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+        let poll_budget = crate::task::DEFAULT_POLL_BUDGET.get();
+        let pool = Pool::new(&budget, busy + SPAWNS, &[None], poll_budget).unwrap();
+        for _ in 0..busy {
+            let always_ready = poll_fn(|cx| {
                 cx.waker().wake_by_ref();
-                Poll::Pending
-            }))
-            .unwrap()
-    };
-    // The busy task is in the queue of the worker at each turn from now.
-    let start = Instant::now();
-    while polls.load(Ordering::Relaxed) < 2 {
-        assert!(start.elapsed() < Duration::from_secs(5), "the busy task does not poll");
-        core::hint::spin_loop();
+                Poll::<()>::Pending
+            });
+            drop(Pool::spawn(Some(&pool), always_ready, Place::Here).unwrap());
+        }
+        assert_eq!(pool.turn(0, &mut || 0).0, Turn::Busy);
+        let ran = Arc::new(AtomicU32::new(0));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..SPAWNS {
+                    let ran = Arc::clone(&ran);
+                    let task = async move {
+                        ran.fetch_add(1, Ordering::Relaxed);
+                    };
+                    drop(Pool::spawn(Some(&pool), task, Place::Here).unwrap());
+                }
+            });
+        });
+        for _ in 0..(busy + SPAWNS).div_ceil(super::TURN_TASKS) {
+            assert_eq!(pool.turn(0, &mut || 0).0, Turn::Busy);
+        }
+        assert_eq!(
+            ran.load(Ordering::Relaxed),
+            SPAWNS,
+            "with {busy} tasks that are always ready"
+        );
     }
-    let late = {
-        let done = Arc::clone(&done);
-        handle
-            .spawn_movable(async move { done.store(1, Ordering::Release) })
-            .unwrap()
-    };
-    assert_matches!(late.join_blocking(), Ok(()));
-    assert_matches!(busy.join_blocking(), Ok(()));
-    drop(handle);
-    drop(runtime.shutdown());
 }
 
 /// Drives this worker until it has no work. Each task in these bursts needs one poll.
@@ -282,8 +284,11 @@ fn a_thief_can_finish_a_remote_burst_after_its_owner_stops_polling() {
     assert_eq!(drain(&pool, 0), Some(Turn::Idle));
     std::thread::scope(|scope| scope.spawn(|| pool.close()).join().unwrap());
     assert_eq!(pool.turn(0, &mut || 0).0, Turn::Busy);
-    let stolen = std::thread::scope(|scope| scope.spawn(|| drain(&pool, 1)).join().unwrap());
-    assert_eq!(stolen, Some(Turn::Ended));
+    let steal = || std::thread::scope(|scope| scope.spawn(|| drain(&pool, 1)).join().unwrap());
+    // The newest task stays with its worker until a look of the monitor finds it stuck.
+    assert_eq!(steal(), Some(Turn::Idle));
+    pool.look(&mut 0, 0);
+    assert_eq!(steal(), Some(Turn::Ended));
     assert_eq!(pool.cancelled(), slots);
 }
 
