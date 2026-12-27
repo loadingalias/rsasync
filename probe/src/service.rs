@@ -193,8 +193,8 @@ struct Load {
     request: (u8, usize),
     /// A peer that reads no reply sends until its send waits.
     reads: bool,
-    /// The time between a reply and the next request.
-    pause: Duration,
+    /// The time between a reply and the next request. With `None`, each request has a new connection.
+    pause: Option<Duration>,
 }
 
 /// Puts one load on a service, and prints what the peers saw as one line of JSON.
@@ -202,18 +202,19 @@ pub(crate) fn overload(arguments: &[String]) -> Result<(), Error> {
     let target: SocketAddr = value(arguments, "target")?;
     let connections: u32 = value(arguments, "connections")?;
     let (request, reads, pause) = match value::<String>(arguments, "load")?.as_str() {
-        "connections" => ((b'E', 64), true, 5),
-        "silent" => ((b'E', 64), true, 3600),
-        "unread" => ((b'E', 64 << 10), false, 0),
-        "trickle" => ((b'E', 1), true, 1),
-        "state" => ((b'S', 64), true, 0),
-        "child" => ((b'C', 64), true, 0),
+        "connections" => ((b'E', 64), true, Some(5)),
+        "silent" => ((b'E', 64), true, Some(3600)),
+        "unread" => ((b'E', 64 << 10), false, Some(0)),
+        "trickle" => ((b'E', 1), true, Some(1)),
+        "state" => ((b'S', 64), true, Some(0)),
+        "child" => ((b'C', 64), true, Some(0)),
+        "churn" => ((b'E', 64), true, None),
         other => return Err(format!("--load: {other:?}").into()),
     };
     let load = Load {
         request,
         reads,
-        pause: Duration::from_secs(pause),
+        pause: pause.map(Duration::from_secs),
     };
     let slots = NonZeroU32::new(connections + 16).ok_or("no peers")?;
     let runtime = Runtime::builder()
@@ -274,11 +275,16 @@ async fn peer(target: SocketAddr, load: Load, index: u32) -> Result<(), Error> {
                     reply += received;
                 }
                 REPLIES.fetch_add(1, Ordering::Relaxed);
-                sleep(load.pause)?.await?;
+                let Some(pause) = load.pause else {
+                    return Ok(());
+                };
+                sleep(pause)?.await?;
             }
         };
         if ended.await.is_err() {
             FAILED.fetch_add(1, Ordering::Relaxed);
+        } else if load.pause.is_none() {
+            continue;
         }
         sleep(Duration::from_secs(1))?.await?;
     }

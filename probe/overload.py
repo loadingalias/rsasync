@@ -3,7 +3,7 @@
 Run it as root on a Linux host with cgroup v2 and four CPUs:
 
     python3 -I probe/overload.py <evidence directory> <probe> [--limit N] [--buffers BYTES] [--epoll] [--only SERVICE,...]
-    python3 -I probe/overload.py <evidence directory> <probe> --hours 8
+    python3 -I probe/overload.py <evidence directory> <probe> --hours 1
 
 Each service runs in a new control group with 256 MiB of memory and no swap, on CPUs 0 and 1. A client on CPU 2
 offers 10,000 requests/s on 100 connections, first alone and then beside each load. The load runs on CPU 3, outside
@@ -30,7 +30,7 @@ LIMIT = 256 << 20
 PARTS = ("anon", "sock", "kernel", "file")
 # The peers of each load. Each count needs more memory than the group has, or as much as its peers can take.
 LOADS = {"connections": 50_000, "unread": 2_000, "trickle": 20_000, "state": 5_000}
-SOAK = LOADS | {"silent": 5_000, "child": 8}
+SOAK = LOADS | {"silent": 5_000, "child": 8, "churn": 64}
 CLIENT = "--connections 100 --rate 10000 --bytes 64 --workers 1 --seed 1".split()
 
 

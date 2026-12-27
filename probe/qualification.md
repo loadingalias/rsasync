@@ -287,13 +287,14 @@ A kill is the verdict, so one trial for each cell is enough. The kernel must kil
 The client must get at least 90% of the replies that it gets alone, beside each load and after it.
 After each load, the charge returns to its first value. The group uses at most 144 MiB: the budget and the socket memory,
 each a quarter of the limit, and 16 MiB for the program.
-Then repeat all loads for 8 hours, with silent peers and with a child process for each request.
-The memory at idle can grow by at most 1 MiB for each hour, as the upper bound of its 95% interval.
+Then repeat all loads for one hour, with silent peers, a child process for each request, and a new connection for each request.
+A leak grows with the number of connections and not with the time, and the last load opens most of them.
+The memory at idle can grow by at most 4 MiB in the hour, as the upper bound of its 95% interval.
 
 ```sh
 cargo build --locked --release -p probe
 sudo python3 -I probe/overload.py ~/overload target/release/probe
-sudo python3 -I probe/overload.py ~/overload target/release/probe --hours 8
+sudo python3 -I probe/overload.py ~/overload target/release/probe --hours 1
 ```
 
 `--limit` raises the limits of the service, and `--buffers` sets the size of its socket buffers.
