@@ -27,19 +27,18 @@ Linux also supports [kernel TLS](kernel-tls.md), [packet steering](packet-steeri
 
 ## Evidence today
 
-`0ae0f02` passed on each host, except on Windows 11 ARM64, which CI tests after each push.
-Each run with an ID used the pinned nightly and Rust 1.101.0, but on musl only the nightly.
-The complete Loom run used `23d5823`. The count of the shared pointers is newer, and its own Loom test passed.
+The code of 0.1.0 passed on each host, except on Windows 11 ARM64, which CI tests after each push.
+Each run used the pinned nightly and Rust 1.101.0, but on musl only the nightly.
 The counts exclude [tests with additional host requirements](#tests-that-need-a-host-setup).
 
 | Host | Run | Passed |
 | --- | --- | --- |
-| Linux x86_64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261227T053025Z-40926` | 1,322 tests, 170 doctests |
-| Linux x86_64, `6.1.0-59` (Debian 12) | `20261227T053823Z-83289` | 1,322 tests, 170 doctests. On musl, 1,322 tests |
-| Linux ARM64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261227T053839Z-84324` | 1,322 tests, 170 doctests. On musl, 1,322 tests |
-| Linux ARM64, `6.1.0-59` (Debian 12) | `20261227T050307Z-98834` | 1,322 tests, 170 doctests |
-| macOS 27.2 ARM64 | Local | 667 tests, 164 doctests, 86 [Loom tests](concurrency-exploration.md) |
-| Windows Server 2025 x86_64 | `20261227T053821Z-83312` | 644 tests, 76 doctests |
+| Linux x86_64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261227T181004Z-14834` | 1,332 tests, 170 doctests, 85 [Loom tests](concurrency-exploration.md) |
+| Linux x86_64, `6.1.0-59` (Debian 12) | `20261227T184346Z-62264` | 1,332 tests, 170 doctests. On musl, 1,332 tests |
+| Linux ARM64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261227T181004Z-14841` | 1,332 tests, 170 doctests. On musl, 1,332 tests |
+| Linux ARM64, `6.1.0-59` (Debian 12) | `20261227T184346Z-62297` | 1,332 tests, 170 doctests |
+| macOS 27.2 ARM64 | Local | 670 tests, 164 doctests |
+| Windows Server 2025 x86_64 | `20261227T184344Z-62405` | 649 tests, 76 doctests |
 | Windows 11 ARM64 | [CI at `3b8ec59`](https://github.com/loadingalias/rsasync/actions/runs/52048958595/job/160935172116) | 642 tests, 75 doctests |
 | WebAssembly in Wasmtime 51.0.0 | Local | 118 tests |
 
