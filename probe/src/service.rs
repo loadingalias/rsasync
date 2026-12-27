@@ -38,8 +38,8 @@ type Error = Box<dyn core::error::Error + Send + Sync>;
 /// The longest silence of a peer.
 const IDLE: Duration = Duration::from_secs(10);
 
-/// Each refusal and each error of the service, with its count. The texts have no digits: a failed write tells its
-/// number of bytes, and one entry for each number would grow for hours.
+/// Each refusal and each error of the service or of a load, with its count. The texts have no digits: a failed
+/// write tells its number of bytes, and one entry for each number would grow for hours.
 static ENDED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 fn count(error: &dyn Display) {
@@ -184,7 +184,6 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), Error> {
 static OPENED: AtomicU64 = AtomicU64::new(0);
 static REPLIES: AtomicU64 = AtomicU64::new(0);
 static CLOSED: AtomicU64 = AtomicU64::new(0);
-static FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// What each peer does.
 #[derive(Clone, Copy)]
@@ -216,7 +215,8 @@ pub(crate) fn overload(arguments: &[String]) -> Result<(), Error> {
         reads,
         pause: pause.map(Duration::from_secs),
     };
-    let slots = NonZeroU32::new(connections + 16).ok_or("no peers")?;
+    // A peer that connects again needs a slot while its last connection closes.
+    let slots = NonZeroU32::new(2 * connections + 16).ok_or("no peers")?;
     let runtime = Runtime::builder()
         .local_workers(1)
         .budget(Budget::new(NonZeroU64::new(4 << 30).ok_or("no memory")?))
@@ -241,11 +241,11 @@ pub(crate) fn overload(arguments: &[String]) -> Result<(), Error> {
     let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
     writeln!(
         std::io::stdout(),
-        "{{\"opened\":{},\"replies\":{},\"closed\":{},\"failed\":{}}}",
+        "{{\"opened\":{},\"replies\":{},\"closed\":{},\"ended\":{:?}}}",
         read(&OPENED),
         read(&REPLIES),
         read(&CLOSED),
-        read(&FAILED)
+        *ENDED.lock().unwrap_or_else(PoisonError::into_inner)
     )?;
     // The end of the process ends each connection at one time, with its operations in the service.
     std::process::exit(0)
@@ -281,10 +281,10 @@ async fn peer(target: SocketAddr, load: Load, index: u32) -> Result<(), Error> {
                 sleep(pause)?.await?;
             }
         };
-        if ended.await.is_err() {
-            FAILED.fetch_add(1, Ordering::Relaxed);
-        } else if load.pause.is_none() {
-            continue;
+        match ended.await {
+            Err(error) => count(&error),
+            Ok(()) if load.pause.is_none() => continue,
+            Ok(()) => {}
         }
         sleep(Duration::from_secs(1))?.await?;
     }
