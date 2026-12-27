@@ -29,7 +29,7 @@ def build_records():
                 # Six direct spawns cost half as much and six cost twice as much.
                 spawn = 100 if candidate else (50 if i < 12 else 200)
                 memory = 3800 if i < 12 else 4200
-                result = dict(cpu_ns={}, spawn_ns=[1 if traced else spawn] * count,
+                result = dict(spawn_ns=[1 if traced else spawn] * count,
                               reaps=[[pid, end] for pid, end in zip(pids, totals)] if traced else [])
                 if candidate:
                     result.update(resume_ns=[t + 50 for t in exits], exit_upper_ns=[80] * count,
@@ -182,7 +182,7 @@ class Evidence(unittest.TestCase):
 
     def test_later_drains_cannot_hide_retained_memory_by_resetting_the_baseline(self):
         def batch(warm, drained):
-            supervisor = dict(threads=2, tasks={"10": {}, "11": {}})
+            supervisor = dict(threads=2, tasks=["10", "11"])
             return dict(warm=dict(supervisor=supervisor, tree_bytes=warm, charged_bytes=400),
                         loaded=dict(supervisor=supervisor, tree_bytes=2000, charged_bytes=600),
                         drained=dict(supervisor=supervisor, tree_bytes=drained, charged_bytes=400))
@@ -195,7 +195,7 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "charge changed"):
             check(first, second)
         replaced = batch(1500, 1480)
-        replaced["warm"]["supervisor"]["tasks"] = {"10": {}, "12": {}}
+        replaced["warm"]["supervisor"]["tasks"] = ["10", "12"]
         with self.assertRaisesRegex(ValueError, "replaced"):
             check(first, replaced)
         for record, worker in ((first, "11"), (replaced, "12")):
@@ -205,95 +205,17 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "replaced"):
             check(first, replaced)
 
-    def test_cpu_attribution_keeps_unassigned_time_and_rejects_a_replaced_worker(self):
-        def snapshot(cpu, root, worker):
-            return dict(supervisor=dict(cpu_ns=cpu, tasks={"2": dict(cpu_ns=root), "3": dict(cpu_ns=worker)}))
+    def test_supervisor_cpu_rejects_a_replaced_worker(self):
+        def snapshot(cpu, *tasks):
+            return dict(supervisor=dict(cpu_ns=cpu, tasks=tasks))
 
-        data = dict(warm=snapshot(100, 20, 10), loaded=snapshot(190, 40, 79), drained=snapshot(221, 72, 79))
+        data = dict(warm=snapshot(100, "2", "3"), loaded=snapshot(190, "2", "3"), drained=snapshot(221, "2", "3"))
         build["supervisor_cpu"](data, 2)
-        self.assertEqual(data["launch"], dict(cpu_ns=90, cpu_ns_per_child=45,
-                                              thread_cpu_ns={"2": 20, "3": 69}, residual_ns=1))
-        self.assertEqual(data["collection"]["residual_ns"], -1)
+        self.assertEqual(data["launch"], dict(cpu_ns=90, cpu_ns_per_child=45))
         self.assertEqual(data["supervisor_cpu_ns_per_child"], 60.5)
-        threads = data["loaded"]["supervisor"]["tasks"]
-        threads["4"] = threads.pop("3")
+        data["loaded"] = snapshot(190, "2", "4")
         with self.assertRaisesRegex(ValueError, "thread change"):
             build["supervisor_cpu"](data, 2)
-
-    def test_command_cpu_must_fit_the_worker_time_and_the_whole_submission(self):
-        data = dict(result=dict(command_cpu_ns=[30, 50], cpu_ns=dict(submit=12, spawn=75), launch_workers=[0, 1, 0, 1]),
-                    warm=dict(supervisor=dict(tasks={"1": dict(name="probe"), "2": dict(name="rsasync-blockin"),
-                                                     "3": dict(name="rsasync-blockin")})),
-                    launch=dict(thread_cpu_ns={"1": 200, "2": 32, "3": 54}), trace={})
-        build["command_cpu"](data, "service", 2)
-        self.assertEqual(data["trace"]["spawn_outside_command_ns"], 7)
-        data["launch"]["thread_cpu_ns"]["2"] = 25
-        with self.assertRaisesRegex(ValueError, "workers"):
-            build["command_cpu"](data, "service", 2)
-        with self.assertRaisesRegex(ValueError, "incomplete"):
-            build["command_cpu"](data, "service", 3)
-        data["result"]["cpu_ns"] = dict(spawn=79)
-        with self.assertRaisesRegex(ValueError, "exceeds"):
-            build["command_cpu"](data, "floor", 2)
-
-    def test_service_counts_only_measured_launches_and_rejects_a_cold_worker(self):
-        data = dict(result=dict(command_cpu_ns=[11, 24, 35], cpu_ns=dict(submit=8, spawn=85),
-                                launch_workers=[0, 1, 0, 0, 1]),
-                    warm=dict(supervisor=dict(tasks={"2": dict(name="rsasync-blockin"),
-                                                     "3": dict(name="rsasync-blockin")})),
-                    launch=dict(thread_cpu_ns={"2": 42, "3": 45}), trace={})
-        check = build["command_cpu"]
-        check(data, "service", 3, 2)
-        self.assertEqual(data["trace"], dict(launches_per_worker=[2, 1], worker_changes=1,
-                                             worker_outside_command_ns=17, spawn_outside_command_ns=23))
-        data["result"]["launch_workers"] = [0, 0, 1, 0, 1]
-        with self.assertRaisesRegex(ValueError, "warmup"):
-            check(data, "service", 3, 2)
-        with self.assertRaisesRegex(ValueError, "number of blocking workers"):
-            check(data, "service", 3, 1)
-        del data["warm"]["supervisor"]["tasks"]["3"]
-        data["launch"]["thread_cpu_ns"] = {"2": 87}
-        with self.assertRaisesRegex(ValueError, "sequence"):
-            check(data, "service", 3, 1)
-        data["result"]["launch_workers"] = [0] * 5
-        check(data, "service", 3, 1)
-        self.assertEqual(data["trace"]["launches_per_worker"], [3])
-        self.assertEqual(data["trace"]["worker_changes"], 0)
-
-    def test_only_overlap_can_add_a_worker_and_neither_batch_can_replace_one(self):
-        check = build["check_transition"]
-        worker = dict(name="rsasync-blockin", cpu_ns=10)
-        tasks = {"1": dict(name="probe", cpu_ns=2), "2": dict(name="probe", cpu_ns=20), "3": worker}
-        before = dict(drained=dict(monotonic_ns=40, supervisor=dict(tasks=tasks)))
-        after = dict(monotonic_ns=70, supervisor=dict(tasks=tasks.copy()))
-        check(before, after, "serial")
-        with self.assertRaisesRegex(ValueError, "worker start"):
-            check(before, after, "overlap")
-        threads = after["supervisor"]["tasks"]
-        threads["4"] = worker
-        check(before, after, "overlap")
-        with self.assertRaisesRegex(ValueError, "worker start"):
-            check(before, after, "serial")
-        threads["5"] = threads.pop("3")
-        with self.assertRaisesRegex(ValueError, "thread changed"):
-            check(before, after, "overlap")
-
-    def test_worker_counts_alone_cannot_prove_alternation_or_cpu_placement(self):
-        check = build["check_assignment"]
-        result = dict(launch_workers=[0, 1, 1, 0, 1, 0], command_cpus=[[2, 2], [2, 3], [3, 3], [2, 2]])
-        batch = dict(result=result, trace={})
-        check(batch, [2, 3], "reuse", 2, 4)
-        self.assertEqual(batch["trace"], dict(assignment="alternate", cpu_changes=1))
-        result["launch_workers"] = [0, 1, 1, 1, 0, 0]
-        with self.assertRaisesRegex(ValueError, "assignment"):
-            check(batch, [2, 3], "reuse", 2, 4)
-        result["launch_workers"] = [0, 1, 1, 1, 1, 1]
-        check(batch, [2, 3], "alternate", 2, 4)
-        with self.assertRaisesRegex(ValueError, "placement"):
-            check(batch, [2], "alternate", 2, 4)
-        result["command_cpus"].pop()
-        with self.assertRaisesRegex(ValueError, "placement"):
-            check(batch, [2, 3], "alternate", 2, 4)
 
     def test_windows_exit_requires_the_loaded_process_and_its_own_release_window(self):
         # The Unix epoch plus one second in 100 ns units.
@@ -358,39 +280,31 @@ class Evidence(unittest.TestCase):
             self.assertNotIn("exit_to_resume_ns", data.get("trace", {}))
 
     def test_exit_latency_requires_one_kernel_event_for_the_right_child_inside_its_window(self):
-        samples = """42/43 1.000000001: raw_syscalls:sys_enter: NR 53 (0, 0)
-                     42/43 1.000000002: sched:sched_process_fork: comm=probe pid=43 child_comm=probe child_pid=85
+        samples = """42/43 1.000000002: sched:sched_process_fork: comm=probe pid=43 child_comm=probe child_pid=85
                      42/44 1.000000003: sched:sched_process_fork: comm=probe pid=44 child_comm=probe child_pid=86
-                     42/44 1.000000081: sched:sched_switch: prev_pid=44
                      85/85 1.000000111: sched:sched_process_exit: comm=probe pid=85 prio=120
                      86/86 1.000000243: sched:sched_process_exit: comm=probe pid=86 prio=120"""
-        data = dict(supervisor_pid=42, warm=dict(monotonic_ns=10**9, supervisor=dict(tasks={"43": {}, "44": {}})),
+        filters = ["common_pid == 43 || common_pid == 44", 'comm == "probe"']
+        data = dict(supervisor_pid=42, warm=dict(monotonic_ns=10**9, supervisor=dict(tasks=["43", "44"])),
                     loaded=dict(monotonic_ns=10**9 + 80, pids=[85, 86]), drained=dict(monotonic_ns=10**9 + 300),
                     result=dict(resume_ns=[10**9 + 140, 10**9 + 267], exit_upper_ns=[40, 42]))
 
-        def read(text, clock="mono"):
-            data["trace"] = dict(clock=clock, mode="profile", samples=text)
+        def read(text, clock="mono", rules=filters):
+            data["trace"] = dict(clock=clock, mode="exits", samples=text, filters=rules)
             build["kernel_exits"](data)
 
         read(samples)
         self.assertEqual(data["trace"]["exit_to_resume_ns"], [29, 24])
-        self.assertEqual(data["trace"]["by_thread"]["launch"], {"43": {"syscall_53": 1}})
-        events = "\n".join(line for line in samples.splitlines() if "sched_process_" in line)
-        filters = ["common_pid == 43 || common_pid == 44", 'comm == "probe"']
-        data["trace"] = dict(clock="mono", mode="exits", samples=events, filters=filters)
-        build["kernel_exits"](data)
-        self.assertEqual(data["trace"]["exit_to_resume_ns"], [29, 24])
-        for text, rules in ((events, None), (events, ["common_pid == 43", filters[1]]), (samples, filters),
-                            (events.replace("pid=44 child", "pid=43 child"), filters),
-                            (events.replace("comm=probe pid=86", "comm=other pid=86"), filters)):
-            data["trace"] = dict(clock="mono", mode="exits", samples=text, filters=rules)
-            with self.subTest(events=text, filters=rules), self.assertRaises(ValueError):
-                build["kernel_exits"](data)
-            self.assertNotIn("exit_to_resume_ns", data["trace"])
+        for rules in (None, ["common_pid == 43", filters[1]]):
+            with self.subTest(filters=rules), self.assertRaises(ValueError):
+                read(samples, rules=rules)
         with self.assertRaisesRegex(ValueError, "clock"):
             read(samples, "mono_raw")
         for bad in (samples.rsplit("\n", 1)[0], samples + "\n" + samples.splitlines()[-1],
+                    samples + "\n42/44 1.000000081: sched:sched_switch: prev_pid=44",
                     samples.replace("42/43", "99/43"), samples.replace("pid=86 prio", "pid=87 prio"),
+                    samples.replace("pid=44 child", "pid=43 child"),
+                    samples.replace("comm=probe pid=86", "comm=other pid=86"),
                     samples.replace("000000111", "000000099"), samples.replace("000000243", "000000269")):
             with self.subTest(trace=bad), self.assertRaises(ValueError):
                 read(bad)

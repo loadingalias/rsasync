@@ -58,7 +58,6 @@ def check_samples(data, count):
 def observation(data, count):
     mode = data["workload"]
     require(data["command"][1:] == ["build", mode, data["backend"], str(count)], "wrong build command")
-    require(not data["result"]["cpu_ns"], "CPU diagnostics cannot enter a comparison")
     backend = BACKENDS.get((data["os"], data["backend"]))
     require(backend, "no kernel exit recorder for this platform and backend")
     if mode == "floor":

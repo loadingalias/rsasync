@@ -1,7 +1,6 @@
 """Collect one build-root observation with the R801 recorder. No comparison runs here."""
 
 import argparse
-from collections import Counter
 from contextlib import ExitStack, contextmanager
 import ctypes as c
 import json
@@ -46,10 +45,7 @@ def linux(pid, parent):
     if parent:
         clock = c.c_int()
         require(c.CDLL(None).clock_getcpuclockid(pid, c.byref(clock)) == 0, "no process CPU clock")
-        # The first schedstat field counts nanoseconds on a CPU. The root waits for our reply.
-        tasks = {task.name: dict(name=(task / "comm").read_text().strip(),
-                                 cpu_ns=int((task / "schedstat").read_text().split()[0]))
-                 for task in (root / "task").iterdir()}
+        tasks = sorted(task.name for task in (root / "task").iterdir())
         sample.update(threads=len(tasks), tasks=tasks, cpu_ns=time.clock_gettime_ns(clock.value))
     return sample
 
@@ -135,15 +131,10 @@ def supervisor_cpu(data, count):
     for phase, start, end in (("launch", warm, loaded), ("collection", loaded, drained)):
         cpu = end[key] - start[key]
         require(cpu > 0, f"no measurable {phase} {key}")
-        window = data[phase] = {key: cpu, f"{key}_per_child": cpu / count}
+        data[phase] = {key: cpu, f"{key}_per_child": cpu / count}
         if key == "cpu_cycles":
             require(end["cpu_ns"] >= start["cpu_ns"] >= 0, "Windows CPU time went backwards")
-        if "tasks" in start:
-            before, after = start["tasks"], end["tasks"]
-            require(before.keys() == after.keys(), f"supervisor thread change during {phase}")
-            delta = {tid: after[tid]["cpu_ns"] - task["cpu_ns"] for tid, task in before.items()}
-            require(all(ns >= 0 for ns in delta.values()), "thread CPU time went backwards")
-            window.update(thread_cpu_ns=delta, residual_ns=cpu - sum(delta.values()))
+        require(start.get("tasks") == end.get("tasks"), f"supervisor thread change during {phase}")
     data[f"supervisor_{key}_per_child"] = (drained[key] - warm[key]) / count
 
 
@@ -166,59 +157,27 @@ def validate(data, mode, count):
         data["uncharged_bytes_per_child"] = (delta - charge) / count
 
 
-def command_cpu(data, mode, count, workers=2):
-    """Command CPU is part of the spawn interval. A worker can start before submission returns."""
-    result = data["result"]
-    times = result["command_cpu_ns"]
-    require(len(times) == count and all(type(ns) is int and ns > 0 for ns in times),
-            "incomplete command CPU readings")
-    stages = result["cpu_ns"]
-    remaining = stages["spawn"] + stages.get("submit", 0) - sum(times)
-    require(remaining >= 0, "command CPU exceeds the process interval")
-    if mode == "service":
-        threads = data["warm"]["supervisor"]["tasks"]
-        tids = [tid for tid, task in threads.items() if task["name"].startswith("rsasync-block")]
-        require(len(tids) == workers, "wrong number of blocking workers")
-        ids = result["launch_workers"]
-        require(len(ids) == count + 2 and all(type(i) is int and 0 <= i < workers for i in ids),
-                "invalid launch worker sequence")
-        require(ids[:2] == [0, workers - 1], "each blocking worker must run a warmup command")
-        runs = ids[2:]
-        worker_ns = sum(data["launch"]["thread_cpu_ns"][tid] for tid in tids)
-        require(worker_ns >= sum(times), "blocking workers do not account for the command CPU")
-        data["trace"].update(launches_per_worker=[runs.count(i) for i in range(workers)],
-                             worker_changes=sum(a != b for a, b in zip(runs, runs[1:])),
-                             worker_outside_command_ns=worker_ns - sum(times))
-    data["trace"]["spawn_outside_command_ns"] = remaining
-
-
 def exit_filters(tids):
     """Only the warm supervisor threads fork. Each child runs the same probe executable."""
     return [" || ".join(f"common_pid == {tid}" for tid in sorted(map(int, tids))), 'comm == "probe"']
 
 
 @contextmanager
-def linux_trace(data, mode):
+def linux_trace(data):
     """Attach after warmup. Keep the root stopped until perf acknowledges the clocked events."""
     events = ["sched:sched_process_fork", "sched:sched_process_exit"]
-    if mode == "profile":
-        events.extend(["raw_syscalls:sys_enter", "sched:sched_waking", "sched:sched_switch"])
-    trace = data["trace"] = dict(mode=mode, events=events, clock="mono")
+    trace = data["trace"] = dict(mode="exits", events=events, clock="mono")
     with tempfile.TemporaryDirectory() as directory:
         control, ack, path = (Path(directory) / name for name in ("control", "ack", "perf.data"))
         os.mkfifo(control)
         os.mkfifo(ack)
-        args = ["sudo", "-n", "perf", "record", "--clockid", trace["clock"],
-                "--delay=-1", f"--control=fifo:{control},{ack}", "-o", str(path)]
-        if mode == "exits":
-            # Keep per-task perf events out of the children's fork and exit paths.
-            tasks = Path("/proc") / str(data["supervisor_pid"]) / "task"
-            trace["filters"] = exit_filters(task.name for task in tasks.iterdir())
-            args.append("--all-cpus")
-            for event, expression in zip(events, trace["filters"], strict=True):
-                args.extend(["-e", event, "--filter", expression])
-        else:
-            args.extend(["-p", str(data["supervisor_pid"]), "-e", ",".join(events)])
+        # Keep per-task perf events out of the children's fork and exit paths.
+        tasks = Path("/proc") / str(data["supervisor_pid"]) / "task"
+        trace["filters"] = exit_filters(task.name for task in tasks.iterdir())
+        args = ["sudo", "-n", "perf", "record", "--clockid", trace["clock"], "--delay=-1",
+                f"--control=fifo:{control},{ack}", "-o", str(path), "--all-cpus"]
+        for event, expression in zip(events, trace["filters"], strict=True):
+            args.extend(["-e", event, "--filter", expression])
         with control.open("r+b", buffering=0) as send, ack.open("r+b", buffering=0) as reply, \
                 common["process"](*args, stderr=-1, text=True) as perf:
             send.write(b"enable\n")
@@ -241,12 +200,10 @@ def kernel_exits(data):
     require(trace["clock"] == "mono", "incompatible exit clock")
     parent = data["supervisor_pid"]
     workers = data["warm"]["supervisor"]["tasks"]
-    if trace["mode"] == "exits":
-        require(trace.get("filters") == exit_filters(workers), "wrong exit filters for the warm supervisor")
+    require(trace.get("filters") == exit_filters(workers), "wrong exit filters for the warm supervisor")
     warm, loaded, drained = (data[phase]["monotonic_ns"] for phase in ("warm", "loaded", "drained"))
     pids = data["loaded"]["pids"]
     forks, exits = {}, {}
-    counts = {"launch": {}, "collection": {}}
     for line in trace["samples"].splitlines():
         match = re.fullmatch(r"\s*(\d+)/(\d+)\s+(\d+)\.(\d{9}):\s+(\S+):\s+(.*)", line)
         require(match, f"invalid perf sample {line!r}")
@@ -265,19 +222,9 @@ def kernel_exits(data):
                     "foreign or mistimed child exit")
             require(int(pid) not in exits, "duplicate child exit")
             exits[int(pid)] = ns
-        elif trace["mode"] == "exits":
+        else:
             raise ValueError(f"unexpected exit trace event {event}")
-        elif int(pid) == parent and warm <= ns <= drained:
-            phase = "launch" if ns <= loaded else "collection"
-            if event == "raw_syscalls:sys_enter":
-                call = re.search(r"\bNR (\d+)\b", fields)
-                require(call, "missing system call number")
-                event = f"syscall_{call[1]}"
-            counts[phase].setdefault(tid, Counter())[event] += 1
     require(list(forks) == list(exits) == pids, "missing or out-of-order child identity")
-    if trace["mode"] == "profile":
-        require(all(counts.values()), "missing supervisor events")
-        trace["by_thread"] = counts
     trace["fork_ns"] = list(forks.values())
     trace["exit_ns"] = list(exits.values())
     exit_latency(data)
@@ -344,38 +291,6 @@ def exit_latency(data, clock="monotonic_ns"):
         trace["exit_to_resume_ns"] = latency
 
 
-def check_transition(before, warm, order):
-    """Keep every existing thread. Only overlap may add a blocking worker."""
-    drained = before["drained"]
-    require(drained["monotonic_ns"] < warm["monotonic_ns"], "second batch preceded the first drain")
-    old = drained["supervisor"]["tasks"]
-    new = warm["supervisor"]["tasks"]
-    threads = 4 if order in ("reuse", "alternate") else 3
-    require(len(old) == threads and all(tid in new and task["name"] == new[tid]["name"] and
-                                       task["cpu_ns"] <= new[tid]["cpu_ns"] for tid, task in old.items()),
-            "supervisor thread changed between batches")
-    added = new.keys() - old.keys()
-    expected = 1 if order == "overlap" else 0
-    require(len(added) == expected and
-            all(new[tid]["name"].startswith("rsasync-block") for tid in added),
-            "unexpected worker start between batches")
-
-
-def check_assignment(batch, cpus, order, index, count):
-    """Each worker starts one batch of each kind. Reverse the order in successive supervisors."""
-    first = index // 2
-    alternate = (order == "alternate") == (index in (0, 3))
-    expected = [(first + i) % 2 for i in range(count)] if alternate else [first] * count
-    require(batch["result"]["launch_workers"][2:] == expected, "unexpected worker assignment")
-    placements = batch["result"]["command_cpus"]
-    require(len(placements) == count and
-            all(isinstance(pair, list) and len(pair) == 2 and
-                all(type(cpu) is int and cpu in cpus for cpu in pair) for pair in placements),
-            "incomplete or invalid command CPU placement")
-    batch["trace"].update(assignment="alternate" if alternate else "reuse",
-                          cpu_changes=sum(a != b for a, b in placements))
-
-
 def check_drain(first, batch):
     """Compare all idle samples with the original warm process, even after a large first allocation."""
     for phase in ("warm", "loaded", "drained"):
@@ -384,13 +299,13 @@ def check_drain(first, batch):
         initial, current = first["warm"]["supervisor"], row["supervisor"]
         require(initial["threads"] == current["threads"], "thread count changed during repeated drains")
         if "tasks" in initial:
-            require(initial["tasks"].keys() == current["tasks"].keys(), "supervisor thread replaced between batches")
+            require(initial["tasks"] == current["tasks"], "supervisor thread replaced between batches")
         if "thread_names" in initial:
             require(initial["thread_names"] == current["thread_names"], "supervisor thread replaced between batches")
     batch["idle_delta_bytes"] = batch["drained"]["tree_bytes"] - first["warm"]["tree_bytes"]
 
 
-def collect(data, probe, mode, backend, count, trace, workers, transition=None, assignment=None, drains=None):
+def collect(data, probe, mode, backend, count, trace, drains):
     args = [probe, "build", mode, backend]
     data.update(command=args, backend=backend, reference="174cf0e")
     # Identical hardware descriptions can come from different instances.
@@ -411,29 +326,22 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
         require(run.returncode == 0, run.stderr or "no cost verdict")
         return
     args.append(str(count))
-    if mode == "service":
-        args.append(assignment or transition or str(workers))
     if drains:
         args.append(str(drains))
     env = os.environ.copy()
-    env.pop("PROBE_BUILD_CPU", None)
     env.pop("PROBE_BUILD_EXITS", None)
-    perf = sys.platform == "linux" and trace in ("profile", "exits")
-    mac_trace = sys.platform == "darwin" and trace == "exits"
-    win_trace = sys.platform == "win32" and trace == "exits"
+    perf = trace and sys.platform == "linux"
+    mac_trace = trace and sys.platform == "darwin"
+    win_trace = trace and sys.platform == "win32"
     if mac_trace:
         env["PROBE_BUILD_EXITS"] = "1"
-    if trace in ("profile", "cpu"):
-        env["PROBE_BUILD_CPU"] = trace
-    if trace == "cpu":
-        data["trace"] = dict(mode=trace)
     with common["process"](*args, stdin=-1, stdout=-1, stderr=-1, env=env) as proc, ExitStack() as monitors:
         data["supervisor_pid"] = proc.pid
         # A blocking read of a pipe needs a deadline on Windows as well as on Unix.
         watchdog = threading.Timer(150, proc.kill)
         watchdog.start()
 
-        def samples(batch, previous=None):
+        def samples(batch):
             for phase in ("warm", "loaded", "drained"):
                 line = proc.stdout.readline(16384)
                 if not line:
@@ -446,12 +354,10 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
                 require(len(pids) == len(set(pids)) == expected and proc.pid not in pids,
                         "missing or duplicate child")
                 if perf and phase == "warm":
-                    monitors.enter_context(linux_trace(data, trace))
+                    monitors.enter_context(linux_trace(data))
                 row.update(snapshot(proc.pid, pids))
                 if sys.platform == "linux":
                     row["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-                    if phase == "warm" and previous is not None:
-                        check_transition(previous, row, transition or assignment)
                 elif mac_trace:
                     row["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
                 elif win_trace:
@@ -470,110 +376,59 @@ def collect(data, probe, mode, backend, count, trace, workers, transition=None, 
                 proc.stdin.write(b"+")
                 proc.stdin.flush()
 
-        def read_batch(batch, expected, previous=None):
-            samples(batch, previous)
-            # One bounded line holds the timing, worker and placement arrays for up to 1,024 children.
-            batch["stdout"] = proc.stdout.readline(256 * 1024).decode()
-            batch["result"] = json.loads(batch["stdout"])
-            validate_batch(batch, mode, count, trace, expected)
-
         try:
             if drains:
                 batches = data["batches"] = []
                 for _ in range(drains):
                     batch = dict(os=data["os"])
                     batches.append(batch)
-                    read_batch(batch, workers)
+                    samples(batch)
+                    # One bounded line holds the times of up to 1,024 children.
+                    batch["result"] = json.loads(proc.stdout.readline(256 * 1024))
+                    validate(batch, mode, count)
                     check_drain(batches[0], batch)
-            elif assignment:
-                batches = data["batches"] = []
-                for index in range(4):
-                    batch = dict(trace=dict(mode=trace))
-                    batches.append(batch)
-                    read_batch(batch, 2, batches[index - 1] if index else None)
-                    check_assignment(batch, data["cpus"], assignment, index, count)
-            elif transition:
-                before = data["before"] = dict(trace=dict(mode=trace))
-                read_batch(before, 1)
-                workers = 2 if transition == "overlap" else 1
-                samples(data, before)
             else:
                 samples(data)
             out, err = proc.communicate(timeout=10)
             data.update(status=proc.returncode, stderr=err.decode(), stdout=out.decode())
             require(proc.returncode == 0, data["stderr"] or "supervisor failed")
-            if assignment or drains:
+            if drains:
                 require(not out, "unexpected output after the last batch")
                 return
             data["result"] = json.loads(out)
         finally:
             watchdog.cancel()
-    validate_batch(data, mode, count, trace, workers)
+    validate(data, mode, count)
     if mac_trace:
         mac_exits(data)
+    else:
+        require(not data["result"]["reaps"], "unexpected child lifetime samples")
     if win_trace:
         windows_exits(data)
     if perf:
         kernel_exits(data)
 
 
-def validate_batch(data, mode, count, trace, workers):
-    validate(data, mode, count)
-    if mode == "service":
-        warm, loaded, drained = (data[phase]["monotonic_ns"] for phase in ("warm", "loaded", "drained"))
-        require(warm < loaded < drained, "unordered service samples")
-    stages = data["result"]["cpu_ns"]
-    if trace in ("profile", "cpu"):
-        expected = {"prepare", "spawn", "markers", "observer", "input", "finish"}
-        expected |= {"settle", "wait"} if mode == "children" else {"event"}
-        if mode != "floor":
-            expected.add("submit")
-        require(stages.keys() == expected and all(type(ns) is int and ns >= 0 for ns in stages.values()),
-                "incomplete CPU profile")
-        total = data["launch"]["cpu_ns"] + data["collection"]["cpu_ns"]
-        data["trace"]["outside_stages_ns"] = total - sum(stages.values())
-        if trace == "cpu" and mode != "children":
-            command_cpu(data, mode, count, workers)
-    else:
-        require(not stages, "unexpected CPU profile")
-    if not (sys.platform == "darwin" and trace == "exits"):
-        require(not data["result"]["reaps"], "unexpected child lifetime samples")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
     parser.add_argument("backend", choices=["kqueue", "iocp", "uring", "epoll"])
-    parser.add_argument("mode", choices=["costs", "children", "floor", "service"])
+    parser.add_argument("mode", choices=["costs", "children", "floor"])
     parser.add_argument("count", nargs="?", type=int)
-    service = parser.add_mutually_exclusive_group()
-    service.add_argument("--workers", type=int, choices=(1, 2), help="warm blocking workers for service (default 2)")
-    service.add_argument("--transition", choices=("serial", "overlap"),
-                         help="start up to two workers on demand and measure before and after two service jobs")
-    service.add_argument("--assignment", choices=("reuse", "alternate"),
-                         help="choose the first of four balanced batches on two live workers")
     parser.add_argument("--drains", type=int, choices=range(2, 9),
                         help="measure idle memory after each child batch in one supervisor")
-    parser.add_argument("--trace", choices=["exits", "profile", "cpu"],
-                        help="kernel exits on Linux, macOS or Windows, or Linux CPU diagnostics")
+    parser.add_argument("--trace", choices=["exits"], help="record the kernel exit of each child")
     args = parser.parse_args()
     if (args.mode == "costs") != (args.count is None) or args.count is not None and not 1 <= args.count <= 1024:
-        parser.error("children, floor and service need a count in 1..=1024. Omit it for costs")
-    if args.mode == "service" and args.trace != "cpu":
-        parser.error("service is a diagnostic. Use --trace cpu")
-    if (args.workers is not None or args.transition or args.assignment) and args.mode != "service":
-        parser.error("--workers, --transition and --assignment require service")
-    if args.assignment and args.count < 2:
-        parser.error("--assignment requires at least two launches per batch")
+        parser.error("children and floor need a count in 1..=1024. Omit it for costs")
     if args.drains and (args.mode != "children" or args.trace):
         parser.error("--drains requires children without tracing")
-    if args.trace and (args.mode == "costs" or sys.platform != "linux" and args.trace != "exits"):
-        parser.error("use a child trace on Linux or --trace exits on macOS or Windows")
+    if args.trace and args.mode == "costs":
+        parser.error("--trace requires children or floor")
     os.environ["LC_ALL"] = "C"
     revision = output("git", "rev-parse", "HEAD")
     require(not output("git", "status", "--porcelain"), "record a clean revision")
     probe = "target/release/probe" + (".exe" if os.name == "nt" else "")
     with common["record"](args.path, revision, "R812", args.mode) as record:
         record["executable"] = output("git", "hash-object", probe)
-        collect(record, probe, args.mode, args.backend, args.count, args.trace, args.workers or 2,
-                args.transition, args.assignment, args.drains)
+        collect(record, probe, args.mode, args.backend, args.count, args.trace, args.drains)

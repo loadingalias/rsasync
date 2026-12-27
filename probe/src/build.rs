@@ -18,7 +18,7 @@ type Result<T> = core::result::Result<T, Box<dyn Error>>;
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
     let Some((mode, rest)) = args.split_first() else {
-        return Err("use probe build costs, children, floor or service".into());
+        return Err("use probe build costs, children or floor".into());
     };
     if mode == "child" && rest.is_empty() {
         return children::child();
@@ -40,14 +40,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         ("children", [count]) => children::measure(config, count.parse()?, 1),
         ("children", [count, drains]) => children::measure(config, count.parse()?, drains.parse()?),
         ("floor", [count]) => children::reference(config, count.parse()?),
-        #[cfg(target_os = "linux")]
-        ("service", [count]) => children::service(config, count.parse()?, "2"),
-        #[cfg(target_os = "linux")]
-        ("service", [count, plan]) => children::service(config, count.parse()?, plan),
-        _ => Err(
-            "use probe build costs BACKEND, children BACKEND COUNT [DRAINS], floor BACKEND COUNT or service BACKEND COUNT [1|2|serial|overlap|reuse|alternate]"
-                .into(),
-        ),
+        _ => Err("use probe build costs BACKEND, children BACKEND COUNT [DRAINS] or floor BACKEND COUNT".into()),
     }
 }
 

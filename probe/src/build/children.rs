@@ -6,7 +6,6 @@ use core::future::poll_fn;
 use core::num::NonZeroU64;
 use core::pin::pin;
 use core::time::Duration;
-use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::process::{self, Command, Stdio};
 use std::rc::Rc;
@@ -26,43 +25,6 @@ use super::{Result, builder, nanos, root};
 
 const LIMIT: u32 = 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
-
-/// The diagnostic stages include all supervisor threads. The command clock counts its own thread only.
-#[derive(Default)]
-struct Cpu {
-    clock: Option<fn() -> io::Result<u64>>,
-    command_clock: Option<fn() -> io::Result<u64>>,
-    current_cpu: Option<fn() -> io::Result<u32>>,
-    command_cpus: Vec<[u32; 2]>,
-    last: u64,
-    totals: BTreeMap<&'static str, u64>,
-    launches: Vec<std::thread::ThreadId>,
-}
-
-impl Cpu {
-    fn begin(&mut self) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if let Some(mode) = std::env::var_os("PROBE_BUILD_CPU") {
-            self.clock = Some(crate::time::process_cpu_ns);
-            if mode == "cpu" {
-                self.command_clock = Some(crate::time::thread_cpu_ns);
-            }
-        }
-        if let Some(read) = self.clock {
-            self.last = read()?;
-        }
-        Ok(())
-    }
-
-    fn end(&mut self, stage: &'static str) -> Result<()> {
-        if let Some(read) = self.clock {
-            let now = read()?;
-            *self.totals.entry(stage).or_default() += now.checked_sub(self.last).ok_or("CPU clock went backwards")?;
-            self.last = now;
-        }
-        Ok(())
-    }
-}
 
 /// Only the requested macOS observation reads a counter after each wait and both drains.
 struct Reaps {
@@ -216,15 +178,11 @@ async fn ready(mut pipe: PipeReader, marker: u8, polls: Rc<Polls>) -> Result<Joi
     })?)
 }
 
-async fn start(polls: &Rc<Polls>, cpu: &mut Cpu) -> Result<(Waiting, u64)> {
+async fn start(polls: &Rc<Polls>) -> Result<(Waiting, u64)> {
     let command = command()?;
-    cpu.end("prepare")?;
     let started = Instant::now();
-    let spawn = Child::spawn(command, ChildOptions::new().end(End::Kill))?;
-    cpu.end("submit")?;
-    let mut child = spawn.await??;
+    let mut child = Child::spawn(command, ChildOptions::new().end(End::Kill))?.await??;
     let elapsed = nanos(started.elapsed());
-    cpu.end("spawn")?;
     let pid = child.id();
     let input = child.stdin.take().ok_or("missing stdin")??;
     let stdout = ready(child.stdout.take().ok_or("missing stdout")??, b'o', polls.clone()).await?;
@@ -260,13 +218,11 @@ async fn start(polls: &Rc<Polls>, cpu: &mut Cpu) -> Result<(Waiting, u64)> {
     ))
 }
 
-async fn release(child: Waiting, polls: &Polls, clock: NativeClock, cpu: &mut Cpu) -> Result<(u64, u64)> {
+async fn release(child: Waiting, polls: &Polls, clock: NativeClock) -> Result<(u64, u64)> {
     polls.releasing.set(Some(child.pid));
     child.input.close()?.await?;
-    cpu.end("input")?;
     child.wait.await??;
     let resumed = child_stamp(clock)?;
-    cpu.end("wait")?;
     let out = child.stdout.await??;
     let err = child.stderr.await??;
     if err.bytes() != b"!" {
@@ -282,9 +238,8 @@ async fn release(child: Waiting, polls: &Polls, clock: NativeClock, cpu: &mut Cp
 async fn supervise(count: u32, drains: u32, clock: NativeClock, budget: &Budget) -> Result<()> {
     // Start the lazy driver once. Keep the same root and services across all drains.
     let warm = Rc::new(Polls::default());
-    let mut cpu = Cpu::default();
-    let (child, _) = start(&warm, &mut cpu).await?;
-    release(child, &warm, clock, &mut cpu).await?;
+    let (child, _) = start(&warm).await?;
+    release(child, &warm, clock).await?;
     for _ in 0..drains {
         supervised_batch(count, clock, budget).await?;
     }
@@ -300,39 +255,32 @@ async fn supervised_batch(count: u32, clock: NativeClock, budget: &Budget) -> Re
     let mut exit = Vec::with_capacity(count as usize);
     let mut others = Vec::with_capacity(count as usize);
     let mut reaps = Reaps::new(count);
-    let mut cpu = Cpu::default();
     sample("warm", Some(budget), &[])?;
-    cpu.begin()?;
     for _ in 0..count {
-        let (child, elapsed) = start(&polls, &mut cpu).await?;
+        let (child, elapsed) = start(&polls).await?;
         pids.push(child.pid);
         children.push(child);
         spawn.push(elapsed);
-        cpu.end("markers")?;
     }
     yield_now().await;
     if polls.armed.get() != 3 * count || polls.unrelated.get() != 0 {
         return Err("the initial wait and pipe polls did not settle".into());
     }
-    cpu.end("settle")?;
     sample("loaded", Some(budget), &pids)?;
-    cpu.end("observer")?;
     for child in children {
         let pid = child.pid;
         let before = polls.unrelated.get();
-        let (resumed, upper) = release(child, &polls, clock, &mut cpu).await?;
+        let (resumed, upper) = release(child, &polls, clock).await?;
         resume.push(resumed);
         exit.push(upper);
         yield_now().await;
         others.push(polls.unrelated.get() - before);
-        cpu.end("finish")?;
         reaps.record(pid)?;
     }
     sample("drained", Some(budget), &[])?;
     writeln!(
         io::stdout(),
-        r#"{{"spawn_ns":{spawn:?},"resume_ns":{resume:?},"exit_upper_ns":{exit:?},"other_polls":{others:?},"cpu_ns":{:?},"reaps":{:?}}}"#,
-        cpu.totals,
+        r#"{{"spawn_ns":{spawn:?},"resume_ns":{resume:?},"exit_upper_ns":{exit:?},"other_polls":{others:?},"reaps":{:?}}}"#,
         reaps.samples
     )?;
     if polls.unrelated.get() != 0 {
@@ -351,42 +299,11 @@ impl Drop for Direct {
     }
 }
 
-fn direct(cpu: &mut Cpu, service: Option<&blocking::Submitter>) -> Result<(Direct, u64, Option<u64>)> {
+fn direct() -> Result<(Direct, u64)> {
     let mut command = command()?;
-    cpu.end("prepare")?;
-    let clock = cpu.command_clock;
-    let current_cpu = cpu.current_cpu;
-    let mut spawn = move || -> io::Result<_> {
-        let Some(read) = clock else {
-            return Ok((Direct(command.spawn()?), None, None));
-        };
-        let start_cpu = current_cpu.map(|get| get()).transpose()?;
-        let before = read()?;
-        let child = Direct(command.spawn()?);
-        let used = read()?.checked_sub(before).ok_or(io::ErrorKind::InvalidData)?;
-        let end_cpu = current_cpu.map(|get| get()).transpose()?;
-        Ok((child, Some(used), start_cpu.zip(end_cpu)))
-    };
     let started = Instant::now();
-    let (mut child, command_cpu, placement) = if let Some(service) = service {
-        let mut reply = service.submit(move || (spawn(), std::thread::current().id()))?;
-        cpu.end("submit")?;
-        let (result, worker) = reply.wait_blocking()?;
-        cpu.launches.push(worker);
-        result?
-    } else {
-        spawn()?
-    };
+    let mut child = Direct(command.spawn()?);
     let elapsed = nanos(started.elapsed());
-    cpu.end("spawn")?;
-    if let Some((first, last)) = placement {
-        cpu.command_cpus.push([first, last]);
-    }
-    markers(&mut child)?;
-    Ok((child, elapsed, command_cpu))
-}
-
-fn markers(child: &mut Direct) -> Result<()> {
     let mut markers = [0; 2];
     child
         .0
@@ -403,12 +320,11 @@ fn markers(child: &mut Direct) -> Result<()> {
     if markers != *b"oe" {
         return Err("missing direct child pipe markers".into());
     }
-    Ok(())
+    Ok((child, elapsed))
 }
 
-fn finish(mut child: Direct, cpu: &mut Cpu) -> Result<()> {
+fn finish(mut child: Direct) -> Result<()> {
     drop(child.0.stdin.take().ok_or("missing stdin")?);
-    cpu.end("input")?;
     let mut out = Vec::new();
     let mut err = Vec::new();
     child
@@ -431,207 +347,50 @@ fn finish(mut child: Direct, cpu: &mut Cpu) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-enum Order {
-    Serial,
-    Overlap,
-}
-
-/// Both children stay alive. Only the order of the first job's return and the second submission changes.
-#[cfg(target_os = "linux")]
-fn transition(cpu: &mut Cpu, service: &blocking::Submitter, order: Order) -> Result<()> {
-    use std::sync::mpsc::sync_channel;
-
-    const LIMIT: Duration = Duration::from_secs(5);
-    let mut command = command()?;
-    let (send, ready) = sync_channel(0);
-    let (release, gate) = sync_channel(0);
-    let mut job = service.submit(move || {
-        let child = command.spawn().map(Direct);
-        send.send((child, std::thread::current().id()))
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        gate.recv_timeout(LIMIT).map_err(io::Error::other)
-    })?;
-    let (first, worker) = ready.recv_timeout(LIMIT)?;
-    cpu.launches.push(worker);
-    let mut first = first?;
-    markers(&mut first)?;
-    let mut complete = || -> Result<()> {
-        release.send(())?;
-        job.wait_blocking()??;
-        Ok(())
-    };
-    if let Order::Serial = order {
-        complete()?;
-    }
-    let (second, _, _) = direct(cpu, Some(service))?;
-    if let Order::Overlap = order {
-        complete()?;
-    }
-    finish(first, cpu)?;
-    finish(second, cpu)
-}
-
-/// Two identical queues let the root choose the next worker without changing the service.
-#[cfg(target_os = "linux")]
-fn assignment(config: Config, count: u32, order: [[usize; 2]; 4]) -> Result<()> {
-    let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).ok_or("empty budget")?);
-    let settings = blocking::Config::new().threads(1).started(1).jobs(32);
-    let first = blocking::Service::new(&budget, settings)?;
-    let second = match blocking::Service::new(&budget, settings) {
-        Ok(service) => service,
-        Err(error) => {
-            first.teardown();
-            return Err(error.into());
-        }
-    };
-    let workers = [first.submitter(), second.submitter()];
-    let result = root(move || {
-        let mut driver = Driver::new(config)?;
-        for pair in order {
-            let mut cpu = Cpu {
-                launches: Vec::with_capacity(count as usize + 2),
-                command_cpus: Vec::with_capacity(count as usize),
-                current_cpu: Some(crate::time::current_cpu),
-                ..Cpu::default()
-            };
-            // The two warmups give worker numbers the same meaning in every batch.
-            for worker in &workers {
-                finish(direct(&mut cpu, Some(worker))?.0, &mut cpu)?;
-            }
-            batch(&mut driver, count, pair.map(|index| Some(&workers[index])), cpu)?;
-        }
-        Ok(())
-    });
-    let reports = [first.teardown(), second.teardown()];
-    result?;
-    if reports.iter().any(|r| r.started() != 1 || r.dropped() != 0) || budget.available() != budget.bound() {
-        return Err("incomplete assignment service drain".into());
-    }
-    Ok(())
-}
-
-/// The root owns every pipe and wait. A second batch uses the same driver, service and root.
-#[cfg(target_os = "linux")]
-pub(super) fn service(config: Config, count: u32, mode: &str) -> Result<()> {
-    let config = plan(config, count)?;
-    let (workers, order) = match mode {
-        "1" => (1, None),
-        "2" => (2, None),
-        "serial" => (2, Some(Order::Serial)),
-        "overlap" => (2, Some(Order::Overlap)),
-        "reuse" => return assignment(config, count, [[0, 0], [0, 1], [1, 0], [1, 1]]),
-        "alternate" => return assignment(config, count, [[0, 1], [0, 0], [1, 1], [1, 0]]),
-        _ => return Err("use 1, 2, serial, overlap, reuse or alternate for the blocking service".into()),
-    };
-    let started = if order.is_some() { 0 } else { workers };
-    let expected = if matches!(order, Some(Order::Serial)) {
-        1
-    } else {
-        workers
-    };
-    let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).ok_or("empty budget")?);
-    let service = blocking::Service::new(
-        &budget,
-        blocking::Config::new().threads(workers).started(started).jobs(64),
-    )?;
-    let submitter = service.submitter();
-    let result = root(move || {
-        let mut driver = Driver::new(config)?;
-        let prepare = || Cpu {
-            launches: Vec::with_capacity(count as usize + 2),
-            ..Cpu::default()
-        };
-        let mut cpu = prepare();
-        for _ in 0..2 {
-            finish(direct(&mut cpu, Some(&submitter))?.0, &mut cpu)?;
-        }
-        batch(&mut driver, count, [Some(&submitter); 2], cpu)?;
-        if let Some(order) = order {
-            let mut cpu = prepare();
-            transition(&mut cpu, &submitter, order)?;
-            batch(&mut driver, count, [Some(&submitter); 2], cpu)?;
-        }
-        Ok(())
-    });
-    let report = service.teardown();
-    result?;
-    if report.started() != expected || report.dropped() != 0 || budget.available() != budget.bound() {
-        return Err("incomplete blocking service drain".into());
-    }
-    Ok(())
-}
-
 /// Only the calling thread gives the spawn floor. Both paths measure one driver event cycle.
 pub(super) fn reference(config: Config, count: u32) -> Result<()> {
     let config = plan(config, count)?;
     root(move || {
         let mut driver = Driver::new(config)?;
-        let mut cpu = Cpu::default();
-        finish(direct(&mut cpu, None)?.0, &mut cpu)?;
-        batch(&mut driver, count, [None; 2], cpu)
+        finish(direct()?.0)?;
+        let report = driver.report();
+        let wake = driver.wake_handle();
+        let mut children = Vec::with_capacity(count as usize);
+        let mut pids = Vec::with_capacity(count as usize);
+        let mut spawn = Vec::with_capacity(count as usize);
+        let mut event = Vec::with_capacity(count as usize);
+        let mut reaps = Reaps::new(count);
+        sample("warm", None, &[])?;
+        for _ in 0..count {
+            let (child, elapsed) = direct()?;
+            pids.push(child.0.id());
+            children.push(child);
+            spawn.push(elapsed);
+        }
+        sample("loaded", None, &pids)?;
+        for child in children {
+            // Child::id can make a system call on Windows. Only the macOS trace needs it again.
+            let pid = reaps.read.map(|_| child.0.id());
+            finish(child)?;
+            let started = Instant::now();
+            wake.wake();
+            driver.wait()?;
+            driver.turn()?;
+            event.push(nanos(started.elapsed()));
+            if let Some(pid) = pid {
+                reaps.record(pid)?;
+            }
+        }
+        sample("drained", None, &[])?;
+        writeln!(
+            io::stdout(),
+            r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"reaps":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
+            reaps.samples,
+            report.backend(),
+            report.route(Call::WaitChild)
+        )?;
+        Ok(())
     })
-}
-
-fn batch(driver: &mut Driver, count: u32, services: [Option<&blocking::Submitter>; 2], mut cpu: Cpu) -> Result<()> {
-    let report = driver.report();
-    let wake = driver.wake_handle();
-    let mut children = Vec::with_capacity(count as usize);
-    let mut pids = Vec::with_capacity(count as usize);
-    let mut spawn = Vec::with_capacity(count as usize);
-    let mut event = Vec::with_capacity(count as usize);
-    let mut command_cpu = Vec::with_capacity(count as usize);
-    let mut reaps = Reaps::new(count);
-    sample("warm", None, &[])?;
-    cpu.begin()?;
-    for index in 0..count {
-        let (child, elapsed, used) = direct(&mut cpu, services[index as usize % 2])?;
-        if let Some(used) = used {
-            command_cpu.push(used);
-        }
-        pids.push(child.0.id());
-        children.push(child);
-        spawn.push(elapsed);
-        cpu.end("markers")?;
-    }
-    sample("loaded", None, &pids)?;
-    cpu.end("observer")?;
-    for child in children {
-        // Child::id can make a system call on Windows. Only the macOS trace needs it again.
-        let pid = reaps.read.map(|_| child.0.id());
-        finish(child, &mut cpu)?;
-        cpu.end("finish")?;
-        let started = Instant::now();
-        wake.wake();
-        driver.wait()?;
-        driver.turn()?;
-        event.push(nanos(started.elapsed()));
-        cpu.end("event")?;
-        if let Some(pid) = pid {
-            reaps.record(pid)?;
-        }
-    }
-    sample("drained", None, &[])?;
-    let mut launches = Vec::with_capacity(cpu.launches.len());
-    for tid in &cpu.launches {
-        let worker = cpu
-            .launches
-            .iter()
-            .take(2)
-            .position(|id| id == tid)
-            .ok_or("a cold worker ran a command")?;
-        launches.push(worker);
-    }
-    writeln!(
-        io::stdout(),
-        r#"{{"spawn_ns":{spawn:?},"event_ns":{event:?},"command_cpu_ns":{command_cpu:?},"launch_workers":{launches:?},"command_cpus":{:?},"cpu_ns":{:?},"reaps":{:?},"backend":"{:?}","wait_route":"{:?}"}}"#,
-        cpu.command_cpus,
-        cpu.totals,
-        reaps.samples,
-        report.backend(),
-        report.route(Call::WaitChild)
-    )?;
-    Ok(())
 }
 
 pub(super) fn measure(config: Config, count: u32, drains: u32) -> Result<()> {
